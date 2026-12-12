@@ -675,6 +675,7 @@ fn prepare_release_prefix(prefix: Option<&Path>) -> Result<PreparedPrefix> {
 
 /// Guard owning a newly staged immutable release directory until `current` is flipped.
 struct StagedImmutableRelease {
+    prefix: PathBuf,
     release_id: String,
     release_dir: PathBuf,
     version: String,
@@ -683,10 +684,26 @@ struct StagedImmutableRelease {
 
 impl Drop for StagedImmutableRelease {
     fn drop(&mut self) {
-        if !self.committed
-            && self.release_dir.exists()
-            && let Err(e) = fs::remove_dir_all(&self.release_dir)
-        {
+        if self.committed || !self.release_dir.exists() {
+            return;
+        }
+        // Never remove a release directory that is currently targeted by `current` or `previous`.
+        let expected_rel = PathBuf::from("releases").join(&self.release_id);
+        let canonical_self = self.release_dir.canonicalize().ok();
+        for link in [
+            install_layout::current_link(&self.prefix),
+            install_layout::previous_link(&self.prefix),
+        ] {
+            if fs::read_link(&link).ok().as_deref() == Some(expected_rel.as_path()) {
+                return;
+            }
+            if let (Some(self_canon), Ok(link_canon)) = (&canonical_self, link.canonicalize())
+                && self_canon == &link_canon
+            {
+                return;
+            }
+        }
+        if let Err(e) = fs::remove_dir_all(&self.release_dir) {
             eprintln!(
                 "hya update: remove uncommitted release {}: {e}",
                 self.release_dir.display()
@@ -975,6 +992,7 @@ fn stage_immutable_release(
     cleanup.0 = None;
 
     Ok(Some(StagedImmutableRelease {
+        prefix: prefix.to_path_buf(),
         release_id,
         release_dir,
         version,
@@ -1784,18 +1802,27 @@ async fn preflight_commit(
         reps.push((admin::install_candidate(&public), prov));
     }
     let allow_non_native = plan.bundles_mode != "compat";
-    let rb = reg
-        .commit_update_replacements(
+    let rollback_out_existed = rollback_out.is_some_and(Path::exists);
+    let _rb = reg
+        .commit_update_replacements_with_hook(
             plan.expected_generation,
             &admin::reserved_agent_ids(),
             reps,
             allow_non_native,
             defer_archive_gc,
+            |rb| {
+                if let Some(out) = rollback_out {
+                    write_private_json(out, rb)?;
+                }
+                Ok::<(), anyhow::Error>(())
+            },
+            || {
+                if !rollback_out_existed && let Some(out) = rollback_out {
+                    let _ = fs::remove_file(out);
+                }
+            },
         )
-        .await?;
-    if let Some(out) = rollback_out {
-        write_private_json(out, &rb)?;
-    }
+        .await??;
     Ok(())
 }
 
@@ -1994,61 +2021,294 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
     Ok(())
 }
 
-/// Flips `<prefix>/lib/hya/previous`, `<prefix>/lib/hya/current`, and `<prefix>/bin/*` symlinks
-/// atomically to activate `release_id`, and updates optional legacy archive bundles.
-fn activate_immutable_release(prefix: &Path, release_id: &str) -> Result<()> {
-    let cur_link = install_layout::current_link(prefix);
-    let prev_link = install_layout::previous_link(prefix);
-    let new_target = PathBuf::from("releases").join(release_id);
-    if let Ok(old_target) = fs::read_link(&cur_link)
-        && old_target != new_target
-    {
-        install_layout::atomic_symlink_swap(&prev_link, &old_target)?;
-    }
-    install_layout::atomic_symlink_swap(&cur_link, &new_target)?;
+fn is_shipped_bundle_name(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.starts_with("hya-") && s.ends_with(".hyabundle"))
+}
 
-    let release_dir = install_layout::releases_dir(prefix).join(release_id);
+struct TempFilesCleanup(Vec<PathBuf>);
+
+impl Drop for TempFilesCleanup {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Validates and atomically activates `release_dir` at `new_target` (relative to `<prefix>/lib/hya`),
+/// flipping `previous`, `current`, `<prefix>/bin/*`, and reconciling `<prefix>/bundles/hya-*.hyabundle`.
+///
+/// Fallible ancillary work (validating entry-point conflicts and staging shipped bundle copies) is
+/// prepared before flipping `previous`/`current`. If any live update step fails, prior `current`,
+/// `previous`, `bin/*`, and shipped `bundles/hya-*.hyabundle` state is restored.
+fn activate_release_at(prefix: &Path, new_target: &Path, release_dir: &Path) -> Result<()> {
     let release_bin = release_dir.join("bin");
-    if let Ok(entries) = fs::read_dir(&release_bin) {
-        for ent in entries.flatten() {
+    let mut bin_names = Vec::new();
+    if release_bin.is_dir() {
+        for ent in fs::read_dir(&release_bin)
+            .with_context(|| format!("read release bin {}", release_bin.display()))?
+        {
+            let ent = ent?;
             if !ent.file_type()?.is_dir() {
-                let name = ent.file_name();
-                install_layout::atomic_symlink_swap(
-                    &prefix.join("bin").join(&name),
-                    &PathBuf::from("../lib/hya/current/bin").join(&name),
-                )?;
+                bin_names.push(ent.file_name());
             }
         }
     }
 
-    // Preserve legacy shipped `bundles/hya-*.hyabundle` synchronization without touching foreign bundles.
+    let prefix_bin = prefix.join("bin");
+    if !bin_names.is_empty() {
+        fs::create_dir_all(&prefix_bin)
+            .with_context(|| format!("create {}", prefix_bin.display()))?;
+        for name in &bin_names {
+            let dst = prefix_bin.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&dst)
+                && meta.file_type().is_dir()
+            {
+                let link_target = PathBuf::from("../lib/hya/current/bin").join(name);
+                bail!(
+                    "atomically replace symlink {} -> {}: Is a directory",
+                    dst.display(),
+                    link_target.display()
+                );
+            }
+        }
+    }
+
+    // Prepare shipped `bundles/hya-*.hyabundle` copies before flipping `previous`/`current`.
     let rel_bundles = release_dir.join("bundles");
     let live_bundles = prefix.join("bundles");
+    let mut shipped_sources: Vec<(OsString, PathBuf)> = Vec::new();
     if rel_bundles.is_dir() {
-        fs::create_dir_all(&live_bundles)?;
-        if let Ok(entries) = fs::read_dir(&live_bundles) {
-            for ent in entries.flatten() {
-                if ent
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("hya-") && s.ends_with(".hyabundle"))
-                {
-                    let _ = fs::remove_file(ent.path());
+        for ent in fs::read_dir(&rel_bundles)
+            .with_context(|| format!("read release bundles {}", rel_bundles.display()))?
+        {
+            let ent = ent?;
+            let name = ent.file_name();
+            if is_shipped_bundle_name(&name) && !ent.file_type()?.is_dir() {
+                shipped_sources.push((name, ent.path()));
+            }
+        }
+    }
+
+    if !shipped_sources.is_empty() {
+        fs::create_dir_all(&live_bundles)
+            .with_context(|| format!("create {}", live_bundles.display()))?;
+    }
+
+    let mut existing_shipped: Vec<OsString> = Vec::new();
+    if live_bundles.is_dir() {
+        for ent in fs::read_dir(&live_bundles)
+            .with_context(|| format!("read live bundles {}", live_bundles.display()))?
+        {
+            let ent = ent?;
+            let name = ent.file_name();
+            if is_shipped_bundle_name(&name) {
+                ensure!(
+                    !ent.file_type()?.is_dir(),
+                    "cannot replace shipped bundle directory {}",
+                    ent.path().display()
+                );
+                existing_shipped.push(name);
+            }
+        }
+    }
+
+    let pid = std::process::id();
+    let mut cleanup = TempFilesCleanup(Vec::new());
+    let mut staged_bundles: Vec<(OsString, PathBuf)> = Vec::with_capacity(shipped_sources.len());
+    for (idx, (name, src)) in shipped_sources.iter().enumerate() {
+        let tmp = live_bundles.join(format!(".hya-bundle-stage.{pid}.{idx}"));
+        let _ = fs::remove_file(&tmp);
+        fs::copy(src, &tmp).with_context(|| {
+            format!(
+                "stage shipped bundle {} -> {}",
+                src.display(),
+                tmp.display()
+            )
+        })?;
+        cleanup.0.push(tmp.clone());
+        staged_bundles.push((name.clone(), tmp));
+    }
+
+    let mut bundle_backups: Vec<(OsString, PathBuf)> = Vec::with_capacity(existing_shipped.len());
+    for (idx, name) in existing_shipped.iter().enumerate() {
+        let orig = live_bundles.join(name);
+        let bak = live_bundles.join(format!(".hya-bundle-bak.{pid}.{idx}"));
+        let _ = fs::remove_file(&bak);
+        if fs::hard_link(&orig, &bak).is_err() {
+            fs::copy(&orig, &bak).with_context(|| {
+                format!(
+                    "backup shipped bundle {} -> {}",
+                    orig.display(),
+                    bak.display()
+                )
+            })?;
+        }
+        cleanup.0.push(bak.clone());
+        bundle_backups.push((name.clone(), bak));
+    }
+
+    enum PriorBin {
+        Absent,
+        Symlink(PathBuf),
+        FileBackup(PathBuf),
+    }
+
+    let cur_link = install_layout::current_link(prefix);
+    let prev_link = install_layout::previous_link(prefix);
+    let old_cur_target = fs::read_link(&cur_link).ok();
+    let old_prev_target = fs::read_link(&prev_link).ok();
+
+    let mut applied_bins: Vec<(PathBuf, PriorBin)> = Vec::new();
+    let mut prev_modified = false;
+    let mut cur_modified = false;
+    let mut bundles_modified = false;
+
+    let res: Result<()> = (|| {
+        for (idx, name) in bin_names.iter().enumerate() {
+            let dst = prefix_bin.join(name);
+            let target = PathBuf::from("../lib/hya/current/bin").join(name);
+            let prior = match fs::symlink_metadata(&dst) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let existing_target = fs::read_link(&dst)
+                        .with_context(|| format!("read symlink {}", dst.display()))?;
+                    if existing_target == target {
+                        continue;
+                    }
+                    PriorBin::Symlink(existing_target)
+                }
+                Ok(meta) if meta.file_type().is_dir() => {
+                    bail!(
+                        "atomically replace symlink {} -> {}: Is a directory",
+                        dst.display(),
+                        target.display()
+                    );
+                }
+                Ok(_) => {
+                    let bak = prefix_bin.join(format!(".hya-bin-bak.{pid}.{idx}"));
+                    let _ = fs::remove_file(&bak);
+                    if fs::hard_link(&dst, &bak).is_err() {
+                        fs::copy(&dst, &bak).with_context(|| {
+                            format!("backup binary {} -> {}", dst.display(), bak.display())
+                        })?;
+                    }
+                    cleanup.0.push(bak.clone());
+                    PriorBin::FileBackup(bak)
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => PriorBin::Absent,
+                Err(e) => return Err(e).with_context(|| format!("stat {}", dst.display())),
+            };
+            install_layout::atomic_symlink_swap(&dst, &target)?;
+            applied_bins.push((dst, prior));
+        }
+
+        if let Some(ref old_target) = old_cur_target
+            && old_target != new_target
+        {
+            install_layout::atomic_symlink_swap(&prev_link, old_target)?;
+            prev_modified = true;
+        }
+        install_layout::atomic_symlink_swap(&cur_link, new_target)?;
+        cur_modified = true;
+
+        if !staged_bundles.is_empty() || !existing_shipped.is_empty() {
+            bundles_modified = true;
+            let new_names: BTreeSet<&OsStr> = staged_bundles
+                .iter()
+                .map(|(name, _)| name.as_os_str())
+                .collect();
+            for old_name in &existing_shipped {
+                if !new_names.contains(old_name.as_os_str()) {
+                    let old_path = live_bundles.join(old_name);
+                    match fs::remove_file(&old_path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("remove obsolete shipped bundle {}", old_path.display())
+                            });
+                        }
+                    }
+                }
+            }
+            for (name, tmp) in &staged_bundles {
+                let dst = live_bundles.join(name);
+                fs::rename(tmp, &dst).with_context(|| {
+                    format!(
+                        "install shipped bundle {} -> {}",
+                        tmp.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    })();
+
+    if res.is_err() {
+        if bundles_modified {
+            let old_names: BTreeSet<&OsStr> =
+                existing_shipped.iter().map(OsString::as_os_str).collect();
+            for (name, _) in &staged_bundles {
+                if !old_names.contains(name.as_os_str()) {
+                    let _ = fs::remove_file(live_bundles.join(name));
+                }
+            }
+            for (name, bak) in &bundle_backups {
+                let dst = live_bundles.join(name);
+                if fs::rename(bak, &dst).is_err() {
+                    let _ = fs::copy(bak, &dst);
                 }
             }
         }
-        for ent in fs::read_dir(&rel_bundles)? {
-            let ent = ent?;
-            if ent
-                .file_name()
-                .to_str()
-                .is_some_and(|s| s.starts_with("hya-") && s.ends_with(".hyabundle"))
-            {
-                fs::copy(ent.path(), live_bundles.join(ent.file_name()))?;
+        if cur_modified {
+            match &old_cur_target {
+                Some(old) => {
+                    let _ = install_layout::atomic_symlink_swap(&cur_link, old);
+                }
+                None => {
+                    let _ = fs::remove_file(&cur_link);
+                }
+            }
+        }
+        if prev_modified {
+            match &old_prev_target {
+                Some(old) => {
+                    let _ = install_layout::atomic_symlink_swap(&prev_link, old);
+                }
+                None => {
+                    let _ = fs::remove_file(&prev_link);
+                }
+            }
+        }
+        for (dst, prior) in applied_bins.into_iter().rev() {
+            match prior {
+                PriorBin::Absent => {
+                    let _ = fs::remove_file(&dst);
+                }
+                PriorBin::Symlink(old) => {
+                    let _ = install_layout::atomic_symlink_swap(&dst, &old);
+                }
+                PriorBin::FileBackup(bak) => {
+                    if fs::rename(&bak, &dst).is_err() {
+                        let _ = fs::copy(&bak, &dst);
+                    }
+                }
             }
         }
     }
-    Ok(())
+
+    drop(cleanup);
+    res
+}
+
+/// Flips `<prefix>/lib/hya/previous`, `<prefix>/lib/hya/current`, and `<prefix>/bin/*` symlinks
+/// atomically to activate `release_id`, and updates optional legacy archive bundles.
+fn activate_immutable_release(prefix: &Path, release_id: &str) -> Result<()> {
+    let new_target = PathBuf::from("releases").join(release_id);
+    let release_dir = install_layout::releases_dir(prefix).join(release_id);
+    activate_release_at(prefix, &new_target, &release_dir)
 }
 
 /// Rolls back `<prefix>/lib/hya/current` to `<prefix>/lib/hya/previous` using reverse Tier 2
@@ -2148,24 +2408,7 @@ async fn run_rollback(
         false,
         None,
     );
-    let old_cur_target = fs::read_link(&cur_link).ok();
-    install_layout::atomic_symlink_swap(&cur_link, &prev_target)?;
-    if let Some(old_cur) = old_cur_target
-        && old_cur != prev_target
-    {
-        install_layout::atomic_symlink_swap(&prev_link, &old_cur)?;
-    }
-    if let Ok(entries) = fs::read_dir(prev_dir.join("bin")) {
-        for ent in entries.flatten() {
-            if !ent.file_type()?.is_dir() {
-                let name = ent.file_name();
-                install_layout::atomic_symlink_swap(
-                    &prep.prefix.join("bin").join(&name),
-                    &PathBuf::from("../lib/hya/current/bin").join(&name),
-                )?;
-            }
-        }
-    }
+    activate_release_at(&prep.prefix, &prev_target, &prev_dir)?;
     let _ = fs::remove_file(&saved_rb_path);
     progress.emit(
         "complete",
@@ -2425,7 +2668,6 @@ async fn run_upgrade(
 
     // Phase 5: Non-destructively migrate any legacy flat prefix, then atomically flip `previous`,
     // `current`, and `bin/*` symlinks.
-    let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
     progress.emit(
         "activating",
         90,
@@ -2433,7 +2675,58 @@ async fn run_upgrade(
         false,
         None,
     );
-    activate_immutable_release(&prep.prefix, &staged.release_id)?;
+    let activate_res = (|| -> Result<()> {
+        let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
+        activate_immutable_release(&prep.prefix, &staged.release_id)?;
+        Ok(())
+    })();
+    if let Err(err) = activate_res {
+        if has_registry_rollback || !running.is_empty() {
+            progress.emit(
+                "rollback",
+                92,
+                "activation failed; rolling back daemons and bundle registry",
+                false,
+                None,
+            );
+            let mut rb_errs = Vec::new();
+            if has_registry_rollback {
+                let mut rb_cmd = Command::new(&new_exe);
+                if let Some(c) = crate::app::config::selected_config_path() {
+                    rb_cmd.arg("--config").arg(std::path::absolute(&c)?);
+                }
+                rb_cmd
+                    .args(["update-preflight", "--rollback"])
+                    .arg(&rb_path);
+                match rb_cmd.status().await {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
+                    Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
+                }
+            }
+            if !running.is_empty() {
+                if let Some(ref prev_bin) = old_exe {
+                    if let Err(e) = reverse_hot_rollback_servers(
+                        prev_bin,
+                        &running,
+                        args.allow_restart_in_session,
+                        args.json_progress,
+                    )
+                    .await
+                    {
+                        rb_errs.push(format!("{e:#}"));
+                    }
+                } else {
+                    rb_errs.push("previous binary unavailable for reverse rollback".to_owned());
+                }
+                thaw_running_daemons(&running).await;
+            }
+            if !rb_errs.is_empty() {
+                return Err(err.context(rb_errs.join("; ")));
+            }
+        }
+        return Err(err);
+    }
     staged.committed = true;
 
     // Persist the registry rollback snapshot for `hya update --rollback` (0600).
@@ -2927,6 +3220,84 @@ mod tests {
         assert_eq!(
             fs::read_link(install_layout::previous_link(&prefix)).unwrap(),
             Path::new("releases/0.64.0-aaaa1111")
+        );
+    }
+
+    #[test]
+    fn failed_activation_preserves_current_and_staged_drop_never_deletes_active_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().canonicalize().unwrap();
+        for (id, ver) in [("0.64.0-aaaa1111", "0.64.0"), ("0.65.0-bbbb2222", "0.65.0")] {
+            let rel = install_layout::releases_dir(&prefix).join(id);
+            fs::create_dir_all(rel.join("bin")).unwrap();
+            fs::create_dir_all(rel.join("bundles")).unwrap();
+            for bin in ["hya", "hya-migration"] {
+                fs::write(
+                    rel.join("bin").join(bin),
+                    format!("#!/bin/sh\necho {bin} {ver}\n"),
+                )
+                .unwrap();
+                fs::set_permissions(rel.join("bin").join(bin), fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            fs::write(rel.join("bundles/hya-shipped.hyabundle"), ver).unwrap();
+        }
+        activate_immutable_release(&prefix, "0.64.0-aaaa1111").unwrap();
+        fs::write(prefix.join("bundles/user-custom.hyabundle"), "keep").unwrap();
+
+        // Replace secondary entry point with a directory to force an activation error.
+        fs::remove_file(prefix.join("bin/hya-migration")).unwrap();
+        fs::create_dir(prefix.join("bin/hya-migration")).unwrap();
+
+        {
+            let staged = StagedImmutableRelease {
+                prefix: prefix.clone(),
+                release_id: "0.65.0-bbbb2222".to_owned(),
+                release_dir: install_layout::releases_dir(&prefix).join("0.65.0-bbbb2222"),
+                version: "0.65.0".to_owned(),
+                committed: false,
+            };
+            let err = activate_immutable_release(&prefix, &staged.release_id).unwrap_err();
+            assert!(err.to_string().contains("Is a directory"), "{err:#}");
+            // Drop `staged` while uncommitted: must cleanly delete 0.65.0 without touching 0.64.0.
+        }
+
+        assert_eq!(
+            fs::read_link(install_layout::current_link(&prefix)).unwrap(),
+            Path::new("releases/0.64.0-aaaa1111")
+        );
+        assert!(!install_layout::previous_link(&prefix).exists());
+        assert!(prefix.join("bin/hya").is_file());
+        let out = StdCommand::new(prefix.join("bin/hya")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hya 0.64.0");
+        assert_eq!(
+            fs::read_to_string(prefix.join("bundles/hya-shipped.hyabundle")).unwrap(),
+            "0.64.0"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("bundles/user-custom.hyabundle")).unwrap(),
+            "keep"
+        );
+        assert!(
+            !install_layout::releases_dir(&prefix)
+                .join("0.65.0-bbbb2222")
+                .exists()
+        );
+
+        // Belt-and-suspenders: even if a StagedImmutableRelease with committed=false is dropped
+        // while `current` or `previous` targets its directory, Drop must NEVER delete it.
+        let active_dir = install_layout::releases_dir(&prefix).join("0.64.0-aaaa1111");
+        drop(StagedImmutableRelease {
+            prefix: prefix.clone(),
+            release_id: "0.64.0-aaaa1111".to_owned(),
+            release_dir: active_dir.clone(),
+            version: "0.64.0".to_owned(),
+            committed: false,
+        });
+        assert!(
+            active_dir.is_dir(),
+            "StagedImmutableRelease::drop must never delete an active release"
         );
     }
 }

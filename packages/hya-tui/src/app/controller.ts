@@ -536,9 +536,14 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (overlay) overlayDirty = true
     if (!flushTimer) flushTimer = setTimeout(flushNow, 40)
   }
+  const applyUpdateProgress = (p: NonNullable<StreamEvent["updateProgress"]>) => {
+    store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
+    store.set("updateProgress", p.done ? undefined : p)
+    status(formatUpdateProgress(p))
+  }
   function applyEvent(ev: StreamEvent) {
     if (ev.serverGenerationAvailable) { backend.onServerGenerationAvailable(ev.serverGenerationAvailable); return }
-    if (ev.updateProgress) { const p = ev.updateProgress; store.set("updateProgress", p.done ? undefined : p); status(formatUpdateProgress(p)); return }
+    if (ev.updateProgress) { applyUpdateProgress(ev.updateProgress); return }
     if (ev.sessionGenerationChanged) { applyGenerationChange(ev); return }
     if (ev.catalogUpdated) { if (ev.catalogUpdated.generation) store.set("serverGeneration", ev.catalogUpdated.generation); catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
     const eff = store.applyEvent(ev, { deferCursor: true })
@@ -586,7 +591,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (frame.resync) return (async () => { grantsChanged(); await Promise.allSettled([refreshSessionList(), refreshInteractions(), refreshSession()]) })()
     const ev = frame.event; if (!ev) return
     if (ev.serverGenerationAvailable) { backend.onServerGenerationAvailable(ev.serverGenerationAvailable); return }
-    if (ev.updateProgress) { const p = ev.updateProgress; store.set("updateProgress", p.done ? undefined : p); status(formatUpdateProgress(p)); return }
+    if (ev.updateProgress) { applyUpdateProgress(ev.updateProgress); return }
     if (ev.sessionGenerationChanged) { applyGenerationChange(ev); return }
     if (ev.catalogUpdated) { if (ev.catalogUpdated.generation) store.set("serverGeneration", ev.catalogUpdated.generation); catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged?.grant) { grantsChanged(ev.sessionGrantChanged.grant.session); return }
     const sid = ev.session

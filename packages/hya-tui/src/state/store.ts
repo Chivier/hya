@@ -790,7 +790,7 @@ const initialState = () => ({
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
-  serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", tuiWebBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined, updateProgress: undefined as UpdateProgress | undefined,
+  serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", tuiWebBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined, updateProgress: undefined as UpdateProgress | undefined, updateProgressSeq: 0,
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,

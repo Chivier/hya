@@ -1660,6 +1660,7 @@ impl BundleRegistry {
     /// Commits planned bundle replacements (ABI v3 native replacements and optional official
     /// profile/bundle co-upgrades) in a single short `BEGIN IMMEDIATE` transaction with CAS on
     /// `exp_gen`. Returns a serializable rollback snapshot for `update-preflight --rollback`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn commit_update_replacements(
         &self,
         exp_gen: u64,
@@ -1668,6 +1669,39 @@ impl BundleRegistry {
         allow_non_native: bool,
         defer_archive_gc: bool,
     ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
+        match self
+            .commit_update_replacements_with_hook(
+                exp_gen,
+                resv,
+                reps,
+                allow_non_native,
+                defer_archive_gc,
+                |_| Ok::<(), std::convert::Infallible>(()),
+                || {},
+            )
+            .await?
+        {
+            Ok(rb) => Ok(rb),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Variant of [`Self::commit_update_replacements`] that runs `before_commit` with the
+    /// complete [`UpdateRegistryRollback`] snapshot while the `BEGIN IMMEDIATE` SQLite
+    /// transaction is still open. If `before_commit` returns `Err(e)`, the transaction is rolled
+    /// back without advancing generation and `Ok(Err(e))` is returned. If `tx.commit()` fails
+    /// after `before_commit` succeeded, `on_commit_failed` is invoked before returning the error.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_update_replacements_with_hook<E>(
+        &self,
+        exp_gen: u64,
+        resv: &[&str],
+        reps: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
+        allow_non_native: bool,
+        defer_archive_gc: bool,
+        before_commit: impl FnOnce(&UpdateRegistryRollback) -> Result<(), E>,
+        on_commit_failed: impl FnOnce(),
+    ) -> Result<Result<UpdateRegistryRollback, E>, BundleRegistryError> {
         use base64::Engine as _;
 
         let _archive_lock = self.lock_archives(false).await?;
@@ -1783,17 +1817,25 @@ impl BundleRegistry {
             write_registry_record(&mut tx, record, &inc).await?;
         }
         let committed_generation = advance_generation(&mut tx, snap.generation).await?;
-        tx.commit().await?;
+        let rollback = UpdateRegistryRollback {
+            committed_generation,
+            previous,
+            inserted_ids,
+        };
+        if let Err(err) = before_commit(&rollback) {
+            let _ = tx.rollback().await;
+            return Ok(Err(err));
+        }
+        if let Err(err) = tx.commit().await {
+            on_commit_failed();
+            return Err(err.into());
+        }
         checkpoint_wal_truncate(&self.pool).await;
         drop(_archive_lock);
         if !defer_archive_gc {
             self.reclaim_after_commit().await;
         }
-        Ok(UpdateRegistryRollback {
-            committed_generation,
-            previous,
-            inserted_ids,
-        })
+        Ok(Ok(rollback))
     }
 
     /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction.

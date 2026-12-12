@@ -1467,3 +1467,294 @@ async fn live_prebuilt_hot_update_retains_lease_and_rolls_back_zero_downtime() {
         "rolled-back daemon must hold LOCK_SH lease on releases/<v1>"
     );
 }
+
+#[test]
+fn rollback_reconciles_shipped_bundles_and_directory_conflict_leaves_active_release_intact() {
+    let env = UpdateEnv::new();
+    let target = hya_backend::version::TARGET;
+
+    // Build mock 9.9.1 and 9.9.2 releases with secondary `bin/hya-migration` and differing shipped bundles.
+    for (version, extra_bundle) in [("9.9.1", None), ("9.9.2", Some("hya-only-992.hyabundle"))] {
+        let name = format!("hya-{version}-{target}");
+        let package = env.releases.join(&name);
+        executable(
+            &package.join("bin/hya"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nupdate-preflight) exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) exit 0;;\nesac\n"
+            ),
+        );
+        executable(
+            &package.join("bin/hya-migration"),
+            &format!("#!/bin/sh\necho 'hya-migration {version}'\n"),
+        );
+        executable(
+            &package.join("lib/hya/bin/bun"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+        );
+        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+        write(
+            &opentui_dir.join("package.json"),
+            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+        );
+        write(&package.join("lib/hya/bun-adapter/build"), version);
+        write(
+            &package.join("lib/hya/tui/frontend-version.ts"),
+            format!("export const frontendVersion = \"{version}\"\n"),
+        );
+        write(&package.join("lib/hya/tui-web/build"), version);
+        write(
+            &package.join("bundles/hya-coding-extras.hyabundle"),
+            version,
+        );
+        if let Some(extra) = extra_bundle {
+            write(&package.join("bundles").join(extra), version);
+        }
+
+        let dir = env.releases.join(format!("download/v{version}"));
+        fs::create_dir_all(&dir).unwrap();
+        let filename = format!("{name}.tar.gz");
+        let archive = dir.join(&filename);
+        succeeded(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(&archive)
+                .arg(&name)
+                .current_dir(&env.releases)
+                .output()
+                .unwrap(),
+        );
+        write(
+            &dir.join("SHA256SUMS"),
+            format!(
+                "{}  {filename}\n",
+                digest_bytes(&fs::read(&archive).unwrap())
+            ),
+        );
+    }
+
+    // 1. Install 9.9.1 and drop an unrelated user bundle into `<prefix>/bundles/`.
+    succeeded(
+        env.hya(Path::new(&hya_bin()))
+            .args(["update", "--version", "9.9.1", "--no-bundles", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap(),
+    );
+    write(&env.prefix.join("bundles/my-own.hyabundle"), "user-owned");
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bundles/hya-coding-extras.hyabundle")).unwrap(),
+        "9.9.1"
+    );
+
+    // 2. Upgrade 9.9.1 -> 9.9.2.
+    succeeded(
+        env.hya(Path::new(&hya_bin()))
+            .args(["update", "--version", "9.9.2", "--no-bundles", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bundles/hya-coding-extras.hyabundle")).unwrap(),
+        "9.9.2"
+    );
+    assert!(env.prefix.join("bundles/hya-only-992.hyabundle").is_file());
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bundles/my-own.hyabundle")).unwrap(),
+        "user-owned"
+    );
+
+    // 3. Finding #3 regression: `hya update --rollback` restores 9.9.1 shipped bundles,
+    // removes newer 9.9.2-only shipped bundles, and preserves unrelated user bundles.
+    succeeded(
+        env.hya(Path::new(&hya_bin()))
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap(),
+    );
+    let ver_after_rb = Command::new(env.prefix.join("bin/hya"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    succeeded(ver_after_rb.clone());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_after_rb.stdout).trim(),
+        "hya 9.9.1"
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bundles/hya-coding-extras.hyabundle")).unwrap(),
+        "9.9.1",
+        "rollback must restore previous release's shipped bundle"
+    );
+    assert!(
+        !env.prefix.join("bundles/hya-only-992.hyabundle").exists(),
+        "rollback must remove newer shipped bundles absent from rollback target"
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bundles/my-own.hyabundle")).unwrap(),
+        "user-owned",
+        "rollback must preserve unrelated user bundles"
+    );
+
+    // 4. Finding #1 regression: directory conflict on secondary `bin/hya-migration` fails
+    // activation cleanly while leaving `current` and `bin/hya` working on 9.9.1!
+    let cur_before = fs::read_link(env.prefix.join("lib/hya/current")).unwrap();
+    let prev_before = fs::read_link(env.prefix.join("lib/hya/previous")).unwrap();
+    fs::remove_file(env.prefix.join("bin/hya-migration")).unwrap();
+    fs::create_dir(env.prefix.join("bin/hya-migration")).unwrap();
+
+    let conflict_out = env
+        .hya(Path::new(&hya_bin()))
+        .args(["update", "--version", "9.9.2", "--no-bundles", "--prefix"])
+        .arg(&env.prefix)
+        .output()
+        .unwrap();
+    assert!(
+        !conflict_out.status.success(),
+        "expected activation failure on bin/hya-migration directory conflict"
+    );
+    assert_eq!(
+        fs::read_link(env.prefix.join("lib/hya/current")).unwrap(),
+        cur_before,
+        "failed activation must leave current pointing to 9.9.1"
+    );
+    assert_eq!(
+        fs::read_link(env.prefix.join("lib/hya/previous")).unwrap(),
+        prev_before,
+        "failed activation must leave previous unchanged"
+    );
+    let ver_after_fail = Command::new(env.prefix.join("bin/hya"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    succeeded(ver_after_fail.clone());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_after_fail.stdout).trim(),
+        "hya 9.9.1",
+        "bin/hya must remain executable on 9.9.1 after failed activation"
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bundles/hya-coding-extras.hyabundle")).unwrap(),
+        "9.9.1",
+        "failed activation must not overwrite shipped bundles"
+    );
+}
+
+#[test]
+fn preflight_commit_aborts_registry_transaction_when_rollback_snapshot_write_fails() {
+    let env = UpdateEnv::new();
+    let work = env.root.join("finding2-work");
+    let sample_dir = work.join("sample");
+    fs::create_dir_all(&sample_dir).unwrap();
+
+    let hya_cli = || {
+        let mut cmd = Command::new(hya_bin());
+        cmd.current_dir(&work)
+            .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env_remove("HYA_HOME")
+            .env("XDG_CONFIG_HOME", env.root.join("config"))
+            .env("XDG_DATA_HOME", env.root.join("data"))
+            .env("XDG_STATE_HOME", env.root.join("state"))
+            .env("XDG_CACHE_HOME", env.root.join("cache"));
+        cmd
+    };
+
+    // Pack v1.0.0 and v2.0.0 of `test/sample`.
+    for v in [1u32, 2u32] {
+        write(
+            &sample_dir.join("bundle.yaml"),
+            format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: test/sample, publisher: test, version: {v}.0.0 }}\n"
+            ),
+        );
+        succeeded(
+            hya_cli()
+                .args(["bundle", "pack"])
+                .arg(&sample_dir)
+                .arg(work.join(format!("{v}.hyabundle")))
+                .output()
+                .unwrap(),
+        );
+    }
+
+    // Install 1.0.0 (registry generation becomes 1).
+    succeeded(
+        hya_cli()
+            .args(["bundle", "install"])
+            .arg(work.join("1.hyabundle"))
+            .arg("-y")
+            .output()
+            .unwrap(),
+    );
+
+    let plan_path = work.join("plan.json");
+    write(
+        &plan_path,
+        serde_json::to_string(&json!({
+            "expected_generation": 1,
+            "bundles_mode": "all",
+            "entries": [{
+                "bundle_id": "test/sample",
+                "version": "2.0.0",
+                "archive_path": work.join("2.hyabundle"),
+                "native_abi_required": false
+            }]
+        }))
+        .unwrap(),
+    );
+
+    // Point `--rollback-out` at an existing directory to force a snapshot write failure.
+    let fail_out = hya_cli()
+        .args(["update-preflight", "--commit"])
+        .arg(&plan_path)
+        .args(["--rollback-out"])
+        .arg(&sample_dir)
+        .arg("--defer-archive-gc")
+        .output()
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "commit must fail when --rollback-out cannot be written"
+    );
+
+    // Registry must remain untouched on v1.0.0 with generation 1.
+    let list_after_fail = hya_cli().args(["bundle", "list"]).output().unwrap();
+    succeeded(list_after_fail.clone());
+    let list_txt = String::from_utf8_lossy(&list_after_fail.stdout);
+    assert!(
+        list_txt.contains("test/sample") && list_txt.contains("1.0.0"),
+        "expected test/sample 1.0.0 after aborted commit, got:\n{list_txt}"
+    );
+    assert!(
+        !list_txt.contains("2.0.0"),
+        "aborted commit must not leave 2.0.0 in registry:\n{list_txt}"
+    );
+
+    // Immediate retry with the exact same plan (expected_generation=1) and a valid rollback path MUST succeed.
+    let retry_rb = work.join("retry.json");
+    succeeded(
+        hya_cli()
+            .args(["update-preflight", "--commit"])
+            .arg(&plan_path)
+            .args(["--rollback-out"])
+            .arg(&retry_rb)
+            .arg("--defer-archive-gc")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        retry_rb.is_file(),
+        "retry commit must write rollback snapshot"
+    );
+
+    let list_after_retry = hya_cli().args(["bundle", "list"]).output().unwrap();
+    succeeded(list_after_retry.clone());
+    let list_retry_txt = String::from_utf8_lossy(&list_after_retry.stdout);
+    assert!(
+        list_retry_txt.contains("test/sample") && list_retry_txt.contains("2.0.0"),
+        "expected test/sample 2.0.0 after retry commit, got:\n{list_retry_txt}"
+    );
+}

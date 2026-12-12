@@ -381,19 +381,25 @@ async function runUpdate({ store, client }: CommandContext, { args }: CommandInv
     return
   }
   if (parsed.action === "apply") {
+    const progressSeq = store.state.updateProgressSeq
     const res = await client.applyUpdate({ ...(parsed.version ? { version: parsed.version } : {}), ...(parsed.bundlesMode ? { bundlesMode: parsed.bundlesMode } : {}), ...(parsed.force ? { force: true } : {}) })
     if (res.started) {
-      store.set("updateProgress", { phase: "starting", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting update" })
-      store.set("status", res.message || `Update started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
+      if (store.state.updateProgressSeq === progressSeq) {
+        store.set("updateProgress", { phase: "starting", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting update" })
+        store.set("status", res.message || `Update started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
+      }
     } else {
       store.set("status", res.message || `No update started${res.targetVersion ? ` (${res.targetVersion})` : ""}`)
     }
     return
   }
+  const progressSeq = store.state.updateProgressSeq
   const res = await client.rollbackUpdate({ ...(parsed.force ? { force: true } : {}) })
   if (res.started) {
-    store.set("updateProgress", { phase: "rolling_back", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting rollback" })
-    store.set("status", res.message || `Rollback started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
+    if (store.state.updateProgressSeq === progressSeq) {
+      store.set("updateProgress", { phase: "rolling_back", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting rollback" })
+      store.set("status", res.message || `Rollback started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
+    }
   } else {
     store.set("status", res.message || "Rollback not available")
   }

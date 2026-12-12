@@ -10,7 +10,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -865,7 +865,22 @@ pub(crate) struct DrainingPeerHandle {
     pub(crate) instance_id: String,
     pub(crate) drain_url: String,
     tx: mpsc::UnboundedSender<PeerCommand>,
+    cleanly_drained: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<Option<UnixStream>>>>,
+}
+
+fn clean_drain_fallback(req: &NewToOldReq) -> NewToOldResp {
+    match req {
+        NewToOldReq::CancelSession { .. } => NewToOldResp::Bool(false),
+        NewToOldReq::UnpinAndReloadSession { session, .. } => {
+            NewToOldResp::ReloadUnpin(ReloadUnpinResult {
+                unpinned: true,
+                busy: false,
+                unpinned_sessions: vec![*session],
+            })
+        }
+        NewToOldReq::Ping => NewToOldResp::Unit,
+    }
 }
 
 enum PeerCommand {
@@ -886,12 +901,19 @@ impl std::fmt::Debug for DrainingPeerHandle {
 
 impl DrainingPeerHandle {
     async fn call(&self, req: NewToOldReq) -> Result<NewToOldResp> {
+        let fallback = clean_drain_fallback(&req);
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(PeerCommand::Call(req, tx))
-            .map_err(|_| anyhow!("draining peer {} disconnected", self.instance_id))?;
-        rx.await
-            .map_err(|_| anyhow!("draining peer {} closed before answering", self.instance_id))
+        if self.tx.send(PeerCommand::Call(req, tx)).is_err() {
+            if self.cleanly_drained.load(Ordering::Acquire) {
+                return Ok(fallback);
+            }
+            bail!("draining peer {} disconnected", self.instance_id);
+        }
+        match rx.await {
+            Ok(resp) => Ok(resp),
+            Err(_) if self.cleanly_drained.load(Ordering::Acquire) => Ok(fallback),
+            Err(_) => bail!("draining peer {} closed before answering", self.instance_id),
+        }
     }
 
     pub(crate) async fn cancel_session(&self, session: SessionId) -> Result<bool> {
@@ -1195,6 +1217,7 @@ impl DrainingPeers {
             instance_id: instance_id.clone(),
             drain_url,
             tx,
+            cleanly_drained: AtomicBool::new(false),
             task: Mutex::new(None),
         });
         self.register_peer(Arc::clone(&handle), &initial_sessions, &initial_ptys);
@@ -1204,7 +1227,8 @@ impl DrainingPeers {
         // dispatches and writes inline, and keep reading until prior control RPCs
         // have replied (they may themselves require delegated writes).
         let task = tokio::spawn(async move {
-            let mut pending = HashMap::new();
+            let mut pending: HashMap<u64, (NewToOldReq, oneshot::Sender<NewToOldResp>)> =
+                HashMap::new();
             let mut next_id = 1;
             let mut suspending = false;
             let mut clean_complete = false;
@@ -1219,7 +1243,7 @@ impl DrainingPeers {
                         Some(PeerCommand::Call(req, reply)) => {
                             let id = next_id;
                             next_id += 1;
-                            pending.insert(id, reply);
+                            pending.insert(id, (req.clone(), reply));
                             if write_frame(&mut writer, &DrainFrame::NewReq { id, req }).await.is_err() { break; }
                             continue;
                         }
@@ -1237,6 +1261,9 @@ impl DrainingPeers {
                 match frame {
                     DrainFrame::OldReq { id, req } => {
                         clean_complete = matches!(req, OldToNewReq::DrainComplete);
+                        if clean_complete {
+                            peer.cleanly_drained.store(true, Ordering::Release);
+                        }
                         let resp = if clean_complete {
                             OldToNewResp::Unit
                         } else {
@@ -1252,12 +1279,24 @@ impl DrainingPeers {
                         }
                     }
                     DrainFrame::NewResp { id, resp } => {
-                        if let Some(waiter) = pending.remove(&id) {
+                        if let Some((_, waiter)) = pending.remove(&id) {
                             let _ = waiter.send(resp);
                         }
                     }
                     DrainFrame::OldResp { .. } | DrainFrame::NewReq { .. } => {
                         tracing::warn!(instance = %instance_id, "unexpected drain frame direction on server");
+                    }
+                }
+            }
+            if clean_complete {
+                peer.cleanly_drained.store(true, Ordering::Release);
+                for (_, (req, waiter)) in pending.drain() {
+                    let _ = waiter.send(clean_drain_fallback(&req));
+                }
+                rx.close();
+                while let Ok(cmd) = rx.try_recv() {
+                    if let PeerCommand::Call(req, waiter) = cmd {
+                        let _ = waiter.send(clean_drain_fallback(&req));
                     }
                 }
             }
@@ -1505,8 +1544,21 @@ pub(crate) struct DrainClient {
     pending_old_reqs: Mutex<HashMap<u64, oneshot::Sender<OldToNewResp>>>,
     pins: Mutex<DrainPinState>,
     drained: Notify,
+    in_flight_new_reqs: AtomicUsize,
     completed: AtomicBool,
     disconnected: AtomicBool,
+}
+
+struct InFlightControlRpcGuard(Arc<DrainClient>);
+
+impl Drop for InFlightControlRpcGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight_new_reqs.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.0.completed.load(Ordering::SeqCst)
+        {
+            self.0.drained.notify_waiters();
+        }
+    }
 }
 
 impl DrainClient {
@@ -1529,6 +1581,7 @@ impl DrainClient {
                 ptys: initial_ptys,
             }),
             drained: Notify::new(),
+            in_flight_new_reqs: AtomicUsize::new(0),
             disconnected: AtomicBool::new(false),
             completed: AtomicBool::new(already_empty),
         });
@@ -1567,6 +1620,8 @@ impl DrainClient {
                         }
                     }
                     DrainFrame::NewReq { id, req } => {
+                        c.in_flight_new_reqs.fetch_add(1, Ordering::SeqCst);
+                        let guard = InFlightControlRpcGuard(Arc::clone(&c));
                         let h = Arc::clone(&handler);
                         let tx_resp = c.tx.clone();
                         tokio::spawn(async move {
@@ -1583,6 +1638,7 @@ impl DrainClient {
                                 NewToOldReq::Ping => NewToOldResp::Unit,
                             };
                             let _ = tx_resp.send(DrainFrame::NewResp { id, resp });
+                            drop(guard);
                         });
                     }
                     DrainFrame::OldReq { .. } | DrainFrame::NewResp { .. } => {
@@ -1666,7 +1722,7 @@ impl DrainClient {
             .await;
         let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
         if pins.sessions.is_empty() && pins.ptys.is_empty() {
-            self.completed.store(true, Ordering::Release);
+            self.completed.store(true, Ordering::SeqCst);
             self.drained.notify_waiters();
         }
     }
@@ -1680,7 +1736,7 @@ impl DrainClient {
         let _ = self.call_old_to_new(OldToNewReq::UnpinPty { pty_id }).await;
         let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
         if pins.sessions.is_empty() && pins.ptys.is_empty() {
-            self.completed.store(true, Ordering::Release);
+            self.completed.store(true, Ordering::SeqCst);
             self.drained.notify_waiters();
         }
     }
@@ -1716,7 +1772,8 @@ impl DrainClient {
             .collect()
     }
 
-    /// Wait until all pinned sessions and PTYs have unpinned, then send `DrainComplete`.
+    /// Wait until all pinned sessions and PTYs have unpinned and any in-flight
+    /// successor control RPC replies have been queued, then send `DrainComplete`.
     pub(crate) async fn wait_until_drained(&self) {
         loop {
             let notified = self.drained.notified();
@@ -1725,7 +1782,9 @@ impl DrainClient {
             if self.disconnected.load(Ordering::Acquire) {
                 return;
             }
-            if self.completed.load(Ordering::Acquire) {
+            if self.completed.load(Ordering::SeqCst)
+                && self.in_flight_new_reqs.load(Ordering::SeqCst) == 0
+            {
                 break;
             }
             notified.await;
@@ -2349,5 +2408,99 @@ mod tests {
                 ttl_secs: DEFAULT_UPDATE_FREEZE_TTL_SECS
             }
         ));
+    }
+
+    struct UnpinningCancelHandler {
+        client: std::sync::OnceLock<Arc<DrainClient>>,
+    }
+
+    impl DrainControlHandler for UnpinningCancelHandler {
+        fn cancel_session(&self, session: SessionId) -> BoxFuture<'_, bool> {
+            Box::pin(async move {
+                if let Some(c) = self.client.get() {
+                    c.unpin_sessions(vec![session]).await;
+                }
+                // Deliberately yield/sleep AFTER unpinning the last session so `wait_until_drained`
+                // would race ahead and send `DrainComplete` if in-flight control RPCs weren't gated.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                true
+            })
+        }
+
+        fn unpin_and_reload_session(
+            &self,
+            session: SessionId,
+            _force_cancel: bool,
+        ) -> BoxFuture<'_, ReloadUnpinResult> {
+            Box::pin(async move {
+                if let Some(c) = self.client.get() {
+                    c.unpin_sessions(vec![session]).await;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                ReloadUnpinResult {
+                    unpinned: true,
+                    busy: false,
+                    unpinned_sessions: vec![session],
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_client_flushes_in_flight_cancel_before_drain_complete_and_clean_drain_falls_back()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drain-race.db");
+        let store = SessionStore::connect_runtime(db.to_str().unwrap())
+            .await
+            .unwrap();
+        let publisher: EnvelopePublisher = Arc::new(|_| {});
+
+        // Case 1: cancel_session unpins the last pinned session and pauses before returning.
+        // Predecessor MUST flush NewToOldResp(Bool(true)) BEFORE sending DrainComplete.
+        let sid = SessionId::new();
+        let (s_new, s_old) = UnixStream::pair().unwrap();
+        let peers = Arc::new(DrainingPeers::new());
+        let handle = peers.attach_peer(
+            s_new,
+            "inst-race-1".into(),
+            "http://127.0.0.1:45556".into(),
+            vec![sid],
+            Vec::new(),
+            store.clone(),
+            Arc::clone(&publisher),
+        );
+        let handler = Arc::new(UnpinningCancelHandler {
+            client: std::sync::OnceLock::new(),
+        });
+        let drain_client = DrainClient::start(
+            s_old,
+            HashSet::from([sid]),
+            HashSet::new(),
+            Arc::clone(&handler) as Arc<dyn DrainControlHandler>,
+        );
+        let _ = handler.client.set(Arc::clone(&drain_client));
+
+        let drain_task = {
+            let c = Arc::clone(&drain_client);
+            tokio::spawn(async move { c.wait_until_drained().await })
+        };
+
+        let cancelled = handle.cancel_session(sid).await.unwrap();
+        assert!(
+            cancelled,
+            "in-flight CancelSession must receive true before DrainComplete"
+        );
+        tokio::time::timeout(Duration::from_secs(2), drain_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Case 2: Once a peer has cleanly drained, a racing late cancel/reload call on the handle
+        // resolves cleanly (Ok(false) / Ok(unpinned=true)) instead of returning an unavailable error.
+        let late_cancel = handle.cancel_session(sid).await.unwrap();
+        assert!(!late_cancel);
+        let late_reload = handle.unpin_and_reload_session(sid, false).await.unwrap();
+        assert!(late_reload.unpinned && !late_reload.busy);
     }
 }

@@ -485,4 +485,64 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     await app.submit("/reload")
     expect(reloadTuiCalls).toEqual([{ reason: "update", server: "http://127.0.0.1:9999" }])
   })
+
+  test("delayed POST /v2/system/update:apply and :rollback responses do not overwrite earlier SSE UpdateProgress frames", async () => {
+    let applyDone!: () => void
+    const applyGate = new Promise<void>((r) => (applyDone = r))
+    let rollbackDone!: () => void
+    const rollbackGate = new Promise<void>((r) => (rollbackDone = r))
+
+    app = await renderApp({
+      preset: "statusline",
+      seed: {
+        version: "0.64.0",
+        generation: "1",
+        instanceId: "inst-1",
+        sessions: [{
+          id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work",
+          kind: "SESSION_KIND_PROJECT", runtimeGeneration: "1", latestGeneration: "1",
+        }],
+        onRequest: async (method, path, _body, backend) => {
+          if (method === "POST" && path === "/v2/system/update:apply") {
+            backend.emitGlobal({
+              updateProgress: { phase: "error", done: true, error: "offline" },
+            })
+            await applyGate
+            return jsonResponse({ started: true, targetVersion: "0.65.0", message: "Update started → hya 0.65.0" })
+          }
+          if (method === "POST" && path === "/v2/system/update:rollback") {
+            backend.emitGlobal({
+              updateProgress: { phase: "done", percent: 100, version: "0.63.1", detail: "rolled back", done: true },
+            })
+            await rollbackGate
+            return jsonResponse({ started: true, targetVersion: "0.63.1", message: "Rollback started → hya 0.63.1" })
+          }
+          return undefined
+        },
+      },
+      startup: { continue: false, session: "hysec_1" },
+    })
+
+    // Finding #4 PoC: terminal SSE error arrives before HTTP POST /v2/system/update:apply resolves.
+    const applyPromise = app.submit("/update apply --version 0.65.0")
+    await app.waitFor(() => app!.store.state.status === "Update failed: offline", "terminal SSE error applied before POST resolves")
+    expect(app.store.state.updateProgress).toBeUndefined()
+    applyDone()
+    await applyPromise
+    await Bun.sleep(40)
+    expect(app.store.state.status).toBe("Update failed: offline")
+    expect(app.store.state.updateProgress).toBeUndefined()
+    expect(app.frame()).not.toContain("Updating hya (0.65.0) · starting")
+
+    // Same ordering guarantee for /update rollback.
+    const rollbackPromise = app.submit("/update rollback")
+    await app.waitFor(() => app!.store.state.status === "Update complete (0.63.1) · rolled back", "terminal SSE rollback done applied before POST resolves")
+    expect(app.store.state.updateProgress).toBeUndefined()
+    rollbackDone()
+    await rollbackPromise
+    await Bun.sleep(40)
+    expect(app.store.state.status).toBe("Update complete (0.63.1) · rolled back")
+    expect(app.store.state.updateProgress).toBeUndefined()
+    expect(app.frame()).not.toContain("rolling_back")
+  })
 })
