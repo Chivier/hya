@@ -826,6 +826,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/server:reload": {
+      "post": {
+        "operationId": "Process.ReloadServer",
+        "summary": "Trigger an online server hot-reload: Tier 1 (`binary = false`) reloads",
+        "tags": [
+          "Process"
+        ],
+        "x-grpc-method": "hya.v2.Process.ReloadServer",
+        "x-server-streaming": false
+      }
+    },
     "/v2/sessions": {
       "post": {
         "operationId": "Session.CreateSession",
@@ -1012,6 +1023,17 @@
           "Session"
         ],
         "x-grpc-method": "hya.v2.Session.RefreshSessionContext",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/sessions/{session}/reload": {
+      "post": {
+        "operationId": "Session.ReloadSession",
+        "summary": "Explicitly rebind this session tree from its pinned generation to the",
+        "tags": [
+          "Session"
+        ],
+        "x-grpc-method": "hya.v2.Session.ReloadSession",
         "x-server-streaming": false
       }
     },
@@ -1596,6 +1618,9 @@
           },
           "page": {
             "$ref": "#/components/schemas/PageRequest"
+          },
+          "session": {
+            "type": "string"
           }
         }
       },
@@ -1933,6 +1958,9 @@
         "description": "",
         "properties": {
           "directory": {
+            "type": "string"
+          },
+          "session": {
             "type": "string"
           }
         }
@@ -2383,6 +2411,9 @@
           },
           "page": {
             "$ref": "#/components/schemas/PageRequest"
+          },
+          "session": {
+            "type": "string"
           }
         }
       },
@@ -2467,6 +2498,9 @@
         "properties": {
           "directory": {
             "type": "string"
+          },
+          "session": {
+            "type": "string"
           }
         }
       },
@@ -2537,6 +2571,10 @@
             "items": {
               "$ref": "#/components/schemas/TuiExtensionDescriptor"
             }
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -2774,6 +2812,12 @@
           },
           "session_cost_changed": {
             "$ref": "#/components/schemas/SessionCostChanged"
+          },
+          "server_generation_available": {
+            "$ref": "#/components/schemas/ServerGenerationAvailable"
+          },
+          "session_generation_changed": {
+            "$ref": "#/components/schemas/SessionGenerationChanged"
           }
         }
       },
@@ -2810,6 +2854,54 @@
         "properties": {
           "project_id": {
             "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "bundles_changed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ServerGenerationAvailable": {
+        "type": "object",
+        "description": "A newer Tier 2 server binary generation (or TUI build) is live.",
+        "properties": {
+          "instance_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "drain_url": {
+            "type": "string"
+          },
+          "tui_build_id": {
+            "type": "string"
+          },
+          "current_process_draining": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SessionGenerationChanged": {
+        "type": "object",
+        "description": "A session's pinned generation or reload-pending state changed.",
+        "properties": {
+          "runtime_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "latest_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reload_pending": {
+            "type": "boolean"
           }
         }
       },
@@ -4204,6 +4296,16 @@
           },
           "version": {
             "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "draining": {
+            "type": "boolean"
           }
         }
       },
@@ -4231,6 +4333,25 @@
             "format": "int64"
           },
           "version": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "draining": {
+            "type": "boolean"
+          },
+          "drain_url": {
+            "type": "string"
+          },
+          "replacement_url": {
+            "type": "string"
+          },
+          "tui_build_id": {
             "type": "string"
           }
         }
@@ -4500,6 +4621,53 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/BundleSummary"
+            }
+          },
+          "catalog_generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ReloadServerRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "binary": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ReloadServerResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "handoff_started": {
+            "type": "boolean"
+          },
+          "next_url": {
+            "type": "string"
+          },
+          "tui_build_id": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRefreshError"
             }
           }
         }
@@ -5278,6 +5446,23 @@
           },
           "total_cost": {
             "$ref": "#/components/schemas/SessionCost"
+          },
+          "runtime_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "latest_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reload_pending": {
+            "type": "boolean"
+          },
+          "pinned_server_instance": {
+            "type": "string"
+          },
+          "server_update_available": {
+            "type": "boolean"
           }
         }
       },
@@ -5592,6 +5777,44 @@
             "items": {
               "$ref": "#/components/schemas/RevertedFile"
             }
+          }
+        }
+      },
+      "ReloadSessionRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "force_cancel": {
+            "type": "boolean"
+          },
+          "refresh_context": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ReloadSessionResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/SessionInfo"
+          },
+          "previous_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "new_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "handoff_required": {
+            "type": "boolean"
+          },
+          "target_url": {
+            "type": "string"
           }
         }
       },

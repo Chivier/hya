@@ -937,17 +937,21 @@ async fn run_tui(
         {
             let _ = std::fs::remove_file(&rf);
             let _ = std::fs::remove_file(&ef);
-            if let Some((na, dr)) = parse_reload(&txt) {
+            if let Some((na, dr, reason)) = parse_reload(&txt) {
                 eprintln!("hya: reloading TUI ({} args)", na.len());
                 cur = prefix
                     .iter()
                     .cloned()
                     .chain(na.into_iter().map(OsString::from))
                     .collect();
-                rstate = Some(
-                    dr.map_or_else(|| json!({}), |d| json!({ "draft": d }))
-                        .to_string(),
-                );
+                let mut state = serde_json::Map::new();
+                if let Some(d) = dr {
+                    state.insert("draft".into(), d);
+                }
+                if let Some(r) = reason {
+                    state.insert("reason".into(), serde_json::Value::String(r));
+                }
+                rstate = Some(serde_json::Value::Object(state).to_string());
                 reloaded = true;
                 continue;
             }
@@ -963,7 +967,7 @@ async fn run_tui(
     }
 }
 
-fn parse_reload(txt: &str) -> Option<(Vec<String>, Option<serde_json::Value>)> {
+fn parse_reload(txt: &str) -> Option<(Vec<String>, Option<serde_json::Value>, Option<String>)> {
     let v: serde_json::Value = serde_json::from_slice(txt.as_bytes()).ok()?;
     let argv = v
         .get("argv")?
@@ -976,7 +980,12 @@ fn parse_reload(txt: &str) -> Option<(Vec<String>, Option<serde_json::Value>)> {
         (c.is_finite() && c >= 0.0 && c.fract() == 0.0)
             .then(|| json!({ "text": t, "cursor": c as u64 }))
     });
-    Some((argv, draft))
+    let reason = v
+        .get("reason")
+        .and_then(|r| r.as_str())
+        .filter(|r| matches!(*r, "reload" | "update" | "restart"))
+        .map(str::to_owned);
+    Some((argv, draft, reason))
 }
 
 fn exit_code(st: ExitStatus) -> i32 {
@@ -1287,5 +1296,20 @@ mod tests {
             sanitize_url_for_log("hya://relay.example/room#psk"),
             "<redacted-url>"
         );
+    }
+
+    #[test]
+    fn parse_reload_preserves_draft_and_reason() {
+        let (argv, draft, reason) = parse_reload(
+            r#"{"argv":["--session","hysec_1"],"draft":{"text":"hi","cursor":2},"reason":"update"}"#,
+        )
+        .unwrap();
+        assert_eq!(argv, vec!["--session", "hysec_1"]);
+        assert_eq!(draft, Some(json!({"text": "hi", "cursor": 2})));
+        assert_eq!(reason.as_deref(), Some("update"));
+
+        let (_, _, unknown) =
+            parse_reload(r#"{"argv":["--session","hysec_2"],"reason":"bogus"}"#).unwrap();
+        assert_eq!(unknown, None);
     }
 }

@@ -1086,14 +1086,6 @@ impl TurnRoutes {
             resolved: HashMap::new(),
         }
     }
-    fn update(&mut self, router: Arc<ProviderRouter>) -> bool {
-        if Arc::ptr_eq(&self.router, &router) {
-            return false;
-        }
-        self.router = router;
-        self.resolved.clear();
-        true
-    }
     fn resolve(&mut self, model: &ModelRef) -> Option<Arc<ResolvedRoute>> {
         if let Some(r) = self.resolved.get(model) {
             return r.clone();
@@ -1861,7 +1853,6 @@ impl SessionEngine {
             ..
         } = req;
         self.validate_actor_claim(actor_claim).await?;
-        let router = self.provider_router();
         let mut proj = self.store.read_projection_core(session).await?;
         let lost: Vec<Event> = proj
             .session
@@ -1933,6 +1924,8 @@ impl SessionEngine {
                 false,
             ),
         };
+        let turn_gen = self.generation_for_session(Some(session));
+        let router = Arc::clone(turn_gen.provider_router());
         lease.set_binding(binding.clone());
         self.note_scope_binding(session, binding.scope().key());
         let _service_handoff = self.scope_service_handoff(session, &binding);
@@ -2014,7 +2007,7 @@ impl SessionEngine {
                 (None, None)
             } else {
                 let m = self.requested_turn_model(
-                    &router,
+                    &turn_gen,
                     overlays.then_some(&binding),
                     bound_agent.as_str(),
                     explicit_model.as_ref(),
@@ -2111,7 +2104,7 @@ impl SessionEngine {
                     .as_str()
                     .to_string();
                 let model = self.requested_turn_model(
-                    &router,
+                    &turn_gen,
                     overlays.then_some(&tc.binding),
                     &stable_id,
                     explicit_model.as_ref(),
@@ -2178,6 +2171,7 @@ impl SessionEngine {
                     transcript_changes: self.store.track_transcript(session),
                     reserved_step: step,
                     routes: TurnRoutes::new(router),
+                    compact_max_context: turn_gen.compact_max_context(),
                     stable_id,
                     projected_model,
                     model,
@@ -2245,31 +2239,31 @@ impl SessionEngine {
         s: SessionId,
         agent: &AgentSpec,
     ) -> Result<(ModelRef, Option<Capabilities>), CoreError> {
-        let (router, proj) = (
-            self.provider_router(),
-            self.store.read_projection_core(s).await?,
-        );
+        let gen_ = self.generation_for_session(Some(s));
+        let router = gen_.provider_router();
+        let proj = self.store.read_projection_core(s).await?;
         let binding = match self.active_turn_binding(s) {
             Some(b) => b,
             None => {
-                self.bind_session_runtime_with_router(s, &session_workdir(agent, &proj), &router)
+                self.bind_session_runtime_with_router(s, &session_workdir(agent, &proj), router)
                     .await?
             }
         };
         let sid = proj.session.agent.as_ref().unwrap_or(&agent.name).as_str();
-        let model = self.requested_turn_model(&router, Some(&binding), sid, None, &proj, agent);
+        let model = self.requested_turn_model(&gen_, Some(&binding), sid, None, &proj, agent);
         Ok((model.clone(), router.capabilities(&model)))
     }
 
     fn requested_turn_model(
         &self,
-        router: &ProviderRouter,
+        gen_: &crate::engine::RuntimeGeneration,
         overlays: Option<&TurnBinding>,
         sid: &str,
         explicit: Option<&ModelRef>,
         proj: &Projection,
         agent: &AgentSpec,
     ) -> ModelRef {
+        let router = gen_.provider_router();
         explicit
             .cloned()
             .or_else(|| overlays?.session_agent_model(sid).cloned())
@@ -2278,7 +2272,7 @@ impl SessionEngine {
                 let def = overlays?.agent_catalog().resolve(sid)?;
                 crate::engine::category::resolve_configured_agent_model(
                     &def.model_policy,
-                    &self.model_categories,
+                    gen_.model_categories(),
                     &|c| router.resolve(c).is_some(),
                 )
             })
@@ -2326,13 +2320,13 @@ impl SessionEngine {
         m: &ModelRef,
     ) -> Vec<ToolSchema> {
         let vis = self.tool_visibility_outcome(s, agent, res, d).await;
+        let gen_ = self.generation_for_session(Some(s));
+        let code_tool = gen_.code_tool.as_ref();
         if matches!(vis, ToolVisibilityOutcome::Preserve) {
             let key = (
                 Arc::as_ptr(res) as usize,
                 m.as_str().to_owned(),
-                self.code_tool
-                    .as_ref()
-                    .map(|c| (c.name.to_string(), c.exclusive)),
+                code_tool.map(|c| (c.name.to_string(), c.exclusive)),
             );
             let res_weak = Arc::downgrade(res);
             if let Some(hit) = OFFERED_TOOLS_CACHE
@@ -2344,7 +2338,7 @@ impl SessionEngine {
             {
                 return hit;
             }
-            let mut tools = messages::filtered_tool_schemas(res, &vis, self.code_tool.as_ref(), m);
+            let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
             tools.extend([
                 kernel::tools::rewrite_schema(),
                 kernel::tools::todo_schema(),
@@ -2364,7 +2358,7 @@ impl SessionEngine {
             );
             return tools;
         }
-        let mut tools = messages::filtered_tool_schemas(res, &vis, self.code_tool.as_ref(), m);
+        let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
         tools.extend([
             kernel::tools::rewrite_schema(),
             kernel::tools::todo_schema(),
@@ -2642,6 +2636,7 @@ type RebindState<'a> = (
 );
 
 struct EngineHarness<'a> {
+    compact_max_context: u32,
     tc: Arc<TurnContext>,
     base_agent: &'a AgentSpec,
     rebind: Option<RebindState<'a>>,
@@ -3173,10 +3168,11 @@ impl EngineHarness<'_> {
             return Ok((self.stream_cand(req, &cm, r).await?, cm));
         }
         let pref = req.model.clone();
-        let cands: Vec<_> = self
-            .tc
-            .engine
-            .model_fallback_chain(&pref)
+        let gen_ = self.tc.engine.generation_for_session(Some(self.session));
+        let cands: Vec<_> = gen_
+            .model_fallbacks()
+            .get(&pref)
+            .map(Vec::as_slice)
             .unwrap_or(std::slice::from_ref(&pref))
             .to_vec();
         let (mut tried, mut last_fail) = (Vec::new(), None);
@@ -3298,13 +3294,13 @@ impl Harness for EngineHarness<'_> {
             }
             let mut refresh = changed_agent || self.projected_model != proj.session.model;
             if self.s.rounds > 0 {
-                let pc = self.routes.update(self.engine.provider_router());
-                refresh |= self.rebind(proj, pc).await? || pc;
+                refresh |= self.rebind(proj, false).await?;
             }
             if refresh {
                 self.projected_model.clone_from(&proj.session.model);
+                let gen_ = self.engine.generation_for_session(Some(self.session));
                 self.model = self.engine.requested_turn_model(
-                    &self.routes.router,
+                    &gen_,
                     self.overlays.then_some(&self.binding),
                     &self.stable_id,
                     self.explicit_model,
@@ -3326,7 +3322,7 @@ impl Harness for EngineHarness<'_> {
             let route = self.routes.resolve(&self.model);
             let window = route
                 .as_deref()
-                .map(|r| rewrite_host::resolved_window(r, self.engine.compact_max_context));
+                .map(|r| rewrite_host::resolved_window(r, self.compact_max_context));
             self.refresh_transcript(proj);
             let errors = rewrite_host::HostErrors::default();
             let log = rewrite_host::TurnLog {
@@ -3740,7 +3736,7 @@ impl Harness for EngineHarness<'_> {
         Ok(delivery_tool(&self.resources, &self.s.offered))
     }
     fn compact_max_context(&self) -> u32 {
-        self.engine.compact_max_context
+        self.compact_max_context
     }
     fn served_price(&mut self, model: &ModelRef) -> Option<crate::provider::ModelCost> {
         self.routes.resolve(model)?.capabilities().cost

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
-import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type SessionInfo, type SessionPlacement, type SessionRevert, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus } from "../client"
+import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
 import { apiOperationNames, operations, type CompletionContext } from "../commands"
 import { formatBytes, type VimMode } from "../composer/input"
 import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
@@ -108,9 +108,10 @@ export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: f
 export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
-  // Full ProtoJSON session snapshots omit busy when it is false.
-  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; if (row.instructions === undefined) delete merged.instructions; return merged
+  // Full ProtoJSON session snapshots omit booleans when false.
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.reloadPending) delete merged.reloadPending; if (!row.serverUpdateAvailable) delete merged.serverUpdateAvailable; if (!row.pinnedServerInstance) delete merged.pinnedServerInstance; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; if (row.instructions === undefined) delete merged.instructions; return merged
 }
+export const isSessionPinnedToOlderGeneration = (s: SessionInfo | undefined): boolean => Boolean(s && (s.reloadPending || s.bundlesOutdated || (s.runtimeGeneration && s.latestGeneration && s.runtimeGeneration !== s.latestGeneration)))
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
 export type PromptChoice = { kind: "group"; response: GroupResponse } | { kind: "allowOnce" | "allowAlways" | "deny" | "other" | "reject" } | { kind: "answer"; answer: string }
@@ -445,7 +446,7 @@ export function startupLines(input: StartupInput, opts: { resources: "compact" |
   return lines
 }
 
-export const reloadTargets = ["config", "keybindings", "theme", "extensions", "bundles", "mcp", "commands", "skills", "context", "layout", "tui"] as const
+export const reloadTargets = ["config", "keybindings", "theme", "extensions", "bundles", "mcp", "commands", "skills", "context", "layout", "server", "tui"] as const
 export type ReloadTarget = (typeof reloadTargets)[number]
 export const reloadAllTargets: readonly ReloadTarget[] = ["config", "keybindings", "theme", "bundles", "extensions", "mcp", "commands", "skills", "context"]
 export const reloadTargetDescriptions: Record<ReloadTarget, string> = {
@@ -454,6 +455,7 @@ export const reloadTargetDescriptions: Record<ReloadTarget, string> = {
   bundles: "Refresh bundles, plugins, MCP declarations, and the Project's bundles on the backend (RefreshBundles)", mcp: "Refresh the MCP declarations and show each server's state",
   commands: "Re-read the command catalog (custom commands and /skill:* entries)", skills: "Re-read the skill catalog and re-record the open session's skill index at its next turn",
   context: "Re-record the open session's AGENTS.md, environment, and skill index at its next turn", layout: "Reload the saved pane layout (the same as /layout reload)",
+  server: "Reload server config, providers, MCP, and bundles in-process (or --binary to hand off to an updated binary)",
   tui: "Restart this TUI from its files on disk, on the open session with the unsent draft",
 }
 export interface ReloadOutcome { target: ReloadTarget; ok: boolean; text: string }
@@ -740,6 +742,18 @@ export function activityText(state: AppState): string | undefined {
 }
 /** A turn runs in the open session: one this client started, or one the projection reports busy (another client, or before a reopen). */
 export const turnActive = (s: Pick<AppState, "running" | "selected">) => s.running || s.selected?.busy === true
+export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "sessions" | "pendingServerUpdate">): string | undefined {
+  const sel = s.selected, busy = turnActive(s) || hasBusyDescendant(s)
+  if (s.pendingServerUpdate || sel?.serverUpdateAvailable) {
+    const ver = s.pendingServerUpdate?.version
+    const label = ver ? `hya ${ver} ready` : "new hya server ready"
+    return busy ? `${label} · /reload or interrupt+restart to switch` : `${label} · /reload to switch`
+  }
+  if (sel && isSessionPinnedToOlderGeneration(sel)) {
+    return busy ? "update available · /reload or interrupt+restart to apply" : "newer bundles installed · /reload to use them"
+  }
+  return undefined
+}
 export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
@@ -764,6 +778,7 @@ const initialState = () => ({
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
+  serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined,
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
@@ -911,7 +926,7 @@ export function createAppStore() {
   return {
     state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
-    applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
+    applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.location?.generation) set("serverGeneration", b.location.generation); if (b.location?.instanceId) set("serverInstanceId", b.location.instanceId); set("serverDraining", b.location?.draining === true); if (b.location?.tuiBuildId && !state.tuiBuildId) set("tuiBuildId", b.location.tuiBuildId); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
     applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },

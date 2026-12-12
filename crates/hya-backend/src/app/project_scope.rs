@@ -233,6 +233,13 @@ impl RuntimePermissions {
 }
 
 impl ProjectScopeRefresh {
+    #[cfg(test)]
+    pub(crate) fn path_updates(&self) -> u64 {
+        self.changes
+            .path_updates
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn new(installed: Arc<InstalledBundleRefresh>) -> Self {
         Self {
@@ -270,6 +277,42 @@ impl ProjectScopeRefresh {
     }
     pub(crate) fn installed(&self) -> &Arc<InstalledBundleRefresh> {
         &self.installed
+    }
+    fn global_paths(&self) -> Vec<(PathBuf, WatchPath)> {
+        let (cfg, reg) = (self.installed.config_file(), self.installed.registry_path());
+        let mut wal = reg.as_os_str().to_os_string();
+        wal.push("-wal");
+        let mut global = vec![
+            (cfg.to_owned(), WatchPath::File),
+            (cfg.with_file_name("profiles"), WatchPath::Tree),
+            (
+                crate::app::bundle_config::user_bundle_config_root(cfg),
+                WatchPath::Tree,
+            ),
+            (reg.to_owned(), WatchPath::File),
+            (PathBuf::from(wal), WatchPath::File),
+        ];
+        if let Ok(p) = path_for_config(cfg) {
+            global.push((p, WatchPath::File));
+        }
+        if let Some(p) = &self.permissions {
+            global.push((p.store.path().to_owned(), WatchPath::File));
+        }
+        if let Ok(p) = crate::app::config::active_models_path() {
+            global.push((p, WatchPath::File));
+        }
+        global
+    }
+    pub(crate) fn watch_global(&self) {
+        let watched = lock_unpoison(&self.watched_scopes);
+        self.changes.set_paths(
+            self.global_paths()
+                .into_iter()
+                .chain(watched.values().flatten().cloned()),
+        );
+    }
+    pub(crate) fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.changes.subscribe_notify()
     }
     pub(crate) fn permissions_snapshot(&self) -> anyhow::Result<Arc<PermissionsFile>> {
         match &self.permissions {
@@ -312,11 +355,12 @@ impl ProjectScopeRefresh {
         self.installed.source_cache().collect(&live);
         lock_unpoison(&self.scopes).retain(|k, v| live.contains(k) || Arc::strong_count(v) > 1);
     }
-    pub(crate) async fn refresh_permission_slots(&self) -> anyhow::Result<()> {
+    pub(crate) async fn refresh_permission_slots(&self) -> anyhow::Result<bool> {
         let Some(permissions) = &self.permissions else {
-            return Ok(());
+            return Ok(false);
         };
-        permissions.refresh_global().await?;
+        let before = lock_unpoison(&permissions.published).clone();
+        let after = permissions.refresh_global().await?;
         let scopes: Vec<_> = lock_unpoison(&self.scopes)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -330,6 +374,22 @@ impl ProjectScopeRefresh {
                 .update_scope(&key, &mut src.policy, snap, &roots, preset)
                 .await?;
         }
+        Ok(!Arc::ptr_eq(&before, &after))
+    }
+    pub(crate) async fn refresh_config_mcp(
+        &self,
+        old: &super::reload::McpMap,
+        new: &super::reload::McpMap,
+    ) -> Result<(), CoreError> {
+        let Some(cfg) = &self.config_plugins else {
+            return Ok(());
+        };
+        let inv = |e: ReconcileError| CoreError::Invalid(e.to_string());
+        let plan = cfg.reconciler.replace_config_mcp(old, new).map_err(inv)?;
+        cfg.reconciler
+            .reconcile_plan(plan, tokio_util::sync::CancellationToken::new())
+            .await
+            .map_err(inv)?;
         Ok(())
     }
     async fn refresh_global(
@@ -1026,25 +1086,6 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         (r.is_some() || !s.is_empty()).then(|| Box::new((r, s)) as Box<dyn Send>)
     }
     fn watch_scope(&self, runtime: &RuntimeRegistry, scope: &CatalogScope, workdir: &Path) {
-        let (cfg, reg) = (self.installed.config_file(), self.installed.registry_path());
-        let mut wal = reg.as_os_str().to_os_string();
-        wal.push("-wal");
-        let mut global = vec![
-            (cfg.to_owned(), WatchPath::File),
-            (cfg.with_file_name("profiles"), WatchPath::Tree),
-            (
-                crate::app::bundle_config::user_bundle_config_root(cfg),
-                WatchPath::Tree,
-            ),
-            (reg.to_owned(), WatchPath::File),
-            (PathBuf::from(wal), WatchPath::File),
-        ];
-        if let Ok(p) = path_for_config(cfg) {
-            global.push((p, WatchPath::File));
-        }
-        if let Some(p) = &self.permissions {
-            global.push((p.store.path().to_owned(), WatchPath::File));
-        }
         let trusted = self
             .permissions_snapshot()
             .map(|s| runtime_roots_trust(&s, scope.roots()).trusted_all_roots)
@@ -1069,27 +1110,23 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
                 (root.join(".hya/config.local.toml"), WatchPath::File),
             ]);
         }
-        let (live, key) = (runtime.scope_keys(), scope.key());
-        let mut watched = lock_unpoison(&self.watched_scopes);
-        let (was_empty, before) = (watched.is_empty(), watched.len());
-        watched.retain(|k, _| live.contains(k) || *k == key);
-        let mut changed = was_empty || watched.len() != before;
-        let existing = watched.entry(key).or_insert_with(|| {
-            changed = true;
-            Vec::new()
-        });
-        let before_p = existing.len();
-        existing.retain(|(p, _)| trusted.iter().any(|r| p.starts_with(r)));
-        changed |= existing.len() != before_p;
-        for p in paths {
-            if !existing.contains(&p) {
-                existing.push(p);
-                changed = true;
+        let mut desired = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !desired.contains(&path) {
+                desired.push(path);
             }
         }
+        let (live, key) = (runtime.scope_keys(), scope.key());
+        let mut watched = lock_unpoison(&self.watched_scopes);
+        let before = watched.len();
+        watched.retain(|k, _| live.contains(k) || *k == key);
+        let changed = watched.get(&key) != Some(&desired);
         if changed {
+            watched.insert(key, desired);
+        }
+        if changed || watched.len() != before {
             self.changes.set_paths(
-                global
+                self.global_paths()
                     .into_iter()
                     .chain(watched.values().flatten().cloned()),
             );

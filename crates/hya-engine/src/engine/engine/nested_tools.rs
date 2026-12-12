@@ -469,19 +469,17 @@ impl TurnNestedTools {
             .engine
             .agent_spec_for_binding(&self.binding, &base, &sid)
             .map_err(core_err)?;
-        let providers = self.engine.provider_snapshot();
-        let servable = |m: &ModelRef| providers.router().resolve(m).is_some();
+        let gen_ = self.engine.generation_for_session(Some(self.session));
+        let servable = |m: &ModelRef| gen_.provider_router().resolve(m).is_some();
         spec = apply_agent_model_preference(
             spec,
             &def,
             self.binding.agent_model_preference(&sid),
             &servable,
         );
-        if let Some(m) = resolve_configured_agent_model(
-            &def.model_policy,
-            &self.engine.model_categories,
-            &servable,
-        ) {
+        if let Some(m) =
+            resolve_configured_agent_model(&def.model_policy, gen_.model_categories(), &servable)
+        {
             if m != spec.model && def.model_policy.reasoning.is_none() {
                 spec.reasoning = None;
             }

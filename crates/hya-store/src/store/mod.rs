@@ -23,11 +23,13 @@ mod project;
 mod projection_cache;
 mod projection_size;
 mod recovery;
+mod reducer_pins;
 mod runtime_owner;
 mod session_index;
 mod session_placement;
 mod wal;
 mod write_queue;
+mod writer_handoff;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,7 +42,8 @@ use projection_cache::ProjectionCache;
 mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
 pub use stateful_reducer::{
-    ReducerBatch, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle, StatefulReducer,
+    ReducerBatch, ReducerRegistry, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle,
+    StatefulReducer,
 };
 
 use connect::MemoryFallbackInfo;
@@ -71,6 +74,7 @@ pub use write_queue::{
     EXIT_DRAIN_TIMEOUT, ExitDrainReport, OPEN_TIMEOUT, READ_TIMEOUT, StoreHealth, WRITE_TIMEOUT,
     WriteQueueConfig, WriteQueueMetrics,
 };
+pub use writer_handoff::{DelegatedWriteTransport, HandoffQuiesceGuard};
 
 /// SQLite-backed session event log, bundle storage/claims, and related tables.
 ///
@@ -95,6 +99,7 @@ pub struct SessionStore {
     project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
     exit_reported: Arc<std::sync::atomic::AtomicBool>,
+    handoff: Arc<writer_handoff::WriterHandoffState>,
     /// In-memory stores only: an idle connection that keeps the database
     /// alive. SQLite drops an in-memory database with its last connection,
     /// and the pool closes its one connection when a query future is dropped
@@ -282,6 +287,13 @@ impl SessionStore {
         session: SessionId,
         event: Event,
     ) -> Result<Vec<Envelope>, StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            let envelopes = transport
+                .append_events(Vec::new(), vec![(session, event)], true)
+                .await?;
+            self.publish_delegated_envelopes(&envelopes).await;
+            return Ok(envelopes);
+        }
         if let Some(queue) = &self.write_queue {
             return queue.submit_interactive(session, event).await;
         }
@@ -294,6 +306,12 @@ impl SessionStore {
         session: SessionId,
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            let batch = events.into_iter().map(|ev| (session, ev)).collect();
+            let envelopes = transport.append_events(Vec::new(), batch, false).await?;
+            self.publish_delegated_envelopes(&envelopes).await;
+            return Ok(envelopes);
+        }
         if let Some(queue) = &self.write_queue {
             let batch = events.into_iter().map(|ev| (session, ev)).collect();
             return queue.submit(Vec::new(), batch).await;
@@ -771,11 +789,11 @@ impl SessionStore {
         session: SessionId,
         base_override: Option<(projection_cache::Base, u64)>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
-        let epoch = self.projections.reducers_epoch();
-        let registry = self.projections.stateful();
+        let registry = self.projections.registry_for(session);
+        let reg_id = registry.id();
         let signature = registry.signature();
         let base = match base_override {
-            Some((base, generation)) if generation == epoch => Some(base),
+            Some((base, _)) if base.registry.id() == reg_id => Some(base),
             _ => match self.projections.get(session) {
                 Some(base) => Some(base),
                 None => projection_cache::load_base(conn, session, &signature, &registry).await?,
@@ -794,7 +812,7 @@ impl SessionStore {
             base_projection,
             sidecar,
             rendered_clean,
-            Some((registry, epoch)),
+            Some((registry, reg_id)),
         )
         .await?;
         Ok((prepared.with_base_bytes(bytes), persisted_seq, unpersisted))
@@ -933,9 +951,10 @@ impl SessionStore {
         session: SessionId,
     ) -> Result<projection_cache::Base, StoreError> {
         loop {
+            let reg_id = self.projections.registry_for(session).id();
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
-            if self.projections.reducers_epoch() == epoch {
+            if self.projections.registry_for(session).id() == reg_id {
                 return result;
             }
         }
@@ -984,6 +1003,7 @@ impl SessionStore {
                                 session,
                                 Some((
                                     projection_cache::Base {
+                                        registry: Arc::clone(&first.registry),
                                         projection: Arc::clone(&first.projection),
                                         sidecar: first.sidecar.clone(),
                                         rendered_clean: first.rendered_clean,
@@ -1105,14 +1125,17 @@ impl SessionStore {
 
     /// Sessions present in the event log, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        if let Some(queue) = &self.write_queue {
-            queue.check_disk_readable()?;
-            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
-                let _ = queue.ensure_session_index_seeded().await;
+        if !self.handoff.is_delegated() {
+            if let Some(queue) = &self.write_queue {
+                queue.check_disk_readable()?;
+                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
+                {
+                    let _ = queue.ensure_session_index_seeded().await;
+                }
             }
-        }
-        if let Some(sessions) = self.session_index.list_sessions(None) {
-            return Ok(sessions);
+            if let Some(sessions) = self.session_index.list_sessions(None) {
+                return Ok(sessions);
+            }
         }
         let rows = self
             .run_read_bounded("list_sessions", async |conn| {
@@ -1137,14 +1160,17 @@ impl SessionStore {
         let Some(project) = project else {
             return self.list_sessions().await;
         };
-        if let Some(queue) = &self.write_queue {
-            queue.check_disk_readable()?;
-            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
-                let _ = queue.ensure_session_index_seeded().await;
+        if !self.handoff.is_delegated() {
+            if let Some(queue) = &self.write_queue {
+                queue.check_disk_readable()?;
+                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
+                {
+                    let _ = queue.ensure_session_index_seeded().await;
+                }
             }
-        }
-        if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
-            return Ok(sessions);
+            if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
+                return Ok(sessions);
+            }
         }
         let rows = self
             .run_read_bounded("list_sessions_in", async |conn| {
@@ -1172,17 +1198,20 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        if let Some(queue) = &self.write_queue {
-            queue.check_disk_readable()?;
-            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
-                let _ = queue.ensure_session_index_seeded().await;
+        if !self.handoff.is_delegated() {
+            if let Some(queue) = &self.write_queue {
+                queue.check_disk_readable()?;
+                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
+                {
+                    let _ = queue.ensure_session_index_seeded().await;
+                }
             }
-        }
-        if let Some(sessions) =
-            self.session_index
-                .list_sessions_in_since(project, since_millis, limit, exclude)
-        {
-            return Ok(sessions);
+            if let Some(sessions) =
+                self.session_index
+                    .list_sessions_in_since(project, since_millis, limit, exclude)
+            {
+                return Ok(sessions);
+            }
         }
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self

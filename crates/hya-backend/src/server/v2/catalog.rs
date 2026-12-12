@@ -64,7 +64,7 @@ pub(super) fn resolve_agent_model(
 ) -> Result<(AgentName, ModelRef), V2Error> {
     let cand = requested
         .map(str::to_owned)
-        .or_else(|| st.default_agent.clone())
+        .or_else(|| st.default_agent())
         .unwrap_or_else(|| binding.agent_catalog().default_agent_id().to_owned());
     let def = binding.resolve_agent(&cand).ok_or_else(|| {
         V2Error::from(CoreError::bundle(BundleError::UnknownAgentId {
@@ -104,7 +104,8 @@ pub(crate) async fn agent_rows(
         .bind(st)
         .await
         .map_err(|e| V2Error::internal(e.to_string()))?;
-    let def = st.default_agent.as_deref();
+    let def = st.default_agent();
+    let def = def.as_deref();
     let mut rows: Vec<_> = binding
         .agent_catalog()
         .all()
@@ -181,7 +182,18 @@ async fn refresh_scope(
         })
         .collect();
     if r.changed || session.is_some() {
-        st.notify_catalog_updated();
+        st.notify_catalog_updated_with_generation(None, st.server_generation(), r.changed);
+    }
+    if let Some(s) = session {
+        let info = st.engine.session_generation_info(s);
+        st.notify_session_generation_changed(
+            s,
+            pb::SessionGenerationChanged {
+                runtime_generation: info.runtime_generation,
+                latest_generation: info.latest_generation,
+                reload_pending: info.reload_pending,
+            },
+        );
     }
     let errors = r
         .errors
@@ -869,10 +881,42 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
 }
 
 ep!(get_q list_agents(st, req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
-    let (agents, page) = paginate(agent_rows(&st, &catalog_scope(&st, &req.directory).await?).await?, &req.page)?;
+    let place = match scope_session(&st, &req.session).await? {
+        Some(sid) => CatalogPlace::for_session(&st, sid).await?,
+        None => catalog_scope(&st, &req.directory).await?,
+    };
+    let (agents, page) = paginate(agent_rows(&st, &place).await?, &req.page)?;
     pb::ListAgentsResponse { agents, page: Some(page) }
 });
 ep!(get_q list_bundles(st, req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
+    if let Some(sid) = scope_session(&st, &req.session).await? {
+        let binding = st.engine.acquire_session_catalog(sid).await?;
+        let catalog = binding.bundle_catalog();
+        let proj = binding.project_bundle_dirs();
+        let bundles = catalog
+            .bundles()
+            .iter()
+            .map(|b| {
+                let id = b.identity();
+                pb::BundleSummary {
+                    id: id.id.clone(),
+                    version: id.version.clone(),
+                    scope: if proj.contains_key(&id.id) {
+                        "project".into()
+                    } else if catalog.is_official(&id.id) {
+                        "builtin".into()
+                    } else {
+                        "user".into()
+                    },
+                    state: "active".into(),
+                    enabled: true,
+                    prepared_digest: b.digest().to_string(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        return Ok(Json(pb::ListBundlesResponse { bundles }));
+    }
     pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }
 });
 ep!(get_q list_models(st, req: pb::ListModelsRequest) -> pb::ListModelsResponse {
@@ -907,7 +951,23 @@ ep!(get_q list_skills(st, req: pb::ListSkillsRequest) -> pb::ListSkillsResponse 
     pb::ListSkillsResponse { skills, page: Some(page), diagnostics }
 });
 ep!(get_q list_tools(st, req: pb::ListToolsRequest) -> pb::ListToolsResponse {
-    let (tools, page) = paginate(tool_rows(&st), &req.page)?;
+    let rows = if let Some(sid) = scope_session(&st, &req.session).await? {
+        st.engine
+            .acquire_session_catalog(sid)
+            .await?
+            .tool_schemas()
+            .into_iter()
+            .map(|s| pb::ToolSummary {
+                name: s.name.to_string(),
+                description: s.description.clone(),
+                kind: "builtin".into(),
+                hidden: false,
+            })
+            .collect()
+    } else {
+        tool_rows(&st)
+    };
+    let (tools, page) = paginate(rows, &req.page)?;
     pb::ListToolsResponse { tools, page: Some(page) }
 });
 ep!(get_q list_permission_modes(st, req: pb::ListPermissionModesRequest) -> pb::ListPermissionModesResponse {
@@ -934,9 +994,21 @@ pub(super) async fn list_tui_extensions(
         None => BTreeSet::new(),
     };
     let req: pb::ListTuiExtensionsRequest = query_request(&[], &q)?;
+    let (place, generation) = match scope_session(&st, &req.session).await? {
+        Some(sid) => (
+            CatalogPlace::for_session(&st, sid).await?,
+            st.engine
+                .pinned_generation(sid)
+                .map_or_else(|| st.server_generation(), |g| g.id()),
+        ),
+        None => (
+            catalog_scope(&st, &req.directory).await?,
+            st.server_generation(),
+        ),
+    };
     Ok(Json(pb::ListTuiExtensionsResponse {
-        extensions: tui_extension_rows(&st, &catalog_scope(&st, &req.directory).await?, &known)
-            .await?,
+        extensions: tui_extension_rows(&st, &place, &known).await?,
+        generation,
     }))
 }
 pub(super) async fn list_runtime_schemas(State(st): State<ServerState>) -> Json<Value> {

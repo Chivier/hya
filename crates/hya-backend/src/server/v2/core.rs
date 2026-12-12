@@ -46,9 +46,15 @@ use super::{
 
 ep!(get health(st) -> pb::GetHealthResponse {
     if st.streams.is_closing() { return Err(V2Error::unavailable("the server is shutting down")); }
-    pb::GetHealthResponse { ok: true, version: crate::version::BACKEND_VERSION.into() }
+    pb::GetHealthResponse {
+        ok: true,
+        version: crate::version::BACKEND_VERSION.into(),
+        generation: st.server_generation(),
+        instance_id: st.instance_id.clone(),
+        draining: st.is_draining(),
+    }
 });
-fn location_info(scope: Option<&Path>) -> pb::LocationInfo {
+fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::LocationInfo {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into buf.
     let hostname = if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
@@ -64,13 +70,206 @@ fn location_info(scope: Option<&Path>) -> pb::LocationInfo {
         hostname,
         pid: std::process::id(),
         version: crate::version::BACKEND_VERSION.into(),
+        generation: st.server_generation(),
+        instance_id: st.instance_id.clone(),
+        draining: st.is_draining(),
+        drain_url: st.drain_url().unwrap_or_default(),
+        replacement_url: st.replacement_url().unwrap_or_default(),
+        tui_build_id: st.tui_build_id(),
     }
 }
-pub(super) async fn location(Query(q): Query<QMap>) -> V2Res<pb::LocationInfo> {
+pub(super) async fn location(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> V2Res<pb::LocationInfo> {
     let req: pb::GetLocationRequest = query_request(&[], &q)?;
     Ok(Json(location_info(
+        &st,
         request_scope(&req.directory)?.as_deref(),
     )))
+}
+pub(super) async fn reload_server(
+    State(st): State<ServerState>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::ReloadServerResponse> {
+    let req = if body.is_empty() {
+        pb::ReloadServerRequest::default()
+    } else {
+        serde_json::from_slice::<pb::ReloadServerRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+    };
+    let dir = (!req.directory.is_empty()).then_some(req.directory);
+    if let Some(ctrl) = st.reload_control() {
+        return Ok(Json(ctrl.reload_server(dir, req.binary).await?));
+    }
+    if req.binary {
+        return Err(V2Error::failed_precondition(
+            "binary hot-reload is not enabled on this server instance",
+        ));
+    }
+    let next_gen = st.server_generation().saturating_add(1);
+    st.set_server_generation(next_gen);
+    st.notify_catalog_updated_with_generation(None, next_gen, false);
+    Ok(Json(pb::ReloadServerResponse {
+        generation: next_gen,
+        instance_id: st.instance_id.clone(),
+        version: crate::version::BACKEND_VERSION.into(),
+        handoff_started: false,
+        next_url: String::new(),
+        tui_build_id: st.refresh_tui_build_id(),
+        errors: Vec::new(),
+    }))
+}
+pub(super) async fn reload_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::ReloadSessionResponse> {
+    let s = parse_session(&id)?;
+    let req = if body.is_empty() {
+        pb::ReloadSessionRequest::default()
+    } else {
+        serde_json::from_slice::<pb::ReloadSessionRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+    };
+    st.require_session(s).await?;
+    let latest_gen = st.server_generation();
+
+    // Case 1: Session is currently pinned on a draining predecessor ($G_{old}$) while
+    // this request arrived on the active successor ($G_{new}$).
+    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        let res = peer
+            .unpin_and_reload_session(s, req.force_cancel)
+            .await
+            .map_err(|e| {
+                V2Error::unavailable(format!("draining predecessor reload failed: {e}"))
+            })?;
+        if res.busy {
+            return Err(V2Error::failed_precondition(
+                "session has an active turn; pass force_cancel=true or cancel it first",
+            ));
+        }
+        if req.refresh_context {
+            let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+            let _ = st
+                .engine
+                .refresh_initial_context(s)
+                .await
+                .map_err(|e| map_session_err(&id, e))?;
+        }
+        st.bump_metadata_epoch();
+        st.notify_session_generation_changed(
+            s,
+            pb::SessionGenerationChanged {
+                runtime_generation: latest_gen,
+                latest_generation: latest_gen,
+                reload_pending: false,
+            },
+        );
+        let info = projection_info(&st, s).await?;
+        return Ok(Json(pb::ReloadSessionResponse {
+            session: Some(info),
+            previous_generation: latest_gen.saturating_sub(1),
+            new_generation: latest_gen,
+            handoff_required: false,
+            target_url: String::new(),
+        }));
+    }
+
+    // Case 2: Request hit draining predecessor ($G_{old}$) directly.
+    if st.is_draining() {
+        let tree = st.collect_session_tree(s).await;
+        let any_busy = tree.iter().any(|&sid| st.is_busy(sid));
+        if any_busy {
+            if !req.force_cancel {
+                return Err(V2Error::failed_precondition(
+                    "session has an active turn; pass force_cancel=true or cancel it first",
+                ));
+            }
+            for &sid in &tree {
+                let _ = st.cancel_run(sid).await;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                st.runs.wait_sessions_idle(&tree),
+            )
+            .await;
+        }
+        st.notify_session_handoff(&tree);
+        if let Some(dc) = st.drain_client() {
+            dc.unpin_sessions(tree).await;
+        }
+        let target_url = st.replacement_url().unwrap_or_default();
+        let info = projection_info(&st, s).await?;
+        return Ok(Json(pb::ReloadSessionResponse {
+            session: Some(info),
+            previous_generation: latest_gen,
+            new_generation: latest_gen.saturating_add(1),
+            handoff_required: true,
+            target_url,
+        }));
+    }
+
+    // Case 3: Steady-state Tier 1 generation rebind on current server.
+    if st.is_busy(s) && !req.force_cancel {
+        st.engine.mark_rebind_on_next_start(s);
+        return Err(V2Error::failed_precondition(
+            "session has an active turn; pass force_cancel=true or cancel it first",
+        ));
+    }
+    if req.force_cancel {
+        // Match Case 2: cancel the full session tree (root plus subagents) so
+        // the generation rebind below does not fail on busy descendants.
+        let tree = st.collect_session_tree(s).await;
+        if tree.iter().any(|&sid| st.is_busy(sid)) {
+            for &sid in &tree {
+                let _ = st.cancel_run(sid).await;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                st.runs.wait_sessions_idle(&tree),
+            )
+            .await;
+        }
+    }
+    let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
+        Ok(pair) => pair,
+        Err(crate::engine::SessionRebindError::Busy) => {
+            return Err(V2Error::failed_precondition(
+                "session tree has active work; pass force_cancel=true or wait for idle",
+            ));
+        }
+        Err(crate::engine::SessionRebindError::NotFound) => {
+            return Err(V2Error::session_not_found(&s.to_string()));
+        }
+        Err(crate::engine::SessionRebindError::Core(err)) => return Err(err.into()),
+    };
+    if req.refresh_context {
+        let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+        let _ = st
+            .engine
+            .refresh_initial_context(s)
+            .await
+            .map_err(|e| map_session_err(&id, e))?;
+    }
+    let effective_new = new_gen.max(st.server_generation());
+    st.bump_metadata_epoch();
+    st.notify_session_generation_changed(
+        s,
+        pb::SessionGenerationChanged {
+            runtime_generation: effective_new,
+            latest_generation: effective_new,
+            reload_pending: false,
+        },
+    );
+    let info = projection_info(&st, s).await?;
+    Ok(Json(pb::ReloadSessionResponse {
+        session: Some(info),
+        previous_generation: prev_gen,
+        new_generation: effective_new,
+        handoff_required: false,
+        target_url: String::new(),
+    }))
 }
 ep!(get_q get_config(st, _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
     pb::GetConfigResponse { values: Some(convert::to_struct(st.config.read().await.clone())) }
@@ -121,7 +320,7 @@ async fn build_bootstrap(
 ) -> pb::Bootstrap {
     let snap = st.engine.provider_catalog_snapshot();
     pb::Bootstrap {
-        location: Some(location_info(place.workdir())),
+        location: Some(location_info(st, place.workdir())),
         config: Some(convert::to_struct(st.config.read().await.clone())),
         agents,
         models: catalog::model_rows(&snap),
@@ -225,12 +424,37 @@ async fn attach_session_costs(
         .collect()
 }
 
+fn enrich_session_generation(st: &ServerState, session: SessionId, info: &mut pb::SessionInfo) {
+    let latest = st.server_generation();
+    let eng = st.engine.session_generation_info(session);
+    info.latest_generation = latest.max(eng.latest_generation);
+    if let Some(peer) = st.draining_peers.peer_for_session(session) {
+        info.runtime_generation = eng.runtime_generation.min(latest.saturating_sub(1));
+        info.reload_pending = true;
+        info.pinned_server_instance = peer.instance_id.clone();
+        info.server_update_available = true;
+    } else if st.is_draining() {
+        info.runtime_generation = eng.runtime_generation;
+        info.reload_pending = true;
+        info.pinned_server_instance = st.instance_id.clone();
+        info.server_update_available = true;
+    } else {
+        info.runtime_generation = eng.runtime_generation;
+        info.reload_pending = eng.reload_pending || eng.runtime_generation < eng.latest_generation;
+        info.pinned_server_instance = st.instance_id.clone();
+        info.server_update_available = false;
+    }
+}
+
 async fn attach_session_cost(
     st: &ServerState,
     proj: &Projection,
     mut info: pb::SessionInfo,
 ) -> Result<pb::SessionInfo, V2Error> {
     info.total_cost = convert::session_cost(st.engine.session_total_cost(proj).await?);
+    if let Some(sid) = proj.session.id {
+        enrich_session_generation(st, sid, &mut info);
+    }
     Ok(info)
 }
 fn collect_trust(
@@ -323,10 +547,11 @@ pub(super) async fn hydrate_tui(
             None => None,
         };
         return Ok(Json(pb::HydrateTuiResponse {
-            location: Some(location_info(canonical_dir.as_deref().map(Path::new))),
+            location: Some(location_info(&st, canonical_dir.as_deref().map(Path::new))),
             trusted: false,
             active_project,
             trust,
+            catalog_generation: st.server_generation(),
             ..Default::default()
         }));
     }
@@ -347,7 +572,7 @@ pub(super) async fn hydrate_tui(
     let place = catalog_scope(&st, dir_str).await?.with_trust(&st).await?;
     let ((skills, skill_diagnostics), loc) = (
         catalog::skill_listing(&st, &place),
-        location_info(place.workdir()),
+        location_info(&st, place.workdir()),
     );
     let (agents, cmds, interactions, saved_rules, scanned, tui_ext, bundles, info_ctx) = tokio::join!(
         catalog::agent_rows(&st, &place),
@@ -557,6 +782,7 @@ pub(super) async fn hydrate_tui(
         initial_todos,
         tui_extensions,
         bundles: bundles.unwrap_or_default(),
+        catalog_generation: st.server_generation(),
     }))
 }
 
@@ -2614,6 +2840,37 @@ pub(super) async fn create_turn(
     Json(req): Json<pb::CreateTurnRequest>,
 ) -> V2Res<pb::CreateTurnResponse> {
     let session = parse_session(&id)?;
+    // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
+    // If this session is still pinned on a draining Tier 2 predecessor, route follow-up
+    // turns to it until the session is interrupted+restarted or explicitly reloaded.
+    if let Some(peer) = st.draining_peers.peer_for_session(session) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| V2Error::internal(format!("build drain forward client: {e}")))?;
+        let url = format!(
+            "{}/v2/sessions/{session}/turns",
+            peer.drain_url.trim_end_matches('/')
+        );
+        let resp =
+            client.post(url).json(&req).send().await.map_err(|e| {
+                V2Error::unavailable(format!("forward turn to draining server: {e}"))
+            })?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| V2Error::unavailable(format!("read draining turn response: {e}")))?;
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&body).into_owned();
+            return Err(V2Error::unavailable(format!(
+                "draining server returned {status}: {msg}"
+            )));
+        }
+        let parsed: pb::CreateTurnResponse = serde_json::from_slice(&body)
+            .map_err(|e| V2Error::internal(format!("decode draining turn response: {e}")))?;
+        return Ok(Json(parsed));
+    }
     st.require_session(session).await?;
     st.engine.ensure_external_turn_allowed(session).await?;
     let message = MessageId::new();
@@ -2736,6 +2993,21 @@ pub(super) async fn cancel_turn(
             .map_err(|e| V2Error::invalid_argument(e.to_string()))?
             .only_if_current;
     st.interactive(async {
+        // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
+        if let Some(peer) = st.draining_peers.peer_for_session(s) {
+            let cancelled = peer.cancel_session(s).await.map_err(|e| {
+                V2Error::unavailable(format!("draining predecessor cancel failed: {e}"))
+            })?;
+            if cancelled {
+                return Ok(Json(pb::TurnInfo {
+                    id: turn,
+                    session: s.to_string(),
+                    state: pb::TurnState::Cancelled as i32,
+                    finish: pb::FinishReason::Cancelled as i32,
+                    ..Default::default()
+                }));
+            }
+        }
         let finish = st.engine.finish_user_stop(s);
         let signalled = if only_cur {
             if st.runs.admitted_turn(s).is_some() {
@@ -2751,10 +3023,21 @@ pub(super) async fn cancel_turn(
         };
         if signalled {
             let eng = st.engine.clone();
+            let st_bg = st.clone();
             st.spawn_background(async move {
                 finish.await;
                 if !only_cur {
                     let _ = eng.cancel_service_work(s).await;
+                }
+                // On a draining predecessor, cancelling a pinned root session unpins its
+                // full tree and emits per-session `ServerStopping { reason: "handoff" }`.
+                // Cancelling a non-root child subagent keeps the root tree pinned.
+                if let Some(client) = st_bg.drain_client()
+                    && st_bg.is_root_session(s).await
+                {
+                    let tree = st_bg.collect_session_tree(s).await;
+                    st_bg.notify_session_handoff(&tree);
+                    client.unpin_sessions(tree).await;
                 }
             });
             return Ok(Json(pb::TurnInfo {

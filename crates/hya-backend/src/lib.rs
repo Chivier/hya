@@ -22,6 +22,7 @@ mod admin;
 mod bundle_cli;
 mod cli_args;
 mod daemon;
+mod daemon_handoff;
 mod frontend;
 mod headless;
 mod relay;
@@ -231,7 +232,7 @@ pub fn cli_main() -> Result<()> {
 }
 
 fn uses_single_rt(cli: &Cli) -> bool {
-    use ServerCommand::{List as ServerList, Logs, Restart, Start, Status, Stop};
+    use ServerCommand::{List as ServerList, Logs, Reload, Restart, Start, Status, Stop, Upgrade};
     use bundle_tooling::cli::BundleCommand::List;
     matches!(
         &cli.command,
@@ -248,6 +249,8 @@ fn uses_single_rt(cli: &Cli) -> bool {
                     action: Start { .. }
                         | Stop { .. }
                         | Restart { .. }
+                        | Reload { .. }
+                        | Upgrade { .. }
                         | Status(_)
                         | ServerList(_)
                         | Logs { .. }
@@ -534,6 +537,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 bind,
                 allow_host,
                 ephemeral,
+                upgrade_from,
                 relay,
             } => {
                 ensure!(
@@ -541,9 +545,19 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                     "--ephemeral conflicts with --db"
                 );
                 let path = if ephemeral { String::new() } else { db()? };
-                daemon::cmd_serve(bind, path, run_flags(&cli)?, relay, allow_host).await
+                daemon::cmd_serve(
+                    bind,
+                    path,
+                    run_flags(&cli)?,
+                    relay,
+                    allow_host,
+                    upgrade_from,
+                )
+                .await
             }
-            a @ (ServerCommand::Start { .. } | ServerCommand::Restart { .. }) => {
+            a @ (ServerCommand::Start { .. }
+            | ServerCommand::Restart { .. }
+            | ServerCommand::Upgrade { .. }) => {
                 daemon::cmd_server_action(a, db()?, run_flags(&cli)?).await
             }
             ServerCommand::List(jf) => daemon::cmd_server_list(jf.json).await,

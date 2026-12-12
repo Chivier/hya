@@ -572,6 +572,123 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
 }
 
 #[tokio::test]
+async fn unchanged_scope_watches_preserve_input_generation() {
+    use crate::app::project_scope::ProjectScopeRefresh;
+    use crate::engine::{CatalogScope, RuntimeCatalogRefresh};
+
+    let f = Fixture::build_without_direct_load().await;
+    let dir = f._dir.path();
+    let runtime = f.engine.runtime_registry();
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(dir.join("registry.sqlite3"))
+            .with_config_file(dir.join("config.toml")),
+    ));
+    for scope in [
+        CatalogScope::Global,
+        CatalogScope::Directory(dir.to_owned()),
+    ] {
+        refresh.watch_scope(&runtime, &scope, dir);
+        let generation = refresh.input_generation();
+        let updates = refresh.path_updates();
+        assert!(updates > 0);
+        for _ in 0..10 {
+            refresh.watch_scope(&runtime, &scope, dir);
+            assert_eq!(refresh.path_updates(), updates);
+            assert_eq!(refresh.input_generation(), generation);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
+    let f = Fixture::build_without_direct_load().await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    install_host_peer(&registry, prepared(), 1).await;
+    // This peer requires host interfaces unavailable without a host runtime.
+    let refresh =
+        InstalledBundleRefresh::new(path).with_config_file(f._dir.path().join("config.toml"));
+    let runtime = f.engine.runtime_registry();
+    assert!(refresh.refresh_watched(&runtime).await.is_err());
+    let failed = refresh.base_catalogs();
+    assert!(!refresh.diagnostics().is_empty());
+    for _ in 0..10 {
+        assert!(!refresh.refresh_watched(&runtime).await.unwrap());
+        assert!(Arc::ptr_eq(&failed, &refresh.base_catalogs()));
+    }
+    assert!(refresh.refresh_explicit(&runtime).await.is_err());
+    assert!(!Arc::ptr_eq(&failed, &refresh.base_catalogs()));
+}
+
+#[tokio::test]
+async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
+    let f = Fixture::build_without_direct_load().await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let mut refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+    install_host_peer(&registry, prepared(), 1).await;
+    refresh.refresh_explicit(&runtime).await.unwrap();
+    let _turn = runtime.bind_turn(f._dir.path()).unwrap();
+    let native = |refresh: &InstalledBundleRefresh, catalog: &PreparedCatalog| {
+        let bundle = &catalog.bundles()[0];
+        let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+        let key = (
+            ID.to_owned(),
+            fingerprint(bundle, &config, false).unwrap(),
+            false,
+        );
+        refresh.source_cache().get(&key).unwrap().native.unwrap()
+    };
+    let first = Arc::downgrade(native(&refresh, prepared()).loaded.get_if_loaded().unwrap());
+    let mut previous = None;
+    for revision in 2..=6 {
+        let catalog = prepare_host_peer(revision);
+        // Seed the native descriptor cache so `with_defer_cached_services(true)`
+        // always takes the lazy deferred-START path even on a cold runner cache.
+        if Negotiated::try_load_cached(&catalog.bundles()[0], false)
+            .unwrap()
+            .is_none()
+        {
+            let primed = Negotiated::load(&catalog.bundles()[0], false).unwrap();
+            if let Some(raw) = primed.loaded.get_if_loaded() {
+                raw.shutdown().await;
+            }
+        }
+        registry.uninstall(ID).await.unwrap();
+        install_host_peer(&registry, &catalog, revision).await;
+        // Leave the deferred START queue unconsumed across publication.
+        refresh = refresh.with_defer_cached_services(true);
+        assert!(refresh.refresh_watched(&runtime).await.unwrap());
+        let loaded = native(&refresh, &catalog)
+            .loaded
+            .get_or_load_async()
+            .await
+            .unwrap();
+        if let Some((weak, mut shutdown)) =
+            previous.replace((Arc::downgrade(&loaded), loaded.shutdown_result()))
+        {
+            assert_eq!(weak.strong_count(), 0);
+            let report =
+                tokio::time::timeout(Duration::from_secs(15), shutdown.wait_for(Option::is_some))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(report.as_ref().unwrap().finish_status, Some(STATUS_OK));
+        }
+        assert!(first.upgrade().is_some());
+    }
+    assert_eq!(refresh.take_deferred_services().len(), 1);
+}
+
+#[tokio::test]
 async fn deferred_service_start_handles_retirement_late_start_and_failure_replacement() {
     // 1. Retired generation blocks deferred start before the detached stop_services task runs.
     {

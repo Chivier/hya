@@ -97,6 +97,7 @@ struct InteractionQueues {
     control: Option<Arc<dyn crate::server::PermissionsControl>>,
     catalog_updates: tokio::sync::broadcast::Sender<Value>,
     metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
+    drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
 fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
@@ -377,6 +378,7 @@ impl AppHostRuntime {
             control: st.permissions_control.clone(),
             catalog_updates: st.catalog_updates.clone(),
             metadata_epoch: st.metadata_epoch.clone(),
+            drain_client: Arc::clone(&st.drain_client),
         });
         for mut rx in [
             st.permission_requests.subscribe(),
@@ -791,6 +793,15 @@ impl AppHostRuntime {
             )
             .await
             .map_err(map_core)?;
+        // If this process is a draining Tier 2 predecessor, immediately pin the newly
+        // spawned subagent session so its turns & events stay isolated in this generation.
+        if let Some(dc) = self
+            .interactions
+            .get()
+            .and_then(|q| q.drain_client.lock().ok().and_then(|g| g.clone()))
+        {
+            dc.pin_sessions(vec![child]).await;
+        }
         let lease = engine.try_begin_turn(child).map_err(map_turn)?;
         let turn_id = lease.turn_id();
         if let Some(started) = started {
@@ -1185,7 +1196,7 @@ impl HostRuntime for AppHostRuntime {
             let _p = self.pin_proj(session);
             let mut events = events;
             if let Ok(engine) = self.engine() {
-                let router = engine.provider_router();
+                let router = engine.provider_router_for_session(Some(session));
                 for event in &mut events { Self::price_side_call(&router, event); }
             }
             let app = self.storage.append_events(session, claim, events).await?;
@@ -1196,8 +1207,10 @@ impl HostRuntime for AppHostRuntime {
             let fences: Vec<_> = batch.release.iter().filter_map(lease_fence).collect();
             let mut batch = batch;
             if let Ok(engine) = self.engine() {
-                let router = engine.provider_router();
-                for (_, event) in &mut batch.events { Self::price_side_call(&router, event); }
+                for (sid, event) in &mut batch.events {
+                    let router = engine.provider_router_for_session(Some(*sid));
+                    Self::price_side_call(&router, event);
+                }
             }
             let app = self.storage.append_batch(batch).await?;
             self.publish_and_close_archived(&app.envelopes).await;

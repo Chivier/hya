@@ -48,6 +48,14 @@ service Process {
   //
   // hya.http: POST /v2/tui-hydrate
   rpc HydrateTui(HydrateTuiRequest) returns (HydrateTuiResponse);
+
+  // Trigger an online server hot-reload: Tier 1 (`binary = false`) reloads
+  // config, providers, MCP declarations, and bundle runtime generations in
+  // process; Tier 2 (`binary = true`) hands off listeners to an updated
+  // `hya` binary on disk while draining active sessions without interruption.
+  //
+  // hya.http: POST /v2/server:reload
+  rpc ReloadServer(ReloadServerRequest) returns (ReloadServerResponse);
 }
 
 message GetHealthRequest {}
@@ -57,6 +65,12 @@ message GetHealthResponse {
   bool ok = 1;
   // Backend aggregate release version.
   string version = 2;
+  // Current server-wide runtime generation (monotonic counter bumped on Tier 1 reloads).
+  uint64 generation = 3;
+  // Unique per-process server instance id (distinguishes Tier 2 server processes even on the same port).
+  string instance_id = 4;
+  // True while this server process is draining pinned active sessions after Tier 2 handoff.
+  bool draining = 5;
 }
 
 message GetLocationRequest {
@@ -76,6 +90,18 @@ message LocationInfo {
   uint32 pid = 3;
   // Backend aggregate release version.
   string version = 4;
+  // Current server-wide runtime generation (bumped on Tier 1 reloads).
+  uint64 generation = 5;
+  // Unique per-process server instance id (distinguishes Tier 2 processes).
+  string instance_id = 6;
+  // True while this process is draining pinned active sessions after Tier 2 handoff.
+  bool draining = 7;
+  // Optional private loopback URL for pinned-session RPCs while draining.
+  string drain_url = 8;
+  // URL of the replacement server generation (may equal the main URL on same-port FD handoff).
+  string replacement_url = 9;
+  // Digest/version fingerprint of the installed TUI + SDK assets on disk next to the server.
+  string tui_build_id = 10;
 }
 
 message GetConfigRequest {
@@ -234,4 +260,31 @@ message HydrateTuiResponse {
   repeated TuiExtensionDescriptor tui_extensions = 21;
   // Bundle inventory for the active scope.
   repeated BundleSummary bundles = 22;
+  // Runtime generation of the returned catalogs and TUI extensions.
+  uint64 catalog_generation = 23;
+}
+
+message ReloadServerRequest {
+  // Optional directory scope whose Project overlay is also refreshed; empty for global.
+  string directory = 1;
+  // False: Tier 1 in-process reload of config, providers, MCP, and bundles.
+  // True: Tier 2 spawn/handoff to an updated `hya` binary on disk.
+  bool binary = 2;
+}
+
+message ReloadServerResponse {
+  // Server runtime generation after the reload.
+  uint64 generation = 1;
+  // Server instance id serving new connections after the reload.
+  string instance_id = 2;
+  // Release version of the active server generation.
+  string version = 3;
+  // True when a Tier 2 cross-binary handoff was initiated.
+  bool handoff_started = 4;
+  // URL of the active server generation for new connections.
+  string next_url = 5;
+  // Fingerprint of the installed TUI + SDK assets on disk.
+  string tui_build_id = 6;
+  // Non-fatal bundle/component refresh errors; failed bundles kept their previous generation.
+  repeated BundleRefreshError errors = 7;
 }
