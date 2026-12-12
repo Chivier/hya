@@ -1158,6 +1158,25 @@ async fn provider_types_and_remove_inner() {
     let (status, _) = send(&app, Method::GET, "/v2/auth/logins/nope", Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    for id in ["logins", "provider-types"] {
+        let path = format!("/v2/auth/{id}");
+        let (status, body) = send(&app, Method::PUT, &path, json!({"apiKey":"fixture"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            hya_backend::app::auth::load_token_in(&env.auth, id)
+                .unwrap()
+                .as_deref(),
+            Some("fixture")
+        );
+        let (status, body) = send(&app, Method::DELETE, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            hya_backend::app::auth::load_token_in(&env.auth, id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     // Add a provider with a key, then remove it with the key.
     let (status, body) = send(
         &app,
