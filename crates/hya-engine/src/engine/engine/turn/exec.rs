@@ -1587,7 +1587,7 @@ impl TurnToolGate<'_> {
                             resolved,
                             &call.input,
                             &tctx,
-                            reported.as_deref(),
+                            reported.as_ref().and(effects.as_ref()),
                         )
                         .await
                         {
@@ -2022,24 +2022,24 @@ pub(crate) async fn prepare_capture(
     resolved: &ResolvedTool,
     input: &Value,
     ctx: &ToolCtx,
-    reported: Option<&ReportedEffects>,
+    queried: Option<&ToolCallEffects>,
 ) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
-    // An override can serve a virtual workspace. A same-named local file
-    // then supplies neither a valid observation nor a preimage for undo.
-    if let Some(rep) = reported
-        && !(rep.reads.is_empty() && rep.writes.is_empty())
-        && rep
-            .reads
+    // Use the same combined selector and query targets as the scheduler.
+    // A virtual write can also declare real local files for undo.
+    let mut cap = if queried.is_some_and(|e| {
+        e.read_set
             .iter()
-            .chain(&rep.writes)
-            .all(|t| t.contains("://"))
-    {
-        return Ok((slot, FileCapture::default()));
-    }
-    let mut cap = FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await;
-    if let Some(rep) = reported {
-        capture_reported_writes(&mut cap, ctx, &rep.writes).await;
+            .chain(&e.write_set)
+            .any(|t| matches!(t, ResourceKey::Uri(_)))
+            && !e.read_set.iter().any(|t| matches!(t, ResourceKey::Path(_)))
+    }) {
+        FileCapture::default()
+    } else {
+        FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await
+    };
+    if let Some(effects) = queried {
+        capture_reported_writes(&mut cap, ctx, effects).await;
     }
     Ok((slot, cap))
 }
@@ -2095,21 +2095,25 @@ fn resolved_writes<'a>(wd: &'a Path, targets: &'a [String]) -> impl Iterator<Ite
         .filter_map(|t| project_scope::resolve_path(&tpath::resolve_file(wd, t)).ok())
 }
 
-async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, targets: &[String]) {
-    if targets.is_empty() {
+async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, effects: &ToolCallEffects) {
+    if effects.write_set.is_empty() {
         return;
     }
     let ws = ProjectScope::for_ctx(ctx);
-    for path in resolved_writes(&ctx.workdir, targets) {
+    for target in &effects.write_set {
+        let ResourceKey::Path(resource) = target else {
+            continue;
+        };
+        let path = resource.path();
         let res = Resource::Path(path.to_string_lossy().into_owned());
-        if ws.contains(&path)
+        if ws.contains(path)
             && ctx
                 .permission
                 .check_non_interactive(Action::Edit, &res, None)
                 .await
                 .is_ok()
         {
-            cap.add_paths([path]).await;
+            cap.add_paths([path.to_path_buf()]).await;
         }
     }
 }
