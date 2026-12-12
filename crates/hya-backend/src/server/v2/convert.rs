@@ -1035,6 +1035,17 @@ fn sse(
                         }
                         SseAction::Other
                     }
+                    res = s.update_progress.recv(), if s.open[10] => {
+                        match res {
+                            Ok(ev) => {
+                                write_sse_frame(&mut buf, &notice_frame("", P::UpdateProgress(ev)));
+                                count += 1;
+                            }
+                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
+                            Err(RecvError::Closed) => { s.open[10] = false; }
+                        }
+                        SseAction::Other
+                    }
                     res = s.session_gen.recv(), if s.open[8] => {
                         match res {
                             Ok((sid, ev)) => {

@@ -277,8 +277,11 @@ fn check_local_file_releases_url(
     let mut candidates = Vec::new();
     let trimmed = requested_version.trim().trim_start_matches('v');
     if !trimmed.is_empty() {
+        candidates.push(base_dir.join(format!("download/v{trimmed}")));
         candidates.push(base_dir.join(format!("v{trimmed}")));
         candidates.push(base_dir.join(trimmed));
+    } else {
+        candidates.push(base_dir.join("latest/download"));
     }
     candidates.push(base_dir);
     for dir in candidates {
@@ -292,6 +295,7 @@ fn check_local_file_releases_url(
 fn check_update_from_manifest(
     manifest: crate::install_layout::ReleaseManifest,
     current_version: String,
+    bundles_mode: Option<&str>,
     rollback_available: bool,
     previous_version: String,
     in_progress: bool,
@@ -309,12 +313,16 @@ fn check_update_from_manifest(
         _ => target_version != current_version,
     };
     let (online_handoff, handoff_note) = evaluate_manifest_handoff_compat(&manifest);
-    let bundles_to_update: Vec<String> = manifest
-        .bundles
-        .min_official_versions
-        .keys()
-        .cloned()
-        .collect();
+    let bundles_to_update: Vec<String> = if bundles_mode == Some("none") {
+        Vec::new()
+    } else {
+        manifest
+            .bundles
+            .min_official_versions
+            .keys()
+            .cloned()
+            .collect()
+    };
     let bundles_update_needed = !bundles_to_update.is_empty();
     let release_url = if !manifest.tag.is_empty() {
         format!(
@@ -342,6 +350,125 @@ fn check_update_from_manifest(
         rollback_available,
         previous_version,
         in_progress,
+    }
+}
+
+fn normalize_cli_check_update_output(
+    parsed: CliCheckUpdateOutput,
+    current_version: String,
+    bundles_mode: Option<&str>,
+    local_rollback_available: bool,
+    local_previous_version: String,
+    in_progress: bool,
+) -> pb::CheckUpdateResponse {
+    let resolved_current = if parsed.current_version.is_empty() {
+        current_version
+    } else {
+        parsed.current_version
+    };
+    let target_version = if parsed.target_version.is_empty() {
+        resolved_current.clone()
+    } else {
+        parsed.target_version
+    };
+    let (manifest_handoff, manifest_note) = parsed
+        .manifest
+        .as_ref()
+        .map_or((true, String::new()), evaluate_manifest_handoff_compat);
+    let online_handoff = parsed.online_handoff.unwrap_or(true) && manifest_handoff;
+    let handoff_note = if !parsed.handoff_note.is_empty() {
+        parsed.handoff_note
+    } else {
+        manifest_note
+    };
+    let skip_bundles = bundles_mode == Some("none") || parsed.bundles_summary.trim() == "mode=none";
+    let bundles_to_update = if skip_bundles {
+        Vec::new()
+    } else if !parsed.bundles_to_update.is_empty() {
+        parsed.bundles_to_update
+    } else {
+        parsed
+            .manifest
+            .as_ref()
+            .map(|m| m.bundles.min_official_versions.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let bundles_update_needed = if skip_bundles {
+        false
+    } else {
+        parsed
+            .bundles_update_needed
+            .unwrap_or(!bundles_to_update.is_empty())
+    };
+    let release_url = if !parsed.release_url.is_empty() {
+        parsed.release_url
+    } else {
+        parsed
+            .manifest
+            .as_ref()
+            .filter(|m| !m.tag.is_empty())
+            .map(|m| {
+                format!(
+                    "https://github.com/chrono-foundry/hya/releases/tag/{}",
+                    m.tag
+                )
+            })
+            .unwrap_or_default()
+    };
+    let summary = if !parsed.summary.is_empty() {
+        parsed.summary
+    } else if parsed.update_available {
+        format!("hya {target_version} available (current {resolved_current})")
+    } else {
+        format!("hya {resolved_current} is up to date")
+    };
+    let rollback_available = parsed
+        .rollback_available
+        .unwrap_or(local_rollback_available);
+    let previous_version = parsed
+        .previous_version
+        .filter(|v| !v.is_empty())
+        .unwrap_or(local_previous_version);
+    pb::CheckUpdateResponse {
+        current_version: resolved_current,
+        target_version,
+        update_available: parsed.update_available,
+        online_handoff,
+        handoff_note,
+        bundles_update_needed,
+        bundles_to_update,
+        release_url,
+        summary,
+        rollback_available,
+        previous_version,
+        in_progress,
+    }
+}
+
+fn canonical_or_abs_path(p: &Path) -> PathBuf {
+    p.canonicalize()
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bool {
+    let needle = canonical_or_abs_path(db_path);
+    profile_dbs
+        .iter()
+        .any(|(_, pdb)| canonical_or_abs_path(Path::new(pdb)) == needle)
+}
+
+/// Return `--db <path>` when the serving daemon runs on a custom database outside
+/// `profile_dbs()`, so `hya update` / `hya update --rollback` upgrades this daemon
+/// instead of skipping it. When the daemon's DB is a standard profile DB, returns
+/// `None` so all active profile daemons upgrade together.
+fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
+    let db_path = &st.store().paths()?.database;
+    let profiles = crate::profile_dbs().unwrap_or_default();
+    if is_db_in_profile_list(db_path, &profiles) {
+        None
+    } else {
+        Some(db_path.to_string_lossy().into_owned())
     }
 }
 
@@ -375,112 +502,53 @@ pub(super) async fn check_update(
     if output.status.success()
         && let Ok(parsed) = serde_json::from_slice::<CliCheckUpdateOutput>(&output.stdout)
     {
-        let target_version = if parsed.target_version.is_empty() {
-            current_version.clone()
-        } else {
-            parsed.target_version
-        };
-        let (manifest_handoff, manifest_note) = parsed
-            .manifest
-            .as_ref()
-            .map_or((true, String::new()), evaluate_manifest_handoff_compat);
-        let online_handoff = parsed.online_handoff.unwrap_or(true) && manifest_handoff;
-        let handoff_note = if !parsed.handoff_note.is_empty() {
-            parsed.handoff_note
-        } else {
-            manifest_note
-        };
-        let bundles_to_update = if !parsed.bundles_to_update.is_empty() {
-            parsed.bundles_to_update
-        } else {
-            parsed
-                .manifest
-                .as_ref()
-                .map(|m| m.bundles.min_official_versions.keys().cloned().collect())
-                .unwrap_or_default()
-        };
-        let bundles_update_needed = parsed
-            .bundles_update_needed
-            .unwrap_or(!bundles_to_update.is_empty() || !parsed.bundles_summary.is_empty());
-        let release_url = if !parsed.release_url.is_empty() {
-            parsed.release_url
-        } else {
-            parsed
-                .manifest
-                .as_ref()
-                .filter(|m| !m.tag.is_empty())
-                .map(|m| {
-                    format!(
-                        "https://github.com/chrono-foundry/hya/releases/tag/{}",
-                        m.tag
-                    )
-                })
-                .unwrap_or_default()
-        };
-        let summary = if !parsed.summary.is_empty() {
-            parsed.summary
-        } else if !parsed.bundles_summary.is_empty() {
-            parsed.bundles_summary
-        } else if parsed.update_available {
-            format!("hya {target_version} available (current {current_version})")
-        } else {
-            format!("hya {current_version} is up to date")
-        };
-        let rollback_available = parsed
-            .rollback_available
-            .unwrap_or(local_rollback_available);
-        let previous_version = parsed
-            .previous_version
-            .filter(|v| !v.is_empty())
-            .unwrap_or(local_previous_version);
-        return Ok(Json(pb::CheckUpdateResponse {
-            current_version: if parsed.current_version.is_empty() {
-                current_version
-            } else {
-                parsed.current_version
-            },
-            target_version,
-            update_available: parsed.update_available,
-            online_handoff,
-            handoff_note,
-            bundles_update_needed,
-            bundles_to_update,
-            release_url,
-            summary,
-            rollback_available,
-            previous_version,
+        return Ok(Json(normalize_cli_check_update_output(
+            parsed,
+            current_version,
+            bundles_mode,
+            local_rollback_available,
+            local_previous_version,
             in_progress,
-        }));
+        )));
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     let unsupported_cli = stderr.contains("unexpected argument '--check'")
         || stderr.contains("unrecognized")
         || stderr.contains("wasn't expected");
-    if unsupported_cli {
+    let missing_file_sums = std::env::var("HYA_RELEASES_URL")
+        .is_ok_and(|u| u.starts_with("file://"))
+        && stderr.contains("SHA256SUMS")
+        && (stderr.contains("No such file")
+            || stderr.contains("NotFound")
+            || stderr.contains("os error 2"));
+    if unsupported_cli || missing_file_sums {
         if let Some(manifest) = check_local_file_releases_url(requested_version) {
             return Ok(Json(check_update_from_manifest(
                 manifest,
                 current_version,
+                bundles_mode,
                 local_rollback_available,
                 local_previous_version,
                 in_progress,
             )));
         }
-        return Ok(Json(pb::CheckUpdateResponse {
-            target_version: current_version.clone(),
-            summary: format!("hya {current_version} (local check)"),
-            current_version,
-            update_available: false,
-            online_handoff: true,
-            handoff_note: String::new(),
-            bundles_update_needed: false,
-            bundles_to_update: Vec::new(),
-            release_url: String::new(),
-            rollback_available: local_rollback_available,
-            previous_version: local_previous_version,
-            in_progress,
-        }));
+        if unsupported_cli {
+            return Ok(Json(pb::CheckUpdateResponse {
+                target_version: current_version.clone(),
+                summary: format!("hya {current_version} (local check)"),
+                current_version,
+                update_available: false,
+                online_handoff: true,
+                handoff_note: String::new(),
+                bundles_update_needed: false,
+                bundles_to_update: Vec::new(),
+                release_url: String::new(),
+                rollback_available: local_rollback_available,
+                previous_version: local_previous_version,
+                in_progress,
+            }));
+        }
     }
 
     Err(V2Error::unavailable(format!(
@@ -622,6 +690,9 @@ pub(super) async fn apply_update(
     let exe = crate::install_layout::active_bin_hya()
         .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
     let mut cmd = prepare_detached_update_cmd(&exe);
+    if let Some(custom_db) = custom_db_arg_for_update(&st) {
+        cmd.arg("--db").arg(custom_db);
+    }
     cmd.args(["update", "--json-progress"]);
     let version = req.version.trim();
     if !version.is_empty() {
@@ -680,6 +751,9 @@ pub(super) async fn rollback_update(
     let exe = crate::install_layout::active_bin_hya()
         .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
     let mut cmd = prepare_detached_update_cmd(&exe);
+    if let Some(custom_db) = custom_db_arg_for_update(&st) {
+        cmd.arg("--db").arg(custom_db);
+    }
     cmd.args(["update", "--rollback", "--json-progress"]);
     if req.force {
         cmd.arg("--force");
@@ -3644,4 +3718,80 @@ pub(super) async fn cancel_turn(
         Ok(Json(info))
     })
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod update_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn cli_check_update_bundles_summary_does_not_force_bundles_needed_or_overwrite_summary() {
+        let parsed = CliCheckUpdateOutput {
+            current_version: "0.63.1".into(),
+            target_version: "0.63.1".into(),
+            update_available: false,
+            online_handoff: Some(true),
+            bundles_summary: "mode=none".into(),
+            manifest: Some(crate::install_layout::ReleaseManifest {
+                version: "0.63.1".into(),
+                tag: "v0.63.1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resp = normalize_cli_check_update_output(
+            parsed,
+            "0.63.1".into(),
+            Some("none"),
+            false,
+            String::new(),
+            false,
+        );
+        assert!(!resp.bundles_update_needed);
+        assert!(resp.bundles_to_update.is_empty());
+        assert_eq!(resp.summary, "hya 0.63.1 is up to date");
+    }
+
+    #[test]
+    fn cli_check_update_profile_mode_with_no_min_official_versions_reports_no_bundles_needed() {
+        let parsed = CliCheckUpdateOutput {
+            current_version: "0.63.1".into(),
+            target_version: "0.64.0".into(),
+            update_available: true,
+            online_handoff: Some(true),
+            bundles_summary: "mode=profile".into(),
+            manifest: Some(crate::install_layout::ReleaseManifest {
+                version: "0.64.0".into(),
+                tag: "v0.64.0".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resp = normalize_cli_check_update_output(
+            parsed,
+            "0.63.1".into(),
+            Some("profile"),
+            false,
+            String::new(),
+            false,
+        );
+        assert!(!resp.bundles_update_needed);
+        assert_eq!(resp.summary, "hya 0.64.0 available (current 0.63.1)");
+    }
+
+    #[test]
+    fn custom_db_detection_distinguishes_profile_dbs_from_custom_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_db = dir.path().join("state/hya/sessions.db");
+        let work_db = dir.path().join("state/hya/profiles/work/sessions.db");
+        let custom_db = dir.path().join("data/hya/sessions.db");
+        let profiles = vec![
+            ("default".into(), default_db.to_string_lossy().into_owned()),
+            ("work".into(), work_db.to_string_lossy().into_owned()),
+        ];
+        assert!(is_db_in_profile_list(&default_db, &profiles));
+        assert!(is_db_in_profile_list(&work_db, &profiles));
+        assert!(!is_db_in_profile_list(&custom_db, &profiles));
+    }
 }

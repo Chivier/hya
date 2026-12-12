@@ -1860,7 +1860,31 @@ fn system_update_check_and_release_manifest_build_ids() -> TestResult {
         "{check}"
     );
 
-    // 3. Invalid bundlesMode query is rejected with 400.
+    // 3. bundlesMode=none reports bundlesUpdateNeeded=false and human-readable summary.
+    let (st, check_none) = http_json(
+        &url,
+        "GET",
+        "/v2/system/update/check?bundlesMode=none",
+        None,
+    )?;
+    assert_eq!(
+        st, 200,
+        "GET /v2/system/update/check?bundlesMode=none: {check_none}"
+    );
+    assert_ne!(
+        check_none["bundlesUpdateNeeded"],
+        Value::Bool(true),
+        "bundlesMode=none must not claim bundlesUpdateNeeded: {check_none}"
+    );
+    assert!(
+        !check_none["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("mode="),
+        "summary must be human-readable, not raw bundles_summary: {check_none}"
+    );
+
+    // 4. Invalid bundlesMode query is rejected with 400.
     let (st, bad) = http_json(
         &url,
         "GET",
@@ -1868,6 +1892,22 @@ fn system_update_check_and_release_manifest_build_ids() -> TestResult {
         None,
     )?;
     assert_eq!(st, 400, "invalid bundlesMode should return 400: {bad}");
+
+    // 5. HTTP/SSE `/v2/events/stream` delivers `updateProgress` frames when ApplyUpdate starts.
+    let mut sse = open_sse(&url)?;
+    let (st, apply) = http_json(
+        &url,
+        "POST",
+        "/v2/system/update:apply",
+        Some(&json!({ "bundlesMode": "none" })),
+    )?;
+    assert_eq!(st, 200, "POST /v2/system/update:apply: {apply}");
+    assert_eq!(apply["started"], Value::Bool(true));
+    let seen = read_sse_until(&mut sse, "updateProgress", Duration::from_secs(5))?;
+    assert!(
+        seen.contains("updateProgress"),
+        "HTTP/SSE global stream must emit updateProgress frames: {seen}"
+    );
 
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     Ok(())
