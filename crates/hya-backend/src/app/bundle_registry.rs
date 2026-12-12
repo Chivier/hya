@@ -1838,11 +1838,12 @@ impl BundleRegistry {
         Ok(Ok(rollback))
     }
 
-    /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction.
+    /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction
+    /// and returns the inverse snapshot needed to compensate if a subsequent step fails.
     pub(crate) async fn rollback_update_plan(
         &self,
         rollback: &UpdateRegistryRollback,
-    ) -> Result<(), BundleRegistryError> {
+    ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
         use base64::Engine as _;
 
         let mut decoded = Vec::with_capacity(rollback.previous.len());
@@ -1927,16 +1928,54 @@ impl BundleRegistry {
             )
             .await;
         }
+        let cur_snap = Self::snapshot_from_transaction(&mut tx).await?;
+        let mut cur_recs: BTreeMap<_, _> = cur_snap
+            .bundles
+            .into_iter()
+            .map(|l| (l.record.bundle_id.clone(), l.record))
+            .collect();
+        let save_record = |rec: BundleRegistryRecord| SavedRegistryRecord {
+            bundle_id: rec.bundle_id,
+            version: rec.version,
+            publisher: rec.publisher,
+            source_digest_hex: hex::encode(rec.source_digest),
+            trust_tier: trust_tier_label(rec.trust_tier).to_owned(),
+            archive_sha256_hex: rec.archive_sha256.map(hex::encode),
+            sigstore_bundle_json: rec.sigstore_bundle_json,
+            signed_archive_b64: rec
+                .signed_archive
+                .as_ref()
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+            prepared_digest: rec.prepared_digest,
+            prepared_bytes_b64: base64::engine::general_purpose::STANDARD
+                .encode(&rec.prepared_bytes),
+            installed_at: rec.installed_at,
+        };
+        let mut inverse_previous = Vec::new();
+        let mut inverse_inserted_ids = Vec::new();
         for id in &rollback.inserted_ids {
+            if let Some(rec) = cur_recs.remove(id) {
+                inverse_previous.push(save_record(rec));
+            }
             let _ = delete_bundle_rows(&mut tx, id).await?;
         }
         for (rec, bundle) in decoded {
+            if let Some(existing) = cur_recs.remove(&rec.bundle_id) {
+                inverse_previous.push(save_record(existing));
+            } else {
+                inverse_inserted_ids.push(rec.bundle_id.clone());
+            }
             write_registry_record(&mut tx, rec, &bundle).await?;
         }
-        advance_generation(&mut tx, rollback.committed_generation).await?;
+        let committed_generation =
+            advance_generation(&mut tx, rollback.committed_generation).await?;
         tx.commit().await?;
         checkpoint_wal_truncate(&self.pool).await;
-        Ok(())
+        Ok(UpdateRegistryRollback {
+            committed_generation,
+            previous: inverse_previous,
+            inserted_ids: inverse_inserted_ids,
+        })
     }
 
     pub async fn plan_install(
@@ -5334,16 +5373,21 @@ mod tests {
         assert_eq!(rb.previous[0].version, "1.0.0");
 
         // Rollback restores 1.0.0 cleanly.
-        reg.rollback_update_plan(&rb).await?;
+        let _ = reg.rollback_update_plan(&rb).await?;
         assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
 
-        // Rollback refuses to overwrite concurrent changes (CAS check).
+        // Rollback refuses to overwrite concurrent changes (CAS check) and returns inverse snapshot.
         let snap_after = reg.snapshot().await?;
         let rb2 = reg
             .commit_update_replacements(snap_after.generation, &[], vec![(v3, None)], true, true)
             .await?;
         assert!(reg.rollback_update_plan(&rb).await.is_err());
-        reg.rollback_update_plan(&rb2).await?;
+        let inv = reg.rollback_update_plan(&rb2).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
+        // Applying the inverse snapshot compensates back to 3.0.0 and produces a fresh rollback.
+        let fresh_rb = reg.rollback_update_plan(&inv).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "3.0.0");
+        let _ = reg.rollback_update_plan(&fresh_rb).await?;
         assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
         Ok(())
     }

@@ -573,4 +573,19 @@ out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$good_opentui" \
 [[ "$("$legacy_prefix/lib/hya/previous/bin/hya" --version)" == 'hya 0.63.1' ]] || fail 'legacy previous binary broken'
 [[ "$(cat "$legacy_prefix/lib/hya/bun-adapter/src/main.ts")" == 'legacy-adapter' ]] || fail 'legacy migration destroyed flat files needed by draining daemon'
 
+# 9. Standalone installer must not publish a release when a secondary bin/* entry point has a directory conflict.
+conflict_prefix="$scratch/bin-conflict"
+make_release 9.9.8
+make_release 9.9.9
+out="$(install_into "$conflict_prefix" --bare --version 9.9.8 2>&1)" || fail "initial 9.9.8 install failed: $out"
+cur_before="$(readlink "$conflict_prefix/lib/hya/current")"
+rm -f "$conflict_prefix/bin/hya-migration"
+mkdir -p "$conflict_prefix/bin/hya-migration"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)"; then
+  fail 'installer succeeded despite directory conflict on bin/hya-migration'
+fi
+[[ "$("$conflict_prefix/bin/hya" --version)" == 'hya 9.9.8' ]] || fail "failed installer changed active binary: $out"
+[[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_before" ]] || fail 'failed installer changed current symlink'
+[[ ! -L "$conflict_prefix/lib/hya/previous" ]] || fail 'failed installer unexpectedly created previous symlink'
+
 printf 'hya installer contract: ok\n'

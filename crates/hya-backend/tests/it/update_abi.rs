@@ -1758,3 +1758,243 @@ fn preflight_commit_aborts_registry_transaction_when_rollback_snapshot_write_fai
         "expected test/sample 2.0.0 after retry commit, got:\n{list_retry_txt}"
     );
 }
+
+#[test]
+fn rollback_conflict_preserves_registry_and_snapshot_save_failure_aborts_upgrade() {
+    let target = hya_backend::version::TARGET;
+
+    // Shared helper: installs 9.9.1 + test/sample 1.0.0 and builds a 9.9.2 archive whose
+    // `update-preflight --plan` emits a deterministic plan upgrading test/sample to 2.0.0.
+    let setup_case = |label: &str| {
+        let env = UpdateEnv::new();
+        let work = env.root.join(label);
+        let sample_dir = work.join("sample");
+        fs::create_dir_all(&sample_dir).unwrap();
+
+        let hya_no_db = || {
+            let mut cmd = Command::new(hya_bin());
+            cmd.current_dir(&work)
+                .env("HYA_BUILTIN_BUNDLES", "bare")
+                .env_remove("HYA_HOME")
+                .env("XDG_CONFIG_HOME", env.root.join("config"))
+                .env("XDG_DATA_HOME", env.root.join("data"))
+                .env("XDG_STATE_HOME", env.root.join("state"))
+                .env("XDG_CACHE_HOME", env.root.join("cache"));
+            cmd
+        };
+
+        for v in [1u32, 2u32] {
+            write(
+                &sample_dir.join("bundle.yaml"),
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: test/sample, publisher: test, version: {v}.0.0 }}\n"
+                ),
+            );
+            succeeded(
+                hya_no_db()
+                    .args(["bundle", "pack"])
+                    .arg(&sample_dir)
+                    .arg(work.join(format!("{v}.hyabundle")))
+                    .output()
+                    .unwrap(),
+            );
+        }
+        succeeded(
+            hya_no_db()
+                .args(["bundle", "install"])
+                .arg(work.join("1.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+        let plan_path = work.join("plan.json");
+        write(
+            &plan_path,
+            serde_json::to_string(&json!({
+                "expected_generation": 1,
+                "bundles_mode": "all",
+                "entries": [{
+                    "bundle_id": "test/sample",
+                    "version": "2.0.0",
+                    "archive_path": work.join("2.hyabundle"),
+                    "native_abi_required": false
+                }]
+            }))
+            .unwrap(),
+        );
+
+        for version in ["9.9.1", "9.9.2"] {
+            let name = format!("hya-{version}-{target}");
+            let package = env.releases.join(&name);
+            let preflight_arm = if version == "9.9.2" {
+                format!(
+                    "update-preflight) if [ \"$2\" = --plan ]; then cp '{}' \"$3\"; else exec \"$HYA_TEST_REAL_HYA\" \"$@\"; fi ;;",
+                    plan_path.display()
+                )
+            } else {
+                "update-preflight) exec \"$HYA_TEST_REAL_HYA\" \"$@\";;".to_owned()
+            };
+            executable(
+                &package.join("bin/hya"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n{preflight_arm}\n--version) echo 'hya {version}';;\n*) exit 0;;\nesac\n"
+                ),
+            );
+            executable(
+                &package.join("bin/hya-migration"),
+                &format!("#!/bin/sh\necho 'hya-migration {version}'\n"),
+            );
+            executable(
+                &package.join("lib/hya/bin/bun"),
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+            );
+            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+            let opentui_dir =
+                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+            write(
+                &opentui_dir.join("package.json"),
+                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+            );
+            write(&package.join("lib/hya/bun-adapter/build"), version);
+            write(
+                &package.join("lib/hya/tui/frontend-version.ts"),
+                format!("export const frontendVersion = \"{version}\"\n"),
+            );
+            write(&package.join("lib/hya/tui-web/build"), version);
+
+            let dir = env.releases.join(format!("download/v{version}"));
+            fs::create_dir_all(&dir).unwrap();
+            let filename = format!("{name}.tar.gz");
+            let archive = dir.join(&filename);
+            succeeded(
+                Command::new("tar")
+                    .args(["-czf"])
+                    .arg(&archive)
+                    .arg(&name)
+                    .current_dir(&env.releases)
+                    .output()
+                    .unwrap(),
+            );
+            write(
+                &dir.join("SHA256SUMS"),
+                format!(
+                    "{}  {filename}\n",
+                    digest_bytes(&fs::read(&archive).unwrap())
+                ),
+            );
+        }
+
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--version", "9.9.1", "--no-bundles", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        (env, work)
+    };
+
+    let bundle_list = |env: &UpdateEnv, work: &Path| {
+        let out = Command::new(hya_bin())
+            .current_dir(work)
+            .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env_remove("HYA_HOME")
+            .env("XDG_CONFIG_HOME", env.root.join("config"))
+            .env("XDG_DATA_HOME", env.root.join("data"))
+            .env("XDG_STATE_HOME", env.root.join("state"))
+            .env("XDG_CACHE_HOME", env.root.join("cache"))
+            .args(["bundle", "list"])
+            .output()
+            .unwrap();
+        succeeded(out.clone());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let installed_version = |env: &UpdateEnv| {
+        let out = Command::new(env.prefix.join("bin/hya"))
+            .arg("--version")
+            .output()
+            .unwrap();
+        succeeded(out.clone());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // Case A (Re-review Finding #2): blocking `lib/hya/.last-registry-rollback.json` with a
+    // directory MUST fail the upgrade and compensate the registry back to 1.0.0 while keeping 9.9.1.
+    {
+        let (env, work) = setup_case("save-conflict");
+        fs::create_dir_all(env.prefix.join("lib/hya/.last-registry-rollback.json")).unwrap();
+        let out = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--version", "9.9.2", "--bundles=all", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "upgrade must fail when .last-registry-rollback.json cannot be persisted"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let list = bundle_list(&env, &work);
+        assert!(
+            list.contains("test/sample") && list.contains("1.0.0") && !list.contains("2.0.0"),
+            "failed snapshot persistence must roll back registry to 1.0.0, got:\n{list}"
+        );
+    }
+
+    // Case B (Re-review Finding #1): directory conflict on `bin/hya-migration` during `--rollback`
+    // MUST fail without mutating the registry away from 2.0.0; removing the conflict lets retry succeed.
+    {
+        let (env, work) = setup_case("reverse-conflict");
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--version", "9.9.2", "--bundles=all", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        assert!(bundle_list(&env, &work).contains("2.0.0"));
+
+        fs::remove_file(env.prefix.join("bin/hya-migration")).unwrap();
+        fs::create_dir(env.prefix.join("bin/hya-migration")).unwrap();
+
+        let rb_fail = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !rb_fail.status.success(),
+            "rollback must fail on bin/hya-migration directory conflict"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        let list_after_fail = bundle_list(&env, &work);
+        assert!(
+            list_after_fail.contains("test/sample")
+                && list_after_fail.contains("2.0.0")
+                && !list_after_fail.contains("1.0.0"),
+            "failed rollback must keep registry on 2.0.0 to match 9.9.2 binary, got:\n{list_after_fail}"
+        );
+
+        // Removing the conflict allows rollback retry to restore BOTH 9.9.1 and 1.0.0!
+        fs::remove_dir(env.prefix.join("bin/hya-migration")).unwrap();
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let list_after_retry = bundle_list(&env, &work);
+        assert!(
+            list_after_retry.contains("test/sample")
+                && list_after_retry.contains("1.0.0")
+                && !list_after_retry.contains("2.0.0"),
+            "retry rollback must restore registry to 1.0.0, got:\n{list_after_retry}"
+        );
+    }
+}

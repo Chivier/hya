@@ -591,7 +591,10 @@ fn is_pid_alive(pid: u32) -> bool {
 /// Attempts to acquire an exclusive non-blocking lock on `lease_path` if the file exists.
 /// Returns `Ok(Some(file))` when locked, `Ok(None)` if `.lease` does not exist, or `Err(())` if
 /// another process currently holds a lease (`WouldBlock`).
-fn try_lock_for_removal(lease_path: &Path) -> std::result::Result<Option<File>, ()> {
+/// Attempts to acquire an exclusive non-blocking `flock` on `lease_path` so the caller can
+/// safely remove the owning directory while holding the returned guard. Returns `Err(())` if
+/// another process currently holds a shared lease (or if the lease file cannot be opened).
+pub(crate) fn try_lock_for_removal(lease_path: &Path) -> std::result::Result<Option<File>, ()> {
     let file = match OpenOptions::new()
         .read(true)
         .write(true)

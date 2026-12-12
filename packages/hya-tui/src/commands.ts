@@ -365,7 +365,12 @@ const completeUpdate: NonNullable<CommandSpec["complete"]> = ({ words, current, 
 async function runUpdate({ store, client }: CommandContext, { args }: CommandInvocation) {
   const parsed = parseUpdateCommand(args)
   if (parsed.action === "check") {
+    const progressSeq = store.state.updateProgressSeq
     const res = await client.checkUpdate({ ...(parsed.version ? { version: parsed.version } : {}), ...(parsed.bundlesMode ? { bundlesMode: parsed.bundlesMode } : {}) })
+    if (!res.inProgress && store.state.updateProgress && store.state.updateProgressSeq === progressSeq) {
+      store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
+      store.set("updateProgress", undefined)
+    }
     const cur = res.currentVersion || store.state.serverVersion || "unknown"
     const tgt = res.targetVersion || cur
     const lines = [

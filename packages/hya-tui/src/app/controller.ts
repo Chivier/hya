@@ -541,6 +541,23 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     store.set("updateProgress", p.done ? undefined : p)
     status(formatUpdateProgress(p))
   }
+  const reconcileUpdateProgress = async () => {
+    if (!store.state.updateProgress || store.state.updateProgress.done) return
+    const seq = store.state.updateProgressSeq
+    try {
+      const res = await client.checkUpdate({})
+      if (store.state.updateProgressSeq !== seq) return
+      if (!res.inProgress) {
+        store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
+        store.set("updateProgress", undefined)
+      }
+    } catch {
+      if (store.state.updateProgressSeq === seq) {
+        store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
+        store.set("updateProgress", undefined)
+      }
+    }
+  }
   function applyEvent(ev: StreamEvent) {
     if (ev.serverGenerationAvailable) { backend.onServerGenerationAvailable(ev.serverGenerationAvailable); return }
     if (ev.updateProgress) { applyUpdateProgress(ev.updateProgress); return }
@@ -588,7 +605,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
   function onGlobalFrame(frame: StreamFrame): void | Promise<void> {
     if (backend.onStopping(frame.event)) return
-    if (frame.resync) return (async () => { grantsChanged(); await Promise.allSettled([refreshSessionList(), refreshInteractions(), refreshSession()]) })()
+    if (frame.resync) return (async () => { grantsChanged(); await Promise.allSettled([refreshSessionList(), refreshInteractions(), refreshSession(), reconcileUpdateProgress()]) })()
     const ev = frame.event; if (!ev) return
     if (ev.serverGenerationAvailable) { backend.onServerGenerationAvailable(ev.serverGenerationAvailable); return }
     if (ev.updateProgress) { applyUpdateProgress(ev.updateProgress); return }
@@ -627,7 +644,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     globalAbort?.abort(); const ac = new AbortController(); globalAbort = ac; let delay = 800, skip = o?.skipInitialSync === true
     void (async () => {
       while (!closing && !ac.signal.aborted) {
-        try { await client.streamGlobal((f) => onGlobalFrame(f), ac.signal, async () => { delay = 800; const cat = backend.refreshStaleCatalog(); if (cat) await cat; grantsChanged(); if (skip) { skip = false; return }; await Promise.allSettled([refreshInteractions(), refreshSession()]) }) } catch {}
+        try { await client.streamGlobal((f) => onGlobalFrame(f), ac.signal, async () => { delay = 800; const cat = backend.refreshStaleCatalog(); if (cat) await cat; grantsChanged(); if (skip) { skip = false; await reconcileUpdateProgress(); return }; await Promise.allSettled([refreshInteractions(), refreshSession(), reconcileUpdateProgress()]) }) } catch {}
         if (ac.signal.aborted) break; if (!closing) backend.serverLost(); await abortSleep(ac.signal, delay); delay = Math.min(delay * 2, 15_000)
       }
     })()

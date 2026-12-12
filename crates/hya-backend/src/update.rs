@@ -703,6 +703,13 @@ impl Drop for StagedImmutableRelease {
                 return;
             }
         }
+        // Never remove a release directory while any process holds a shared `.lease` flock.
+        // Defer cleanup to lease-gated GC (`install_layout::gc_releases`) once the holder exits.
+        let Ok(_lease_guard) =
+            install_layout::try_lock_for_removal(&self.release_dir.join(LEASE_FILE))
+        else {
+            return;
+        };
         if let Err(e) = fs::remove_dir_all(&self.release_dir) {
             eprintln!(
                 "hya update: remove uncommitted release {}: {e}",
@@ -1826,14 +1833,64 @@ async fn preflight_commit(
     Ok(())
 }
 
-/// Restores a previously committed registry rollback snapshot via short CAS transaction.
-async fn preflight_rollback(rb_in: &Path) -> Result<()> {
+fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_dir()
+    {
+        bail!("write {}: Is a directory", path.display());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let name = path.file_name().map_or_else(
+        || "snapshot".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<()> {
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("create temp file {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("atomically install {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Restores a previously committed registry rollback snapshot via short CAS transaction and
+/// returns the inverse snapshot so callers can compensate if a later step fails.
+async fn preflight_rollback_with_inverse(rb_in: &Path) -> Result<Option<UpdateRegistryRollback>> {
     let raw = fs::read(rb_in).with_context(|| format!("read {}", rb_in.display()))?;
     let rb: UpdateRegistryRollback =
         serde_json::from_slice(&raw).with_context(|| format!("parse {}", rb_in.display()))?;
     if let Some(reg) = admin::existing_registry().await? {
-        reg.rollback_update_plan(&rb).await?;
+        let inv = reg.rollback_update_plan(&rb).await?;
+        return Ok(Some(inv));
     }
+    Ok(None)
+}
+
+/// Restores a previously committed registry rollback snapshot via short CAS transaction.
+async fn preflight_rollback(rb_in: &Path) -> Result<()> {
+    let _ = preflight_rollback_with_inverse(rb_in).await?;
     Ok(())
 }
 
@@ -2034,6 +2091,61 @@ impl Drop for TempFilesCleanup {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// Validates that activating `release_dir` into `prefix` has no obvious filesystem destination
+/// conflicts (e.g. a directory occupying a `bin/*` or shipped `bundles/hya-*.hyabundle` path).
+fn validate_activation_targets(prefix: &Path, release_dir: &Path) -> Result<()> {
+    let release_bin = release_dir.join("bin");
+    let prefix_bin = prefix.join("bin");
+    if release_bin.is_dir() {
+        for ent in fs::read_dir(&release_bin)
+            .with_context(|| format!("read release bin {}", release_bin.display()))?
+        {
+            let ent = ent?;
+            if !ent.file_type()?.is_dir() {
+                let name = ent.file_name();
+                let dst = prefix_bin.join(&name);
+                if let Ok(meta) = fs::symlink_metadata(&dst)
+                    && meta.file_type().is_dir()
+                {
+                    let link_target = PathBuf::from("../lib/hya/current/bin").join(&name);
+                    bail!(
+                        "atomically replace symlink {} -> {}: Is a directory",
+                        dst.display(),
+                        link_target.display()
+                    );
+                }
+            }
+        }
+    }
+    let rel_bundles = release_dir.join("bundles");
+    let live_bundles = prefix.join("bundles");
+    if rel_bundles.is_dir()
+        && let Ok(meta) = fs::symlink_metadata(&live_bundles)
+        && !meta.file_type().is_dir()
+    {
+        bail!(
+            "cannot install shipped bundles: {} is not a directory",
+            live_bundles.display()
+        );
+    }
+    if live_bundles.is_dir() {
+        for ent in fs::read_dir(&live_bundles)
+            .with_context(|| format!("read live bundles {}", live_bundles.display()))?
+        {
+            let ent = ent?;
+            let name = ent.file_name();
+            if is_shipped_bundle_name(&name) {
+                ensure!(
+                    !ent.file_type()?.is_dir(),
+                    "cannot replace shipped bundle directory {}",
+                    ent.path().display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates and atomically activates `release_dir` at `new_target` (relative to `<prefix>/lib/hya`),
@@ -2347,6 +2459,9 @@ async fn run_rollback(
         .unwrap_or_else(|| "previous".to_owned());
     progress.set_version(&prev_version);
 
+    // Preflight entry-point and bundle destination conflicts before mutating registry or daemons.
+    validate_activation_targets(&prep.prefix, &prev_dir)?;
+
     let running = running_servers(db).await?;
     let saved_rb_path = prep.prefix.join(LAST_ROLLBACK_FILE);
     if !running.is_empty() {
@@ -2354,7 +2469,9 @@ async fn run_rollback(
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
     }
 
-    // Best-effort restore of the saved bundle registry snapshot if generation still matches.
+    // Best-effort restore of the saved bundle registry snapshot if generation still matches,
+    // retaining the inverse snapshot so we can compensate if handoff or activation fails.
+    let mut inverse_registry_rb: Option<UpdateRegistryRollback> = None;
     if saved_rb_path.is_file() {
         progress.emit(
             "rollback",
@@ -2363,10 +2480,27 @@ async fn run_rollback(
             false,
             None,
         );
-        if let Err(err) = preflight_rollback(&saved_rb_path).await {
-            tracing::warn!(%err, "skipping saved bundle registry rollback (registry moved on)");
+        match preflight_rollback_with_inverse(&saved_rb_path).await {
+            Ok(inv) => inverse_registry_rb = inv,
+            Err(err) => {
+                tracing::warn!(%err, "skipping saved bundle registry rollback (registry moved on)");
+            }
         }
     }
+
+    let compensate_registry = |inv: Option<UpdateRegistryRollback>, saved_path: PathBuf| async move {
+        let Some(inv) = inv else {
+            return Ok::<(), anyhow::Error>(());
+        };
+        if let Some(reg) = admin::existing_registry().await? {
+            let fresh_rb = reg.rollback_update_plan(&inv).await?;
+            // Keep the saved rollback file generation-aligned for a future retry.
+            if let Ok(bytes) = serde_json::to_vec_pretty(&fresh_rb) {
+                let _ = write_private_bytes_atomic(&saved_path, &bytes);
+            }
+        }
+        Ok(())
+    };
 
     if !running.is_empty() {
         progress.emit(
@@ -2385,19 +2519,30 @@ async fn run_rollback(
         )
         .await
         {
+            let mut comp_errs = Vec::new();
+            if let Err(e) = compensate_registry(inverse_registry_rb, saved_rb_path.clone()).await {
+                comp_errs.push(format!("compensate bundle registry: {e:#}"));
+            }
             if !switched.is_empty()
                 && let Ok(cur_dir) = cur_link.canonicalize()
-            {
-                let _ = reverse_hot_rollback_servers(
+                && let Err(e) = reverse_hot_rollback_servers(
                     &cur_dir.join("bin/hya"),
                     &switched,
                     args.allow_restart_in_session,
                     args.json_progress,
                 )
-                .await;
+                .await
+            {
+                comp_errs.push(format!("{e:#}"));
             }
             thaw_running_daemons(&running).await;
-            return Err(err.context("failed to hand off running daemons to previous release"));
+            if comp_errs.is_empty() {
+                return Err(err.context("failed to hand off running daemons to previous release"));
+            }
+            return Err(err.context(format!(
+                "failed to hand off running daemons to previous release ({})",
+                comp_errs.join("; ")
+            )));
         }
     }
 
@@ -2408,7 +2553,30 @@ async fn run_rollback(
         false,
         None,
     );
-    activate_release_at(&prep.prefix, &prev_target, &prev_dir)?;
+    if let Err(err) = activate_release_at(&prep.prefix, &prev_target, &prev_dir) {
+        let mut comp_errs = Vec::new();
+        if let Err(e) = compensate_registry(inverse_registry_rb, saved_rb_path.clone()).await {
+            comp_errs.push(format!("compensate bundle registry: {e:#}"));
+        }
+        if !running.is_empty() {
+            if let Ok(cur_dir) = cur_link.canonicalize()
+                && let Err(e) = reverse_hot_rollback_servers(
+                    &cur_dir.join("bin/hya"),
+                    &running,
+                    args.allow_restart_in_session,
+                    args.json_progress,
+                )
+                .await
+            {
+                comp_errs.push(format!("{e:#}"));
+            }
+            thaw_running_daemons(&running).await;
+        }
+        if comp_errs.is_empty() {
+            return Err(err);
+        }
+        return Err(err.context(comp_errs.join("; ")));
+    }
     let _ = fs::remove_file(&saved_rb_path);
     progress.emit(
         "complete",
@@ -2666,8 +2834,8 @@ async fn run_upgrade(
         }
     }
 
-    // Phase 5: Non-destructively migrate any legacy flat prefix, then atomically flip `previous`,
-    // `current`, and `bin/*` symlinks.
+    // Phase 5: Durably persist any registry rollback snapshot, migrate any legacy flat prefix,
+    // and atomically flip `previous`, `current`, `bin/*`, and shipped `bundles/`.
     progress.emit(
         "activating",
         90,
@@ -2675,12 +2843,55 @@ async fn run_upgrade(
         false,
         None,
     );
+    let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
+    let saved_rb_bak = prep
+        .prefix
+        .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
+    let mut saved_rb_had_prior = false;
+    let mut saved_rb_replaced = false;
     let activate_res = (|| -> Result<()> {
+        if has_registry_rollback {
+            let bytes = fs::read(&rb_path)
+                .with_context(|| format!("read rollback snapshot {}", rb_path.display()))?;
+            if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
+                if meta.file_type().is_dir() {
+                    bail!(
+                        "persist registry rollback snapshot {}: Is a directory",
+                        saved_rb.display()
+                    );
+                }
+                if meta.file_type().is_file() {
+                    let _ = fs::remove_file(&saved_rb_bak);
+                    if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
+                        fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
+                            format!(
+                                "backup prior rollback snapshot {} -> {}",
+                                saved_rb.display(),
+                                saved_rb_bak.display()
+                            )
+                        })?;
+                    }
+                    saved_rb_had_prior = true;
+                }
+            }
+            write_private_bytes_atomic(&saved_rb, &bytes)?;
+            saved_rb_replaced = true;
+        }
         let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
         activate_immutable_release(&prep.prefix, &staged.release_id)?;
         Ok(())
     })();
     if let Err(err) = activate_res {
+        if saved_rb_replaced {
+            if saved_rb_had_prior {
+                if fs::rename(&saved_rb_bak, &saved_rb).is_err() {
+                    let _ = fs::copy(&saved_rb_bak, &saved_rb);
+                }
+            } else {
+                let _ = fs::remove_file(&saved_rb);
+            }
+        }
+        let _ = fs::remove_file(&saved_rb_bak);
         if has_registry_rollback || !running.is_empty() {
             progress.emit(
                 "rollback",
@@ -2727,26 +2938,11 @@ async fn run_upgrade(
         }
         return Err(err);
     }
-    staged.committed = true;
-
-    // Persist the registry rollback snapshot for `hya update --rollback` (0600).
-    let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
-    if has_registry_rollback {
-        if let Ok(bytes) = fs::read(&rb_path) {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                opts.mode(0o600);
-            }
-            if let Ok(mut f) = opts.open(&saved_rb) {
-                let _ = f.write_all(&bytes);
-            }
-        }
-    } else {
+    let _ = fs::remove_file(&saved_rb_bak);
+    if !has_registry_rollback {
         let _ = fs::remove_file(&saved_rb);
     }
+    staged.committed = true;
 
     // Phase 6/7: Lease-gated GC (releases + unreferenced runtimes + deferred archives if no leases).
     let _ = install_layout::gc_releases_locked(&prep.prefix);
@@ -3299,5 +3495,42 @@ mod tests {
             active_dir.is_dir(),
             "StagedImmutableRelease::drop must never delete an active release"
         );
+
+        // Re-review Finding #3: an unpublished release with a live shared `.lease` flock must
+        // NOT be deleted on Drop; cleanup is deferred to lease-gated GC once the lease drops.
+        let leased_id = "0.66.0-cccc3333";
+        let leased_dir = install_layout::releases_dir(&prefix).join(leased_id);
+        fs::create_dir_all(leased_dir.join("bin")).unwrap();
+        let leased_bin = leased_dir.join("bin/hya");
+        fs::write(&leased_bin, "#!/bin/sh\necho hya 0.66.0\n").unwrap();
+        fs::set_permissions(&leased_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let lease_path = leased_dir.join(LEASE_FILE);
+        File::create(&lease_path).unwrap();
+        fs::write(leased_dir.join(COMPLETE_MARKER), "0.66.0\n").unwrap();
+
+        let lease_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+            .unwrap();
+        lease_file.try_lock_shared().unwrap();
+
+        drop(StagedImmutableRelease {
+            prefix: prefix.clone(),
+            release_id: leased_id.to_owned(),
+            release_dir: leased_dir.clone(),
+            version: "0.66.0".to_owned(),
+            committed: false,
+        });
+        assert!(
+            leased_bin.is_file() && lease_path.is_file(),
+            "StagedImmutableRelease::drop must preserve unpublished release while shared lease is held"
+        );
+
+        // Once the shared lease drops, lease-gated GC reclaims the unreferenced release.
+        drop(lease_file);
+        let gc = install_layout::gc_releases(&prefix).unwrap();
+        assert!(gc.removed_releases.contains(&leased_id.to_owned()));
+        assert!(!leased_dir.exists());
     }
 }

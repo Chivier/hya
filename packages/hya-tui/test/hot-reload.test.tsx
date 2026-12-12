@@ -545,4 +545,60 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     expect(app.store.state.updateProgress).toBeUndefined()
     expect(app.frame()).not.toContain("rolling_back")
   })
+
+  test("global SSE reconnect and resync reconcile stale updateProgress when terminal frame was missed", async () => {
+    let inProgress = false
+    app = await renderApp({
+      preset: "statusline",
+      seed: {
+        version: "0.64.0",
+        generation: "1",
+        instanceId: "inst-1",
+        sessions: [{
+          id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work",
+          kind: "SESSION_KIND_PROJECT", runtimeGeneration: "1", latestGeneration: "1",
+        }],
+        onRequest: (method, path) => {
+          if (method === "GET" && path.startsWith("/v2/system/update/check")) {
+            return jsonResponse({
+              currentVersion: "0.64.0",
+              targetVersion: "0.65.0",
+              updateAvailable: true,
+              onlineHandoff: true,
+              bundlesUpdateNeeded: false,
+              bundlesToUpdate: [],
+              rollbackAvailable: false,
+              inProgress,
+            })
+          }
+          return undefined
+        },
+      },
+      startup: { continue: false, session: "hysec_1" },
+    })
+
+    // 1. Start update and receive non-terminal downloading frame.
+    await app.submit("/update apply --version 0.65.0")
+    app.backend.emitGlobal({
+      updateProgress: { phase: "downloading", percent: 55, version: "0.65.0", detail: "hya-0.65.0.tar.xz" },
+    })
+    await app.waitForText("Updating hya (0.65.0) · downloading 55% · hya-0.65.0.tar.xz")
+
+    // 2. While update IS still in progress, reconnecting preserves the live banner.
+    inProgress = true
+    app.backend.closeAllStreams()
+    await app.waitFor(() => (app!.backend as unknown as { globalStreams: Set<unknown> }).globalStreams.size > 0, "global SSE reconnected while inProgress")
+    await Bun.sleep(40)
+    expect(app.store.state.updateProgress?.phase).toBe("downloading")
+
+    // 3. Finding #5 PoC: terminal done frame drops inside a stream disconnect gap; reconnect
+    // reconciles against server state (inProgress=false) and clears the stale progress banner.
+    inProgress = false
+    app.backend.closeAllStreams()
+    app.backend.emitGlobal({ updateProgress: { phase: "done", percent: 100, done: true } })
+    expect((app.backend as unknown as { globalStreams: Set<unknown> }).globalStreams.size).toBe(0)
+    await app.waitFor(() => (app!.backend as unknown as { globalStreams: Set<unknown> }).globalStreams.size > 0, "global SSE reconnected after completion")
+    await app.waitFor(() => app!.store.state.updateProgress === undefined, "stale updateProgress cleared on reconnect")
+    await app.waitForGone("Updating hya (0.65.0)")
+  })
 })

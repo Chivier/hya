@@ -106,16 +106,16 @@ atomic_symlink_swap() {
   link_path=$1; target_path=$2
   link_dir=$(dirname "$link_path")
   link_base=$(basename "$link_path")
-  mkdir -p "$link_dir"
+  mkdir -p "$link_dir" || return 1
   tmp_link=$link_dir/.${link_base}.tmp.$$
   rm -f "$tmp_link"
-  ln -s "$target_path" "$tmp_link"
+  ln -s "$target_path" "$tmp_link" || return 1
   if mv -Tf "$tmp_link" "$link_path" 2>/dev/null; then
     return 0
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_link" "$link_path"
+    python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_link" "$link_path" || { rm -f "$tmp_link"; return 1; }
   else
-    ln -sfn "$target_path" "$link_path"
+    ln -sfn "$target_path" "$link_path" || { rm -f "$tmp_link"; return 1; }
     rm -f "$tmp_link"
   fi
 }
@@ -575,33 +575,168 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   rm -rf "$stage"
   stage=""
 
-  if [ -L "$prefix/lib/hya/current" ]; then
-    old_current=$(readlink "$prefix/lib/hya/current")
-    atomic_symlink_swap "$prefix/lib/hya/previous" "$old_current"
-  fi
-  atomic_symlink_swap "$prefix/lib/hya/current" "releases/$release_id"
+  # Preflight entry-point and bundle destination conflicts before publishing `current`/`previous`.
   for bin_path in "$release_dir/bin"/*; do
     [ -e "$bin_path" ] || continue
     bin_name=$(basename "$bin_path")
-    atomic_symlink_swap "$prefix/bin/$bin_name" "../lib/hya/current/bin/$bin_name"
+    if [ -d "$prefix/bin/$bin_name" ] && [ ! -L "$prefix/bin/$bin_name" ]; then
+      rm -rf "$release_dir"
+      die "cannot replace directory $prefix/bin/$bin_name with symlink to ../lib/hya/current/bin/$bin_name"
+    fi
   done
-
   if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
-    mkdir -p "$prefix/bundles"
-    for old_b in "$prefix"/bundles/hya-*.hyabundle; do
-      [ -e "$old_b" ] || continue
-      rm -f "$old_b"
-    done
+    if [ -e "$prefix/bundles" ] && [ ! -d "$prefix/bundles" ]; then
+      rm -rf "$release_dir"
+      die "cannot install shipped bundles: $prefix/bundles is not a directory"
+    fi
     for new_b in "$release_dir"/bundles/hya-*.hyabundle; do
       [ -e "$new_b" ] || continue
-      cp -f "$new_b" "$prefix/bundles/"
-    done
-  elif [ -d "$prefix/bundles" ]; then
-    for old_b in "$prefix"/bundles/hya-*.hyabundle; do
-      [ -e "$old_b" ] || continue
-      rm -f "$old_b"
+      b_name=$(basename "$new_b")
+      if [ -d "$prefix/bundles/$b_name" ] && [ ! -L "$prefix/bundles/$b_name" ]; then
+        rm -rf "$release_dir"
+        die "cannot replace directory $prefix/bundles/$b_name with shipped bundle"
+      fi
     done
   fi
+  if [ -d "$prefix/bundles" ]; then
+    for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+      [ -e "$old_b" ] || continue
+      if [ -d "$old_b" ] && [ ! -L "$old_b" ]; then
+        rm -rf "$release_dir"
+        die "cannot replace directory $old_b with shipped bundle"
+      fi
+    done
+  fi
+
+  # Snapshot prior links and stage bundle copies before mutating any live path.
+  has_old_current=0; old_current=""
+  if [ -L "$prefix/lib/hya/current" ]; then
+    has_old_current=1
+    old_current=$(readlink "$prefix/lib/hya/current")
+  fi
+  has_old_previous=0; old_previous=""
+  if [ -L "$prefix/lib/hya/previous" ]; then
+    has_old_previous=1
+    old_previous=$(readlink "$prefix/lib/hya/previous")
+  fi
+
+  pub_bak="$prefix/lib/hya/.hya-pub-bak.$$"
+  rm -rf "$pub_bak"
+  mkdir -p "$pub_bak/bin" "$pub_bak/bundles"
+  staged_bundles_dir="$prefix/bundles/.hya-bundle-stage.$$"
+  rm -rf "$staged_bundles_dir"
+
+  restore_immutable_pub() {
+    if [ "$has_old_current" -eq 1 ]; then
+      atomic_symlink_swap "$prefix/lib/hya/current" "$old_current" 2>/dev/null || true
+    else
+      rm -f "$prefix/lib/hya/current" 2>/dev/null || true
+    fi
+    if [ "$has_old_previous" -eq 1 ]; then
+      atomic_symlink_swap "$prefix/lib/hya/previous" "$old_previous" 2>/dev/null || true
+    else
+      rm -f "$prefix/lib/hya/previous" 2>/dev/null || true
+    fi
+    for b_meta in "$pub_bak/bin"/*.state; do
+      [ -e "$b_meta" ] || continue
+      b_name=$(basename "$b_meta" .state)
+      b_kind=$(sed -n '1p' "$b_meta")
+      case $b_kind in
+        absent) rm -f "$prefix/bin/$b_name" 2>/dev/null || true ;;
+        symlink)
+          b_target=$(sed -n '2p' "$b_meta")
+          atomic_symlink_swap "$prefix/bin/$b_name" "$b_target" 2>/dev/null || true
+          ;;
+        file)
+          mv -f "$pub_bak/bin/$b_name.file" "$prefix/bin/$b_name" 2>/dev/null || true
+          ;;
+      esac
+    done
+    if [ -d "$prefix/bundles" ]; then
+      for cur_b in "$prefix"/bundles/hya-*.hyabundle; do
+        [ -e "$cur_b" ] || continue
+        rm -f "$cur_b" 2>/dev/null || true
+      done
+      for bak_b in "$pub_bak/bundles"/hya-*.hyabundle; do
+        [ -e "$bak_b" ] || continue
+        mv -f "$bak_b" "$prefix/bundles/$(basename "$bak_b")" 2>/dev/null || true
+      done
+    fi
+    rm -rf "$staged_bundles_dir" "$pub_bak" "$release_dir" 2>/dev/null || true
+  }
+
+  pub_ok=1
+  if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
+    mkdir -p "$prefix/bundles" "$staged_bundles_dir" || pub_ok=0
+    if [ "$pub_ok" -eq 1 ]; then
+      for new_b in "$release_dir"/bundles/hya-*.hyabundle; do
+        [ -e "$new_b" ] || continue
+        cp -f "$new_b" "$staged_bundles_dir/$(basename "$new_b")" || { pub_ok=0; break; }
+      done
+    fi
+  fi
+  if [ "$pub_ok" -eq 1 ] && [ -d "$prefix/bundles" ]; then
+    for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+      [ -e "$old_b" ] || continue
+      cp -p "$old_b" "$pub_bak/bundles/$(basename "$old_b")" || { pub_ok=0; break; }
+    done
+  fi
+
+  if [ "$pub_ok" -eq 1 ]; then
+    for bin_path in "$release_dir/bin"/*; do
+      [ -e "$bin_path" ] || continue
+      bin_name=$(basename "$bin_path")
+      dst_bin="$prefix/bin/$bin_name"
+      exp_target="../lib/hya/current/bin/$bin_name"
+      if [ -L "$dst_bin" ]; then
+        cur_target=$(readlink "$dst_bin")
+        if [ "$cur_target" = "$exp_target" ]; then
+          continue
+        fi
+        printf 'symlink\n%s\n' "$cur_target" >"$pub_bak/bin/$bin_name.state" || { pub_ok=0; break; }
+      elif [ -e "$dst_bin" ]; then
+        cp -p "$dst_bin" "$pub_bak/bin/$bin_name.file" && printf 'file\n' >"$pub_bak/bin/$bin_name.state" || { pub_ok=0; break; }
+      else
+        printf 'absent\n' >"$pub_bak/bin/$bin_name.state" || { pub_ok=0; break; }
+      fi
+      atomic_symlink_swap "$dst_bin" "$exp_target" || { pub_ok=0; break; }
+    done
+  fi
+
+  if [ "$pub_ok" -eq 1 ]; then
+    if [ "$has_old_current" -eq 1 ] && [ "$old_current" != "releases/$release_id" ]; then
+      atomic_symlink_swap "$prefix/lib/hya/previous" "$old_current" || pub_ok=0
+    fi
+  fi
+  if [ "$pub_ok" -eq 1 ]; then
+    atomic_symlink_swap "$prefix/lib/hya/current" "releases/$release_id" || pub_ok=0
+  fi
+
+  if [ "$pub_ok" -eq 1 ]; then
+    if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
+      for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+        [ -e "$old_b" ] || continue
+        rm -f "$old_b" || { pub_ok=0; break; }
+      done
+      if [ "$pub_ok" -eq 1 ]; then
+        for staged_b in "$staged_bundles_dir"/hya-*.hyabundle; do
+          [ -e "$staged_b" ] || continue
+          mv -f "$staged_b" "$prefix/bundles/$(basename "$staged_b")" || { pub_ok=0; break; }
+        done
+      fi
+    elif [ -d "$prefix/bundles" ]; then
+      for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+        [ -e "$old_b" ] || continue
+        rm -f "$old_b" || { pub_ok=0; break; }
+      done
+    fi
+  fi
+
+  if [ "$pub_ok" -ne 1 ]; then
+    restore_immutable_pub
+    die "failed to publish release $release_id into $prefix"
+  fi
+  rm -rf "$staged_bundles_dir" "$pub_bak"
 else
   stage=$prefix/.hya-install.$$
   mkdir -p "$stage/new" "$stage/old/bin" "$stage/old/lib" "$stage/old/bundles"
