@@ -305,8 +305,15 @@ impl SessionEngine {
         tokens: Option<TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<(), CoreError> {
-        let after = if let Some(binding) = self.active_turn_binding(s) {
-            match super::workspace::checkpoint(&binding, s, m, "after").await {
+        // Never reopen a cancelled driver call while forcing a turn to close.
+        // Keep the message lock free so drain can finish a stalled turn.
+        let workspace = lock(&self.turn_gate.state)
+            .active
+            .get(&s)
+            .filter(|t| t.message == Some(m) && !t.cancel.is_cancelled())
+            .and_then(|t| Some((t.binding.clone()?, t.cancel.clone())));
+        let after = if let Some((binding, cancel)) = workspace {
+            match super::workspace::checkpoint(&binding, s, m, "after", &cancel).await {
                 Ok(event) => event,
                 Err(e) => {
                     // The turn must still finish. An unmatched start blocks restoration.

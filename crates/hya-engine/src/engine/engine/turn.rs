@@ -2017,7 +2017,8 @@ impl SessionEngine {
                 drop(proj);
                 (Some(bound_agent), Some(m))
             };
-            let before = super::workspace::checkpoint(&binding, session, message, "before").await?;
+            let before =
+                super::workspace::checkpoint(&binding, session, message, "before", &cancel).await;
             let guard = self.turn_gate.message_guard(session).await;
             if cancel.is_cancelled() {
                 return Ok(FinishReason::Cancelled);
@@ -2029,7 +2030,7 @@ impl SessionEngine {
                 agent: agent_attr,
                 model: model_attr,
             }];
-            events.extend(before);
+            events.extend(before?);
             let started = self.commit_events(actor_claim, session, events).await?;
             drop(guard);
             self.emit_committed(started).await;

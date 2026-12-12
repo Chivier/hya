@@ -1111,7 +1111,88 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     assert_eq!(outcome(4)["ok"]["connected"], false);
 }
 
-async fn nested_workspace_state_is_sessions_file_revision() {
+fn nested_workspace_runtime(block: Option<Arc<tokio::sync::Notify>>) -> Arc<RuntimeRegistry> {
+    use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+    struct Driver(Option<Arc<tokio::sync::Notify>>);
+    impl NativeDriver for Driver {
+        fn name(&self) -> &str {
+            "hya.workspace.v1"
+        }
+        fn run<'a>(
+            &'a self,
+            request: DriverRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+            Box::pin(async move {
+                assert_eq!(request.args, json!({"action":"state"}));
+                if let Some(started) = &self.0 {
+                    started.notify_one();
+                    cancel.cancelled().await;
+                    return Err(HostError::Cancelled);
+                }
+                Ok(DriverReport {
+                    stdout: "remote-head".into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    struct Owner(Vec<Arc<dyn NativeDriver>>);
+    impl hya_backend::engine::RuntimeSourceOwner for Owner {
+        fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+            &self.0
+        }
+    }
+    let runtime = Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog()));
+    runtime
+        .refresh(|r| {
+            r.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::bundle("acme/files"),
+                [1; 32],
+                Arc::new(Owner(vec![Arc::new(Driver(block))])),
+                vec![],
+            )])
+        })
+        .unwrap();
+    runtime
+}
+
+#[tokio::test]
+async fn drain_cancels_a_pending_workspace_checkpoint() {
+    let dir = support::TestDir::new("workspace-drain");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        nested_workspace_runtime(Some(started.clone())),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "state".into())
+        .await
+        .unwrap();
+    let agent = support::agent_spec("nesting-agent", "fake", dir.path());
+    let turn = engine.run_turn(session, &agent, CancellationToken::new());
+    let drain = async {
+        started.notified().await;
+        engine
+            .drain_turns(
+                hya_native_v3_wire::domain::FinishCause::Shutdown,
+                Duration::from_secs(2),
+            )
+            .await
+    };
+    let (turn, report) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(turn, drain) })
+            .await
+            .unwrap();
+    assert_eq!(turn.unwrap(), FinishReason::Cancelled);
+    assert_eq!(report.cancelled, [session]);
+    assert!(report.stragglers.is_empty());
+}
+
+async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
     let workdir = support::TestDir::new("nested-state");
     let written = workdir.path().join("a.txt");
     let outside = workdir.path().join("b.txt");
@@ -1127,7 +1208,11 @@ async fn nested_workspace_state_is_sessions_file_revision() {
     ]);
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog())),
+        if with_driver {
+            nested_workspace_runtime(None)
+        } else {
+            Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog()))
+        },
         crate::common::policy(&["Tool(stater)", "Edit"], &[]),
     )
     .await;
@@ -1160,6 +1245,9 @@ async fn nested_workspace_state_is_sessions_file_revision() {
             _ => None,
         })
         .unwrap();
+    if with_driver {
+        assert!(states[0].as_str().unwrap().contains("remote-head"));
+    }
     if cfg!(target_os = "linux") {
         let [s0, s1, s2] = [0, 1, 2].map(|i| states[i].as_str().unwrap().to_string());
         assert!(s0.starts_with(&format!("{session}:")));
@@ -1178,7 +1266,7 @@ async fn nested_workspace_state_is_sessions_file_revision() {
             .collect();
         assert_eq!(external.len(), 1);
         assert_eq!(external[0][0].path, outside.to_string_lossy());
-    } else {
+    } else if !with_driver {
         assert_eq!(states, json!([null, null, null]));
     }
 }
@@ -1659,7 +1747,8 @@ async fn permissions_and_tools_suite_1() {
 async fn permissions_and_tools_suite_2() {
     tool_filtering_base_tools_gpt_patch_websearch_human_and_variants().await;
     nested_calls_run_in_callers_view_and_record_against_caller().await;
-    nested_workspace_state_is_sessions_file_revision().await;
+    nested_workspace_state_is_sessions_file_revision(false).await;
+    nested_workspace_state_is_sessions_file_revision(true).await;
     after_hook_rewrites_are_stamped_as_the_tools_own_change().await;
 }
 

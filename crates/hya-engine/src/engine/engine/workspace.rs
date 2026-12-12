@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use hya_native_v3_wire::domain::{Event, MessageId, MessageProjection, Projection, SessionId};
 use serde_json::{Value, json};
 
-use super::{SessionEngine, TurnBinding};
+use tokio_util::sync::CancellationToken;
+
+use super::{SessionEngine, TurnBinding, TurnLease};
 use crate::core_kernel::CoreError;
 use crate::tool::host_runtime::{DriverRequest, NativeDriver};
 
@@ -35,7 +37,15 @@ impl<'a> Workspace<'a> {
         }))
     }
 
-    async fn run(&self, session: SessionId, args: Value) -> Result<String, CoreError> {
+    async fn run(
+        &self,
+        session: SessionId,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> Result<String, CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let report = self
             .driver
             .run(
@@ -46,10 +56,16 @@ impl<'a> Workspace<'a> {
                     workdir: self.binding.workdir().to_owned(),
                     args,
                 },
-                Default::default(),
+                cancel.child_token(),
             )
             .await
-            .map_err(CoreError::bundle)?;
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    CoreError::Cancelled
+                } else {
+                    CoreError::bundle(e)
+                }
+            })?;
         let revision = report.stdout.trim();
         if report.exit_code != 0 {
             return Err(CoreError::Invalid(format!(
@@ -70,11 +86,12 @@ impl<'a> Workspace<'a> {
 pub(super) async fn state(
     binding: &TurnBinding,
     session: SessionId,
+    cancel: &CancellationToken,
 ) -> Result<Option<String>, CoreError> {
     let Some(ws) = Workspace::bound(binding)? else {
         return Ok(None);
     };
-    let revision = ws.run(session, json!({"action":"state"})).await?;
+    let revision = ws.run(session, json!({"action":"state"}), cancel).await?;
     Ok(Some(format!("{session}:{}:{revision}", ws.owner)))
 }
 
@@ -83,11 +100,12 @@ pub(super) async fn checkpoint(
     session: SessionId,
     message: MessageId,
     kind: &str,
+    cancel: &CancellationToken,
 ) -> Result<Option<Event>, CoreError> {
     let Some(ws) = Workspace::bound(binding)? else {
         return Ok(None);
     };
-    let revision = ws.run(session, json!({"action":"state"})).await?;
+    let revision = ws.run(session, json!({"action":"state"}), cancel).await?;
     Ok(Some(Event::Extension {
         session,
         bundle: WORKSPACE.into(),
@@ -162,7 +180,7 @@ fn plan<'a>(
 impl SessionEngine {
     pub(super) async fn restore_workspace(
         &self,
-        session: SessionId,
+        lease: &TurnLease,
         proj: &Projection,
         messages: &[MessageProjection],
         redo: bool,
@@ -174,6 +192,8 @@ impl SessionEngine {
         let Some(r) = plan(events, &ids, redo)? else {
             return Ok(None);
         };
+        let session = lease.session();
+        let cancel = lease.bind_cancel(&CancellationToken::new());
         let binding = self
             .bind_session_runtime(
                 session,
@@ -190,6 +210,7 @@ impl SessionEngine {
             .run(
                 session,
                 json!({"action":"restore","expected":r.expected,"target":r.target}),
+                &cancel,
             )
             .await?;
         Ok(Some(Event::Extension {
@@ -266,12 +287,18 @@ mod tests {
         add("acme/files");
         let virtual_fs = bind();
         add("acme/other");
-        assert!(state(&local, session).await.expect("local").is_none());
+        let cancel = CancellationToken::new();
+        assert!(
+            state(&local, session, &cancel)
+                .await
+                .expect("local")
+                .is_none()
+        );
         assert_eq!(
-            state(&virtual_fs, session).await.expect("virtual"),
+            state(&virtual_fs, session, &cancel).await.expect("virtual"),
             Some(format!("{session}:acme/files:revision-1"))
         );
-        assert!(state(&bind(), session).await.is_err());
+        assert!(state(&bind(), session, &cancel).await.is_err());
     }
 
     #[test]

@@ -325,7 +325,10 @@ and a JSON argument attachment to `Run`.
 
 Return the opaque revision as UTF-8 stdout with exit code zero. Surrounding whitespace
 is trimmed. Use a nonzero exit code and a reason in stderr to refuse an operation.
-The host prefixes the revision with the session and provider identity for `workspace.state`.
+For `workspace.state`, the host combines the driver revision with the session,
+provider identity and the local file revision when native tracking is available.
+Treat the resulting token as opaque. A driver must honor cancellation of a pending
+request. A cancelled turn can lack an `after` checkpoint, preventing undo across it.
 
 The host records `before` and `after` alongside the assistant message boundaries as
 `hya.workspace.v1` extension events. Their payload contains `owner`, `message` and

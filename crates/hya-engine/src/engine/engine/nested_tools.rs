@@ -637,12 +637,9 @@ impl NestedTools for TurnNestedTools {
 
     fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(async move {
-            if let Some(revision) = super::workspace::state(&self.binding, self.session)
+            let driver = super::workspace::state(&self.binding, self.session, &self.base.cancel)
                 .await
-                .map_err(core_err)?
-            {
-                return Ok(Some(revision));
-            }
+                .map_err(core_err)?;
             let pending = self.stamps.lock().await.clone();
             let emit = super::stream_round::TurnEmit::new(&self.engine, self.claim(), self.session);
             let rev = self
@@ -651,7 +648,11 @@ impl NestedTools for TurnNestedTools {
                 .reconcile(&self.engine.store, &emit, self.session, pending)
                 .await
                 .map_err(core_err)?;
-            Ok(rev.map(|r| format!("{}:{r}", self.session)))
+            Ok(match (driver, rev) {
+                (Some(driver), Some(local)) => Some(format!("{driver}:{local}")),
+                (Some(driver), None) => Some(driver),
+                (None, local) => local.map(|r| format!("{}:{r}", self.session)),
+            })
         })
     }
 

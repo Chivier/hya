@@ -1333,7 +1333,7 @@ impl SessionEngine {
         session: SessionId,
         target: RevertTarget,
     ) -> Result<RevertOutcome, RevertError> {
-        let (_lease, proj) = self.prepare_revert(session).await?;
+        let (lease, proj) = self.prepare_revert(session).await?;
         let msgs = &proj.session.messages;
         let idx = match target {
             RevertTarget::LastUserMessage => msgs
@@ -1378,7 +1378,7 @@ impl SessionEngine {
             );
         }
         let revision = self
-            .restore_workspace(session, &proj, &msgs[idx..], false)
+            .restore_workspace(&lease, &proj, &msgs[idx..], false)
             .await
             .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(targets.len());
@@ -1401,14 +1401,14 @@ impl SessionEngine {
         &self,
         session: SessionId,
     ) -> Result<Vec<FileRestore>, RevertError> {
-        let (_lease, proj) = self.prepare_revert(session).await?;
+        let (lease, proj) = self.prepare_revert(session).await?;
         let revert = proj
             .session
             .revert
             .clone()
             .ok_or(RevertError::NoRevertPending)?;
         let revision = self
-            .restore_workspace(session, &proj, &revert.hidden, true)
+            .restore_workspace(&lease, &proj, &revert.hidden, true)
             .await
             .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(revert.files.len());
