@@ -46,9 +46,15 @@ use super::{
 
 ep!(get health(st) -> pb::GetHealthResponse {
     if st.streams.is_closing() { return Err(V2Error::unavailable("the server is shutting down")); }
-    pb::GetHealthResponse { ok: true, version: crate::version::BACKEND_VERSION.into() }
+    pb::GetHealthResponse {
+        ok: true,
+        version: crate::version::BACKEND_VERSION.into(),
+        generation: st.server_generation(),
+        instance_id: st.instance_id.clone(),
+        draining: st.is_draining(),
+    }
 });
-fn location_info(scope: Option<&Path>) -> pb::LocationInfo {
+fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::LocationInfo {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into buf.
     let hostname = if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
@@ -64,13 +70,862 @@ fn location_info(scope: Option<&Path>) -> pb::LocationInfo {
         hostname,
         pid: std::process::id(),
         version: crate::version::BACKEND_VERSION.into(),
+        generation: st.server_generation(),
+        instance_id: st.instance_id.clone(),
+        draining: st.is_draining(),
+        drain_url: st.drain_url().unwrap_or_default(),
+        replacement_url: st.replacement_url().unwrap_or_default(),
+        tui_build_id: st.tui_build_id(),
+        tui_web_build_id: st.tui_web_build_id(),
     }
 }
-pub(super) async fn location(Query(q): Query<QMap>) -> V2Res<pb::LocationInfo> {
+pub(super) async fn location(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> V2Res<pb::LocationInfo> {
     let req: pb::GetLocationRequest = query_request(&[], &q)?;
     Ok(Json(location_info(
+        &st,
         request_scope(&req.directory)?.as_deref(),
     )))
+}
+pub(super) async fn reload_server(
+    State(st): State<ServerState>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::ReloadServerResponse> {
+    let req = if body.is_empty() {
+        pb::ReloadServerRequest::default()
+    } else {
+        serde_json::from_slice::<pb::ReloadServerRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+    };
+    let dir = (!req.directory.is_empty()).then_some(req.directory);
+    if let Some(ctrl) = st.reload_control() {
+        return Ok(Json(ctrl.reload_server(dir, req.binary).await?));
+    }
+    if req.binary {
+        return Err(V2Error::failed_precondition(
+            "binary hot-reload is not enabled on this server instance",
+        ));
+    }
+    let next_gen = st.server_generation().saturating_add(1);
+    st.set_server_generation(next_gen);
+    st.notify_catalog_updated_with_generation(None, next_gen, false);
+    let _ = st.refresh_tui_web_build_id();
+    Ok(Json(pb::ReloadServerResponse {
+        generation: next_gen,
+        instance_id: st.instance_id.clone(),
+        version: crate::version::BACKEND_VERSION.into(),
+        handoff_started: false,
+        next_url: String::new(),
+        tui_build_id: st.refresh_tui_build_id(),
+        errors: Vec::new(),
+    }))
+}
+
+// --- System Update (`/v2/system/update/*`) ---
+
+const VALID_BUNDLES_MODES: &[&str] = &["profile", "compat", "all", "none"];
+
+fn validate_bundles_mode(raw: &str) -> Result<Option<&str>, V2Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if VALID_BUNDLES_MODES.contains(&trimmed) {
+        Ok(Some(trimmed))
+    } else {
+        Err(V2Error::invalid_argument(format!(
+            "invalid bundles_mode `{trimmed}` (expected one of: profile, compat, all, none)"
+        )))
+    }
+}
+
+fn detect_previous_release() -> (bool, String) {
+    let exe = crate::install_layout::active_bin_hya()
+        .ok()
+        .or_else(|| std::env::current_exe().ok())
+        .and_then(|p| p.canonicalize().ok().or(Some(p)));
+    let Some(exe) = exe else {
+        return (false, String::new());
+    };
+    let Ok(prefix) = crate::install_layout::resolve_install_prefix(&exe) else {
+        return (false, String::new());
+    };
+    let prev = crate::install_layout::previous_link(&prefix);
+    let Ok(target) = prev.canonicalize() else {
+        return (false, String::new());
+    };
+    if !target.is_dir() || !target.join("bin/hya").is_file() {
+        return (false, String::new());
+    }
+    if let Ok(Some(manifest)) = crate::install_layout::read_release_manifest(&target)
+        && !manifest.version.is_empty()
+    {
+        return (true, manifest.version);
+    }
+    let fallback = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| name.split('-').next().unwrap_or(name).to_owned())
+        .unwrap_or_default();
+    (true, fallback)
+}
+
+fn prepare_detached_update_cmd(exe: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV)
+        .env_remove(crate::core_kernel::kernel::tools::tool_owner::CAPTURE_SCOPE_ENV);
+    if let Some(dir) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .filter(|h| h.is_dir())
+    {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `setsid()` is async-signal-safe and detaches the updater child into its own
+        // session so it runs outside any `HYA_TOOL_OWNER` process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct CliCheckUpdateOutput {
+    current_version: String,
+    target_version: String,
+    update_available: bool,
+    online_handoff: Option<bool>,
+    handoff_note: String,
+    bundles_update_needed: Option<bool>,
+    bundles_to_update: Vec<String>,
+    bundles_summary: String,
+    release_url: String,
+    summary: String,
+    rollback_available: Option<bool>,
+    previous_version: Option<String>,
+    manifest: Option<crate::install_layout::ReleaseManifest>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct CliUpdateProgressLine {
+    phase: String,
+    percent: u32,
+    version: String,
+    detail: String,
+    done: bool,
+    error: Option<String>,
+}
+
+fn evaluate_manifest_handoff_compat(
+    manifest: &crate::install_layout::ReleaseManifest,
+) -> (bool, String) {
+    let current_schema = crate::store::SessionStore::compiled_schema_version();
+    let current_codec = crate::store::SessionStore::EVENT_CODEC_VERSION;
+    if manifest.store_schema.version > 0 && manifest.store_schema.version < current_schema {
+        return (
+            false,
+            format!(
+                "target schema v{} is older than running schema v{current_schema}",
+                manifest.store_schema.version
+            ),
+        );
+    }
+    if manifest.store_schema.migration_class == "breaking_requires_drain"
+        && manifest.store_schema.version > current_schema
+    {
+        return (
+            false,
+            format!(
+                "target release requires a breaking SQLite migration to v{}; wait for active sessions to drain",
+                manifest.store_schema.version
+            ),
+        );
+    }
+    if manifest.handoff.event_codec_version > 0
+        && manifest.handoff.event_codec_version < current_codec
+    {
+        return (
+            false,
+            format!(
+                "target event codec v{} is older than running codec v{current_codec}",
+                manifest.handoff.event_codec_version
+            ),
+        );
+    }
+    (true, String::new())
+}
+
+fn check_local_file_releases_url(
+    requested_version: &str,
+) -> Option<crate::install_layout::ReleaseManifest> {
+    let raw = std::env::var("HYA_RELEASES_URL").ok()?;
+    let base = raw.strip_prefix("file://")?;
+    let base_dir = PathBuf::from(base);
+    let mut candidates = Vec::new();
+    let trimmed = requested_version.trim().trim_start_matches('v');
+    if !trimmed.is_empty() {
+        candidates.push(base_dir.join(format!("download/v{trimmed}")));
+        candidates.push(base_dir.join(format!("v{trimmed}")));
+        candidates.push(base_dir.join(trimmed));
+    } else {
+        candidates.push(base_dir.join("latest/download"));
+    }
+    candidates.push(base_dir);
+    for dir in candidates {
+        if let Ok(Some(m)) = crate::install_layout::read_release_manifest(&dir) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn check_update_from_manifest(
+    manifest: crate::install_layout::ReleaseManifest,
+    current_version: String,
+    bundles_mode: Option<&str>,
+    rollback_available: bool,
+    previous_version: String,
+    in_progress: bool,
+) -> pb::CheckUpdateResponse {
+    let target_version = if manifest.version.is_empty() {
+        current_version.clone()
+    } else {
+        manifest.version.clone()
+    };
+    let update_available = match (
+        semver::Version::parse(&current_version),
+        semver::Version::parse(&target_version),
+    ) {
+        (Ok(cur), Ok(tgt)) => tgt != cur,
+        _ => target_version != current_version,
+    };
+    let (online_handoff, handoff_note) = evaluate_manifest_handoff_compat(&manifest);
+    let bundles_to_update: Vec<String> = if bundles_mode == Some("none") {
+        Vec::new()
+    } else {
+        manifest
+            .bundles
+            .min_official_versions
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let bundles_update_needed = !bundles_to_update.is_empty();
+    let release_url = if !manifest.tag.is_empty() {
+        format!(
+            "https://github.com/chrono-foundry/hya/releases/tag/{}",
+            manifest.tag
+        )
+    } else {
+        String::new()
+    };
+    let summary = if update_available {
+        format!("hya {target_version} available (current {current_version})")
+    } else {
+        format!("hya {current_version} is up to date")
+    };
+    pb::CheckUpdateResponse {
+        current_version,
+        target_version,
+        update_available,
+        online_handoff,
+        handoff_note,
+        bundles_update_needed,
+        bundles_to_update,
+        release_url,
+        summary,
+        rollback_available,
+        previous_version,
+        in_progress,
+    }
+}
+
+fn normalize_cli_check_update_output(
+    parsed: CliCheckUpdateOutput,
+    current_version: String,
+    bundles_mode: Option<&str>,
+    local_rollback_available: bool,
+    local_previous_version: String,
+    in_progress: bool,
+) -> pb::CheckUpdateResponse {
+    let resolved_current = if parsed.current_version.is_empty() {
+        current_version
+    } else {
+        parsed.current_version
+    };
+    let target_version = if parsed.target_version.is_empty() {
+        resolved_current.clone()
+    } else {
+        parsed.target_version
+    };
+    let (manifest_handoff, manifest_note) = parsed
+        .manifest
+        .as_ref()
+        .map_or((true, String::new()), evaluate_manifest_handoff_compat);
+    let online_handoff = parsed.online_handoff.unwrap_or(true) && manifest_handoff;
+    let handoff_note = if !parsed.handoff_note.is_empty() {
+        parsed.handoff_note
+    } else {
+        manifest_note
+    };
+    let skip_bundles = bundles_mode == Some("none") || parsed.bundles_summary.trim() == "mode=none";
+    let bundles_to_update = if skip_bundles {
+        Vec::new()
+    } else if !parsed.bundles_to_update.is_empty() {
+        parsed.bundles_to_update
+    } else {
+        parsed
+            .manifest
+            .as_ref()
+            .map(|m| m.bundles.min_official_versions.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let bundles_update_needed = if skip_bundles {
+        false
+    } else {
+        parsed
+            .bundles_update_needed
+            .unwrap_or(!bundles_to_update.is_empty())
+    };
+    let release_url = if !parsed.release_url.is_empty() {
+        parsed.release_url
+    } else {
+        parsed
+            .manifest
+            .as_ref()
+            .filter(|m| !m.tag.is_empty())
+            .map(|m| {
+                format!(
+                    "https://github.com/chrono-foundry/hya/releases/tag/{}",
+                    m.tag
+                )
+            })
+            .unwrap_or_default()
+    };
+    let summary = if !parsed.summary.is_empty() {
+        parsed.summary
+    } else if parsed.update_available {
+        format!("hya {target_version} available (current {resolved_current})")
+    } else {
+        format!("hya {resolved_current} is up to date")
+    };
+    let rollback_available = parsed
+        .rollback_available
+        .unwrap_or(local_rollback_available);
+    let previous_version = parsed
+        .previous_version
+        .filter(|v| !v.is_empty())
+        .unwrap_or(local_previous_version);
+    pb::CheckUpdateResponse {
+        current_version: resolved_current,
+        target_version,
+        update_available: parsed.update_available,
+        online_handoff,
+        handoff_note,
+        bundles_update_needed,
+        bundles_to_update,
+        release_url,
+        summary,
+        rollback_available,
+        previous_version,
+        in_progress,
+    }
+}
+
+fn canonical_or_abs_path(p: &Path) -> PathBuf {
+    p.canonicalize()
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bool {
+    let needle = canonical_or_abs_path(db_path);
+    profile_dbs
+        .iter()
+        .any(|(_, pdb)| canonical_or_abs_path(Path::new(pdb)) == needle)
+}
+
+/// Return `--db <path>` when the serving daemon runs on a custom database outside
+/// `profile_dbs()`, so `hya update` / `hya update --rollback` upgrades this daemon
+/// instead of skipping it. When the daemon's DB is a standard profile DB, returns
+/// `None` so all active profile daemons upgrade together.
+fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
+    let db_path = &st.store().paths()?.database;
+    let profiles = crate::profile_dbs().unwrap_or_default();
+    if is_db_in_profile_list(db_path, &profiles) {
+        None
+    } else {
+        Some(db_path.to_string_lossy().into_owned())
+    }
+}
+
+pub(super) async fn check_update(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> V2Res<pb::CheckUpdateResponse> {
+    let req: pb::CheckUpdateRequest = query_request(&[], &q)?;
+    let bundles_mode = validate_bundles_mode(&req.bundles_mode)?;
+    let current_version = crate::version::BACKEND_VERSION.to_owned();
+    let (local_rollback_available, local_previous_version) = detect_previous_release();
+    let in_progress = st.is_update_in_progress();
+
+    let exe = crate::install_layout::active_bin_hya()
+        .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
+    let mut cmd = prepare_detached_update_cmd(&exe);
+    cmd.args(["update", "--check", "--json"]);
+    let requested_version = req.version.trim();
+    if !requested_version.is_empty() {
+        cmd.arg("--version").arg(requested_version);
+    }
+    if let Some(mode) = bundles_mode {
+        cmd.arg("--bundles").arg(mode);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| V2Error::unavailable("update check timed out"))?
+        .map_err(|e| V2Error::internal(format!("spawn update check: {e}")))?;
+
+    if output.status.success()
+        && let Ok(parsed) = serde_json::from_slice::<CliCheckUpdateOutput>(&output.stdout)
+    {
+        return Ok(Json(normalize_cli_check_update_output(
+            parsed,
+            current_version,
+            bundles_mode,
+            local_rollback_available,
+            local_previous_version,
+            in_progress,
+        )));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let unsupported_cli = stderr.contains("unexpected argument '--check'")
+        || stderr.contains("unrecognized")
+        || stderr.contains("wasn't expected");
+    let missing_file_sums = std::env::var("HYA_RELEASES_URL")
+        .is_ok_and(|u| u.starts_with("file://"))
+        && stderr.contains("SHA256SUMS")
+        && (stderr.contains("No such file")
+            || stderr.contains("NotFound")
+            || stderr.contains("os error 2"));
+    if unsupported_cli || missing_file_sums {
+        if let Some(manifest) = check_local_file_releases_url(requested_version) {
+            return Ok(Json(check_update_from_manifest(
+                manifest,
+                current_version,
+                bundles_mode,
+                local_rollback_available,
+                local_previous_version,
+                in_progress,
+            )));
+        }
+        if unsupported_cli {
+            return Ok(Json(pb::CheckUpdateResponse {
+                target_version: current_version.clone(),
+                summary: format!("hya {current_version} (local check)"),
+                current_version,
+                update_available: false,
+                online_handoff: true,
+                handoff_note: String::new(),
+                bundles_update_needed: false,
+                bundles_to_update: Vec::new(),
+                release_url: String::new(),
+                rollback_available: local_rollback_available,
+                previous_version: local_previous_version,
+                in_progress,
+            }));
+        }
+    }
+
+    Err(V2Error::unavailable(format!(
+        "update check failed: {}",
+        stderr.trim()
+    )))
+}
+
+fn spawn_update_stream_task(
+    st: ServerState,
+    mut child: tokio::process::Child,
+    guard: crate::server::runtime::UpdateInProgressGuard,
+    initial_phase: &'static str,
+    target_version: String,
+    initial_detail: String,
+) {
+    st.notify_update_progress(pb::UpdateProgress {
+        phase: initial_phase.into(),
+        percent: 0,
+        version: target_version.clone(),
+        detail: initial_detail,
+        done: false,
+        error: String::new(),
+    });
+
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+        let _guard = guard;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr {
+                let mut limited = err.take(8192);
+                let _ = limited.read_to_end(&mut buf).await;
+            }
+            String::from_utf8_lossy(&buf).trim().to_owned()
+        });
+
+        let mut saw_terminal = false;
+        let mut last_version = target_version;
+        if let Some(out) = stdout {
+            let mut lines = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = serde_json::from_str::<CliUpdateProgressLine>(trimmed) {
+                    if !parsed.version.is_empty() {
+                        last_version.clone_from(&parsed.version);
+                    }
+                    let err_text = parsed.error.unwrap_or_default();
+                    let done = parsed.done || !err_text.is_empty();
+                    if done {
+                        saw_terminal = true;
+                    }
+                    st.notify_update_progress(pb::UpdateProgress {
+                        phase: if parsed.phase.is_empty() {
+                            if done {
+                                "done".into()
+                            } else {
+                                "updating".into()
+                            }
+                        } else {
+                            parsed.phase
+                        },
+                        percent: parsed.percent.min(100),
+                        version: last_version.clone(),
+                        detail: parsed.detail,
+                        done,
+                        error: err_text,
+                    });
+                }
+            }
+        }
+
+        let status = child.wait().await;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        if !saw_terminal {
+            match status {
+                Ok(s) if s.success() => {
+                    st.notify_update_progress(pb::UpdateProgress {
+                        phase: "done".into(),
+                        percent: 100,
+                        version: last_version,
+                        detail: "completed".into(),
+                        done: true,
+                        error: String::new(),
+                    });
+                }
+                Ok(s) => {
+                    let msg = if stderr_text.is_empty() {
+                        format!("update command exited with status {s}")
+                    } else {
+                        stderr_text
+                    };
+                    st.notify_update_progress(pb::UpdateProgress {
+                        phase: "failed".into(),
+                        percent: 100,
+                        version: last_version,
+                        detail: "update failed".into(),
+                        done: true,
+                        error: msg,
+                    });
+                }
+                Err(err) => {
+                    st.notify_update_progress(pb::UpdateProgress {
+                        phase: "failed".into(),
+                        percent: 100,
+                        version: last_version,
+                        detail: "update failed".into(),
+                        done: true,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+    });
+}
+
+pub(super) async fn apply_update(
+    State(st): State<ServerState>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::ApplyUpdateResponse> {
+    let req = if body.is_empty() {
+        pb::ApplyUpdateRequest::default()
+    } else {
+        serde_json::from_slice::<pb::ApplyUpdateRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+    };
+    let bundles_mode = validate_bundles_mode(&req.bundles_mode)?;
+    let Some(guard) = st.try_start_update() else {
+        return Err(V2Error::failed_precondition(
+            "an update or rollback is already in progress",
+        ));
+    };
+    let exe = crate::install_layout::active_bin_hya()
+        .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
+    let mut cmd = prepare_detached_update_cmd(&exe);
+    if let Some(custom_db) = custom_db_arg_for_update(&st) {
+        cmd.arg("--db").arg(custom_db);
+    }
+    cmd.args(["update", "--json-progress"]);
+    let version = req.version.trim();
+    if !version.is_empty() {
+        cmd.arg("--version").arg(version);
+    }
+    if let Some(mode) = bundles_mode {
+        cmd.arg("--bundles").arg(mode);
+    }
+    if req.force {
+        cmd.arg("--force");
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| V2Error::internal(format!("spawn detached updater {}: {e}", exe.display())))?;
+    let target_version = if version.is_empty() {
+        "latest".to_owned()
+    } else {
+        version.to_owned()
+    };
+    spawn_update_stream_task(
+        st,
+        child,
+        guard,
+        "checking",
+        target_version.clone(),
+        format!("starting update to {target_version}"),
+    );
+    Ok(Json(pb::ApplyUpdateResponse {
+        started: true,
+        target_version: target_version.clone(),
+        message: format!("started update to {target_version}"),
+    }))
+}
+
+pub(super) async fn rollback_update(
+    State(st): State<ServerState>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::RollbackUpdateResponse> {
+    let req = if body.is_empty() {
+        pb::RollbackUpdateRequest::default()
+    } else {
+        serde_json::from_slice::<pb::RollbackUpdateRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+    };
+    let (rollback_available, previous_version) = detect_previous_release();
+    if !rollback_available {
+        return Err(V2Error::failed_precondition(
+            "no previous release is available on disk to roll back to",
+        ));
+    }
+    let Some(guard) = st.try_start_update() else {
+        return Err(V2Error::failed_precondition(
+            "an update or rollback is already in progress",
+        ));
+    };
+    let exe = crate::install_layout::active_bin_hya()
+        .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
+    let mut cmd = prepare_detached_update_cmd(&exe);
+    if let Some(custom_db) = custom_db_arg_for_update(&st) {
+        cmd.arg("--db").arg(custom_db);
+    }
+    cmd.args(["update", "--rollback", "--json-progress"]);
+    if req.force {
+        cmd.arg("--force");
+    }
+    let child = cmd.spawn().map_err(|e| {
+        V2Error::internal(format!("spawn detached rollback {}: {e}", exe.display()))
+    })?;
+    let target_version = previous_version;
+    spawn_update_stream_task(
+        st,
+        child,
+        guard,
+        "rolling_back",
+        target_version.clone(),
+        format!("rolling back to {target_version}"),
+    );
+    Ok(Json(pb::RollbackUpdateResponse {
+        started: true,
+        target_version: target_version.clone(),
+        message: format!("started rollback to {target_version}"),
+    }))
+}
+pub(super) async fn reload_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::ReloadSessionResponse> {
+    let s = parse_session(&id)?;
+    let req = if body.is_empty() {
+        pb::ReloadSessionRequest::default()
+    } else {
+        serde_json::from_slice::<pb::ReloadSessionRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+    };
+    st.require_session(s).await?;
+    let latest_gen = st.server_generation();
+
+    // Case 1: Session is currently pinned on a draining predecessor ($G_{old}$) while
+    // this request arrived on the active successor ($G_{new}$).
+    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        let res = peer
+            .unpin_and_reload_session(s, req.force_cancel)
+            .await
+            .map_err(|e| {
+                V2Error::unavailable(format!("draining predecessor reload failed: {e}"))
+            })?;
+        if res.busy {
+            return Err(V2Error::failed_precondition(
+                "session has an active turn; pass force_cancel=true or cancel it first",
+            ));
+        }
+        if req.refresh_context {
+            let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+            let _ = st
+                .engine
+                .refresh_initial_context(s)
+                .await
+                .map_err(|e| map_session_err(&id, e))?;
+        }
+        st.bump_metadata_epoch();
+        st.notify_session_generation_changed(
+            s,
+            pb::SessionGenerationChanged {
+                runtime_generation: latest_gen,
+                latest_generation: latest_gen,
+                reload_pending: false,
+            },
+        );
+        let info = projection_info(&st, s).await?;
+        return Ok(Json(pb::ReloadSessionResponse {
+            session: Some(info),
+            previous_generation: latest_gen.saturating_sub(1),
+            new_generation: latest_gen,
+            handoff_required: false,
+            target_url: String::new(),
+        }));
+    }
+
+    // Case 2: Request hit draining predecessor ($G_{old}$) directly.
+    if st.is_draining() {
+        let tree = st.collect_session_tree(s).await;
+        let any_busy = tree.iter().any(|&sid| st.is_busy(sid));
+        if any_busy {
+            if !req.force_cancel {
+                return Err(V2Error::failed_precondition(
+                    "session has an active turn; pass force_cancel=true or cancel it first",
+                ));
+            }
+            for &sid in &tree {
+                let _ = st.cancel_run(sid).await;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                st.runs.wait_sessions_idle(&tree),
+            )
+            .await;
+        }
+        st.notify_session_handoff(&tree);
+        if let Some(dc) = st.drain_client() {
+            dc.unpin_sessions(tree).await;
+        }
+        let target_url = st.replacement_url().unwrap_or_default();
+        let info = projection_info(&st, s).await?;
+        return Ok(Json(pb::ReloadSessionResponse {
+            session: Some(info),
+            previous_generation: latest_gen,
+            new_generation: latest_gen.saturating_add(1),
+            handoff_required: true,
+            target_url,
+        }));
+    }
+
+    // Case 3: Steady-state Tier 1 generation rebind on current server.
+    if st.is_busy(s) && !req.force_cancel {
+        st.engine.mark_rebind_on_next_start(s);
+        return Err(V2Error::failed_precondition(
+            "session has an active turn; pass force_cancel=true or cancel it first",
+        ));
+    }
+    if req.force_cancel {
+        // Match Case 2: cancel the full session tree (root plus subagents) so
+        // the generation rebind below does not fail on busy descendants.
+        let tree = st.collect_session_tree(s).await;
+        if tree.iter().any(|&sid| st.is_busy(sid)) {
+            for &sid in &tree {
+                let _ = st.cancel_run(sid).await;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                st.runs.wait_sessions_idle(&tree),
+            )
+            .await;
+        }
+    }
+    let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
+        Ok(pair) => pair,
+        Err(crate::engine::SessionRebindError::Busy) => {
+            return Err(V2Error::failed_precondition(
+                "session tree has active work; pass force_cancel=true or wait for idle",
+            ));
+        }
+        Err(crate::engine::SessionRebindError::NotFound) => {
+            return Err(V2Error::session_not_found(&s.to_string()));
+        }
+        Err(crate::engine::SessionRebindError::Core(err)) => return Err(err.into()),
+    };
+    if req.refresh_context {
+        let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+        let _ = st
+            .engine
+            .refresh_initial_context(s)
+            .await
+            .map_err(|e| map_session_err(&id, e))?;
+    }
+    let effective_new = new_gen.max(st.server_generation());
+    st.bump_metadata_epoch();
+    st.notify_session_generation_changed(
+        s,
+        pb::SessionGenerationChanged {
+            runtime_generation: effective_new,
+            latest_generation: effective_new,
+            reload_pending: false,
+        },
+    );
+    let info = projection_info(&st, s).await?;
+    Ok(Json(pb::ReloadSessionResponse {
+        session: Some(info),
+        previous_generation: prev_gen,
+        new_generation: effective_new,
+        handoff_required: false,
+        target_url: String::new(),
+    }))
 }
 ep!(get_q get_config(st, _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
     pb::GetConfigResponse { values: Some(convert::to_struct(st.config.read().await.clone())) }
@@ -121,7 +976,7 @@ async fn build_bootstrap(
 ) -> pb::Bootstrap {
     let snap = st.engine.provider_catalog_snapshot();
     pb::Bootstrap {
-        location: Some(location_info(place.workdir())),
+        location: Some(location_info(st, place.workdir())),
         config: Some(convert::to_struct(st.config.read().await.clone())),
         agents,
         models: catalog::model_rows(&snap),
@@ -225,12 +1080,37 @@ async fn attach_session_costs(
         .collect()
 }
 
+fn enrich_session_generation(st: &ServerState, session: SessionId, info: &mut pb::SessionInfo) {
+    let latest = st.server_generation();
+    let eng = st.engine.session_generation_info(session);
+    info.latest_generation = latest.max(eng.latest_generation);
+    if let Some(peer) = st.draining_peers.peer_for_session(session) {
+        info.runtime_generation = eng.runtime_generation.min(latest.saturating_sub(1));
+        info.reload_pending = true;
+        info.pinned_server_instance = peer.instance_id.clone();
+        info.server_update_available = true;
+    } else if st.is_draining() {
+        info.runtime_generation = eng.runtime_generation;
+        info.reload_pending = true;
+        info.pinned_server_instance = st.instance_id.clone();
+        info.server_update_available = true;
+    } else {
+        info.runtime_generation = eng.runtime_generation;
+        info.reload_pending = eng.reload_pending || eng.runtime_generation < eng.latest_generation;
+        info.pinned_server_instance = st.instance_id.clone();
+        info.server_update_available = false;
+    }
+}
+
 async fn attach_session_cost(
     st: &ServerState,
     proj: &Projection,
     mut info: pb::SessionInfo,
 ) -> Result<pb::SessionInfo, V2Error> {
     info.total_cost = convert::session_cost(st.engine.session_total_cost(proj).await?);
+    if let Some(sid) = proj.session.id {
+        enrich_session_generation(st, sid, &mut info);
+    }
     Ok(info)
 }
 fn collect_trust(
@@ -323,10 +1203,11 @@ pub(super) async fn hydrate_tui(
             None => None,
         };
         return Ok(Json(pb::HydrateTuiResponse {
-            location: Some(location_info(canonical_dir.as_deref().map(Path::new))),
+            location: Some(location_info(&st, canonical_dir.as_deref().map(Path::new))),
             trusted: false,
             active_project,
             trust,
+            catalog_generation: st.server_generation(),
             ..Default::default()
         }));
     }
@@ -347,7 +1228,7 @@ pub(super) async fn hydrate_tui(
     let place = catalog_scope(&st, dir_str).await?.with_trust(&st).await?;
     let ((skills, skill_diagnostics), loc) = (
         catalog::skill_listing(&st, &place),
-        location_info(place.workdir()),
+        location_info(&st, place.workdir()),
     );
     let (agents, cmds, interactions, saved_rules, scanned, tui_ext, bundles, info_ctx) = tokio::join!(
         catalog::agent_rows(&st, &place),
@@ -557,6 +1438,7 @@ pub(super) async fn hydrate_tui(
         initial_todos,
         tui_extensions,
         bundles: bundles.unwrap_or_default(),
+        catalog_generation: st.server_generation(),
     }))
 }
 
@@ -2614,6 +3496,37 @@ pub(super) async fn create_turn(
     Json(req): Json<pb::CreateTurnRequest>,
 ) -> V2Res<pb::CreateTurnResponse> {
     let session = parse_session(&id)?;
+    // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
+    // If this session is still pinned on a draining Tier 2 predecessor, route follow-up
+    // turns to it until the session is interrupted+restarted or explicitly reloaded.
+    if let Some(peer) = st.draining_peers.peer_for_session(session) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| V2Error::internal(format!("build drain forward client: {e}")))?;
+        let url = format!(
+            "{}/v2/sessions/{session}/turns",
+            peer.drain_url.trim_end_matches('/')
+        );
+        let resp =
+            client.post(url).json(&req).send().await.map_err(|e| {
+                V2Error::unavailable(format!("forward turn to draining server: {e}"))
+            })?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| V2Error::unavailable(format!("read draining turn response: {e}")))?;
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&body).into_owned();
+            return Err(V2Error::unavailable(format!(
+                "draining server returned {status}: {msg}"
+            )));
+        }
+        let parsed: pb::CreateTurnResponse = serde_json::from_slice(&body)
+            .map_err(|e| V2Error::internal(format!("decode draining turn response: {e}")))?;
+        return Ok(Json(parsed));
+    }
     st.require_session(session).await?;
     st.engine.ensure_external_turn_allowed(session).await?;
     let message = MessageId::new();
@@ -2736,6 +3649,21 @@ pub(super) async fn cancel_turn(
             .map_err(|e| V2Error::invalid_argument(e.to_string()))?
             .only_if_current;
     st.interactive(async {
+        // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
+        if let Some(peer) = st.draining_peers.peer_for_session(s) {
+            let cancelled = peer.cancel_session(s).await.map_err(|e| {
+                V2Error::unavailable(format!("draining predecessor cancel failed: {e}"))
+            })?;
+            if cancelled {
+                return Ok(Json(pb::TurnInfo {
+                    id: turn,
+                    session: s.to_string(),
+                    state: pb::TurnState::Cancelled as i32,
+                    finish: pb::FinishReason::Cancelled as i32,
+                    ..Default::default()
+                }));
+            }
+        }
         let finish = st.engine.finish_user_stop(s);
         let signalled = if only_cur {
             if st.runs.admitted_turn(s).is_some() {
@@ -2751,10 +3679,21 @@ pub(super) async fn cancel_turn(
         };
         if signalled {
             let eng = st.engine.clone();
+            let st_bg = st.clone();
             st.spawn_background(async move {
                 finish.await;
                 if !only_cur {
                     let _ = eng.cancel_service_work(s).await;
+                }
+                // On a draining predecessor, cancelling a pinned root session unpins its
+                // full tree and emits per-session `ServerStopping { reason: "handoff" }`.
+                // Cancelling a non-root child subagent keeps the root tree pinned.
+                if let Some(client) = st_bg.drain_client()
+                    && st_bg.is_root_session(s).await
+                {
+                    let tree = st_bg.collect_session_tree(s).await;
+                    st_bg.notify_session_handoff(&tree);
+                    client.unpin_sessions(tree).await;
                 }
             });
             return Ok(Json(pb::TurnInfo {
@@ -2779,4 +3718,80 @@ pub(super) async fn cancel_turn(
         Ok(Json(info))
     })
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod update_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn cli_check_update_bundles_summary_does_not_force_bundles_needed_or_overwrite_summary() {
+        let parsed = CliCheckUpdateOutput {
+            current_version: "0.63.1".into(),
+            target_version: "0.63.1".into(),
+            update_available: false,
+            online_handoff: Some(true),
+            bundles_summary: "mode=none".into(),
+            manifest: Some(crate::install_layout::ReleaseManifest {
+                version: "0.63.1".into(),
+                tag: "v0.63.1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resp = normalize_cli_check_update_output(
+            parsed,
+            "0.63.1".into(),
+            Some("none"),
+            false,
+            String::new(),
+            false,
+        );
+        assert!(!resp.bundles_update_needed);
+        assert!(resp.bundles_to_update.is_empty());
+        assert_eq!(resp.summary, "hya 0.63.1 is up to date");
+    }
+
+    #[test]
+    fn cli_check_update_profile_mode_with_no_min_official_versions_reports_no_bundles_needed() {
+        let parsed = CliCheckUpdateOutput {
+            current_version: "0.63.1".into(),
+            target_version: "0.64.0".into(),
+            update_available: true,
+            online_handoff: Some(true),
+            bundles_summary: "mode=profile".into(),
+            manifest: Some(crate::install_layout::ReleaseManifest {
+                version: "0.64.0".into(),
+                tag: "v0.64.0".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resp = normalize_cli_check_update_output(
+            parsed,
+            "0.63.1".into(),
+            Some("profile"),
+            false,
+            String::new(),
+            false,
+        );
+        assert!(!resp.bundles_update_needed);
+        assert_eq!(resp.summary, "hya 0.64.0 available (current 0.63.1)");
+    }
+
+    #[test]
+    fn custom_db_detection_distinguishes_profile_dbs_from_custom_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_db = dir.path().join("state/hya/sessions.db");
+        let work_db = dir.path().join("state/hya/profiles/work/sessions.db");
+        let custom_db = dir.path().join("data/hya/sessions.db");
+        let profiles = vec![
+            ("default".into(), default_db.to_string_lossy().into_owned()),
+            ("work".into(), work_db.to_string_lossy().into_owned()),
+        ];
+        assert!(is_db_in_profile_list(&default_db, &profiles));
+        assert!(is_db_in_profile_list(&work_db, &profiles));
+        assert!(!is_db_in_profile_list(&custom_db, &profiles));
+    }
 }

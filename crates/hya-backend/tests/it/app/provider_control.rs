@@ -733,7 +733,9 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
         .expect("catalog notice deadline")
         .unwrap();
     assert_eq!(notice["type"], "catalog.updated");
-    assert_eq!(notice["properties"], json!({}));
+    assert!(notice["properties"].get("projectId").is_none());
+    assert!(notice["properties"]["generation"].as_u64().is_some());
+    assert_eq!(notice["properties"]["bundlesChanged"], json!(false));
     let (status, body) = send(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(model(&body, "alpha").is_some(), "{body}");

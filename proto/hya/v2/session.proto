@@ -76,6 +76,14 @@ service Session {
   //
   // hya.http: POST /v2/sessions/{session}/revert
   rpc RevertSession(RevertSessionRequest) returns (RevertSessionResponse);
+
+  // Explicitly rebind this session tree from its pinned generation to the
+  // latest runtime generation (and signal a Tier 2 server handoff when
+  // draining). Fails with `session_busy` while a turn runs unless
+  // `force_cancel` is true.
+  //
+  // hya.http: POST /v2/sessions/{session}/reload
+  rpc ReloadSession(ReloadSessionRequest) returns (ReloadSessionResponse);
 }
 
 // Session id string (`hysec_...`, `ses_...`, or legacy raw UUID accepted on
@@ -166,6 +174,17 @@ message SessionInfo {
   // Cost of this session and its descendants at every depth.
   // Unset until there is at least one priced call in the tree.
   SessionCost total_cost = 30;
+  // Runtime generation id this session tree is currently pinned to.
+  uint64 runtime_generation = 31;
+  // Latest runtime generation id available for this session's scope.
+  uint64 latest_generation = 32;
+  // True when the session is pinned to an older generation (bundle, config,
+  // or server) and will upgrade on `/reload` or after interrupt + restart.
+  bool reload_pending = 33;
+  // Server instance id currently executing/owning this session; empty when idle/unpinned.
+  string pinned_server_instance = 34;
+  // True when a newer Tier 2 server binary generation is live.
+  bool server_update_available = 35;
 }
 
 // A sum of the known record-time costs of provider calls.
@@ -446,4 +465,29 @@ message RevertSessionResponse {
   SessionInfo session = 1;
   // Files this call wrote (or could not restore).
   repeated RevertedFile files = 2;
+}
+
+message ReloadSessionRequest {
+  // Session identifier to rebind to the latest generation.
+  string session = 1;
+  // When true, cancel any running turn and subagents before rebinding;
+  // when false, fails with `session_busy` while work is active.
+  bool force_cancel = 2;
+  // When true, also invalidate recorded initial context (`AGENTS.md`,
+  // environment, skill index) so the next turn re-records it.
+  bool refresh_context = 3;
+}
+
+message ReloadSessionResponse {
+  // Projection summary of the session after rebinding.
+  SessionInfo session = 1;
+  // Runtime generation the session was previously pinned to.
+  uint64 previous_generation = 2;
+  // Runtime generation the session is now bound to.
+  uint64 new_generation = 3;
+  // True when the session was unpinned from a draining server process and
+  // the client must reconnect to `target_url` for the new server generation.
+  bool handoff_required = 4;
+  // Replacement server URL to reconnect to when `handoff_required` is true.
+  string target_url = 5;
 }

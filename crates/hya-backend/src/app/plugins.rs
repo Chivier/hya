@@ -113,6 +113,20 @@ fn exe_lib_hya(exe: &Path, rel: &str) -> PathBuf {
         .join(rel)
 }
 
+/// Resolves `../lib/hya/<rel>` starting from the canonicalized executable path first so a
+/// draining daemon stays pinned to its own immutable release directory (`releases/<old>/lib/hya`)
+/// rather than following `<prefix>/bin/hya` or `<prefix>/lib/hya/current` after an upgrade.
+fn resolve_exe_lib_hya(exe: &Path, rel: &str, check: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if let Ok(canon) = exe.canonicalize() {
+        let pinned = exe_lib_hya(&canon, rel);
+        if check(&pinned) {
+            return Some(pinned);
+        }
+    }
+    let fallback = exe_lib_hya(exe, rel);
+    check(&fallback).then_some(fallback)
+}
+
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
@@ -143,13 +157,7 @@ fn explicit_bun() -> std::io::Result<Option<PathBuf>> {
         return Ok(Some(bun));
     }
     if let Ok(exe) = std::env::current_exe()
-        && let Some(b) = std::iter::once(exe_lib_hya(&exe, &format!("bin/{}", BUN_NAMES[0])))
-            .chain(
-                exe.canonicalize()
-                    .ok()
-                    .map(|r| exe_lib_hya(&r, &format!("bin/{}", BUN_NAMES[0]))),
-            )
-            .find(|c| c.is_file())
+        && let Some(b) = resolve_exe_lib_hya(&exe, &format!("bin/{}", BUN_NAMES[0]), Path::is_file)
     {
         return Ok(Some(b));
     }
@@ -196,8 +204,10 @@ fn adapter_dir(env_name: &str, lib_name: &str, workspace_rel: &str) -> PathBuf {
     if let Some(dir) = env_path(env_name) {
         return dir;
     }
-    let installed = exe_lib_hya(&std::env::current_exe().unwrap_or_default(), lib_name);
-    if installed.join("src/main.ts").is_file() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(installed) =
+            resolve_exe_lib_hya(&exe, lib_name, |dir| dir.join("src/main.ts").is_file())
+    {
         return installed;
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -318,5 +328,59 @@ mod tests {
             let path = std::env::join_paths([first.path()]).unwrap();
             assert_eq!(find_bun_on_path(&path), None);
         }
+    }
+
+    #[test]
+    fn resolve_exe_lib_hya_prefers_canonical_release_dir_over_prefix_symlink() {
+        use super::resolve_exe_lib_hya;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().canonicalize().unwrap();
+        let rel_old = prefix.join("lib/hya/releases/0.64.0-aaa");
+        fs::create_dir_all(rel_old.join("bin")).unwrap();
+        fs::create_dir_all(rel_old.join("lib/hya/bin")).unwrap();
+        fs::create_dir_all(rel_old.join("lib/hya/bun-adapter/src")).unwrap();
+        fs::create_dir_all(rel_old.join("lib/hya/claude-adapter/src")).unwrap();
+        fs::write(rel_old.join("bin/hya"), "old-bin").unwrap();
+        fs::write(rel_old.join("lib/hya/bin/bun"), "old-bun").unwrap();
+        fs::write(rel_old.join("lib/hya/bun-adapter/src/main.ts"), "old-ba").unwrap();
+        fs::write(rel_old.join("lib/hya/claude-adapter/src/main.ts"), "old-ca").unwrap();
+
+        // Simulate a legacy flat asset sitting in <prefix>/lib/hya too.
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(prefix.join("lib/hya/bin")).unwrap();
+        fs::create_dir_all(prefix.join("lib/hya/bun-adapter/src")).unwrap();
+        fs::write(prefix.join("lib/hya/bin/bun"), "flat-bun").unwrap();
+        fs::write(prefix.join("lib/hya/bun-adapter/src/main.ts"), "flat-ba").unwrap();
+
+        // Point <prefix>/bin/hya symlink to the old release binary.
+        symlink(rel_old.join("bin/hya"), prefix.join("bin/hya")).unwrap();
+
+        let bun = resolve_exe_lib_hya(&prefix.join("bin/hya"), "bin/bun", std::path::Path::is_file)
+            .unwrap();
+        assert_eq!(
+            bun.canonicalize().unwrap(),
+            rel_old.join("lib/hya/bin/bun").canonicalize().unwrap()
+        );
+        let ba = resolve_exe_lib_hya(&prefix.join("bin/hya"), "bun-adapter", |d| {
+            d.join("src/main.ts").is_file()
+        })
+        .unwrap();
+        assert_eq!(
+            ba.canonicalize().unwrap(),
+            rel_old.join("lib/hya/bun-adapter").canonicalize().unwrap()
+        );
+        let ca = resolve_exe_lib_hya(&prefix.join("bin/hya"), "claude-adapter", |d| {
+            d.join("src/main.ts").is_file()
+        })
+        .unwrap();
+        assert_eq!(
+            ca.canonicalize().unwrap(),
+            rel_old
+                .join("lib/hya/claude-adapter")
+                .canonicalize()
+                .unwrap()
+        );
     }
 }

@@ -579,7 +579,7 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     assert_success("healthy install", &installed);
     let activation = String::from_utf8(installed.stdout)?;
     assert!(activation.contains("activation: published in the backend"));
-    assert!(activation.contains("/reload or 3600s idle"));
+    assert!(activation.contains("/reload"));
     assert!(String::from_utf8(installed.stderr)?.contains("acme/dead-process"));
     Ok(())
 }

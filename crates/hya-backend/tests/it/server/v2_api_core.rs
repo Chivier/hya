@@ -1114,6 +1114,11 @@ async fn settings_read_and_edit_user_files() {
 
             let s = ok_get(&app, "/v2/settings").await;
             assert_eq!(s["config"]["path"], json!(cfg.to_string_lossy()));
+            assert!(s["overrides"].as_array().unwrap().iter().any(|o|
+                o["path"] == json!(["permissions_file"])
+                    && o["source"] == "env:HYA_PERMISSIONS_CONFIG"
+                    && o["value"] == json!(perms)
+            ), "{s}");
             assert_eq!(s["config"]["values"]["reasoning"], json!("low"));
             assert_eq!(
                 s["config"]["values"]["tools"]["code"]["judge"]["apiKey"],
@@ -1131,6 +1136,9 @@ async fn settings_read_and_edit_user_files() {
 
             let original = std::fs::read_to_string(&cfg).unwrap();
             for invalid in [
+                json!({"path":["projection_cache_budget_bytes"],"value":9_007_199_254_740_992.0}),
+                json!({"path":["agents","general","reasoning"],"value":"bogus"}),
+                json!({"path":["agents","general","model"],"value":"@missing"}),
                 json!({"path":["profile"],"value":"missing"}),
                 json!({"path":["mcp","bad name"],"value":{"url":"https://example.invalid/mcp"}}),
                 json!({"path":["permission_preset"],"value":"missing"}),
@@ -1192,6 +1200,11 @@ async fn settings_read_and_edit_user_files() {
             )
             .await;
             assert!(s["config"]["values"].get("reasoning").is_none(), "{s}");
+
+            std::fs::write(&cfg, "schema_version = 3\nprojection_cache_budget_bytes = 9007199254740993\n").unwrap();
+            let s = ok_get(&app, "/v2/settings").await;
+            assert_eq!(s["config"]["values"], json!({}));
+            assert!(s["config"]["error"].as_str().unwrap().contains("out of range"), "{s}");
 
             std::fs::write(&cfg, "").unwrap();
             let s = ok_get(&app, "/v2/settings").await;
@@ -1309,7 +1322,28 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
         .json()
         .await?;
     assert_eq!(trust["trust"], "limited");
-    assert!(!scratch.0.join("next.toml").exists());
+    let next = scratch.0.join("next.toml");
+    assert!(!next.exists());
+    std::fs::write(
+        &next,
+        "schema_version = 1\n[presets.future]\n[presets.other]\n",
+    )?;
+    let before = std::fs::read_to_string(&cfg)?;
+    let response = patch(
+        "CONFIG",
+        json!([{"path":["permission_preset"],"value":"future"}]),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&cfg)?, before);
+    patch(
+        "CONFIG",
+        json!([{"path":["permission_preset"],"value":"other"}]),
+    )
+    .await?
+    .error_for_status()?;
+    let response = patch("PERMISSIONS", json!([{"path":["presets","other"]}])).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 

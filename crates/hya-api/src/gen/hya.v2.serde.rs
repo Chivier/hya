@@ -153,6 +153,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (directory, "directory", plain),
         (page, "page", opt_plain),
+        (session, "session", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -330,6 +331,7 @@ crate::protojson::impl_de_msg!(
     ListBundlesRequest,
     fields: [
         (directory, "directory", plain),
+        (session, "session", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -549,6 +551,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (directory, "directory", plain),
         (page, "page", opt_plain),
+        (session, "session", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -599,6 +602,7 @@ crate::protojson::impl_de_msg!(
     ListTuiExtensionsRequest,
     fields: [
         (directory, "directory", plain),
+        (session, "session", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -631,6 +635,7 @@ crate::protojson::impl_de_msg!(
     ListTuiExtensionsResponse,
     fields: [
         (extensions, "extensions", plain),
+        (generation, "generation", num),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -1411,6 +1416,9 @@ crate::protojson::impl_oneof_msg!(
         ("jobUpdated" | "job_updated") => JobUpdated(plain),
         ("compactionProgress" | "compaction_progress") => CompactionProgress(plain),
         ("sessionCostChanged" | "session_cost_changed") => SessionCostChanged(plain),
+        ("serverGenerationAvailable" | "server_generation_available") => ServerGenerationAvailable(plain),
+        ("sessionGenerationChanged" | "session_generation_changed") => SessionGenerationChanged(plain),
+        ("updateProgress" | "update_progress") => UpdateProgress(plain),
     }
 );
 crate::protojson::impl_de_msg!(
@@ -1441,6 +1449,42 @@ crate::protojson::impl_de_msg!(
     CatalogUpdated,
     fields: [
         (project_id, "projectId" | "project_id", plain),
+        (generation, "generation", num),
+        (bundles_changed, "bundlesChanged" | "bundles_changed", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ServerGenerationAvailable,
+    fields: [
+        (instance_id, "instanceId" | "instance_id", plain),
+        (version, "version", plain),
+        (url, "url", plain),
+        (drain_url, "drainUrl" | "drain_url", plain),
+        (tui_build_id, "tuiBuildId" | "tui_build_id", plain),
+        (current_process_draining, "currentProcessDraining" | "current_process_draining", plain),
+        (tui_web_build_id, "tuiWebBuildId" | "tui_web_build_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    UpdateProgress,
+    fields: [
+        (phase, "phase", plain),
+        (percent, "percent", num),
+        (version, "version", plain),
+        (detail, "detail", plain),
+        (done, "done", plain),
+        (error, "error", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SessionGenerationChanged,
+    fields: [
+        (runtime_generation, "runtimeGeneration" | "runtime_generation", num),
+        (latest_generation, "latestGeneration" | "latest_generation", num),
+        (reload_pending, "reloadPending" | "reload_pending", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2087,6 +2131,11 @@ crate::protojson::impl_de_msg!(
         (additional_roots, "additionalRoots" | "additional_roots", plain),
         (own_cost, "ownCost" | "own_cost", opt_plain),
         (total_cost, "totalCost" | "total_cost", opt_plain),
+        (runtime_generation, "runtimeGeneration" | "runtime_generation", num),
+        (latest_generation, "latestGeneration" | "latest_generation", num),
+        (reload_pending, "reloadPending" | "reload_pending", plain),
+        (pinned_server_instance, "pinnedServerInstance" | "pinned_server_instance", plain),
+        (server_update_available, "serverUpdateAvailable" | "server_update_available", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2275,6 +2324,26 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    ReloadSessionRequest,
+    fields: [
+        (session, "session", plain),
+        (force_cancel, "forceCancel" | "force_cancel", plain),
+        (refresh_context, "refreshContext" | "refresh_context", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ReloadSessionResponse,
+    fields: [
+        (session, "session", opt_plain),
+        (previous_generation, "previousGeneration" | "previous_generation", num),
+        (new_generation, "newGeneration" | "new_generation", num),
+        (handoff_required, "handoffRequired" | "handoff_required", plain),
+        (target_url, "targetUrl" | "target_url", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     GetHealthRequest,
     fields: [
     ]
@@ -2285,6 +2354,9 @@ crate::protojson::impl_de_msg!(
     fields: [
         (ok, "ok", plain),
         (version, "version", plain),
+        (generation, "generation", num),
+        (instance_id, "instanceId" | "instance_id", plain),
+        (draining, "draining", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2302,6 +2374,13 @@ crate::protojson::impl_de_msg!(
         (hostname, "hostname", plain),
         (pid, "pid", num),
         (version, "version", plain),
+        (generation, "generation", num),
+        (instance_id, "instanceId" | "instance_id", plain),
+        (draining, "draining", plain),
+        (drain_url, "drainUrl" | "drain_url", plain),
+        (replacement_url, "replacementUrl" | "replacement_url", plain),
+        (tui_build_id, "tuiBuildId" | "tui_build_id", plain),
+        (tui_web_build_id, "tuiWebBuildId" | "tui_web_build_id", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2403,6 +2482,88 @@ crate::protojson::impl_de_msg!(
         (initial_todos, "initialTodos" | "initial_todos", opt_plain),
         (tui_extensions, "tuiExtensions" | "tui_extensions", plain),
         (bundles, "bundles", plain),
+        (catalog_generation, "catalogGeneration" | "catalog_generation", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ReloadServerRequest,
+    fields: [
+        (directory, "directory", plain),
+        (binary, "binary", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ReloadServerResponse,
+    fields: [
+        (generation, "generation", num),
+        (instance_id, "instanceId" | "instance_id", plain),
+        (version, "version", plain),
+        (handoff_started, "handoffStarted" | "handoff_started", plain),
+        (next_url, "nextUrl" | "next_url", plain),
+        (tui_build_id, "tuiBuildId" | "tui_build_id", plain),
+        (errors, "errors", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    CheckUpdateRequest,
+    fields: [
+        (version, "version", plain),
+        (bundles_mode, "bundlesMode" | "bundles_mode", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    CheckUpdateResponse,
+    fields: [
+        (current_version, "currentVersion" | "current_version", plain),
+        (target_version, "targetVersion" | "target_version", plain),
+        (update_available, "updateAvailable" | "update_available", plain),
+        (online_handoff, "onlineHandoff" | "online_handoff", plain),
+        (handoff_note, "handoffNote" | "handoff_note", plain),
+        (bundles_update_needed, "bundlesUpdateNeeded" | "bundles_update_needed", plain),
+        (bundles_to_update, "bundlesToUpdate" | "bundles_to_update", plain),
+        (release_url, "releaseUrl" | "release_url", plain),
+        (summary, "summary", plain),
+        (rollback_available, "rollbackAvailable" | "rollback_available", plain),
+        (previous_version, "previousVersion" | "previous_version", plain),
+        (in_progress, "inProgress" | "in_progress", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ApplyUpdateRequest,
+    fields: [
+        (version, "version", plain),
+        (bundles_mode, "bundlesMode" | "bundles_mode", plain),
+        (force, "force", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ApplyUpdateResponse,
+    fields: [
+        (started, "started", plain),
+        (target_version, "targetVersion" | "target_version", plain),
+        (message, "message", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RollbackUpdateRequest,
+    fields: [
+        (force, "force", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RollbackUpdateResponse,
+    fields: [
+        (started, "started", plain),
+        (target_version, "targetVersion" | "target_version", plain),
+        (message, "message", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

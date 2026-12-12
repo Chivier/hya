@@ -296,6 +296,9 @@ impl EngineSettings {
     pub fn set_builtin_bundles(&mut self, s: BuiltinBundleSelection) {
         self.file.bundles.builtin = s;
     }
+    pub(crate) fn mcp_servers(&self) -> BTreeMap<String, McpServerConfig> {
+        self.file.mcp.clone()
+    }
     pub(crate) fn categories(&self) -> anyhow::Result<CategoryRegistry> {
         resolve_categories(&self.file)
     }
@@ -940,6 +943,14 @@ pub fn load_effective_config(
             CS::Env(env.into()),
         );
     };
+    for (key, env) in [
+        ("permissions_file", "HYA_PERMISSIONS_CONFIG"),
+        ("models_file", "HYA_MODELS_CONFIG"),
+    ] {
+        if let Some(path) = env_path(env) {
+            set(&[key], path.to_string_lossy().into_owned().into(), env);
+        }
+    }
     if let Ok(m) = std::env::var("HYA_MODEL") {
         set(&["default_model"], m.into(), "HYA_MODEL");
     }

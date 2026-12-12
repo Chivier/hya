@@ -1574,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.63.1"
+version = "0.64.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1800,6 +1800,7 @@ name = "hya-store"
 version = "0.0.0"
 dependencies = [
  "allocator-api2",
+ "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "bytes",

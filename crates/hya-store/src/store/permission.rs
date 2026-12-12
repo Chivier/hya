@@ -7,7 +7,7 @@ use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
 
 /// One saved allow-always grant persisted for a project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavedPermission {
     /// Stable grant id (client- or host-assigned).
     pub id: String,
@@ -26,6 +26,9 @@ pub struct SavedPermission {
 impl SessionStore {
     /// Insert a grant if the id is new (`INSERT OR IGNORE`); no-op on conflict.
     pub async fn save_permission(&self, entry: &SavedPermission) -> Result<(), StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport.save_permission(entry.clone()).await;
+        }
         self.mutate(
             MutationKind::Other,
             entry.id.len() + entry.project_id.len() + entry.action.len() + entry.resource.len(),
@@ -89,6 +92,9 @@ impl SessionStore {
 
     /// Delete a grant by id (no error if the row is already absent).
     pub async fn remove_saved_permission(&self, id: &str) -> Result<(), StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport.remove_saved_permission(id.to_owned()).await;
+        }
         self.mutate(MutationKind::Other, id.len(), id.to_owned(), |id, conn| {
             Box::pin(async move {
                 sqlx::query("DELETE FROM saved_permission WHERE id = ?")

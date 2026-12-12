@@ -24,7 +24,7 @@ export type BundleApiHandler = (call: BundleApiCall, backend: FakeBackend) => un
 export type BundleApiRoutes = Record<string, BundleApiHandler>
 
 export interface FakeBackendSeed {
-  version?: string; pid?: number; directory?: string; projects?: ProjectInfo[]; sessions?: SessionInfo[]
+  version?: string; pid?: number; generation?: string; instanceId?: string; draining?: boolean; tuiBuildId?: string; tuiWebBuildId?: string; directory?: string; projects?: ProjectInfo[]; sessions?: SessionInfo[]
   messages?: Record<string, MessageInfo[]>; interactions?: Interaction[]; models?: ModelSummary[]
   agents?: AgentSummary[]; providers?: ProviderSummary[]; protocols?: ProviderProtocol[]
   providerDetails?: Record<string, ProviderInfo>; workflows?: WorkflowSummary[]
@@ -281,7 +281,19 @@ export class FakeBackend {
     this.sessions.push(session); this.messages.set(id, []); return session
   }
   bootstrap(): Bootstrap {
-    return { location: { version: this.version, directory: this.directory, pid: this.pid }, agents: this.agents, models: this.models, interactions: this.interactions, skills: this.skills, commands: this.commands, contextFiles: this.contextFiles }
+    return {
+      location: {
+        version: this.version,
+        directory: this.directory,
+        pid: this.pid,
+        ...(this.seed.generation ? { generation: this.seed.generation } : {}),
+        ...(this.seed.instanceId ? { instanceId: this.seed.instanceId } : {}),
+        ...(this.seed.draining ? { draining: true } : {}),
+        ...(this.seed.tuiBuildId ? { tuiBuildId: this.seed.tuiBuildId } : {}),
+        ...(this.seed.tuiWebBuildId ? { tuiWebBuildId: this.seed.tuiWebBuildId } : {}),
+      },
+      agents: this.agents, models: this.models, interactions: this.interactions, skills: this.skills, commands: this.commands, contextFiles: this.contextFiles,
+    }
   }
   nextSeq() { return String(++this.seq) }
   emitSession(sid: string, ev: Omit<StreamEvent, "session"> & { session?: string }) {
@@ -511,6 +523,30 @@ export class FakeBackend {
         return jsonResponse({ compactedUntilSeq: seq, strategy: "rewrite" })
       }
       if (tail === "refresh-context" && method === "POST") return jsonResponse({ pending: true })
+      if (tail === "reload" && method === "POST") {
+        const s = this.sessions.find((r) => r.id === id)
+        if (!s) return errorResponse(404, "session_not_found", `session ${id} not found`)
+        if (s.busy && !body?.forceCancel) return errorResponse(409, "session_busy", "session is busy")
+        const prev = s.runtimeGeneration || "1", next = s.latestGeneration || this.seed.generation || prev
+        s.busy = false; s.runtimeGeneration = next; s.latestGeneration = next; s.reloadPending = false; s.bundlesOutdated = false
+        return jsonResponse({ session: s, previousGeneration: prev, newGeneration: next, handoffRequired: Boolean(this.seed.draining), targetUrl: "" })
+      }
+    }
+    if (method === "POST" && path === "/v2/server:reload") {
+      const nextGen = String(Number(this.seed.generation || "1") + 1)
+      this.seed.generation = nextGen
+      return jsonResponse({ generation: nextGen, instanceId: this.seed.instanceId ?? `inst-${this.pid}`, version: this.version, handoffStarted: Boolean(body?.binary), nextUrl: "", tuiBuildId: this.seed.tuiBuildId ?? "", errors: [] })
+    }
+    if (method === "GET" && path === "/v2/system/update/check") {
+      const target = url.searchParams.get("version") || this.version
+      return jsonResponse({ currentVersion: this.version, targetVersion: target, updateAvailable: target !== this.version, onlineHandoff: true, bundlesUpdateNeeded: false, bundlesToUpdate: [], rollbackAvailable: false, inProgress: false })
+    }
+    if (method === "POST" && path === "/v2/system/update:apply") {
+      const target = String(body?.version || "latest")
+      return jsonResponse({ started: true, targetVersion: target, message: `Update started → hya ${target}` })
+    }
+    if (method === "POST" && path === "/v2/system/update:rollback") {
+      return jsonResponse({ started: true, targetVersion: "previous", message: "Rollback started → previous" })
     }
 
     // Projects, interactions, catalogs, providers, bundles, mcp, rules, agent models

@@ -63,6 +63,41 @@ fn foundation_crates_have_no_feature_splits() {
     }
 }
 
+// Check the standalone bundle graph, not a workspace build unified with the host.
+// Either feature makes enable_io retain a signal socketpair per resident cdylib.
+#[test]
+fn native_bundle_runtime_has_no_tokio_signal_driver() {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--locked",
+            "-p",
+            "hya-bundle-sdk",
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+            "--format",
+            "{p} {f}",
+        ])
+        .current_dir(crate::root())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let tree = String::from_utf8(out.stdout).unwrap();
+    let mut tokio = tree
+        .lines()
+        .filter(|line| line.starts_with("tokio v"))
+        .peekable();
+    assert!(tokio.peek().is_some());
+    for line in tokio {
+        assert!(
+            !line.contains("signal") && !line.contains("process"),
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn dev_profile_and_workspace_lints_stay_strict() {
     let cargo = toml_file("Cargo.toml");
