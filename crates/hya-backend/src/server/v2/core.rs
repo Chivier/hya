@@ -2394,6 +2394,7 @@ pub(super) async fn revert_session(
         RevertError::SessionNotFound => V2Error::new(Code::SessionNotFound, e.to_string()),
         RevertError::Busy => V2Error::session_busy(),
         RevertError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
+        RevertError::Workspace(_) => V2Error::failed_precondition(e.to_string()),
         RevertError::Core(c) => V2Error::from(c),
         _ => V2Error::invalid_argument(e.to_string()),
     })?;

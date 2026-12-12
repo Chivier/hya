@@ -305,6 +305,18 @@ impl SessionEngine {
         tokens: Option<TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<(), CoreError> {
+        let after = if let Some(binding) = self.active_turn_binding(s) {
+            match super::workspace::checkpoint(&binding, s, m, "after").await {
+                Ok(event) => event,
+                Err(e) => {
+                    // The turn must still finish. An unmatched start blocks restoration.
+                    tracing::warn!(session = %s, "workspace checkpoint failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let guard = self.turn_gate.message_guard(s).await;
         let ap = lock(&self.turn_gate.state)
             .active
@@ -371,6 +383,7 @@ impl SessionEngine {
                 _ => None,
             })
             .collect();
+        evs.extend(after);
         evs.push(Event::MessageFinished {
             session: s,
             message: m,

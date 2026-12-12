@@ -35,9 +35,17 @@ file targets can run in parallel. An unresolved effect or a session-control call
 alone within its batch. Other sessions schedule their own calls independently. Nested calls
 from one Code Mode program or native tool call follow the same dependency rules.
 
-`/undo` records structured file edits. Files changed only by foreground or background
-shell commands stay as they are when you undo a turn. Workspace watches can report
-shell changes before the next model round.
+By default, `/undo` restores structured file edits. Files changed only by foreground
+or background shell commands stay as they are. Workspace watches can report shell
+changes before the next model round.
+
+An enabled native bundle exporting the [workspace driver](../developers/native-abi.md#workspace-revisions-and-restore)
+also restores its workspace on `/undo` and `/redo`, including shell changes the
+driver captured. No command changes are needed. Local edits still use the built-in
+file snapshots. The response's file list covers local paths only. Keep the same
+bundle and backing store available for the turns you want to restore. If the
+driver refuses a restore, the transcript remains in place. Earlier turns without
+driver checkpoints keep their original local restore behavior.
 
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example

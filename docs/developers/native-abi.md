@@ -203,6 +203,7 @@ All interfaces live under `hya_bundle_sdk::{dispatch, wire}` (generated from `pr
 Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#defining-custom-tools--call-effects) and the host's permission and file-capture flows.
 
 - **Effect classification (`Effects`):** Given up to 128 candidate call argument attachments and the session `workdir`, return one side-effect-free `EffectFootprint` per call (`effect_class` such as `ReadOnly`, `WorkspaceWrite`, `ProcessExec`, or `NetworkExternal`, plus `read_set`, `write_set`, and `exclusive`).
+- **Virtual workspaces:** A tool reporting only URI targets in a nonempty effect footprint supplies its own observations. Hya skips the name-based host filesystem snapshot for that call. Report the same URI for the same logical file so conflicting reads and writes are ordered.
 - **Authorized batch execution (`SubmitBatch` & `CancelBatch`):** The host checks permissions, orders dependent read, write, and exec calls within a batch, and submits ready calls with a per-call `context_token` and `staging_token`. With `conduit_completions: true` (the default in `Tools<T>`), `SubmitBatch` acknowledges immediately and streams terminal `ToolOutput` records back over a host-owned `LOSSLESS_ORDERED` completion conduit while respecting cooperative cancellation (`ctx.cancellation()`). A terminal the host rejects (for example, output over the conduit's per-session byte cap) fails only its own call with `FAILED_PRECONDITION`. The conduit and the other calls continue.
 - **Scoped reverse effects (`host.ToolHost`, ID `13`):** Using the call's `context_token`, a tool can invoke `ApplyEffects` (dynamic target authorization and file capture before writes, scoped file tokens for post-write normalization, user `permission` / `ask` prompts, URI reads), `ListNested` / `CallNested`, `WorkspaceState`, `RunAgent`, `ReadSkill`, `ReadContext` (parent session & authorized agent roster), and `StoreArtifact`. A nonzero `staging_token` also lets the tool stage an atomic `Event::Extension` alongside the tool result via `SessionStore.StageExtensionEvent`.
 
@@ -309,6 +310,31 @@ Conversely, bundles can export:
 - **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`. Drivers can query `GetRuntimeContext` to use the selected profile and config path.
 - **`bundle.BundleApi` (`104`):** Session and global JSON endpoints mounted automatically under `/v2/sessions/{session}/bundles/{bundle}/{path}` and `/v2/bundles/{bundle}/api/{path}` (up to 512 KiB bodies; can attach single-use `prepared_event_offers` for peer bundles).
 - **`bundle.UriHandler` (`105`):** Custom `Read` and `Write` handlers for bundle-owned URI schemes.
+
+#### Workspace revisions and restore
+
+A native bundle with the `drivers` capability can export a `bundle.Driver` named
+`hya.workspace.v1`. No CLI entry is needed. A session binding may contain one such
+driver. The host uses the bound generation and supplies the session ID, workdir
+and a JSON argument attachment to `Run`.
+
+| Arguments | Required behavior |
+| --- | --- |
+| `{"action":"state"}` | Return a stable, nonempty revision for the session's current workspace. Include enough identity to reject a restore in another workspace. |
+| `{"action":"restore","expected":"R2","target":"R1"}` | Restore the content of R1 only if the workspace still matches R2. Check the precondition atomically with the write. Return the actual resulting revision, which can differ from R1. |
+
+Return the opaque revision as UTF-8 stdout with exit code zero. Surrounding whitespace
+is trimmed. Use a nonzero exit code and a reason in stderr to refuse an operation.
+The host prefixes the revision with the session and provider identity for `workspace.state`.
+
+The host records `before` and `after` alongside the assistant message boundaries as
+`hya.workspace.v1` extension events. Their payload contains `owner`, `message` and
+`revision`. Each successful restore records `owner`, `target` and the resulting
+`revision` in a `restored` event in the same batch as the transcript change.
+Additional undos apply to the newly hidden messages. Redo restores the whole hidden
+range. Incomplete or discontinuous history, an unavailable owner or a refused restore
+blocks the transcript change with `failed_precondition`. A driver manages its own
+storage. Its write and the host event append are separate transactions.
 
 ### Pending interactions
 

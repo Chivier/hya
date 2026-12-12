@@ -26,6 +26,7 @@ mod tool_error;
 mod turn;
 mod turn_end;
 mod turn_gate;
+mod workspace;
 
 use crate::core_kernel::{
     CoreError,
@@ -173,6 +174,8 @@ pub enum RevertError {
     AlreadyReverted(MessageId),
     #[error("no revert to undo")]
     NoRevertPending,
+    #[error("workspace restore refused: {0}")]
+    Workspace(CoreError),
     #[error(transparent)]
     Core(#[from] CoreError),
 }
@@ -1374,6 +1377,10 @@ impl SessionEngine {
                     .await?,
             );
         }
+        let revision = self
+            .restore_workspace(session, &proj, &msgs[idx..], false)
+            .await
+            .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(targets.len());
         for ((path, restored, observed), saved) in targets.into_iter().zip(snapshots) {
             files.push(
@@ -1381,15 +1388,13 @@ impl SessionEngine {
                     .await,
             );
         }
-        self.emit(
+        let mut events = Vec::from_iter(revision);
+        events.push(Event::SessionReverted {
             session,
-            Event::SessionReverted {
-                session,
-                message,
-                files: files.clone(),
-            },
-        )
-        .await?;
+            message,
+            files: files.clone(),
+        });
+        self.emit_batch_for_actor(None, session, events).await?;
         Ok(RevertOutcome { message, files })
     }
     pub async fn unrevert_session(
@@ -1402,6 +1407,10 @@ impl SessionEngine {
             .revert
             .clone()
             .ok_or(RevertError::NoRevertPending)?;
+        let revision = self
+            .restore_workspace(session, &proj, &revert.hidden, true)
+            .await
+            .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(revert.files.len());
         for f in revert.files {
             files.push(if f.can_redo() {
@@ -1424,14 +1433,12 @@ impl SessionEngine {
                 }
             });
         }
-        self.emit(
+        let mut events = Vec::from_iter(revision);
+        events.push(Event::SessionUnreverted {
             session,
-            Event::SessionUnreverted {
-                session,
-                files: files.clone(),
-            },
-        )
-        .await?;
+            files: files.clone(),
+        });
+        self.emit_batch_for_actor(None, session, events).await?;
         Ok(files)
     }
     async fn restore_file(
