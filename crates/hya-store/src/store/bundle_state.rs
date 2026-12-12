@@ -7,7 +7,7 @@ use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
 
 /// One row stored in `bundle_state`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BundleStateEntry {
     /// Owning bundle identifier.
     pub bundle: String,
@@ -101,6 +101,17 @@ impl SessionStore {
         expected_version: Option<u64>,
     ) -> Result<BundleStateEntry, StoreError> {
         validate_bundle_and_key(bundle, key)?;
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport
+                .put_scoped_bundle_state(
+                    bundle.to_owned(),
+                    scope.to_owned(),
+                    key.to_owned(),
+                    value.to_vec(),
+                    expected_version,
+                )
+                .await;
+        }
         self.mutate(
             MutationKind::BundleState,
             bundle.len() + scope.len() + key.len() + value.len(),
@@ -194,6 +205,11 @@ impl SessionStore {
         key: &str,
     ) -> Result<bool, StoreError> {
         validate_bundle_and_key(bundle, key)?;
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport
+                .delete_scoped_bundle_state(bundle.to_owned(), scope.to_owned(), key.to_owned())
+                .await;
+        }
         self.mutate(
             MutationKind::BundleState,
             bundle.len() + scope.len() + key.len(),

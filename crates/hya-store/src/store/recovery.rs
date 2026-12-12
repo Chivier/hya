@@ -9,6 +9,8 @@
 //! turn runs. `open_assistant_message` and the temporary-grant partial
 //! indexes identify candidates without scanning historical event rows.
 
+use std::collections::HashSet;
+
 use hya_native_v3_wire::domain::permission::{PermissionGrantScope, PermissionRevocation};
 use hya_native_v3_wire::domain::{
     Envelope, Event, FinishCause, FinishReason, OwnerRunId, PartProjection, Projection, Role,
@@ -114,6 +116,21 @@ impl SessionStore {
         &self,
         owner: OwnerRunId,
     ) -> Result<InterruptedTurnRecovery, StoreError> {
+        self.recover_interrupted_turns_excluding(owner, &HashSet::new())
+            .await
+    }
+
+    /// Startup crash recovery excluding sessions currently pinned and actively
+    /// draining in a predecessor server generation during a live binary upgrade.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::RuntimeOwnerClaimRequired`] without the claim, or
+    /// storage faults.
+    pub async fn recover_interrupted_turns_excluding(
+        &self,
+        owner: OwnerRunId,
+        exclude: &HashSet<SessionId>,
+    ) -> Result<InterruptedTurnRecovery, StoreError> {
         self.require_runtime_owner(owner)?;
         let keys = sqlx::query(RECOVERY_SESSIONS)
             .fetch_all(self.read_pool_checked()?)
@@ -123,11 +140,17 @@ impl SessionStore {
             .collect::<Result<Vec<_>, _>>()?;
         let mut report = InterruptedTurnRecovery::default();
         for key in keys {
-            let closed = async {
-                let session = crate::store::decode_session_key(&key)?;
-                self.close_open_turns(session, FinishCause::Interrupted, INTERRUPTED_REASON)
-                    .await
+            let session = match crate::store::decode_session_key(&key) {
+                Ok(session) => session,
+                Err(error) => {
+                    tracing::warn!(%error, "skipped interrupted-turn recovery");
+                    continue;
+                }
             };
+            if exclude.contains(&session) {
+                continue;
+            }
+            let closed = self.close_open_turns(session, FinishCause::Interrupted, INTERRUPTED_REASON);
             // One unreadable session must not keep the others, or the daemon,
             // from starting; its open turns stay for a later repair.
             let envelopes = match closed.await {
@@ -167,6 +190,13 @@ impl SessionStore {
         cause: FinishCause,
         reason: &str,
     ) -> Result<Vec<Envelope>, StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            let envelopes = transport
+                .close_open_turns(session, cause, reason.to_owned())
+                .await?;
+            self.publish_delegated_envelopes(&envelopes).await;
+            return Ok(envelopes);
+        }
         // Fold outside the writer transaction first so the (possibly first)
         // full replay lands in the cache; the transaction folds only the tail.
         self.warm_projection(session).await?;

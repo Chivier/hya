@@ -12,8 +12,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use crate::store::preferences::PreferenceCache;
 use crate::store::runtime_owner::{
-    RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock, runtime_owner_lock_error,
+    RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock_with, runtime_owner_lock_error,
 };
+use crate::store::writer_handoff::WriterHandoffState;
 use crate::store::session_index::SessionSummaryIndex;
 use crate::store::wal::{self, WalCheckpointer, WalProgress};
 use crate::store::{
@@ -476,6 +477,7 @@ impl SessionStore {
             project_changes_indexed: true,
             memory_fallback: None,
             exit_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handoff: Arc::new(WriterHandoffState::new()),
             _memory_keeper: None,
         })
     }
@@ -489,11 +491,69 @@ impl SessionStore {
             .map_err(|(error, _)| error)
     }
 
+    /// Like [`Self::connect_runtime`], but preserves `<db>.server.json` and
+    /// `<db>.server.stop` while acquiring `<db>.runtime-owner.lock` during a
+    /// live Tier 2 binary upgrade handoff so concurrent discovery probes never
+    /// observe a missing discovery file.
+    pub async fn connect_runtime_handoff(path: &str) -> Result<Self, StoreError> {
+        Self::connect_runtime_bounded_inner(path, OPEN_TIMEOUT, WRITE_TIMEOUT, READ_TIMEOUT, true)
+            .await
+            .map_err(|(error, _)| error)
+    }
+
+    /// Highest applied SQLite migration version on an existing database, opened
+    /// read-only (for Tier 2 pre-warm compatibility checks before quiescing a
+    /// live predecessor daemon). Returns `Ok(None)` when the file does not exist
+    /// or has no migrations table yet.
+    pub async fn schema_version_read_only(path: &str) -> Result<Option<i64>, StoreError> {
+        let Some(paths) = database_paths(path)
+            .map_err(|source| runtime_owner_lock_error(Some(Path::new(path)), source))?
+        else {
+            return Ok(None);
+        };
+        if !paths.database.try_exists().map_err(sqlx::Error::Io)? {
+            return Ok(None);
+        }
+        let opts = SqliteConnectOptions::new()
+            .filename(&paths.database)
+            .read_only(true)
+            .busy_timeout(READ_TIMEOUT)
+            .pragma("temp_store", "MEMORY");
+        let pool = Self::read_pool_options(1).connect_with(opts).await?;
+        let db_display = paths.database.display().to_string();
+        let _ = Self::verify_read_only_schema(&pool, &db_display).await?;
+        let version: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1",
+        )
+        .fetch_optional(&pool)
+        .await?
+        .flatten();
+        pool.close().await;
+        Ok(version)
+    }
+
+    /// Highest schema migration version compiled into this `hya-store` binary.
+    #[must_use]
+    pub fn compiled_schema_version() -> i64 {
+        STORE_MIGRATIONS.last().map_or(0, |&(v, _, _)| v)
+    }
+
     pub(super) async fn connect_runtime_bounded(
         path: &str,
         open_timeout: Duration,
         write_timeout: Duration,
         read_timeout: Duration,
+    ) -> Result<Self, (StoreError, PathBuf)> {
+        Self::connect_runtime_bounded_inner(path, open_timeout, write_timeout, read_timeout, false)
+            .await
+    }
+
+    async fn connect_runtime_bounded_inner(
+        path: &str,
+        open_timeout: Duration,
+        write_timeout: Duration,
+        read_timeout: Duration,
+        preserve_discovery: bool,
     ) -> Result<Self, (StoreError, PathBuf)> {
         let fallback_path = PathBuf::from(path);
         if let Err(source) = validate_database_arg(path) {
@@ -532,7 +592,7 @@ impl SessionStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(paths.database.clone());
-                let lock = acquire_runtime_owner_lock(&paths)?;
+                let lock = acquire_runtime_owner_lock_with(&paths, preserve_discovery)?;
                 let fresh = !paths.database.try_exists().map_err(sqlx::Error::Io)?;
                 restrict_database_mode(&paths.database).map_err(sqlx::Error::Io)?;
                 Ok((paths, lock, fresh))
@@ -724,6 +784,7 @@ impl SessionStore {
             project_changes_indexed,
             memory_fallback: None,
             exit_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handoff: Arc::new(WriterHandoffState::new()),
             _memory_keeper: None,
         })
     }
@@ -757,6 +818,7 @@ impl SessionStore {
             project_changes_indexed: true,
             memory_fallback: None,
             exit_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handoff: Arc::new(WriterHandoffState::new()),
             _memory_keeper: Some(Arc::new(Mutex::new(keeper))),
         })
     }

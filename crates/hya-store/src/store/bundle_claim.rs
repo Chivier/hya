@@ -11,7 +11,7 @@ use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError, StoreTransaction};
 
 /// Active or recovered bundle-scoped lease/claim.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BundleClaim {
     /// Owning bundle identifier.
     pub bundle: String,
@@ -110,6 +110,18 @@ impl SessionStore {
         metadata: Option<&serde_json::Value>,
         now_ms: i64,
     ) -> Result<BundleClaim, StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport
+                .acquire_bundle_claim_at(
+                    bundle.to_owned(),
+                    claim_key.to_owned(),
+                    owner.to_owned(),
+                    ttl_ms,
+                    metadata.cloned(),
+                    now_ms,
+                )
+                .await;
+        }
         let bytes = bundle.len()
             + claim_key.len()
             + owner.len()
@@ -215,6 +227,11 @@ impl SessionStore {
         metadata: Option<&serde_json::Value>,
         now_ms: i64,
     ) -> Result<BundleClaim, StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport
+                .renew_bundle_claim_at(claim.clone(), ttl_ms, metadata.cloned(), now_ms)
+                .await;
+        }
         let bytes = claim.bundle.len()
             + claim.claim_key.len()
             + claim.owner.len()
@@ -296,6 +313,9 @@ impl SessionStore {
         claim: &BundleClaim,
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            return transport.release_bundle_claim_at(claim.clone(), now_ms).await;
+        }
         let bytes = claim.bundle.len() + claim.claim_key.len() + claim.owner.len();
         self.mutate(
             MutationKind::BundleClaim,
