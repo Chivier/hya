@@ -28,16 +28,30 @@ ep!(json update_settings(st, req: pb::UpdateSettingsRequest) -> pb::SettingsStat
             Ok((e.path, value.filter(|v| !v.is_null())))
         })
         .collect::<Result<_, V2Error>>()?;
+    let needs_restart = file == UserFile::Config && (st.reload_control().is_none()
+        || edits.iter().any(|(path, _)| !live_setting(path)));
     let settings = st.user_settings.clone();
     let changed = tokio::task::spawn_blocking(move || us::update_user_file(context(&settings), file, &edits))
         .await
         .map_err(|e| V2Error::internal(format!("settings update task: {e}")))?
         .map_err(|e| V2Error::invalid_argument(format!("{e:#}")))?;
-    if changed && file == UserFile::Config {
+    if changed && needs_restart {
         st.settings_edited.store(true, Ordering::Relaxed);
     }
     state(&st).await?
 });
+
+// Only edits wholly covered by ServerReloader::validated can skip a restart.
+fn live_setting(path: &[String]) -> bool {
+    match path {
+        [key] => matches!(key.as_str(), "default_agent" | "reasoning"),
+        [section, key] => matches!(
+            (section.as_str(), key.as_str()),
+            ("context", "compact_max_context") | ("bundles", "session_idle_secs")
+        ),
+        _ => false,
+    }
+}
 
 // Embedded routers built without the daemon capture their context on first access.
 fn context(cell: &std::sync::OnceLock<us::SettingsContext>) -> &us::SettingsContext {

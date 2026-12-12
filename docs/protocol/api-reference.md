@@ -3819,7 +3819,7 @@ The user configuration files and how they apply to this process.
 | `permissions` (2) | `SettingsFileState` | `permissions.toml`. |
 | `overrides` (3) | `repeated SettingsOverride` | `config.toml` keys a profile, environment variable or command-line flag overrides for this process. |
 | `profile` (4) | `string` | The active configuration profile. |
-| `restart_required` (5) | `bool` | `config.toml` changed through `UpdateSettings` since this process started; this process applies it after a restart. `permissions.toml` edits apply live. |
+| `restart_required` (5) | `bool` | A config edit since startup may require a restart for full effect. The daemon can reload default_agent, reasoning, context.compact_max_context and bundles.session_idle_secs directly. Permissions edits apply live. |
 
 ### `SettingsEdit`
 

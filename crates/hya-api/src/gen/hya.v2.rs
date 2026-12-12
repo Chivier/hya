@@ -11408,9 +11408,9 @@ pub struct SettingsState {
     #[prost(string, tag = "4")]
     #[serde(rename = "profile", skip_serializing_if = "String::is_empty")]
     pub profile: ::prost::alloc::string::String,
-    /// `config.toml` changed through `UpdateSettings` since this process
-    /// started; this process applies it after a restart. `permissions.toml`
-    /// edits apply live.
+    /// A config edit since startup may require a restart for full effect.
+    /// The daemon can reload default_agent, reasoning, context.compact_max_context
+    /// and bundles.session_idle_secs directly. Permissions edits apply live.
     #[prost(bool, tag = "5")]
     #[serde(
         rename = "restartRequired",
