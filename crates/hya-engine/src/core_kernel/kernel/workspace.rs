@@ -314,7 +314,7 @@ mod native {
             rev,
             delta,
             own,
-            poll,
+            mut poll,
             initial,
         } = lock(readers).snapshot(root, dir, &ex, session, known)?;
         #[cfg(target_os = "macos")]
@@ -423,23 +423,28 @@ mod native {
         }
         let mut files = Vec::new();
         for (name, r) in cands {
-            // Explicitly observed aliases follow their targets in the poll
-            // below. The inventory itself never follows a symbolic link.
+            let (p, before) = (Path::new(&name), known.get(&name));
+            let own_same = |a: &FileStamp| {
+                own.get(&name)
+                    .is_some_and(|(cut, o)| r <= *cut && before == Some(o) && o == a)
+            };
+            // Follow known aliases, but retain a vnode event even when
+            // the replacement has the same timestamp and size.
             #[cfg(target_os = "macos")]
-            if poll.contains(&name) {
+            if poll.remove(&name) {
+                if let Some(after) = file_snapshot::stamp_sync(p)
+                    && (before != Some(&after) || (!full && !own_same(&after)))
+                {
+                    files.push(after);
+                }
                 continue;
             }
-            let (p, before) = (Path::new(&name), known.get(&name));
             let meta = match p.parent().map(fs::canonicalize).transpose() {
                 Ok(par) if par.as_deref() == remap(p, dir, root).parent() => {
                     fs::symlink_metadata(p)
                 }
                 Ok(_) => Err(io::ErrorKind::NotFound.into()),
                 Err(e) => Err(e),
-            };
-            let own_same = |a: &FileStamp| {
-                own.get(&name)
-                    .is_some_and(|(cut, o)| r <= *cut && before == Some(o) && o == a)
             };
             if let Some(after) = file_snapshot::stamp_metadata(p, meta)
                 && (after.size.is_some() || before.is_some_and(|s| s.size.is_some()))
@@ -695,7 +700,8 @@ mod tests {
                 actual.iter().map(|s| (s.path.clone(), s.clone())).collect();
             changed.committed();
             let replacement = root.join("replacement");
-            fs::write(&replacement, "ordinary file")?;
+            fs::write(&replacement, "changed")?;
+            fs::File::open(&replacement)?.set_modified(fs::metadata(&target)?.modified()?)?;
             fs::rename(&replacement, &link)?;
             let regular = changes(&known)?.unwrap();
             let stamp = file_snapshot::stamp_sync(&link).unwrap();
@@ -706,6 +712,7 @@ mod tests {
             fs::rename(&replacement, &link)?;
             let alias = changes(&known)?.unwrap();
             let stamp = file_snapshot::stamp_sync(&link).unwrap();
+            assert_eq!(known.get(&stamp.path), Some(&stamp));
             assert_eq!(alias.files, std::slice::from_ref(&stamp));
             known.insert(stamp.path.clone(), stamp);
             alias.committed();
