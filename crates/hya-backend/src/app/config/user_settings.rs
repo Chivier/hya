@@ -4,7 +4,7 @@
 //! keys a higher layer overrides, and applies key-by-key edits that keep the
 //! files' comments and layout and pass the same validation as startup.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Map, Value as J};
@@ -194,7 +194,7 @@ pub(crate) fn update_user_file(
             if raw == before {
                 return Ok(false);
             }
-            validate_candidate(&ctx.config, &raw)?;
+            validate_candidate(ctx, &raw)?;
             super::save_doc(&ctx.config, &raw)?;
             Ok(true)
         }
@@ -213,11 +213,8 @@ pub(crate) fn update_user_file(
                 |candidate| {
                     let active = ctx.preset.as_deref();
                     permissions_file::compile_effective_policy(candidate, active, &[], None)?;
-                    // An accepted config edit may have selected a new preset for
-                    // the next start while this process still uses the old one.
+                    // Trusted projects reload the preset from disk but use the live store.
                     if let Ok(next) = super::load_existing_layers(&ctx.config, &[])
-                        && super::permissions_path_from_report(&ctx.config, &next)
-                            == ctx.permissions
                         && next.settings.permission_preset() != active
                     {
                         permissions_file::compile_effective_policy(
@@ -234,10 +231,21 @@ pub(crate) fn update_user_file(
     }
 }
 
-fn validate_candidate(path: &Path, raw: &str) -> anyhow::Result<()> {
+fn validate_candidate(ctx: &SettingsContext, raw: &str) -> anyhow::Result<()> {
+    let path = &ctx.config;
     let base = super::parse_toml_err(raw, "config.toml")?;
     let report = super::load_layers_from_base(path, &[], None, Some(base))?;
-    report.validate_with_permissions(path, super::permissions_path_from_report(path, &report))?;
+    report
+        .settings
+        .agents(&report.settings.categories()?, |_| true)?;
+    let pending = super::permissions_path_from_report(path, &report);
+    if pending != ctx.permissions && report.settings.permission_preset().is_some() {
+        PermissionsStore::with_preset(
+            ctx.permissions.clone(),
+            report.settings.file.permission_preset.clone(),
+        )?;
+    }
+    report.validate_with_permissions(path, pending)?;
     super::provider::load_models_at(&super::models_path_from_report(path, &report))?;
     Ok(())
 }

@@ -940,6 +940,14 @@ pub fn load_effective_config(
             CS::Env(env.into()),
         );
     };
+    for (key, env) in [
+        ("permissions_file", "HYA_PERMISSIONS_CONFIG"),
+        ("models_file", "HYA_MODELS_CONFIG"),
+    ] {
+        if let Some(path) = env_path(env) {
+            set(&[key], path.to_string_lossy().into_owned().into(), env);
+        }
+    }
     if let Ok(m) = std::env::var("HYA_MODEL") {
         set(&["default_model"], m.into(), "HYA_MODEL");
     }
