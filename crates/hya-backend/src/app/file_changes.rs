@@ -233,13 +233,16 @@ impl FileChanges {
 // so the first creation matches the non-recursive ancestor watch as well.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn event_tree_path(targets: &mut Targets, path: &Path) -> Option<PathBuf> {
-    for ancestor in path.ancestors() {
+    // lstat follows the final link when its spelling ends in a slash.
+    for ancestor in path.components().as_path().ancestors() {
         if let Ok(mut resolved) = ancestor.canonicalize() {
-            // A link replacement is reported under its parent, outside the old tree.
-            if ancestor.is_symlink()
-                && let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name())
-            {
-                targets.insert((parent.canonicalize().ok()?.join(name), WatchPath::File));
+            // Replacing any link on the way to the tree is reported in
+            // its physical parent, outside the previously resolved tree.
+            if resolved != ancestor {
+                for link in ancestor.ancestors().filter(|p| p.is_symlink()) {
+                    let name = link.parent()?.canonicalize().ok()?.join(link.file_name()?);
+                    targets.insert((name, WatchPath::File));
+                }
             }
             if ancestor != path {
                 resolved.push(path.strip_prefix(ancestor).ok()?);
@@ -259,12 +262,18 @@ fn tree_watch_tracks_the_link_and_its_current_destination() -> std::io::Result<(
     let link = root.join("bundles");
     for name in ["one", "two"] {
         let dest = root.join(name);
-        std::fs::create_dir(&dest)?;
+        std::fs::create_dir_all(dest.join("skills"))?;
         symlink(&dest, root.join("next"))?;
         std::fs::rename(root.join("next"), &link)?;
         let mut targets = Targets::new();
-        assert_eq!(event_tree_path(&mut targets, &link), Some(dest));
-        assert!(targets.contains(&(link.clone(), WatchPath::File)));
+        for suffix in ["", "skills", "missing"] {
+            targets.clear();
+            assert_eq!(
+                event_tree_path(&mut targets, &link.join(suffix)),
+                Some(dest.join(suffix))
+            );
+            assert!(targets.contains(&(link.clone(), WatchPath::File)));
+        }
     }
     Ok(())
 }
