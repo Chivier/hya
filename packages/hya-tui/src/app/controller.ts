@@ -389,12 +389,21 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     start: () => { starting = startOnce().finally(() => { starting = undefined }); return starting }, connectRemote, disconnectRemote, reconnectNow, viaBridge, handoff, onServerGenerationAvailable, ensureLatestServerForNewSession,
     onStopping: (ev?: StreamEvent) => {
       if (!ev?.serverStopping) return false
-      if (ev.serverStopping.reason === "handoff" && !viaBridge()) { void handoff(); return true }
-      if (viaBridge()) status(`Remote backend stopping (${ev.serverStopping.reason || "no reason"}) · the TUI reconnects when it is back`)
-      else reconnector?.stopping(client.baseUrl, ev.serverStopping.reason ?? "")
+      const reason = ev.serverStopping.reason ?? ""
+      if ((reason === "handoff" || reason === "upgrade") && !viaBridge()) { void handoff(); return true }
+      if (viaBridge()) status(`Remote backend stopping (${reason || "no reason"}) · the TUI reconnects when it is back`)
+      else reconnector?.stopping(client.baseUrl, reason)
       return true
     },
-    serverLost: () => { if (!viaBridge() && !handoffInFlight) void reconnector?.lost() },
+    serverLost: () => {
+      if (viaBridge() || handoffInFlight) return
+      const drain = client.drainUrl
+      if (drain && store.state.serverDraining) {
+        void probe(drain).then((alive) => { if (!alive && !handoffInFlight && client.drainUrl === drain) void handoff(); else if (alive) void reconnector?.lost() }, () => { if (!handoffInFlight && client.drainUrl === drain) void handoff() })
+        return
+      }
+      void reconnector?.lost()
+    },
     refreshStaleCatalog: () => {
       if (!catalogStale) return
       catalogStale = false
@@ -759,11 +768,14 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     async cancel() {
       const sid = store.state.selected?.id
       const isDraining = store.state.serverDraining || store.state.pendingServerUpdate?.currentProcessDraining === true
-      if (sid && !store.state.running && store.state.selected?.busy) { if (isDraining) holdDrainForHandoff = true; status("Cancelling…"); await client.cancelTurn(sid, "current"); status("Cancelled · Ready"); return }
-      if (sid && !store.state.running && hasBusyDescendant(store.state)) { if (isDraining) holdDrainForHandoff = true; status("Stopping subagents…"); await client.cancelTurn(sid, "current"); status("Stopped subagents · Ready"); return }
+      const runCancel = async (turn: string) => {
+        if (isDraining) holdDrainForHandoff = true
+        try { await client.cancelTurn(sid!, turn) } catch (e) { if (isDraining) holdDrainForHandoff = false; throw e }
+      }
+      if (sid && !store.state.running && store.state.selected?.busy) { status("Cancelling…"); await runCancel("current"); status("Cancelled · Ready"); return }
+      if (sid && !store.state.running && hasBusyDescendant(store.state)) { status("Stopping subagents…"); await runCancel("current"); status("Stopped subagents · Ready"); return }
       if (!sid || !store.state.running) throw new Error("No active turn")
-      if (isDraining) holdDrainForHandoff = true
-      cancelRequested = true; status("Cancelling…"); await client.cancelTurn(sid, store.state.turnId || "current")
+      cancelRequested = true; status("Cancelling…"); await runCancel(store.state.turnId || "current")
     },
     releaseHandoffHold() { if (!holdDrainForHandoff) return; holdDrainForHandoff = false; if (!store.state.running && waiting().length) drain() },
     observe(eff: OverlayEffect) { const fin = eff.finished; if (!fin || fin.finish === toolCallsFinish) return; const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role; if (role !== undefined && role !== assistantRole) return; const tid = store.state.turnId; if (tid) { const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin; if (end) complete(end); return }; if (store.state.running) wake?.(); else if (waiting().length && !holdDrainForHandoff) drain() },

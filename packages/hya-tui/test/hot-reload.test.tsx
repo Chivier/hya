@@ -296,4 +296,53 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     await app.waitFor(() => app!.client.baseUrl === "http://127.0.0.1:9998", "switched to new server URL on /new")
     expect(app.store.state.serverDraining).toBe(false)
   })
+
+  test("serverStopping with reason 'upgrade' triggers silent handoff, clears drainTarget, and releases holdDrainForHandoff", async () => {
+    const submitted: string[] = []
+    app = await renderApp({
+      preset: "statusline",
+      seed: {
+        generation: "1",
+        instanceId: "inst-old",
+        sessions: [{
+          id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work",
+          kind: "SESSION_KIND_PROJECT", busy: true, runtimeGeneration: "1", latestGeneration: "1",
+        }],
+        onTurn: (sid, body) => {
+          submitted.push(`${app!.client.baseUrl}|${sid}|${JSON.stringify(body)}`)
+          return { id: "turn_next", state: "TURN_STATE_RUNNING" }
+        },
+      },
+      startup: { continue: false, session: "hysec_1" },
+    })
+
+    app.backend.emitSession("hysec_1", {
+      seq: "0",
+      serverGenerationAvailable: {
+        instanceId: "inst-new",
+        version: "0.64.0",
+        url: "http://127.0.0.1:9999",
+        drainUrl: "http://127.0.0.1:19999",
+        currentProcessDraining: true,
+      },
+    })
+    await app.waitForText("hya 0.64.0 ready · /reload or interrupt+restart to switch")
+    expect(app.client.drainUrl).toBe("http://127.0.0.1:19999")
+
+    app.store.set("running", true)
+    app.store.set("turnId", "turn_1")
+    app.store.enqueue("after upgrade exit", "hysec_1")
+    await app.controller.cancelTurn()
+    app.backend.emitSession("hysec_1", { messageFinished: { message: "turn_1", finish: "FINISH_REASON_CANCELLED" } })
+    await Bun.sleep(50)
+    expect(submitted.length).toBe(0)
+
+    // Predecessor exits after last pinned session finishes and emits reason: "upgrade"
+    app.backend.emitSession("hysec_1", { seq: "0", serverStopping: { reason: "upgrade" } })
+    await app.waitFor(() => submitted.length === 1, "queued prompt sent after upgrade handoff")
+    expect(app.client.drainUrl).toBeUndefined()
+    expect(app.store.state.serverDraining).toBe(false)
+    expect(app.store.state.pendingServerUpdate).toBeUndefined()
+    expect(submitted[0]).toContain("after upgrade exit")
+  })
 })
