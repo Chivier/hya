@@ -52,6 +52,15 @@ enum ReleaseFormat {
     TarXzWithoutBun,
 }
 
+fn active_lib(prefix: &Path) -> std::path::PathBuf {
+    let cur = prefix.join("lib/hya/current/lib/hya");
+    if cur.is_dir() {
+        cur
+    } else {
+        prefix.join("lib/hya")
+    }
+}
+
 fn release(root: &Path, version: &str, restart_fails: bool, format: ReleaseFormat) {
     let target = hya_backend::version::TARGET;
     let name = format!("hya-{version}-{target}");
@@ -64,7 +73,7 @@ fn release(root: &Path, version: &str, restart_fails: bool, format: ReleaseForma
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart'|*' server upgrade') {restart} ;; *) exit 1;; esac;;\nesac\n"
+            "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */lib/hya/releases/*/bin/hya|*/.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart'*|*' server upgrade'*) {restart} ;; *) exit 1;; esac;;\nesac\n"
         ),
     );
     if matches!(format, ReleaseFormat::TarGzWithBun) {
@@ -345,7 +354,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     assert_eq!(fs::read(&executable).unwrap(), original);
     assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
     assert_eq!(
-        fs::read_to_string(prefix.join("lib/hya/tui-web/build")).unwrap(),
+        fs::read_to_string(active_lib(&prefix).join("tui-web/build")).unwrap(),
         "9.9.1"
     );
     assert_eq!(
@@ -405,7 +414,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
     assert_eq!(fs::read(&executable).unwrap(), original);
     assert_eq!(
-        fs::read_to_string(prefix.join("lib/hya/tui-web/build")).unwrap(),
+        fs::read_to_string(active_lib(&prefix).join("tui-web/build")).unwrap(),
         "9.9.1"
     );
     assert_eq!(
@@ -453,7 +462,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
         fs::read_to_string(prefix.join("bin/user-script")).unwrap(),
         "foreign file"
     );
-    let bun_version = Command::new(prefix.join("lib/hya/bin/bun"))
+    let bun_version = Command::new(active_lib(&prefix).join("bin/bun"))
         .arg("--version")
         .output()
         .unwrap();
@@ -461,8 +470,8 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     assert_eq!(String::from_utf8_lossy(&bun_version.stdout).trim(), "1.4.2");
     let (opentui_pkg, opentui_lib) = opentui_target_pkg(hya_backend::version::TARGET);
     assert_eq!(
-        fs::read_to_string(prefix.join(format!(
-            "lib/hya/tui/node_modules/@opentui/{opentui_pkg}/{opentui_lib}"
+        fs::read_to_string(active_lib(&prefix).join(format!(
+            "tui/node_modules/@opentui/{opentui_pkg}/{opentui_lib}"
         )))
         .unwrap(),
         "seeded-opentui"
@@ -501,14 +510,14 @@ fn release_delegating(root: &Path, version: &str, fail_restart: bool, format: Re
     let restart_body = if fail_restart {
         // Stop the old daemon so rollback must restart it with its original launch precedence,
         // then fail the restart to trigger rollback.
-        "\"$HYA_TEST_REAL_HYA\" $(printf '%s\\n' \"$@\" | sed 's/^restart$/stop/;s/^upgrade$/stop/') >/dev/null 2>&1 || true; exit 42"
+        "\"$HYA_TEST_REAL_HYA\" $(printf '%s\\n' \"$@\" | awk '$0==\"--exe\"{skip=1;next} skip{skip=0;next} $0==\"restart\"||$0==\"upgrade\"{print \"stop\";next} {print}') >/dev/null 2>&1 || true; exit 42"
     } else {
         "exec \"$HYA_TEST_REAL_HYA\" \"$@\""
     };
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*' server restart'|*' server upgrade') {restart_body} ;;\n*) exit 1;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */lib/hya/releases/*/bin/hya|*/.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n'server run'*|*' server run'*) exec \"$HYA_TEST_REAL_HYA\" \"$@\" ;;\n*' server restart'*|*' server upgrade'*) {restart_body} ;;\n*) exit 1;;\nesac\n"
         ),
     );
     if matches!(format, ReleaseFormat::TarGzWithBun) {
@@ -1038,7 +1047,7 @@ fn assert_update_selects_release(flags: &[&str], checksums_path: &str, version: 
             .unwrap(),
     );
     assert_eq!(
-        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        fs::read_to_string(active_lib(&env.prefix).join("tui-web/build")).unwrap(),
         version
     );
 }
@@ -1082,7 +1091,7 @@ fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
     succeeded(out);
     assert_eq!(fs::read(env.prefix.join("bin/hya")).unwrap(), original);
     assert_eq!(
-        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        fs::read_to_string(active_lib(&env.prefix).join("tui-web/build")).unwrap(),
         "9.9.1"
     );
     assert!(env.stage_dirs().is_empty());
@@ -1097,7 +1106,7 @@ fn update_recovers_an_interrupted_swap_when_official_fetch_fails() {
     );
     assert_eq!(fs::read(env.prefix.join("bin/hya")).unwrap(), original);
     assert_eq!(
-        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        fs::read_to_string(active_lib(&env.prefix).join("tui-web/build")).unwrap(),
         "9.9.1"
     );
     assert!(env.stage_dirs().is_empty());
@@ -1183,8 +1192,9 @@ async fn update_keeps_the_new_release_when_the_preflight_fails_after_the_registr
     release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
     succeeded(env.update("9.9.1"));
     let registry = env.seed_first().await;
-    // The staged preflight commits the registry and gets the final go-ahead, then fails.
-    let script = "#!/bin/sh\ncase \"$*\" in\n*update-preflight*) \"$HYA_TEST_REAL_HYA\" \"$@\"; exit 9;;\n--version) echo 'hya 9.9.2';;\n*) exit 1;;\nesac\n";
+    // The staged preflight rejects `--plan` (exercising the legacy 1-byte UDS fallback), commits
+    // the registry and gets the final go-ahead, then fails.
+    let script = "#!/bin/sh\ncase \"$*\" in\n*update-preflight*--plan*) echo \"error: unexpected argument '--plan'\" >&2; exit 2;;\n*update-preflight*) \"$HYA_TEST_REAL_HYA\" \"$@\"; exit 9;;\n--version) echo 'hya 9.9.2';;\n*) exit 1;;\nesac\n";
     env.release_with_script("9.9.2", script);
 
     let out = env.update("9.9.2");
@@ -1217,4 +1227,243 @@ async fn update_removes_stale_stage_dirs_that_never_started_a_swap() {
 
     succeeded(env.update("9.9.1"));
     assert!(env.stage_dirs().is_empty());
+}
+
+/// Packages a real `hya` binary archive (matching `CARGO_PKG_VERSION`) with a custom
+/// `release-manifest.json` and `tui-web/build` marker into `releases_root/download/v<ver>/`.
+fn real_binary_release(
+    releases_root: &Path,
+    version: &str,
+    tui_build_id: &str,
+    tui_web_build_id: &str,
+    marker: &str,
+    format: ReleaseFormat,
+) {
+    let target = hya_backend::version::TARGET;
+    let name = format!("hya-{version}-{target}");
+    let package = releases_root.join(&name);
+    let _ = fs::remove_dir_all(&package);
+    fs::create_dir_all(package.join("bin")).unwrap();
+    // Copy the real `hya` binary so `/proc/<pid>/exe` resolves inside `lib/hya/releases/<id>/bin/hya`.
+    fs::copy(hya_bin(), package.join("bin/hya")).unwrap();
+    fs::set_permissions(package.join("bin/hya"), fs::Permissions::from_mode(0o755)).unwrap();
+    if matches!(format, ReleaseFormat::TarGzWithBun) {
+        executable(
+            &package.join("lib/hya/bin/bun"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+        );
+        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+        write(
+            &opentui_dir.join("package.json"),
+            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+        );
+    }
+    write(&package.join("lib/hya/bun-adapter/build"), marker);
+    write(
+        &package.join("lib/hya/tui/frontend-version.ts"),
+        format!("export const frontendVersion = \"{version}\"\n"),
+    );
+    write(&package.join("lib/hya/tui-web/build"), marker);
+    write(
+        &package.join("release-manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "version": version,
+            "tag": format!("v{version}"),
+            "published_at": "2026-12-12T00:00:00Z",
+            "minimum_backend_version": hya_backend::version::MINIMUM_BACKEND_VERSION,
+            "handoff": {
+                "min_protocol_version": 1,
+                "max_protocol_version": 2,
+                "event_codec_version": 1,
+                "capabilities": ["update_freeze", "tui_web_build_id"]
+            },
+            "store_schema": {
+                "version": 8,
+                "min_online_handoff_from_version": 8,
+                "migration_class": "online_additive"
+            },
+            "frontend": {
+                "tui_build_id": tui_build_id,
+                "tui_web_build_id": tui_web_build_id,
+                "tui_sdk_version": "2.1.0"
+            }
+        }))
+        .unwrap(),
+    );
+
+    let dir = releases_root.join(format!("download/v{version}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (ext, tar_flag) = match format {
+        ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
+        ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
+    };
+    let filename = format!("{name}.{ext}");
+    let archive = dir.join(&filename);
+    let mut tar_cmd = Command::new("tar");
+    if matches!(format, ReleaseFormat::TarXzWithoutBun) {
+        tar_cmd.env("XZ_OPT", "-0");
+    }
+    succeeded(
+        tar_cmd
+            .args([tar_flag])
+            .arg(&archive)
+            .arg(&name)
+            .current_dir(releases_root)
+            .output()
+            .unwrap(),
+    );
+    write(
+        &dir.join("SHA256SUMS"),
+        format!(
+            "{}  {filename}\n",
+            digest_bytes(&fs::read(&archive).unwrap())
+        ),
+    );
+}
+
+#[tokio::test]
+async fn live_prebuilt_hot_update_retains_lease_and_rolls_back_zero_downtime() {
+    let env = UpdateEnv::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let db = env.root.join("daemon.db");
+
+    // 1. Install v1 real binary into immutable prefix.
+    real_binary_release(
+        &env.releases,
+        version,
+        &format!("{version}-aaaa11112222"),
+        &format!("{version}-bbbb11112222"),
+        "build-v1",
+        ReleaseFormat::TarGzWithBun,
+    );
+    succeeded(
+        env.hya(Path::new(&hya_bin()))
+            .args(["update", "--version", version, "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap(),
+    );
+    let rel_v1 = env.prefix.join("lib/hya/current").canonicalize().unwrap();
+    assert_eq!(
+        fs::read_to_string(active_lib(&env.prefix).join("tui-web/build")).unwrap(),
+        "build-v1"
+    );
+
+    // 2. Start the real installed daemon via `<prefix>/bin/hya` and verify `.lease` is held.
+    let installed_hya = env.prefix.join("bin/hya");
+    let started = env
+        .hya(&installed_hya)
+        .args(["server", "start", "--json"])
+        .output()
+        .unwrap();
+    succeeded(started.clone());
+    let _guard = DaemonGuard({
+        let mut c = env.hya(&installed_hya);
+        c.arg("server");
+        c
+    });
+    let info1: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    let pid1 = info1["pid"].as_i64().unwrap();
+    let url1 = info1["url"].as_str().unwrap().to_owned();
+    assert!(
+        hya_backend::install_layout::is_lease_held(&rel_v1.join(".lease")),
+        "running daemon must hold LOCK_SH lease on its immutable release directory"
+    );
+
+    // 3. Publish v2 real binary archive (reusing runtimes pool) and hot-update with --json-progress.
+    real_binary_release(
+        &env.releases,
+        version,
+        &format!("{version}-cccc33334444"),
+        &format!("{version}-dddd33334444"),
+        "build-v2",
+        ReleaseFormat::TarXzWithoutBun,
+    );
+    let upd_out = env
+        .hya(&installed_hya)
+        .args([
+            "update",
+            "--version",
+            version,
+            "--force",
+            "--bundles=none",
+            "--json-progress",
+            "--prefix",
+        ])
+        .arg(&env.prefix)
+        .output()
+        .unwrap();
+    succeeded(upd_out.clone());
+    let stdout = String::from_utf8_lossy(&upd_out.stdout);
+    let progress_lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        progress_lines
+            .last()
+            .is_some_and(|v| v["done"] == true && v["error"].is_null()),
+        "expected final done=true NDJSON progress line; got:\n{stdout}"
+    );
+
+    let rel_v2 = env.prefix.join("lib/hya/current").canonicalize().unwrap();
+    let prev_after_upd = env.prefix.join("lib/hya/previous").canonicalize().unwrap();
+    assert_ne!(rel_v2, rel_v1);
+    assert_eq!(prev_after_upd, rel_v1);
+    assert_eq!(
+        fs::read_to_string(active_lib(&env.prefix).join("tui-web/build")).unwrap(),
+        "build-v2"
+    );
+
+    // Verify Tier 2 SCM_RIGHTS handoff preserved the exact listening port with a new PID & lease.
+    let disc2: serde_json::Value =
+        serde_json::from_slice(&fs::read(format!("{}.server.json", db.display())).unwrap())
+            .unwrap();
+    let pid2 = disc2["pid"].as_i64().unwrap();
+    assert_ne!(pid2, pid1);
+    assert_eq!(disc2["url"].as_str().unwrap(), url1);
+    assert!(
+        hya_backend::install_layout::is_lease_held(&rel_v2.join(".lease")),
+        "new daemon must hold LOCK_SH lease on releases/<v2>"
+    );
+    // GC must preserve both `current` (v2) and `previous` (v1).
+    let gc = hya_backend::install_layout::gc_releases(&env.prefix).unwrap();
+    assert!(gc.removed_releases.is_empty());
+    assert!(rel_v1.is_dir() && rel_v2.is_dir());
+
+    // 4. Perform zero-downtime `hya update --rollback` back to v1 on the exact same port.
+    let rb_out = env
+        .hya(&installed_hya)
+        .args(["update", "--rollback", "--json-progress", "--prefix"])
+        .arg(&env.prefix)
+        .output()
+        .unwrap();
+    succeeded(rb_out);
+    assert_eq!(
+        env.prefix.join("lib/hya/current").canonicalize().unwrap(),
+        rel_v1
+    );
+    assert_eq!(
+        env.prefix.join("lib/hya/previous").canonicalize().unwrap(),
+        rel_v2
+    );
+    let disc3: serde_json::Value =
+        serde_json::from_slice(&fs::read(format!("{}.server.json", db.display())).unwrap())
+            .unwrap();
+    let pid3 = disc3["pid"].as_i64().unwrap();
+    assert_ne!(pid3, pid2);
+    assert_eq!(
+        disc3["url"].as_str().unwrap(),
+        url1,
+        "reverse Tier 2 rollback must preserve the exact listening port"
+    );
+    assert!(
+        hya_backend::install_layout::is_lease_held(&rel_v1.join(".lease")),
+        "rolled-back daemon must hold LOCK_SH lease on releases/<v1>"
+    );
 }

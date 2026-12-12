@@ -2550,7 +2550,7 @@ async fn finish_with_legacy_preflight(
         Ok(()) => {
             if let Err(e) = reg {
                 eprintln!(
-                    "hya update: warning: staged hya failed after registry commit; keeping new release: {e:#}"
+                    "hya update: warning: the staged hya failed after the bundle registry commit; keeping the new release: {e:#}"
                 );
             }
             activate_immutable_release(&prep.prefix, &staged.release_id)?;
