@@ -652,7 +652,9 @@ pub(super) fn resolve_host_runtime_context(
     })
 }
 
-fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, Vec<ModelRef>> {
+pub(super) fn category_model_fallbacks(
+    categories: &CategoryRegistry,
+) -> HashMap<ModelRef, Vec<ModelRef>> {
     let mut out = HashMap::new();
     for (_, cs) in categories.resolution_candidates() {
         for (i, c) in cs.iter().enumerate() {

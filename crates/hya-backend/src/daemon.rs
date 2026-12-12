@@ -1080,7 +1080,7 @@ pub(crate) async fn cmd_serve(
             Some(c) => c,
             None => {
                 crate::app::config::first_run_config_bootstrap(false)?;
-                let c = crate::app::resolve_runtime(flags.model, flags.runtime)
+                let c = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
                     .await?
                     .with_yolo(yolo);
                 crate::app::startup_trace::mark("runtime_resolved", None);
@@ -1143,6 +1143,8 @@ pub(crate) async fn cmd_serve(
             rt.provider_manager(),
             rt.catalog_refresh(),
             db.clone(),
+            flags,
+            rf.clone(),
         );
         reloader.spawn_watcher();
         let reload_control: Arc<dyn crate::server::ServerReloadControl> = reloader;

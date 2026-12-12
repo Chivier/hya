@@ -216,6 +216,66 @@ fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn tier1_validates_all_files_and_watches_live_settings() -> TestResult {
+    let scratch = Scratch::new("hya-hr-settings")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+    let dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(&dir)?;
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    let url = info["url"].as_str().ok_or("no url")?;
+    let generation = || -> Result<u64, Box<dyn std::error::Error>> {
+        Ok(parse_u64_field(
+            &http_json(url, "GET", "/v2/health", None)?.1,
+            "generation",
+        ))
+    };
+    let mut sse = open_sse(url)?;
+    for (name, content) in [
+        (
+            "config.toml",
+            "schema_version = 3\ndefault_agent = 'plan'\nreasoning = 'high'\n[context]\ncompact_max_context = 42000\n[bundles]\nsession_idle_secs = 57\n",
+        ),
+        ("permissions.toml", "schema_version = 1\n"),
+        (
+            "models.toml",
+            "schema_version = 1\n[providers.mock]\nkind = 'openai'\nbase_url = 'http://127.0.0.1:1'\nmodels = ['test-model']\n",
+        ),
+    ] {
+        let before = generation()?;
+        std::fs::write(dir.join(name), content)?;
+        read_sse_until(&mut sse, "catalogUpdated", Duration::from_secs(5))?;
+        assert!(generation()? > before, "no generation advance for {name}");
+    }
+    let reload = || http_json(url, "POST", "/v2/server:reload", Some(&json!({})));
+    assert_eq!(reload()?.0, 200);
+    let (status, live) = http_json(url, "GET", "/v2/config", None)?;
+    assert_eq!(status, 200);
+    let values = &live["values"];
+    assert_eq!(values["default_agent"], "plan");
+    assert_eq!(values["reasoning"], "high");
+    assert_eq!(values["context"]["compact_max_context"], 42000.0);
+    assert_eq!(values["bundles"]["session_idle_secs"], 57.0);
+    for name in ["models.toml", "permissions.toml"] {
+        let path = dir.join(name);
+        let saved = std::fs::read(&path)?;
+        let before = generation()?;
+        std::fs::write(&path, "invalid = [toml\n")?;
+        let (status, error) = reload()?;
+        assert_eq!(status, 400);
+        assert!(error.to_string().contains("invalid_argument"));
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(generation()?, before);
+        assert_eq!(http_json(url, "GET", "/v2/config", None)?.1, live);
+        std::fs::write(path, saved)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn tier1_live_reload_bumps_generation_preserves_listener_and_validates_config() -> TestResult {
     let scratch = Scratch::new("hya-hr-t1")?;
     let mut daemons = Daemons(Vec::new());

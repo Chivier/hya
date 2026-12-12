@@ -22,6 +22,7 @@ use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::store::ReducerRegistry;
 use crate::tool::ToolRegistrySnapshot;
 use hya_native_v3_wire::domain::{ConfigGeneration, ModelRef, ToolSchema};
+use std::time::Duration;
 
 /// Monotonic identifier of a published [`RuntimeGeneration`].
 pub type GenerationId = u64;
@@ -59,6 +60,10 @@ pub struct RuntimeConfigUpdate {
     pub model_fallbacks: Option<HashMap<ModelRef, Vec<ModelRef>>>,
     /// Replacement global reasoning effort default.
     pub global_reasoning: Option<Option<ReasoningEffort>>,
+    /// Replacement maximum compaction context in tokens.
+    pub compact_max_context: Option<u32>,
+    /// Replacement bundle session idle duration.
+    pub bundle_session_idle: Option<Duration>,
     /// Replacement code tool configuration `(name, exclusive)`.
     pub code_tool: Option<Option<(String, bool)>>,
     /// Replacement model category registry.
@@ -73,6 +78,7 @@ pub struct RuntimeConfigUpdate {
 /// native ABI v3 `cdylib` instances, services, tools, hooks, rewriters,
 /// providers, and stateful reducers) alive until the last pinned session
 /// tree unpins or finishes.
+#[derive(Clone)]
 pub struct RuntimeGeneration {
     /// Monotonic generation ID.
     pub id: GenerationId,
@@ -81,6 +87,8 @@ pub struct RuntimeGeneration {
     pub(crate) reducers: ReducerRegistry,
     pub(crate) model_fallbacks: Arc<HashMap<ModelRef, Vec<ModelRef>>>,
     pub(crate) global_reasoning: Option<ReasoningEffort>,
+    pub(crate) compact_max_context: u32,
+    pub(crate) bundle_session_idle: Duration,
     pub(crate) code_tool: Option<CodeTool>,
     pub(crate) model_categories: Arc<CategoryRegistry>,
     pub(crate) known_bundle_tools: Arc<BTreeSet<String>>,
@@ -183,6 +191,18 @@ impl RuntimeGeneration {
     #[must_use]
     pub fn global_reasoning(&self) -> Option<ReasoningEffort> {
         self.global_reasoning
+    }
+
+    /// Maximum compaction context in tokens belonging to this generation.
+    #[must_use]
+    pub fn compact_max_context(&self) -> u32 {
+        self.compact_max_context
+    }
+
+    /// Bundle session idle duration belonging to this generation.
+    #[must_use]
+    pub fn bundle_session_idle(&self) -> Duration {
+        self.bundle_session_idle
     }
 
     /// Configured code tool name, if any.

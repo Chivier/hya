@@ -1244,7 +1244,7 @@ pub struct ServerState {
     pub(crate) provider_control: Option<Arc<ProviderManager>>,
     pub(crate) bundle_control: Option<Arc<BundleManager>>,
     pub(crate) pty: v2::extra::PtyState,
-    pub(crate) default_agent: Option<String>,
+    default_agent: Arc<Mutex<Option<String>>>,
     pub(crate) catalog_updates: broadcast::Sender<Value>,
     pub(crate) projects_updates: broadcast::Sender<()>,
     pub(crate) scratch_root: Option<PathBuf>,
@@ -1333,7 +1333,7 @@ impl AppState {
                 provider_control: None,
                 bundle_control: None,
                 pty: v2::extra::PtyState::default(),
-                default_agent: None,
+                default_agent: Arc::new(Mutex::new(None)),
                 catalog_updates: broadcast::channel(64).0,
                 projects_updates: broadcast::channel(64).0,
                 scratch_root: crate::store::user_cache_dir().map(|d| d.join("scratch")),
@@ -1406,7 +1406,7 @@ impl AppStateBuilder {
         pub fn with_scratch_root(r: impl Into<PathBuf>) => scratch_root = Some(r.into());
         pub fn with_ephemeral_grace(g: EphemeralGrace) => ephemeral_grace = g;
         pub(crate) fn with_pure_guidance(p: bool) => pure_guidance = p;
-        pub(crate) fn with_default_agent(a: Option<String>) => default_agent = a;
+        pub(crate) fn with_default_agent(a: Option<String>) => default_agent = Arc::new(Mutex::new(a));
         pub fn with_mcp_control(c: Arc<dyn McpControl>) => mcp_control = c;
         pub fn with_agent_model_control(c: PersistentAgentModelControl) => agent_model_control = Some(Arc::new(c));
         pub fn with_provider_control(c: Arc<ProviderManager>) => provider_control = Some(c);
@@ -1436,6 +1436,15 @@ impl AppStateBuilder {
 }
 
 impl ServerState {
+    pub(crate) fn default_agent(&self) -> Option<String> {
+        lock(&self.default_agent).clone()
+    }
+
+    /// Set the default for future sessions; existing sessions retain their stored agent.
+    pub(crate) fn set_default_agent(&self, agent: Option<String>) {
+        *lock(&self.default_agent) = agent;
+    }
+
     pub(crate) fn store(&self) -> &SessionStore {
         self.engine.store()
     }

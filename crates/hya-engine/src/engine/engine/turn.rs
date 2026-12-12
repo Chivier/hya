@@ -2171,6 +2171,7 @@ impl SessionEngine {
                     transcript_changes: self.store.track_transcript(session),
                     reserved_step: step,
                     routes: TurnRoutes::new(router),
+                    compact_max_context: turn_gen.compact_max_context(),
                     stable_id,
                     projected_model,
                     model,
@@ -2635,6 +2636,7 @@ type RebindState<'a> = (
 );
 
 struct EngineHarness<'a> {
+    compact_max_context: u32,
     tc: Arc<TurnContext>,
     base_agent: &'a AgentSpec,
     rebind: Option<RebindState<'a>>,
@@ -3320,7 +3322,7 @@ impl Harness for EngineHarness<'_> {
             let route = self.routes.resolve(&self.model);
             let window = route
                 .as_deref()
-                .map(|r| rewrite_host::resolved_window(r, self.engine.compact_max_context));
+                .map(|r| rewrite_host::resolved_window(r, self.compact_max_context));
             self.refresh_transcript(proj);
             let errors = rewrite_host::HostErrors::default();
             let log = rewrite_host::TurnLog {
@@ -3734,7 +3736,7 @@ impl Harness for EngineHarness<'_> {
         Ok(delivery_tool(&self.resources, &self.s.offered))
     }
     fn compact_max_context(&self) -> u32 {
-        self.engine.compact_max_context
+        self.compact_max_context
     }
     fn served_price(&mut self, model: &ModelRef) -> Option<crate::provider::ModelCost> {
         self.routes.resolve(model)?.capabilities().cost

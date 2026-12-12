@@ -288,7 +288,6 @@ pub struct SessionEngine {
     artifacts: ArtifactPlane,
     bus: EventBus,
     token_accounting: TokenAccounting,
-    compact_max_context: u32,
     hooks: Arc<HookChain>,
     session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
     transient_state: host_runtime::TransientState,
@@ -298,7 +297,6 @@ pub struct SessionEngine {
     fenced_sidecars: Arc<FencedSidecars>,
     runtime_owner: OwnerRunId,
     turn_gate: Arc<turn_gate::TurnGate>,
-    bundle_session_idle: Duration,
     stream_governor: Arc<stream_governor::StreamGovernor>,
     permission_mode_revisions: permissions::ModeRevisions,
     round_retry_waits: &'static [Duration],
@@ -364,6 +362,8 @@ impl SessionEngine {
             reducers: store.current_reducer_registry(),
             model_fallbacks: Arc::default(),
             global_reasoning: None,
+            compact_max_context: crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
+            bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
             code_tool: None,
             model_categories: Arc::clone(&model_categories),
             known_bundle_tools: runtime.known_bundle_tools_snapshot(),
@@ -386,6 +386,8 @@ impl SessionEngine {
                         reducers: reducers.clone(),
                         model_fallbacks: Arc::clone(&cur.model_fallbacks),
                         global_reasoning: cur.global_reasoning,
+                        compact_max_context: cur.compact_max_context,
+                        bundle_session_idle: cur.bundle_session_idle,
                         code_tool: cur.code_tool.clone(),
                         model_categories: Arc::clone(&cur.model_categories),
                         known_bundle_tools: known_tools
@@ -417,7 +419,6 @@ impl SessionEngine {
             artifacts: ArtifactPlane,
             bus,
             token_accounting: TokenAccounting::default(),
-            compact_max_context: crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
             hooks,
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
@@ -427,7 +428,6 @@ impl SessionEngine {
             fenced_sidecars: Arc::default(),
             runtime_owner: OwnerRunId::new(),
             turn_gate,
-            bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
@@ -447,7 +447,7 @@ impl SessionEngine {
         with_runtime_owner(runtime_owner: OwnerRunId); with_pure_context(pure_context: bool);
         with_sidecar_environment(sidecar_environment: Arc<dyn SidecarEnvironment>) => Some; with_fenced_sidecars(fenced_sidecars: Arc<FencedSidecars>);
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
-        with_token_accounting(token_accounting: TokenAccounting); with_compact_max_context(compact_max_context: u32); with_round_retry_waits(round_retry_waits: &'static [Duration]);
+        with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
     fn sync_builder_generation(&self) {
         self.generation.rcu(|cur| {
@@ -458,6 +458,8 @@ impl SessionEngine {
                 reducers: cur.reducers.clone(),
                 model_fallbacks: Arc::new(self.model_fallbacks.clone()),
                 global_reasoning: self.global_reasoning,
+                compact_max_context: cur.compact_max_context,
+                bundle_session_idle: cur.bundle_session_idle,
                 code_tool: self.code_tool.clone(),
                 model_categories: Arc::clone(&self.model_categories),
                 known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
@@ -473,6 +475,15 @@ impl SessionEngine {
     pub fn with_global_reasoning(mut self, global_reasoning: Option<ReasoningEffort>) -> Self {
         self.global_reasoning = global_reasoning;
         self.sync_builder_generation();
+        self
+    }
+    pub fn with_compact_max_context(self, compact_max_context: u32) -> Self {
+        self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                compact_max_context,
+                ..cur.as_ref().clone()
+            })
+        });
         self
     }
     pub fn with_hook_chain(mut self, hooks: HookChain) -> Self {
@@ -590,6 +601,12 @@ impl SessionEngine {
                     .clone()
                     .unwrap_or_else(|| Arc::clone(&cur.model_fallbacks)),
                 global_reasoning: update.global_reasoning.unwrap_or(cur.global_reasoning),
+                compact_max_context: update
+                    .compact_max_context
+                    .unwrap_or(cur.compact_max_context),
+                bundle_session_idle: update
+                    .bundle_session_idle
+                    .unwrap_or(cur.bundle_session_idle),
                 code_tool: code_tool.clone().unwrap_or_else(|| cur.code_tool.clone()),
                 model_categories: update
                     .model_categories
@@ -617,6 +634,8 @@ impl SessionEngine {
                 reducers: reducers.clone(),
                 model_fallbacks: Arc::clone(&cur.model_fallbacks),
                 global_reasoning: cur.global_reasoning,
+                compact_max_context: cur.compact_max_context,
+                bundle_session_idle: cur.bundle_session_idle,
                 code_tool: cur.code_tool.clone(),
                 model_categories: Arc::clone(&cur.model_categories),
                 known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
@@ -1019,6 +1038,8 @@ impl SessionEngine {
                 reducers: cur.reducers.clone(),
                 model_fallbacks: Arc::clone(&cur.model_fallbacks),
                 global_reasoning: cur.global_reasoning,
+                compact_max_context: cur.compact_max_context,
+                bundle_session_idle: cur.bundle_session_idle,
                 code_tool: cur.code_tool.clone(),
                 model_categories: Arc::clone(&cur.model_categories),
                 known_bundle_tools: Arc::clone(&cur.known_bundle_tools),

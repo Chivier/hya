@@ -64,7 +64,7 @@ pub(super) fn resolve_agent_model(
 ) -> Result<(AgentName, ModelRef), V2Error> {
     let cand = requested
         .map(str::to_owned)
-        .or_else(|| st.default_agent.clone())
+        .or_else(|| st.default_agent())
         .unwrap_or_else(|| binding.agent_catalog().default_agent_id().to_owned());
     let def = binding.resolve_agent(&cand).ok_or_else(|| {
         V2Error::from(CoreError::bundle(BundleError::UnknownAgentId {
@@ -104,7 +104,8 @@ pub(crate) async fn agent_rows(
         .bind(st)
         .await
         .map_err(|e| V2Error::internal(e.to_string()))?;
-    let def = st.default_agent.as_deref();
+    let def = st.default_agent();
+    let def = def.as_deref();
     let mut rows: Vec<_> = binding
         .agent_catalog()
         .all()
@@ -872,7 +873,8 @@ ep!(get_q list_agents(st, req: pb::ListAgentsRequest) -> pb::ListAgentsResponse 
     let rows = if let Some(sid) = scope_session(&st, &req.session).await?
         && let Some(pinned) = st.engine.pinned_generation(sid)
     {
-        let def = st.default_agent.as_deref();
+        let def = st.default_agent();
+        let def = def.as_deref();
         let mut r: Vec<_> = pinned
             .agent_catalog()
             .all()

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use hya_native_v3_wire::domain::{AgentName, Envelope, Event, ModelRef, SessionId, SessionKind};
 use hya_store::store::{
@@ -23,6 +24,9 @@ use crate::engine::{
 };
 use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+
+const OLD_COMPACT_CONTEXT: u32 = 4_000;
+const OLD_BUNDLE_IDLE: Duration = Duration::from_secs(240);
 
 struct DropProbe {
     dropped: Arc<AtomicBool>,
@@ -114,7 +118,9 @@ async fn make_engine(
             permissions,
             bus,
         )
-        .with_global_reasoning(Some(ReasoningEffort::Low)),
+        .with_global_reasoning(Some(ReasoningEffort::Low))
+        .with_compact_max_context(OLD_COMPACT_CONTEXT)
+        .with_bundle_session_idle(OLD_BUNDLE_IDLE),
     );
     (engine, runtime, store)
 }
@@ -183,6 +189,8 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
     );
     engine.publish_config_update(RuntimeConfigUpdate {
         global_reasoning: Some(Some(ReasoningEffort::High)),
+        compact_max_context: Some(8_000),
+        bundle_session_idle: Some(Duration::from_secs(120)),
         ..Default::default()
     });
     engine.store().set_reducer_registry(&reg_v2);
@@ -217,10 +225,12 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
         &engine.provider_router_for_session(Some(s1)),
         &router_v1
     ));
-    assert_eq!(
-        engine.pinned_generation(s1).unwrap().global_reasoning(),
-        Some(ReasoningEffort::Low)
-    );
+    {
+        let pinned = engine.pinned_generation(s1).unwrap();
+        assert_eq!(pinned.global_reasoning(), Some(ReasoningEffort::Low));
+        assert_eq!(pinned.compact_max_context(), OLD_COMPACT_CONTEXT);
+        assert_eq!(pinned.bundle_session_idle(), OLD_BUNDLE_IDLE);
+    }
     assert_eq!(store.session_reducer_registry(s1).id(), reg_v1.id());
     assert!(
         !v1_dropped.load(Ordering::Acquire),
@@ -270,10 +280,11 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
         &engine.provider_router_for_session(Some(s2)),
         &router_v2
     ));
-    assert_eq!(
-        engine.pinned_generation(s2).unwrap().global_reasoning(),
-        Some(ReasoningEffort::High)
-    );
+    let latest = engine.pinned_generation(s2).unwrap();
+    assert_eq!(latest.global_reasoning(), Some(ReasoningEffort::High));
+    assert_eq!(latest.compact_max_context(), 8_000);
+    assert_eq!(latest.bundle_session_idle(), Duration::from_secs(120));
+    assert_eq!(engine.bundle_session_idle_secs(), 120);
     assert_eq!(store.session_reducer_registry(s2).id(), reg_v2.id());
 
     // 4. Busy rebind returns Err(Busy) and marks reload_pending without dropping G1.
@@ -292,6 +303,7 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
     assert!(!engine.pinned_active_roots().contains(&s1));
     let (prev, next) = engine.rebind_session_generation(s1).unwrap();
     assert_eq!((prev, next), (g1, g2));
+    assert!(Arc::ptr_eq(&engine.pinned_generation(s1).unwrap(), &latest));
     assert_eq!(
         engine.session_generation_info(s1),
         SessionGenerationInfo {

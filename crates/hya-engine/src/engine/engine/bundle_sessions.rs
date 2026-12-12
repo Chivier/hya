@@ -275,11 +275,16 @@ impl SessionEngine {
     }
 
     pub fn bundle_session_idle_secs(&self) -> u64 {
-        self.bundle_session_idle.as_secs()
+        self.current_generation().bundle_session_idle().as_secs()
     }
 
-    pub fn with_bundle_session_idle(mut self, idle: Duration) -> Self {
-        self.bundle_session_idle = idle;
+    pub fn with_bundle_session_idle(self, idle: Duration) -> Self {
+        self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                bundle_session_idle: idle,
+                ..cur.as_ref().clone()
+            })
+        });
         self
     }
 }

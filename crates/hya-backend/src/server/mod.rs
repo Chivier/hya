@@ -30,6 +30,7 @@ pub use runtime::{
     ShutdownReason, StreamShutdown, build,
 };
 pub use support::commands_from_bundles;
+pub(crate) use v2::catalog_scope;
 pub(crate) use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
