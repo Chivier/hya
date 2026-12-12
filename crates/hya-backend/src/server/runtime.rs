@@ -28,6 +28,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
@@ -81,6 +82,21 @@ pub trait ServerReloadControl: Send + Sync {
         directory: Option<String>,
         binary: bool,
     ) -> Pin<Box<dyn Future<Output = Result<hya_api::v2::ReloadServerResponse, V2Error>> + Send + '_>>;
+
+    /// Pause background filesystem-watch reloads until `ttl` elapses or
+    /// [`Self::thaw_updates`] is called. Returns the effective clamped TTL in seconds.
+    fn freeze_updates(&self, ttl: Duration) -> u64 {
+        let _ = ttl;
+        0
+    }
+
+    /// Resume background filesystem-watch reloads paused by [`Self::freeze_updates`].
+    fn thaw_updates(&self) {}
+
+    /// Whether background filesystem-watch reloads are currently frozen.
+    fn is_update_frozen(&self) -> bool {
+        false
+    }
 }
 
 /// Active connection set returned when [`Server::serve_with_handoff`] yields its listener FD
@@ -105,21 +121,181 @@ pub(crate) enum ServeOutcome {
     },
 }
 
-/// Compute a lightweight build/version identifier for the installed TUI bundle so
+fn hash_asset_files(
+    base: &std::path::Path,
+    rel_paths: &[&str],
+    extra_dirs: &[&str],
+) -> Option<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for &rel in rel_paths {
+        let p = base.join(rel);
+        if p.is_file() {
+            files.push((rel.to_owned(), p));
+        }
+    }
+    for &dir_rel in extra_dirs {
+        let dir = base.join(dir_rel);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut names: Vec<_> = entries
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    (format!("{dir_rel}/{name}"), e.path())
+                })
+                .collect();
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            files.extend(names);
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    let mut hasher = Sha256::new();
+    let mut hashed_any = false;
+    for (label, path) in files {
+        if let Ok(bytes) = std::fs::read(&path) {
+            hasher.update(label.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+            hashed_any = true;
+        }
+    }
+    if !hashed_any {
+        return None;
+    }
+    let hex_full = hex::encode(hasher.finalize());
+    Some(format!(
+        "{}-{}",
+        crate::version::BACKEND_VERSION,
+        &hex_full[..12]
+    ))
+}
+
+fn resolve_frontend_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(release_root) = crate::install_layout::self_release_root() {
+        roots.push(release_root);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(canon) = exe.canonicalize()
+            && let Some(prefix) = canon.parent().and_then(std::path::Path::parent)
+        {
+            if !roots.iter().any(|r| r == prefix) {
+                roots.push(prefix.to_path_buf());
+            }
+            if let Some(repo) = prefix.parent()
+                && !roots.iter().any(|r| r == repo)
+            {
+                roots.push(repo.to_path_buf());
+            }
+        }
+        if let Some(prefix) = exe.parent().and_then(std::path::Path::parent)
+            && !roots.iter().any(|r| r == prefix)
+        {
+            roots.push(prefix.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// Compute a deterministic content-digest build identifier for the installed TUI
+/// bundle rooted at `root`, preferring `release-manifest.json` when present.
+#[must_use]
+pub(crate) fn compute_tui_build_id_from_root(root: &std::path::Path) -> Option<String> {
+    if let Ok(Some(manifest)) = crate::install_layout::read_release_manifest(root)
+        && !manifest.frontend.tui_build_id.is_empty()
+    {
+        return Some(manifest.frontend.tui_build_id);
+    }
+    for sub in ["lib/hya/tui", "packages/hya-tui"] {
+        let dir = root.join(sub);
+        if dir.is_dir()
+            && let Some(id) = hash_asset_files(
+                &dir,
+                &[
+                    "dist/app.js",
+                    "dist/run.js",
+                    "dist/grpc_client.js",
+                    "src/main.ts",
+                    "src/reload.ts",
+                    "src/extensions/confine.ts",
+                    "package.json",
+                    "frontend-version.ts",
+                ],
+                &[],
+            )
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Compute a deterministic content-digest build identifier for the installed
+/// `hya-tui-web` assets rooted at `root`, preferring `release-manifest.json` when present.
+#[must_use]
+pub(crate) fn compute_tui_web_build_id_from_root(root: &std::path::Path) -> Option<String> {
+    if let Ok(Some(manifest)) = crate::install_layout::read_release_manifest(root)
+        && !manifest.frontend.tui_web_build_id.is_empty()
+    {
+        return Some(manifest.frontend.tui_web_build_id);
+    }
+    for sub in ["lib/hya/tui-web", "packages/hya-tui-web"] {
+        let dir = root.join(sub);
+        if dir.is_dir()
+            && let Some(id) = hash_asset_files(
+                &dir,
+                &[
+                    "dist/web/index.html",
+                    "src/main.ts",
+                    "src/protocol.ts",
+                    "package.json",
+                ],
+                &["dist/web"],
+            )
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Compute a deterministic build/version identifier for the installed TUI bundle so
 /// connected TUI clients can detect whether a server upgrade also updated the TUI.
+///
+/// Prefers `frontend.tui_build_id` from the release's `release-manifest.json` and falls
+/// back to a content digest of the installed or source-tree TUI assets.
 #[must_use]
 pub(crate) fn compute_tui_build_id() -> String {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(prefix) = exe.parent().and_then(std::path::Path::parent)
+    if let Some(manifest) = crate::install_layout::self_release_manifest()
+        && !manifest.frontend.tui_build_id.is_empty()
     {
-        for rel in ["lib/hya/tui/package.json", "lib/hya/tui/src/main.ts"] {
-            let p = prefix.join(rel);
-            if let Ok(meta) = std::fs::metadata(&p)
-                && let Ok(mtime) = meta.modified()
-                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-            {
-                return format!("{}-{}", crate::version::BACKEND_VERSION, dur.as_secs());
-            }
+        return manifest.frontend.tui_build_id;
+    }
+    for root in resolve_frontend_roots() {
+        if let Some(id) = compute_tui_build_id_from_root(&root) {
+            return id;
+        }
+    }
+    crate::version::BACKEND_VERSION.to_owned()
+}
+
+/// Compute a deterministic build/version identifier for the installed `hya-tui-web`
+/// static assets so browser hosts can detect static-asset refreshes on upgrade.
+#[must_use]
+pub(crate) fn compute_tui_web_build_id() -> String {
+    if let Some(manifest) = crate::install_layout::self_release_manifest()
+        && !manifest.frontend.tui_web_build_id.is_empty()
+    {
+        return manifest.frontend.tui_web_build_id;
+    }
+    for root in resolve_frontend_roots() {
+        if let Some(id) = compute_tui_web_build_id_from_root(&root) {
+            return id;
         }
     }
     crate::version::BACKEND_VERSION.to_owned()
@@ -1264,12 +1440,15 @@ pub struct ServerState {
     pub(crate) drain_url: Arc<Mutex<Option<String>>>,
     pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
     pub(crate) tui_build_id: Arc<Mutex<String>>,
+    pub(crate) tui_web_build_id: Arc<Mutex<String>>,
     pub(crate) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
     pub(crate) drain_client: Arc<Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
     pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
     pub(crate) session_gen_updates:
         broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
     pub(crate) session_handoffs: broadcast::Sender<SessionId>,
+    pub(crate) update_progress: broadcast::Sender<hya_api::v2::UpdateProgress>,
+    pub(crate) update_in_progress: Arc<AtomicBool>,
     pub(crate) reload_control: Arc<std::sync::OnceLock<Arc<dyn ServerReloadControl>>>,
 }
 
@@ -1353,11 +1532,14 @@ impl AppState {
                 drain_url: Arc::new(Mutex::new(None)),
                 replacement_url: Arc::new(Mutex::new(None)),
                 tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
+                tui_web_build_id: Arc::new(Mutex::new(compute_tui_web_build_id())),
                 draining_peers: Arc::new(crate::daemon_handoff::DrainingPeers::new()),
                 drain_client: Arc::new(Mutex::new(None)),
                 server_gen_updates: broadcast::channel(16).0,
                 session_gen_updates: broadcast::channel(256).0,
                 session_handoffs: broadcast::channel(256).0,
+                update_progress: broadcast::channel(64).0,
+                update_in_progress: Arc::new(AtomicBool::new(false)),
                 reload_control: Arc::new(std::sync::OnceLock::new()),
                 engine,
                 agent,
@@ -1579,6 +1761,31 @@ impl ServerState {
         *lock(&self.tui_build_id) = next.clone();
         next
     }
+    #[must_use]
+    pub(crate) fn compute_tui_web_build_id() -> String {
+        compute_tui_web_build_id()
+    }
+    #[must_use]
+    pub(crate) fn tui_web_build_id(&self) -> String {
+        lock(&self.tui_web_build_id).clone()
+    }
+    pub(crate) fn refresh_tui_web_build_id(&self) -> String {
+        let next = compute_tui_web_build_id();
+        *lock(&self.tui_web_build_id) = next.clone();
+        next
+    }
+    pub(crate) fn notify_update_progress(&self, ev: hya_api::v2::UpdateProgress) {
+        let _ = self.update_progress.send(ev);
+    }
+    #[must_use]
+    pub(crate) fn is_update_in_progress(&self) -> bool {
+        self.update_in_progress.load(Ordering::Acquire)
+    }
+    #[must_use]
+    pub(crate) fn try_start_update(&self) -> Option<UpdateInProgressGuard> {
+        (!self.update_in_progress.swap(true, Ordering::AcqRel))
+            .then(|| UpdateInProgressGuard(Arc::clone(&self.update_in_progress)))
+    }
     pub(crate) fn notify_server_generation_available(
         &self,
         ev: hya_api::v2::ServerGenerationAvailable,
@@ -1703,6 +1910,16 @@ impl ServerState {
     }
 }
 
+/// RAII guard clearing [`ServerState::update_in_progress`] when an in-app
+/// update or rollback task finishes (or aborts).
+pub(crate) struct UpdateInProgressGuard(Arc<AtomicBool>);
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn publish_catalog_updated(
     sender: &broadcast::Sender<Value>,
     project: Option<ProjectId>,
@@ -1794,5 +2011,51 @@ mod tests {
         assert!(!runs.cancel_matching(s, &t1.to_string(), || panic!("stale")));
         assert!(runs.cancel_matching(s, &t2.to_string(), || {}));
         assert!(r2.token().is_cancelled());
+    }
+
+    #[test]
+    fn build_ids_prefer_release_manifest_and_hash_assets_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let tui_dir = dir.path().join("lib/hya/tui");
+        let web_dir = dir.path().join("lib/hya/tui-web/dist/web");
+        std::fs::create_dir_all(tui_dir.join("dist")).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(tui_dir.join("dist/app.js"), b"console.log('v1');").unwrap();
+        std::fs::write(web_dir.join("index.html"), b"<html>v1</html>").unwrap();
+
+        let id_tui_1 = compute_tui_build_id_from_root(dir.path()).unwrap();
+        let id_web_1 = compute_tui_web_build_id_from_root(dir.path()).unwrap();
+        assert!(id_tui_1.starts_with(crate::version::BACKEND_VERSION));
+        assert!(id_web_1.starts_with(crate::version::BACKEND_VERSION));
+
+        // Changing content changes the content-digest build ID deterministically.
+        std::fs::write(tui_dir.join("dist/app.js"), b"console.log('v2');").unwrap();
+        std::fs::write(web_dir.join("index.html"), b"<html>v2</html>").unwrap();
+        let id_tui_2 = compute_tui_build_id_from_root(dir.path()).unwrap();
+        let id_web_2 = compute_tui_web_build_id_from_root(dir.path()).unwrap();
+        assert_ne!(id_tui_1, id_tui_2);
+        assert_ne!(id_web_1, id_web_2);
+
+        // release-manifest.json overrides the fallback digest.
+        std::fs::write(
+            dir.path().join("release-manifest.json"),
+            r#"{
+                "schema_version": 1,
+                "version": "0.65.0",
+                "frontend": {
+                    "tui_build_id": "0.65.0-aaaaaaaaaaaa",
+                    "tui_web_build_id": "0.65.0-bbbbbbbbbbbb"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compute_tui_build_id_from_root(dir.path()).as_deref(),
+            Some("0.65.0-aaaaaaaaaaaa")
+        );
+        assert_eq!(
+            compute_tui_web_build_id_from_root(dir.path()).as_deref(),
+            Some("0.65.0-bbbbbbbbbbbb")
+        );
     }
 }

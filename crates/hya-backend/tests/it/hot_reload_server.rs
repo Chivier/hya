@@ -1385,3 +1385,490 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     Ok(())
 }
+
+fn ctl_socket_path(scratch: &Scratch, db: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let direct = PathBuf::from(format!("{}.server.ctl.sock", db.display()));
+    if direct.exists() {
+        return Ok(direct);
+    }
+    let runtime_dir = scratch.0.join("run");
+    if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("sock") {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!("control socket not found near {}", db.display()).into())
+}
+
+fn write_ctl_frame(
+    stream: &mut std::os::unix::net::UnixStream,
+    req: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let body = serde_json::to_vec(req)?;
+    let len = u32::try_from(body.len())?.to_be_bytes();
+    stream.write_all(&len)?;
+    stream.write_all(&body)?;
+    Ok(())
+}
+
+fn read_ctl_frame(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut rlen = [0u8; 4];
+    stream.read_exact(&mut rlen)?;
+    let n = u32::from_be_bytes(rlen) as usize;
+    let mut rbuf = vec![0u8; n];
+    stream.read_exact(&mut rbuf)?;
+    Ok(serde_json::from_slice(&rbuf)?)
+}
+
+fn send_ctl_json(sock: &Path, req: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut stream = std::os::unix::net::UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    write_ctl_frame(&mut stream, req)?;
+    read_ctl_frame(&mut stream)
+}
+
+#[test]
+fn update_freeze_suppresses_fsnotify_and_self_heals_on_thaw_and_ttl() -> TestResult {
+    let scratch = Scratch::new("hya-hr-freeze")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(&cfg_dir)?;
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    let url = info["url"].as_str().ok_or("no url")?.to_owned();
+    let ctl = ctl_socket_path(&scratch, &db)?;
+
+    let generation = || -> Result<u64, Box<dyn std::error::Error>> {
+        Ok(parse_u64_field(
+            &http_json(&url, "GET", "/v2/health", None)?.1,
+            "generation",
+        ))
+    };
+
+    // 1. UpdateFreeze caps excessive TTL at 60s and reports frozen status.
+    let frozen = send_ctl_json(&ctl, &json!({ "type": "update_freeze", "ttl_secs": 999 }))?;
+    assert_eq!(frozen["type"], "frozen");
+    assert_eq!(frozen["ttl_secs"], 60);
+
+    let st = send_ctl_json(&ctl, &json!({ "type": "status" }))?;
+    assert_eq!(st["type"], "status");
+    assert_eq!(st["update_frozen"], Value::Bool(true));
+    assert!(st["event_codec_version"].as_u64().unwrap_or(0) >= 1);
+    assert!(st["schema_version"].as_i64().unwrap_or(0) >= 8);
+    assert!(
+        st["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|c| c == "update_freeze")),
+        "status missing update_freeze capability: {st}"
+    );
+
+    // 2. Config edits while frozen must NOT trigger fsnotify reloads.
+    let gen_before = generation()?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_agent = 'plan'\n",
+    )?;
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        generation()?,
+        gen_before,
+        "fsnotify reload should be suppressed during UpdateFreeze"
+    );
+
+    // 3. Explicit UpdateThaw resumes fsnotify reloads immediately.
+    let thawed = send_ctl_json(&ctl, &json!({ "type": "update_thaw" }))?;
+    assert_eq!(thawed["type"], "thawed");
+    let st = send_ctl_json(&ctl, &json!({ "type": "status" }))?;
+    assert_eq!(st["update_frozen"], Value::Bool(false));
+
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_agent = 'plan'\nreasoning = 'high'\n",
+    )?;
+    wait_until(
+        "fsnotify reloads after UpdateThaw",
+        Duration::from_secs(5),
+        || generation().ok().is_some_and(|g| g > gen_before),
+    )?;
+
+    // 4. Short TTL auto-expires without UpdateThaw (crash self-healing).
+    let frozen_short = send_ctl_json(&ctl, &json!({ "type": "update_freeze", "ttl_secs": 1 }))?;
+    assert_eq!(frozen_short["type"], "frozen");
+    assert_eq!(frozen_short["ttl_secs"], 1);
+    assert_eq!(
+        send_ctl_json(&ctl, &json!({ "type": "status" }))?["update_frozen"],
+        Value::Bool(true)
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        send_ctl_json(&ctl, &json!({ "type": "status" }))?["update_frozen"],
+        Value::Bool(false),
+        "UpdateFreeze TTL should auto-expire"
+    );
+
+    let gen_after_ttl = generation()?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_agent = 'plan'\nreasoning = 'low'\n",
+    )?;
+    wait_until(
+        "fsnotify reloads after UpdateFreeze TTL expiry",
+        Duration::from_secs(5),
+        || generation().ok().is_some_and(|g| g > gen_after_ttl),
+    )?;
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn handoff_prepare_gates_breaking_migration_and_codec_downgrade_and_tolerates_legacy_wire()
+-> TestResult {
+    let scratch = Scratch::new("hya-hr-gates")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let mock = start_gated_mock_llm()?;
+    let (mock_url, hit_rx, release_holder) = (mock.url, mock.hit_rx, mock.release);
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
+    )?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    let pid = pid_of(&info)?;
+    daemons.0.push(pid);
+    let url = info["url"].as_str().ok_or("no url")?.to_owned();
+    let ctl = ctl_socket_path(&scratch, &db)?;
+
+    // Start a mid-turn session so pinned_sessions is non-empty.
+    let (st, sess) = http_json(
+        &url,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200);
+    let r_id = sess["session"]["id"].as_str().ok_or("no sid")?.to_owned();
+    let (st, _) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{r_id}/turns"),
+        Some(&json!({ "prompt": { "text": "hello mid-turn" } })),
+    )?;
+    assert_eq!(st, 200);
+    hit_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "mock LLM never received turn request")?;
+
+    let schema_ver = hya_backend::store::SessionStore::compiled_schema_version();
+
+    // 1. While busy, BreakingRequiresDrain must be rejected with schema_migration_requires_drain.
+    let breaking_busy = send_ctl_json(
+        &ctl,
+        &json!({
+            "type": "handoff_prepare",
+            "protocol_version": 1,
+            "min_protocol_version": 1,
+            "max_protocol_version": 2,
+            "event_codec_version": 1,
+            "migration_class": "breaking_requires_drain",
+            "schema_version": schema_ver + 1,
+            "successor_pid": 999999,
+            "successor_version": "0.99.0",
+            "successor_instance_id": "inst-breaking-busy",
+            "successor_generation": 2,
+            "successor_tui_build_id": "0.99.0-aaa",
+            "successor_tui_web_build_id": "0.99.0-bbb",
+            "capabilities": ["update_freeze", "tui_web_build_id"]
+        }),
+    )?;
+    assert_eq!(breaking_busy["type"], "error", "{breaking_busy}");
+    assert_eq!(
+        breaking_busy["code"], "schema_migration_requires_drain",
+        "{breaking_busy}"
+    );
+
+    // 2. While busy, event_codec_version downgrade must be rejected with codec_downgrade_requires_drain.
+    let codec_busy = send_ctl_json(
+        &ctl,
+        &json!({
+            "type": "handoff_prepare",
+            "protocol_version": 1,
+            "min_protocol_version": 1,
+            "max_protocol_version": 2,
+            "event_codec_version": 0,
+            "migration_class": "online_additive",
+            "schema_version": schema_ver,
+            "successor_pid": 999999,
+            "successor_version": "0.60.0",
+            "successor_instance_id": "inst-codec-busy",
+            "successor_generation": 2,
+            "successor_tui_build_id": "0.60.0-aaa"
+        }),
+    )?;
+    assert_eq!(codec_busy["type"], "error", "{codec_busy}");
+    assert_eq!(
+        codec_busy["code"], "codec_downgrade_requires_drain",
+        "{codec_busy}"
+    );
+    assert!(
+        alive(pid),
+        "daemon must stay healthy after rejected handoffs"
+    );
+
+    // Release the turn and wait until the server has zero active/pinned sessions.
+    if let Some(tx) = release_holder
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let _ = tx.send(());
+    }
+    wait_until("turn finishes", Duration::from_secs(15), || {
+        http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)
+            .ok()
+            .is_some_and(|(code, body)| code == 200 && body.to_string().contains("FINISH_REASON"))
+    })?;
+    // Allow RunGuard to drop cleanly so active_sessions is empty.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Helper: send HandoffPrepare on one UDS connection, assert HandoffAccepted, then abort cleanly.
+    let expect_accepted_and_abort =
+        |req: &Value, expected_proto: u64| -> Result<Value, Box<dyn std::error::Error>> {
+            let mut stream = std::os::unix::net::UnixStream::connect(&ctl)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            write_ctl_frame(&mut stream, req)?;
+            let resp = read_ctl_frame(&mut stream)?;
+            assert_eq!(resp["type"], "handoff_accepted", "expected accept: {resp}");
+            assert_eq!(
+                resp["negotiated_protocol_version"].as_u64(),
+                Some(expected_proto),
+                "{resp}"
+            );
+            write_ctl_frame(
+                &mut stream,
+                &json!({ "type": "handoff_abort", "reason": "integration test probe" }),
+            )?;
+            let aborted = read_ctl_frame(&mut stream)?;
+            assert_eq!(aborted["type"], "aborted", "{aborted}");
+            Ok(resp)
+        };
+
+    // 3. While idle, BreakingRequiresDrain IS allowed (zero-downtime FD handoff) and negotiates v2.
+    let idle_breaking = expect_accepted_and_abort(
+        &json!({
+            "type": "handoff_prepare",
+            "protocol_version": 1,
+            "min_protocol_version": 1,
+            "max_protocol_version": 2,
+            "event_codec_version": 1,
+            "migration_class": "breaking_requires_drain",
+            "schema_version": schema_ver + 1,
+            "successor_pid": 999999,
+            "successor_version": "0.99.0",
+            "successor_instance_id": "inst-breaking-idle",
+            "successor_generation": 2,
+            "successor_tui_build_id": "0.99.0-aaa",
+            "successor_tui_web_build_id": "0.99.0-bbb",
+            "capabilities": ["update_freeze", "tui_web_build_id", "future_cap"]
+        }),
+        2,
+    )?;
+    assert_eq!(
+        idle_breaking["negotiated_capabilities"],
+        json!(["update_freeze", "tui_web_build_id"])
+    );
+
+    // 4. While idle, codec downgrade IS allowed (no delegated event traffic).
+    let _ = expect_accepted_and_abort(
+        &json!({
+            "type": "handoff_prepare",
+            "protocol_version": 1,
+            "event_codec_version": 0,
+            "schema_version": schema_ver,
+            "successor_pid": 999999,
+            "successor_version": "0.60.0",
+            "successor_instance_id": "inst-codec-idle",
+            "successor_generation": 2,
+            "successor_tui_build_id": "0.60.0-aaa"
+        }),
+        1,
+    )?;
+
+    // 5. Legacy v1 HandoffPrepare omitting all new fields (plus unknown extra field) is tolerated.
+    let _ = expect_accepted_and_abort(
+        &json!({
+            "type": "handoff_prepare",
+            "protocol_version": 1,
+            "schema_version": schema_ver,
+            "successor_pid": 999999,
+            "successor_version": "0.63.0",
+            "successor_instance_id": "inst-legacy-v1",
+            "successor_generation": 2,
+            "successor_tui_build_id": "0.63.0-aaa",
+            "unknownFutureField": "ignored"
+        }),
+        1,
+    )?;
+
+    let (st, health) = http_json(&url, "GET", "/v2/health", None)?;
+    assert_eq!(st, 200);
+    assert_eq!(health["ok"], Value::Bool(true));
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn system_update_check_and_release_manifest_build_ids() -> TestResult {
+    let scratch = Scratch::new("hya-hr-upd-api")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    // Assemble an immutable release layout with current + previous releases and manifests.
+    let prefix = scratch.0.join("prefix");
+    let cur_release = prefix.join("lib/hya/releases/0.63.1-test1234");
+    let prev_release = prefix.join("lib/hya/releases/0.63.0-prev0000");
+    std::fs::create_dir_all(cur_release.join("bin"))?;
+    std::fs::create_dir_all(prev_release.join("bin"))?;
+    std::fs::create_dir_all(prefix.join("bin"))?;
+
+    let test_bin = PathBuf::from(env!("CARGO_BIN_EXE_hya"));
+    let cur_bin = cur_release.join("bin/hya");
+    if std::fs::hard_link(&test_bin, &cur_bin).is_err() {
+        std::fs::copy(&test_bin, &cur_bin)?;
+    }
+    let prev_bin = prev_release.join("bin/hya");
+    if std::fs::hard_link(&test_bin, &prev_bin).is_err() {
+        std::fs::copy(&test_bin, &prev_bin)?;
+    }
+
+    std::fs::write(
+        cur_release.join("release-manifest.json"),
+        r#"{
+            "schema_version": 1,
+            "version": "0.63.1",
+            "tag": "v0.63.1",
+            "frontend": {
+                "tui_build_id": "0.63.1-aabbccddeeff",
+                "tui_web_build_id": "0.63.1-112233445566"
+            }
+        }"#,
+    )?;
+    std::fs::write(
+        prev_release.join("release-manifest.json"),
+        r#"{
+            "schema_version": 1,
+            "version": "0.63.0",
+            "tag": "v0.63.0"
+        }"#,
+    )?;
+    std::os::unix::fs::symlink("releases/0.63.1-test1234", prefix.join("lib/hya/current"))?;
+    std::os::unix::fs::symlink("releases/0.63.0-prev0000", prefix.join("lib/hya/previous"))?;
+    let entry_bin = prefix.join("bin/hya");
+    std::os::unix::fs::symlink("../lib/hya/current/bin/hya", &entry_bin)?;
+
+    // Local file:// releases directory with a newer manifest.
+    let releases_feed = scratch.0.join("releases-feed");
+    std::fs::create_dir_all(&releases_feed)?;
+    std::fs::write(
+        releases_feed.join("release-manifest.json"),
+        r#"{
+            "schema_version": 1,
+            "version": "0.99.0",
+            "tag": "v0.99.0",
+            "handoff": {
+                "min_protocol_version": 1,
+                "max_protocol_version": 2,
+                "event_codec_version": 1
+            },
+            "store_schema": {
+                "version": 9,
+                "min_online_handoff_from_version": 4,
+                "migration_class": "online_additive"
+            },
+            "bundles": {
+                "default_profile": "default",
+                "min_official_versions": {
+                    "hya/basic-tui-components": "0.99.0"
+                }
+            }
+        }"#,
+    )?;
+
+    // Start the daemon via the immutable layout entry binary so self_release_root() resolves.
+    let mut start_cmd = Command::new(&entry_bin);
+    start_cmd
+        .env("HOME", &scratch.0)
+        .env("XDG_CONFIG_HOME", scratch.0.join("config"))
+        .env("XDG_DATA_HOME", scratch.0.join("data"))
+        .env("XDG_STATE_HOME", scratch.0.join("state"))
+        .env("XDG_CACHE_HOME", scratch.0.join("cache"))
+        .env("XDG_RUNTIME_DIR", scratch.0.join("run"))
+        .env(
+            "HYA_RELEASES_URL",
+            format!("file://{}", releases_feed.display()),
+        )
+        .args(["server", "start", "--json", "--db"])
+        .arg(&db);
+    let started = run_bounded(&mut start_cmd, Duration::from_secs(60))?;
+    assert_success("immutable layout server start", &started);
+    let info = json_out(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    let url = info["url"].as_str().ok_or("no url")?.to_owned();
+
+    // 1. /v2/location exposes deterministic release-manifest.json build IDs.
+    let (st, loc) = http_json(&url, "GET", "/v2/location", None)?;
+    assert_eq!(st, 200, "{loc}");
+    assert_eq!(loc["tuiBuildId"].as_str(), Some("0.63.1-aabbccddeeff"));
+    assert_eq!(loc["tuiWebBuildId"].as_str(), Some("0.63.1-112233445566"));
+
+    // 2. GET /v2/system/update/check reports manifest + rollback metadata.
+    let (st, check) = http_json(&url, "GET", "/v2/system/update/check", None)?;
+    assert_eq!(st, 200, "GET /v2/system/update/check: {check}");
+    assert_eq!(check["targetVersion"].as_str(), Some("0.99.0"), "{check}");
+    assert_eq!(check["updateAvailable"], Value::Bool(true), "{check}");
+    assert_eq!(check["onlineHandoff"], Value::Bool(true), "{check}");
+    assert_eq!(check["rollbackAvailable"], Value::Bool(true), "{check}");
+    assert_eq!(check["previousVersion"].as_str(), Some("0.63.0"), "{check}");
+    assert_eq!(check["bundlesUpdateNeeded"], Value::Bool(true), "{check}");
+    assert!(
+        check["bundlesToUpdate"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|b| b == "hya/basic-tui-components")),
+        "{check}"
+    );
+
+    // 3. Invalid bundlesMode query is rejected with 400.
+    let (st, bad) = http_json(
+        &url,
+        "GET",
+        "/v2/system/update/check?bundlesMode=invalid",
+        None,
+    )?;
+    assert_eq!(st, 400, "invalid bundlesMode should return 400: {bad}");
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
