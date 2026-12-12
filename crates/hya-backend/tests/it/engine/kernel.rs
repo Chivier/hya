@@ -5378,7 +5378,9 @@ async fn reasoning_drop_check_uses_the_serving_route() {
         (
             "live",
             vec![todo_round(1000, 2000), todo_round(1200, 2000), text("done")],
-            vec![2],
+            // Strict generation isolation: a mid-turn provider catalog publish must not
+            // mutate the running turn's pinned ProviderRouter.
+            vec![],
         ),
         (
             "image",

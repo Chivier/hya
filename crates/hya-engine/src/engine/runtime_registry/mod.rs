@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak,
+    Arc, Mutex, MutexGuard, PoisonError, Weak,
     atomic::{AtomicU64, Ordering},
 };
+
+use arc_swap::ArcSwap;
 
 use crate::bundle::{
     BundleCatalog, BundleCatalogEntry, BundleError as BE, ExportKind, PreparedResource,
@@ -177,7 +179,7 @@ pub struct RuntimeCandidate {
     schemes: BTreeMap<String, SchemeBinding>,
 }
 #[derive(Clone)]
-struct RuntimeSnapshot {
+pub(crate) struct RuntimeSnapshot {
     generation: ConfigGeneration,
     catalog: Arc<AgentCatalog>,
     base_tools: ToolRegistrySnapshot,
@@ -197,10 +199,51 @@ struct RuntimeSnapshot {
     native_hooks: Option<Arc<HookChain>>,
     stateful_hooks: Option<Arc<HookChain>>,
 }
+
+impl RuntimeSnapshot {
+    pub(crate) fn generation(&self) -> ConfigGeneration {
+        self.generation
+    }
+    pub(crate) fn agent_catalog(&self) -> &AgentCatalog {
+        &self.catalog
+    }
+    pub(crate) fn bundle_catalog(&self) -> &BundleCatalog {
+        self.catalog.bundles()
+    }
+    pub(crate) fn tools(&self) -> &ToolRegistrySnapshot {
+        &self.tools
+    }
+    pub(crate) fn published_bundle_apis(&self) -> Vec<PublishedBundleApis> {
+        snap_published_apis(self)
+    }
+    pub(crate) fn published_permission_modes(&self) -> Vec<PublishedPermissionMode> {
+        snap_permission_modes(self)
+    }
+    pub(crate) fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
+        self.sources
+            .values()
+            .flat_map(|s| s.commands.iter().cloned())
+            .collect()
+    }
+    #[allow(dead_code)]
+    pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+        self.sources
+            .values()
+            .flat_map(|s| s.owner.push_services())
+            .collect()
+    }
+    pub(crate) fn stateful_hooks(&self) -> Option<Arc<HookChain>> {
+        self.stateful_hooks.clone()
+    }
+}
+
+type SnapshotObserver = Arc<dyn Fn(Arc<RuntimeSnapshot>) + Send + Sync>;
+
 pub struct RuntimeRegistry {
     publication: Mutex<ConfigGeneration>,
     binding_revision: AtomicU64,
-    active: RwLock<Arc<RuntimeSnapshot>>,
+    active: ArcSwap<RuntimeSnapshot>,
+    publish_observers: Mutex<Vec<SnapshotObserver>>,
     plugin_hook_generation: AtomicU64,
     scopes: Mutex<HashMap<ScopeKey, ScopeEntry>>,
     pub(crate) scope_cache: Arc<ScopeCache>,
@@ -212,7 +255,7 @@ pub struct RuntimeRegistry {
     builtin_skills: Arc<dyn Fn() -> Vec<SkillCatalogEntry> + Send + Sync>,
     session_sources: Mutex<SessionSourceCache>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
-    known_bundle_tools: RwLock<Arc<BTreeSet<String>>>,
+    known_bundle_tools: ArcSwap<BTreeSet<String>>,
 }
 #[derive(Default)]
 struct SessionSourceCache {
@@ -1022,7 +1065,8 @@ impl RuntimeRegistry {
             plugin_hook_generation: AtomicU64::new(ConfigGeneration::INITIAL.get()),
             scopes: Mutex::default(),
             scope_cache: Arc::default(),
-            active: RwLock::new(Arc::new(snap)),
+            active: ArcSwap::from_pointee(snap),
+            publish_observers: Mutex::default(),
             agent_model_preferences: watch::Sender::new(Arc::default()),
             agent_model_configuration: watch::Sender::new(Arc::default()),
             agent_effort_configuration: watch::Sender::new(Arc::default()),
@@ -1031,8 +1075,23 @@ impl RuntimeRegistry {
             builtin_skills: Arc::new(Vec::new),
             session_sources: Mutex::default(),
             source_owners: Mutex::default(),
-            known_bundle_tools: RwLock::default(),
+            known_bundle_tools: ArcSwap::from_pointee(BTreeSet::new()),
         }
+    }
+    pub(crate) fn add_publish_observer(&self, observer: SnapshotObserver) {
+        lock(&self.publish_observers).push(observer);
+    }
+    fn notify_publish_observers(&self, snap: &Arc<RuntimeSnapshot>) {
+        let obs = lock(&self.publish_observers).clone();
+        for o in obs {
+            o(Arc::clone(snap));
+        }
+    }
+    pub(crate) fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
+        self.active.load_full()
+    }
+    pub(crate) fn known_bundle_tools_snapshot(&self) -> Arc<BTreeSet<String>> {
+        self.known_bundle_tools.load_full()
     }
     pub fn with_pure_skills(mut self, pure: bool) -> Self {
         self.pure_skills = pure;
@@ -1047,20 +1106,16 @@ impl RuntimeRegistry {
         self
     }
     pub fn with_tool_configuration(
-        mut self,
+        self,
         configure: impl Fn(&ToolRegistry) -> RefRes<()> + Send + Sync + 'static,
     ) -> RefRes<Self> {
-        let snap = Arc::get_mut(
-            self.active
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
-        .unwrap_or_else(|| unreachable!("initial snapshot unique"));
+        let mut snap = (**self.active.load()).clone();
         let tools = ToolRegistry::from_snapshot(&snap.base_tools);
         configure(&tools)?;
         snap.tools = tools.snapshot();
         snap.basic_tools = snap.tools.clone();
         snap.configure_tools = Some(Arc::new(configure));
+        self.active.store(Arc::new(snap));
         Ok(self)
     }
     pub fn discover_skills(&self, w: Option<&Path>, rs: &[PathBuf]) -> SkillDiscovery {
@@ -1128,7 +1183,7 @@ impl RuntimeRegistry {
         self.active().tools.schemas()
     }
     pub fn set_known_bundle_tools(&self, ts: BTreeSet<String>) {
-        *wlock(&self.known_bundle_tools) = Arc::new(ts);
+        self.known_bundle_tools.store(Arc::new(ts));
     }
     pub fn bundle_apis(&self, bid: &str) -> Option<SourceApis> {
         snap_bundle_apis(&self.active(), bid)
@@ -1157,6 +1212,7 @@ impl RuntimeRegistry {
             a.native_hooks.clone()
         }
     }
+    #[allow(dead_code)]
     pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
         self.active()
             .sources
@@ -1168,7 +1224,7 @@ impl RuntimeRegistry {
         self.plugin_hook_generation.load(Ordering::Acquire)
     }
     fn active(&self) -> Arc<RuntimeSnapshot> {
-        rlock(&self.active).clone()
+        self.active.load_full()
     }
     pub fn scheme_chain(&self, sc: &str) -> Vec<(String, String)> {
         snap_scheme_chain(&self.active(), sc)
@@ -1307,13 +1363,15 @@ impl RuntimeRegistry {
         let next = next_gen(&mut g)?;
         let mut snap = (*cur).clone();
         (snap.generation, snap.catalog) = (next, catalog);
-        *wlock(&self.active) = Arc::new(snap);
+        let snap = Arc::new(snap);
+        self.active.store(Arc::clone(&snap));
         let retired: Vec<_> = lock(&self.scopes)
             .values_mut()
             .filter_map(|e| e.snapshot.take())
             .collect();
         self.invalidate_bindings();
         drop((g, retired));
+        self.notify_publish_observers(&snap);
         Ok(next)
     }
     pub(crate) fn bind_session_sources(
@@ -1453,7 +1511,7 @@ impl RuntimeRegistry {
                 scope: scope.clone(),
                 project_bundle_dirs: pdirs,
                 bundle_efforts: efforts,
-                known_bundle_tools: Arc::clone(&rlock(&self.known_bundle_tools)),
+                known_bundle_tools: self.known_bundle_tools.load_full(),
                 selections: Mutex::default(),
                 scope_pin: pin,
                 skills_suppressed: !skills,
@@ -1480,6 +1538,7 @@ impl RuntimeRegistry {
         let prev = lock(&self.scopes).insert(key, entry);
         self.invalidate_bindings();
         drop((g, prev));
+        self.notify_publish_observers(&base);
         Ok(out)
     }
     pub fn effective_manifest(&self) -> RuntimeEffectiveManifest {
@@ -1551,10 +1610,9 @@ impl RuntimeRegistry {
         snap.global_plugin_hooks = (!ghooks.is_empty()).then(|| Arc::new(HookChain::new(ghooks)));
         let snap = Arc::new(snap);
         {
-            let mut active = wlock(&self.active);
             before_pub()?;
             *last_gen = next;
-            *active = Arc::clone(&snap);
+            self.active.store(Arc::clone(&snap));
             self.plugin_hook_generation
                 .store(snap.generation.get(), Ordering::Release);
         }
@@ -1565,6 +1623,7 @@ impl RuntimeRegistry {
                 .filter_map(|e| e.snapshot.take()),
         );
         self.invalidate_bindings();
+        self.notify_publish_observers(&snap);
         Ok(snap)
     }
     pub(crate) fn bundles_outdated(&self, key: &ScopeKey, pin: &BundleSelection) -> bool {
@@ -1578,14 +1637,14 @@ impl RuntimeRegistry {
                         .iter()
                         .find(|s| s.id.configured_id == id)
                 },
-                true,
+                false,
             )
         } else {
             let base = self.active();
             !pin.matches(
                 base.catalog.bundles(),
                 |id| base.sources.get(&RuntimeSourceId::bundle(id)),
-                true,
+                false,
             )
         }
     }
@@ -1751,6 +1810,34 @@ impl TurnBinding {
         pub generation -> ConfigGeneration : snapshot.generation;
     );
     getters!(deref pub trusted_skill_roots -> Option<&[PathBuf]> : place.trusted_skill_roots;);
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_arc(&self) -> Arc<RuntimeSnapshot> {
+        Arc::clone(&self.snapshot)
+    }
+    pub(crate) fn with_workdir(&self, workdir: PathBuf) -> Self {
+        if self.place.workdir == workdir {
+            return self.clone();
+        }
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            agent_model_preferences: Arc::clone(&self.agent_model_preferences),
+            agent_model_configuration: Arc::clone(&self.agent_model_configuration),
+            session_agent_models: Arc::clone(&self.session_agent_models),
+            place: Arc::new(Place {
+                binding_revision: self.place.binding_revision,
+                workdir,
+                permission: self.place.permission.clone(),
+                trusted_skill_roots: self.place.trusted_skill_roots.clone(),
+                scope: self.place.scope.clone(),
+                project_bundle_dirs: Arc::clone(&self.place.project_bundle_dirs),
+                bundle_efforts: Arc::clone(&self.place.bundle_efforts),
+                known_bundle_tools: Arc::clone(&self.place.known_bundle_tools),
+                selections: Mutex::default(),
+                scope_pin: self.place.scope_pin.clone(),
+                skills_suppressed: self.place.skills_suppressed,
+            }),
+        }
+    }
     pub(crate) fn scope_pin(&self) -> Option<ScopePin> {
         self.place.scope_pin.clone()
     }
@@ -3001,12 +3088,6 @@ impl Enc {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-fn rlock<T>(r: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    r.read().unwrap_or_else(PoisonError::into_inner)
-}
-fn wlock<T>(r: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    r.write().unwrap_or_else(PoisonError::into_inner)
 }
 fn inv(msg: impl Into<String>) -> RRE {
     RRE::InvalidCandidate(msg.into())

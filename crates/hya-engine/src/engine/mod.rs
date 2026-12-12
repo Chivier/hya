@@ -9,6 +9,9 @@ pub(crate) mod category;
 pub(crate) mod effort;
 #[allow(clippy::module_inception)]
 pub(crate) mod engine;
+pub mod generation;
+#[cfg(test)]
+mod generation_tests;
 pub mod hooks;
 pub mod permission_mode;
 pub(crate) mod prompt;
@@ -46,6 +49,10 @@ pub use {
         SessionEngine, SessionGrantChange, SessionGrantChangeKind, ShellTurnOutcome,
         SideCallOptions, StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy,
         TurnDrainReport, TurnLease, TurnOutcome, TurnOutcomeWatch, fork_cut,
+    },
+    generation::{
+        GenerationId, RuntimeConfigUpdate, RuntimeGeneration, SessionGenerationInfo,
+        SessionRebindError,
     },
     hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook},
     hya_native_v3_wire::domain::context_tokens as tokens,

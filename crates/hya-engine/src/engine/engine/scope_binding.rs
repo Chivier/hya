@@ -139,8 +139,11 @@ impl Drop for ServiceScopeHandoff<'_> {
     }
 }
 impl SessionEngine {
+    pub fn forget_deleted_session_scopes(&self, ss: &[Sid]) {
+        self.turn_gate.bundle_sessions.forget(ss);
+        self.store.unpin_session_reducers(ss);
+    }
     delegate! {
-        pub fn forget_deleted_session_scopes(ss: &[Sid]) => turn_gate.bundle_sessions::forget(ss);
         pub fn subscribe_catalog_scope_invalidations() -> broadcast::Receiver<ScopeKey> => scope_invalidations.invalidated::subscribe();
         pub fn set_catalog_scope_cache_config(c: CatalogScopeCacheConfig) => runtime.scope_cache::set_config(c);
         pub fn tool_schemas() -> Vec<ToolSchema> => runtime::tool_schemas();
@@ -191,7 +194,7 @@ impl SessionEngine {
             .await
     }
     pub async fn bind_session_runtime(&self, s: Sid, w: &Path) -> R<TurnBinding> {
-        self.bind_session_runtime_with_router(s, w, &self.provider_router())
+        self.bind_session_runtime_with_router(s, w, &self.provider_router_for_session(Some(s)))
             .await
     }
     pub async fn catalog_diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
@@ -289,8 +292,7 @@ impl SessionEngine {
             return Err(E::Invalid(format!("session not found: {s}")));
         }
         let opts = BindOpts::new(BundleBind::Read, false, false);
-        self.bind_projected(s, p, w, &self.provider_router(), opts)
-            .await
+        self.bind_projected(s, p, w, None, opts).await
     }
     pub(super) async fn bind_session_runtime_with_router(
         &self,
@@ -299,8 +301,14 @@ impl SessionEngine {
         r: &ProviderRouter,
     ) -> R<TurnBinding> {
         let p = self.require_proj(s, "session").await?;
-        self.bind_projected(s, &p, w, r, BindOpts::new(BundleBind::Read, true, true))
-            .await
+        self.bind_projected(
+            s,
+            &p,
+            w,
+            Some(r),
+            BindOpts::new(BundleBind::Read, true, true),
+        )
+        .await
     }
     async fn require_proj(&self, s: Sid, lbl: &str) -> R<Arc<Projection>> {
         let p = self.store.read_projection_core(s).await?;
@@ -355,17 +363,28 @@ impl SessionEngine {
         let root = self.bundle_root(s).await?;
         let (scope, w) = self.catalog_place_for_session(root).await?;
         let out = self.refresh_bundles(&scope, &w).await?;
-        if self
+        let gen_ = self.current_generation();
+        if let Some(members) = self
             .turn_gate
             .bundle_sessions
-            .request_reload(root, || out.binding.bundle_selection(true))
+            .request_reload_generation(root, || {
+                (Arc::clone(&gen_), out.binding.bundle_selection(false))
+            })
         {
+            for member in members {
+                self.store.pin_session_reducers(member, gen_.reducers());
+            }
             self.follow_session_hooks(root, &out.binding).await;
         }
         Ok(out)
     }
     pub async fn session_bundles_outdated(&self, s: Sid, p: &Projection) -> R<bool> {
         let root = self.bundle_root(s).await?;
+        if let Some((rt_gen, _)) = self.turn_gate.bundle_sessions.generation_state(root)
+            && rt_gen != self.current_generation_id()
+        {
+            return Ok(true);
+        }
         let Some(pin) = self.turn_gate.bundle_sessions.pin(root) else {
             return Ok(false);
         };
@@ -425,12 +444,11 @@ impl SessionEngine {
         r: &ProviderRouter,
         pchanged: bool,
     ) -> R<Option<TurnBinding>> {
-        let cur = self.catalog_input_generation();
-        if !pchanged
-            && cur.is_some()
-            && *obs == cur
-            && b.binding_revision() == self.runtime.binding_revision()
-        {
+        // Strict generation isolation: mid-turn rounds never cross to a newer
+        // RuntimeGeneration. Only intra-session changes (e.g. model overrides)
+        // refresh while keeping `b`'s pinned RuntimeSnapshot.
+        let cur = Some((self.scope_invalidations.inputs.load(Ordering::Acquire), 0));
+        if !pchanged && *obs == cur {
             return Ok(None);
         }
         *obs = cur;
@@ -439,8 +457,8 @@ impl SessionEngine {
             .id
             .ok_or_else(|| E::Invalid("round has no session".into()))?;
         let w = super::session_state::projection_workdir(p);
-        let opts = BindOpts::new(BundleBind::Round(b), true, true);
-        self.bind_projected(s, p, w.as_deref().unwrap_or(b.workdir()), r, opts)
+        let opts = BindOpts::new(BundleBind::Round(b), true, false);
+        self.bind_projected(s, p, w.as_deref().unwrap_or(b.workdir()), Some(r), opts)
             .await
             .map(Some)
     }
@@ -488,9 +506,7 @@ impl SessionEngine {
         let p = self.store.read_projection_core(s).await?;
         let w = session_workdir(s, &p)?;
         let opts = BindOpts::new(BundleBind::Turn, true, true);
-        let b = self
-            .bind_projected(s, &p, &w, &self.provider_router(), opts)
-            .await?;
+        let b = self.bind_projected(s, &p, &w, None, opts).await?;
         lease.set_binding(b.clone());
         Ok(b)
     }
@@ -501,12 +517,11 @@ impl SessionEngine {
         w: &Path,
     ) -> R<TurnBinding> {
         let b = match self.active_turn_binding(parent) {
-            Some(b) => b,
+            Some(b) => b.with_workdir(w.to_path_buf()),
             None => {
                 let p = self.store.read_projection_core(parent).await?;
                 let opts = BindOpts::new(BundleBind::Work, true, true);
-                self.bind_projected(parent, &p, w, &self.provider_router(), opts)
-                    .await?
+                self.bind_projected(parent, &p, w, None, opts).await?
             }
         };
         lease.set_binding(b.clone());
@@ -642,27 +657,37 @@ impl SessionEngine {
         root: Sid,
         o: BindOpts<'_>,
     ) -> R<TurnBinding> {
+        if let BundleBind::Round(prev) = o.mode {
+            let b = prev.with_workdir(w.to_path_buf());
+            let b = self
+                .runtime
+                .bind_session_sources(s, b)
+                .map_err(E::runtime_refresh)?;
+            return Ok(b);
+        }
         let cur = self.bind_scope_current(scope, w, o.skills).await?;
         let bs = &self.turn_gate.bundle_sessions;
-        let (pin, sl) = match o.mode {
-            BundleBind::Read => (bs.pin(root), true),
-            BundleBind::Work | BundleBind::Turn => {
-                let live = matches!(o.mode, BundleBind::Turn) && s == root;
-                (
-                    Some(bs.select(root, live, self.bundle_session_idle, || {
-                        cur.bundle_selection(true)
-                    })),
-                    true,
-                )
+        let root_turn = matches!(o.mode, BundleBind::Turn) && s == root;
+        let b = if matches!(o.mode, BundleBind::Work | BundleBind::Turn)
+            || bs.pin(root).is_some()
+            || bs.pinned_generation(root).is_some()
+        {
+            let (sel, rotated) = bs.select_or_rotate(
+                root,
+                root_turn,
+                || self.current_generation(),
+                || cur.bundle_selection(false),
+            );
+            if let Some((gen_, members)) = rotated {
+                for member in members {
+                    self.store.pin_session_reducers(member, gen_.reducers());
+                }
             }
-            BundleBind::Round(prev) => (Some(Arc::new(prev.bundle_selection(false))), false),
-        };
-        let b = match pin {
-            Some(p) => self
-                .runtime
-                .bind_bundle_selection(cur, &p, sl)
-                .map_err(E::runtime_refresh)?,
-            None => cur,
+            self.runtime
+                .bind_bundle_selection(cur, &sel, false)
+                .map_err(E::runtime_refresh)?
+        } else {
+            cur
         };
         let b = self
             .runtime
@@ -678,7 +703,7 @@ impl SessionEngine {
         s: Sid,
         p: &Projection,
         w: &Path,
-        router: &ProviderRouter,
+        router: Option<&ProviderRouter>,
         o: BindOpts<'_>,
     ) -> R<TurnBinding> {
         let root = self.bundle_root(s).await?;
@@ -693,6 +718,14 @@ impl SessionEngine {
         };
         let scope = self.scope_for_projection(p, w).await?;
         let b = self.bind_selected(&scope, w, s, root, o).await?;
+        let owned_router;
+        let router = match router {
+            Some(r) => r,
+            None => {
+                owned_router = self.provider_router_for_session(Some(s));
+                &owned_router
+            }
+        };
         Ok(b.with_session_agent_models(
             ov.into_iter()
                 .filter(|(_, m)| router.resolve(m).is_some())

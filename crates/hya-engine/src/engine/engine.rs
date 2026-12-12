@@ -36,8 +36,9 @@ use crate::core_kernel::{
     },
 };
 use crate::engine::{
-    AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, HookChain,
-    RuntimeRegistry, TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
+    AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, GenerationId,
+    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeRegistry, SessionGenerationInfo,
+    SessionRebindError, TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
     hooks::NativeTextCompleteInput, resolve_effort, runtime_registry::CompiledResourceView,
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
@@ -56,9 +57,10 @@ use hya_native_v3_wire::domain::{
     Role, SessionId, ToolCallId,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -192,6 +194,12 @@ impl ProviderSnapshot {
     pub fn catalog(&self) -> &ProviderCatalogSnapshot {
         &self.catalog
     }
+    pub(crate) fn router_arc(&self) -> &Arc<ProviderRouter> {
+        &self.router
+    }
+    pub(crate) fn catalog_arc(&self) -> &Arc<ProviderCatalogSnapshot> {
+        &self.catalog
+    }
 }
 #[derive(Clone)]
 struct ProviderSnapshots(Arc<ArcSwap<ProviderSnapshot>>);
@@ -264,6 +272,8 @@ pub struct SessionEngine {
     store: SessionStore,
     pure_context: bool,
     providers: ProviderSnapshots,
+    generation_seq: Arc<AtomicU64>,
+    generation: Arc<ArcSwap<RuntimeGeneration>>,
     model_fallbacks: HashMap<ModelRef, Vec<ModelRef>>,
     global_reasoning: Option<ReasoningEffort>,
     code_tool: Option<CodeTool>,
@@ -343,15 +353,60 @@ impl SessionEngine {
             Arc::clone(&session_permissions.grants),
             bus.clone(),
         ));
+        let providers = ProviderSnapshots::new(providers);
+        let hooks = Arc::new(HookChain::default());
+        let model_categories = Arc::new(CategoryRegistry::default());
+        let generation_seq = Arc::new(AtomicU64::new(1));
+        let generation = Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
+            id: 1,
+            snapshot: runtime.active_snapshot(),
+            providers: providers.snapshot(),
+            reducers: store.current_reducer_registry(),
+            model_fallbacks: Arc::default(),
+            global_reasoning: None,
+            code_tool: None,
+            model_categories: Arc::clone(&model_categories),
+            known_bundle_tools: runtime.known_bundle_tools_snapshot(),
+            base_hooks: Arc::clone(&hooks),
+        }));
+        {
+            let gen_swap = Arc::clone(&generation);
+            let gen_seq = Arc::clone(&generation_seq);
+            let store_obs = store.clone();
+            let rt_weak = Arc::downgrade(&runtime);
+            runtime.add_publish_observer(Arc::new(move |snap| {
+                let next_id = gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let reducers = store_obs.current_reducer_registry();
+                let known_tools = rt_weak.upgrade().map(|r| r.known_bundle_tools_snapshot());
+                gen_swap.rcu(|cur| {
+                    Arc::new(RuntimeGeneration {
+                        id: next_id,
+                        snapshot: Arc::clone(&snap),
+                        providers: Arc::clone(&cur.providers),
+                        reducers: reducers.clone(),
+                        model_fallbacks: Arc::clone(&cur.model_fallbacks),
+                        global_reasoning: cur.global_reasoning,
+                        code_tool: cur.code_tool.clone(),
+                        model_categories: Arc::clone(&cur.model_categories),
+                        known_bundle_tools: known_tools
+                            .clone()
+                            .unwrap_or_else(|| Arc::clone(&cur.known_bundle_tools)),
+                        base_hooks: Arc::clone(&cur.base_hooks),
+                    })
+                });
+            }));
+        }
         Self {
             workspace_watches: Default::default(),
             store,
-            providers: ProviderSnapshots::new(providers),
+            providers,
+            generation_seq,
+            generation,
             pure_context: false,
             global_reasoning: None,
             code_tool: None,
             model_fallbacks: HashMap::new(),
-            model_categories: Arc::new(CategoryRegistry::default()),
+            model_categories,
             runtime,
             catalog_refresh: None,
             scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
@@ -363,7 +418,7 @@ impl SessionEngine {
             bus,
             token_accounting: TokenAccounting::default(),
             compact_max_context: crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
-            hooks: Arc::new(HookChain::default()),
+            hooks,
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
             staged_events: Arc::default(),
@@ -389,11 +444,186 @@ impl SessionEngine {
         self.job_sink.get().cloned()
     }
     setters! {
-        with_runtime_owner(runtime_owner: OwnerRunId); with_model_categories(model_categories: Arc<CategoryRegistry>); with_pure_context(pure_context: bool);
-        with_global_reasoning(global_reasoning: Option<ReasoningEffort>); with_hook_chain(hooks: HookChain) => Arc::new;
+        with_runtime_owner(runtime_owner: OwnerRunId); with_pure_context(pure_context: bool);
         with_sidecar_environment(sidecar_environment: Arc<dyn SidecarEnvironment>) => Some; with_fenced_sidecars(fenced_sidecars: Arc<FencedSidecars>);
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_compact_max_context(compact_max_context: u32); with_round_retry_waits(round_retry_waits: &'static [Duration]);
+    }
+    fn sync_builder_generation(&self) {
+        self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                id: cur.id,
+                snapshot: Arc::clone(&cur.snapshot),
+                providers: Arc::clone(&cur.providers),
+                reducers: cur.reducers.clone(),
+                model_fallbacks: Arc::new(self.model_fallbacks.clone()),
+                global_reasoning: self.global_reasoning,
+                code_tool: self.code_tool.clone(),
+                model_categories: Arc::clone(&self.model_categories),
+                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
+                base_hooks: Arc::clone(&self.hooks),
+            })
+        });
+    }
+    pub fn with_model_categories(mut self, model_categories: Arc<CategoryRegistry>) -> Self {
+        self.model_categories = model_categories;
+        self.sync_builder_generation();
+        self
+    }
+    pub fn with_global_reasoning(mut self, global_reasoning: Option<ReasoningEffort>) -> Self {
+        self.global_reasoning = global_reasoning;
+        self.sync_builder_generation();
+        self
+    }
+    pub fn with_hook_chain(mut self, hooks: HookChain) -> Self {
+        self.hooks = Arc::new(hooks);
+        self.sync_builder_generation();
+        self
+    }
+    /// Wait-free read of the current published runtime generation ID.
+    #[must_use]
+    pub fn current_generation_id(&self) -> GenerationId {
+        self.generation.load().id
+    }
+    /// Wait-free snapshot of the current published [`RuntimeGeneration`].
+    #[must_use]
+    pub fn current_generation(&self) -> Arc<RuntimeGeneration> {
+        self.generation.load_full()
+    }
+    /// Return generation isolation metadata for `session` (resolving child
+    /// sessions to their root tree).
+    #[must_use]
+    pub fn session_generation_info(&self, session: SessionId) -> SessionGenerationInfo {
+        let latest_generation = self.current_generation_id();
+        match self.turn_gate.bundle_sessions.generation_state(session) {
+            Some((runtime_generation, reload_pending)) => SessionGenerationInfo {
+                runtime_generation,
+                latest_generation,
+                reload_pending,
+            },
+            None => SessionGenerationInfo {
+                runtime_generation: latest_generation,
+                latest_generation,
+                reload_pending: false,
+            },
+        }
+    }
+    /// Return the [`RuntimeGeneration`] pinned to `session`'s root tree, if pinned.
+    #[must_use]
+    pub fn pinned_generation(&self, session: SessionId) -> Option<Arc<RuntimeGeneration>> {
+        let root = self
+            .turn_gate
+            .bundle_sessions
+            .known_root(session)
+            .unwrap_or(session);
+        self.turn_gate.bundle_sessions.pinned_generation(root)
+    }
+    /// Resolve the active [`RuntimeGeneration`] for `session`, falling back to
+    /// the current published generation if unpinned or `None`.
+    #[must_use]
+    pub fn generation_for_session(&self, session: Option<SessionId>) -> Arc<RuntimeGeneration> {
+        session
+            .and_then(|s| self.pinned_generation(s))
+            .unwrap_or_else(|| self.current_generation())
+    }
+    /// Rebind `session`'s root tree to the latest [`RuntimeGeneration`] if idle
+    /// (`active_work == 0`); if busy, marks `reload_pending` and returns
+    /// [`SessionRebindError::Busy`].
+    pub fn rebind_session_generation(
+        &self,
+        session: SessionId,
+    ) -> Result<(u64, u64), SessionRebindError> {
+        let latest = self.current_generation();
+        let (prev, new_id, members) = self
+            .turn_gate
+            .bundle_sessions
+            .rebind_generation(session, Arc::clone(&latest))
+            .ok_or(SessionRebindError::Busy)?;
+        for member in members {
+            self.store.pin_session_reducers(member, latest.reducers());
+        }
+        Ok((prev, new_id))
+    }
+    /// Mark `session`'s root tree to rotate to the latest [`RuntimeGeneration`]
+    /// on its next turn start once idle.
+    pub fn mark_rebind_on_next_start(&self, session: SessionId) {
+        self.turn_gate
+            .bundle_sessions
+            .mark_rebind_on_next_start(session);
+    }
+    /// Root session IDs whose pinned generation currently has active work
+    /// (turns, subagents, service leases, or scoped API work).
+    #[must_use]
+    pub fn pinned_active_roots(&self) -> HashSet<SessionId> {
+        self.turn_gate.bundle_sessions.active_roots()
+    }
+    /// Wait-free lookup of the [`ProviderRouter`] belonging to `session`'s
+    /// pinned generation (or the latest published generation when `None` or unpinned).
+    #[must_use]
+    pub fn provider_router_for_session(&self, session: Option<SessionId>) -> Arc<ProviderRouter> {
+        Arc::clone(self.generation_for_session(session).provider_router())
+    }
+    /// Atomically publish updated runtime configuration fields into a new
+    /// [`RuntimeGeneration`] without disturbing pinned sessions.
+    pub fn publish_config_update(&self, update: RuntimeConfigUpdate) -> GenerationId {
+        let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let fallbacks = update.model_fallbacks.map(|f| {
+            Arc::new(
+                f.into_iter()
+                    .filter(|(p, c)| c.first() == Some(p))
+                    .collect::<HashMap<_, _>>(),
+            )
+        });
+        let code_tool = update.code_tool.map(|t| {
+            t.map(|(n, exclusive)| CodeTool {
+                name: Arc::from(n),
+                exclusive,
+            })
+        });
+        self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                id: next_id,
+                snapshot: Arc::clone(&cur.snapshot),
+                providers: Arc::clone(&cur.providers),
+                reducers: cur.reducers.clone(),
+                model_fallbacks: fallbacks
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&cur.model_fallbacks)),
+                global_reasoning: update.global_reasoning.unwrap_or(cur.global_reasoning),
+                code_tool: code_tool.clone().unwrap_or_else(|| cur.code_tool.clone()),
+                model_categories: update
+                    .model_categories
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&cur.model_categories)),
+                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
+                base_hooks: update
+                    .base_hooks
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&cur.base_hooks)),
+            })
+        });
+        next_id
+    }
+    /// Publish a new [`crate::store::ReducerRegistry`] into both the store
+    /// (without evicting pinned sessions) and a new [`RuntimeGeneration`].
+    pub fn publish_reducers(&self, reducers: crate::store::ReducerRegistry) -> GenerationId {
+        self.store.set_reducer_registry(&reducers);
+        let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                id: next_id,
+                snapshot: Arc::clone(&cur.snapshot),
+                providers: Arc::clone(&cur.providers),
+                reducers: reducers.clone(),
+                model_fallbacks: Arc::clone(&cur.model_fallbacks),
+                global_reasoning: cur.global_reasoning,
+                code_tool: cur.code_tool.clone(),
+                model_categories: Arc::clone(&cur.model_categories),
+                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
+                base_hooks: Arc::clone(&cur.base_hooks),
+            })
+        });
+        next_id
     }
     getters! {
         pub fn set_session_mcp_sources(&self, s: SessionId, src: Vec<crate::engine::RuntimeSource>) { self.runtime.set_session_sources(s, src); }
@@ -416,13 +646,13 @@ impl SessionEngine {
         pub fn agent_spec_for_binding(&self, b: &TurnBinding, base: &AgentSpec, id: &str) -> Result<AgentSpec, CoreError> { agent_from_definition(base, id, b) }
         pub fn agent_roster_for_binding(&self, b: &TurnBinding, caller: &str) -> Result<Arc<[AgentDef]>, CoreError> { agent_roster(b, caller) }
         pub fn agent_resource_policy_for_binding(&self, b: &TurnBinding, id: &str) -> Result<AgentResourcePolicy, CoreError> { b.agent_resource_policy(id).map_err(CoreError::bundle) }
-        pub(crate) fn model_fallback_chain(&self, p: &ModelRef) -> Option<&[ModelRef]> { Some(self.model_fallbacks.get(p)?.as_slice()) }
     }
     pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
         self.model_fallbacks = f
             .into_iter()
             .filter(|(p, c)| c.first() == Some(p))
             .collect();
+        self.sync_builder_generation();
         self
     }
     pub fn with_code_tool(mut self, tool: Option<String>, exclusive: bool) -> Self {
@@ -430,10 +660,12 @@ impl SessionEngine {
             name: Arc::from(n),
             exclusive,
         });
+        self.sync_builder_generation();
         self
     }
     pub fn with_hooks(mut self, h: Arc<dyn crate::tool::host_runtime::NativeHook>) -> Self {
         Arc::make_mut(&mut self.hooks).push(crate::engine::hooks::HookEntry::new(h));
+        self.sync_builder_generation();
         self
     }
     pub fn with_hook_list(self, h: Vec<Arc<dyn crate::tool::host_runtime::NativeHook>>) -> Self {
@@ -482,9 +714,12 @@ impl SessionEngine {
     }
     pub async fn cancel_service_work(&self, s: SessionId) -> bool {
         let mut c = self.cancel_admitted_scope_work(s);
+        let services = self
+            .generation_for_session(Some(s))
+            .snapshot
+            .push_services();
         for r in futures::future::join_all(
-            self.runtime
-                .push_services()
+            services
                 .into_iter()
                 .map(|svc| async move { svc.cancel_session(s).await }),
         )
@@ -501,7 +736,11 @@ impl SessionEngine {
     }
     pub async fn wait_service_work_idle(&self, s: SessionId) -> Result<(), CoreError> {
         self.wait_admitted_scope_work(s).await;
-        for svc in self.runtime.push_services() {
+        let services = self
+            .generation_for_session(Some(s))
+            .snapshot
+            .push_services();
+        for svc in services {
             svc.wait_session_idle(s)
                 .await
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
@@ -518,7 +757,8 @@ impl SessionEngine {
         let wd = projection_workdir(&proj)
             .ok_or_else(|| CoreError::Invalid(format!("session has no workdir: {s}")))?;
         drop(proj);
-        let router = self.provider_router();
+        let gen_ = self.generation_for_session(Some(s));
+        let router = Arc::clone(gen_.provider_router());
         let b = match self.active_turn_binding(s) {
             Some(b) => b,
             None => {
@@ -529,7 +769,7 @@ impl SessionEngine {
         Ok(b.resolve_agent(agent).map(|def| {
             side_call_options_from_definition(
                 &def,
-                &self.model_categories,
+                gen_.model_categories(),
                 b.agent_model_preference(def.stable_id),
                 &|m| router.resolve(m).is_some(),
             )
@@ -689,12 +929,13 @@ impl SessionEngine {
         let pref = base
             .split_once('/')
             .and_then(|(p, m)| model_prefs.get(&(p.to_owned(), m.to_owned())).copied());
+        let cur_gen = self.current_generation();
         resolve_effort(
             model,
             agent,
             pref,
-            self.provider_router().reasoning_default(model),
-            self.global_reasoning,
+            cur_gen.provider_router().reasoning_default(model),
+            cur_gen.global_reasoning,
             None,
         )
     }
@@ -723,6 +964,8 @@ impl SessionEngine {
             .as_str()
             .rsplit_once('#')
             .map_or(model.as_str(), |(x, _)| x);
+        let turn_session = turn.as_ref().map(|(s, _)| *s);
+        let global_reasoning = self.generation_for_session(turn_session).global_reasoning;
         let pref = match base.split_once('/') {
             Some((p, m)) => {
                 let store = &self.store;
@@ -750,7 +993,7 @@ impl SessionEngine {
             agent,
             pref,
             default,
-            self.global_reasoning,
+            global_reasoning,
             None,
         ))
     }
@@ -764,6 +1007,22 @@ impl SessionEngine {
                 generation: cur.generation + 1,
                 router: Arc::clone(&providers),
                 catalog: Arc::clone(&catalog),
+            })
+        });
+        let latest_providers = self.providers.snapshot();
+        let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                id: next_id,
+                snapshot: Arc::clone(&cur.snapshot),
+                providers: Arc::clone(&latest_providers),
+                reducers: cur.reducers.clone(),
+                model_fallbacks: Arc::clone(&cur.model_fallbacks),
+                global_reasoning: cur.global_reasoning,
+                code_tool: cur.code_tool.clone(),
+                model_categories: Arc::clone(&cur.model_categories),
+                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
+                base_hooks: Arc::clone(&cur.base_hooks),
             })
         });
     }

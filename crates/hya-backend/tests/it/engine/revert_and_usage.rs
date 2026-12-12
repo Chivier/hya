@@ -1470,6 +1470,7 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
         first.session.cost
     );
 
+    engine.rebind_session_generation(root).unwrap();
     engine
         .admit_user_prompt(root, "another turn".into())
         .await
