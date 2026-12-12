@@ -155,9 +155,9 @@ impl ToolCallEffects {
             return true;
         };
         match (earlier.batch_role(), later.batch_role()) {
-            (Serial, _) | (_, Serial) | (Exec, Read | Write) | (Write, Exec) => true,
-            (Read | Exec, Exec) | (Read, Read) => false,
-            (Write, Write) => earlier.resource_conflicts_with(later),
+            (Serial, _) | (_, Serial) => true,
+            (Read, Read) => false,
+            (Exec, _) | (_, Exec) | (Write, Write) => earlier.resource_conflicts_with(later),
             (Read, Write) => earlier.read_may_conflict(later),
             (Write, Read) => later.read_may_conflict(earlier),
         }
@@ -194,7 +194,7 @@ impl ToolCallEffects {
     }
     pub fn from_selector(sel: &EffectSelector, input: &Value, wd: &Path) -> Self {
         let excl = match (sel.exclusivity, sel.effect_class) {
-            (Some(Exclusivity::Exclusive), _) => Exclusivity::Exclusive,
+            (Some(exclusivity), _) => exclusivity,
             (_, EffectClass::ReadOnly) if sel.write_set.is_empty() => Exclusivity::Concurrent,
             (_, EffectClass::WorkspaceWrite) if !sel.write_set.is_empty() => {
                 Exclusivity::Concurrent
@@ -299,7 +299,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn batch_dependencies_follow_read_write_exec_order() {
+    fn batch_dependencies_follow_declared_targets() {
         let wd = Path::new(".");
         let read = ToolCallEffects::read_only().with_path(wd, Some("a"), true, false);
         let write = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
@@ -307,8 +307,8 @@ mod tests {
         let exec = bash_effects(&json!({"command": "echo hi > a"}), wd);
         for (earlier, expected) in [
             (&read, [false, true, false]),
-            (&write, [true, true, true]),
-            (&exec, [true, true, false]),
+            (&write, [true, true, false]),
+            (&exec, [false, false, false]),
         ] {
             assert_eq!(
                 [&read, &write, &exec].map(|later| {
@@ -318,8 +318,32 @@ mod tests {
                 "earlier: {earlier:?}",
             );
         }
+        let declared = ToolCallEffects::from_selector(
+            &EffectSelector {
+                effect_class: EffectClass::ProcessExec,
+                exclusivity: Some(Exclusivity::Concurrent),
+                read_set: vec![],
+                write_set: vec!["/out".into()],
+            },
+            &json!({"out":"a"}),
+            wd,
+        );
+        for same in [&read, &write, &declared] {
+            assert!(ToolCallEffects::waits_for_earlier(
+                Some(same),
+                Some(&declared)
+            ));
+            assert!(ToolCallEffects::waits_for_earlier(
+                Some(&declared),
+                Some(same)
+            ));
+        }
         let other = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
             .with_path(wd, Some("b"), true, true);
+        assert!(!ToolCallEffects::waits_for_earlier(
+            Some(&declared),
+            Some(&other)
+        ));
         assert!(!ToolCallEffects::waits_for_earlier(
             Some(&write),
             Some(&other)

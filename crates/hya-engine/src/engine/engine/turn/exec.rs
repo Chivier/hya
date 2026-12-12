@@ -2025,6 +2025,18 @@ pub(crate) async fn prepare_capture(
     reported: Option<&ReportedEffects>,
 ) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
+    // An override can serve a virtual workspace. A same-named local file
+    // then supplies neither a valid observation nor a preimage for undo.
+    if let Some(rep) = reported
+        && !(rep.reads.is_empty() && rep.writes.is_empty())
+        && rep
+            .reads
+            .iter()
+            .chain(&rep.writes)
+            .all(|t| t.contains("://"))
+    {
+        return Ok((slot, FileCapture::default()));
+    }
     let mut cap = FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await;
     if let Some(rep) = reported {
         capture_reported_writes(&mut cap, ctx, &rep.writes).await;

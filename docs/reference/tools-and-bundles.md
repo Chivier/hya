@@ -29,10 +29,12 @@ metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` o
 `.hya/tool-output` directory disables `artifact://` handles. Large tool results
 still show a shortened excerpt, with no full-output handle.
 
-Within one assistant message, shell calls can run together. A shell call waits for earlier
-writes, and later reads and writes wait for the shell call. Calls with disjoint known
-file targets can run in parallel. An unresolved effect or a session-control call runs
-alone within its batch. Other sessions schedule their own calls independently. Nested calls
+Within one assistant message, shell commands can overlap each other and file tools.
+Hya orders conflicting declared targets, including reads after writes to the same file.
+It does not infer paths from shell command text. Submit dependent commands in separate
+steps, for example finishing an edit before building the edited file. Exclusive calls,
+unresolved effects and session-control calls run alone in their batch. Other sessions
+schedule their own calls independently. Nested calls
 from one Code Mode program or native tool call follow the same dependency rules.
 
 `/undo` records structured file edits. Files changed only by foreground or background
