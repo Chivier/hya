@@ -2575,7 +2575,13 @@ async fn run_rollback(
                             "refusing rollback: saved bundle registry snapshot belongs to a specific registry, but no bundle registry exists in the current data directory"
                         );
                     };
-                    let actual_identity = reg.registry_identity().await?;
+                    let state = reg
+                        .identity_snapshot(
+                            rb.commit_id.is_some().then_some(rb.committed_generation),
+                        )
+                        .await?;
+                    let actual_identity = state.identity;
+                    let live_gen = state.generation;
                     if let Some(expected_reg_id) = rb.registry_id.as_deref() {
                         let actual_reg_id = actual_identity.as_ref().map(|(id, _)| id.as_str());
                         if actual_reg_id != Some(expected_reg_id) {
@@ -2586,7 +2592,6 @@ async fn run_rollback(
                         }
                     }
                     if let Some(expected_commit) = rb.commit_id.as_deref() {
-                        let live_gen = reg.snapshot().await?.generation;
                         let actual_commit = actual_identity
                             .as_ref()
                             .map(|(_, c)| c.as_str())
@@ -2605,25 +2610,24 @@ async fn run_rollback(
                                 }
                             );
                         }
-                        if live_gen > rb.committed_generation {
-                            let hist_commit =
-                                reg.commit_id_at_generation(rb.committed_generation).await?;
-                            if hist_commit.as_deref() != Some(expected_commit) {
-                                bail!(
-                                    "refusing rollback: saved bundle registry snapshot commit {expected_commit} (gen {}) is not an ancestor of active registry commit {} (gen {live_gen}); history at gen {}: {}",
-                                    rb.committed_generation,
-                                    if actual_commit.is_empty() {
-                                        "uninitialized"
-                                    } else {
-                                        actual_commit
-                                    },
-                                    rb.committed_generation,
-                                    hist_commit
-                                        .as_deref()
-                                        .filter(|c| !c.is_empty())
-                                        .unwrap_or("none")
-                                );
-                            }
+                        if live_gen > rb.committed_generation
+                            && state.history_commit.as_deref() != Some(expected_commit)
+                        {
+                            bail!(
+                                "refusing rollback: saved bundle registry snapshot commit {expected_commit} (gen {}) is not an ancestor of active registry commit {} (gen {live_gen}); history at gen {}: {}",
+                                rb.committed_generation,
+                                if actual_commit.is_empty() {
+                                    "uninitialized"
+                                } else {
+                                    actual_commit
+                                },
+                                rb.committed_generation,
+                                state
+                                    .history_commit
+                                    .as_deref()
+                                    .filter(|c| !c.is_empty())
+                                    .unwrap_or("none")
+                            );
                         }
                     }
                 }
@@ -2918,18 +2922,17 @@ async fn rebase_prior_rollback_after_compensation(
     let Some(reg) = admin::existing_registry().await? else {
         return Ok(());
     };
-    let actual_identity = reg.registry_identity().await?;
+    let state = reg.identity_snapshot(None).await?;
     if let Some(expected_id) = prior_rb.registry_id.as_deref()
-        && actual_identity.as_ref().map(|(id, _)| id.as_str()) != Some(expected_id)
+        && state.identity.as_ref().map(|(id, _)| id.as_str()) != Some(expected_id)
     {
         return Ok(());
     }
-    let snap = reg.snapshot().await?;
-    if snap.generation != expected_post_gen {
+    if state.generation != expected_post_gen {
         return Ok(());
     }
     prior_rb.committed_generation = expected_post_gen;
-    if let Some((reg_id, commit_id)) = actual_identity {
+    if let Some((reg_id, commit_id)) = state.identity {
         prior_rb.registry_id = Some(reg_id);
         if !commit_id.is_empty() {
             prior_rb.commit_id = Some(commit_id);

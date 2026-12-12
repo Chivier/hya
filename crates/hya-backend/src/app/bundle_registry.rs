@@ -328,6 +328,13 @@ pub(crate) enum RollbackApplyOutcome {
     GenerationMismatch { expected: u64, actual: u64 },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RegistryIdentitySnapshot {
+    pub(crate) generation: u64,
+    pub(crate) identity: Option<(String, String)>,
+    pub(crate) history_commit: Option<String>,
+}
+
 struct ValidatedInstallItem {
     stripped: Bundle,
     cand: BundleInstallCandidate,
@@ -2494,23 +2501,25 @@ impl BundleRegistry {
         })
     }
 
-    /// Returns `(registry_id, commit_id)` for this bundle registry database without performing any
-    /// schema writes, or `Ok(None)` if the identity table has not been initialized yet.
-    pub(crate) async fn registry_identity(
+    /// Atomically reads `(generation, identity, optional history_commit at history_generation)` in
+    /// a single read-only SQLite transaction without performing any schema or data writes.
+    pub(crate) async fn identity_snapshot(
         &self,
-    ) -> Result<Option<(String, String)>, BundleRegistryError> {
-        let mut conn = self.pool.acquire().await?;
-        read_registry_identity_conn(&mut conn).await
-    }
-
-    /// Returns the historical `commit_id` recorded when this registry reached `generation` without
-    /// performing any schema writes, or `Ok(None)` if no history entry exists.
-    pub(crate) async fn commit_id_at_generation(
-        &self,
-        generation: u64,
-    ) -> Result<Option<String>, BundleRegistryError> {
-        let mut conn = self.pool.acquire().await?;
-        commit_id_at_generation_conn(&mut conn, generation).await
+        history_generation: Option<u64>,
+    ) -> Result<RegistryIdentitySnapshot, BundleRegistryError> {
+        let mut tx = self.pool.begin().await?;
+        let generation = Self::generation_in(&mut tx).await?;
+        let identity = read_registry_identity_in(&mut tx).await?;
+        let history_commit = match history_generation {
+            Some(hist_gen) => commit_id_at_generation_conn(&mut tx, hist_gen).await?,
+            None => None,
+        };
+        tx.commit().await?;
+        Ok(RegistryIdentitySnapshot {
+            generation,
+            identity,
+            history_commit,
+        })
     }
 
     async fn generation_in(tx: &mut Transaction<'_, Sqlite>) -> Result<u64, BundleRegistryError> {
@@ -5706,6 +5715,78 @@ mod tests {
         assert_eq!(reg.snapshot().await?.bundles[0].version, "3.0.0");
         let _ = reg.rollback_update_plan(&fresh_rb).await?;
         assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identity_snapshot_never_tears_generation_and_commit_id_under_concurrent_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir
+            .path()
+            .join("registry.sqlite3")
+            .to_string_lossy()
+            .into_owned();
+        let writer_reg = std::sync::Arc::new(BundleRegistry::connect(&db_path).await?);
+        let reader_reg = BundleRegistry::connect(&db_path).await?;
+        let v1 = agent_candidate("test/agent", "1.0.0", "agent", "agent", None, [1; 32]);
+        let v2 = agent_candidate("test/agent", "2.0.0", "agent", "agent", None, [2; 32]);
+        writer_reg
+            .install_with_provenance(
+                &[],
+                NamespaceInstallPolicy::OverwriteConflicts,
+                v1.clone(),
+                None,
+            )
+            .await?;
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = done.clone();
+        let writer_handle = tokio::spawn({
+            let reg = writer_reg.clone();
+            async move {
+                for i in 0..30u32 {
+                    let cand = if i % 2 == 0 { v2.clone() } else { v1.clone() };
+                    reg.install_with_provenance(
+                        &[],
+                        NamespaceInstallPolicy::OverwriteConflicts,
+                        cand,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+                writer_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+
+        let mut observed = Vec::new();
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let snap = reader_reg.identity_snapshot(Some(1)).await?;
+            let (_, commit_id) = snap.identity.expect("initialized identity");
+            observed.push((snap.generation, commit_id, snap.history_commit));
+            tokio::task::yield_now().await;
+        }
+        writer_handle.await?;
+        assert!(!observed.is_empty());
+
+        let mut history = std::collections::BTreeMap::new();
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT generation, commit_id FROM bundle_registry_commit_history")
+                .fetch_all(&reader_reg.pool)
+                .await?;
+        for (row_gen, cid) in rows {
+            history.insert(u64::try_from(row_gen).unwrap(), cid);
+        }
+        let gen1_commit = history.get(&1).cloned();
+        for (obs_gen, commit_id, hist_gen1) in observed {
+            assert_eq!(
+                history.get(&obs_gen).map(String::as_str),
+                Some(commit_id.as_str()),
+                "identity_snapshot tore generation {obs_gen} from commit_id {commit_id}"
+            );
+            assert_eq!(hist_gen1, gen1_commit);
+        }
         Ok(())
     }
 }
