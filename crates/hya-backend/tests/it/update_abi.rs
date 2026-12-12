@@ -3047,6 +3047,52 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
             !rb_other.status.success(),
             "rollback must reject divergent copy whose history does not descend from snapshot commit"
         );
+        // Verify BOTH `update --rollback` and `update-preflight --rollback` report the true live
+        // head commit alongside `gen 4` and label the conflicting gen-2 history entry separately.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (other_live_gen, other_head_commit, other_gen2_commit): (i64, String, String) =
+            rt.block_on(async {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect(&format!("sqlite://{}?mode=ro", other_db.display()))
+                    .await
+                    .unwrap();
+                let (live_gen, head_commit): (i64, String) = sqlx::query_as(
+                    "SELECT generation, commit_id FROM bundle_registry_generation CROSS JOIN bundle_registry_identity",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let gen2_commit: String = sqlx::query_scalar(
+                    "SELECT commit_id FROM bundle_registry_commit_history WHERE generation = 2",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+                (live_gen, head_commit, gen2_commit)
+            });
+        let expected_head_frag =
+            format!("active registry commit {other_head_commit} (gen {other_live_gen})");
+        let expected_hist_frag = format!("history at gen 2: {other_gen2_commit}");
+        let rb_other_stderr = String::from_utf8_lossy(&rb_other.stderr);
+        assert!(
+            rb_other_stderr.contains(&expected_head_frag)
+                && rb_other_stderr.contains(&expected_hist_frag),
+            "update --rollback divergence error must pair live head commit with live gen and label gen-2 history separately, got:\n{rb_other_stderr}"
+        );
+        let pf_rb_other = hya_for_data(&other_data)
+            .args(["update-preflight", "--rollback"])
+            .arg(&saved_rb)
+            .output()
+            .unwrap();
+        assert!(!pf_rb_other.status.success());
+        let pf_rb_stderr = String::from_utf8_lossy(&pf_rb_other.stderr);
+        assert!(
+            pf_rb_stderr.contains(&expected_head_frag)
+                && pf_rb_stderr.contains(&expected_hist_frag),
+            "update-preflight --rollback divergence error must pair live head commit with live gen and label gen-2 history separately, got:\n{pf_rb_stderr}"
+        );
         assert_eq!(installed_version(&env), "hya 9.9.2");
         assert_eq!(
             fs::read_link(env.prefix.join("lib/hya/current")).unwrap(),

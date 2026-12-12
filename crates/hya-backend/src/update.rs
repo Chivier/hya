@@ -2610,15 +2610,18 @@ async fn run_rollback(
                                 reg.commit_id_at_generation(rb.committed_generation).await?;
                             if hist_commit.as_deref() != Some(expected_commit) {
                                 bail!(
-                                    "refusing rollback: saved bundle registry snapshot commit {expected_commit} (gen {}) is not an ancestor of active registry commit {} (gen {live_gen})",
+                                    "refusing rollback: saved bundle registry snapshot commit {expected_commit} (gen {}) is not an ancestor of active registry commit {} (gen {live_gen}); history at gen {}: {}",
                                     rb.committed_generation,
-                                    hist_commit.as_deref().filter(|c| !c.is_empty()).unwrap_or(
-                                        if actual_commit.is_empty() {
-                                            "uninitialized"
-                                        } else {
-                                            actual_commit
-                                        }
-                                    )
+                                    if actual_commit.is_empty() {
+                                        "uninitialized"
+                                    } else {
+                                        actual_commit
+                                    },
+                                    rb.committed_generation,
+                                    hist_commit
+                                        .as_deref()
+                                        .filter(|c| !c.is_empty())
+                                        .unwrap_or("none")
                                 );
                             }
                         }
@@ -2675,7 +2678,14 @@ async fn run_rollback(
                         actual,
                         expected_generation,
                         actual_generation,
+                        history_commit,
                     } => {
+                        if actual_generation > expected_generation {
+                            bail!(
+                                "refusing rollback: saved bundle registry snapshot commit {expected} (gen {expected_generation}) is not an ancestor of active registry commit {actual} (gen {actual_generation}); history at gen {expected_generation}: {}",
+                                history_commit.as_deref().unwrap_or("none")
+                            );
+                        }
                         bail!(
                             "refusing rollback: saved bundle registry snapshot commit {expected} (gen {expected_generation}) does not match active registry commit {actual} (gen {actual_generation})"
                         );

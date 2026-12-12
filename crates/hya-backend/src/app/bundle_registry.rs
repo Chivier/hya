@@ -321,6 +321,7 @@ pub(crate) enum RollbackApplyOutcome {
         actual: String,
         expected_generation: u64,
         actual_generation: u64,
+        history_commit: Option<String>,
     },
     /// Registry generation advanced past `expected` due to an independent edit on the same
     /// registry; no changes were applied.
@@ -1912,9 +1913,19 @@ impl BundleRegistry {
                 actual,
                 expected_generation,
                 actual_generation,
-            } => Err(data_err(format!(
-                "rollback snapshot commit {expected} (gen {expected_generation}) does not match active registry commit {actual} (gen {actual_generation})"
-            ))),
+                history_commit,
+            } => {
+                if actual_generation > expected_generation {
+                    Err(data_err(format!(
+                        "rollback snapshot commit {expected} (gen {expected_generation}) is not an ancestor of active registry commit {actual} (gen {actual_generation}); history at gen {expected_generation}: {}",
+                        history_commit.as_deref().unwrap_or("none")
+                    )))
+                } else {
+                    Err(data_err(format!(
+                        "rollback snapshot commit {expected} (gen {expected_generation}) does not match active registry commit {actual} (gen {actual_generation})"
+                    )))
+                }
+            }
             RollbackApplyOutcome::GenerationMismatch { .. } => Err(data_err(
                 "installed bundles changed after update commit; refusing to overwrite concurrent changes",
             )),
@@ -2034,15 +2045,14 @@ impl BundleRegistry {
                 }
                 return Ok(RollbackApplyOutcome::CommitIdentityMismatch {
                     expected: expected_commit.to_owned(),
-                    actual: hist_commit.filter(|c| !c.is_empty()).unwrap_or_else(|| {
-                        if actual_commit.is_empty() {
-                            "uninitialized".to_owned()
-                        } else {
-                            actual_commit.to_owned()
-                        }
-                    }),
+                    actual: if actual_commit.is_empty() {
+                        "uninitialized".to_owned()
+                    } else {
+                        actual_commit.to_owned()
+                    },
                     expected_generation: rollback.committed_generation,
                     actual_generation,
+                    history_commit: hist_commit.filter(|c| !c.is_empty()),
                 });
             }
             if actual_generation < rollback.committed_generation || actual_commit != expected_commit
@@ -2057,6 +2067,7 @@ impl BundleRegistry {
                     },
                     expected_generation: rollback.committed_generation,
                     actual_generation,
+                    history_commit: None,
                 });
             }
         } else if actual_generation != rollback.committed_generation {
