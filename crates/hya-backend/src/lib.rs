@@ -5,6 +5,7 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
+pub mod install_layout;
 pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
@@ -203,6 +204,7 @@ fn build_rt(multi: bool) -> Result<tokio::runtime::Runtime> {
 /// Runs the `hya` command line; the binary's `main` only calls this.
 pub fn cli_main() -> Result<()> {
     daemon::take_ready_fd();
+    install_layout::acquire_startup_leases();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
