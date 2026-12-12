@@ -1,14 +1,14 @@
 import catalog from "./operations.json"
 import type { TextareaAction } from "@opentui/core"
 import { answerPrompt, revertReadOnlyStatus, startupInput, type StructureControl, type SwitchableComponent } from "./app/controller"
-import { HttpError, parseApiCommand, type CommandSummary, type HyaClient, type SessionInfo } from "./client"
+import { HttpError, parseApiCommand, type CommandSummary, type HyaClient, type SessionInfo, type UpdateBundlesMode } from "./client"
 import { copyNotice } from "./composer/input"
 import { switchableComponents, loadPreferences, preferencesPath, type TuiPreferences } from "./config/tuiConfig"
 import { extensionManager } from "./extensions/manager"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
 import { activeInheritedBindingRows, bindingScopes, bindingSettings, composerKeyBindings, customKeybindings, findBindingSetting, inheritedBindingRows, isKeyOverridden, keyBindings, parseShortcut, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type BindingSetting, type CommandBindingScope, type ComposerKeyBinding, type CustomKeybindings, type KeyAction } from "./keys"
 import { bubblePane, closePane, defaultPaneLayout, insertPane, isSelectablePane, layoutBreakpoints, movePane, movePaneFocus, openLayoutPane, paneKinds, paneLeaves, parseSwitch, projectsSidebarVisible, resizePane, rotatePaneFocus, setPaneKind, sidebarTooNarrowNotice, sidebarVisible, splitPane, visiblePaneLayout, wrapPane, type LayoutDirection, type PaneDirection, type PaneKind, type PaneLayout, type Rect } from "./state/panes"
-import { type AppStore, type BackendInfo, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerAction, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
+import { type AppStore, type BackendInfo, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerAction, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
 import { autoThemeFor, autoThemeSetting, resolveThemeSetting, setTheme, setThemeSetting, terminalThemeMode, themeSetting, themes, type ThemeDefinition } from "./theme"
 import { defaultModelRef, invalidEffortSuffix, viewKeyHelp } from "./views/views"
 
@@ -30,7 +30,8 @@ export class SecretEntry {
   clear() { this.value = "" }
 }
 
-export type AppActions = { reviewPending(): Promise<void>; refresh(): Promise<void>; refreshMessages(): Promise<void>; openSession(id: string): Promise<boolean>; newSession(agent?: string, model?: string): Promise<void>; newTemporarySession(agent?: string, model?: string): Promise<void>; switchProject(id: string): Promise<boolean>; refreshProjects(): Promise<void>; openProviders(): void; openDiff(): void; openMcp(): void; openBundles(): void; openRules(): void; openAgents(): void; openSkills(filter?: string): void; openProjectOverlay(): void; scheduleRefresh(): void; sessionUsed(id: string): void; cancelTurn(): Promise<void>; quit(mode: "archive" | "background"): void; resume(id?: string): Promise<void>; openPicker(spec: PickerSpec): void; openHelp(): void; projectTrust(args: readonly string[]): Promise<void>; requestPermissionMode(mode: string): Promise<void>; savePreferences(patch: Partial<TuiPreferences>): void; loadPaneLayout(): { layout: PaneLayout; path: string }; structure?: StructureControl; expandChip?(index?: number): boolean; pasteClipboard?(raw: boolean): Promise<boolean>; paneBounds?(): ReadonlyMap<string, Rect>; copyText(text: string): boolean; openEditor(): Promise<void> | void; undo(): Promise<void>; reload(targets: readonly ReloadTarget[]): Promise<ReloadOutcome[]>; sendPrompt?(text: string): Promise<void>; redo(): Promise<void>; fork(): void; reconnect(): Promise<void>; connectRemote(args: readonly string[]): Promise<void>; disconnectRemote(): Promise<void>; deleteSession(id: string): Promise<void> }
+export type ReloadOptions = { force?: boolean; binary?: boolean; full?: boolean }
+export type AppActions = { reviewPending(): Promise<void>; refresh(): Promise<void>; refreshMessages(): Promise<void>; openSession(id: string): Promise<boolean>; newSession(agent?: string, model?: string): Promise<void>; newTemporarySession(agent?: string, model?: string): Promise<void>; switchProject(id: string): Promise<boolean>; refreshProjects(): Promise<void>; openProviders(): void; openDiff(): void; openMcp(): void; openBundles(): void; openRules(): void; openAgents(): void; openSkills(filter?: string): void; openProjectOverlay(): void; scheduleRefresh(): void; sessionUsed(id: string): void; cancelTurn(): Promise<void>; quit(mode: "archive" | "background"): void; resume(id?: string): Promise<void>; openPicker(spec: PickerSpec): void; openHelp(): void; projectTrust(args: readonly string[]): Promise<void>; requestPermissionMode(mode: string): Promise<void>; savePreferences(patch: Partial<TuiPreferences>): void; loadPaneLayout(): { layout: PaneLayout; path: string }; structure?: StructureControl; expandChip?(index?: number): boolean; pasteClipboard?(raw: boolean): Promise<boolean>; paneBounds?(): ReadonlyMap<string, Rect>; copyText(text: string): boolean; openEditor(): Promise<void> | void; undo(): Promise<void>; reload(targets: readonly ReloadTarget[], opts?: ReloadOptions): Promise<ReloadOutcome[]>; sendPrompt?(text: string): Promise<void>; redo(): Promise<void>; fork(): void; reconnect(): Promise<void>; connectRemote(args: readonly string[]): Promise<void>; disconnectRemote(): Promise<void>; deleteSession(id: string): Promise<void> }
 export type CommandContext = { store: AppStore; client: HyaClient; actions: AppActions; registry?: CommandRegistry }
 export type CommandInvocation = { name: string; args: string[]; argumentsText: string; text: string }
 export type ArgumentPosition = { words: string[]; current: string; head: string }
@@ -283,7 +284,7 @@ async function runExtensions({ store, actions }: CommandContext, { args: [c, tar
   store.set("statusText", lines.join("\n")); store.set("view", "status")
 }
 
-const reloadTargetCommands = (): CommandSpec[] => reloadTargets.map((t: ReloadTarget) => cmd(`/reload-${t}`, reloadTargetDescriptions[t], t === "layout" ? async (ctx) => { const l = ctx.registry?.get("/layout"); if (!l) throw new Error("No /layout command"); await l.run(ctx, ctx.registry!.parse("/layout reload")) } : async (ctx) => reportReload(ctx, reloadSummary(await ctx.actions.reload([t])), false)))
+const reloadTargetCommands = (): CommandSpec[] => reloadTargets.map((t: ReloadTarget) => cmd(`/reload-${t}`, reloadTargetDescriptions[t], t === "layout" ? async (ctx) => { const l = ctx.registry?.get("/layout"); if (!l) throw new Error("No /layout command"); await l.run(ctx, ctx.registry!.parse("/layout reload")) } : async (ctx, { args }) => reportReload(ctx, reloadSummary(await ctx.actions.reload([t], { force: args.includes("--force"), binary: args.includes("--binary") })), false)))
 const simpleActions: [string, string, (a: AppActions) => void | Promise<void>][] = [
   ["/help", "Show every key and command in a filterable overlay (also ? on an empty input)", (a) => a.openHelp()], ["/undo", "Revert the last prompt: hide it and every later message, restore the files its tools changed, and put the prompt back in the input", (a) => a.undo()],
   ["/redo", "Undo the pending /undo: bring the messages and file changes back (only until the next prompt)", (a) => a.redo()], ["/fork", "Fork the session into a new one: at the latest message, or before a picked prompt (which goes back into the input)", (a) => a.fork()],
@@ -296,6 +297,125 @@ const simpleActions: [string, string, (a: AppActions) => void | Promise<void>][]
   ["/editor", "Edit the input in $VISUAL / $EDITOR (fallback vi); the text comes back into the input", (a) => a.openEditor()], ["/exit", "Quit the TUI and archive the session (Ctrl+C twice); an unused one is dropped by the daemon. /resume brings an archived one back", (a) => a.quit("archive")],
   ["/quit", "Alias for /exit", (a) => a.quit("archive")],
 ]
+
+export const updateBundlesModes = ["profile", "compat", "all", "none"] as const
+export type ParsedUpdateCommand =
+  | { action: "check"; version?: string; bundlesMode?: UpdateBundlesMode }
+  | { action: "apply"; version?: string; bundlesMode?: UpdateBundlesMode; force?: boolean }
+  | { action: "rollback"; force?: boolean }
+
+export function parseUpdateCommand(args: readonly string[]): ParsedUpdateCommand {
+  const usage = "Usage: /update [check|apply|rollback] [--version <v>] [--bundles=profile|compat|all|none] [--force]"
+  let i = 0
+  let action: "check" | "apply" | "rollback" = "check"
+  const first = args[0]
+  if (first === "check" || first === "apply" || first === "rollback") {
+    action = first
+    i = 1
+  } else if (first && !first.startsWith("-")) {
+    throw new Error(usage)
+  }
+  let version: string | undefined
+  let bundlesMode: UpdateBundlesMode | undefined
+  let force = false
+  for (; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "--force") force = true
+    else if (a === "--no-bundles") bundlesMode = "none"
+    else if (a === "--version") {
+      const v = args[++i]
+      if (!v || v.startsWith("-")) throw new Error(usage)
+      version = v
+    } else if (a.startsWith("--version=")) {
+      const v = a.slice("--version=".length)
+      if (!v) throw new Error(usage)
+      version = v
+    } else if (a === "--bundles") {
+      const m = args[++i]
+      if (!m || !(updateBundlesModes as readonly string[]).includes(m)) throw new Error(usage)
+      bundlesMode = m as UpdateBundlesMode
+    } else if (a.startsWith("--bundles=")) {
+      const m = a.slice("--bundles=".length)
+      if (!(updateBundlesModes as readonly string[]).includes(m)) throw new Error(usage)
+      bundlesMode = m as UpdateBundlesMode
+    } else {
+      throw new Error(usage)
+    }
+  }
+  if (action === "rollback") {
+    if (version !== undefined || bundlesMode !== undefined) throw new Error("Usage: /update rollback [--force]")
+    return { action, ...(force ? { force: true } : {}) }
+  }
+  if (action === "check") {
+    if (force) throw new Error("Usage: /update [check] [--version <v>] [--bundles=profile|compat|all|none]")
+    return { action, ...(version ? { version } : {}), ...(bundlesMode ? { bundlesMode } : {}) }
+  }
+  return { action, ...(version ? { version } : {}), ...(bundlesMode ? { bundlesMode } : {}), ...(force ? { force: true } : {}) }
+}
+
+const completeUpdate: NonNullable<CommandSpec["complete"]> = ({ words, current, head }) => {
+  if (words.length === 1) return matchValues(head, current, ["check", "apply", "rollback", "--version", "--bundles=profile", "--bundles=compat", "--bundles=all", "--bundles=none"])
+  const prev = words[words.length - 2]
+  if (prev === "--bundles") return matchValues(head, current, [...updateBundlesModes])
+  if (prev === "--version") return []
+  if (words[0] === "rollback") return matchValues(head, current, ["--force"])
+  return matchValues(head, current, ["--version", "--bundles=profile", "--bundles=compat", "--bundles=all", "--bundles=none", ...(words[0] === "apply" ? ["--force", "--no-bundles"] : [])])
+}
+
+async function runUpdate({ store, client }: CommandContext, { args }: CommandInvocation) {
+  const parsed = parseUpdateCommand(args)
+  if (parsed.action === "check") {
+    const progressSeq = store.state.updateProgressSeq
+    const res = await client.checkUpdate({ ...(parsed.version ? { version: parsed.version } : {}), ...(parsed.bundlesMode ? { bundlesMode: parsed.bundlesMode } : {}) })
+    if (store.state.updateProgressSeq === progressSeq) {
+      if (!res.inProgress && store.state.updateProgress) {
+        store.set("updateProgressSeq", progressSeq + 1)
+        store.set("updateProgress", undefined)
+      } else if (res.inProgress && !store.state.updateProgress) {
+        store.set("updateProgressSeq", progressSeq + 1)
+        store.set("updateProgress", { phase: "in_progress", ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: "update in progress" })
+      }
+    }
+    const cur = res.currentVersion || store.state.serverVersion || "unknown"
+    const tgt = res.targetVersion || cur
+    const lines = [
+      res.inProgress ? `Update in progress (${cur} → ${tgt})` : res.updateAvailable ? `Update available: hya ${cur} → ${tgt}` : `Up to date: hya ${cur}`,
+      `Zero-downtime hot-reload: ${res.onlineHandoff ? "yes" : `no${res.handoffNote ? ` (${res.handoffNote})` : ""}`}`,
+      res.bundlesUpdateNeeded ? `Coordinated bundle updates: yes${res.bundlesToUpdate?.length ? ` (${res.bundlesToUpdate.join(", ")})` : ""}` : "Coordinated bundle updates: none",
+      ...(res.summary ? [`Summary: ${res.summary}`] : []),
+      ...(res.releaseUrl ? [`Release: ${res.releaseUrl}`] : []),
+      ...(res.rollbackAvailable ? [`Rollback available: ${res.previousVersion || "previous"} (/update rollback)`] : []),
+      ...(res.updateAvailable && !res.inProgress ? ["Run /update apply to install"] : []),
+    ]
+    store.set("status", lines.join("\n"))
+    return
+  }
+  if (parsed.action === "apply") {
+    const progressSeq = store.state.updateProgressSeq
+    const res = await client.applyUpdate({ ...(parsed.version ? { version: parsed.version } : {}), ...(parsed.bundlesMode ? { bundlesMode: parsed.bundlesMode } : {}), ...(parsed.force ? { force: true } : {}) })
+    if (res.started) {
+      if (store.state.updateProgressSeq === progressSeq) {
+        store.set("updateProgressSeq", progressSeq + 1)
+        store.set("updateProgress", { phase: "starting", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting update" })
+        store.set("status", res.message || `Update started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
+      }
+    } else {
+      store.set("status", res.message || `No update started${res.targetVersion ? ` (${res.targetVersion})` : ""}`)
+    }
+    return
+  }
+  const progressSeq = store.state.updateProgressSeq
+  const res = await client.rollbackUpdate({ ...(parsed.force ? { force: true } : {}) })
+  if (res.started) {
+    if (store.state.updateProgressSeq === progressSeq) {
+      store.set("updateProgressSeq", progressSeq + 1)
+      store.set("updateProgress", { phase: "rolling_back", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting rollback" })
+      store.set("status", res.message || `Rollback started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
+    }
+  } else {
+    store.set("status", res.message || "Rollback not available")
+  }
+}
 
 const compactSession = async ({ store, client, actions }: CommandContext) => {
   const s = store.state.selected
@@ -319,7 +439,23 @@ export const nativeCommandSpecs = (): CommandSpec[] => [
   cmd("/set", "Change the TUI structure for this session (not saved): a preset, or a component on or off", ({ store, actions }, { args }) => { const s = needStruct(actions), [t, v] = args, u = `Usage: /set preset <name> | /set <${switchableComponents.join("|")}> on|off`; if (args.length !== 2 || !t || !v) throw new Error(u); if (t === "preset") { s.setPreset(v); store.set("status", `Preset ${v} for this session · tui.toml unchanged`); return }; if (!(switchableComponents as readonly string[]).includes(t)) throw new Error(u); const on = parseSwitch(v, false, u); s.setEnabled(t as SwitchableComponent, on); store.set("status", `${t} ${on ? "on" : "off"} for this session · tui.toml unchanged`) }, "preset <name> | <component> on|off", ({ words, current, head }, c) => words.length === 1 ? matchValues(head, current, ["preset", ...switchableComponents]) : words.length === 2 && words[0] === "preset" ? matchValues(head, current, c.presets ?? []) : words.length === 2 && (switchableComponents as readonly string[]).includes(words[0]!) ? matchValues(head, current, sw) : []),
   cmd("/paste", "Paste the system clipboard (an image first, else text), raw text, or expand a paste or file chip into text", async ({ store, actions }, { args }) => { if (args.length === 0 || (args[0] === "raw" && args.length === 1)) { if (!actions.pasteClipboard || !(await actions.pasteClipboard(args[0] === "raw"))) throw new Error("No message input to paste into"); return }; if (args[0] !== "expand" || args.length > 2 || (args[1] !== undefined && !/^[1-9]\d*$/.test(args[1]))) throw new Error("Usage: /paste [raw] | /paste expand [n]"); const idx = args[1] === undefined ? undefined : Number(args[1]); if (!actions.expandChip?.(idx)) throw new Error(idx === undefined ? "No paste or file chip in the input" : `No paste or file chip ${idx} in the input`); store.set("status", "Expanded the chip into text") }, "[raw] | expand [n]", w1(() => ["raw", "expand"])),
   cmd("/resources", "List the loaded context files, skills, commands, MCP servers, bundles, and TUI extensions, grouped by source", ({ store, registry }) => { const ls = startupLines({ ...startupInput(store.state, registry?.names() ?? []), notices: [] }, { resources: "full", quiet: false, sections: store.state.structure.startup.sections }, Math.max(20, store.state.columns - 4)); store.followTranscript(); store.addTranscriptNotice(ls.length ? ls.map((l) => l.text).join("\n") : "Nothing loaded yet") }),
-  cmd("/reload", "Reload tui.toml, keybindings, theme, bundles, TUI extensions, MCP, commands, skills, and the session's AGENTS.md context", async (ctx, inv) => { if (inv.args.length) { const t = reloadTargets.find((n) => n === inv.args[0]); if (!t || inv.args.length > 1) throw new Error(`Usage: /reload [${reloadTargets.join("|")}]`); await reloadTargetCommands().find((c) => c.name === `/reload-${t}`)!.run(ctx, inv); return }; reportReload(ctx, reloadSummary(await ctx.actions.reload(reloadAllTargets)), true) }, "[target]", w1(() => [...reloadTargets])),
+  cmd("/reload", "Reload tui.toml, keybindings, theme, bundles, TUI extensions, MCP, commands, skills, session generation, and updated TUI/server", async (ctx, inv) => {
+    let force = false, binary = false, target: ReloadTarget | undefined
+    for (const a of inv.args) {
+      if (a === "--force") { force = true; continue }
+      if (a === "--binary") { binary = true; continue }
+      const hit = reloadTargets.find((n) => n === a)
+      if (!hit || target) throw new Error(`Usage: /reload [--force] [${reloadTargets.join("|")}] [--binary]`)
+      target = hit
+    }
+    if (target) {
+      if (target === "layout") { const l = ctx.registry?.get("/layout"); if (!l) throw new Error("No /layout command"); await l.run(ctx, ctx.registry!.parse("/layout reload")); return }
+      reportReload(ctx, reloadSummary(await ctx.actions.reload([target], { force, binary })), false)
+      return
+    }
+    reportReload(ctx, reloadSummary(await ctx.actions.reload(reloadAllTargets, { force, binary, full: true })), true)
+  }, "[--force] [target]", ({ words, current, head }) => words.length === 1 ? matchValues(head, current, ["--force", ...reloadTargets]) : words.length === 2 && words[0] === "--force" ? matchValues(head, current, [...reloadTargets]) : words.length === 2 && words[0] === "server" ? matchValues(head, current, ["--binary"]) : []),
+  cmd("/update", "Check for, apply, or roll back a prebuilt hya release with zero-downtime hot-reload", runUpdate, "[check|apply|rollback] [--version <v>] [--bundles=profile|compat|all|none] [--force]", completeUpdate),
   cmd("/layout", "Edit workspace panes: split, insert, move, bubble, wrap, remove, assign, focus, resize, close, reload, reset, tree, or show", runLayout, "[split|insert|move|bubble|wrap|remove|assign|focus|resize|close|reload|reset|tree|show]", completeLayout),
   cmd("/extensions", "Bundle TUI extensions: list, enable, disable, reload, trust (JIT), or set the sandbox policy", runExtensions, "[enable|disable|reload|trust|untrust <bundle id>|sandbox <required|best-effort|disabled>]", ({ words, current, head }) => words.length === 1 ? matchValues(head, current, ["enable", "disable", "reload", "trust", "untrust", "sandbox"]) : words.length === 2 ? matchValues(head, current, words[0] === "sandbox" ? [...sandboxPolicies] : extensionManager.list().map((e) => e.id)) : []),
   cmd("/sessions", "Pick a session (open, rename with F2, or delete with Ctrl+D)", async (ctx) => { ctx.store.set("view", "chat"); await ctx.actions.refresh(); await openSessionsPicker(ctx) }),
@@ -341,7 +477,17 @@ export const nativeCommandSpecs = (): CommandSpec[] => [
     const text = () => {
       const s = store.state.selected, web = store.state.web, instructions = s?.instructions, roots = s?.additionalRoots, cost = sessionCostText(s?.totalCost)
       const firstLine = instructions && truncate(stripTerminalControls(instructions.split(/[\r\n\u2028\u2029]/, 1)[0]!).trim(), 100)
-      return [`Server      ${store.state.serverLabel ? `${store.state.serverLabel} · via ${client.baseUrl}` : client.baseUrl}`, `Version     ${store.state.serverVersion || "unknown"}`, `Directory   ${client.directory}`, `Session     ${s ? (s.title || s.id) : "none"}`, ...(s ? [`Roots       ${roots?.[0] ?? "none"}`, ...(roots?.slice(1).map((root) => `            ${root}`) ?? [])] : []), ...(s?.forkedFrom ? [`Forked      ${forkSourceText(s.forkedFrom, store.state.sessions)!.replace(/^forked /, "")}`] : []), `Agent       ${s?.agent ?? "none"}`, `Model       ${s ? (modelReference(s) || "default") : "none"}`, `Thinking    ${s ? thinkingEffortLabel(s) : "default"}`, ...(cost ? [`Cost        ${cost} USD`] : []), ...(instructions ? [`Instructions  ${new TextEncoder().encode(instructions).length} bytes · ${firstLine || "(blank first line)"}`] : []), `Mode        ${canonicalMode(effectiveMode(store.state))}`, `Backend     ${backendText(store.state.backend, store.state.serverPid)}`, ...(web ? [`WebUI       ${web.url ? web.url.replace(/\/$/, "") : `unavailable: ${web.error ?? ""} · hya --port <N>`}`] : [])].join("\n")
+      const genParts: string[] = []
+      if (s?.runtimeGeneration) genParts.push(`session gen ${s.runtimeGeneration}`)
+      const latestGen = s?.latestGeneration || store.state.serverGeneration
+      if (latestGen && latestGen !== s?.runtimeGeneration) genParts.push(`latest ${latestGen}`)
+      else if (!s?.runtimeGeneration && latestGen) genParts.push(`gen ${latestGen}`)
+      if (s?.reloadPending || s?.bundlesOutdated) genParts.push("reload pending")
+      const inst = store.state.serverInstanceId || s?.pinnedServerInstance
+      const pendingUpd = store.state.pendingServerUpdate
+      const instLine = inst ? `${inst}${store.state.serverDraining || pendingUpd?.currentProcessDraining ? ` [draining${pendingUpd?.version ? ` → ${pendingUpd.version}` : ""}]` : pendingUpd?.version ? ` [update ready: ${pendingUpd.version}]` : ""}` : ""
+      const updLine = store.state.updateProgress && !store.state.updateProgress.done ? formatUpdateProgress(store.state.updateProgress) : ""
+      return [`Server      ${store.state.serverLabel ? `${store.state.serverLabel} · via ${client.baseUrl}` : client.baseUrl}`, `Version     ${store.state.serverVersion || "unknown"}`, ...(genParts.length ? [`Generation  ${genParts.join(" · ")}`] : []), ...(instLine ? [`Instance    ${instLine}`] : []), ...(updLine ? [`Update      ${updLine}`] : []), `Directory   ${client.directory}`, `Session     ${s ? (s.title || s.id) : "none"}`, ...(s ? [`Roots       ${roots?.[0] ?? "none"}`, ...(roots?.slice(1).map((root) => `            ${root}`) ?? [])] : []), ...(s?.forkedFrom ? [`Forked      ${forkSourceText(s.forkedFrom, store.state.sessions)!.replace(/^forked /, "")}`] : []), `Agent       ${s?.agent ?? "none"}`, `Model       ${s ? (modelReference(s) || "default") : "none"}`, `Thinking    ${s ? thinkingEffortLabel(s) : "default"}`, ...(cost ? [`Cost        ${cost} USD`] : []), ...(instructions ? [`Instructions  ${new TextEncoder().encode(instructions).length} bytes · ${firstLine || "(blank first line)"}`] : []), `Mode        ${canonicalMode(effectiveMode(store.state))}`, `Backend     ${backendText(store.state.backend, store.state.serverPid)}`, ...(web ? [`WebUI       ${web.url ? web.url.replace(/\/$/, "") : `unavailable: ${web.error ?? ""} · hya --port <N>`}`] : [])].join("\n")
     }
     const shown = text(), id = store.state.selected?.id
     store.set("statusText", shown); store.set("view", "status")

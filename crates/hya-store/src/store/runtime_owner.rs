@@ -105,6 +105,36 @@ impl RuntimeOwnerState {
             None => Ok(()),
         }
     }
+
+    pub(super) fn release_lock_for_handoff(&self, owner: OwnerRunId) -> Result<bool, StoreError> {
+        let mut claim = self
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match claim.as_mut() {
+            Some(existing) if existing.owner == owner => Ok(existing._lock_file.take().is_some()),
+            _ => Err(StoreError::RuntimeOwnerClaimRequired),
+        }
+    }
+
+    pub(super) fn reacquire_lock_after_handoff_abort(
+        &self,
+        owner: OwnerRunId,
+    ) -> Result<(), StoreError> {
+        let mut claim = self
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = claim.as_mut().filter(|c| c.owner == owner) else {
+            return Err(StoreError::RuntimeOwnerClaimRequired);
+        };
+        if existing._lock_file.is_none()
+            && let Some(paths) = self.paths.as_ref()
+        {
+            existing._lock_file = Some(acquire_runtime_owner_lock_with(paths, true)?);
+        }
+        Ok(())
+    }
 }
 
 /// Canonical database identity and its adjacent ownership/discovery files.
@@ -122,6 +152,8 @@ pub struct DatabasePaths {
     pub stop: PathBuf,
     /// Persistent relay identity.
     pub relay_identity: PathBuf,
+    /// Private Unix control socket for live Tier 2 upgrade handoff.
+    pub control_socket: PathBuf,
 }
 
 /// Resolve a plain database filename and all sidecars using one identity.
@@ -161,8 +193,46 @@ pub fn database_paths(db: &str) -> std::io::Result<Option<DatabasePaths>> {
         log: with(".server.log"),
         stop: with(".server.stop"),
         relay_identity: with(".relay-identity.json"),
+        control_socket: control_socket_path(&database, with(".server.ctl.sock")),
         database,
     }))
+}
+
+/// Choose a Unix control-socket path guaranteed to fit well below POSIX `SUN_LEN`
+/// (104 bytes on macOS, 108 bytes on Linux), including our temporary `.pid.tmp` suffix.
+fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+
+    const MAX_BASE_BYTES: usize = 84;
+    if beside_db.as_os_str().len() <= MAX_BASE_BYTES {
+        return beside_db;
+    }
+    #[cfg(unix)]
+    let uid = {
+        // SAFETY: geteuid has no side effects and never fails.
+        unsafe { libc::geteuid() }
+    };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+
+    let runtime_root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.as_os_str().len() <= 40)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        hasher.update(database.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        hasher.update(database.to_string_lossy().as_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    runtime_root
+        .join(format!("hya-ctl-{uid}"))
+        .join(format!("{}.sock", &digest[..16]))
 }
 
 fn resolve_database_path(path: &Path, links_left: &mut usize) -> std::io::Result<PathBuf> {
@@ -213,6 +283,13 @@ pub(super) fn runtime_owner_lock_error(path: Option<&Path>, source: std::io::Err
 pub(super) fn acquire_runtime_owner_lock(
     paths: &DatabasePaths,
 ) -> Result<RuntimeOwnerLock, StoreError> {
+    acquire_runtime_owner_lock_with(paths, false)
+}
+
+pub(super) fn acquire_runtime_owner_lock_with(
+    paths: &DatabasePaths,
+    preserve_discovery: bool,
+) -> Result<RuntimeOwnerLock, StoreError> {
     let path = &paths.lock;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -252,11 +329,16 @@ pub(super) fn acquire_runtime_owner_lock(
                     .map_err(|source| runtime_owner_lock_error(Some(path), source))?;
                 // Clear notices before publishing the PID: requests addressed to
                 // this owner after publication must survive the rest of startup.
-                for stale in [&paths.stop, &paths.discovery] {
-                    match fs::remove_file(stale) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(runtime_owner_lock_error(Some(stale), error)),
+                // During a live Tier 2 handoff, keep `discovery` intact until the
+                // successor atomically swaps it over so concurrent probes never
+                // observe a gap.
+                if !preserve_discovery {
+                    for stale in [&paths.stop, &paths.discovery] {
+                        match fs::remove_file(stale) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(runtime_owner_lock_error(Some(stale), error)),
+                        }
                     }
                 }
                 writeln!(&lock.0, "{}", std::process::id())

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::{AgentSpec, SessionEngine};
 use crate::core_kernel::CoreError;
@@ -278,14 +279,32 @@ impl SessionEngine {
             None => id,
         };
         self.turn_gate.bundle_sessions.register(id, root);
+        let gen_ = if is_root {
+            let g = self.current_generation();
+            self.turn_gate
+                .bundle_sessions
+                .pin_generation(id, Arc::clone(&g));
+            g
+        } else {
+            self.turn_gate
+                .bundle_sessions
+                .pinned_generation(root)
+                .unwrap_or_else(|| {
+                    let cur = self.current_generation();
+                    self.turn_gate
+                        .bundle_sessions
+                        .pin_generation(root, Arc::clone(&cur));
+                    cur
+                })
+        };
+        self.store.pin_session_reducers(id, gen_.reducers());
         if is_root {
             match self.bind_session_runtime(id, &workdir).await {
                 Ok(binding) => {
-                    self.turn_gate.bundle_sessions.select(
+                    self.turn_gate.bundle_sessions.commit_selection(
                         id,
-                        false,
-                        self.bundle_session_idle,
-                        || binding.bundle_selection(true),
+                        Arc::clone(&gen_),
+                        binding.bundle_selection(false),
                     );
                     self.capture_session_bundle_hooks(id, &binding, &stable_agent_id)
                         .await;

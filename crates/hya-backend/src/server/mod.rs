@@ -21,12 +21,16 @@ use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
 
 pub(crate) use hya_api::v2::RulePermission;
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
-pub use runtime::{
-    AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, Server, ShutdownReason,
-    StreamShutdown, build,
+pub(crate) use runtime::{
+    ActiveServerConns, RuntimeTaskOwner, ServeOutcome, ServerState, compute_tui_build_id,
+    display_text,
 };
-pub(crate) use runtime::{RuntimeTaskOwner, ServerState, display_text};
+pub use runtime::{
+    AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, Server, ServerReloadControl,
+    ShutdownReason, StreamShutdown, build,
+};
 pub use support::commands_from_bundles;
+pub(crate) use v2::catalog_scope;
 pub(crate) use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };

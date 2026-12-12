@@ -63,6 +63,10 @@ routes! {
     "/hya.v2.Process/UpdateConfig" PATCH "/v2/config" UpdateConfigRequest GetConfigResponse;
     "/hya.v2.Process/GetBootstrap" GET "/v2/bootstrap" GetBootstrapRequest Bootstrap;
     "/hya.v2.Process/HydrateTui" POST "/v2/tui-hydrate" HydrateTuiRequest HydrateTuiResponse;
+    "/hya.v2.Process/ReloadServer" POST "/v2/server:reload" ReloadServerRequest ReloadServerResponse;
+    "/hya.v2.Process/CheckUpdate" GET "/v2/system/update/check" CheckUpdateRequest CheckUpdateResponse;
+    "/hya.v2.Process/ApplyUpdate" POST "/v2/system/update:apply" ApplyUpdateRequest ApplyUpdateResponse;
+    "/hya.v2.Process/RollbackUpdate" POST "/v2/system/update:rollback" RollbackUpdateRequest RollbackUpdateResponse;
     "/hya.v2.Project/ListProjects" GET "/v2/projects" ListProjectsRequest ListProjectsResponse;
     "/hya.v2.Project/GetCurrentProject" GET "/v2/projects/current" GetCurrentProjectRequest ProjectInfo;
     "/hya.v2.Project/ResolveProject" GET "/v2/projects/resolve" ResolveProjectRequest ResolveProjectResponse;
@@ -98,6 +102,7 @@ routes! {
     "/hya.v2.Session/CompactSession" POST "/v2/sessions/{session}/compact" CompactSessionRequest CompactSessionResponse;
     "/hya.v2.Session/RefreshSessionContext" POST "/v2/sessions/{session}/refresh-context" RefreshSessionContextRequest RefreshSessionContextResponse;
     "/hya.v2.Session/RevertSession" POST "/v2/sessions/{session}/revert" RevertSessionRequest RevertSessionResponse;
+    "/hya.v2.Session/ReloadSession" POST "/v2/sessions/{session}/reload" ReloadSessionRequest ReloadSessionResponse;
     "/hya.v2.Settings/GetSettings" GET "/v2/settings" GetSettingsRequest SettingsState;
     "/hya.v2.Settings/UpdateSettings" PATCH "/v2/settings" UpdateSettingsRequest SettingsState;
     "/hya.v2.Turn/CreateTurn" POST "/v2/sessions/{session}/turns" CreateTurnRequest CreateTurnResponse;

@@ -268,6 +268,11 @@ impl Client {
         list_events_request(r: &pb::ListEventsRequest) -> pb::ListEventsResponse : GET format!("/v2/sessions/{}/events", enc(&r.session)), q = jq([(r.since_seq != 0).then(|| format!("sinceSeq={}", r.since_seq)), (r.limit != 0).then(|| format!("limit={}", r.limit)), r.include_raw.then(|| "includeRaw=true".into())]);
         list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.filter(|k| *k != pb::InteractionType::Unspecified).map(|k| format!("type={}", k.as_str_name())) => pb::ListInteractionsResponse, field.interactions;
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
+        reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
+        reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
+        check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);
+        apply_update(r: &pb::ApplyUpdateRequest) -> pb::ApplyUpdateResponse : POST "/v2/system/update:apply", b = r;
+        rollback_update(r: &pb::RollbackUpdateRequest) -> pb::RollbackUpdateResponse : POST "/v2/system/update:rollback", b = r;
     }
 }
 
@@ -432,5 +437,10 @@ impl Sdk {
         get_provider_login(id: &str, after: u64, wait_ms: u64) -> pb::ProviderLogin : GET format!("/v2/auth/logins/{}", enc(id)), q = Some(format!("after={after}&waitMs={wait_ms}"));
         answer_provider_login(id: &str, values: std::collections::HashMap<String, String>) -> pb::ProviderLogin : POST format!("/v2/auth/logins/{}/answer", enc(id)), b = &pb::AnswerProviderLoginRequest { login_id: id.into(), values };
         cancel_provider_login(id: &str) -> pb::ProviderLogin : POST format!("/v2/auth/logins/{}/cancel", enc(id)), b = &pb::CancelProviderLoginRequest { login_id: id.into() };
+        reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
+        reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
+        check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);
+        apply_update(r: &pb::ApplyUpdateRequest) -> pb::ApplyUpdateResponse : POST "/v2/system/update:apply", b = r;
+        rollback_update(r: &pb::RollbackUpdateRequest) -> pb::RollbackUpdateResponse : POST "/v2/system/update:rollback", b = r;
     }
 }

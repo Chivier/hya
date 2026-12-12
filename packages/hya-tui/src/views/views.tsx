@@ -10,7 +10,7 @@ import { extensionManager, type ExtensionInfo } from "../extensions/manager"
 import type { KeyLike } from "../keys"
 import { loadPreferences, preferencesPath, type TuiPreferences } from "../config/tuiConfig"
 import { keyboardOwner, wrapLineCount } from "../state/panes"
-import { type AppStore, diffLines, pageStep, type Tone, type ToolLine, effortRows, isKnownEffort, modelReference, modelRows, pickerWindow, relativeTime, skillGroup, truncate, type PickerSpec } from "../state/store"
+import { type AppStore, diffLines, pageStep, type Tone, type ToolLine, effortRows, hasBusyDescendant, isKnownEffort, modelReference, modelRows, pickerWindow, relativeTime, skillGroup, truncate, turnActive, type PickerSpec } from "../state/store"
 import { colors, diffColors } from "../theme"
 
 export type ViewKind = "providers" | "mcp" | "skills" | "bundles" | "agents" | "rules" | "diff"
@@ -163,12 +163,12 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       if (k.name === "backspace") r.set({ ...v, auth: { ...v.auth, code: v.auth.code.slice(0, -1) } }); else if (isPrintable(k)) r.set({ ...v, auth: { ...v.auth, code: v.auth.code + k.sequence } })
       return
     }
-    const runBundle = (label: string, done: string, fn: (s: AbortSignal) => Promise<void>) => { r.patch((c) => ({ ...c, popup: undefined })); act(label, async (s) => { await fn(s); await refreshExtensions(); await reload("bundles") }, () => r.notify({ tone: "ok", text: done }), { cancelText: `${label} cancelled` }) }
+    const runBundle = (label: string, done: string, fn: (s: AbortSignal) => Promise<void>, opts: { rebind?: boolean } = {}) => { r.patch((c) => ({ ...c, popup: undefined })); act(label, async (s) => { await fn(s); const sid = store.state.selected?.id; if (opts.rebind && sid && !turnActive(store.state) && !hasBusyDescendant(store.state)) await client.refreshBundles(s, sid).catch(() => undefined); await refreshExtensions(); await reload("bundles") }, () => r.notify({ tone: "ok", text: done }), { cancelText: `${label} cancelled` }) }
     if (v.popup) {
       const p = v.popup; if (k.name === "escape") { r.set({ ...v, popup: undefined }); return }
-      if (p.kind === "uninstall") { if (isEnter(k)) runBundle(`Uninstalling ${p.bundleId}`, `Uninstalled ${p.bundleId}`, (s) => client.uninstallBundle(p.bundleId, p.project, s)); return }
-      if (p.step === "path") { if (isEnter(k)) { const path = p.path.trim(); if (!path) r.set({ ...v, popup: { ...p, error: "Type the path of a .hyabundle package" } }); else if (!v.projectTarget) { const abs = isAbsolute(path) ? path : resolve(directory, path); runBundle("Installing", `Installed ${abs}`, (s) => client.installBundle(abs, false, s)) } else r.set({ ...v, popup: { kind: "install", step: "target", path, project: false } }) } else if (k.name === "backspace") r.set({ ...v, popup: { ...p, path: p.path.slice(0, -1) } }); else if (isPrintable(k)) r.set({ ...v, popup: { ...p, path: p.path + k.sequence } }); return }
-      if (isEnter(k)) { const abs = isAbsolute(p.path) ? p.path : resolve(directory, p.path); runBundle("Installing", `Installed ${abs}${p.project ? " into the project" : ""}`, (s) => client.installBundle(abs, p.project, s)) }
+      if (p.kind === "uninstall") { if (isEnter(k)) runBundle(`Uninstalling ${p.bundleId}`, `Uninstalled ${p.bundleId}`, (s) => client.uninstallBundle(p.bundleId, p.project, s), { rebind: true }); return }
+      if (p.step === "path") { if (isEnter(k)) { const path = p.path.trim(); if (!path) r.set({ ...v, popup: { ...p, error: "Type the path of a .hyabundle package" } }); else if (!v.projectTarget) { const abs = isAbsolute(path) ? path : resolve(directory, path); runBundle("Installing", `Installed ${abs}`, (s) => client.installBundle(abs, false, s), { rebind: true }) } else r.set({ ...v, popup: { kind: "install", step: "target", path, project: false } }) } else if (k.name === "backspace") r.set({ ...v, popup: { ...p, path: p.path.slice(0, -1) } }); else if (isPrintable(k)) r.set({ ...v, popup: { ...p, path: p.path + k.sequence } }); return }
+      if (isEnter(k)) { const abs = isAbsolute(p.path) ? p.path : resolve(directory, p.path); runBundle("Installing", `Installed ${abs}${p.project ? " into the project" : ""}`, (s) => client.installBundle(abs, p.project, s), { rebind: true }) }
       else if (k.sequence === "u" || k.sequence === "p") r.set({ ...v, popup: { ...p, project: k.sequence === "p" } })
       else if (["tab", "up", "down"].includes(k.name)) r.set({ ...v, popup: { ...p, project: !p.project } })
       return
@@ -224,11 +224,11 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       if (ch === "u") { close(); fillInput(`/skill:${v.selected} `); store.set("status", `/skill:${v.selected} · type the request, Enter sends`) }
       else if (ch === "y") { const sk = store.state.skills.find((x) => x.name === v.selected); if (!sk?.location || sk.location.startsWith("<")) info("Built-in skill has no file"); else r.notify(copyText(sk.location) ? { tone: "ok", text: `Copied ${sk.location}${store.state.serverLabel ? " (a path on the remote backend)" : ""}` } : { tone: "error", text: `This terminal does not accept OSC 52 copies · ${sk.location}` }) }
     } else if (v.kind === "bundles") {
-      if (ch === "r") { runBundle("Refreshing", "Bundles refreshed", (s) => client.refreshBundles(s)); return }
+      if (ch === "r") { runBundle("Refreshing", "Bundles refreshed", (s) => client.refreshBundles(s, store.state.selected?.id)); return }
       if (ch === "i") { r.set({ ...v, notice: undefined, popup: { kind: "install", step: "path", path: "" } }); return }
       if (!"xet".includes(ch) || ch.length !== 1) return; const row = bRows().find((x) => x.key === v.selected); if (!row) { info("No bundle selected"); return }; const b = row.bundle
       if (ch === "x") { if (!b.removable) info(`${b.id} ships with hya and cannot be uninstalled; e disables it`); else r.set({ ...v, notice: undefined, popup: { kind: "uninstall", key: row.key, bundleId: b.id, project: b.scope === "project" } }) }
-      else if (ch === "e") { const en = b.enabled !== true; runBundle(`${en ? "Enabling" : "Disabling"} ${b.id}`, `${b.id} ${en ? "enabled" : "disabled"}`, async (s) => { await client.setBundleEnabled(b.id, en, s); if (b.components?.tui) savePreferences({ extensionEnabled: { ...(loadPreferences(preferencesPath(process.env)).preferences.extensionEnabled ?? {}), [extensionManager.enabledKey(b.id)]: en } }) }) }
+      else if (ch === "e") { const en = b.enabled !== true; runBundle(`${en ? "Enabling" : "Disabling"} ${b.id}`, `${b.id} ${en ? "enabled" : "disabled"}`, async (s) => { await client.setBundleEnabled(b.id, en, s); if (b.components?.tui) savePreferences({ extensionEnabled: { ...(loadPreferences(preferencesPath(process.env)).preferences.extensionEnabled ?? {}), [extensionManager.enabledKey(b.id)]: en } }) }, { rebind: true }) }
       // Trust follows the loaded extension catalog by bundle ID; `b` is display-only listing metadata.
       else { const ext = extensionManager.list().find((e) => e.id === b.id); if (!ext) info(`${b.id} has no loaded TUI extension to trust`); else { const tr = !ext.jit; runBundle(`${tr ? "Trusting" : "Untrusting"} ${b.id}`, tr ? `${b.id} trusted: its TUI extension runs on the JIT (no VM memory cap)` : `${b.id} untrusted: its TUI extension runs in the VM`, () => setExtensionTrust(b.id, tr, savePreferences)) } }
     } else if (v.kind === "agents") {

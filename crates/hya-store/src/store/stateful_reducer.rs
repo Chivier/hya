@@ -2,6 +2,7 @@
 //! generation to the host; copying a fold shares the lease on its base.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
@@ -46,6 +47,11 @@ pub trait StatefulReducer: Send + Sync {
     fn bundle_id(&self) -> &str;
     /// Version of the snapshot schema and fold semantics.
     fn schema_version(&self) -> u32;
+    /// Optional implementation digest (e.g. bundle prepared digest) so
+    /// upgrades that keep the same `schema_version` never reuse stale snapshots.
+    fn digest(&self) -> Option<&str> {
+        None
+    }
     /// Other bundles whose extension events this reducer observes.
     fn observed_bundles(&self) -> &[String];
     /// Create an empty, independently owned generation.
@@ -106,15 +112,77 @@ pub trait StatefulReducer: Send + Sync {
     }
 }
 
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Immutable, shareable set of bundle-owned stateful reducers belonging to one
+/// runtime generation.
+#[derive(Clone, Default)]
+pub struct ReducerRegistry {
+    pub(crate) inner: Arc<Registry>,
+}
+
+impl ReducerRegistry {
+    /// Empty reducer registry (no bundle reducers).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Build a validated reducer registry from bundle reducers.
+    pub fn new(reducers: Vec<Arc<dyn StatefulReducer>>) -> Result<Self, StoreError> {
+        Ok(Self {
+            inner: Arc::new(Registry::new(reducers)?),
+        })
+    }
+
+    pub(crate) fn from_arc(inner: Arc<Registry>) -> Self {
+        Self { inner }
+    }
+
+    /// Monotonic identity of this reducer set (`0` for the empty default).
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.inner.id()
+    }
+
+    /// Whether this registry has no bundle reducers.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Whether `bundle` has a stateful reducer registered in this generation.
+    #[must_use]
+    pub fn owns(&self, bundle: &str) -> bool {
+        self.inner.owns(bundle)
+    }
+
+    /// Canonical snapshot signature covering every reducer in this registry.
+    #[must_use]
+    pub fn signature(&self) -> String {
+        self.inner.signature()
+    }
+
+    /// Whether two handles point to the same underlying registry instance.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Registry {
+    id: u64,
     by_owner: BTreeMap<String, Arc<dyn StatefulReducer>>,
     routes: BTreeMap<String, Vec<Arc<dyn StatefulReducer>>>,
 }
 
 impl Registry {
     pub(crate) fn new(reducers: Vec<Arc<dyn StatefulReducer>>) -> Result<Self, StoreError> {
-        let mut registry = Self::default();
+        let mut registry = Self {
+            id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            ..Self::default()
+        };
         for reducer in reducers {
             let owner = reducer.bundle_id();
             if owner.is_empty() || registry.by_owner.contains_key(owner) {
@@ -143,6 +211,10 @@ impl Registry {
         Ok(registry)
     }
 
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn owns(&self, bundle: &str) -> bool {
         self.by_owner.contains_key(bundle)
     }
@@ -157,11 +229,22 @@ impl Registry {
             use std::fmt::Write;
             for (bundle, reducer) in &self.by_owner {
                 let observed: BTreeSet<_> = reducer.observed_bundles().iter().collect();
-                let _ = write!(
-                    signature,
-                    "\nv3:{bundle:?}@{}:{observed:?}",
-                    reducer.schema_version()
-                );
+                match reducer.digest() {
+                    Some(digest) => {
+                        let _ = write!(
+                            signature,
+                            "\nv3:{bundle:?}@{}#{digest}:{observed:?}",
+                            reducer.schema_version()
+                        );
+                    }
+                    None => {
+                        let _ = write!(
+                            signature,
+                            "\nv3:{bundle:?}@{}:{observed:?}",
+                            reducer.schema_version()
+                        );
+                    }
+                }
             }
         }
         signature

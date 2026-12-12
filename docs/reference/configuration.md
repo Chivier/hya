@@ -6,6 +6,10 @@ Authoritative reference for Hya's TOML configuration files, profile inheritance,
 
 ## File overview & precedence
 
+### Live server reload
+
+The daemon watches `config.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
+
 ### Configuration files
 
 All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/hya` / `$HYA_HOME/config`; see [Troubleshooting, Paths & Environment](troubleshooting.md)).
@@ -58,8 +62,7 @@ reasoning = "medium"
 | `models_file` | `string` | Sibling `models.toml` | Path override for model and provider declarations (`$HYA_MODELS_CONFIG` wins). |
 | `permissions_file` | `string` | Sibling `permissions.toml` | Path override for permission rules and Project trust (`$HYA_PERMISSIONS_CONFIG` wins). |
 | `permission_preset` | `string` | — | Active `[presets.<name>]` entry from `permissions.toml`. |
-| `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). |
-| `categories` | `map<name, string \| string[]>` | `{}` | Compatibility model category map (`roles` takes precedence on matching names). |
+| `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). Use `roles`; top-level `categories` is not accepted. |
 | `agents` | `map<id, {model?, reasoning?}>` | `{}` | Per-agent model and reasoning effort pins. |
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
@@ -313,7 +316,7 @@ webfetch = { enabled = false }
 ### Project `.hya/config.toml` & `.hya/config.local.toml`
 
 Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project):
-- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `categories`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
 - **Safety restrictions:**
   - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
   - Neither file can select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`. A bypass preset set in your own base config still applies when a Project file selects a profile without a preset.

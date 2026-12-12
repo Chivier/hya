@@ -551,6 +551,10 @@ process disposal/upgrade, and the one-round-trip bootstrap snapshot.
 | `UpdateConfig` | `PATCH /v2/config` | `hya.v2.Process.UpdateConfig` | `UpdateConfigRequest` | `GetConfigResponse` |
 | `GetBootstrap` | `GET /v2/bootstrap` | `hya.v2.Process.GetBootstrap` | `GetBootstrapRequest` | `Bootstrap` |
 | `HydrateTui` | `POST /v2/tui-hydrate` | `hya.v2.Process.HydrateTui` | `HydrateTuiRequest` | `HydrateTuiResponse` |
+| `ReloadServer` | `POST /v2/server:reload` | `hya.v2.Process.ReloadServer` | `ReloadServerRequest` | `ReloadServerResponse` |
+| `CheckUpdate` | `GET /v2/system/update/check` | `hya.v2.Process.CheckUpdate` | `CheckUpdateRequest` | `CheckUpdateResponse` |
+| `ApplyUpdate` | `POST /v2/system/update:apply` | `hya.v2.Process.ApplyUpdate` | `ApplyUpdateRequest` | `ApplyUpdateResponse` |
+| `RollbackUpdate` | `POST /v2/system/update:rollback` | `hya.v2.Process.RollbackUpdate` | `RollbackUpdateRequest` | `RollbackUpdateResponse` |
 
 ### `Process.GetHealth`
 
@@ -585,6 +589,34 @@ One-round-trip TUI startup hydration: process identity, project trust
 check, optional project ensure, scoped catalogs with diagnostics,
 sessions, initial session selection (or ephemeral creation) with
 trailing messages and todos, TUI extensions, and bundle inventory.
+
+
+### `Process.ReloadServer`
+
+Trigger an online server hot-reload: Tier 1 (`binary = false`) reloads
+config, providers, MCP declarations, and bundle runtime generations in
+process; Tier 2 (`binary = true`) hands off listeners to an updated
+`hya` binary on disk while draining active sessions without interruption.
+
+
+### `Process.CheckUpdate`
+
+Check whether a newer prebuilt `hya` release is available, whether
+coordinated bundle updates are needed, and whether zero-downtime Tier 2
+handoff is supported.
+
+
+### `Process.ApplyUpdate`
+
+Start a detached in-app `hya update` upgrade against the running
+installation. Structured progress is streamed over `StreamGlobalEvents`
+via `UpdateProgress` frames.
+
+
+### `Process.RollbackUpdate`
+
+Roll back the active release symlink to `previous` and perform a reverse
+Tier 2 handoff on running daemons.
 
 
 ## Service `Project`
@@ -833,6 +865,7 @@ every turn, message, and projection read hangs off a session id.
 | `CompactSession` | `POST /v2/sessions/{session}/compact` | `hya.v2.Session.CompactSession` | `CompactSessionRequest` | `CompactSessionResponse` |
 | `RefreshSessionContext` | `POST /v2/sessions/{session}/refresh-context` | `hya.v2.Session.RefreshSessionContext` | `RefreshSessionContextRequest` | `RefreshSessionContextResponse` |
 | `RevertSession` | `POST /v2/sessions/{session}/revert` | `hya.v2.Session.RevertSession` | `RevertSessionRequest` | `RevertSessionResponse` |
+| `ReloadSession` | `POST /v2/sessions/{session}/reload` | `hya.v2.Session.ReloadSession` | `ReloadSessionRequest` | `ReloadSessionResponse` |
 
 ### `Session.CreateSession`
 
@@ -896,6 +929,14 @@ one), or undo the pending revert (`undo`). A revert hides that user
 message and every later message and restores the files their tool
 calls changed; the next prompt or shell turn commits it. Fails with
 `session_busy` while a turn runs.
+
+
+### `Session.ReloadSession`
+
+Explicitly rebind this session tree from its pinned generation to the
+latest runtime generation (and signal a Tier 2 server handoff when
+draining). Fails with `session_busy` while a turn runs unless
+`force_cancel` is true.
 
 
 ## Service `Settings`
@@ -1318,6 +1359,7 @@ Provider/model identity pair. `model_id` is provider-local.
 |---|---|---|
 | `directory` (1) | `string` | Directory scope (absolute). Optional: empty lists the global view (no project sources). |
 | `page` (2) | `PageRequest` | Standard pagination controls. |
+| `session` (3) | `string` | List agents from this session's pinned runtime generation instead of the latest scope generation. Wins over `directory`. |
 
 ### `AgentSummary`
 
@@ -1500,6 +1542,7 @@ Provider detail with its model rows.
 | Field | Type | Description |
 |---|---|---|
 | `directory` (1) | `string` | Absolute inventory directory. Surrounding whitespace is trimmed. An empty value lists user and first-party bundles only. |
+| `session` (2) | `string` | Optional session id to inspect the bundle inventory visible to that session's pinned generation. |
 
 ### `ListBundlesResponse`
 
@@ -1727,6 +1770,7 @@ One invocable skill.
 |---|---|---|
 | `directory` (1) | `string` | Ignored: this rpc does not depend on a directory. |
 | `page` (2) | `PageRequest` | Standard pagination controls. |
+| `session` (3) | `string` | Optional session id to list tools from that session's pinned runtime generation. |
 
 ### `ToolSummary`
 
@@ -1780,6 +1824,7 @@ List verified, prepared frontend extension descriptors visible in a directory.
 | Field | Type | Description |
 |---|---|---|
 | `directory` (1) | `string` | Directory scope (absolute). Empty lists the global view. |
+| `session` (2) | `string` | Optional session id: when set, return the TUI extensions belonging to that session's pinned runtime generation so active sessions stay isolated. |
 
 ### `TuiExtensionDescriptor`
 
@@ -1812,6 +1857,7 @@ List verified, prepared frontend extension descriptors visible in a directory.
 | Field | Type | Description |
 |---|---|---|
 | `extensions` (1) | `repeated TuiExtensionDescriptor` |  |
+| `generation` (2) | `uint64` | Runtime generation of the returned TUI extension descriptors. |
 
 ### `RemoveProviderRequest`
 
@@ -1951,6 +1997,9 @@ One curated projected event or live-only notification.
 | `job_updated` (29) | `oneof `payload`: JobUpdated` | A background job started, ended, or had its completion notice delivered (durable). Merge it into the job with the same id in `SessionInfo.jobs`, or append it when the id is new. |
 | `compaction_progress` (30) | `oneof `payload`: CompactionProgress` | A compaction started or ended (live-only). |
 | `session_cost_changed` (31) | `oneof `payload`: SessionCostChanged` | A descendant recorded usage. On scoped streams with include_descendants, this live-only notice (seq 0) names the watched ancestor. Re-read its SessionInfo for the current descendant-inclusive cost. |
+| `server_generation_available` (32) | `oneof `payload`: ServerGenerationAvailable` | A newer Tier 2 server binary generation (or TUI build) is live while the current server process is draining active sessions. Live-only and process-wide (`seq` 0, empty `session`). Active streams stay open. |
+| `session_generation_changed` (33) | `oneof `payload`: SessionGenerationChanged` | A session's runtime generation or pending-reload state changed. Live-only (`seq` 0, `session` names the root session). |
+| `update_progress` (34) | `oneof `payload`: UpdateProgress` | Live progress update emitted while an in-app `ApplyUpdate` or `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`). |
 
 ### `JobUpdated`
 
@@ -1980,6 +2029,45 @@ A catalog changed.
 | Field | Type | Description |
 |---|---|---|
 | `project_id` (1) | `string` | The Project whose catalog tier changed; empty for a global change (provider/model catalog, or an unknown set of scopes). |
+| `generation` (2) | `uint64` | New runtime generation published for the affected scope (0 if unchanged). |
+| `bundles_changed` (3) | `bool` | True when bundle/extension/command/skill definitions changed (not just providers/models). |
+
+### `ServerGenerationAvailable`
+
+A newer Tier 2 server binary generation (or TUI build) is live.
+
+| Field | Type | Description |
+|---|---|---|
+| `instance_id` (1) | `string` | Server instance id of the newly active generation. |
+| `version` (2) | `string` | Release version of the newly active server generation. |
+| `url` (3) | `string` | URL of the newly active server generation (may equal the main URL on same-port FD handoff). |
+| `drain_url` (4) | `string` | Private loopback URL of this draining process for pinned-session controls (`CancelTurn`, `RespondInteraction`, `GetSession`, `ListMessages`, session stream). |
+| `tui_build_id` (5) | `string` | Fingerprint of the installed TUI + SDK assets on disk next to the new server. |
+| `current_process_draining` (6) | `bool` | True when the process emitting this frame is draining and no longer accepts new sessions. |
+| `tui_web_build_id` (7) | `string` | Fingerprint of the installed `hya-tui-web` static assets on disk next to the new server. |
+
+### `UpdateProgress`
+
+Live progress notification for an in-flight system update or rollback.
+
+| Field | Type | Description |
+|---|---|---|
+| `phase` (1) | `string` | Machine phase identifier (`checking`, `downloading`, `verifying`, `staging`, `preflight`, `freezing`, `handoff`, `activating`, `rolling_back`, `done`, `failed`). |
+| `percent` (2) | `uint32` | Completion percentage (`0..=100`). |
+| `version` (3) | `string` | Target release version being applied or rolled back to, when known. |
+| `detail` (4) | `string` | Human-readable status detail for the current phase. |
+| `done` (5) | `bool` | True when the update operation has reached a terminal state (success or failure). |
+| `error` (6) | `string` | Non-empty error text when the update failed. |
+
+### `SessionGenerationChanged`
+
+A session's pinned generation or reload-pending state changed.
+
+| Field | Type | Description |
+|---|---|---|
+| `runtime_generation` (1) | `uint64` | Runtime generation the session is currently pinned to. |
+| `latest_generation` (2) | `uint64` | Latest runtime generation available for the session's scope. |
+| `reload_pending` (3) | `bool` | True when a newer generation is waiting for `/reload` or interrupt+restart. |
 
 ### `ServerStopping`
 
@@ -1988,7 +2076,7 @@ Why the server is going away.
 
 | Field | Type | Description |
 |---|---|---|
-| `reason` (1) | `string` | `stop`: stopped on purpose (`hya server stop`); do not start another. `restart`: `hya server restart`; a new server of the same database follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything else (a foreground `hya server` interrupted, a supervisor); treat like `stop`. A stream that ends without this frame lost its server unexpectedly (crash, kill, network). |
+| `reason` (1) | `string` | `stop`: stopped on purpose (`hya server stop`); do not start another. `restart`: `hya server restart`; a new server of the same database follows, attach to it. `handoff`: this draining server process released an idle/unpinned session to an already-live replacement generation; clients should silently reconnect without entering restart-wait. `signal`: SIGTERM/SIGINT/SIGHUP from anything else (a foreground `hya server` interrupted, a supervisor); treat like `stop`. A stream that ends without this frame lost its server unexpectedly (crash, kill, network). |
 
 ### `PartsAdded`
 
@@ -2807,6 +2895,9 @@ headless execution.
 |---|---|---|
 | `ok` (1) | `bool` | Always `true` when the endpoint answers successfully. |
 | `version` (2) | `string` | Backend aggregate release version. |
+| `generation` (3) | `uint64` | Current server-wide runtime generation (monotonic counter bumped on Tier 1 reloads). |
+| `instance_id` (4) | `string` | Unique per-process server instance id (distinguishes Tier 2 server processes even on the same port). |
+| `draining` (5) | `bool` | True while this server process is draining pinned active sessions after Tier 2 handoff. |
 
 ### `GetLocationRequest`
 
@@ -2825,6 +2916,13 @@ Where this backend runs and which directory it serves.
 | `hostname` (2) | `string` | Hostname of the machine running the backend. |
 | `pid` (3) | `uint32` | OS process id of the backend. |
 | `version` (4) | `string` | Backend aggregate release version. |
+| `generation` (5) | `uint64` | Current server-wide runtime generation (bumped on Tier 1 reloads). |
+| `instance_id` (6) | `string` | Unique per-process server instance id (distinguishes Tier 2 processes). |
+| `draining` (7) | `bool` | True while this process is draining pinned active sessions after Tier 2 handoff. |
+| `drain_url` (8) | `string` | Optional private loopback URL for pinned-session RPCs while draining. |
+| `replacement_url` (9) | `string` | URL of the replacement server generation (may equal the main URL on same-port FD handoff). |
+| `tui_build_id` (10) | `string` | Digest/version fingerprint of the installed TUI + SDK assets on disk next to the server. |
+| `tui_web_build_id` (11) | `string` | Digest/version fingerprint of the installed `hya-tui-web` static assets on disk next to the server. |
 
 ### `GetConfigRequest`
 
@@ -2930,6 +3028,88 @@ One-round-trip TUI startup hydration snapshot.
 | `initial_todos` (20) | `TodoList` | Todo list projection of `initial_session`. |
 | `tui_extensions` (21) | `repeated TuiExtensionDescriptor` | Verified TUI extension descriptors for the active scope. |
 | `bundles` (22) | `repeated BundleSummary` | Bundle inventory for the active scope. |
+| `catalog_generation` (23) | `uint64` | Runtime generation of the returned catalogs and TUI extensions. |
+
+### `ReloadServerRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Optional directory scope whose Project overlay is also refreshed; empty for global. |
+| `binary` (2) | `bool` | False: Tier 1 in-process reload of config, providers, MCP, and bundles. True: Tier 2 spawn/handoff to an updated `hya` binary on disk. |
+
+### `ReloadServerResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `generation` (1) | `uint64` | Server runtime generation after the reload. |
+| `instance_id` (2) | `string` | Server instance id serving new connections after the reload. |
+| `version` (3) | `string` | Release version of the active server generation. |
+| `handoff_started` (4) | `bool` | True when a Tier 2 cross-binary handoff was initiated. |
+| `next_url` (5) | `string` | URL of the active server generation for new connections. |
+| `tui_build_id` (6) | `string` | Fingerprint of the installed TUI + SDK assets on disk. |
+| `errors` (7) | `repeated BundleRefreshError` | Non-fatal bundle/component refresh errors; failed bundles kept their previous generation. |
+
+### `CheckUpdateRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `version` (1) | `string` | Optional target release version (for example `0.65.0`); empty checks the latest release. |
+| `bundles_mode` (2) | `string` | Optional bundle upgrade policy (`profile`, `compat`, `all`, or `none`); empty uses `profile`. |
+
+### `CheckUpdateResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `current_version` (1) | `string` | Currently running backend release version. |
+| `target_version` (2) | `string` | Resolved target release version (equals `current_version` when already up to date). |
+| `update_available` (3) | `bool` | True when an update to `target_version` is available. |
+| `online_handoff` (4) | `bool` | True when the update can perform zero-downtime Tier 2 handoff without restarting active sessions. |
+| `handoff_note` (5) | `string` | Human-readable explanation when `online_handoff` is false or constrained. |
+| `bundles_update_needed` (6) | `bool` | True when one or more installed bundles will be upgraded alongside the core release. |
+| `bundles_to_update` (7) | `repeated string` | Identifiers of bundles scheduled for coordinated upgrade. |
+| `release_url` (8) | `string` | Release page or manifest source URL, when available. |
+| `summary` (9) | `string` | Short human-readable summary of the check result. |
+| `rollback_available` (10) | `bool` | True when a `previous` release is present on disk and available for rollback. |
+| `previous_version` (11) | `string` | Release version pointed to by `previous`, when `rollback_available` is true. |
+| `in_progress` (12) | `bool` | True when an update or rollback operation is currently in flight. |
+
+### `ApplyUpdateRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `version` (1) | `string` | Optional target release version (for example `0.65.0`); empty upgrades to latest. |
+| `bundles_mode` (2) | `string` | Bundle upgrade policy: `profile` (default), `compat`, `all`, or `none`. |
+| `force` (3) | `bool` | Reinstall even when the target version matches the running version. |
+
+### `ApplyUpdateResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `started` (1) | `bool` | True when the background update job was started. |
+| `target_version` (2) | `string` | Target version being applied (or `latest` when resolved asynchronously). |
+| `message` (3) | `string` | Human-readable status message. |
+
+### `RollbackUpdateRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `force` (1) | `bool` | Optional force flag to proceed even when warnings are present. |
+
+### `RollbackUpdateResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `started` (1) | `bool` | True when the background rollback job was started. |
+| `target_version` (2) | `string` | Previous release version being restored, when known. |
+| `message` (3) | `string` | Human-readable status message. |
 
 ### `ProjectInfo`
 
@@ -3376,6 +3556,11 @@ Projection summary of one session.
 | `additional_roots` (29) | `repeated string` | Additional workspace roots recorded on this session, excluding its workdir and Project roots. |
 | `own_cost` (27) | `SessionCost` | Cost of this session's own calls, including title and summarizer calls. Unset until there is at least one priced call. |
 | `total_cost` (30) | `SessionCost` | Cost of this session and its descendants at every depth. Unset until there is at least one priced call in the tree. |
+| `runtime_generation` (31) | `uint64` | Runtime generation id this session tree is currently pinned to. |
+| `latest_generation` (32) | `uint64` | Latest runtime generation id available for this session's scope. |
+| `reload_pending` (33) | `bool` | True when the session is pinned to an older generation (bundle, config, or server) and will upgrade on `/reload` or after interrupt + restart. |
+| `pinned_server_instance` (34) | `string` | Server instance id currently executing/owning this session; empty when idle/unpinned. |
+| `server_update_available` (35) | `bool` | True when a newer Tier 2 server binary generation is live. |
 
 ### `SessionCost`
 
@@ -3578,6 +3763,26 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `SessionInfo` | Projection summary after the revert (`revert` set after a revert, unset after an undo). |
 | `files` (2) | `repeated RevertedFile` | Files this call wrote (or could not restore). |
+
+### `ReloadSessionRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `string` | Session identifier to rebind to the latest generation. |
+| `force_cancel` (2) | `bool` | When true, cancel any running turn and subagents before rebinding; when false, fails with `session_busy` while work is active. |
+| `refresh_context` (3) | `bool` | When true, also invalidate recorded initial context (`AGENTS.md`, environment, skill index) so the next turn re-records it. |
+
+### `ReloadSessionResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `SessionInfo` | Projection summary of the session after rebinding. |
+| `previous_generation` (2) | `uint64` | Runtime generation the session was previously pinned to. |
+| `new_generation` (3) | `uint64` | Runtime generation the session is now bound to. |
+| `handoff_required` (4) | `bool` | True when the session was unpinned from a draining server process and the client must reconnect to `target_url` for the new server generation. |
+| `target_url` (5) | `string` | Replacement server URL to reconnect to when `handoff_required` is true. |
 
 ### `SettingsFileState`
 

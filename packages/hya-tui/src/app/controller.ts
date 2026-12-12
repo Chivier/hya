@@ -4,16 +4,16 @@ import { basename, resolve } from "node:path"
 import type { KeyEvent, PasteEvent } from "@opentui/core"
 import { batch, createContext, createRoot, useContext } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
-import { HttpError, type CommandSummary, type HyaClient, type HydrateTuiRequest, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
-import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, SecretEntry, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry } from "../commands"
+import { HttpError, type CommandSummary, type HyaClient, type HydrateTuiRequest, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
+import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, SecretEntry, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
 import { builtinPresetNames, defaultPreset, initTuiConfig, loadTuiConfig, presetDescriptions, presetNames, resolveTuiConfig, statusSegments, structureEntries, switchableComponents, type LoadedTuiConfig, type ResolvedTuiConfig, type SessionOverrides, type TuiStructure, loadPaneLayout, loadPreferences, savePreferences, type TuiPreferences } from "../config/tuiConfig"
 import { extensionManager, type CommandOrigin } from "../extensions/manager"
 import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type PaneHostCommand, type ResolvedBundleApiRequest } from "../extensions/wire"
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
-import type { ExitMetadata } from "../reload"
+import type { ExitMetadata, ReloadReason } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, isQuestion, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, requiredQuestionOptions, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, requiredQuestionOptions, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController, errorText, serverStateText } from "../views/views"
@@ -224,10 +224,10 @@ const retryHint = "/reconnect to try again"
 export const notConnectedStatus = `Not sent · the backend is not connected · ${retryHint}`
 export const bridgeExitedStatus = (local: boolean) => `/connect-remote <link> connects again${local ? " · /disconnect-remote goes back to the local backend" : ""}`
 const requireCompatible = (v: string | undefined) => { const err = backendVersionError(v ?? ""); if (err) throw new Error(err) }
-export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshVcs: () => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
-  const { client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, startRemoteBridge, home, onScopeChanged, status, isClosing, refresh, refreshVcs, subscribeFocus, startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated } = opts
+export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: (sessionId?: string) => void | Promise<void>; onHandoffDone?: () => void; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshMessages: () => Promise<void>; refreshVcs: () => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
+  const { client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, startRemoteBridge, home, onScopeChanged, onHandoffDone, status, isClosing, refresh, refreshMessages, refreshVcs, subscribeFocus, startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated } = opts
   const probe = opts.probe ?? ((url: string) => probeHealth(url, fetch, undefined, bare(url) === client.baseUrl ? client.token : undefined))
-  let remote = startedRemote, remoteBridge: Bridge | undefined, bridgeDown = false, connectingRemote = false, catalogStale = false, starting: Promise<void> | undefined, projectOpeningBlocked = !startedRemote, replacementScope: string | undefined
+  let remote = startedRemote, remoteBridge: Bridge | undefined, bridgeDown = false, connectingRemote = false, catalogStale = false, starting: Promise<void> | undefined, projectOpeningBlocked = !startedRemote, replacementScope: string | undefined, handoffInFlight: Promise<boolean> | undefined
   const viaBridge = () => remoteBridge !== undefined || bridgeDown || connectingRemote
   const bootstrapGlobal = async () => { client.setDirectory(""); const b = await client.bootstrap(); requireCompatible(b.location?.version); return b }
   const authorizeLocal = async (exitOnDecline: boolean) => allowProject([...new Set([directory, ...((await client.resolveProject(directory))?.roots ?? [])])], exitOnDecline)
@@ -331,10 +331,87 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     if (reconnector) return reconnector.reconnectNow()
     status(`Reconnecting to ${client.baseUrl} (--server without --db: no backend to find or start)`); startGlobalStream(); if (store.state.selected) startStream(store.state.selected.id)
   }
+  async function handoff(targetUrl?: string): Promise<boolean> {
+    if (handoffInFlight) return handoffInFlight
+    handoffInFlight = (async () => {
+      const pending = store.state.pendingServerUpdate
+      const nextUrl = targetUrl || pending?.url || client.baseUrl
+      if (!nextUrl) return false
+      stopGlobalStream(); stopSessionStream()
+      client.clearDrainTarget()
+      client.setBaseUrl(nextUrl, client.token, { forceReconnect: true })
+      store.set("serverUrl", nextUrl)
+      store.set("serverDraining", false)
+      const keepTuiUpdate = Boolean(
+        (pending?.tuiBuildId && store.state.tuiBuildId && pending.tuiBuildId !== store.state.tuiBuildId) ||
+        (pending?.tuiWebBuildId && store.state.tuiWebBuildId && pending.tuiWebBuildId !== store.state.tuiWebBuildId),
+      )
+      store.set("pendingServerUpdate", keepTuiUpdate ? {
+        ...(pending?.tuiBuildId ? { tuiBuildId: pending.tuiBuildId } : {}),
+        ...(pending?.tuiWebBuildId ? { tuiWebBuildId: pending.tuiWebBuildId } : {}),
+        url: nextUrl,
+        ...(pending?.version ? { version: pending.version } : {}),
+      } : undefined)
+      try {
+        const b = await client.bootstrap()
+        requireCompatible(b.location?.version)
+        store.applyBootstrap(b)
+      } catch (e) {
+        status(`Server handoff failed: ${String(e)} · ${retryHint}`)
+        return false
+      }
+      await refresh().catch(() => undefined)
+      const sel = store.state.selected
+      if (sel) {
+        const row = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sel.id)}`).catch(() => undefined)
+        if (row && store.state.selected?.id === row.id) store.syncSession(row)
+        await refreshMessages().catch(() => undefined)
+        startStream(sel.id)
+      }
+      void onScopeChanged?.(store.state.selected?.id)
+      startGlobalStream()
+      reconnector?.reset()
+      onHandoffDone?.()
+      return true
+    })().finally(() => { handoffInFlight = undefined })
+    return handoffInFlight
+  }
+  function onServerGenerationAvailable(ev: ServerGenerationAvailable) {
+    batch(() => {
+      store.set("pendingServerUpdate", ev)
+      if (ev.currentProcessDraining) store.set("serverDraining", true)
+    })
+    const sel = store.state.selected
+    if (ev.currentProcessDraining && ev.drainUrl && sel && (turnActive(store.state) || hasBusyDescendant(store.state))) {
+      client.setDrainTarget(sel.id, ev.drainUrl)
+    }
+  }
+  async function ensureLatestServerForNewSession() {
+    if (viaBridge()) return
+    const pending = store.state.pendingServerUpdate
+    if (pending?.currentProcessDraining || store.state.serverDraining) {
+      await handoff(pending?.url)
+    }
+  }
   return {
-    start: () => { starting = startOnce().finally(() => { starting = undefined }); return starting }, connectRemote, disconnectRemote, reconnectNow, viaBridge,
-    onStopping: (ev?: StreamEvent) => !ev?.serverStopping ? false : (viaBridge() ? status(`Remote backend stopping (${ev.serverStopping.reason || "no reason"}) · the TUI reconnects when it is back`) : reconnector?.stopping(client.baseUrl, ev.serverStopping.reason ?? ""), true),
-    serverLost: () => { if (!viaBridge()) void reconnector?.lost() },
+    start: () => { starting = startOnce().finally(() => { starting = undefined }); return starting }, connectRemote, disconnectRemote, reconnectNow, viaBridge, handoff, onServerGenerationAvailable, ensureLatestServerForNewSession,
+    onStopping: (ev?: StreamEvent) => {
+      if (!ev?.serverStopping) return false
+      const reason = ev.serverStopping.reason ?? ""
+      if ((reason === "handoff" || reason === "upgrade") && !viaBridge()) { void handoff(); return true }
+      if (viaBridge()) status(`Remote backend stopping (${reason || "no reason"}) · the TUI reconnects when it is back`)
+      else reconnector?.stopping(client.baseUrl, reason)
+      return true
+    },
+    serverLost: () => {
+      if (viaBridge() || handoffInFlight) return
+      const drain = client.drainUrl
+      if (drain && store.state.serverDraining) {
+        void probe(drain).then((alive) => { if (!alive && !handoffInFlight && client.drainUrl === drain) void handoff(); else if (alive) void reconnector?.lost() }, () => { if (!handoffInFlight && client.drainUrl === drain) void handoff() })
+        return
+      }
+      void reconnector?.lost()
+    },
     refreshStaleCatalog: () => {
       if (!catalogStale) return
       catalogStale = false
@@ -343,11 +420,11 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     },
     stopBridge: async () => { const c = remoteBridge; remoteBridge = undefined; await c?.stop(500).catch(() => undefined) },
     get projectOpeningBlocked() { return projectOpeningBlocked }, get starting() { return starting }, get remote() { return remote }, get bridgeDown() { return bridgeDown },
-    reconnectBusy: () => reconnector?.busy(), reconnectSwitching: () => !viaBridge() && reconnector?.switching() === true, reconnectStopped: () => reconnector?.stopped(),
+    reconnectBusy: () => Boolean(handoffInFlight) || reconnector?.busy(), reconnectSwitching: () => !viaBridge() && (Boolean(handoffInFlight) || reconnector?.switching() === true), reconnectStopped: () => reconnector?.stopped(),
   }
 }
 
-export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions }: { client: HyaClient; store: AppStore; backend: Pick<ReturnType<typeof createBackendLifecycle>, "onStopping" | "serverLost" | "reconnectBusy" | "reconnectStopped" | "bridgeDown" | "refreshStaleCatalog">; turns: Pick<TurnRunner, "observe">; status: (t: string) => void; notifyAsk: (id: string, kind: "permission" | "question", detail: string) => void; refreshProjects: () => Promise<void>; refreshVcs: () => Promise<void>; newSession: () => Promise<void>; grantsChanged: (s?: string) => void; refreshExtensions: () => Promise<void> }) {
+export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions, refreshPinnedCatalog }: { client: HyaClient; store: AppStore; backend: Pick<ReturnType<typeof createBackendLifecycle>, "onStopping" | "onServerGenerationAvailable" | "serverLost" | "reconnectBusy" | "reconnectStopped" | "bridgeDown" | "refreshStaleCatalog">; turns: Pick<TurnRunner, "observe">; status: (t: string) => void; notifyAsk: (id: string, kind: "permission" | "question", detail: string) => void; refreshProjects: () => Promise<void>; refreshVcs: () => Promise<void>; newSession: () => Promise<void>; grantsChanged: (s?: string) => void; refreshExtensions: (sessionId?: string) => Promise<void>; refreshPinnedCatalog: (sessionId?: string) => Promise<void> }) {
   let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false, overlayDirty = false
   let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
   const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), pendingSessionPatches = new Map<string, SessionMetaPatch>(), dbOpts = { wait: 120, maxWait: 400 }, treeDbOpts = { wait: 250, maxWait: 1500 }
@@ -402,7 +479,41 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   const refreshInteractions = () => store.refreshInteractions(client.listInteractions)
   const readProjection = () => { quietRefreshDue = false; quietRefresh.cancel(); const ses = sessionDue; sessionDue = false; void Promise.all([refreshMessages(), ses ? refreshSession() : undefined]).catch((e: unknown) => status(`Refresh failed: ${String(e)}`)) }
   const refreshLater = createDebounce(readProjection, dbOpts), quietRefresh = createDebounce(() => { refreshLater.cancel(); readProjection() }, { wait: 120 }), projectsRefreshLater = createDebounce(() => { void refreshProjects().catch(() => undefined) }, dbOpts)
-  const catalogRefreshLater = createDebounce(() => { void Promise.all([client.listModels(), client.listProviders(), refreshSession()]).then(([m, p]) => store.setProviderCatalog(p, m)).catch(() => undefined); void refreshExtensions() }, dbOpts)
+  const catalogRefreshLater = createDebounce(() => {
+    void (async () => {
+      const [m, p] = await Promise.all([
+        client.listModels().catch(() => undefined),
+        client.listProviders().catch(() => undefined),
+        refreshSession().catch(() => undefined),
+        client.listBundles?.().then((b) => store.set("bundles", b)).catch(() => undefined),
+      ])
+      if (m && p) store.setProviderCatalog(p, m)
+      const sel = store.state.selected
+      if (!isSessionPinnedToOlderGeneration(sel)) {
+        await Promise.allSettled([refreshPinnedCatalog(sel?.id), refreshExtensions(sel?.id)])
+      }
+    })()
+  }, dbOpts)
+  const applyGenerationChange = (ev: StreamEvent) => {
+    const g = ev.sessionGenerationChanged
+    if (!g) return
+    const sel = store.state.selected
+    if (!sel || (ev.session && ev.session !== sel.id)) return
+    const prevGen = sel.runtimeGeneration
+    const nextGen = g.runtimeGeneration || prevGen
+    const next: SessionInfo = {
+      ...sel,
+      ...(nextGen ? { runtimeGeneration: nextGen } : {}),
+      ...(g.latestGeneration ? { latestGeneration: g.latestGeneration } : {}),
+      reloadPending: g.reloadPending === true,
+      bundlesOutdated: g.reloadPending === true,
+    }
+    store.syncSession(next)
+    if (g.latestGeneration) store.set("serverGeneration", g.latestGeneration)
+    if (nextGen && nextGen !== prevGen) {
+      void Promise.allSettled([refreshPinnedCatalog(sel.id), refreshExtensions(sel.id)])
+    }
+  }
   const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
   const sessionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
   const flushNow = () => {
@@ -425,8 +536,45 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (overlay) overlayDirty = true
     if (!flushTimer) flushTimer = setTimeout(flushNow, 40)
   }
+  const maxReconcileAttempts = 3
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined
+  const clearReconcileTimer = () => { if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined } }
+  const applyUpdateProgress = (p: NonNullable<StreamEvent["updateProgress"]>) => {
+    clearReconcileTimer()
+    store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
+    store.set("updateProgress", p.done ? undefined : p)
+    status(formatUpdateProgress(p))
+  }
+  const reconcileUpdateProgress = async (attempt = 1) => {
+    clearReconcileTimer()
+    if (closing || !store.state.updateProgress || store.state.updateProgress.done) return
+    const seq = store.state.updateProgressSeq
+    try {
+      const res = await client.checkUpdate({})
+      if (closing || store.state.updateProgressSeq !== seq) return
+      if (!res.inProgress) {
+        store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
+        store.set("updateProgress", undefined)
+      }
+    } catch {
+      // Distinguish transient check failure (e.g. 503/offline) from confirmed idle: keep
+      // live progress intact and bound retries per reconnect episode.
+      if (
+        !closing &&
+        attempt < maxReconcileAttempts &&
+        store.state.updateProgressSeq === seq &&
+        store.state.updateProgress &&
+        !store.state.updateProgress.done
+      ) {
+        reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void reconcileUpdateProgress(attempt + 1) }, 2_000)
+      }
+    }
+  }
   function applyEvent(ev: StreamEvent) {
-    if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
+    if (ev.serverGenerationAvailable) { backend.onServerGenerationAvailable(ev.serverGenerationAvailable); return }
+    if (ev.updateProgress) { applyUpdateProgress(ev.updateProgress); return }
+    if (ev.sessionGenerationChanged) { applyGenerationChange(ev); return }
+    if (ev.catalogUpdated) { if (ev.catalogUpdated.generation) store.set("serverGeneration", ev.catalogUpdated.generation); catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
     const eff = store.applyEvent(ev, { deferCursor: true })
     if (ev.compactionProgress) return
     if (ev.extensionEvent) { if (eff.durable || !ev.seq) sessionRefreshLater.schedule(); if (eff.changed) scheduleFlush(true); turns.observe(eff); return }
@@ -469,9 +617,12 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
   function onGlobalFrame(frame: StreamFrame): void | Promise<void> {
     if (backend.onStopping(frame.event)) return
-    if (frame.resync) return (async () => { grantsChanged(); await Promise.allSettled([refreshSessionList(), refreshInteractions(), refreshSession()]) })()
+    if (frame.resync) return (async () => { grantsChanged(); await Promise.allSettled([refreshSessionList(), refreshInteractions(), refreshSession(), reconcileUpdateProgress()]) })()
     const ev = frame.event; if (!ev) return
-    if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged?.grant) { grantsChanged(ev.sessionGrantChanged.grant.session); return }
+    if (ev.serverGenerationAvailable) { backend.onServerGenerationAvailable(ev.serverGenerationAvailable); return }
+    if (ev.updateProgress) { applyUpdateProgress(ev.updateProgress); return }
+    if (ev.sessionGenerationChanged) { applyGenerationChange(ev); return }
+    if (ev.catalogUpdated) { if (ev.catalogUpdated.generation) store.set("serverGeneration", ev.catalogUpdated.generation); catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged?.grant) { grantsChanged(ev.sessionGrantChanged.grant.session); return }
     const sid = ev.session
     if (ev.extensionEvent) { const sel = store.state.selected; if (sel && (!sid || sid === sel.id || sid === sel.parent || store.inSelectedTree(sid))) sessionRefreshLater.schedule(); return }
     if (sid && ev.sessionStarted) { if (!store.state.sessions.some((r) => r.id === sid)) sessionListRefreshLater.schedule(); return }
@@ -505,31 +656,89 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     globalAbort?.abort(); const ac = new AbortController(); globalAbort = ac; let delay = 800, skip = o?.skipInitialSync === true
     void (async () => {
       while (!closing && !ac.signal.aborted) {
-        try { await client.streamGlobal((f) => onGlobalFrame(f), ac.signal, async () => { delay = 800; const cat = backend.refreshStaleCatalog(); if (cat) await cat; grantsChanged(); if (skip) { skip = false; return }; await Promise.allSettled([refreshInteractions(), refreshSession()]) }) } catch {}
+        try { await client.streamGlobal((f) => onGlobalFrame(f), ac.signal, async () => { delay = 800; const cat = backend.refreshStaleCatalog(); if (cat) await cat; grantsChanged(); if (skip) { skip = false; await reconcileUpdateProgress(); return }; await Promise.allSettled([refreshInteractions(), refreshSession(), reconcileUpdateProgress()]) }) } catch {}
         if (ac.signal.aborted) break; if (!closing) backend.serverLost(); await abortSleep(ac.signal, delay); delay = Math.min(delay * 2, 15_000)
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
-export function createReloader({ store, client, structure, preferencesPath, refreshExtensions, readSkills, readCommands, reloadTui }: { store: AppStore; client: HyaClient; structure?: StructureControl; preferencesPath?: string; refreshExtensions?: () => Promise<void>; readSkills: () => Promise<SkillListing>; readCommands?: () => Promise<CommandSummary[]>; reloadTui?: () => void }) {
+export function createReloader({ store, client, structure, preferencesPath, refreshExtensions, readSkills, readCommands, refreshPinnedCatalog, handoff, reloadTui }: { store: AppStore; client: HyaClient; structure?: StructureControl; preferencesPath?: string; refreshExtensions?: (sessionId?: string) => Promise<void>; readSkills: () => Promise<SkillListing>; readCommands?: () => Promise<CommandSummary[]>; refreshPinnedCatalog?: (sessionId?: string) => Promise<void>; handoff?: (targetUrl?: string) => Promise<boolean>; reloadTui?: (opts?: { reason?: ReloadReason; server?: string; dropServer?: boolean }) => void }) {
   const ok = (target: ReloadTarget, text: string): ReloadOutcome => ({ target, ok: true, text }), fail = (target: ReloadTarget, text: string): ReloadOutcome => ({ target, ok: false, text })
-  async function one(target: ReloadTarget, plan: ReadonlySet<ReloadTarget>, done: ReadonlySet<ReloadTarget>): Promise<ReloadOutcome> {
+  const needsTuiUpdate = (nextBuildId?: string, nextWebBuildId?: string) => Boolean(
+    (nextBuildId && store.state.tuiBuildId && nextBuildId !== store.state.tuiBuildId) ||
+    (nextWebBuildId && store.state.tuiWebBuildId && nextWebBuildId !== store.state.tuiWebBuildId),
+  )
+  async function one(target: ReloadTarget, plan: ReadonlySet<ReloadTarget>, done: ReadonlySet<ReloadTarget>, opts: ReloadOptions): Promise<ReloadOutcome> {
     if (target === "config") { if (!structure) return fail(target, "tui.toml: not used by this client"); const r = structure.reload(); return ok(target, `tui.toml (preset ${r.preset}${r.warnings.length ? `, ${plural(r.warnings.length, "warning")}` : ""})`) }
     if (target === "keybindings") { const w = structure ? structure.reloadPreference(target) : !preferencesPath ? "no tui-state.json" : (() => { const l = loadPreferences(preferencesPath); setCustomKeybindings(l.preferences.keybindings ?? {}); return l.warning })(); return w ? fail(target, `keybindings: ${w}`) : ok(target, `keybindings (${Object.keys(customKeybindings()).length} custom)`) }
     if (target === "theme") { if (structure) { const w = structure.reloadPreference(target); if (w) return fail(target, `theme: ${w}`) } else { if (!preferencesPath) return fail(target, "theme: no tui-state.json"); const l = loadPreferences(preferencesPath), wanted = l.preferences.theme ?? autoThemeSetting; if (!setThemeSetting(wanted)) { setThemeSetting(autoThemeSetting); return fail(target, `theme: unknown theme ${wanted} in ${preferencesPath}; using auto`) }; if (l.warning) return fail(target, `theme: ${l.warning}`) }; const s = themeSetting(); return ok(target, `theme ${s}${s === autoThemeSetting ? ` (${resolveThemeSetting(s)})` : ""}`) }
-    if (target === "extensions") { await refreshExtensions?.(); const exts = extensionManager.list(); for (const e of exts) if (e.state === "running" || e.state === "failed") await extensionManager.reload(e.id); const broken = extensionManager.list().filter((e) => e.state === "failed"); return broken.length ? fail(target, `TUI extensions: ${broken.map((e) => `${e.id} failed`).join(", ")}`) : ok(target, plural(exts.length, "TUI extension")) }
-    if (target === "bundles") { await client.refreshBundles(undefined, store.state.selected?.id); if (!plan.has("extensions")) await refreshExtensions?.(); return ok(target, "bundles") }
+    if (target === "extensions") { await extensionManager.refreshSdkIfChanged().catch(() => false); await refreshExtensions?.(store.state.selected?.id); const exts = extensionManager.list(); for (const e of exts) if (e.state === "running" || e.state === "failed") await extensionManager.reload(e.id); const broken = extensionManager.list().filter((e) => e.state === "failed"); return broken.length ? fail(target, `TUI extensions: ${broken.map((e) => `${e.id} failed`).join(", ")}`) : ok(target, plural(exts.length, "TUI extension")) }
+    if (target === "bundles") { await client.refreshBundles(undefined, store.state.selected?.id); if (!plan.has("extensions")) await refreshExtensions?.(store.state.selected?.id); return ok(target, "bundles") }
     if (target === "mcp") { if (!done.has("bundles")) await client.refreshBundles(); const servers = await client.getMcpStatus(); store.set("mcpServers", servers); if (!servers.length) return ok(target, "MCP (no servers)"); const counts = new Map<string, number>(); for (const s of servers) { const st = serverStateText(s.state); counts.set(st, (counts.get(st) ?? 0) + 1) }; const sum = [...counts].map(([st, c]) => `${c} ${st}`).join(", "), bad = servers.filter((s) => serverStateText(s.state) === "failed").map((s) => s.name); return bad.length ? fail(target, `MCP (${sum}: ${bad.join(", ")}; /mcp to fix)`) : ok(target, `MCP (${sum})`) }
     if (target === "commands") { const cmds = readCommands ? await readCommands() : await client.listCommands(store.state.selected?.id); if (!readCommands) store.set("backendCommands", cmds); return ok(target, plural(cmds.filter((c) => c.source !== "skill").length, "command")) }
     if (target === "skills") { const list = await readSkills(), sid = store.state.selected?.id; if (sid && typeof client.refreshSessionContext === "function") await client.refreshSessionContext(sid); return ok(target, plural(list.skills.length, "skill")) }
     if (target === "context") { const sid = store.state.selected?.id; if (!sid) return ok(target, "context (no open session)"); await client.refreshSessionContext(sid); return ok(target, "context (next turn)") }
-    if (target === "tui") { if (!reloadTui) return fail(target, "TUI reload unavailable (no supervisor; start hya normally)"); reloadTui(); return ok(target, "restarting TUI") }
+    if (target === "server") {
+      if (typeof client.reloadServer !== "function") return fail(target, "server reload unavailable in this client")
+      const res = await client.reloadServer({ binary: opts.binary === true })
+      if (res.generation) store.set("serverGeneration", res.generation)
+      if (res.errors?.length) return fail(target, `server: ${res.errors.map((e) => `${e.bundleId}: ${e.message}`).join("; ")}`)
+      if (res.handoffStarted && res.nextUrl) {
+        if (needsTuiUpdate(res.tuiBuildId) && reloadTui) { reloadTui({ reason: "update", server: res.nextUrl }); return ok(target, `server handoff (${res.version || "new generation"}) · restarting TUI`) }
+        return ok(target, `server handoff started${res.version ? ` (${res.version})` : ""}`)
+      }
+      return ok(target, `server${res.generation ? ` (gen ${res.generation})` : ""}`)
+    }
+    if (target === "tui") { if (!reloadTui) return fail(target, "TUI reload unavailable (no supervisor; start hya normally)"); reloadTui({ reason: "reload" }); return ok(target, "restarting TUI") }
     return fail(target, `${target}: not implemented`)
   }
-  return { async run(targets: readonly ReloadTarget[]): Promise<ReloadOutcome[]> { const plan = new Set(targets), done = new Set<ReloadTarget>(), out: ReloadOutcome[] = []; for (const t of targets) { try { const r = await one(t, plan, done); out.push(r); if (r.ok) done.add(t) } catch (e) { out.push(fail(t, `${t}: ${errorText(e)}`)) } }; return out } }
+  return {
+    async run(targets: readonly ReloadTarget[], opts: ReloadOptions = {}): Promise<ReloadOutcome[]> {
+      const out: ReloadOutcome[] = [], done = new Set<ReloadTarget>()
+      let planTargets = [...targets]
+      if (opts.full) {
+        const sel = store.state.selected, pending = store.state.pendingServerUpdate
+        if (sel && (turnActive(store.state) || hasBusyDescendant(store.state)) && !opts.force) {
+          return [fail("bundles", "a turn is running · Esc to cancel, or /reload --force to cancel and reload")]
+        }
+        let targetUrl = pending?.url
+        let handoffNeeded = Boolean(pending?.currentProcessDraining || store.state.serverDraining)
+        if (sel && typeof client.reloadSession === "function") {
+          try {
+            const res = await client.reloadSession(sel.id, { forceCancel: opts.force === true, refreshContext: true })
+            if (res.session) store.syncSession(res.session)
+            if (res.handoffRequired) { handoffNeeded = true; if (res.targetUrl) targetUrl = res.targetUrl }
+            const genLabel = res.newGeneration && res.previousGeneration && res.newGeneration !== res.previousGeneration ? `session (gen ${res.previousGeneration} → ${res.newGeneration})` : "session"
+            out.push(ok("bundles", genLabel))
+            done.add("bundles"); done.add("context")
+            planTargets = planTargets.filter((t) => t !== "bundles" && t !== "context")
+          } catch (e) {
+            if (!(e instanceof HttpError && (e.status === 404 || e.status === 405))) {
+              out.push(fail("bundles", `session reload: ${errorText(e)}`))
+              return out
+            }
+          }
+        }
+        if (needsTuiUpdate(pending?.tuiBuildId, pending?.tuiWebBuildId) && reloadTui) {
+          reloadTui({ reason: "update", ...(targetUrl ? { server: targetUrl } : {}) })
+          out.push(ok("tui", "updating TUI"))
+          return out
+        }
+        if (handoffNeeded && handoff) {
+          const okHandoff = await handoff(targetUrl)
+          if (okHandoff) out.push(ok("server", `switched to ${pending?.version ? `hya ${pending.version}` : "new server generation"}`))
+          else out.push(fail("server", "server handoff failed"))
+        }
+      }
+      const plan = new Set(planTargets)
+      for (const t of planTargets) { try { const r = await one(t, plan, done, opts); out.push(r); if (r.ok) done.add(t) } catch (e) { out.push(fail(t, `${t}: ${errorText(e)}`)) } }
+      if (opts.full) await refreshPinnedCatalog?.(store.state.selected?.id).catch(() => undefined)
+      return out
+    },
+  }
 }
 
 export const notificationTitle = "hya", appTitle = "hya", titleMaxLength = 80, pushTitleSequence = "\x1b[22;0t", popTitleSequence = "\x1b[23;0t"
@@ -567,7 +776,7 @@ export const defaultBackoffMs = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000,
 const isSessionBusy = (e: unknown) => e instanceof HttpError && e.status === 409 && /^session_busy(?::|$)/.test(e.detail)
 export const turnEndStatus = (end: FinishedInfo, error: { code: string; message: string } | undefined) => error ? `Error · ${error.code ? `${error.code}: ` : ""}${error.message}` : end.finish === "FINISH_REASON_ERROR" ? "Error · turn failed" : end.finish === "FINISH_REASON_CANCELLED" ? "Cancelled · Ready" : end.finish === "FINISH_REASON_LENGTH" ? "Ready · reply stopped at the length limit" : end.finish === "FINISH_REASON_REFUSAL" ? "Ready · the model refused to answer" : "Ready"
 export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms), backoffMs = defaultBackoffMs, onEnd }: { store: AppStore; client: Pick<HyaClient, "createTurn" | "createShellTurn" | "cancelTurn">; sleep?: (ms: number) => Promise<void>; backoffMs?: number[]; onEnd?: (o: { ok: boolean; detail: string }) => void }) {
-  let draining: Promise<void> = Promise.resolve(), active = false, cancelRequested = false, wake: (() => void) | undefined
+  let draining: Promise<void> = Promise.resolve(), active = false, cancelRequested = false, holdDrainForHandoff = false, wake: (() => void) | undefined
   const status = (t: string) => store.set("status", t), waiting = () => store.state.queued.filter((i) => i.state === "queued")
   const runningStatus = () => { const n = waiting().length; return `Running · ${store.state.turnId}${n ? ` · ${n} queued` : ""}` }
   const pause = (ms: number) => new Promise<void>((res) => { wake = () => res(); void sleep(ms).then(() => res()) }).finally(() => { wake = undefined })
@@ -576,7 +785,7 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     const text = turnEndStatus(end, err), cancelled = end.finish === "FINISH_REASON_CANCELLED" || (cancelRequested && !err && !text.startsWith("Error"))
     status(cancelled ? "Cancelled · Ready" : text)
     if (!cancelled) onEnd?.({ ok: !(Boolean(err) || end.finish === "FINISH_REASON_ERROR"), detail: err ? `${err.code ? `${err.code}: ` : ""}${err.message}` : "" })
-    cancelRequested = false; drain()
+    cancelRequested = false; if (!holdDrainForHandoff) drain()
   }
   async function send(item: QueuedPrompt): Promise<boolean> {
     store.beginTurn(); store.setQueuedState(item.id, "sending"); cancelRequested = false
@@ -600,11 +809,23 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       }
     }
   }
-  const drain = () => { if (active) return; active = true; draining = (async () => { try { while (!store.state.running) { const next = waiting()[0]; if (!next || !(await send(next))) return } } finally { active = false } })() }
+  const drain = () => { if (active || holdDrainForHandoff) return; active = true; draining = (async () => { try { while (!store.state.running && !holdDrainForHandoff) { const next = waiting()[0]; if (!next || !(await send(next))) return } } finally { active = false } })() }
   return {
-    async submit(text: string, opts: { shell?: boolean; attachments?: PromptAttachment[] } = {}) { const sid = store.state.selected?.id; if (!sid) throw new Error("No session is open"); store.enqueue(text, sid, opts.shell, opts.attachments); if (store.state.running || active) { status(store.state.turnId ? runningStatus() : `Queued · ${waiting().length} waiting`); return }; drain(); await draining },
-    async cancel() { const sid = store.state.selected?.id; if (sid && !store.state.running && store.state.selected?.busy) { status("Cancelling…"); await client.cancelTurn(sid, "current"); status("Cancelled · Ready"); return }; if (sid && !store.state.running && hasBusyDescendant(store.state)) { status("Stopping subagents…"); await client.cancelTurn(sid, "current"); status("Stopped subagents · Ready"); return }; if (!sid || !store.state.running) throw new Error("No active turn"); cancelRequested = true; status("Cancelling…"); await client.cancelTurn(sid, store.state.turnId || "current") },
-    observe(eff: OverlayEffect) { const fin = eff.finished; if (!fin || fin.finish === toolCallsFinish) return; const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role; if (role !== undefined && role !== assistantRole) return; const tid = store.state.turnId; if (tid) { const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin; if (end) complete(end); return }; if (store.state.running) wake?.(); else if (waiting().length) drain() },
+    async submit(text: string, opts: { shell?: boolean; attachments?: PromptAttachment[] } = {}) { const sid = store.state.selected?.id; if (!sid) throw new Error("No session is open"); store.enqueue(text, sid, opts.shell, opts.attachments); if (store.state.running || active || holdDrainForHandoff) { status(store.state.turnId ? runningStatus() : `Queued · ${waiting().length} waiting`); return }; drain(); await draining },
+    async cancel() {
+      const sid = store.state.selected?.id
+      const isDraining = store.state.serverDraining || store.state.pendingServerUpdate?.currentProcessDraining === true
+      const runCancel = async (turn: string) => {
+        if (isDraining) holdDrainForHandoff = true
+        try { await client.cancelTurn(sid!, turn) } catch (e) { if (isDraining) holdDrainForHandoff = false; throw e }
+      }
+      if (sid && !store.state.running && store.state.selected?.busy) { status("Cancelling…"); await runCancel("current"); status("Cancelled · Ready"); return }
+      if (sid && !store.state.running && hasBusyDescendant(store.state)) { status("Stopping subagents…"); await runCancel("current"); status("Stopped subagents · Ready"); return }
+      if (!sid || !store.state.running) throw new Error("No active turn")
+      cancelRequested = true; status("Cancelling…"); await runCancel(store.state.turnId || "current")
+    },
+    releaseHandoffHold() { if (!holdDrainForHandoff) return; holdDrainForHandoff = false; if (!store.state.running && waiting().length) drain() },
+    observe(eff: OverlayEffect) { const fin = eff.finished; if (!fin || fin.finish === toolCallsFinish) return; const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role; if (role !== undefined && role !== assistantRole) return; const tid = store.state.turnId; if (tid) { const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin; if (end) complete(end); return }; if (store.state.running) wake?.(); else if (waiting().length && !holdDrainForHandoff) drain() },
     idle: () => draining,
   }
 }
@@ -765,7 +986,8 @@ export async function answerPrompt({ store, client }: { store: AppStore; client:
   if (!body) { store.set("status", decided); return }
   if (!store.beginInteractionResponse(id)) return
   try {
-    const r = await client.respondInteraction(id, body)
+    const useDrain = Boolean(client.drainUrl && interaction.session && store.inSelectedTree(interaction.session))
+    const r = await client.respondInteraction(id, body, useDrain ? { drain: true } : undefined)
     store.resolveInteraction(id)
     store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided)
   } catch (e) {
@@ -781,14 +1003,16 @@ export async function pagePromptMembers({ store, client }: { store: AppStore; cl
   if (page && (page.loading || !page.next)) return
   const offset = page ? page.offset + page.members.length : 0; store.set("promptMemberPage", { id, members: page?.members ?? [], offset: page?.offset ?? 0, loading: true })
   const req = store.state.promptMemberPage
-  try { const res = await client.listInteractionMembers(id, 5, page?.next); if (store.state.promptMemberPage === req) store.set("promptMemberPage", { id, offset, members: res.members ?? [], next: res.page?.nextCursor, loading: false }) }
+  const inter = store.state.interactions.find((i) => i.id === id)
+  const useDrain = Boolean(client.drainUrl && inter?.session && store.inSelectedTree(inter.session))
+  try { const res = await client.listInteractionMembers(id, 5, page?.next, useDrain ? { drain: true } : undefined); if (store.state.promptMemberPage === req) store.set("promptMemberPage", { id, offset, members: res.members ?? [], next: res.page?.nextCursor, loading: false }) }
   catch (e) { if (store.state.promptMemberPage === req) { store.set("promptMemberPage", page); store.set("status", `Could not list group members: ${String(e)}`) } }
 }
 export const startupInput = (state: AppState, localNames: readonly string[] = []): StartupInput => { const cat = extensionManager.catalogStatus(); return { notices: state.startupNotices, ...(state.ready ? { skills: state.skills, skillDiagnostics: state.skillDiagnostics, commands: state.backendCommands, commandDiagnostics: state.commandDiagnostics, shadowedCommands: state.backendCommands.filter((c) => (c.scope === "project" || c.scope === "user") && localNames.includes(`/${c.name}`)), ...(state.contextFiles ? { contextFiles: state.contextFiles } : {}) } : {}), ...(state.startupReady ? { mcp: state.mcpServers, bundles: state.bundles } : {}), ...(cat.loaded ? { extensions: extensionManager.list() } : {}), ...(cat.error ? { extensionsError: cat.error } : {}) } }
 
 export interface TerminalAccess { copy(t: string): boolean; suspend(): void; resume(): void; notify?(seq: string): void; onFocusChange?(h: (f: boolean) => void): () => void }
 export interface ComposerAccess { text(): string; setText(text: string): void }
-export interface ControllerOptions { client: HyaClient; store: AppStore; directory: string; remote?: boolean; registry?: CommandRegistry; quit?: (mode: "archive" | "background", msg?: string) => void; startup?: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint?: string; preferencesPath?: string; stateDir?: string; refreshExtensions?: () => Promise<void>; preferredPermissionMode?: string; terminal?: TerminalAccess; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; bridge?: (link: string, flags: BridgeFlags, onLine: (l: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (c: unknown[]) => void; reloadTui?: () => void; interceptSubmit?: (t: string) => Promise<{ text: string } | { blocked: string }>; structure?: StructureControl }
+export interface ControllerOptions { client: HyaClient; store: AppStore; directory: string; remote?: boolean; registry?: CommandRegistry; quit?: (mode: "archive" | "background", msg?: string) => void; startup?: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint?: string; preferencesPath?: string; stateDir?: string; refreshExtensions?: (sessionId?: string) => Promise<void>; preferredPermissionMode?: string; terminal?: TerminalAccess; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; bridge?: (link: string, flags: BridgeFlags, onLine: (l: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: (sessionId?: string) => void | Promise<void>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (c: unknown[]) => void; reloadTui?: (opts?: { reason?: ReloadReason; server?: string; dropServer?: boolean }) => void; interceptSubmit?: (t: string) => Promise<{ text: string } | { blocked: string }>; structure?: StructureControl }
 type FileRead = { size: number; data?: string } | { error: string }
 export const fileSuggestionLimit = 8
 export class NoProjectError extends Error { constructor() { super(noProjectStatus); this.name = "NoProjectError" } }
@@ -812,20 +1036,29 @@ export function createController({ client, store, directory, remote: startedRemo
   const sendNotification = (kind: NotifyKind, detail: string) => { if (terminal?.notify && shouldNotify({ notifications: store.state.notifications, focused: store.state.focused })) terminal.notify(notificationSequence(notificationBody(kind, detail))) }
   const notifyAsk = (id: string, kind: "permission" | "question", detail: string) => { if (id && !notifiedAsks.has(id)) { notifiedAsks.add(id); sendNotification(kind, detail) } }
   const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
-  const backend = createBackendLifecycle({ allowProject: trust.allow, allowProjectDecisions: trust.allowDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated: (id) => keeper.created(id), client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, probe, startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs, subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((f) => store.setFocused(f)) }, startGlobalStream: (o) => subscriptions.startGlobalStream(o), startStream: (id) => subscriptions.startStream(id), stopGlobalStream: () => subscriptions.stopGlobalStream(), stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, o) => resumer.resume(id, onCancel, o) })
+  const backend = createBackendLifecycle({ allowProject: trust.allow, allowProjectDecisions: trust.allowDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated: (id) => keeper.created(id), client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, probe, startRemoteBridge, home, onScopeChanged, onHandoffDone: () => turns.releaseHandoffHold(), status, isClosing: () => subscriptions.closing, refresh, refreshMessages: () => subscriptions.refreshMessages(), refreshVcs, subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((f) => store.setFocused(f)) }, startGlobalStream: (o) => subscriptions.startGlobalStream(o), startStream: (id) => subscriptions.startStream(id), stopGlobalStream: () => subscriptions.stopGlobalStream(), stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, o) => resumer.resume(id, onCancel, o) })
   const turns = createTurnRunner({ store, client, onEnd: (o) => { if (!store.state.focused) store.set("unseenOutcome", o.ok ? "finished" : "failed"); sendNotification(o.ok ? "turnFinished" : "turnFailed", o.ok ? (store.state.selected?.title ?? "") : o.detail) } })
-  const subscriptions = createSubscriptions({ store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: (s) => views.grantsChanged(s), refreshExtensions: refreshExtensions ?? (() => Promise.resolve()) })
+  const subscriptions = createSubscriptions({ store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: (s) => views.grantsChanged(s), refreshExtensions: refreshExtensions ?? (() => Promise.resolve()), refreshPinnedCatalog })
   const { refreshMessages, loadOlderMessages, scheduleRefresh, startStream, deleteSession } = subscriptions
   const modes = createModeSwitcher({ store, client, preferredMode: preferredPermissionMode, saveMode: preferencesPath ? (m) => savePreferences(preferencesPath, { permissionMode: m }) : undefined })
   const keeper = createSessionKeeper({ client: { getSession: (id) => client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`), archiveSession: async (id) => { await client.setArchived(id, true) } } })
 
-  async function readCommands(): Promise<CommandSummary[]> { const sid = store.state.selected?.id, l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(), diagnostics: [] }; if (store.state.selected?.id === sid) { store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics) }; return l.commands }
-  async function readSkills(): Promise<SkillListing> { const sid = store.state.selected?.id, [l] = await Promise.all([client.listSkills(sid), readCommands()]); if (store.state.selected?.id === sid) store.setSkills(l); return l }
+  async function readCommands(sid = store.state.selected?.id): Promise<CommandSummary[]> { const l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(sid), diagnostics: [] }; if (store.state.selected?.id === sid) { store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics) }; return l.commands }
+  async function readSkills(sid = store.state.selected?.id): Promise<SkillListing> { const [l] = await Promise.all([client.listSkills(sid), readCommands(sid)]); if (store.state.selected?.id === sid) store.setSkills(l); return l }
+  async function refreshPinnedCatalog(sid = store.state.selected?.id) {
+    const [agents, permissionModes] = await Promise.all([
+      client.listAgents(sid).catch(() => undefined),
+      client.listPermissionModes(sid).catch(() => undefined),
+      readSkills(sid).catch(() => undefined),
+    ])
+    if (store.state.selected?.id !== sid) return
+    batch(() => { if (agents) store.set("agents", agents); if (permissionModes) store.set("permissionModes", permissionModes) })
+  }
   async function refresh() {
     const sid = store.state.selected?.id, interactionSnapshot = store.beginInteractionSnapshot()
-    const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { if (store.state.selected?.id === sid) store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(), client.listPermissionModes().catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
+    const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(sid), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { if (store.state.selected?.id === sid) store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(sid), client.listPermissionModes(sid).catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
     const same = store.state.selected?.id === sid
-    store.applyCatalog({ sessions, interactions, models, agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }, interactionSnapshot); if (skills && same) store.setSkills(skills)
+    store.applyCatalog({ sessions, interactions, models, agents: same ? agents : store.state.agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes && same ? { permissionModes } : {}), ...(projects ? { projects } : {}) }, interactionSnapshot); if (skills && same) store.setSkills(skills)
   }
   async function refreshProjects() { try { store.setProjects(await client.listProjects()) } catch (e) { store.set("projectsError", errorLine(e)); throw e } }
   const refreshTodos = async () => { if (store.state.selected) store.set("todos", await client.getSessionTodo(store.state.selected.id).catch(() => store.state.todos)) }
@@ -837,9 +1070,13 @@ export function createController({ client, store, directory, remote: startedRemo
     const listed = o?.prefetched ?? store.state.sessions.find((r) => r.id === sid), session = o?.prefetched ?? await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sid)}`).catch((e: unknown) => { if (listed) return listed; throw e })
     const project = session.projectId ? store.state.projects.find((r) => r.id === session.projectId) ?? await client.getProject(session.projectId) : undefined
     if (project && !await allowInteractiveProject([session.workdir, session.parent ? client.directory : projectScope(project, directory, backend.remote), ...project.roots])) return false
+    const prevGen = store.state.selected?.runtimeGeneration
     const opened = beforeOpen ? await beforeOpen(session) : session
-    if (!session.parent) { if (project) activateProject(project); else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) { const ch = client.directory !== session.workdir; client.setDirectory(session.workdir); if (ch) void onScopeChanged?.() } }
-    store.openSession(opened); if (!o?.skipMessages) await refreshMessages(); void refreshTodos(); void refreshVcs(); startStream(session.id); return true
+    let scopeChanged = false
+    if (!session.parent) { if (project) { const nextScope = projectScope(project, directory, backend.remote); scopeChanged = store.state.activeProjectId !== project.id || client.directory !== nextScope; activateProject(project, { skipScopeRefresh: true }) } else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) { scopeChanged = client.directory !== session.workdir; client.setDirectory(session.workdir) } }
+    store.openSession(opened); if (!o?.skipMessages) await refreshMessages(); void refreshTodos(); void refreshVcs(); startStream(session.id)
+    if (scopeChanged || (opened.runtimeGeneration && opened.runtimeGeneration !== prevGen)) { void onScopeChanged?.(opened.id); void refreshPinnedCatalog(opened.id) }
+    return true
   }
   async function switchProject(id: string): Promise<boolean> {
     if (trust.exiting || backend.projectOpeningBlocked) return false
@@ -849,6 +1086,7 @@ export function createController({ client, store, directory, remote: startedRemo
   }
   async function newSession(agentArg?: string, modelArg?: string, o: { temporary?: boolean } = {}) {
     if (trust.exiting || backend.projectOpeningBlocked) return
+    await backend.ensureLatestServerForNewSession()
     const placement = sessionPlacement({ project: activeProject(store.state), directory, remote: backend.remote, ...(o.temporary ? { temporary: true } : {}) })
     if (!placement) { status(noProjectStatus); void openProjectOverlay(); throw new NoProjectError() }
     const session = await client.createSession(agentArg ?? store.state.pendingAgent ?? "", modelArg || store.state.pendingModel || "", placement, { ephemeral: true })
@@ -915,8 +1153,8 @@ export function createController({ client, store, directory, remote: startedRemo
     else if (cmd.command.startsWith("pane.")) return paneCommand(cmd as PaneHostCommand, origin)
     return undefined
   }
-  const views = createViewsController({ store, client, directory, ui, refresh, openPicker, readSkills, fillInput: (t) => composer?.setText(t), copyText: (t) => terminal?.copy(t) ?? false, refreshExtensions: refreshExtensions ?? (() => Promise.resolve()), savePreferences: (p) => { if (preferencesPath) savePreferences(preferencesPath, p) }, selectAgent: (a) => selectAgent({ store, client, actions }, a), pickModel: (p, onChosen) => openModelPicker({ store, client, actions }, { title: `Model · pick one of ${p}'s models for this session`, highlight: p, onChosen }) })
-  const reloader = createReloader({ store, client, structure, preferencesPath, refreshExtensions, reloadTui, readSkills, readCommands })
+  const views = createViewsController({ store, client, directory, ui, refresh, openPicker, readSkills: () => readSkills(), fillInput: (t) => composer?.setText(t), copyText: (t) => terminal?.copy(t) ?? false, refreshExtensions: () => (refreshExtensions ? refreshExtensions(store.state.selected?.id) : Promise.resolve()), savePreferences: (p) => { if (preferencesPath) savePreferences(preferencesPath, p) }, selectAgent: (a) => selectAgent({ store, client, actions }, a), pickModel: (p, onChosen) => openModelPicker({ store, client, actions }, { title: `Model · pick one of ${p}'s models for this session`, highlight: p, onChosen }) })
+  const reloader = createReloader({ store, client, structure, preferencesPath, refreshExtensions, reloadTui, readSkills, readCommands, refreshPinnedCatalog, handoff: (u) => backend.handoff(u) })
   const revert = createRevertController({ store, client, composer: () => composer, openSession, refresh, openPicker })
   const resumer = createResumer({ store, openSession, openPicker, client: { listSessions: (o) => client.listSessions(o), setArchived: (id, a) => client.setArchived(id, a) }, refresh: async () => { store.setSessions(await client.listSessions()) } })
   async function reviewPending() { const p = store.state.interactions.find((i) => i.session && !treeSessionIds(store.state.selected?.id ?? "", store.state.sessions).has(i.session)); if (!p?.session) { status("No pending request in another session"); return }; await resumer.resume(await keeper.rootOf(await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(p.session)}`))) }
@@ -928,7 +1166,7 @@ export function createController({ client, store, directory, remote: startedRemo
     projectTrust: (a) => trust.command(activeProject(store.state)?.roots[0] ?? client.directory, a), copyText: (t) => terminal?.copy(t) ?? false,
     undo: () => revert.undo(), redo: () => revert.redo(), fork: () => revert.fork(), reconnect: () => backend.reconnectNow(), disconnectRemote: () => backend.disconnectRemote(),
     connectRemote: async (args) => { const { link, flags } = parseConnectRemote(args); if (link === undefined) { secret.clear(); secretFlags = flags; store.set("secretEntry", { title: "Relay link", length: 0, hint: secretEntryHint }); status("") } else await backend.connectRemote(link, flags) },
-    cancelTurn: () => turns.cancel(), sendPrompt: (t) => submit(t, "message"), reload: (t) => reloader.run(t), resume: (id) => resumer.resume(id),
+    cancelTurn: () => turns.cancel(), sendPrompt: (t) => submit(t, "message"), reload: (t, o) => reloader.run(t, o), resume: (id) => resumer.resume(id),
     requestPermissionMode: (m) => modes.request(m), savePreferences: savePreferencesPatch, expandChip: (i) => ui.expandChip?.(i) ?? false, pasteClipboard: (r) => ui.pasteClipboard?.(r) ?? Promise.resolve(false),
     paneBounds: () => new Map([...(ui.paneBounds ?? [])].map(([id, read]) => [id, read()])), loadPaneLayout: () => { if (!preferencesPath) throw new Error("No TUI preferences path configured"); return { layout: loadPaneLayout(preferencesPath), path: preferencesPath } },
   }

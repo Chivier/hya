@@ -1800,6 +1800,7 @@ name = "hya-store"
 version = "0.0.0"
 dependencies = [
  "allocator-api2",
+ "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "bytes",

@@ -253,6 +253,14 @@ impl RelayHost {
     }
 
     pub async fn connect(&self, settings: RelaySettings) -> Result<RelayLink, RelayHostError> {
+        self.connect_with_override_identity(settings, None).await
+    }
+
+    async fn connect_with_override_identity(
+        &self,
+        settings: RelaySettings,
+        override_id: Option<(Arc<RelayIdentity>, bool)>,
+    ) -> Result<RelayLink, RelayHostError> {
         let inner = &self.inner;
         let mut ctrl = inner.control.lock().await;
         if inner.stopped.load(Ordering::SeqCst) {
@@ -275,7 +283,10 @@ impl RelayHost {
         };
         let client = RelayClient::new(addr.clone(), cfg)
             .map_err(|e| RelayHostError::InvalidArgument(e.to_string()))?;
-        let (id, persisted) = self.identity_for(&settings)?;
+        let (id, persisted) = match override_id {
+            Some(pair) => pair,
+            None => self.identity_for(&settings)?,
+        };
         if let Some(prev) = ctrl.take() {
             stop_session(prev).await;
         }
@@ -301,6 +312,68 @@ impl RelayHost {
             h(Some(&settings));
         }
         Ok(link_of(&addr, &settings, &id))
+    }
+
+    /// Snapshot current relay settings (and ephemeral key material if applicable)
+    /// for seamless Tier 2 binary handoff over the owner-only control socket.
+    #[must_use]
+    pub(crate) fn export_handoff_state(&self) -> Option<crate::daemon_handoff::RelayHandoffState> {
+        let s = lock(&self.inner.shared);
+        let settings = s.settings.as_ref()?;
+        let ephemeral_identity_json = if settings.ephemeral || !s.persisted {
+            s.identity.as_ref().and_then(|id| id.to_json().ok())
+        } else {
+            None
+        };
+        Some(crate::daemon_handoff::RelayHandoffState {
+            proxy_url: settings.proxy_url.clone(),
+            transport: match settings.transport {
+                Transport::Auto => "auto".into(),
+                Transport::Grpc => "grpc".into(),
+                Transport::Ws => "ws".into(),
+            },
+            extra_ca: settings.extra_ca.clone(),
+            ephemeral: settings.ephemeral,
+            ephemeral_identity_json,
+        })
+    }
+
+    /// Restore relay connection on the successor process using exported handoff state.
+    pub(crate) async fn restore_handoff_state(
+        &self,
+        state: crate::daemon_handoff::RelayHandoffState,
+    ) -> Result<RelayLink, RelayHostError> {
+        let transport = match state.transport.as_str() {
+            "grpc" => Transport::Grpc,
+            "ws" => Transport::Ws,
+            _ => Transport::Auto,
+        };
+        let settings = RelaySettings {
+            proxy_url: state.proxy_url,
+            transport,
+            extra_ca: state.extra_ca,
+            ephemeral: state.ephemeral,
+        };
+        let override_id = match state.ephemeral_identity_json {
+            Some(json) => Some((
+                Arc::new(RelayIdentity::from_json(&json).map_err(RelayHostError::Identity)?),
+                false,
+            )),
+            None => None,
+        };
+        self.connect_with_override_identity(settings, override_id)
+            .await
+    }
+
+    /// Stop the relay control loop so a successor process can claim the room, while
+    /// keeping existing Noise streams alive for draining pinned sessions.
+    pub(crate) async fn disconnect_control_keep_streams(&self) {
+        let mut ctrl = self.inner.control.lock().await;
+        if let Some(sess) = ctrl.take() {
+            stop_session(sess).await;
+        }
+        let mut s = lock(&self.inner.shared);
+        s.state = RelayState::Disconnected;
     }
 
     fn identity_for(
@@ -775,6 +848,39 @@ impl RelayIdentity {
                 .map_err(|e| e.to_string())?,
             psk: Psk::from_bytes(*key("psk", &file.psk)?),
         }))
+    }
+    fn to_json(&self) -> Result<String, String> {
+        let f = IdentityFile {
+            version: 1,
+            ed25519: B64.encode(self.signing.to_bytes()),
+            x25519: B64.encode(self.noise.secret()),
+            psk: B64.encode(self.psk.as_bytes()),
+        };
+        serde_json::to_string(&f).map_err(|e| e.to_string())
+    }
+    fn from_json(text: &str) -> Result<Self, String> {
+        let file: IdentityFile =
+            serde_json::from_str(text).map_err(|_| "invalid relay identity JSON".to_owned())?;
+        if file.version != 1 {
+            return Err(format!(
+                "unsupported relay identity version {}",
+                file.version
+            ));
+        }
+        let key = |field: &str, v: &str| -> Result<Zeroizing<[u8; 32]>, String> {
+            let b = Zeroizing::new(B64.decode(v).map_err(|_| format!("bad `{field}`"))?);
+            Ok(Zeroizing::new(
+                b.as_slice()
+                    .try_into()
+                    .map_err(|_| format!("`{field}` not 32 bytes"))?,
+            ))
+        };
+        Ok(Self {
+            signing: SigningKey::from_bytes(&*key("ed25519", &file.ed25519)?),
+            noise: StaticKeypair::from_secret(*key("x25519", &file.x25519)?)
+                .map_err(|e| e.to_string())?,
+            psk: Psk::from_bytes(*key("psk", &file.psk)?),
+        })
     }
     fn save(&self, path: &Path) -> Result<(), String> {
         let f = IdentityFile {

@@ -700,12 +700,13 @@ pub(crate) async fn prepare_source(
             });
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
             let has_modes = !parts.permission_modes.is_empty();
+            let bundle_digest = Some(bundle.digest().to_owned());
             let (tools, hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
                 (
                     crate::tool_loader::prepare_v3_tools(bundle, raw)
                         .map_err(CoreError::Invalid)?,
                     crate::app::native_v3::hooks::entries(bundle, raw, host, has_modes)?,
-                    raw.stateful_reducer()?,
+                    raw.stateful_reducer_with_digest(bundle_digest)?,
                 )
             } else {
                 let lazy = Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>;
@@ -717,7 +718,11 @@ pub(crate) async fn prepare_source(
                     )
                     .map_err(CoreError::Invalid)?,
                     crate::app::native_v3::hooks::entries_lazy(bundle, &loaded, host, has_modes)?,
-                    crate::tool_loader::stateful_reducer_lazy(&loaded.description, lazy)?,
+                    crate::tool_loader::stateful_reducer_lazy_with_digest(
+                        &loaded.description,
+                        lazy,
+                        bundle_digest,
+                    )?,
                 )
             };
             let native_apis = crate::app::native_v3::apis(bundle, &loaded)?;

@@ -22,6 +22,7 @@ impl SessionEngine {
             CoreError::Invalid("session workdir required for summarize_session".into())
         })?;
         let binding = self.bind_session_runtime(session, &workdir).await?;
+        let generation = self.generation_for_session(Some(session));
         let model = proj
             .session
             .model
@@ -30,7 +31,7 @@ impl SessionEngine {
         let (errors, (_, depth), router) = (
             HostErrors::default(),
             self.session_lineage(session).await?,
-            self.provider_router(),
+            generation.provider_router(),
         );
         let (log, models) = (
             TurnLog {
@@ -42,7 +43,7 @@ impl SessionEngine {
             TurnModels {
                 engine: self,
                 depth,
-                router: &router,
+                router,
                 resolved: None,
                 cancel: None,
                 errors: &errors,
@@ -61,7 +62,7 @@ impl SessionEngine {
             message,
             model: &model,
             projection: &proj,
-            window: model_window(&router, &model, self.compact_max_context),
+            window: model_window(router, &model, generation.compact_max_context()),
             overhead_tokens: 0,
             pressure: None,
             workdir: &workdir,

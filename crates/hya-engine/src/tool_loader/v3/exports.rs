@@ -67,7 +67,16 @@ impl<T> LazyTarget<T> {
 impl LoadedV3 {
     /// Bind this generation's reducer descriptor to the store interface.
     pub fn stateful_reducer(&self) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-        make_reducer(&self.description, |h| {
+        self.stateful_reducer_with_digest(None)
+    }
+
+    /// Bind this generation's reducer descriptor with a bundle digest so
+    /// upgrades keeping the same `schema_version` never reuse stale snapshots.
+    pub fn stateful_reducer_with_digest(
+        &self,
+        digest: Option<String>,
+    ) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
+        make_reducer(&self.description, digest, |h| {
             LazyTarget::eager(ReducerCalls::new(self, h))
         })
     }
@@ -78,11 +87,21 @@ pub fn stateful_reducer_lazy(
     description: &DescribeResponse,
     loader: Arc<dyn LazyV3Loader>,
 ) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-    make_reducer(description, |_| LazyTarget::lazy(loader))
+    stateful_reducer_lazy_with_digest(description, loader, None)
+}
+
+/// Bind a reducer descriptor lazily with an optional implementation digest.
+pub fn stateful_reducer_lazy_with_digest(
+    description: &DescribeResponse,
+    loader: Arc<dyn LazyV3Loader>,
+    digest: Option<String>,
+) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
+    make_reducer(description, digest, |_| LazyTarget::lazy(loader))
 }
 
 fn make_reducer(
     desc: &DescribeResponse,
+    digest: Option<String>,
     target: impl FnOnce(u64) -> LazyTarget<Arc<ReducerCalls>>,
 ) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
     let mut it = desc
@@ -107,6 +126,7 @@ fn make_reducer(
     }
     Ok(Some(Arc::new(NativeReducer {
         descriptor: d.clone(),
+        digest,
         handle,
         target: target(handle),
     })))
@@ -114,6 +134,7 @@ fn make_reducer(
 
 struct NativeReducer {
     descriptor: b::ReducerRegistration,
+    digest: Option<String>,
     handle: u64,
     target: LazyTarget<Arc<ReducerCalls>>,
 }
@@ -298,6 +319,9 @@ impl StatefulReducer for NativeReducer {
     }
     fn schema_version(&self) -> u32 {
         self.descriptor.schema_version
+    }
+    fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
     }
     fn observed_bundles(&self) -> &[String] {
         &self.descriptor.observed_bundles

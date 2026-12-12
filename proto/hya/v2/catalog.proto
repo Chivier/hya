@@ -173,6 +173,9 @@ message ListAgentsRequest {
   string directory = 1;
   // Standard pagination controls.
   PageRequest page = 2;
+  // List agents from this session's pinned runtime generation instead of the
+  // latest scope generation. Wins over `directory`.
+  string session = 3;
 }
 
 // One selectable agent.
@@ -398,6 +401,9 @@ message ListBundlesRequest {
   // Absolute inventory directory. Surrounding whitespace is trimmed. An
   // empty value lists user and first-party bundles only.
   string directory = 1;
+  // Optional session id to inspect the bundle inventory visible to that
+  // session's pinned generation.
+  string session = 2;
 }
 
 message ListBundlesResponse {
@@ -686,6 +692,9 @@ message ListToolsRequest {
   string directory = 1;
   // Standard pagination controls.
   PageRequest page = 2;
+  // Optional session id to list tools from that session's pinned runtime
+  // generation.
+  string session = 3;
 }
 
 // One tool registry entry.
@@ -737,6 +746,9 @@ message ListPermissionModesResponse {
 message ListTuiExtensionsRequest {
   // Directory scope (absolute). Empty lists the global view.
   string directory = 1;
+  // Optional session id: when set, return the TUI extensions belonging to
+  // that session's pinned runtime generation so active sessions stay isolated.
+  string session = 2;
 }
 
 message TuiExtensionDescriptor {
@@ -767,6 +779,8 @@ message TuiExtensionFile {
 
 message ListTuiExtensionsResponse {
   repeated TuiExtensionDescriptor extensions = 1;
+  // Runtime generation of the returned TUI extension descriptors.
+  uint64 generation = 2;
 }
 
 message RemoveProviderRequest {

@@ -1038,7 +1038,11 @@ impl TurnToolGate<'_> {
         if !self.ctx.own_call
             && let Some(code) = hidden_behind(
                 self.ctx.offered,
-                self.ctx.engine.code_tool.as_ref(),
+                self.ctx
+                    .engine
+                    .generation_for_session(Some(self.ctx.session))
+                    .code_tool
+                    .as_ref(),
                 &c.name,
                 r.is_code_only(),
             )
