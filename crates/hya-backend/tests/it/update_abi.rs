@@ -2493,4 +2493,318 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
         succeeded(other_list_after.clone());
         assert!(String::from_utf8_lossy(&other_list_after.stdout).contains("3.0.0"));
     }
+
+    // Case 8 (Round 5 Finding #1 — copied data dir divergence): copying the data directory while
+    // idle preserves `registry_id` and `generation = 1`; if original upgrades 1.0.0 -> 2.0.0 (gen 2)
+    // and the copy independently installs 3.0.0 (gen 2), rollback MUST reject the copy's divergent
+    // `commit_id` BEFORE mutating either registry or release links.
+    {
+        let env = UpdateEnv::new();
+        let work = env.root.join("r5-copied-dir");
+        let sample_dir = work.join("sample");
+        fs::create_dir_all(&sample_dir).unwrap();
+
+        let hya_for_data = |data_dir: &Path| {
+            let mut cmd = Command::new(hya_bin());
+            cmd.current_dir(&work)
+                .env("HYA_BUILTIN_BUNDLES", "bare")
+                .env_remove("HYA_HOME")
+                .env("XDG_CONFIG_HOME", env.root.join("config"))
+                .env("XDG_DATA_HOME", data_dir)
+                .env("XDG_STATE_HOME", env.root.join("state"))
+                .env("XDG_CACHE_HOME", env.root.join("cache"));
+            cmd
+        };
+
+        for v in [1u32, 2u32, 3u32] {
+            write(
+                &sample_dir.join("bundle.yaml"),
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: test/sample, publisher: test, version: {v}.0.0 }}\n"
+                ),
+            );
+            succeeded(
+                hya_for_data(&env.root.join("data"))
+                    .args(["bundle", "pack"])
+                    .arg(&sample_dir)
+                    .arg(work.join(format!("{v}.hyabundle")))
+                    .output()
+                    .unwrap(),
+            );
+        }
+        succeeded(
+            hya_for_data(&env.root.join("data"))
+                .args(["bundle", "install"])
+                .arg(work.join("1.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+
+        // Copy the data dir BEFORE the 9.9.2 upgrade so both share the exact same `registry_id`
+        // and `generation = 1`.
+        fn copy_tree(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for ent in fs::read_dir(src).unwrap() {
+                let ent = ent.unwrap();
+                let ty = ent.file_type().unwrap();
+                let to = dst.join(ent.file_name());
+                if ty.is_dir() {
+                    copy_tree(&ent.path(), &to);
+                } else {
+                    fs::copy(ent.path(), &to).unwrap();
+                }
+            }
+        }
+        let copied_data = env.root.join("copied-data");
+        copy_tree(&env.root.join("data"), &copied_data);
+
+        let plan2 = work.join("plan2.json");
+        write(
+            &plan2,
+            serde_json::to_string(&json!({
+                "expected_generation": 1,
+                "bundles_mode": "all",
+                "entries": [{
+                    "bundle_id": "test/sample",
+                    "version": "2.0.0",
+                    "archive_path": work.join("2.hyabundle"),
+                    "native_abi_required": false
+                }]
+            }))
+            .unwrap(),
+        );
+        for (version, plan_opt) in [("9.9.1", None), ("9.9.2", Some(plan2.as_path()))] {
+            let name = format!("hya-{version}-{target}");
+            let package = env.releases.join(&name);
+            let preflight_arm = match plan_opt {
+                Some(pf) => format!(
+                    "update-preflight) if [ \"$2\" = --plan ]; then cp '{}' \"$3\"; else exec \"$HYA_TEST_REAL_HYA\" \"$@\"; fi ;;",
+                    pf.display()
+                ),
+                None => "update-preflight) exec \"$HYA_TEST_REAL_HYA\" \"$@\";;".to_owned(),
+            };
+            executable(
+                &package.join("bin/hya"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n{preflight_arm}\n--version) echo 'hya {version}';;\n*) exit 0;;\nesac\n"
+                ),
+            );
+            executable(
+                &package.join("lib/hya/bin/bun"),
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+            );
+            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+            let opentui_dir =
+                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+            write(
+                &opentui_dir.join("package.json"),
+                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+            );
+            write(&package.join("lib/hya/bun-adapter/build"), version);
+            write(
+                &package.join("lib/hya/tui/frontend-version.ts"),
+                format!("export const frontendVersion = \"{version}\"\n"),
+            );
+            write(&package.join("lib/hya/tui-web/build"), version);
+            let dir = env.releases.join(format!("download/v{version}"));
+            fs::create_dir_all(&dir).unwrap();
+            let filename = format!("{name}.tar.gz");
+            let archive = dir.join(&filename);
+            succeeded(
+                Command::new("tar")
+                    .args(["-czf"])
+                    .arg(&archive)
+                    .arg(&name)
+                    .current_dir(&env.releases)
+                    .output()
+                    .unwrap(),
+            );
+            write(
+                &dir.join("SHA256SUMS"),
+                format!(
+                    "{}  {filename}\n",
+                    digest_bytes(&fs::read(&archive).unwrap())
+                ),
+            );
+        }
+
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--version", "9.9.1", "--no-bundles", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--version", "9.9.2", "--bundles=all", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+
+        // Diverge the copied data dir to generation 2 with 3.0.0.
+        succeeded(
+            hya_for_data(&copied_data)
+                .args(["bundle", "install"])
+                .arg(work.join("3.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+
+        let rb_copy = env
+            .hya(Path::new(&hya_bin()))
+            .env("XDG_DATA_HOME", &copied_data)
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !rb_copy.status.success(),
+            "rollback must reject copied data dir with divergent commit_id at same generation"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        let copy_list = hya_for_data(&copied_data)
+            .args(["bundle", "list"])
+            .output()
+            .unwrap();
+        succeeded(copy_list.clone());
+        let copy_txt = String::from_utf8_lossy(&copy_list.stdout);
+        assert!(
+            copy_txt.contains("3.0.0") && !copy_txt.contains("1.0.0"),
+            "copied data dir must keep 3.0.0 untouched, got:\n{copy_txt}"
+        );
+
+        // Rolling back with the original data dir succeeds and restores 9.9.1 / 1.0.0.
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        assert!(bundle_list(&env, &work).contains("1.0.0"));
+    }
+
+    // Case 9 (Round 5 Finding #2 — binary-only upgrade with directory at rollback snapshot):
+    // `--bundles=none` must still reject a directory at `.last-registry-rollback.json` BEFORE
+    // publishing 9.9.2.
+    {
+        let (env, _work) = setup_v2("r5-binary-only-dir");
+        let saved_rb = env.prefix.join("lib/hya/.last-registry-rollback.json");
+        fs::remove_file(&saved_rb).unwrap();
+        fs::create_dir(&saved_rb).unwrap();
+
+        let u3 = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--version", "9.9.3", "--bundles=none", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !u3.status.success(),
+            "binary-only upgrade must fail when .last-registry-rollback.json is a directory"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+    }
+
+    // Case 10 (Round 5 Finding #3 — zero writes when opening pre-identity registry for reads):
+    // a read-only pre-identity DB must allow `bundle list`, and `update --rollback` against an
+    // unrelated writable pre-identity DB must fail WITHOUT creating `bundle_registry_identity`.
+    {
+        let (env, work) = setup_v2("r5-pre-identity-ro");
+        let other_data = env.root.join("other-pre-id");
+        let hya_other = |d: &Path| {
+            let mut cmd = Command::new(hya_bin());
+            cmd.current_dir(&work)
+                .env("HYA_BUILTIN_BUNDLES", "bare")
+                .env_remove("HYA_HOME")
+                .env("XDG_CONFIG_HOME", env.root.join("config"))
+                .env("XDG_DATA_HOME", d)
+                .env("XDG_STATE_HOME", env.root.join("state"))
+                .env("XDG_CACHE_HOME", env.root.join("cache"));
+            cmd
+        };
+        succeeded(
+            hya_other(&other_data)
+                .args(["bundle", "install"])
+                .arg(work.join("2.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+        succeeded(
+            hya_other(&other_data)
+                .args(["bundle", "install"])
+                .arg(work.join("3.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+
+        let other_db = other_data.join("hya/bundles/registry.sqlite3");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let has_identity_table = |db_path: &Path| -> bool {
+            rt.block_on(async {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+                    .await
+                    .unwrap();
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_registry_identity')",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+                exists
+            })
+        };
+        rt.block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&format!("sqlite://{}", other_db.display()))
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE IF EXISTS bundle_registry_identity")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        });
+        assert!(!has_identity_table(&other_db));
+
+        // Copy to a read-only registry file and verify `bundle list` succeeds with zero writes.
+        let ro_data = env.root.join("ro-pre-id");
+        let ro_db = ro_data.join("hya/bundles/registry.sqlite3");
+        fs::create_dir_all(ro_db.parent().unwrap()).unwrap();
+        fs::copy(&other_db, &ro_db).unwrap();
+        fs::set_permissions(&ro_db, fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_list = hya_other(&ro_data)
+            .args(["bundle", "list"])
+            .output()
+            .unwrap();
+        fs::set_permissions(&ro_db, fs::Permissions::from_mode(0o644)).unwrap();
+        succeeded(ro_list.clone());
+        assert!(String::from_utf8_lossy(&ro_list.stdout).contains("3.0.0"));
+
+        // Rollback against the writable pre-identity DB must reject WITHOUT creating the table.
+        let rb_other = env
+            .hya(Path::new(&hya_bin()))
+            .env("XDG_DATA_HOME", &other_data)
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(!rb_other.status.success());
+        assert!(
+            !has_identity_table(&other_db),
+            "rejected rollback identity check must not mutate unrelated pre-identity DB schema"
+        );
+    }
 }

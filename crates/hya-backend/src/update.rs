@@ -2566,18 +2566,42 @@ async fn run_rollback(
                     .as_deref()
                     .is_none_or(|bound| prev_target_str == bound);
             if pair_matches {
-                if let Some(expected_reg_id) = rb.registry_id.as_deref() {
+                if rb.registry_id.is_some() || rb.commit_id.is_some() {
                     let Some(reg) = admin::existing_registry().await? else {
                         bail!(
-                            "refusing rollback: saved bundle registry snapshot belongs to registry {expected_reg_id}, but no bundle registry exists in the current data directory"
+                            "refusing rollback: saved bundle registry snapshot belongs to a specific registry, but no bundle registry exists in the current data directory"
                         );
                     };
-                    let actual_reg_id = reg.registry_id().await?;
-                    if actual_reg_id.as_deref() != Some(expected_reg_id) {
-                        bail!(
-                            "refusing rollback: saved bundle registry snapshot belongs to registry {expected_reg_id}, but the active data directory contains a different registry ({})",
-                            actual_reg_id.as_deref().unwrap_or("uninitialized")
-                        );
+                    let actual_identity = reg.registry_identity().await?;
+                    if let Some(expected_reg_id) = rb.registry_id.as_deref() {
+                        let actual_reg_id = actual_identity.as_ref().map(|(id, _)| id.as_str());
+                        if actual_reg_id != Some(expected_reg_id) {
+                            bail!(
+                                "refusing rollback: saved bundle registry snapshot belongs to registry {expected_reg_id}, but the active data directory contains a different registry ({})",
+                                actual_reg_id.unwrap_or("uninitialized")
+                            );
+                        }
+                    }
+                    if let Some(expected_commit) = rb.commit_id.as_deref() {
+                        let live_gen = reg.snapshot().await?.generation;
+                        let actual_commit = actual_identity
+                            .as_ref()
+                            .map(|(_, c)| c.as_str())
+                            .unwrap_or("");
+                        if live_gen < rb.committed_generation
+                            || (live_gen == rb.committed_generation
+                                && actual_commit != expected_commit)
+                        {
+                            bail!(
+                                "refusing rollback: saved bundle registry snapshot commit {expected_commit} (gen {}) does not match active registry commit {} (gen {live_gen})",
+                                rb.committed_generation,
+                                if actual_commit.is_empty() {
+                                    "uninitialized"
+                                } else {
+                                    actual_commit
+                                }
+                            );
+                        }
                     }
                 }
                 Some(rb)
@@ -2624,6 +2648,16 @@ async fn run_rollback(
                     RollbackApplyOutcome::RegistryIdentityMismatch { expected, actual } => {
                         bail!(
                             "refusing rollback: saved bundle registry snapshot belongs to registry {expected}, not active registry {actual}"
+                        );
+                    }
+                    RollbackApplyOutcome::CommitIdentityMismatch {
+                        expected,
+                        actual,
+                        expected_generation,
+                        actual_generation,
+                    } => {
+                        bail!(
+                            "refusing rollback: saved bundle registry snapshot commit {expected} (gen {expected_generation}) does not match active registry commit {actual} (gen {actual_generation})"
                         );
                     }
                     RollbackApplyOutcome::GenerationMismatch { expected, actual } => {
@@ -2851,8 +2885,9 @@ async fn rebase_prior_rollback_after_compensation(
     let Some(reg) = admin::existing_registry().await? else {
         return Ok(());
     };
+    let actual_identity = reg.registry_identity().await?;
     if let Some(expected_id) = prior_rb.registry_id.as_deref()
-        && reg.registry_id().await?.as_deref() != Some(expected_id)
+        && actual_identity.as_ref().map(|(id, _)| id.as_str()) != Some(expected_id)
     {
         return Ok(());
     }
@@ -2861,6 +2896,12 @@ async fn rebase_prior_rollback_after_compensation(
         return Ok(());
     }
     prior_rb.committed_generation = expected_post_gen;
+    if let Some((reg_id, commit_id)) = actual_identity {
+        prior_rb.registry_id = Some(reg_id);
+        if !commit_id.is_empty() {
+            prior_rb.commit_id = Some(commit_id);
+        }
+    }
     let updated = serde_json::to_vec_pretty(&prior_rb)
         .context("serialize rebased prior registry rollback snapshot")?;
     write_private_bytes_atomic(saved_rb, &updated).with_context(|| {
@@ -3017,14 +3058,14 @@ async fn run_upgrade(
         .ok()
         .and_then(|b| serde_json::from_slice::<UpdatePreflightPlan>(&b).ok())
         .is_some_and(|p| !p.entries.is_empty());
-    if plan_has_entries && let Ok(meta) = fs::symlink_metadata(&saved_rb) {
+    if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
         if meta.file_type().is_dir() {
             bail!(
-                "persist registry rollback snapshot {}: Is a directory",
+                "cannot replace or remove registry rollback snapshot {}: Is a directory",
                 saved_rb.display()
             );
         }
-        if meta.file_type().is_file() {
+        if plan_has_entries && meta.file_type().is_file() {
             fs::File::open(&saved_rb)
                 .with_context(|| format!("read prior rollback snapshot {}", saved_rb.display()))?;
         }
@@ -3157,10 +3198,37 @@ async fn run_upgrade(
     let saved_rb_bak = prep
         .prefix
         .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
-    let mut saved_rb_had_prior = false;
-    let mut saved_rb_replaced = false;
+    let mut saved_rb_prior_symlink: Option<PathBuf> = None;
+    let mut saved_rb_had_prior_file = false;
+    let mut saved_rb_modified = false;
     let activate_res = (|| -> Result<()> {
         let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
+        if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
+            if meta.file_type().is_dir() {
+                bail!(
+                    "cannot replace or remove registry rollback snapshot {}: Is a directory",
+                    saved_rb.display()
+                );
+            }
+            if meta.file_type().is_symlink() {
+                saved_rb_prior_symlink = Some(
+                    fs::read_link(&saved_rb)
+                        .with_context(|| format!("read symlink {}", saved_rb.display()))?,
+                );
+            } else if meta.file_type().is_file() {
+                let _ = fs::remove_file(&saved_rb_bak);
+                if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
+                    fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
+                        format!(
+                            "backup prior rollback snapshot {} -> {}",
+                            saved_rb.display(),
+                            saved_rb_bak.display()
+                        )
+                    })?;
+                }
+                saved_rb_had_prior_file = true;
+            }
+        }
         if has_registry_rollback {
             let old_cur_target = fs::read_link(install_layout::current_link(&prep.prefix)).ok();
             let raw = fs::read(&rb_path)
@@ -3171,39 +3239,28 @@ async fn run_upgrade(
             rb.previous_release_target = old_cur_target.map(|p| p.to_string_lossy().into_owned());
             let bytes = serde_json::to_vec_pretty(&rb)
                 .context("serialize bound registry rollback snapshot")?;
-            if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
-                if meta.file_type().is_dir() {
-                    bail!(
-                        "persist registry rollback snapshot {}: Is a directory",
-                        saved_rb.display()
-                    );
-                }
-                if meta.file_type().is_file() {
-                    let _ = fs::remove_file(&saved_rb_bak);
-                    if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
-                        fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
-                            format!(
-                                "backup prior rollback snapshot {} -> {}",
-                                saved_rb.display(),
-                                saved_rb_bak.display()
-                            )
-                        })?;
-                    }
-                    saved_rb_had_prior = true;
-                }
-            }
             write_private_bytes_atomic(&saved_rb, &bytes)?;
-            saved_rb_replaced = true;
+            saved_rb_modified = true;
+        } else if saved_rb_had_prior_file || saved_rb_prior_symlink.is_some() {
+            fs::remove_file(&saved_rb).with_context(|| {
+                format!(
+                    "remove stale registry rollback snapshot {}",
+                    saved_rb.display()
+                )
+            })?;
+            saved_rb_modified = true;
         }
         activate_immutable_release(&prep.prefix, &staged.release_id)?;
         Ok(())
     })();
     if let Err(err) = activate_res {
-        if saved_rb_replaced {
-            if saved_rb_had_prior {
+        if saved_rb_modified {
+            if saved_rb_had_prior_file {
                 if fs::rename(&saved_rb_bak, &saved_rb).is_err() {
                     let _ = fs::copy(&saved_rb_bak, &saved_rb);
                 }
+            } else if let Some(ref target) = saved_rb_prior_symlink {
+                let _ = install_layout::atomic_symlink_swap(&saved_rb, target);
             } else {
                 let _ = fs::remove_file(&saved_rb);
             }
@@ -3265,9 +3322,6 @@ async fn run_upgrade(
         return Err(err);
     }
     let _ = fs::remove_file(&saved_rb_bak);
-    if !has_registry_rollback {
-        let _ = fs::remove_file(&saved_rb);
-    }
     staged.committed = true;
 
     // Phase 6/7: Lease-gated GC (releases + unreferenced runtimes + deferred archives if no leases).
