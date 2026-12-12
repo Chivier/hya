@@ -150,7 +150,7 @@ impl FileChanges {
             let p = cwd.join(p);
             #[cfg(target_os = "macos")]
             let p = if mode == WatchPath::Tree {
-                event_tree_path(&p).unwrap_or(p)
+                event_tree_path(&mut targets, &p).unwrap_or(p)
             } else {
                 p
             };
@@ -231,15 +231,42 @@ impl FileChanges {
 // FSEvents reports physical paths (e.g. /private/var for /var). Resolve
 // the longest existing prefix even when a project has no .hya/bundles yet,
 // so the first creation matches the non-recursive ancestor watch as well.
-#[cfg(target_os = "macos")]
-fn event_tree_path(path: &Path) -> Option<PathBuf> {
-    path.ancestors().find_map(|ancestor| {
-        let mut resolved = ancestor.canonicalize().ok()?;
-        if ancestor != path {
-            resolved.push(path.strip_prefix(ancestor).ok()?);
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn event_tree_path(targets: &mut Targets, path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            // A link replacement is reported under its parent, outside the old tree.
+            if ancestor.is_symlink()
+                && let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name())
+            {
+                targets.insert((parent.canonicalize().ok()?.join(name), WatchPath::File));
+            }
+            if ancestor != path {
+                resolved.push(path.strip_prefix(ancestor).ok()?);
+            }
+            return Some(resolved);
         }
-        Some(resolved)
-    })
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tree_watch_tracks_the_link_and_its_current_destination() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let link = root.join("bundles");
+    for name in ["one", "two"] {
+        let dest = root.join(name);
+        std::fs::create_dir(&dest)?;
+        symlink(&dest, root.join("next"))?;
+        std::fs::rename(root.join("next"), &link)?;
+        let mut targets = Targets::new();
+        assert_eq!(event_tree_path(&mut targets, &link), Some(dest));
+        assert!(targets.contains(&(link.clone(), WatchPath::File)));
+    }
+    Ok(())
 }
 
 fn dir_id(p: &Path) -> Option<FileIdentity> {
