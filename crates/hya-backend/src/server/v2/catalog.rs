@@ -184,6 +184,17 @@ async fn refresh_scope(
     if r.changed || session.is_some() {
         st.notify_catalog_updated_with_generation(None, st.server_generation(), r.changed);
     }
+    if let Some(s) = session {
+        let info = st.engine.session_generation_info(s);
+        st.notify_session_generation_changed(
+            s,
+            pb::SessionGenerationChanged {
+                runtime_generation: info.runtime_generation,
+                latest_generation: info.latest_generation,
+                reload_pending: info.reload_pending,
+            },
+        );
+    }
     let errors = r
         .errors
         .iter()
@@ -870,41 +881,18 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
 }
 
 ep!(get_q list_agents(st, req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
-    let rows = if let Some(sid) = scope_session(&st, &req.session).await?
-        && let Some(pinned) = st.engine.pinned_generation(sid)
-    {
-        let def = st.default_agent();
-        let def = def.as_deref();
-        let mut r: Vec<_> = pinned
-            .agent_catalog()
-            .all()
-            .into_iter()
-            .map(|a| {
-                let summary = pb::AgentSummary {
-                    name: a.stable_id.into(),
-                    model: a.model_policy.model.as_deref().and_then(model_ref),
-                    description: a.description.unwrap_or_default().into(),
-                    hidden: a.private,
-                };
-                (
-                    def.is_some_and(|d| d == a.stable_id && a.selector_mode() == "primary"),
-                    summary,
-                )
-            })
-            .collect();
-        r.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        r.into_iter().map(|(_, s)| s).collect()
-    } else {
-        agent_rows(&st, &catalog_scope(&st, &req.directory).await?).await?
+    let place = match scope_session(&st, &req.session).await? {
+        Some(sid) => CatalogPlace::for_session(&st, sid).await?,
+        None => catalog_scope(&st, &req.directory).await?,
     };
-    let (agents, page) = paginate(rows, &req.page)?;
+    let (agents, page) = paginate(agent_rows(&st, &place).await?, &req.page)?;
     pb::ListAgentsResponse { agents, page: Some(page) }
 });
 ep!(get_q list_bundles(st, req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
-    if let Some(sid) = scope_session(&st, &req.session).await?
-        && let Some(pinned) = st.engine.pinned_generation(sid)
-    {
-        let catalog = pinned.bundle_catalog();
+    if let Some(sid) = scope_session(&st, &req.session).await? {
+        let binding = st.engine.acquire_session_catalog(sid).await?;
+        let catalog = binding.bundle_catalog();
+        let proj = binding.project_bundle_dirs();
         let bundles = catalog
             .bundles()
             .iter()
@@ -913,7 +901,9 @@ ep!(get_q list_bundles(st, req: pb::ListBundlesRequest) -> pb::ListBundlesRespon
                 pb::BundleSummary {
                     id: id.id.clone(),
                     version: id.version.clone(),
-                    scope: if catalog.is_official(&id.id) {
+                    scope: if proj.contains_key(&id.id) {
+                        "project".into()
+                    } else if catalog.is_official(&id.id) {
                         "builtin".into()
                     } else {
                         "user".into()
@@ -961,10 +951,10 @@ ep!(get_q list_skills(st, req: pb::ListSkillsRequest) -> pb::ListSkillsResponse 
     pb::ListSkillsResponse { skills, page: Some(page), diagnostics }
 });
 ep!(get_q list_tools(st, req: pb::ListToolsRequest) -> pb::ListToolsResponse {
-    let rows = if let Some(sid) = scope_session(&st, &req.session).await?
-        && let Some(pinned) = st.engine.pinned_generation(sid)
-    {
-        pinned
+    let rows = if let Some(sid) = scope_session(&st, &req.session).await? {
+        st.engine
+            .acquire_session_catalog(sid)
+            .await?
             .tool_schemas()
             .into_iter()
             .map(|s| pb::ToolSummary {
@@ -1004,40 +994,21 @@ pub(super) async fn list_tui_extensions(
         None => BTreeSet::new(),
     };
     let req: pb::ListTuiExtensionsRequest = query_request(&[], &q)?;
-    if let Some(sid) = scope_session(&st, &req.session).await?
-        && let Some(pinned) = st.engine.pinned_generation(sid)
-    {
-        let catalog = pinned.bundle_catalog();
-        let extensions = catalog
-            .bundles()
-            .iter()
-            .filter_map(|bnd| {
-                let (tui, id, digest) = (bnd.tui()?, bnd.identity(), bnd.digest().to_string());
-                let cached = known.contains(&digest);
-                let files = if cached { Vec::new() } else { tui_files(bnd) };
-                Some(pb::TuiExtensionDescriptor {
-                    bundle_id: id.id.clone(),
-                    bundle_version: id.version.clone(),
-                    prepared_digest: digest,
-                    api_version: tui.api_version,
-                    entry: tui.entry.clone(),
-                    sdk: tui.sdk.clone(),
-                    permissions: tui.permissions.clone(),
-                    files,
-                    first_party: catalog.is_official(&id.id),
-                    cached,
-                })
-            })
-            .collect();
-        return Ok(Json(pb::ListTuiExtensionsResponse {
-            extensions,
-            generation: pinned.id(),
-        }));
-    }
+    let (place, generation) = match scope_session(&st, &req.session).await? {
+        Some(sid) => (
+            CatalogPlace::for_session(&st, sid).await?,
+            st.engine
+                .pinned_generation(sid)
+                .map_or_else(|| st.server_generation(), |g| g.id()),
+        ),
+        None => (
+            catalog_scope(&st, &req.directory).await?,
+            st.server_generation(),
+        ),
+    };
     Ok(Json(pb::ListTuiExtensionsResponse {
-        extensions: tui_extension_rows(&st, &catalog_scope(&st, &req.directory).await?, &known)
-            .await?,
-        generation: st.server_generation(),
+        extensions: tui_extension_rows(&st, &place, &known).await?,
+        generation,
     }))
 }
 pub(super) async fn list_runtime_schemas(State(st): State<ServerState>) -> Json<Value> {

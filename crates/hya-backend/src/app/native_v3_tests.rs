@@ -651,6 +651,17 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
     let mut previous = None;
     for revision in 2..=6 {
         let catalog = prepare_host_peer(revision);
+        // Seed the native descriptor cache so `with_defer_cached_services(true)`
+        // always takes the lazy deferred-START path even on a cold runner cache.
+        if Negotiated::try_load_cached(&catalog.bundles()[0], false)
+            .unwrap()
+            .is_none()
+        {
+            let primed = Negotiated::load(&catalog.bundles()[0], false).unwrap();
+            if let Some(raw) = primed.loaded.get_if_loaded() {
+                raw.shutdown().await;
+            }
+        }
         registry.uninstall(ID).await.unwrap();
         install_host_peer(&registry, &catalog, revision).await;
         // Leave the deferred START queue unconsumed across publication.
