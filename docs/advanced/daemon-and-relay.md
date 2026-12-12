@@ -18,9 +18,25 @@ hya server status               # Show URL, PID, version, database path, and rel
 hya server list                 # Show the running daemon of every configuration profile
 hya server start                # Start the detached daemon in the background (--json for scripts)
 hya server logs -n 200 -f       # Tail the daemon log (<db>.server.log)
+hya server reload               # Tier 1: hot-reload config, providers, MCP, and bundles in-process
+hya server upgrade              # Tier 2: hand off listeners to an updated hya binary without interrupting turns
 hya server restart              # Drain active turns, restart cleanly, and reconnect open TUIs
 hya server stop                 # Drain active turns (up to 45s) and stop (--force to SIGKILL after timeout)
 ```
+
+### Online hot-reload and zero-interruption upgrades
+
+Hya supports two-tier online hot-reload with strict **session generation isolation**:
+
+- **Tier 1 (`hya server reload`, live bundle changes, or `/reload server`)** publishes a new immutable runtime generation (`config.toml`, providers, MCP, hooks, and stateful/stateless `.hyabundle` runtimes including native ABI v3 `cdylib`s) in-process without dropping connections.
+- **Tier 2 (`hya server upgrade [--exe <PATH>]` or `hya update`)** spawns the new `hya` binary, hands off listening sockets (`SCM_RIGHTS`) and SQLite write ownership to the new process, and lets the old process drain in the background until its pinned sessions finish.
+- **Strict generation isolation**:
+  - Currently running sessions stay pinned to their old generation (and old server process during Tier 2 upgrades) — **including any subagents they spawn after the update**.
+  - New behavior applies only to:
+    1. **Newly created sessions** (`/new`, which connect directly to the new generation with zero proxy hop),
+    2. **An existing session after it is interrupted (`Esc` / `/cancel`) and restarted** (its next turn rebinds cleanly, and a draining server silently hands the session stream off to the new binary), or
+    3. **An explicit `/reload` in the TUI** (rebinds the session via `POST /v2/sessions/{session}/reload`, reloads changed TUI extensions in-process, or re-execs the TUI seamlessly if TUI code on disk changed; pass `/reload --force` to cancel an active turn first).
+  - While an update is waiting, the TUI displays a non-intrusive one-line footer banner and reports generation and server instance details in `/status`.
 
 ### Custom host/port binding and isolated instances
 

@@ -15,7 +15,7 @@ import { ExtensionOverlay } from "../extensions/Host"
 import { extensionCacheDir, extensionCacheRoot } from "../extensions/install"
 import { extensionManager } from "../extensions/manager"
 import type { GrpcHyaClient } from "../grpc_client"
-import { reloadArguments, reloadExitCode, requestReload, startupMark, takeExitFile, writeExitMetadata, type ExitMetadata, type ReloadState, type Supervision } from "../reload"
+import { reloadArguments, reloadExitCode, requestReload, startupMark, takeExitFile, writeExitMetadata, type ExitMetadata, type ReloadReason, type ReloadState, type Supervision } from "../reload"
 import { paneLeaves } from "../state/panes"
 import { createAppStore, shownServer, webNotice, type BackendInfo } from "../state/store"
 import { colors, setTerminalThemeMode, terminalModeFromEnv } from "../theme"
@@ -67,6 +67,7 @@ export function finalizeExitHint(args: { code: number; mode: ExitMode; meta?: Ex
   }
 }
 export const reloadedNotice = "TUI reloaded (hya server restart)"
+export const reloadNoticeFor = (reason?: ReloadReason) => reason === "reload" ? "TUI reloaded" : reason === "update" ? "TUI reloaded (updated)" : reloadedNotice
 export const promptHistoryStateDir = (env: Record<string, string | undefined> = process.env) => hyaProfileStateDir(env)
 const exitSignals = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const, sameUrl = (a: string, b: string) => a.replace(/\/+$/, "") === b.replace(/\/+$/, "")
 type ServerReadyPayload = { url?: string; pid?: number; version?: string; startedAt?: number; db?: string; started?: boolean; error?: string }
@@ -125,12 +126,25 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   extensionManager.configure({ cacheRoot: extensionCacheRoot(process.env), sandbox: loaded.preferences.extensionSandbox ?? "best-effort", ...(confineBin ? { confineBin } : {}), notice: (t) => store.set("status", t) })
   // A bridge's loopback URL changes per connection; its label names the relay room, so it identifies the remote backend.
   const remoteBackend = () => { let h = ""; try { h = new URL(client.baseUrl).hostname } catch {}; return store.state.remote || store.state.backend?.remoteBridge === true || Boolean(store.state.serverLabel) || !["127.0.0.1", "localhost", "[::1]", "::1"].includes(h) ? store.state.serverLabel || client.baseUrl : false }, extCacheDir = () => extensionCacheDir(extensionCacheRoot(process.env), remoteBackend())
-  const extScope = () => `${client.baseUrl}\0${client.directory}`; let loadedExtScope: string | undefined
+  const extScope = (sid?: string) => `${client.baseUrl}\0${client.directory}\0${sid ?? store.state.selected?.id ?? ""}\0${store.state.selected?.runtimeGeneration ?? ""}`; let loadedExtScope: string | undefined
   const extFail = (e: unknown) => { const r = e instanceof Error ? e.message : String(e); startupMark("tui_extensions_failed", e instanceof Error ? e.stack : r); extensionManager.catalogFailed(r); store.set("status", `TUI extensions unavailable: ${r}`) }
   const applyExtCatalog = async (catalog: unknown[], scopeKey: string) => { loadedExtScope = scopeKey; try { const { extensionEnabled = {}, extensionTrusted = {} } = loadPreferences(prefsPath).preferences, rejected = await extensionManager.load(catalog, { enabled: (id) => extensionEnabled[id], remote: remoteBackend(), trusted: (id) => extensionTrusted[id] }), states = extensionManager.list(); if (!rejected.length && states.every((e) => e.state === "running")) startupMark("tui_extensions_loaded", states.map((e) => e.id).join(",")); if (rejected.length) store.set("status", `TUI extensions rejected: ${rejected.join(" · ")}`) } catch (e) { extFail(e) } }
-  const refreshExtensions = async () => { try { await applyExtCatalog(await client.listTuiExtensions(extCacheDir()), extScope()) } catch (e) { extFail(e) } }
+  const refreshExtensions = async (sessionId?: string) => { try { const sid = sessionId ?? store.state.selected?.id; await applyExtCatalog(await client.listTuiExtensions(extCacheDir(), sid), extScope(sid)) } catch (e) { extFail(e) } }
   const waitForServer = readyPromise ? async () => { const r = await readyPromise; if (stopping) return; if (r?.url) { server = r.url; client.setBaseUrl(r.url, serverToken); store.set("serverUrl", r.url); store.set("backend", readyMeta(r)); startupMark("tui_backend_connected"); return }; if (r?.error) { await shutdown(1, "signal", `could not start the hya server: ${r.error}`); return }; const c = await connect(); server = c.url; client.setBaseUrl(c.url, serverToken); store.set("serverUrl", c.url); store.set("backend", daemonInfo(c)); startupMark("tui_backend_connected") } : undefined
-  const reloadTui = sup ? () => { const draft = controller?.ui.composerInput; try { requestReload(sup.file, { argv: reloadArguments(launch.argv, { ...(store.state.selected ? { session: store.state.selected.id } : {}), server: client.baseUrl }), ...(draft?.text ? { draft } : {}) }) } catch (e) { store.set("status", `TUI reload failed: ${e instanceof Error ? e.message : String(e)} · restart hya for the new TUI`); return }; void shutdown(reloadExitCode, "signal") } : undefined
+  const reloadTui = sup ? (opts?: { reason?: ReloadReason; server?: string; dropServer?: boolean }) => {
+    const draft = controller?.ui.composerInput
+    const pendingUrl = store.state.pendingServerUpdate?.url
+    const dropServer = opts?.dropServer ?? (Boolean(db) && !opts?.server && !pendingUrl && (store.state.serverDraining || Boolean(store.state.pendingServerUpdate?.currentProcessDraining)))
+    const nextServer = opts?.server ?? pendingUrl ?? client.baseUrl
+    try {
+      requestReload(sup.file, {
+        argv: reloadArguments(launch.argv, { ...(store.state.selected ? { session: store.state.selected.id } : {}), ...(dropServer ? { dropServer: true } : { server: nextServer }) }),
+        ...(draft?.text ? { draft } : {}),
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      })
+    } catch (e) { store.set("status", `TUI reload failed: ${e instanceof Error ? e.message : String(e)} · restart hya for the new TUI`); return }
+    void shutdown(reloadExitCode, "signal")
+  } : undefined
   const connectSwitch = async () => { const c = await connect(); store.set("backend", daemonInfo(c)); return { url: c.url, pid: c.pid, started: c.started, generation: `${c.pid}:${c.startedAt}`, version: c.version, startedAt: c.startedAt } }
   controller = createController({
     client, store, directory: options.directory, remote: options.remote === true, quit: (mode, msg) => void shutdown(msg ? 1 : 0, mode, msg),
@@ -138,7 +152,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     connectionHint: db ? `the hya server daemon of ${db} did not answer · hya server status` : options.grpc ? `the gRPC listener ${options.grpc} did not answer · check hya server and HYA_GRPC_BIND` : options.serverLabel ? "the remote backend did not answer · check the link and that its hya server run --relay runs" : "run hya server start or drop --server",
     bridge: (link, flags, onLine) => startBridge({ bin: resolveHyaBinary({ flag: options.hya, env: process.env }).path, link, flags, onLine }),
     ...(db ? { home: connectSwitch, reconnect: connectSwitch, find: async () => { const cur = db; if (!cur) return undefined; const f = await findRunningServer(cur, options.directory); if (!f) return undefined; store.set("backend", { pid: f.pid, db: cur, startedAt: f.startedAt }); return { url: f.url, pid: f.pid, started: false, generation: `${f.pid}:${f.startedAt}`, version: f.version, startedAt: f.startedAt } } } : options.grpc && !options.remote ? { home: async () => { await client.request("GET", "/v2/health"); store.set("backend", { explicit: true }); return { url: `grpc://${options.grpc}`, pid: 0, started: false } } } : options.server && !options.remote ? { home: async () => { if (!(await probeHealth(options.server!))) throw new Error(`${options.server} does not answer`); store.set("backend", { explicit: true }); return { url: options.server!, pid: 0, started: false } } } : {}),
-    ...(db && reloadTui ? { onRestarted: reloadTui } : {}), preferencesPath: prefsPath, stateDir: promptHistoryStateDir(process.env), refreshExtensions, preferredPermissionMode: structure.preferredPermissionMode(),
+    ...(db && reloadTui ? { onRestarted: () => reloadTui({ reason: "restart" }) } : {}), preferencesPath: prefsPath, stateDir: promptHistoryStateDir(process.env), refreshExtensions, preferredPermissionMode: structure.preferredPermissionMode(),
     terminal: { copy: (t) => renderer?.copyToClipboardOSC52(t) ?? false, suspend: () => renderer?.suspend(), resume: () => renderer?.resume(), notify: (seq) => { process.stdout.write(seq) }, onFocusChange: (h) => { const onF = () => h(true), onB = () => h(false), attach = (r: CliRenderer) => { r.on("focus", onF); r.on("blur", onB) }; if (renderer) attach(renderer); else pendingFocusAttach = attach; return () => { if (pendingFocusAttach === attach) pendingFocusAttach = undefined; renderer?.off("focus", onF); renderer?.off("blur", onB) } } },
     onScopeChanged: refreshExtensions, ...(waitForServer ? { waitForServer } : {}), knownExtensions: () => client.knownExtensionDigests(extCacheDir()), loadPreloadedExtensions: (catalog) => { const sk = extScope(); loadedExtScope = sk; setTimeout(() => { if (!stopping) void applyExtCatalog(catalog, sk) }, 0) },
     ...(reloadTui ? { reloadTui } : {}), interceptSubmit: (t) => extensionManager.interceptSubmit(t), structure,
@@ -155,5 +169,5 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   if (options.webStatusFile && !options.web) void waitForJsonFile<WebInfo>(options.webStatusFile, 25_000, watchAbort.signal).then((web) => { if (stopping || !web || (typeof web.url !== "string" && typeof web.error !== "string")) return; const info: WebInfo = web.url ? { url: web.url } : { error: web.error }; store.set("web", info); const n = webNotice(info); if (n && store.state.status.startsWith("Connected to hya ")) store.set("status", n) })
   await starting; if (stopping || !store.state.ready || (!store.state.remote && !store.state.activeProjectId)) return
   startupMark("tui_controller_ready", store.state.status); if (loadedExtScope !== extScope()) void refreshExtensions()
-  if (launch.reloaded) warnings.unshift(reloadedNotice); if (warnings.length) store.set("status", [store.state.status, ...warnings].filter(Boolean).join(" · "))
+  if (launch.reloaded) warnings.unshift(reloadNoticeFor(launch.reloaded.reason)); if (warnings.length) store.set("status", [store.state.status, ...warnings].filter(Boolean).join(" · "))
 }

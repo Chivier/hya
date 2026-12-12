@@ -11,7 +11,7 @@ import { RenderTree } from "../extensions/renderTree"
 import type { JsonValue, RenderNode } from "../extensions/wire"
 import { composerKeyBindings, isKeyDisabled, resolveBinding, resolveCommandBinding } from "../keys"
 import { createLayoutEditor, focusedPane, isSelectablePane, keyboardOwner, layoutBreakpoints, layoutEditorBack, layoutEditorChoose, layoutEditorHeading, layoutEditorHint, layoutEditorKey, layoutEditorPaste, layoutEditorPreview, layoutEditorRows, layoutRects, paneDefinitions, paneKinds, paneLeaves, paneNodes, projectsSidebarVisible, reconcileLayoutEditor, setContainerBoundary, setPaneSize, sidebarMinColumns, sidebarTooNarrowNotice, visiblePaneRoot, wrapPane, type BundledPaneKind, type LayoutDirection, type LayoutEditorOutcome, type PaneDefinition, type PaneKind, type PaneLeaf, type PaneNode, type Rect } from "../state/panes"
-import { bandRule, borderInfoText, bypassConfirmText, canonicalMode, childDockRows, currentPrompt, defaultPickerHint, dockRowCount, effectiveMode, hasBusyDescendant, isShiftTab, mainContent, mainTitle, modeDisplay, modelReference, pageStep, pendingLines, pickerMaxRows, pickerRows, pickerWindow, promptArmMs, promptKey, secretMask, separator, shownServer, statusLine, statusLineShown, todoDockRows, turnActive, workingLineText, type ActivePicker, type AppState, type DockRow, type PromptView, type SegmentTone } from "../state/store"
+import { bandRule, borderInfoText, bypassConfirmText, canonicalMode, childDockRows, currentPrompt, defaultPickerHint, dockRowCount, effectiveMode, hasBusyDescendant, isShiftTab, mainContent, mainTitle, modeDisplay, modelReference, pageStep, pendingLines, pickerMaxRows, pickerRows, pickerWindow, promptArmMs, promptKey, secretMask, separator, sessionUpdateBanner, shownServer, statusLine, statusLineShown, todoDockRows, turnActive, workingLineText, type ActivePicker, type AppState, type DockRow, type PromptView, type SegmentTone } from "../state/store"
 import { attachColors, colors } from "../theme"
 import { tuiVersion } from "../version"
 import { toneColor, Transcript, useClick, useSpinner } from "./Transcript"
@@ -264,13 +264,14 @@ export function Composer(props: ComposerLayoutProps) {
 export function MessagePane(props: ComposerProps) {
   const { store } = useApp()
   const [composerHeight, setComposerHeight] = createSignal<() => number>()
+  const updateBanner = () => sessionUpdateBanner(store.state)
   const promptVisible = () => {
     // The dock is bottom-aligned above the composer and footer. Its last row is the hint.
     const measure = composerHeight()
-    const footerRows = Number(Boolean(store.state.selected?.bundlesOutdated)) + Number(statusLineShown(store.state, store.state.columns))
+    const footerRows = Number(Boolean(updateBanner())) + Number(statusLineShown(store.state, store.state.columns))
     return measure !== undefined && props.height - measure() - footerRows > 1
   }
-  return <box width="100%" height="100%" flexDirection="column" justifyContent="flex-end"><Dock width={props.width} promptVisible={promptVisible} /><Composer {...props} promptVisible={promptVisible} registerHeight={(measure) => setComposerHeight(() => measure)} /><Show when={store.state.selected?.bundlesOutdated}><box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none" fg={colors.warning}>newer bundles installed · /reload to use them</text></box></Show><Show when={statusLineShown(store.state, store.state.columns)}><StatusLine width={props.width} /></Show></box>
+  return <box width="100%" height="100%" flexDirection="column" justifyContent="flex-end"><Dock width={props.width} promptVisible={promptVisible} /><Composer {...props} promptVisible={promptVisible} registerHeight={(measure) => setComposerHeight(() => measure)} /><Show when={updateBanner()}>{(text) => <box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none" fg={colors.warning}>{text()}</text></box>}</Show><Show when={statusLineShown(store.state, store.state.columns)}><StatusLine width={props.width} /></Show></box>
 }
 
 export const PaneFrame = (p: { kind: PaneKind; title: string; focused?: boolean; background?: ColorInput; children: JSX.Element }) => { const sel = () => paneDefinitions[p.kind].selectable; return <box width="100%" height="100%" flexGrow={1} flexShrink={1} flexBasis={0} border={sel() ? true : []} borderColor={p.focused && sel() ? colors.focus : colors.border} titleColor={colors.heading} title={sel() ? p.title : undefined} backgroundColor={p.background ?? (sel() ? colors.panel : colors.bg)} flexDirection="column" paddingX={1}><Show when={!sel()}><text height={1} flexShrink={0} wrapMode="none" fg={colors.heading}>{p.title}</text></Show>{p.children}</box> }

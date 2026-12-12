@@ -100,6 +100,20 @@ export class ExtensionManager {
   reset() { return this.runLifecycle(async () => { await this.stopAllLocked(); this.loaded = false; this.catalogError = undefined; this.paneSettings = {}; this.settledWaiters = []; this.context = emptyCtx; this.contextBuilder = undefined; this.formatCache.clear(); this.formatInflight.clear(); this.bumpAll() }) }
   private async reloadLocked(id: string) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); await this.shutdown(e); if (this.running.get(id) !== e) return; e.starts = []; await this.start(e) }
   reload(id: string) { return this.runLifecycle(() => this.reloadLocked(id)) }
+  refreshSdkIfChanged(discover: () => InstalledSdk | undefined = locateSdk): Promise<boolean> {
+    return this.runLifecycle(async () => {
+      const next = discover()
+      if (!next) return false
+      const prev = this.options.sdk
+      if (prev && prev.dir === next.dir && prev.cacheTag === next.cacheTag && prev.version === next.version) return false
+      this.options = { ...this.options, sdk: next }
+      const toRestart = [...this.running.values()].filter((e) => e.state === "running" || e.state === "starting" || e.state === "failed")
+      for (const e of toRestart) this.clearEntry(e)
+      await this.stopHost()
+      await Promise.all(toRestart.map(async (e) => { if (this.running.get(e.catalog.bundleId) !== e) return; e.starts = []; await this.start(e) }))
+      return true
+    })
+  }
   setEnabled(id: string, enabled: boolean) { return this.runLifecycle(async () => { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (!enabled) { await this.shutdown(e); e.state = "disabled"; e.reason = "disabled by preference"; this.bumpAll() } else if (e.state === "disabled" || e.state === "blocked" || e.state === "failed") { e.starts = []; await this.start(e) } }) }
   setTrusted(id: string, trusted: boolean) { return this.runLifecycle(async () => { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (this.remote) throw new Error(`${id} comes from a remote backend: remote extensions always run in the VM`); if (e.jit !== trusted) { e.jit = trusted; this.bumpList(); if (e.state === "running" || e.state === "starting" || e.state === "failed") await this.reloadLocked(id) } }) }
 
