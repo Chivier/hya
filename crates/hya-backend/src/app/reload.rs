@@ -46,6 +46,47 @@ impl ServerReloader {
         })
     }
 
+    /// Spawn a zero-polling background task that wakes whenever `FileChanges` detects
+    /// a change to watched config, models, permissions, or bundle files.
+    pub(crate) fn spawn_watcher(self: &Arc<Self>) {
+        let notify = self.catalog_refresh.subscribe_notify();
+        let reloader = Arc::clone(self);
+        self.state.spawn_background(async move {
+            loop {
+                notify.notified().await;
+                // Coalesce burst writes briefly (e.g. editor rename/save sequences).
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                if let Err(err) = reloader.reconcile_from_fs().await {
+                    tracing::debug!(error = %err.message(), "background file-watch reload skipped");
+                }
+            }
+        });
+    }
+
+    async fn reconcile_from_fs(&self) -> Result<(), V2Error> {
+        let _guard = self.gate.lock().await;
+        let cfg_path = config::active_config_path();
+        if cfg_path.exists() && config::validate_base_config(&cfg_path).is_err() {
+            return Ok(());
+        }
+        let bundles_changed = self
+            .catalog_refresh
+            .installed()
+            .refresh_if_changed(&self.state.engine.runtime_registry())
+            .await
+            .unwrap_or(false);
+        let providers_changed = self.providers.reload_catalog().await.unwrap_or(false);
+        let _ = self.catalog_refresh.refresh_permission_slots().await;
+        if bundles_changed || providers_changed {
+            let gen_id = self.state.server_generation();
+            self.state.set_server_generation(gen_id);
+            self.state.refresh_tui_build_id();
+            self.state
+                .notify_catalog_updated_with_generation(None, gen_id, bundles_changed);
+        }
+        Ok(())
+    }
+
     async fn execute_reload(
         &self,
         directory: Option<String>,
@@ -56,6 +97,8 @@ impl ServerReloader {
         if binary {
             return self.trigger_binary_upgrade().await;
         }
+
+        let before_gen = self.state.server_generation();
 
         // Step 1: Validate base config atomically before mutating any live state.
         let cfg_path = config::active_config_path();
@@ -70,6 +113,18 @@ impl ServerReloader {
 
         let mut errors: Vec<pb::BundleRefreshError> = Vec::new();
         let mut bundles_changed = false;
+
+        // Step 1b: Publish updated runtime config fields into a new RuntimeGeneration.
+        if cfg_path.exists()
+            && let Ok(settings) = config::EngineSettings::load_existing_at(&cfg_path)
+            && let Ok(cats) = settings.categories()
+        {
+            let update = crate::engine::RuntimeConfigUpdate {
+                model_categories: Some(Arc::new(cats)),
+                ..Default::default()
+            };
+            let _ = self.state.engine.publish_config_update(update);
+        }
 
         // Step 2: Refresh installed `.hyabundle` registry and bundle configs.
         match self
@@ -127,7 +182,8 @@ impl ServerReloader {
         }
 
         // Step 6: Advance generation counter, refresh TUI build ID, and broadcast catalog update.
-        let next_gen = self.state.server_generation().saturating_add(1);
+        let engine_gen = self.state.engine.current_generation_id();
+        let next_gen = engine_gen.max(before_gen.saturating_add(1));
         self.state.set_server_generation(next_gen);
         let tui_build_id = self.state.refresh_tui_build_id();
         self.state

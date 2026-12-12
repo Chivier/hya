@@ -869,10 +869,62 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
 }
 
 ep!(get_q list_agents(st, req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
-    let (agents, page) = paginate(agent_rows(&st, &catalog_scope(&st, &req.directory).await?).await?, &req.page)?;
+    let rows = if let Some(sid) = scope_session(&st, &req.session).await?
+        && let Some(pinned) = st.engine.pinned_generation(sid)
+    {
+        let def = st.default_agent.as_deref();
+        let mut r: Vec<_> = pinned
+            .agent_catalog()
+            .all()
+            .into_iter()
+            .map(|a| {
+                let summary = pb::AgentSummary {
+                    name: a.stable_id.into(),
+                    model: a.model_policy.model.as_deref().and_then(model_ref),
+                    description: a.description.unwrap_or_default().into(),
+                    hidden: a.private,
+                };
+                (
+                    def.is_some_and(|d| d == a.stable_id && a.selector_mode() == "primary"),
+                    summary,
+                )
+            })
+            .collect();
+        r.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        r.into_iter().map(|(_, s)| s).collect()
+    } else {
+        agent_rows(&st, &catalog_scope(&st, &req.directory).await?).await?
+    };
+    let (agents, page) = paginate(rows, &req.page)?;
     pb::ListAgentsResponse { agents, page: Some(page) }
 });
 ep!(get_q list_bundles(st, req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
+    if let Some(sid) = scope_session(&st, &req.session).await?
+        && let Some(pinned) = st.engine.pinned_generation(sid)
+    {
+        let catalog = pinned.bundle_catalog();
+        let bundles = catalog
+            .bundles()
+            .iter()
+            .map(|b| {
+                let id = b.identity();
+                pb::BundleSummary {
+                    id: id.id.clone(),
+                    version: id.version.clone(),
+                    scope: if catalog.is_official(&id.id) {
+                        "builtin".into()
+                    } else {
+                        "user".into()
+                    },
+                    state: "active".into(),
+                    enabled: true,
+                    prepared_digest: b.digest().to_string(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        return Ok(Json(pb::ListBundlesResponse { bundles }));
+    }
     pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }
 });
 ep!(get_q list_models(st, req: pb::ListModelsRequest) -> pb::ListModelsResponse {
@@ -907,7 +959,23 @@ ep!(get_q list_skills(st, req: pb::ListSkillsRequest) -> pb::ListSkillsResponse 
     pb::ListSkillsResponse { skills, page: Some(page), diagnostics }
 });
 ep!(get_q list_tools(st, req: pb::ListToolsRequest) -> pb::ListToolsResponse {
-    let (tools, page) = paginate(tool_rows(&st), &req.page)?;
+    let rows = if let Some(sid) = scope_session(&st, &req.session).await?
+        && let Some(pinned) = st.engine.pinned_generation(sid)
+    {
+        pinned
+            .tool_schemas()
+            .into_iter()
+            .map(|s| pb::ToolSummary {
+                name: s.name.to_string(),
+                description: s.description.clone(),
+                kind: "builtin".into(),
+                hidden: false,
+            })
+            .collect()
+    } else {
+        tool_rows(&st)
+    };
+    let (tools, page) = paginate(rows, &req.page)?;
     pb::ListToolsResponse { tools, page: Some(page) }
 });
 ep!(get_q list_permission_modes(st, req: pb::ListPermissionModesRequest) -> pb::ListPermissionModesResponse {
@@ -934,6 +1002,36 @@ pub(super) async fn list_tui_extensions(
         None => BTreeSet::new(),
     };
     let req: pb::ListTuiExtensionsRequest = query_request(&[], &q)?;
+    if let Some(sid) = scope_session(&st, &req.session).await?
+        && let Some(pinned) = st.engine.pinned_generation(sid)
+    {
+        let catalog = pinned.bundle_catalog();
+        let extensions = catalog
+            .bundles()
+            .iter()
+            .filter_map(|bnd| {
+                let (tui, id, digest) = (bnd.tui()?, bnd.identity(), bnd.digest().to_string());
+                let cached = known.contains(&digest);
+                let files = if cached { Vec::new() } else { tui_files(bnd) };
+                Some(pb::TuiExtensionDescriptor {
+                    bundle_id: id.id.clone(),
+                    bundle_version: id.version.clone(),
+                    prepared_digest: digest,
+                    api_version: tui.api_version,
+                    entry: tui.entry.clone(),
+                    sdk: tui.sdk.clone(),
+                    permissions: tui.permissions.clone(),
+                    files,
+                    first_party: catalog.is_official(&id.id),
+                    cached,
+                })
+            })
+            .collect();
+        return Ok(Json(pb::ListTuiExtensionsResponse {
+            extensions,
+            generation: pinned.id(),
+        }));
+    }
     Ok(Json(pb::ListTuiExtensionsResponse {
         extensions: tui_extension_rows(&st, &catalog_scope(&st, &req.directory).await?, &known)
             .await?,

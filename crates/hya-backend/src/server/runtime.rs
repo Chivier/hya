@@ -1502,10 +1502,13 @@ impl ServerState {
     }
     #[must_use]
     pub(crate) fn server_generation(&self) -> u64 {
-        self.server_generation.load(Ordering::Acquire)
+        self.server_generation
+            .load(Ordering::Acquire)
+            .max(self.engine.current_generation_id())
     }
     pub(crate) fn set_server_generation(&self, generation: u64) {
-        self.server_generation.store(generation, Ordering::Release);
+        self.server_generation
+            .fetch_max(generation, Ordering::AcqRel);
     }
     #[must_use]
     pub(crate) fn is_draining(&self) -> bool {

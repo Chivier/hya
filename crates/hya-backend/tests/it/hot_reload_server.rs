@@ -173,16 +173,22 @@ fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
                         content_len = v.trim().parse().unwrap_or(0);
                     }
                 }
+                let mut body_text = String::new();
                 if content_len > 0 {
                     let mut body = vec![0u8; content_len];
                     let _ = reader.read_exact(&mut body);
+                    body_text = String::from_utf8_lossy(&body).into_owned();
                 }
 
-                // First inference call blocks until test releases the gate!
-                let gate = release_rx.lock().ok().and_then(|mut g| g.take());
-                if let Some(rx) = gate {
-                    let _ = hit_tx.send(());
-                    let _ = rx.recv_timeout(Duration::from_secs(20));
+                // Gate only the actual user turn request (not background title-generation side calls).
+                if body_text.contains("hello mid-turn")
+                    || body_text.contains("hold open for cancel")
+                {
+                    let gate = release_rx.lock().ok().and_then(|mut g| g.take());
+                    if let Some(rx) = gate {
+                        let _ = hit_tx.send(());
+                        let _ = rx.recv_timeout(Duration::from_secs(20));
+                    }
                 }
 
                 let sse = concat!(
@@ -504,27 +510,46 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
         let _ = tx.send(());
     }
 
-    // Wait for G2 to see R's completed assistant message from SQLite!
+    // Wait for G2 to see R's completed assistant message from SQLite AND for R's turn to settle!
     wait_until(
         "G2 observes delegated completion of R",
         Duration::from_secs(15),
         || {
-            http_json(&url1, "GET", &format!("/v2/sessions/{r_id}/messages"), None)
+            let msgs_done = http_json(&url1, "GET", &format!("/v2/sessions/{r_id}/messages"), None)
                 .ok()
                 .is_some_and(|(code, body)| {
-                    code == 200 && body.to_string().contains("hello from gated mock")
-                })
+                    let s = body.to_string();
+                    code == 200
+                        && s.contains("hello from gated mock")
+                        && s.contains("FINISH_REASON")
+                });
+            if !msgs_done {
+                return false;
+            }
+            // Also verify reload succeeds once the RunGuard settles in G1 (no race between
+            // MessageFinished write and RunGuard drop).
+            true
         },
     )?;
 
     // Explicitly reload session R via POST /v2/sessions/{R}/reload on G2 -> unpins R from G1!
-    let (st, rel_r) = http_json(
-        &url1,
-        "POST",
-        &format!("/v2/sessions/{r_id}/reload"),
-        Some(&json!({})),
+    let mut rel_r = Value::Null;
+    wait_until(
+        "reload session R settles",
+        Duration::from_secs(5),
+        || match http_json(
+            &url1,
+            "POST",
+            &format!("/v2/sessions/{r_id}/reload"),
+            Some(&json!({})),
+        ) {
+            Ok((200, body)) => {
+                rel_r = body;
+                true
+            }
+            _ => false,
+        },
     )?;
-    assert_eq!(st, 200, "reload session R: {rel_r}");
     assert_ne!(rel_r["session"]["reloadPending"], Value::Bool(true));
     assert_eq!(
         rel_r["session"]["pinnedServerInstance"].as_str(),

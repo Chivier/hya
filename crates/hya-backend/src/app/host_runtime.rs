@@ -1196,7 +1196,7 @@ impl HostRuntime for AppHostRuntime {
             let _p = self.pin_proj(session);
             let mut events = events;
             if let Ok(engine) = self.engine() {
-                let router = engine.provider_router();
+                let router = engine.provider_router_for_session(Some(session));
                 for event in &mut events { Self::price_side_call(&router, event); }
             }
             let app = self.storage.append_events(session, claim, events).await?;
@@ -1207,8 +1207,10 @@ impl HostRuntime for AppHostRuntime {
             let fences: Vec<_> = batch.release.iter().filter_map(lease_fence).collect();
             let mut batch = batch;
             if let Ok(engine) = self.engine() {
-                let router = engine.provider_router();
-                for (_, event) in &mut batch.events { Self::price_side_call(&router, event); }
+                for (sid, event) in &mut batch.events {
+                    let router = engine.provider_router_for_session(Some(*sid));
+                    Self::price_side_call(&router, event);
+                }
             }
             let app = self.storage.append_batch(batch).await?;
             self.publish_and_close_archived(&app.envelopes).await;

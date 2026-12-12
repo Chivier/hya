@@ -204,6 +204,7 @@ pub(super) async fn reload_session(
     // Case 3: Steady-state Tier 1 generation rebind on current server.
     if st.is_busy(s) {
         if !req.force_cancel {
+            st.engine.mark_rebind_on_next_start(s);
             return Err(V2Error::failed_precondition(
                 "session has an active turn; pass force_cancel=true or cancel it first",
             ));
@@ -215,20 +216,33 @@ pub(super) async fn reload_session(
         )
         .await;
     }
+    let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
+        Ok(pair) => pair,
+        Err(crate::engine::SessionRebindError::Busy) => {
+            return Err(V2Error::failed_precondition(
+                "session tree has active work; pass force_cancel=true or wait for idle",
+            ));
+        }
+        Err(crate::engine::SessionRebindError::NotFound) => {
+            return Err(V2Error::session_not_found(&s.to_string()));
+        }
+        Err(crate::engine::SessionRebindError::Core(err)) => return Err(err.into()),
+    };
+    let effective_new = new_gen.max(st.server_generation());
     st.bump_metadata_epoch();
     st.notify_session_generation_changed(
         s,
         pb::SessionGenerationChanged {
-            runtime_generation: latest_gen,
-            latest_generation: latest_gen,
+            runtime_generation: effective_new,
+            latest_generation: effective_new,
             reload_pending: false,
         },
     );
     let info = projection_info(&st, s).await?;
     Ok(Json(pb::ReloadSessionResponse {
         session: Some(info),
-        previous_generation: latest_gen,
-        new_generation: latest_gen,
+        previous_generation: prev_gen,
+        new_generation: effective_new,
         handoff_required: false,
         target_url: String::new(),
     }))
@@ -388,20 +402,21 @@ async fn attach_session_costs(
 
 fn enrich_session_generation(st: &ServerState, session: SessionId, info: &mut pb::SessionInfo) {
     let latest = st.server_generation();
-    info.latest_generation = latest;
+    let eng = st.engine.session_generation_info(session);
+    info.latest_generation = latest.max(eng.latest_generation);
     if let Some(peer) = st.draining_peers.peer_for_session(session) {
-        info.runtime_generation = latest.saturating_sub(1);
+        info.runtime_generation = eng.runtime_generation.min(latest.saturating_sub(1));
         info.reload_pending = true;
         info.pinned_server_instance = peer.instance_id.clone();
         info.server_update_available = true;
     } else if st.is_draining() {
-        info.runtime_generation = latest;
+        info.runtime_generation = eng.runtime_generation;
         info.reload_pending = true;
         info.pinned_server_instance = st.instance_id.clone();
         info.server_update_available = true;
     } else {
-        info.runtime_generation = latest;
-        info.reload_pending = false;
+        info.runtime_generation = eng.runtime_generation;
+        info.reload_pending = eng.reload_pending || eng.runtime_generation < eng.latest_generation;
         info.pinned_server_instance = st.instance_id.clone();
         info.server_update_available = false;
     }

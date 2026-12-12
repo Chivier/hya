@@ -886,6 +886,11 @@ impl DrainControlHandler for ServerDrainHandler {
 async fn collect_pinned_sessions(state: &crate::server::AppState) -> Vec<SessionId> {
     let mut sessions = state.runs.active_sessions();
     let mut seen: HashSet<SessionId> = sessions.iter().copied().collect();
+    for root in state.engine.pinned_active_roots() {
+        if seen.insert(root) {
+            sessions.push(root);
+        }
+    }
     let mut idx = 0;
     while let Some(&parent) = sessions.get(idx) {
         if let Ok(children) = state.store().list_child_sessions(parent).await {
@@ -1115,13 +1120,14 @@ pub(crate) async fn cmd_serve(
                     db.clone(),
                 ))
         })?;
-        // Attach Tier 1 live reloader control to AppState.
+        // Attach Tier 1 live reloader control to AppState and start zero-polling file watcher.
         let reloader = crate::app::reload::ServerReloader::new(
             rt.app_state().clone(),
             rt.provider_manager(),
             rt.catalog_refresh(),
             db.clone(),
         );
+        reloader.spawn_watcher();
         let reload_control: Arc<dyn crate::server::ServerReloadControl> = reloader;
         rt.app_state()
             .set_reload_control(Arc::clone(&reload_control));
