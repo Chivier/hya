@@ -278,6 +278,42 @@ fn tree_watch_tracks_the_link_and_its_current_destination() -> std::io::Result<(
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn fsevents_observes_retargeted_skill_tree() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let link = root.join(".hya");
+    let tree = link.join("skills");
+    for dest in ["one", "two"] {
+        std::fs::create_dir_all(root.join(dest).join("skills"))?;
+    }
+    symlink(root.join("one"), &link)?;
+    let changes = FileChanges::new();
+    for replace in [true, false] {
+        changes.set_paths([(tree.clone(), WatchPath::Tree)]);
+        let start = changes
+            .native_generation()
+            .ok_or_else(|| std::io::Error::other("native watch unavailable"))?;
+        if replace {
+            symlink(root.join("two"), root.join("next"))?;
+            std::fs::rename(root.join("next"), &link)?;
+        } else {
+            std::fs::write(root.join("two/skills/SKILL.md"), "skill")?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while changes.native_generation() == Some(start) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            changes.native_generation().is_some_and(|g| g > start),
+            "replace={replace}"
+        );
+    }
+    Ok(())
+}
+
 fn dir_id(p: &Path) -> Option<FileIdentity> {
     let m = std::fs::metadata(p).ok()?;
     m.is_dir().then(|| FileIdentity::from_metadata(&m))
