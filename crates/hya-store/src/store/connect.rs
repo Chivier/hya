@@ -10,6 +10,10 @@ use sqlx::error::BoxDynError;
 use sqlx::migrate::{MigrateError, Migration, MigrationSource, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+use crate::store::migration_compat::{
+    MigrationCompat, STORE_MIGRATION_COMPAT, min_online_handoff_from_version_for,
+    pending_migration_compat_for, run_migrations_with_compat,
+};
 use crate::store::preferences::PreferenceCache;
 use crate::store::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock_with, runtime_owner_lock_error,
@@ -361,6 +365,30 @@ impl SessionStore {
         config: WriteQueueConfig,
         wal_ceiling: u64,
     ) -> Result<Self, StoreError> {
+        Self::connect_file_inner(
+            paths,
+            lock,
+            fresh,
+            false,
+            write_timeout,
+            read_timeout,
+            config,
+            wal_ceiling,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_file_inner(
+        paths: DatabasePaths,
+        lock: Option<RuntimeOwnerLock>,
+        fresh: bool,
+        defer_migration: bool,
+        write_timeout: Duration,
+        read_timeout: Duration,
+        config: WriteQueueConfig,
+        wal_ceiling: u64,
+    ) -> Result<Self, StoreError> {
         let progress = Arc::new(WalProgress::new(wal_ceiling));
         let writer_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
@@ -393,7 +421,26 @@ impl SessionStore {
             .connect_with(writer_opts.clone())
             .await?;
         let db_display = paths.database.display().to_string();
-        Self::migrate(&writer_pool, &db_display).await?;
+        if defer_migration && !fresh {
+            // Handoff path: validate baseline compatibility read-only without executing
+            // any DDL migrations yet; caller invokes `run_pending_migrations()` right
+            // before `HandoffCommit` so pre-commit failures leave `sessions.db` untouched.
+            let mut conn = writer_pool.acquire().await?;
+            let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+            let has_tables: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_tables == 0 {
+                drop(conn);
+                Self::migrate(&writer_pool, &db_display).await?;
+            } else {
+                Self::check_existing_schema(&mut conn, &migrator, &db_display).await?;
+            }
+        } else {
+            Self::migrate(&writer_pool, &db_display).await?;
+        }
 
         // Opening has its own timeout. Once open, bound SQLite worker lock
         // waits even if an async BEGIN is cancelled.
@@ -537,6 +584,49 @@ impl SessionStore {
         STORE_MIGRATIONS.last().map_or(0, |&(v, _, _)| v)
     }
 
+    /// Strictest [`MigrationCompat`] required to advance a database at
+    /// `disk_schema` to [`Self::compiled_schema_version`].
+    #[must_use]
+    pub fn pending_migration_compat(disk_schema: i64) -> MigrationCompat {
+        pending_migration_compat_for(STORE_MIGRATION_COMPAT, disk_schema)
+    }
+
+    /// Lowest on-disk schema version from which all pending migrations in this
+    /// binary are [`MigrationCompat::OnlineAdditive`].
+    #[must_use]
+    pub fn min_online_handoff_from_version() -> i64 {
+        min_online_handoff_from_version_for(STORE_MIGRATION_COMPAT)
+    }
+
+    /// Execute any deferred SQLite schema migrations on a store opened via
+    /// [`Self::connect_runtime_handoff`]. Safe and fast (zero write-lock
+    /// contention on already-migrated stores) to call right before sending
+    /// `HandoffCommit`.
+    pub async fn run_pending_migrations(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let db_display = self.paths().map_or_else(
+            || "<memory>".to_owned(),
+            |p| p.database.display().to_string(),
+        );
+        let mut migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+        let expected_version = Self::compiled_schema_version();
+        if expected_version > 0
+            && Self::migration_fast_path(&self.read_pool, &migrator, expected_version).await
+        {
+            return Ok(());
+        }
+        if let Some(queue) = &self.write_queue {
+            let (mut tx, _guard) = queue.acquire_raw_transaction().await?;
+            Self::check_existing_schema(&mut tx, &migrator, &db_display).await?;
+            run_migrations_with_compat(&mut tx, &mut migrator, STORE_MIGRATION_COMPAT).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        Self::migrate(&self.writer_pool, &db_display).await
+    }
+
     pub(super) async fn connect_runtime_bounded(
         path: &str,
         open_timeout: Duration,
@@ -597,10 +687,11 @@ impl SessionStore {
                 Ok((paths, lock, fresh))
             })
             .await?;
-            Self::connect_file(
+            Self::connect_file_inner(
                 paths,
                 Some(lock),
                 fresh,
+                preserve_discovery,
                 write_timeout,
                 read_timeout,
                 WriteQueueConfig::default(),
@@ -886,7 +977,7 @@ impl SessionStore {
     }
 
     async fn migrate(pool: &sqlx::SqlitePool, db_path: &str) -> Result<(), StoreError> {
-        let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+        let mut migrator = embedded_migrator(STORE_MIGRATIONS).await?;
         let expected_version = migrator
             .migrations
             .iter()
@@ -901,12 +992,7 @@ impl SessionStore {
         // Serialize baseline inspection with initialization; SQLite sqlx migration locks are a no-op.
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::check_existing_schema(&mut transaction, &migrator, db_path).await?;
-        migrator.run_direct(&mut *transaction).await?;
-        if expected_version > 0 {
-            sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
-                .execute(&mut *transaction)
-                .await?;
-        }
+        run_migrations_with_compat(&mut transaction, &mut migrator, STORE_MIGRATION_COMPAT).await?;
         transaction.commit().await?;
         Ok(())
     }
