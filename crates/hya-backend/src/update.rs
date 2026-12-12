@@ -2566,6 +2566,20 @@ async fn run_rollback(
                     .as_deref()
                     .is_none_or(|bound| prev_target_str == bound);
             if pair_matches {
+                if let Some(expected_reg_id) = rb.registry_id.as_deref() {
+                    let Some(reg) = admin::existing_registry().await? else {
+                        bail!(
+                            "refusing rollback: saved bundle registry snapshot belongs to registry {expected_reg_id}, but no bundle registry exists in the current data directory"
+                        );
+                    };
+                    let actual_reg_id = reg.registry_id().await?;
+                    if actual_reg_id.as_deref() != Some(expected_reg_id) {
+                        bail!(
+                            "refusing rollback: saved bundle registry snapshot belongs to registry {expected_reg_id}, but the active data directory contains a different registry ({})",
+                            actual_reg_id.as_deref().unwrap_or("uninitialized")
+                        );
+                    }
+                }
                 Some(rb)
             } else {
                 tracing::warn!(
@@ -2606,6 +2620,11 @@ async fn run_rollback(
                         inv.active_release_target = Some(prev_target_str.clone());
                         inv.previous_release_target = cur_target_str.clone();
                         return Ok(Some(inv));
+                    }
+                    RollbackApplyOutcome::RegistryIdentityMismatch { expected, actual } => {
+                        bail!(
+                            "refusing rollback: saved bundle registry snapshot belongs to registry {expected}, not active registry {actual}"
+                        );
                     }
                     RollbackApplyOutcome::GenerationMismatch { expected, actual } => {
                         tracing::warn!(
@@ -2823,12 +2842,20 @@ async fn rebase_prior_rollback_after_compensation(
     let expected_post_gen = new_rb.committed_generation.saturating_add(1);
     if prior_rb.committed_generation != plan.expected_generation
         || new_rb.committed_generation != plan.expected_generation.saturating_add(1)
+        || (prior_rb.registry_id.is_some()
+            && new_rb.registry_id.is_some()
+            && prior_rb.registry_id != new_rb.registry_id)
     {
         return Ok(());
     }
     let Some(reg) = admin::existing_registry().await? else {
         return Ok(());
     };
+    if let Some(expected_id) = prior_rb.registry_id.as_deref()
+        && reg.registry_id().await?.as_deref() != Some(expected_id)
+    {
+        return Ok(());
+    }
     let snap = reg.snapshot().await?;
     if snap.generation != expected_post_gen {
         return Ok(());

@@ -607,6 +607,11 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
       fi
     done
   fi
+  rb_snap="$prefix/lib/hya/.last-registry-rollback.json"
+  if [ -d "$rb_snap" ] && [ ! -L "$rb_snap" ]; then
+    rm -rf "$release_dir"
+    die "cannot invalidate rollback snapshot $rb_snap: Is a directory"
+  fi
 
   # Snapshot prior links and stage bundle copies before mutating any live path.
   has_old_current=0; old_current=""
@@ -627,8 +632,17 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   rm -rf "$staged_bundles_dir"
   links_modified=0
   bundles_modified=0
+  rb_snap_removed=0
+  rb_snap_kind=""
+  rb_snap_target=""
 
   restore_immutable_pub() {
+    if [ "$rb_snap_removed" -eq 1 ]; then
+      case $rb_snap_kind in
+        file) mv -f "$pub_bak/last-registry-rollback.json" "$rb_snap" 2>/dev/null || true ;;
+        symlink) atomic_symlink_swap "$rb_snap" "$rb_snap_target" 2>/dev/null || true ;;
+      esac
+    fi
     if [ "$links_modified" -eq 1 ]; then
       if [ "$has_old_current" -eq 1 ]; then
         atomic_symlink_swap "$prefix/lib/hya/current" "$old_current" 2>/dev/null || true
@@ -685,6 +699,15 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
       cp -p "$old_b" "$pub_bak/bundles/$(basename "$old_b")" || { pub_ok=0; break; }
     done
   fi
+  if [ "$pub_ok" -eq 1 ]; then
+    if [ -L "$rb_snap" ]; then
+      rb_snap_kind=symlink
+      rb_snap_target=$(readlink "$rb_snap") || pub_ok=0
+    elif [ -f "$rb_snap" ]; then
+      rb_snap_kind=file
+      cp -p "$rb_snap" "$pub_bak/last-registry-rollback.json" || pub_ok=0
+    fi
+  fi
 
   if [ "$pub_ok" -eq 1 ]; then
     for bin_path in "$release_dir/bin"/*; do
@@ -739,11 +762,14 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
     fi
   fi
 
+  if [ "$pub_ok" -eq 1 ] && { [ -e "$rb_snap" ] || [ -L "$rb_snap" ]; }; then
+    rm -f "$rb_snap" && rb_snap_removed=1 || pub_ok=0
+  fi
+
   if [ "$pub_ok" -ne 1 ]; then
     restore_immutable_pub
     die "failed to publish release $release_id into $prefix"
   fi
-  rm -f "$prefix/lib/hya/.last-registry-rollback.json"
   rm -rf "$staged_bundles_dir" "$pub_bak"
 else
   stage=$prefix/.hya-install.$$

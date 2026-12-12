@@ -37,9 +37,14 @@ const PROFILE_ENABLED_TABLE: &str = "CREATE TABLE IF NOT EXISTS bundle_profile_e
     bundle_id TEXT NOT NULL,
     PRIMARY KEY (profile, bundle_id)
 ) WITHOUT ROWID";
+const REGISTRY_IDENTITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS bundle_registry_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    registry_id TEXT NOT NULL
+)";
 const MIGRATION_STATE: &str = "SELECT (SELECT user_version FROM pragma_user_version), \
      EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_disabled'), \
-     EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_enabled')";
+     EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_enabled'), \
+     EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_registry_identity')";
 static SHOW_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Registries this process opens print and remove the notices left for the user (the
@@ -279,6 +284,9 @@ pub(crate) struct UpdateRegistryRollback {
     pub(crate) previous: Vec<SavedRegistryRecord>,
     #[serde(default)]
     pub(crate) inserted_ids: Vec<String>,
+    /// Persistent unique identity of the `registry.sqlite3` database that created this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) registry_id: Option<String>,
     /// Relative `current` symlink target (`releases/<id>`) that owns this rollback snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_release_target: Option<String>,
@@ -287,11 +295,13 @@ pub(crate) struct UpdateRegistryRollback {
     pub(crate) previous_release_target: Option<String>,
 }
 
-/// Outcome of applying an [`UpdateRegistryRollback`] with strict CAS generation checking.
+/// Outcome of applying an [`UpdateRegistryRollback`] with strict CAS generation & identity checks.
 #[derive(Clone, Debug)]
 pub(crate) enum RollbackApplyOutcome {
-    /// Snapshot matched the live registry generation and was restored, yielding its inverse.
+    /// Snapshot matched the live registry identity and generation and was restored, yielding its inverse.
     Restored(UpdateRegistryRollback),
+    /// Snapshot belongs to a different `registry.sqlite3` database; no changes were applied.
+    RegistryIdentityMismatch { expected: String, actual: String },
     /// Registry generation advanced due to an independent edit; no changes were applied.
     GenerationMismatch { expected: u64, actual: u64 },
 }
@@ -1832,10 +1842,12 @@ impl BundleRegistry {
             write_registry_record(&mut tx, record, &inc).await?;
         }
         let committed_generation = advance_generation(&mut tx, snap.generation).await?;
+        let registry_id = Self::ensure_registry_id_in(&mut tx).await?;
         let rollback = UpdateRegistryRollback {
             committed_generation,
             previous,
             inserted_ids,
+            registry_id: Some(registry_id),
             active_release_target: None,
             previous_release_target: None,
         };
@@ -1863,6 +1875,11 @@ impl BundleRegistry {
     ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
         match self.rollback_update_plan_checked(rollback).await? {
             RollbackApplyOutcome::Restored(inv) => Ok(inv),
+            RollbackApplyOutcome::RegistryIdentityMismatch { expected, actual } => {
+                Err(data_err(format!(
+                    "rollback snapshot belongs to bundle registry {expected}, not active registry {actual}"
+                )))
+            }
             RollbackApplyOutcome::GenerationMismatch { .. } => Err(data_err(
                 "installed bundles changed after update commit; refusing to overwrite concurrent changes",
             )),
@@ -1950,6 +1967,16 @@ impl BundleRegistry {
                 res => break res?,
             }
         };
+        let actual_registry_id = Self::ensure_registry_id_in(&mut tx).await?;
+        if let Some(expected_id) = rollback.registry_id.as_deref()
+            && expected_id != actual_registry_id
+        {
+            let _ = tx.rollback().await;
+            return Ok(RollbackApplyOutcome::RegistryIdentityMismatch {
+                expected: expected_id.to_owned(),
+                actual: actual_registry_id,
+            });
+        }
         let actual_generation = Self::generation_in(&mut tx).await?;
         if actual_generation != rollback.committed_generation {
             let _ = tx.rollback().await;
@@ -2005,6 +2032,7 @@ impl BundleRegistry {
             committed_generation,
             previous: inverse_previous,
             inserted_ids: inverse_inserted_ids,
+            registry_id: Some(actual_registry_id),
             active_release_target: None,
             previous_release_target: None,
         }))
@@ -2368,6 +2396,44 @@ impl BundleRegistry {
         })
     }
 
+    /// Returns the persistent unique identity of this bundle registry database, if initialized.
+    pub(crate) async fn registry_id(&self) -> Result<Option<String>, BundleRegistryError> {
+        let has_table: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_registry_identity')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !has_table {
+            return Ok(None);
+        }
+        sqlx::query_scalar("SELECT registry_id FROM bundle_registry_identity WHERE singleton = 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn ensure_registry_id_in(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> Result<String, BundleRegistryError> {
+        sqlx::query(REGISTRY_IDENTITY_TABLE)
+            .execute(&mut **tx)
+            .await?;
+        if let Some(existing) = sqlx::query_scalar::<_, String>(
+            "SELECT registry_id FROM bundle_registry_identity WHERE singleton = 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            return Ok(existing);
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO bundle_registry_identity (singleton, registry_id) VALUES (1, ?)")
+            .bind(&id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(id)
+    }
+
     async fn generation_in(tx: &mut Transaction<'_, Sqlite>) -> Result<u64, BundleRegistryError> {
         decode_generation(
             sqlx::query_scalar(
@@ -2382,12 +2448,12 @@ impl BundleRegistry {
     /// every profile and leaves a notice for the next `hya bundle` command, whichever process
     /// does it.
     async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), BundleRegistryError> {
-        let current = |(v, p, d): (i64, bool, bool)| v == SCHEMA_VERSION && p && d;
+        let current = |(v, p, d, id): (i64, bool, bool, bool)| v == SCHEMA_VERSION && p && d && id;
         if current(sqlx::query_as(MIGRATION_STATE).fetch_one(pool).await?) {
             return Ok(());
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let (version, profiled, has_opt_ins): (i64, bool, bool) =
+        let (version, profiled, has_opt_ins, has_identity): (i64, bool, bool, bool) =
             sqlx::query_as(MIGRATION_STATE).fetch_one(&mut *tx).await?;
         if version != SCHEMA_VERSION {
             crate::store::embedded_migrator(BUNDLE_MIGRATIONS)
@@ -2437,6 +2503,9 @@ impl BundleRegistry {
         }
         if !has_opt_ins {
             sqlx::query(PROFILE_ENABLED_TABLE).execute(&mut *tx).await?;
+        }
+        if !has_identity {
+            let _ = Self::ensure_registry_id_in(&mut tx).await?;
         }
         tx.commit().await?;
         Ok(())

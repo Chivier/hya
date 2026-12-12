@@ -2410,4 +2410,87 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
             "retry rollback after repairing snapshot permissions must restore 1.0.0, got:\n{list}"
         );
     }
+
+    // Case 7 (Round 4 Finding #1 — cross-registry identity mismatch): running `update --rollback`
+    // against a shared prefix with a different `XDG_DATA_HOME` whose unrelated registry happens to
+    // sit at the same generation (2) MUST fail BEFORE modifying either registry or release links.
+    {
+        let (env, work) = setup_v2("r4-cross-registry");
+        let other_data = env.root.join("other-data");
+        let hya_other = || {
+            let mut cmd = Command::new(hya_bin());
+            cmd.current_dir(&work)
+                .env("HYA_BUILTIN_BUNDLES", "bare")
+                .env_remove("HYA_HOME")
+                .env("XDG_CONFIG_HOME", env.root.join("config"))
+                .env("XDG_DATA_HOME", &other_data)
+                .env("XDG_STATE_HOME", env.root.join("state"))
+                .env("XDG_CACHE_HOME", env.root.join("cache"));
+            cmd
+        };
+        // Advance unrelated registry B to generation 2 with test/sample 3.0.0.
+        succeeded(
+            hya_other()
+                .args(["bundle", "install"])
+                .arg(work.join("2.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+        succeeded(
+            hya_other()
+                .args(["bundle", "install"])
+                .arg(work.join("3.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+
+        let rb_wrong = env
+            .hya(Path::new(&hya_bin()))
+            .env("XDG_DATA_HOME", &other_data)
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !rb_wrong.status.success(),
+            "rollback must reject snapshot bound to a different bundle registry"
+        );
+        assert_eq!(
+            installed_version(&env),
+            "hya 9.9.2",
+            "rejected cross-registry rollback must not switch active release"
+        );
+        let other_list_out = hya_other().args(["bundle", "list"]).output().unwrap();
+        succeeded(other_list_out.clone());
+        let other_list = String::from_utf8_lossy(&other_list_out.stdout);
+        assert!(
+            other_list.contains("test/sample")
+                && other_list.contains("3.0.0")
+                && !other_list.contains("1.0.0"),
+            "unrelated registry must remain untouched on 3.0.0, got:\n{other_list}"
+        );
+
+        // Rolling back with the original XDG_DATA_HOME succeeds and restores 9.9.1 / 1.0.0.
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let orig_list = bundle_list(&env, &work);
+        assert!(
+            orig_list.contains("test/sample")
+                && orig_list.contains("1.0.0")
+                && !orig_list.contains("2.0.0"),
+            "original registry must roll back to 1.0.0, got:\n{orig_list}"
+        );
+        // Unrelated registry B is STILL untouched on 3.0.0.
+        let other_list_after = hya_other().args(["bundle", "list"]).output().unwrap();
+        succeeded(other_list_after.clone());
+        assert!(String::from_utf8_lossy(&other_list_after.stdout).contains("3.0.0"));
+    }
 }

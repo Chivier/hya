@@ -613,4 +613,16 @@ rmdir "$conflict_prefix/bin/hya-migration"
 out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)" || fail "9.9.9 install after clearing conflict failed: $out"
 [[ ! -e "$rb_snap" ]] || fail 'successful standalone install left stale .last-registry-rollback.json behind'
 
+# 12. Standalone installer must fail BEFORE switching current/previous when .last-registry-rollback.json is a directory.
+cur_999="$(readlink "$conflict_prefix/lib/hya/current")"
+prev_999="$(readlink "$conflict_prefix/lib/hya/previous")"
+mkdir -p "$rb_snap"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.8 2>&1)"; then
+  fail 'installer succeeded despite directory at .last-registry-rollback.json'
+fi
+[[ "$("$conflict_prefix/bin/hya" --version)" == 'hya 9.9.9' ]] || fail "directory at rollback snapshot changed active binary: $out"
+[[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_999" ]] || fail 'directory at rollback snapshot changed current symlink'
+[[ "$(readlink "$conflict_prefix/lib/hya/previous")" == "$prev_999" ]] || fail 'directory at rollback snapshot changed previous symlink'
+rmdir "$rb_snap"
+
 printf 'hya installer contract: ok\n'
