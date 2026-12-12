@@ -618,8 +618,13 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         Some(Command::Doctor(jf)) => {
             std::process::exit(admin::cmd_doctor(db(), &rt_flags(), jf.json).await?)
         }
-        Some(Command::UpdatePreflight { socket, args }) => update::preflight(&socket, &args).await,
-        Some(Command::Update(a)) => update::run(&a, cli.db.as_deref()).await,
+        Some(Command::UpdatePreflight(args)) => {
+            update::preflight(&args, cli.bundles.as_deref()).await
+        }
+        Some(Command::Update(a)) => {
+            update::run(&a, cli.db.as_deref(), cli.bundles.as_deref()).await
+        }
+        Some(Command::DetachedRestart(a)) => update::detached_restart(&a).await,
         Some(Command::Completions { shell }) => {
             let cmd =
                 bundle_cli::build_full_command(cli.bare, cli.bundles.as_deref(), cli.pure).await?;

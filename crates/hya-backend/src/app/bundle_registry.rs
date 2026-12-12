@@ -256,6 +256,31 @@ pub(crate) struct NativeAbiRollback {
     _archive_lock: Option<File>,
 }
 
+/// Serializable snapshot of one previously installed bundle registry row for CAS rollback.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedRegistryRecord {
+    pub(crate) bundle_id: String,
+    pub(crate) version: String,
+    pub(crate) publisher: String,
+    pub(crate) source_digest_hex: String,
+    pub(crate) trust_tier: String,
+    pub(crate) archive_sha256_hex: Option<String>,
+    pub(crate) sigstore_bundle_json: Option<String>,
+    pub(crate) signed_archive_b64: Option<String>,
+    pub(crate) prepared_digest: String,
+    pub(crate) prepared_bytes_b64: String,
+    pub(crate) installed_at: i64,
+}
+
+/// Serializable CAS rollback snapshot emitted by `update-preflight --commit`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UpdateRegistryRollback {
+    pub(crate) committed_generation: u64,
+    pub(crate) previous: Vec<SavedRegistryRecord>,
+    #[serde(default)]
+    pub(crate) inserted_ids: Vec<String>,
+}
+
 struct ValidatedInstallItem {
     stripped: Bundle,
     cand: BundleInstallCandidate,
@@ -491,6 +516,10 @@ impl BundleInstallProvenance {
 
     pub(crate) fn trust_tier(&self) -> TrustTier {
         self.trust_tier
+    }
+
+    pub(crate) fn sigstore_bundle_json(&self) -> &str {
+        &self.sigstore_bundle_json
     }
 }
 
@@ -1628,6 +1657,246 @@ impl BundleRegistry {
         })
     }
 
+    /// Commits planned bundle replacements (ABI v3 native replacements and optional official
+    /// profile/bundle co-upgrades) in a single short `BEGIN IMMEDIATE` transaction with CAS on
+    /// `exp_gen`. Returns a serializable rollback snapshot for `update-preflight --rollback`.
+    pub(crate) async fn commit_update_replacements(
+        &self,
+        exp_gen: u64,
+        resv: &[&str],
+        reps: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
+        allow_non_native: bool,
+        defer_archive_gc: bool,
+    ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
+        use base64::Engine as _;
+
+        let _archive_lock = self.lock_archives(false).await?;
+        let mut tx = begin_immediate(&self.pool).await?;
+        let snap = Self::snapshot_from_transaction(&mut tx).await?;
+        if snap.generation != exp_gen {
+            return refuse(
+                tx,
+                data_err("installed bundles changed during update; retry hya update"),
+            )
+            .await;
+        }
+        let mut cat: BTreeMap<_, _> = snap
+            .bundles
+            .iter()
+            .map(|l| (l.record.bundle_id.clone(), l.prepared.bundles()[0].clone()))
+            .collect();
+        let mut recs: BTreeMap<_, _> = snap
+            .bundles
+            .into_iter()
+            .map(|l| (l.record.bundle_id.clone(), l.record))
+            .collect();
+        let (mut staged, mut previous, mut inserted_ids) = (Vec::new(), Vec::new(), Vec::new());
+        for (cand, prov) in reps {
+            validate_provenance(&cand, prov.as_ref())?;
+            let inc = decode_candidate(resv, &cand)?;
+            let id = inc.identity();
+            if let Some(old) = cat.get(&id.id).cloned() {
+                let kind_ok = if allow_non_native {
+                    true
+                } else {
+                    inc.runtime().is_some_and(|rt| {
+                        matches!(
+                            rt.kind,
+                            PreparedRuntimeKind::Native | PreparedRuntimeKind::Js
+                        )
+                    }) && is_native(&old)
+                };
+                let publisher_ok = old.identity().publisher == id.publisher
+                    && !is_downgrade(&id.version, &old.identity().version);
+                let rec = recs.remove(&id.id).filter(|r| {
+                    r.trust_tier != TrustTier::Official
+                        || prov
+                            .as_ref()
+                            .is_some_and(|p| p.trust_tier() == TrustTier::Official)
+                });
+                let Some(rec) = rec.filter(|_| kind_ok && publisher_ok) else {
+                    return refuse(
+                        tx,
+                        data_err(format!("invalid bundle update replacement for {}", id.id)),
+                    )
+                    .await;
+                };
+                previous.push(SavedRegistryRecord {
+                    bundle_id: rec.bundle_id,
+                    version: rec.version,
+                    publisher: rec.publisher,
+                    source_digest_hex: hex::encode(rec.source_digest),
+                    trust_tier: trust_tier_label(rec.trust_tier).to_owned(),
+                    archive_sha256_hex: rec.archive_sha256.map(hex::encode),
+                    sigstore_bundle_json: rec.sigstore_bundle_json,
+                    signed_archive_b64: rec
+                        .signed_archive
+                        .as_ref()
+                        .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                    prepared_digest: rec.prepared_digest,
+                    prepared_bytes_b64: base64::engine::general_purpose::STANDARD
+                        .encode(&rec.prepared_bytes),
+                    installed_at: rec.installed_at,
+                });
+            } else if allow_non_native {
+                inserted_ids.push(id.id.clone());
+            } else {
+                return refuse(
+                    tx,
+                    data_err(format!("invalid native ABI replacement for {}", id.id)),
+                )
+                .await;
+            }
+            cat.insert(id.id.clone(), inc.clone());
+            staged.push((inc, cand, prov));
+        }
+        validate_install_catalog(cat.values(), None, &[], None)?;
+        for (inc, cand, prov) in staged {
+            let _ = extract_native_library(&self.native_cache_dir, &inc);
+            let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier) = match prov {
+                Some(p) => {
+                    let sha = p.archive_sha256;
+                    let sig = p.sigstore_bundle_json.clone();
+                    let tier = p.trust_tier;
+                    let inline = match p.into_archive_for_storage(self.archive_cache_dir()) {
+                        Ok(inline) => inline,
+                        Err(e) => return refuse(tx, data_err(e)).await,
+                    };
+                    (Some(sha), Some(sig), inline, tier)
+                }
+                None => (None, None, None, TrustTier::Local),
+            };
+            let id = inc.identity();
+            let record = BundleRegistryRecord {
+                bundle_id: id.id.clone(),
+                version: id.version.clone(),
+                publisher: id.publisher.clone(),
+                source_digest: cand.source_digest,
+                prepared_digest: cand.prepared_digest,
+                prepared_bytes: cand.prepared_bytes,
+                installed_at: cand.installed_at,
+                trust_tier,
+                archive_sha256,
+                sigstore_bundle_json,
+                signed_archive,
+            };
+            write_registry_record(&mut tx, record, &inc).await?;
+        }
+        let committed_generation = advance_generation(&mut tx, snap.generation).await?;
+        tx.commit().await?;
+        checkpoint_wal_truncate(&self.pool).await;
+        drop(_archive_lock);
+        if !defer_archive_gc {
+            self.reclaim_after_commit().await;
+        }
+        Ok(UpdateRegistryRollback {
+            committed_generation,
+            previous,
+            inserted_ids,
+        })
+    }
+
+    /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction.
+    pub(crate) async fn rollback_update_plan(
+        &self,
+        rollback: &UpdateRegistryRollback,
+    ) -> Result<(), BundleRegistryError> {
+        use base64::Engine as _;
+
+        let mut decoded = Vec::with_capacity(rollback.previous.len());
+        for saved in &rollback.previous {
+            let source_vec = hex::decode(&saved.source_digest_hex)
+                .map_err(|e| data_err(format!("invalid source_digest in rollback: {e}")))?;
+            let source_digest: [u8; 32] = source_vec
+                .try_into()
+                .map_err(|_| data_err("invalid source_digest length in rollback"))?;
+            let archive_sha256 = match &saved.archive_sha256_hex {
+                Some(h) => {
+                    let v = hex::decode(h).map_err(|e| {
+                        data_err(format!("invalid archive_sha256 in rollback: {e}"))
+                    })?;
+                    Some(
+                        v.try_into()
+                            .map_err(|_| data_err("invalid archive_sha256 length in rollback"))?,
+                    )
+                }
+                None => None,
+            };
+            let signed_archive = match &saved.signed_archive_b64 {
+                Some(b64) => Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| {
+                            data_err(format!("invalid signed_archive in rollback: {e}"))
+                        })?,
+                ),
+                None => None,
+            };
+            let prepared_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&saved.prepared_bytes_b64)
+                .map_err(|e| data_err(format!("invalid prepared_bytes in rollback: {e}")))?;
+            let trust_tier = match saved.trust_tier.as_str() {
+                "official" => TrustTier::Official,
+                "verified" => TrustTier::Verified,
+                _ => TrustTier::Local,
+            };
+            let prepared = PreparedCatalog::decode(&prepared_bytes, &saved.prepared_digest)
+                .map_err(|e| {
+                    data_err(format!("decode rollback bundle {}: {e}", saved.bundle_id))
+                })?;
+            let [bundle] = prepared.bundles() else {
+                return Err(data_err(format!(
+                    "rollback bundle {} did not contain one bundle",
+                    saved.bundle_id
+                )));
+            };
+            let bundle = bundle.clone();
+            let rec = BundleRegistryRecord {
+                bundle_id: saved.bundle_id.clone(),
+                version: saved.version.clone(),
+                publisher: saved.publisher.clone(),
+                source_digest,
+                trust_tier,
+                archive_sha256,
+                sigstore_bundle_json: saved.sigstore_bundle_json.clone(),
+                signed_archive,
+                prepared_digest: saved.prepared_digest.clone(),
+                prepared_bytes,
+                installed_at: saved.installed_at,
+            };
+            decoded.push((rec, bundle));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tx = loop {
+            match begin_immediate(&self.pool).await {
+                Err(BundleRegistryError::BundleRegistryBusy) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                res => break res?,
+            }
+        };
+        if Self::generation_in(&mut tx).await? != rollback.committed_generation {
+            return refuse(
+                tx,
+                data_err(
+                    "installed bundles changed after update commit; refusing to overwrite concurrent changes",
+                ),
+            )
+            .await;
+        }
+        for id in &rollback.inserted_ids {
+            let _ = delete_bundle_rows(&mut tx, id).await?;
+        }
+        for (rec, bundle) in decoded {
+            write_registry_record(&mut tx, rec, &bundle).await?;
+        }
+        advance_generation(&mut tx, rollback.committed_generation).await?;
+        tx.commit().await?;
+        checkpoint_wal_truncate(&self.pool).await;
+        Ok(())
+    }
+
     pub async fn plan_install(
         &self,
         resv: &[&str],
@@ -1717,6 +1986,30 @@ impl BundleRegistry {
     }
 
     pub(crate) async fn reclaim_unreferenced_archives(&self) -> Result<(), BundleRegistryError> {
+        let active_prefix = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .ok()
+            .and_then(|exe| crate::install_layout::resolve_install_prefix(&exe).ok());
+        self.reclaim_unreferenced_archives_for_prefix(active_prefix.as_deref())
+            .await
+    }
+
+    /// Reclaims unreferenced `<sha256>.hyabundle` cache files unless another release under
+    /// `prefix` currently holds an active `.lease` (so draining `$G_old` daemons never lose
+    /// signed archive verification files).
+    pub(crate) async fn reclaim_unreferenced_archives_for_prefix(
+        &self,
+        prefix: Option<&Path>,
+    ) -> Result<(), BundleRegistryError> {
+        if let Some(p) = prefix
+            && crate::install_layout::has_other_active_release_leases(p)
+        {
+            tracing::debug!(
+                prefix = %p.display(),
+                "deferring unreferenced bundle archive GC while another release lease is active"
+            );
+            return Ok(());
+        }
         let Some(dir) = self.archive_cache_dir().map(Path::to_path_buf) else {
             return Ok(());
         };
@@ -4915,6 +5208,101 @@ mod tests {
                 .await?,
             BundleInstallOutcome::Unchanged { generation: 2 },
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reclaim_unreferenced_archives_defers_while_other_release_lease_active()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let archive_dir = reg.archive_cache_dir().unwrap().to_path_buf();
+        std::fs::create_dir_all(&archive_dir)?;
+        let orphan = archive_dir.join(format!("{}.hyabundle", "a".repeat(64)));
+        std::fs::write(&orphan, b"orphan-archive")?;
+
+        let prefix_tmp = tempfile::tempdir()?;
+        let prefix = prefix_tmp.path().canonicalize()?;
+        let rel_old = crate::install_layout::releases_dir(&prefix).join("0.63.0-old");
+        let rel_cur = crate::install_layout::releases_dir(&prefix).join("0.64.0-cur");
+        for rel in [&rel_old, &rel_cur] {
+            std::fs::create_dir_all(rel.join("bin"))?;
+            std::fs::write(rel.join("bin/hya"), "#!/bin/sh\n")?;
+            std::fs::File::create(rel.join(crate::install_layout::LEASE_FILE))?;
+            std::fs::write(rel.join(crate::install_layout::COMPLETE_MARKER), "ok\n")?;
+        }
+        crate::install_layout::atomic_symlink_swap(
+            &crate::install_layout::current_link(&prefix),
+            Path::new("releases/0.64.0-cur"),
+        )?;
+
+        // While rel_old holds a lease, unreferenced archive reclamation must defer.
+        let leases = crate::install_layout::acquire_release_leases(&rel_old);
+        assert!(!leases.is_empty());
+        reg.reclaim_unreferenced_archives_for_prefix(Some(&prefix))
+            .await?;
+        assert!(orphan.is_file(), "orphan archive deleted while lease held");
+
+        // Once the lease drops, reclamation removes the orphan archive.
+        drop(leases);
+        reg.reclaim_unreferenced_archives_for_prefix(Some(&prefix))
+            .await?;
+        assert!(
+            !orphan.exists(),
+            "orphan archive not reclaimed after lease drop"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_and_rollback_update_plan_uses_short_cas_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let v1 = agent_candidate("test/agent", "1.0.0", "agent", "agent", None, [1; 32]);
+        let v2 = agent_candidate("test/agent", "2.0.0", "agent", "agent", None, [2; 32]);
+        let v3 = agent_candidate("test/agent", "3.0.0", "agent", "agent", None, [3; 32]);
+        reg.install_with_provenance(&[], NamespaceInstallPolicy::DenyConflicts, v1, None)
+            .await?;
+
+        let snap1 = reg.snapshot().await?;
+        assert_eq!(snap1.bundles[0].version, "1.0.0");
+
+        // Stale generation CAS mismatch is rejected.
+        assert!(
+            reg.commit_update_replacements(
+                snap1.generation + 99,
+                &[],
+                vec![(v2.clone(), None)],
+                true,
+                true,
+            )
+            .await
+            .is_err()
+        );
+
+        // Matching generation commits cleanly and emits rollback snapshot.
+        let rb = reg
+            .commit_update_replacements(snap1.generation, &[], vec![(v2, None)], true, true)
+            .await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "2.0.0");
+        assert_eq!(rb.previous.len(), 1);
+        assert_eq!(rb.previous[0].version, "1.0.0");
+
+        // Rollback restores 1.0.0 cleanly.
+        reg.rollback_update_plan(&rb).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
+
+        // Rollback refuses to overwrite concurrent changes (CAS check).
+        let snap_after = reg.snapshot().await?;
+        let rb2 = reg
+            .commit_update_replacements(snap_after.generation, &[], vec![(v3, None)], true, true)
+            .await?;
+        assert!(reg.rollback_update_plan(&rb).await.is_err());
+        reg.rollback_update_plan(&rb2).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
         Ok(())
     }
 }
