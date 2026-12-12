@@ -2284,4 +2284,130 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
             "second rollback must restore 2.0.0 alongside 9.9.2, got:\n{list}"
         );
     }
+
+    // Case 4 (Round 3 Finding #1 — `standalone` release-pair guard): if `current`/`previous` move
+    // to 9.9.3/9.9.2 externally while the old 9.9.2/9.9.1 rollback snapshot remains on disk,
+    // rolling back 9.9.3 -> 9.9.2 must NOT apply the 9.9.2 -> 9.9.1 bundle rollback!
+    {
+        let (env, work) = setup_v2("r3-standalone-pair");
+        let saved_rb = env.prefix.join("lib/hya/.last-registry-rollback.json");
+        assert!(saved_rb.is_file());
+        let rel_992 = fs::read_link(env.prefix.join("lib/hya/current")).unwrap();
+        // Stage a 9.9.3 release directly as an external standalone install would, leaving the
+        // older 9.9.2/9.9.1 `.last-registry-rollback.json` untouched on disk.
+        let rel_993_id = "9.9.3-standalone";
+        let rel_993_dir = env.prefix.join("lib/hya/releases").join(rel_993_id);
+        executable(
+            &rel_993_dir.join("bin/hya"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'hya 9.9.3'; fi\n",
+        );
+        executable(
+            &rel_993_dir.join("bin/hya-migration"),
+            "#!/bin/sh\necho 'hya-migration 9.9.3'\n",
+        );
+        fs::File::create(rel_993_dir.join(".lease")).unwrap();
+        write(&rel_993_dir.join(".complete"), "9.9.3\n");
+        hya_backend::install_layout::atomic_symlink_swap(
+            &env.prefix.join("lib/hya/previous"),
+            &rel_992,
+        )
+        .unwrap();
+        hya_backend::install_layout::atomic_symlink_swap(
+            &env.prefix.join("lib/hya/current"),
+            &Path::new("releases").join(rel_993_id),
+        )
+        .unwrap();
+        assert_eq!(installed_version(&env), "hya 9.9.3");
+
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        let list = bundle_list(&env, &work);
+        assert!(
+            list.contains("test/sample") && list.contains("2.0.0") && !list.contains("1.0.0"),
+            "rolling back standalone 9.9.3 -> 9.9.2 must not undo unrelated 9.9.1->9.9.2 bundle upgrade, got:\n{list}"
+        );
+    }
+
+    // Case 5 (Round 3 Finding #2 — `readonly` forward upgrade): read-only `lib/hya` during
+    // forward 9.9.3 upgrade must fail BEFORE committing the registry, leaving generation 2 and
+    // prior `.last-registry-rollback.json` intact so rollback after `chmod 755` restores 9.9.1/1.0.0.
+    {
+        let (env, work) = setup_v2("r3-readonly-forward");
+        let lib_dir = env.prefix.join("lib/hya");
+        fs::set_permissions(&lib_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let u3 = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--version", "9.9.3", "--bundles=all", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        fs::set_permissions(&lib_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !u3.status.success(),
+            "forward upgrade must fail when lib/hya is read-only"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        assert!(bundle_list(&env, &work).contains("2.0.0"));
+
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let list = bundle_list(&env, &work);
+        assert!(
+            list.contains("test/sample") && list.contains("1.0.0") && !list.contains("2.0.0"),
+            "rollback after read-only forward upgrade failure must restore 1.0.0, got:\n{list}"
+        );
+    }
+
+    // Case 6 (Round 3 Finding #3 — `unreadable` rollback snapshot): `chmod 000` on
+    // `.last-registry-rollback.json` must abort rollback before switching releases and preserve
+    // the file; restoring read permission lets retry restore both 9.9.1 and 1.0.0.
+    {
+        let (env, work) = setup_v2("r3-unreadable-snapshot");
+        let saved_rb = env.prefix.join("lib/hya/.last-registry-rollback.json");
+        assert!(saved_rb.is_file());
+        fs::set_permissions(&saved_rb, fs::Permissions::from_mode(0o000)).unwrap();
+        let rb_fail = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !rb_fail.status.success(),
+            "rollback must fail when .last-registry-rollback.json is unreadable"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        assert!(bundle_list(&env, &work).contains("2.0.0"));
+        assert!(
+            saved_rb.is_file(),
+            "unreadable rollback snapshot must be preserved on error"
+        );
+
+        fs::set_permissions(&saved_rb, fs::Permissions::from_mode(0o600)).unwrap();
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let list = bundle_list(&env, &work);
+        assert!(
+            list.contains("test/sample") && list.contains("1.0.0") && !list.contains("2.0.0"),
+            "retry rollback after repairing snapshot permissions must restore 1.0.0, got:\n{list}"
+        );
+    }
 }

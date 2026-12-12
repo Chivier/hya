@@ -26,7 +26,7 @@ use tokio::process::Command;
 
 use crate::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallProvenance, BundleRegistry, LoadedBundleRegistrySnapshot,
-    StagedNativeAbi, UpdateRegistryRollback,
+    RollbackApplyOutcome, StagedNativeAbi, UpdateRegistryRollback,
 };
 use crate::bundle::{PreparedRuntimeKind, TrustTier};
 use crate::bundle_tooling::admin;
@@ -2513,20 +2513,85 @@ async fn run_rollback(
         .unwrap_or_else(|| "previous".to_owned());
     progress.set_version(&prev_version);
 
-    // Preflight entry-point and bundle destination conflicts before mutating registry or daemons.
+    // Preflight entry-point, bundle destination, and directory writability conflicts before
+    // freezing daemons or mutating the bundle registry.
     validate_activation_targets(&prep.prefix, &prev_dir)?;
 
-    let running = running_servers(db).await?;
+    let cur_target = fs::read_link(&cur_link).ok();
+    let cur_target_str = cur_target
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let prev_target_str = prev_target.to_string_lossy().into_owned();
+
     let saved_rb_path = prep.prefix.join(LAST_ROLLBACK_FILE);
+    // Read and decode any existing saved rollback snapshot BEFORE freezing daemons or touching
+    // the registry so permission/I/O/parse failures abort cleanly without deleting the snapshot.
+    let snapshot_to_apply: Option<UpdateRegistryRollback> = match fs::symlink_metadata(
+        &saved_rb_path,
+    ) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "stat registry rollback snapshot {}",
+                    saved_rb_path.display()
+                )
+            });
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            bail!(
+                "read registry rollback snapshot {}: Is a directory",
+                saved_rb_path.display()
+            );
+        }
+        Ok(_) => {
+            let raw = fs::read(&saved_rb_path).with_context(|| {
+                format!(
+                    "read registry rollback snapshot {}",
+                    saved_rb_path.display()
+                )
+            })?;
+            let rb: UpdateRegistryRollback = serde_json::from_slice(&raw).with_context(|| {
+                format!(
+                    "parse registry rollback snapshot {}",
+                    saved_rb_path.display()
+                )
+            })?;
+            let pair_matches = rb
+                .active_release_target
+                .as_deref()
+                .is_none_or(|bound| cur_target_str.as_deref() == Some(bound))
+                && rb
+                    .previous_release_target
+                    .as_deref()
+                    .is_none_or(|bound| prev_target_str == bound);
+            if pair_matches {
+                Some(rb)
+            } else {
+                tracing::warn!(
+                    bound_active = ?rb.active_release_target,
+                    bound_previous = ?rb.previous_release_target,
+                    current = ?cur_target_str,
+                    previous = %prev_target_str,
+                    "skipping saved bundle registry rollback (snapshot belongs to a different release pair)"
+                );
+                None
+            }
+        }
+    };
+
+    let running = running_servers(db).await?;
     if !running.is_empty() {
         progress.emit("freezing", 25, "freezing running daemons", false, None);
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
     }
 
-    // Best-effort restore of the saved bundle registry snapshot if generation still matches,
-    // retaining the inverse snapshot so we can compensate if handoff or activation fails.
+    // Restore the saved bundle registry snapshot if generation still matches, retaining the
+    // inverse snapshot so we can persist it for a subsequent rollback or compensate on failure.
+    // Genuine CAS mismatches are skipped cleanly; non-CAS errors abort and thaw without deleting
+    // the snapshot file.
     let mut inverse_registry_rb: Option<UpdateRegistryRollback> = None;
-    if saved_rb_path.is_file() {
+    if let Some(rb) = snapshot_to_apply {
         progress.emit(
             "rollback",
             40,
@@ -2534,20 +2599,45 @@ async fn run_rollback(
             false,
             None,
         );
-        match preflight_rollback_with_inverse(&saved_rb_path).await {
+        let apply_res = async {
+            if let Some(reg) = admin::existing_registry().await? {
+                match reg.rollback_update_plan_checked(&rb).await? {
+                    RollbackApplyOutcome::Restored(mut inv) => {
+                        inv.active_release_target = Some(prev_target_str.clone());
+                        inv.previous_release_target = cur_target_str.clone();
+                        return Ok(Some(inv));
+                    }
+                    RollbackApplyOutcome::GenerationMismatch { expected, actual } => {
+                        tracing::warn!(
+                            expected,
+                            actual,
+                            "skipping saved bundle registry rollback (registry moved on)"
+                        );
+                    }
+                }
+            }
+            Ok::<Option<UpdateRegistryRollback>, anyhow::Error>(None)
+        }
+        .await;
+        match apply_res {
             Ok(inv) => inverse_registry_rb = inv,
             Err(err) => {
-                tracing::warn!(%err, "skipping saved bundle registry rollback (registry moved on)");
+                thaw_running_daemons(&running).await;
+                return Err(err.context("failed to apply saved bundle registry rollback snapshot"));
             }
         }
     }
 
+    let cur_for_comp = cur_target_str.clone();
+    let prev_for_comp = prev_target_str.clone();
     let compensate_registry = |inv: Option<UpdateRegistryRollback>, saved_path: PathBuf| async move {
         let Some(inv) = inv else {
             return Ok::<(), anyhow::Error>(());
         };
         if let Some(reg) = admin::existing_registry().await? {
-            let fresh_rb = reg.rollback_update_plan(&inv).await?;
+            let mut fresh_rb = reg.rollback_update_plan(&inv).await?;
+            fresh_rb.active_release_target = cur_for_comp;
+            fresh_rb.previous_release_target = Some(prev_for_comp);
             // Keep the saved rollback file generation-aligned for a future retry; propagate any
             // persistence failure instead of silently leaving a stale generation on disk.
             let bytes = serde_json::to_vec_pretty(&fresh_rb)
@@ -2891,6 +2981,28 @@ async fn run_upgrade(
         );
     }
 
+    // Preflight activation destinations and rollback snapshot path writability/readability BEFORE
+    // freezing daemons or committing the bundle registry so permission/conflict failures abort
+    // without advancing registry generation or invalidating a prior rollback snapshot.
+    validate_activation_targets(&prep.prefix, &staged.release_dir)?;
+    let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
+    let plan_has_entries = fs::read(&plan_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<UpdatePreflightPlan>(&b).ok())
+        .is_some_and(|p| !p.entries.is_empty());
+    if plan_has_entries && let Ok(meta) = fs::symlink_metadata(&saved_rb) {
+        if meta.file_type().is_dir() {
+            bail!(
+                "persist registry rollback snapshot {}: Is a directory",
+                saved_rb.display()
+            );
+        }
+        if meta.file_type().is_file() {
+            fs::File::open(&saved_rb)
+                .with_context(|| format!("read prior rollback snapshot {}", saved_rb.display()))?;
+        }
+    }
+
     // Phase 3: Freeze running daemons, then execute microsecond CAS `update-preflight --commit`.
     if !running.is_empty() {
         progress.emit(
@@ -3015,16 +3127,23 @@ async fn run_upgrade(
         false,
         None,
     );
-    let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
     let saved_rb_bak = prep
         .prefix
         .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
     let mut saved_rb_had_prior = false;
     let mut saved_rb_replaced = false;
     let activate_res = (|| -> Result<()> {
+        let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
         if has_registry_rollback {
-            let bytes = fs::read(&rb_path)
+            let old_cur_target = fs::read_link(install_layout::current_link(&prep.prefix)).ok();
+            let raw = fs::read(&rb_path)
                 .with_context(|| format!("read rollback snapshot {}", rb_path.display()))?;
+            let mut rb: UpdateRegistryRollback = serde_json::from_slice(&raw)
+                .with_context(|| format!("parse rollback snapshot {}", rb_path.display()))?;
+            rb.active_release_target = Some(format!("releases/{}", staged.release_id));
+            rb.previous_release_target = old_cur_target.map(|p| p.to_string_lossy().into_owned());
+            let bytes = serde_json::to_vec_pretty(&rb)
+                .context("serialize bound registry rollback snapshot")?;
             if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
                 if meta.file_type().is_dir() {
                     bail!(
@@ -3049,7 +3168,6 @@ async fn run_upgrade(
             write_private_bytes_atomic(&saved_rb, &bytes)?;
             saved_rb_replaced = true;
         }
-        let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
         activate_immutable_release(&prep.prefix, &staged.release_id)?;
         Ok(())
     })();

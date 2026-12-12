@@ -536,6 +536,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (overlay) overlayDirty = true
     if (!flushTimer) flushTimer = setTimeout(flushNow, 40)
   }
+  const maxReconcileAttempts = 3
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined
   const clearReconcileTimer = () => { if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined } }
   const applyUpdateProgress = (p: NonNullable<StreamEvent["updateProgress"]>) => {
@@ -544,7 +545,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     store.set("updateProgress", p.done ? undefined : p)
     status(formatUpdateProgress(p))
   }
-  const reconcileUpdateProgress = async () => {
+  const reconcileUpdateProgress = async (attempt = 1) => {
     clearReconcileTimer()
     if (closing || !store.state.updateProgress || store.state.updateProgress.done) return
     const seq = store.state.updateProgressSeq
@@ -557,9 +558,15 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     } catch {
       // Distinguish transient check failure (e.g. 503/offline) from confirmed idle: keep
-      // the live progress state intact and retry reconciliation once connectivity recovers.
-      if (!closing && store.state.updateProgressSeq === seq && store.state.updateProgress && !store.state.updateProgress.done) {
-        reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void reconcileUpdateProgress() }, 2_000)
+      // live progress intact and bound retries per reconnect episode.
+      if (
+        !closing &&
+        attempt < maxReconcileAttempts &&
+        store.state.updateProgressSeq === seq &&
+        store.state.updateProgress &&
+        !store.state.updateProgress.done
+      ) {
+        reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void reconcileUpdateProgress(attempt + 1) }, 2_000)
       }
     }
   }

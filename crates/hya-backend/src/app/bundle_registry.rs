@@ -279,6 +279,21 @@ pub(crate) struct UpdateRegistryRollback {
     pub(crate) previous: Vec<SavedRegistryRecord>,
     #[serde(default)]
     pub(crate) inserted_ids: Vec<String>,
+    /// Relative `current` symlink target (`releases/<id>`) that owns this rollback snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_release_target: Option<String>,
+    /// Relative `previous` symlink target (`releases/<id>`) that this snapshot restores to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_release_target: Option<String>,
+}
+
+/// Outcome of applying an [`UpdateRegistryRollback`] with strict CAS generation checking.
+#[derive(Clone, Debug)]
+pub(crate) enum RollbackApplyOutcome {
+    /// Snapshot matched the live registry generation and was restored, yielding its inverse.
+    Restored(UpdateRegistryRollback),
+    /// Registry generation advanced due to an independent edit; no changes were applied.
+    GenerationMismatch { expected: u64, actual: u64 },
 }
 
 struct ValidatedInstallItem {
@@ -1821,6 +1836,8 @@ impl BundleRegistry {
             committed_generation,
             previous,
             inserted_ids,
+            active_release_target: None,
+            previous_release_target: None,
         };
         if let Err(err) = before_commit(&rollback) {
             let _ = tx.rollback().await;
@@ -1844,6 +1861,20 @@ impl BundleRegistry {
         &self,
         rollback: &UpdateRegistryRollback,
     ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
+        match self.rollback_update_plan_checked(rollback).await? {
+            RollbackApplyOutcome::Restored(inv) => Ok(inv),
+            RollbackApplyOutcome::GenerationMismatch { .. } => Err(data_err(
+                "installed bundles changed after update commit; refusing to overwrite concurrent changes",
+            )),
+        }
+    }
+
+    /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction,
+    /// explicitly distinguishing a CAS generation mismatch from decode/SQLite/I/O errors.
+    pub(crate) async fn rollback_update_plan_checked(
+        &self,
+        rollback: &UpdateRegistryRollback,
+    ) -> Result<RollbackApplyOutcome, BundleRegistryError> {
         use base64::Engine as _;
 
         let mut decoded = Vec::with_capacity(rollback.previous.len());
@@ -1919,14 +1950,13 @@ impl BundleRegistry {
                 res => break res?,
             }
         };
-        if Self::generation_in(&mut tx).await? != rollback.committed_generation {
-            return refuse(
-                tx,
-                data_err(
-                    "installed bundles changed after update commit; refusing to overwrite concurrent changes",
-                ),
-            )
-            .await;
+        let actual_generation = Self::generation_in(&mut tx).await?;
+        if actual_generation != rollback.committed_generation {
+            let _ = tx.rollback().await;
+            return Ok(RollbackApplyOutcome::GenerationMismatch {
+                expected: rollback.committed_generation,
+                actual: actual_generation,
+            });
         }
         let cur_snap = Self::snapshot_from_transaction(&mut tx).await?;
         let mut cur_recs: BTreeMap<_, _> = cur_snap
@@ -1971,11 +2001,13 @@ impl BundleRegistry {
             advance_generation(&mut tx, rollback.committed_generation).await?;
         tx.commit().await?;
         checkpoint_wal_truncate(&self.pool).await;
-        Ok(UpdateRegistryRollback {
+        Ok(RollbackApplyOutcome::Restored(UpdateRegistryRollback {
             committed_generation,
             previous: inverse_previous,
             inserted_ids: inverse_inserted_ids,
-        })
+            active_release_target: None,
+            previous_release_target: None,
+        }))
     }
 
     pub async fn plan_install(

@@ -602,4 +602,15 @@ chmod 644 "$live_bundle"
 [[ "$("$backup_prefix/bin/hya" --version)" == 'hya 9.9.8' ]] || fail "backup failure changed active binary: $out"
 [[ -f "$live_bundle" && "$(cat "$live_bundle")" == '9.9.8' ]] || fail 'backup failure deleted or corrupted live shipped bundle'
 
+# 11. Standalone installer invalidates stale .last-registry-rollback.json on success, and preserves it on failure.
+rb_snap="$conflict_prefix/lib/hya/.last-registry-rollback.json"
+printf '{"committed_generation":2,"previous":[]}\n' >"$rb_snap"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)"; then
+  fail 'expected directory conflict failure to preserve rollback snapshot'
+fi
+[[ -f "$rb_snap" ]] || fail 'failed standalone install deleted existing .last-registry-rollback.json'
+rmdir "$conflict_prefix/bin/hya-migration"
+out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)" || fail "9.9.9 install after clearing conflict failed: $out"
+[[ ! -e "$rb_snap" ]] || fail 'successful standalone install left stale .last-registry-rollback.json behind'
+
 printf 'hya installer contract: ok\n'

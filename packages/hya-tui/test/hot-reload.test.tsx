@@ -602,10 +602,11 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     await app.waitForGone("Updating hya (0.65.0)")
   })
 
-  test("transient 503 reconnect check preserves live progress, /update check restores inProgress, and delayed idle check cannot erase a new rollback", async () => {
+  test("transient 503 reconnect check preserves live progress with bounded retries, /update check restores inProgress, and delayed idle check cannot erase a new rollback", async () => {
     let inProgress = true
     let mode: "ok" | "error" | "delay" = "ok"
     let checkHit = false
+    let errorHits = 0
     let releaseDelay!: () => void
     const delayGate = new Promise<void>((r) => (releaseDelay = r))
 
@@ -623,6 +624,7 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
           if (method === "GET" && path.startsWith("/v2/system/update/check")) {
             if (mode === "error") {
               checkHit = true
+              errorHits++
               return new Response("offline", { status: 503 })
             }
             if (mode === "delay") {
@@ -647,7 +649,8 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
       startup: { continue: false, session: "hysec_1" },
     })
 
-    // 1. Round 2 Finding #6: transient 503 on reconnect check does NOT drop live progress.
+    // 1. Round 2 Finding #6 & Round 3 Finding #4: persistent 503 on reconnect check does NOT drop
+    // live progress and caps retries at 3 attempts per reconnect episode.
     await app.submit("/update apply --version 0.65.0")
     app.backend.emitGlobal({
       updateProgress: { phase: "downloading", percent: 55, version: "0.65.0", detail: "hya-0.65.0.tar.xz" },
@@ -656,9 +659,11 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
 
     mode = "error"
     checkHit = false
+    errorHits = 0
     app.backend.closeAllStreams()
-    await app.waitFor(() => checkHit, "reconnect check hit 503")
-    await Bun.sleep(40)
+    await app.waitFor(() => errorHits === 3, "bounded 3 reconnect check attempts", 8_000)
+    await Bun.sleep(2_300)
+    expect(errorHits).toBe(3)
     expect(app.store.state.updateProgress?.phase).toBe("downloading")
     expect(app.store.state.updateProgress?.percent).toBe(55)
 
@@ -690,5 +695,5 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     releaseDelay()
     await Bun.sleep(50)
     expect(app.store.state.updateProgress?.phase).toBe("rolling_back")
-  })
+  }, 15_000)
 })

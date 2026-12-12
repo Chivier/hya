@@ -743,6 +743,7 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
     restore_immutable_pub
     die "failed to publish release $release_id into $prefix"
   fi
+  rm -f "$prefix/lib/hya/.last-registry-rollback.json"
   rm -rf "$staged_bundles_dir" "$pub_bak"
 else
   stage=$prefix/.hya-install.$$
