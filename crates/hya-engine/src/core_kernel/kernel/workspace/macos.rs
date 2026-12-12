@@ -409,7 +409,7 @@ impl Registry {
         let r = self.sessions.entry((root.to_owned(), session)).or_default();
         r.last = Instant::now();
         dir.clone_into(&mut r.workdir);
-        let delta = r.cut.filter(|&v| v >= w.floor).map(|v| {
+        let delta: Option<BTreeMap<_, _>> = r.cut.filter(|&v| v >= w.floor).map(|v| {
             w.log
                 .iter()
                 .rev()
@@ -421,7 +421,12 @@ impl Registry {
         // files. A cold reader rebuilds this set from the replayed projection.
         r.poll
             .retain(|name| !w.monitors(&remap(Path::new(name), dir, root)));
-        if delta.is_none() {
+        // Replacing a file or a directory with a link removes its vnode watches.
+        // Reclassify known paths on that transition, including descendants.
+        if delta
+            .as_ref()
+            .is_none_or(|changes| changes.keys().any(|p| !w.monitors(p) && p.is_symlink()))
+        {
             r.poll.extend(
                 known
                     .keys()

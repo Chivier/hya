@@ -691,8 +691,24 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
-            let known = actual.iter().map(|s| (s.path.clone(), s.clone())).collect();
+            let mut known: BTreeMap<_, _> =
+                actual.iter().map(|s| (s.path.clone(), s.clone())).collect();
             changed.committed();
+            let replacement = root.join("replacement");
+            fs::write(&replacement, "ordinary file")?;
+            fs::rename(&replacement, &link)?;
+            let regular = changes(&known)?.unwrap();
+            let stamp = file_snapshot::stamp_sync(&link).unwrap();
+            assert_eq!(regular.files, std::slice::from_ref(&stamp));
+            known.insert(stamp.path.clone(), stamp);
+            regular.committed();
+            symlink(&target, &replacement)?;
+            fs::rename(&replacement, &link)?;
+            let alias = changes(&known)?.unwrap();
+            let stamp = file_snapshot::stamp_sync(&link).unwrap();
+            assert_eq!(alias.files, std::slice::from_ref(&stamp));
+            known.insert(stamp.path.clone(), stamp);
+            alias.committed();
             fs::remove_file(&target)?;
             let deleted = changes(&known)?.unwrap();
             assert_eq!(deleted.files, [file_snapshot::stamp_sync(&link).unwrap()]);
