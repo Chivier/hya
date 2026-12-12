@@ -421,12 +421,12 @@ fn json_value(v: &J) -> anyhow::Result<Value> {
 /// JSON (and protobuf `Value`) numbers are doubles; hya's numeric keys are
 /// integers, so a whole number is written as one.
 fn number(n: &serde_json::Number) -> anyhow::Result<Value> {
-    if let Some(i) = n.as_i64() {
-        return Ok(i.into());
-    }
     let f = n.as_f64().context("number out of range")?;
-    // 2^63: the first double past i64::MAX.
-    if f.fract() == 0.0 && f.abs() < 9.223_372_036_854_776e18 {
+    if f.fract() == 0.0 {
+        ensure!(
+            f.abs() < 2_f64.powi(53),
+            "integer outside exact protobuf range"
+        );
         #[allow(clippy::cast_possible_truncation)]
         return Ok((f as i64).into());
     }

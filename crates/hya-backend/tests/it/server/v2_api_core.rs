@@ -1136,6 +1136,7 @@ async fn settings_read_and_edit_user_files() {
 
             let original = std::fs::read_to_string(&cfg).unwrap();
             for invalid in [
+                json!({"path":["projection_cache_budget_bytes"],"value":9_007_199_254_740_992.0}),
                 json!({"path":["agents","general","reasoning"],"value":"bogus"}),
                 json!({"path":["agents","general","model"],"value":"@missing"}),
                 json!({"path":["profile"],"value":"missing"}),
@@ -1199,6 +1200,11 @@ async fn settings_read_and_edit_user_files() {
             )
             .await;
             assert!(s["config"]["values"].get("reasoning").is_none(), "{s}");
+
+            std::fs::write(&cfg, "schema_version = 3\nprojection_cache_budget_bytes = 9007199254740993\n").unwrap();
+            let s = ok_get(&app, "/v2/settings").await;
+            assert_eq!(s["config"]["values"], json!({}));
+            assert!(s["config"]["error"].as_str().unwrap().contains("out of range"), "{s}");
 
             std::fs::write(&cfg, "").unwrap();
             let s = ok_get(&app, "/v2/settings").await;

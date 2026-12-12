@@ -7,7 +7,7 @@ use hya_api::v2 as pb;
 
 use crate::app::config::user_settings::{self as us, Edit, FileSnapshot, UserFile};
 use crate::server::ServerState;
-use crate::server::v2::{V2Error, convert, ep};
+use crate::server::v2::{V2Error, ep};
 
 ep!(get get_settings(st) -> pb::SettingsState {
     state(&st).await?
@@ -23,10 +23,11 @@ ep!(json update_settings(st, req: pb::UpdateSettingsRequest) -> pb::SettingsStat
         .edits
         .into_iter()
         .map(|e| {
-            let value = e.value.map(|v| convert::from_pb_value(&v)).filter(|v| !v.is_null());
-            (e.path, value)
+            let value = e.value.map(serde_json::to_value).transpose()
+                .map_err(|e| V2Error::invalid_argument(e.to_string()))?;
+            Ok((e.path, value.filter(|v| !v.is_null())))
         })
-        .collect();
+        .collect::<Result<_, V2Error>>()?;
     let settings = st.user_settings.clone();
     let changed = tokio::task::spawn_blocking(move || us::update_user_file(context(&settings), file, &edits))
         .await
@@ -65,7 +66,7 @@ async fn state(st: &ServerState) -> Result<pb::SettingsState, V2Error> {
             .map(|o| pb::SettingsOverride {
                 path: o.path,
                 source: o.source,
-                value: Some(convert::to_pb_value(o.value)),
+                value: serde_json::from_value(o.value).ok(),
             })
             .collect(),
         profile,
@@ -74,11 +75,18 @@ async fn state(st: &ServerState) -> Result<pb::SettingsState, V2Error> {
 }
 
 fn file_state(file: pb::SettingsFile, s: FileSnapshot) -> pb::SettingsFileState {
+    let (values, error) = match serde_json::from_value(s.values) {
+        Ok(values) => (values, s.error.unwrap_or_default()),
+        Err(e) => (
+            Default::default(),
+            format!("cannot represent settings as protobuf: {e}"),
+        ),
+    };
     pb::SettingsFileState {
         file: file as i32,
         path: s.path.to_string_lossy().into_owned(),
         exists: s.exists,
-        values: Some(convert::to_struct(s.values)),
-        error: s.error.unwrap_or_default(),
+        values: Some(values),
+        error,
     }
 }
