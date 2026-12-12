@@ -15,7 +15,7 @@ use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
 use crate::bundle::BundleError;
-use crate::bundle_tooling::admin::BundleManager;
+use crate::bundle_tooling::admin::{BundleManager, RegistryView};
 use crate::core_kernel::CoreError;
 use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mode};
 use crate::provider::{
@@ -278,6 +278,17 @@ pub(super) async fn bundle_verb(
             shared_change = target.is_none();
             (req.bundle_id, req.directory)
         }
+        "install-from-registry" => {
+            let req: pb::InstallRegistryBundleRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+            let id = bundles_mgr(&st)?
+                .install_from_registry(&req.bundle, registry, req.overwrite)
+                .await
+                .map_err(bundle_err)?;
+            shared_change = true;
+            (id, req.directory)
+        }
         "set-enabled" => {
             let req: pb::SetBundleEnabledRequest = parse(body)?;
             catalog_scope(&st, &req.directory).await?;
@@ -300,6 +311,69 @@ pub(super) async fn bundle_verb(
     })
     .into_response())
 }
+
+fn registry_info(r: RegistryView) -> pb::BundleRegistryInfo {
+    pb::BundleRegistryInfo {
+        name: r.name,
+        url: r.url,
+        official: r.official,
+    }
+}
+
+ep!(get list_bundle_registries(st) -> pb::ListBundleRegistriesResponse {
+    let registries = bundles_mgr(&st)?.registries().await.map_err(bundle_err)?;
+    pb::ListBundleRegistriesResponse {
+        registries: registries.into_iter().map(registry_info).collect(),
+    }
+});
+
+ep!(path_json add_bundle_registry(st, name, req: pb::AddBundleRegistryRequest) -> pb::BundleRegistryInfo {
+    if !req.name.is_empty() && req.name != name {
+        return Err(V2Error::invalid_argument(format!(
+            "body name `{}` does not match path name `{name}`",
+            req.name
+        )));
+    }
+    registry_info(bundles_mgr(&st)?.add_registry(name, req.url).await.map_err(bundle_err)?)
+});
+
+ep!(path remove_bundle_registry(st, name) -> pb::RemoveBundleRegistryResponse {
+    let left = bundles_mgr(&st)?.remove_registry(name).await.map_err(bundle_err)?;
+    pb::RemoveBundleRegistryResponse {
+        registries: left.into_iter().map(registry_info).collect(),
+    }
+});
+
+ep!(get_q search_registry_bundles(st, req: pb::SearchRegistryBundlesRequest) -> pb::SearchRegistryBundlesResponse {
+    let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+    let found = bundles_mgr(&st)?
+        .search_registries(&req.query, registry)
+        .await
+        .map_err(bundle_err)?;
+    pb::SearchRegistryBundlesResponse {
+        bundles: found
+            .offers
+            .into_iter()
+            .map(|o| pb::RegistryBundle {
+                id: o.entry.id,
+                summary: o.entry.summary,
+                latest_version: o.entry.latest_version,
+                runtime_kind: o.entry.runtime_kind,
+                trust_tier: o.entry.trust_tier,
+                capabilities: o.entry.capabilities,
+                tags: o.entry.tags,
+                supported_targets: o.entry.supported_targets,
+                registry: o.registry,
+                installed_version: o.installed_version.unwrap_or_default(),
+            })
+            .collect(),
+        errors: found
+            .errors
+            .into_iter()
+            .map(|(registry, message)| pb::BundleRegistryError { registry, message })
+            .collect(),
+    }
+});
 
 pub(crate) async fn bundle_summaries(
     st: &ServerState,

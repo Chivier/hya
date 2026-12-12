@@ -1603,6 +1603,58 @@ pub(super) struct TargetOpts {
     pub(super) from_source: bool,
     pub(super) auto_toolchain: bool,
     pub(super) no_deps: bool,
+    /// Every target is a registry id, never a local archive, even when a
+    /// file of that name exists in the working directory.
+    pub(super) registry_only: bool,
+}
+
+/// Installs one bundle from the bundle registries into the user registry
+/// for a server request: `hya bundle install [--registry NAME] SPEC -y`
+/// without the activation check, which the calling server makes by
+/// refreshing itself and the other profiles afterwards.
+///
+/// * `spec` - `publisher/name`, optionally `@version`.
+/// * `registry` - registry name to install from; `None` tries every one.
+/// * `policy` - how namespace conflicts with installed bundles are handled.
+/// * `db` - the calling server's database.
+///
+/// Returns the installed bundle's id.
+pub(crate) async fn install_from_registry(
+    spec: &str,
+    registry: Option<&str>,
+    policy: NamespaceInstallPolicy,
+    db: &str,
+) -> anyhow::Result<String> {
+    let parsed: BundleSpec = spec.parse()?;
+    // No backend is found, so nothing refreshes from inside the install: the
+    // server refreshes its own scope once the request has installed.
+    let no_backend: &FindBackend = &|_| Box::pin(async { None });
+    install_targets(
+        vec![PathBuf::from(spec)],
+        TargetOpts {
+            claude: None,
+            profile: None,
+            registry: registry.map(str::to_owned),
+            sigstore: None,
+            from_source: false,
+            auto_toolchain: false,
+            no_deps: false,
+            registry_only: true,
+        },
+        &RegOpts {
+            policy,
+            scope: WriteScope::User,
+            require_official: false,
+            // The request is the confirmation; a client shows the bundle,
+            // its registry and trust tier before it sends one.
+            yes: true,
+            profile_setup: Some(false),
+            db,
+            fb: no_backend,
+        },
+    )
+    .await?;
+    Ok(parsed.id)
 }
 
 pub(super) async fn install_targets(
@@ -1616,8 +1668,9 @@ pub(super) async fn install_targets(
     );
     let is_git = |path: &Path| path.to_str().is_some_and(|s| s.starts_with("git:"));
     let is_archive = |path: &Path| {
-        path.extension().is_some_and(|ext| ext == "hyabundle")
-            || (t.registry.is_none() && !o.require_official && path.is_file())
+        !t.registry_only
+            && (path.extension().is_some_and(|ext| ext == "hyabundle")
+                || (t.registry.is_none() && !o.require_official && path.is_file()))
     };
     ensure!(
         t.sigstore.is_none()

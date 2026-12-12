@@ -412,6 +412,100 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    InstallRegistryBundleRequest,
+    fields: [
+        (directory, "directory", plain),
+        (bundle, "bundle", plain),
+        (registry, "registry", plain),
+        (overwrite, "overwrite", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListBundleRegistriesRequest,
+    fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListBundleRegistriesResponse,
+    fields: [
+        (registries, "registries", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BundleRegistryInfo,
+    fields: [
+        (name, "name", plain),
+        (url, "url", plain),
+        (official, "official", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    AddBundleRegistryRequest,
+    fields: [
+        (name, "name", plain),
+        (url, "url", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoveBundleRegistryRequest,
+    fields: [
+        (name, "name", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoveBundleRegistryResponse,
+    fields: [
+        (registries, "registries", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SearchRegistryBundlesRequest,
+    fields: [
+        (query, "query", plain),
+        (registry, "registry", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SearchRegistryBundlesResponse,
+    fields: [
+        (bundles, "bundles", plain),
+        (errors, "errors", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RegistryBundle,
+    fields: [
+        (id, "id", plain),
+        (summary, "summary", plain),
+        (latest_version, "latestVersion" | "latest_version", plain),
+        (runtime_kind, "runtimeKind" | "runtime_kind", plain),
+        (trust_tier, "trustTier" | "trust_tier", plain),
+        (capabilities, "capabilities", plain),
+        (tags, "tags", plain),
+        (supported_targets, "supportedTargets" | "supported_targets", plain),
+        (registry, "registry", plain),
+        (installed_version, "installedVersion" | "installed_version", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BundleRegistryError,
+    fields: [
+        (registry, "registry", plain),
+        (message, "message", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     SetProviderModelRequest,
     fields: [
         (directory, "directory", plain),

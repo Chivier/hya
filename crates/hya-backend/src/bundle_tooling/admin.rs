@@ -23,6 +23,9 @@ use crate::bundle_tooling::project_install::{
     ProjectBundle, find_project_bundle, install_project_bundle, project_bundles,
     remove_project_bundle,
 };
+use crate::bundle_tooling::registry::{
+    BundleSpec, RegistryConfig, RegistryEntry, RegistryError, RegistryIndexEntry,
+};
 use crate::bundle_tooling::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
 use crate::server::{
     BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND,
@@ -741,6 +744,216 @@ impl BundleManager {
     }
     pub(crate) async fn set_enabled(&self, id: &str, en: bool) -> Result<(), BundleControlError> {
         set_enabled(&self.profile, id, en).await
+    }
+
+    /// Installs a bundle from the bundle registries into the user registry.
+    ///
+    /// * `spec` - `publisher/name`, optionally `@version`.
+    /// * `registry` - registry name; `None` tries every registry in order.
+    /// * `overwrite` - replace installed bundles that claim its namespace.
+    ///
+    /// Returns the installed bundle's id.
+    pub(crate) async fn install_from_registry(
+        &self,
+        spec: &str,
+        registry: Option<&str>,
+        overwrite: bool,
+    ) -> Result<String, BundleControlError> {
+        let spec = spec.trim();
+        spec.parse::<BundleSpec>()
+            .map_err(|e| invalid(format!("invalid bundle `{spec}`: {e:#}")))?;
+        if let Some(name) = registry {
+            // A name the list lacks would otherwise fail deep in the install
+            // with a bare "unknown registry".
+            let known = self.registries().await?;
+            if !known.iter().any(|r| r.name == name) {
+                return Err(err(
+                    BUNDLE_NOT_FOUND,
+                    format!("unknown bundle registry `{name}`"),
+                ));
+            }
+        }
+        let pol = if overwrite {
+            NamespaceInstallPolicy::OverwriteConflicts
+        } else {
+            NamespaceInstallPolicy::DenyConflicts
+        };
+        crate::bundle_tooling::cli::install::install_from_registry(spec, registry, pol, &self.db)
+            .await
+            .map_err(registry_install_error)
+    }
+
+    /// Returns the bundle registries in the order installs try them.
+    pub(crate) async fn registries(&self) -> Result<Vec<RegistryView>, BundleControlError> {
+        let cfg = blocking(RegistryConfig::load).await?;
+        Ok(cfg.entries().into_iter().map(RegistryView::from).collect())
+    }
+
+    /// Adds a bundle registry, or points an existing name at a new URL.
+    ///
+    /// * `name` - registry name.
+    /// * `url` - registry root URL.
+    ///
+    /// Returns the saved entry.
+    pub(crate) async fn add_registry(
+        &self,
+        name: String,
+        url: String,
+    ) -> Result<RegistryView, BundleControlError> {
+        let entry = RegistryEntry {
+            name: name.trim().to_owned(),
+            url: url.trim().to_owned(),
+        };
+        // Check before writing so a bad entry is a request error, not a
+        // failure of the file write.
+        entry
+            .validate()
+            .map_err(|e| invalid(format!("invalid bundle registry: {e:#}")))?;
+        let saved = entry.clone();
+        blocking(move || RegistryConfig::load()?.upsert(entry)).await?;
+        Ok(saved.into())
+    }
+
+    /// Removes a bundle registry.
+    ///
+    /// * `name` - registry name; `official` turns hya's registry off.
+    ///
+    /// Returns the registries left.
+    pub(crate) async fn remove_registry(
+        &self,
+        name: String,
+    ) -> Result<Vec<RegistryView>, BundleControlError> {
+        let known = self.registries().await?;
+        if !known.iter().any(|r| r.name == name) {
+            return Err(err(
+                BUNDLE_NOT_FOUND,
+                format!("unknown bundle registry `{name}`"),
+            ));
+        }
+        blocking(move || RegistryConfig::load()?.remove(&name)).await?;
+        self.registries().await
+    }
+
+    /// Lists what the registries offer, matched against `query`.
+    ///
+    /// * `query` - case-insensitive text matched against id, summary, tags
+    ///   and capabilities; empty matches everything.
+    /// * `registry` - only this registry; `None` reads every one.
+    ///
+    /// Returns the offers in registry order, then by id, and the registries
+    /// that could not be read with why.
+    pub(crate) async fn search_registries(
+        &self,
+        query: &str,
+        registry: Option<&str>,
+    ) -> Result<RegistrySearch, BundleControlError> {
+        let cfg = blocking(RegistryConfig::load).await?;
+        let clients = match registry {
+            Some(name) if !cfg.entries().iter().any(|r| r.name == name) => {
+                return Err(err(
+                    BUNDLE_NOT_FOUND,
+                    format!("unknown bundle registry `{name}`"),
+                ));
+            }
+            sel => cfg.clients(sel).map_err(failure)?,
+        };
+        let installed: BTreeMap<String, String> = self
+            .list(None)
+            .await?
+            .into_iter()
+            .filter(|l| l.scope == SCOPE_USER)
+            .map(|l| (l.id, l.version))
+            .collect();
+        let needle = query.trim().to_lowercase();
+        let indexes =
+            futures::future::join_all(clients.iter().map(|c| async move { c.index().await })).await;
+        let mut out = RegistrySearch::default();
+        for (client, index) in clients.iter().zip(indexes) {
+            let mut entries = match index {
+                Ok(i) => i.bundles,
+                Err(e) => {
+                    out.errors
+                        .push((client.name().to_owned(), format!("{e:#}")));
+                    continue;
+                }
+            };
+            entries.retain(|e| {
+                needle.is_empty()
+                    || [&e.id, &e.summary]
+                        .into_iter()
+                        .chain(&e.tags)
+                        .chain(&e.capabilities)
+                        .any(|v| v.to_lowercase().contains(&needle))
+            });
+            entries.sort_by(|a, b| a.id.cmp(&b.id));
+            out.offers
+                .extend(entries.into_iter().map(|entry| RegistryOffer {
+                    registry: client.name().to_owned(),
+                    installed_version: installed.get(&entry.id).cloned(),
+                    entry,
+                }));
+        }
+        Ok(out)
+    }
+}
+
+/// A bundle registry as installs see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegistryView {
+    pub name: String,
+    pub url: String,
+    /// hya's own registry, whose artifacts must be signed.
+    pub official: bool,
+}
+
+impl From<RegistryEntry> for RegistryView {
+    fn from(e: RegistryEntry) -> Self {
+        Self {
+            official: e.name == "official",
+            name: e.name,
+            url: e.url,
+        }
+    }
+}
+
+/// One bundle a registry's index lists.
+#[derive(Clone, Debug)]
+pub(crate) struct RegistryOffer {
+    /// Name of the registry that lists it.
+    pub registry: String,
+    pub entry: RegistryIndexEntry,
+    /// Version in the user registry, if installed there.
+    pub installed_version: Option<String>,
+}
+
+/// What [`BundleManager::search_registries`] found.
+#[derive(Debug, Default)]
+pub(crate) struct RegistrySearch {
+    pub offers: Vec<RegistryOffer>,
+    /// Registries that could not be read, with why.
+    pub errors: Vec<(String, String)>,
+}
+
+/// Runs a registry config file operation off the async workers.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, BundleControlError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| failure(format!("bundle registry task failed: {e}")))?
+        .map_err(|e| failure(format!("bundle registry list: {e:#}")))
+}
+
+/// Maps a failed registry install to the error a client can act on.
+fn registry_install_error(e: anyhow::Error) -> BundleControlError {
+    let e = match e.downcast::<BundleControlError>() {
+        Ok(control) => return control,
+        Err(e) => e,
+    };
+    match e.downcast_ref::<RegistryError>() {
+        Some(RegistryError::BundleNotFound(_)) => err(BUNDLE_NOT_FOUND, format!("{e:#}")),
+        Some(RegistryError::NoMatchingNativeArtifact { .. }) => invalid(format!("{e:#}")),
+        _ => failure(format!("{e:#}")),
     }
 }
 

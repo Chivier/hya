@@ -29,6 +29,11 @@ routes! {
     "/hya.v2.Catalog/InstallBundle" POST "/v2/bundles:install" InstallBundleRequest BundleChange;
     "/hya.v2.Catalog/UninstallBundle" POST "/v2/bundles:uninstall" UninstallBundleRequest BundleChange;
     "/hya.v2.Catalog/SetBundleEnabled" POST "/v2/bundles:set-enabled" SetBundleEnabledRequest BundleChange;
+    "/hya.v2.Catalog/InstallRegistryBundle" POST "/v2/bundles:install-from-registry" InstallRegistryBundleRequest BundleChange;
+    "/hya.v2.Catalog/ListBundleRegistries" GET "/v2/bundle-registries" ListBundleRegistriesRequest ListBundleRegistriesResponse;
+    "/hya.v2.Catalog/AddBundleRegistry" PUT "/v2/bundle-registries/{name}" AddBundleRegistryRequest BundleRegistryInfo;
+    "/hya.v2.Catalog/RemoveBundleRegistry" DELETE "/v2/bundle-registries/{name}" RemoveBundleRegistryRequest RemoveBundleRegistryResponse;
+    "/hya.v2.Catalog/SearchRegistryBundles" GET "/v2/registry-bundles" SearchRegistryBundlesRequest SearchRegistryBundlesResponse;
     "/hya.v2.Catalog/SetProviderModel" PUT "/v2/providers/{providerId}/models" SetProviderModelRequest ProviderUpdate;
     "/hya.v2.Catalog/RemoveProviderModel" DELETE "/v2/providers/{providerId}/models" RemoveProviderModelRequest ProviderUpdate;
     "/hya.v2.Catalog/TestProviderModel" POST "/v2/providers/{providerId}/test" TestProviderModelRequest TestProviderModelResponse;

@@ -271,3 +271,202 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
     assert_eq!(ids, ["inventory/first"], "{pub_resp}");
     Ok(())
 }
+
+impl Api {
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value), Box<dyn std::error::Error>> {
+        let mut req = self.client.request(method, format!("{}{path}", self.url));
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req.send().await?;
+        Ok((resp.status().as_u16(), resp.json().await?))
+    }
+
+    async fn registry_names(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let (st, body) = self
+            .send(reqwest::Method::GET, "/v2/bundle-registries", None)
+            .await?;
+        assert_eq!(st, 200, "{body}");
+        Ok(body["registries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["name"].as_str().map(str::to_owned))
+            .collect())
+    }
+}
+
+/// Writes a `file://` registry offering `local/greet` 1.0.0 and returns its
+/// root URL.
+fn greet_registry(root: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+    use sha2::{Digest as _, Sha256};
+    let reg = root.join("registry");
+    std::fs::create_dir_all(reg.join(".well-known"))?;
+    std::fs::create_dir_all(reg.join("v2/bundles/local"))?;
+    std::fs::write(
+        reg.join(".well-known/hya-registry-v2.json"),
+        serde_json::to_vec(&json!({
+            "protocol_version": 2, "name": "fixture", "index_url": "v2/index.json",
+            "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
+        }))?,
+    )?;
+    let bytes = hya_backend::bundle_tooling::write_public_package(
+        &hya_backend::bundle::BundleSource::new(
+            "greet",
+            vec![
+                hya_backend::bundle::SourceFile::new(
+                    "bundle.yaml",
+                    b"schema_version: 2\nkind: Bundle\nidentity: { id: local/greet, version: 1.0.0, publisher: local }\n".to_vec(),
+                ),
+                hya_backend::bundle::SourceFile::new("server.sh", b"exit 0\n".to_vec()),
+            ],
+        ),
+    )?;
+    std::fs::write(reg.join("greet.hyabundle"), &bytes)?;
+    std::fs::write(
+        reg.join("v2/bundles/local/greet.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 2, "id": "local/greet", "publisher": "local", "trust_tier": "local",
+            "versions": [{
+                "version": "1.0.0", "published_at": "", "requires": [], "runtime_kind": "static",
+                "artifacts": [{ "target": "any", "filename": "greet.hyabundle",
+                    "download_url": "greet.hyabundle",
+                    "sha256": hex::encode(Sha256::digest(&bytes)), "size_bytes": bytes.len() }],
+            }],
+        }))?,
+    )?;
+    std::fs::write(
+        reg.join("v2/index.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 2, "profiles": [],
+            "bundles": [{
+                "id": "local/greet", "summary": "Says hello.", "runtime_kind": "static",
+                "trust_tier": "local", "capabilities": ["agents"], "latest_version": "1.0.0",
+                "tags": ["greeting"], "supported_targets": ["any"],
+            }],
+        }))?,
+    )?;
+    Ok(url::Url::from_directory_path(&reg)
+        .map_err(|()| "registry URL")?
+        .to_string())
+}
+
+#[tokio::test]
+async fn bundle_registries_are_managed_searched_and_installed_from() -> TestResult {
+    use reqwest::Method;
+    let scratch = Scratch::new("hya-bundle-registry-api")?;
+    let root = &scratch.0;
+    create_db(&root.join("s.db"))?;
+    let started = scratch
+        .hya()
+        .args(["server", "start", "--json", "--db"])
+        .arg(root.join("s.db"))
+        .output()?;
+    let info: Value = serde_json::from_slice(&started.stdout)?;
+    let _daemon = Daemons(vec![i32::try_from(info["pid"].as_i64().ok_or("no pid")?)?]);
+    let api = Api {
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?,
+        url: info["url"].as_str().ok_or("no url")?.into(),
+    };
+    let url = greet_registry(root)?;
+
+    // hya's own registry is listed until it is removed.
+    assert_eq!(api.registry_names().await?, ["official"]);
+    let (st, body) = api
+        .send(Method::DELETE, "/v2/bundle-registries/official", None)
+        .await?;
+    // Empty lists are left out of the JSON.
+    assert_eq!((st, body.get("registries")), (200, None), "{body}");
+    let (st, _) = api
+        .send(Method::DELETE, "/v2/bundle-registries/official", None)
+        .await?;
+    assert_eq!(st, 404);
+
+    let (st, body) = api
+        .send(
+            Method::PUT,
+            "/v2/bundle-registries/fixture",
+            Some(json!({"url": url})),
+        )
+        .await?;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["name"], "fixture");
+    assert_eq!(body.get("official").and_then(Value::as_bool), None);
+    assert_eq!(api.registry_names().await?, ["fixture"]);
+    for (path, body) in [
+        (
+            "/v2/bundle-registries/bad",
+            json!({"url": "ftp://example.com/r"}),
+        ),
+        ("/v2/bundle-registries/bad name", json!({"url": url})),
+        ("/v2/bundle-registries/x", json!({"name": "y", "url": url})),
+    ] {
+        let (st, body) = api.send(Method::PUT, path, Some(body)).await?;
+        assert_eq!(st, 400, "{path}: {body}");
+    }
+
+    let (st, body) = api
+        .send(Method::GET, "/v2/registry-bundles?query=GREETING", None)
+        .await?;
+    assert_eq!(st, 200, "{body}");
+    let offer = &body["bundles"][0];
+    assert_eq!(
+        (&offer["id"], &offer["registry"], &offer["trustTier"]),
+        (&json!("local/greet"), &json!("fixture"), &json!("local"))
+    );
+    assert_eq!(offer.get("installedVersion"), None);
+    let (_, body) = api
+        .send(
+            Method::GET,
+            "/v2/registry-bundles?query=nothing-like-it",
+            None,
+        )
+        .await?;
+    assert_eq!(body.get("bundles"), None, "{body}");
+    let (st, _) = api
+        .send(Method::GET, "/v2/registry-bundles?registry=nope", None)
+        .await?;
+    assert_eq!(st, 404);
+
+    let (st, body) = api
+        .post(
+            "/v2/bundles:install-from-registry",
+            json!({"bundle": "local/greet", "registry": "fixture"}),
+        )
+        .await?;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["bundleId"], "local/greet");
+    assert!(
+        body["refresh"]["bundles"]
+            .as_array()
+            .is_some_and(|b| b.iter().any(|b| b["id"] == "local/greet")),
+        "{body}"
+    );
+    assert_eq!(
+        api.row("", "local/greet", "user")
+            .await?
+            .ok_or("installed")?["state"],
+        "active"
+    );
+    let (_, body) = api.send(Method::GET, "/v2/registry-bundles", None).await?;
+    assert_eq!(body["bundles"][0]["installedVersion"], "1.0.0", "{body}");
+
+    for (req, code) in [
+        (json!({"bundle": "local/missing"}), 404),
+        (json!({"bundle": "local/greet", "registry": "nope"}), 404),
+        (json!({"bundle": "no-publisher"}), 400),
+    ] {
+        let (st, body) = api
+            .post("/v2/bundles:install-from-registry", req.clone())
+            .await?;
+        assert_eq!(st, code, "{req}: {body}");
+    }
+    Ok(())
+}

@@ -616,6 +616,7 @@ async fn run_inner(
                     from_source,
                     auto_toolchain,
                     no_deps,
+                    registry_only: false,
                 },
                 &install::RegOpts {
                     policy: policy(overwrite),

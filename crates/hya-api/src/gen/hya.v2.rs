@@ -1220,6 +1220,158 @@ pub struct BundleChange {
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InstallRegistryBundleRequest {
+    /// Directory scope of the refresh that follows.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
+    pub directory: ::prost::alloc::string::String,
+    /// Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "bundle", skip_serializing_if = "String::is_empty")]
+    pub bundle: ::prost::alloc::string::String,
+    /// Registry name to install from; empty tries every registry in order.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+    /// Replace installed bundles that claim the same namespace.
+    #[prost(bool, tag = "4")]
+    #[serde(rename = "overwrite", skip_serializing_if = "crate::protojson::is_default")]
+    pub overwrite: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListBundleRegistriesRequest {}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListBundleRegistriesResponse {
+    /// In the order installs try them.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "registries", skip_serializing_if = "Vec::is_empty")]
+    pub registries: ::prost::alloc::vec::Vec<BundleRegistryInfo>,
+}
+/// One bundle registry.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BundleRegistryInfo {
+    /// Name `--registry` and `registry` fields take; `official` is hya's own.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "name", skip_serializing_if = "String::is_empty")]
+    pub name: ::prost::alloc::string::String,
+    /// Root URL of the registry (it serves `v2/index.json`).
+    #[prost(string, tag = "2")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+    /// hya's official registry, whose artifacts must carry Sigstore proofs.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "official", skip_serializing_if = "crate::protojson::is_default")]
+    pub official: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AddBundleRegistryRequest {
+    /// ASCII letters, digits, `-`, `_` and `.`.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "name", skip_serializing_if = "String::is_empty")]
+    pub name: ::prost::alloc::string::String,
+    /// Root URL: `<https://`,> `<http://`> on a loopback host, or `file://`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveBundleRegistryRequest {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "name", skip_serializing_if = "String::is_empty")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveBundleRegistryResponse {
+    /// The registries left, in order.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "registries", skip_serializing_if = "Vec::is_empty")]
+    pub registries: ::prost::alloc::vec::Vec<BundleRegistryInfo>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SearchRegistryBundlesRequest {
+    /// Matched case-insensitively against id, summary, tags and capabilities;
+    /// empty lists every bundle.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "query", skip_serializing_if = "String::is_empty")]
+    pub query: ::prost::alloc::string::String,
+    /// Only this registry; empty searches all of them.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SearchRegistryBundlesResponse {
+    /// Sorted by registry order, then id.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "bundles", skip_serializing_if = "Vec::is_empty")]
+    pub bundles: ::prost::alloc::vec::Vec<RegistryBundle>,
+    /// Registries that could not be read.
+    #[prost(message, repeated, tag = "2")]
+    #[serde(rename = "errors", skip_serializing_if = "Vec::is_empty")]
+    pub errors: ::prost::alloc::vec::Vec<BundleRegistryError>,
+}
+/// One bundle a registry offers, from its index.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegistryBundle {
+    /// `publisher/name`.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "summary", skip_serializing_if = "String::is_empty")]
+    pub summary: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "latestVersion", skip_serializing_if = "String::is_empty")]
+    pub latest_version: ::prost::alloc::string::String,
+    /// `js`, `python`, `native`, ...
+    #[prost(string, tag = "4")]
+    #[serde(rename = "runtimeKind", skip_serializing_if = "String::is_empty")]
+    pub runtime_kind: ::prost::alloc::string::String,
+    /// `official`, `verified`, `community` or `local`.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "trustTier", skip_serializing_if = "String::is_empty")]
+    pub trust_tier: ::prost::alloc::string::String,
+    /// What it contributes, such as `providers` or `agents`.
+    #[prost(string, repeated, tag = "6")]
+    #[serde(rename = "capabilities", skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "7")]
+    #[serde(rename = "tags", skip_serializing_if = "Vec::is_empty")]
+    pub tags: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Platforms with a prebuilt archive; `any` for every platform.
+    #[prost(string, repeated, tag = "8")]
+    #[serde(rename = "supportedTargets", skip_serializing_if = "Vec::is_empty")]
+    pub supported_targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Registry that lists it.
+    #[prost(string, tag = "9")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+    /// Version in the user registry; empty when not installed there.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "installedVersion", skip_serializing_if = "String::is_empty")]
+    pub installed_version: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BundleRegistryError {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetProviderModelRequest {
     /// Directory context (unused; providers are process-wide).
     #[prost(string, tag = "1")]
@@ -2214,6 +2366,150 @@ pub mod catalog_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Catalog", "SetBundleEnabled"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Install a bundle from a bundle registry into the user registry (what
+        /// `hya bundle install [--registry NAME] ID[@VERSION] -y` does): resolve
+        /// its prerequisites, download and verify the archives for this machine,
+        /// install them as one batch, then refresh the scope. Installing a newer
+        /// version of an installed bundle replaces it, so this also upgrades.
+        ///
+        /// hya.http: POST /v2/bundles:install-from-registry
+        pub async fn install_registry_bundle(
+            &mut self,
+            request: impl tonic::IntoRequest<super::InstallRegistryBundleRequest>,
+        ) -> std::result::Result<tonic::Response<super::BundleChange>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/InstallRegistryBundle",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "InstallRegistryBundle"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// The bundle registries installs read from, in the order they are tried
+        /// (what `hya bundle registry list` shows): hya's `official` registry
+        /// first unless it was removed, then the added ones.
+        ///
+        /// hya.http: GET /v2/bundle-registries
+        pub async fn list_bundle_registries(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListBundleRegistriesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListBundleRegistriesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/ListBundleRegistries",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "ListBundleRegistries"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Add a bundle registry, or point an existing name at a new URL
+        /// (`hya bundle registry add NAME URL`). The list is shared by every
+        /// profile of this user.
+        ///
+        /// hya.http: PUT /v2/bundle-registries/{name}
+        pub async fn add_bundle_registry(
+            &mut self,
+            request: impl tonic::IntoRequest<super::AddBundleRegistryRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::BundleRegistryInfo>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/AddBundleRegistry",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "AddBundleRegistry"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Remove a bundle registry (`hya bundle registry remove NAME`); removing
+        /// `official` turns hya's registry off until it is added again. Installed
+        /// bundles stay installed.
+        ///
+        /// hya.http: DELETE /v2/bundle-registries/{name}
+        pub async fn remove_bundle_registry(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoveBundleRegistryRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RemoveBundleRegistryResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/RemoveBundleRegistry",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "RemoveBundleRegistry"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Bundles the registries offer (`hya bundle search`), read from each
+        /// registry's index. A registry that cannot be read is reported in
+        /// `errors`; the others are still listed.
+        ///
+        /// hya.http: GET /v2/registry-bundles
+        pub async fn search_registry_bundles(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SearchRegistryBundlesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SearchRegistryBundlesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/SearchRegistryBundles",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "SearchRegistryBundles"));
             self.inner.unary(req, path, codec).await
         }
         /// Write one model's entry (with its metadata overrides) into the
