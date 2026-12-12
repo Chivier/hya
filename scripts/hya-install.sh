@@ -608,9 +608,14 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
     done
   fi
   rb_snap="$prefix/lib/hya/.last-registry-rollback.json"
-  if [ -d "$rb_snap" ] && [ ! -L "$rb_snap" ]; then
-    rm -rf "$release_dir"
-    die "cannot invalidate rollback snapshot $rb_snap: Is a directory"
+  if [ -e "$rb_snap" ] || [ -L "$rb_snap" ]; then
+    if [ -d "$rb_snap" ] && [ ! -L "$rb_snap" ]; then
+      rm -rf "$release_dir"
+      die "cannot invalidate rollback snapshot $rb_snap: Is a directory"
+    elif [ ! -f "$rb_snap" ] && [ ! -L "$rb_snap" ]; then
+      rm -rf "$release_dir"
+      die "cannot invalidate rollback snapshot $rb_snap: unsupported file type"
+    fi
   fi
 
   # Snapshot prior links and stage bundle copies before mutating any live path.

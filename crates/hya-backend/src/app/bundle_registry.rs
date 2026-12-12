@@ -290,6 +290,9 @@ pub(crate) struct UpdateRegistryRollback {
     /// Per-commit unique token recorded transactionally when this snapshot's state was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commit_id: Option<String>,
+    /// Commit token observed immediately before this transaction rotated `commit_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_commit_id: Option<String>,
     /// Relative `current` symlink target (`releases/<id>`) that owns this rollback snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_release_target: Option<String>,
@@ -1854,6 +1857,10 @@ impl BundleRegistry {
             };
             write_registry_record(&mut tx, record, &inc).await?;
         }
+        let previous_commit_id = read_registry_identity_in(&mut tx)
+            .await?
+            .map(|(_, c)| c)
+            .filter(|c| !c.is_empty());
         let (committed_generation, registry_id, commit_id) =
             advance_generation_with_identity(&mut tx, snap.generation).await?;
         let rollback = UpdateRegistryRollback {
@@ -1862,6 +1869,7 @@ impl BundleRegistry {
             inserted_ids,
             registry_id: Some(registry_id),
             commit_id: Some(commit_id),
+            previous_commit_id,
             active_release_target: None,
             previous_release_target: None,
         };
@@ -2076,6 +2084,10 @@ impl BundleRegistry {
             }
             write_registry_record(&mut tx, rec, &bundle).await?;
         }
+        let previous_commit_id = actual_identity
+            .as_ref()
+            .map(|(_, c)| c.clone())
+            .filter(|c| !c.is_empty());
         let (committed_generation, actual_registry_id, commit_id) =
             advance_generation_with_identity(&mut tx, rollback.committed_generation).await?;
         tx.commit().await?;
@@ -2086,6 +2098,7 @@ impl BundleRegistry {
             inserted_ids: inverse_inserted_ids,
             registry_id: Some(actual_registry_id),
             commit_id: Some(commit_id),
+            previous_commit_id,
             active_release_target: None,
             previous_release_target: None,
         }))

@@ -1833,12 +1833,27 @@ async fn preflight_commit(
     Ok(())
 }
 
-fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_dir()
-    {
-        bail!("write {}: Is a directory", path.display());
+fn ensure_regular_snapshot_path(path: &Path, action: &str) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            Err(e).with_context(|| format!("stat registry rollback snapshot {}", path.display()))
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            bail!("{action} {}: Is a directory", path.display())
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            bail!(
+                "{action} {}: unsupported file type (expected regular file)",
+                path.display()
+            )
+        }
+        Ok(meta) => Ok(Some(meta)),
     }
+}
+
+fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let _ = ensure_regular_snapshot_path(path, "write")?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let name = path.file_name().map_or_else(
@@ -2525,26 +2540,14 @@ async fn run_rollback(
 
     let saved_rb_path = prep.prefix.join(LAST_ROLLBACK_FILE);
     // Read and decode any existing saved rollback snapshot BEFORE freezing daemons or touching
-    // the registry so permission/I/O/parse failures abort cleanly without deleting the snapshot.
-    let snapshot_to_apply: Option<UpdateRegistryRollback> = match fs::symlink_metadata(
+    // the registry so non-regular entries (dirs/FIFOs/sockets/symlinks) and permission/I/O/parse
+    // failures abort cleanly without hanging or deleting the snapshot.
+    let snapshot_to_apply: Option<UpdateRegistryRollback> = match ensure_regular_snapshot_path(
         &saved_rb_path,
-    ) {
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!(
-                    "stat registry rollback snapshot {}",
-                    saved_rb_path.display()
-                )
-            });
-        }
-        Ok(meta) if meta.file_type().is_dir() => {
-            bail!(
-                "read registry rollback snapshot {}: Is a directory",
-                saved_rb_path.display()
-            );
-        }
-        Ok(_) => {
+        "read registry rollback snapshot",
+    )? {
+        None => None,
+        Some(_) => {
             let raw = fs::read(&saved_rb_path).with_context(|| {
                 format!(
                     "read registry rollback snapshot {}",
@@ -2765,26 +2768,23 @@ async fn run_rollback(
         if let Some(ref inv) = inverse_registry_rb {
             let bytes = serde_json::to_vec_pretty(inv)
                 .context("serialize inverse registry rollback snapshot")?;
-            if let Ok(meta) = fs::symlink_metadata(&saved_rb_path) {
-                if meta.file_type().is_dir() {
-                    bail!(
-                        "persist inverse registry rollback snapshot {}: Is a directory",
-                        saved_rb_path.display()
-                    );
+            if ensure_regular_snapshot_path(
+                &saved_rb_path,
+                "persist inverse registry rollback snapshot",
+            )?
+            .is_some()
+            {
+                let _ = fs::remove_file(&saved_rb_bak);
+                if fs::hard_link(&saved_rb_path, &saved_rb_bak).is_err() {
+                    fs::copy(&saved_rb_path, &saved_rb_bak).with_context(|| {
+                        format!(
+                            "backup prior rollback snapshot {} -> {}",
+                            saved_rb_path.display(),
+                            saved_rb_bak.display()
+                        )
+                    })?;
                 }
-                if meta.file_type().is_file() {
-                    let _ = fs::remove_file(&saved_rb_bak);
-                    if fs::hard_link(&saved_rb_path, &saved_rb_bak).is_err() {
-                        fs::copy(&saved_rb_path, &saved_rb_bak).with_context(|| {
-                            format!(
-                                "backup prior rollback snapshot {} -> {}",
-                                saved_rb_path.display(),
-                                saved_rb_bak.display()
-                            )
-                        })?;
-                    }
-                    saved_rb_had_prior = true;
-                }
+                saved_rb_had_prior = true;
             }
             write_private_bytes_atomic(&saved_rb_path, &bytes)?;
             saved_rb_replaced = true;
@@ -2853,7 +2853,7 @@ async fn rebase_prior_rollback_after_compensation(
     plan_path: &Path,
     rb_path: &Path,
 ) -> Result<()> {
-    if !saved_rb.is_file() {
+    if ensure_regular_snapshot_path(saved_rb, "rebase prior rollback snapshot")?.is_none() {
         return Ok(());
     }
     let Ok(plan_bytes) = fs::read(plan_path) else {
@@ -2874,8 +2874,14 @@ async fn rebase_prior_rollback_after_compensation(
         return Ok(());
     };
     let expected_post_gen = new_rb.committed_generation.saturating_add(1);
+    let commit_chain_matches = match (&prior_rb.commit_id, &new_rb.previous_commit_id) {
+        (Some(prior_c), Some(prev_c)) => prior_c == prev_c,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
     if prior_rb.committed_generation != plan.expected_generation
         || new_rb.committed_generation != plan.expected_generation.saturating_add(1)
+        || !commit_chain_matches
         || (prior_rb.registry_id.is_some()
             && new_rb.registry_id.is_some()
             && prior_rb.registry_id != new_rb.registry_id)
@@ -3058,17 +3064,15 @@ async fn run_upgrade(
         .ok()
         .and_then(|b| serde_json::from_slice::<UpdatePreflightPlan>(&b).ok())
         .is_some_and(|p| !p.entries.is_empty());
-    if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
-        if meta.file_type().is_dir() {
-            bail!(
-                "cannot replace or remove registry rollback snapshot {}: Is a directory",
-                saved_rb.display()
-            );
-        }
-        if plan_has_entries && meta.file_type().is_file() {
-            fs::File::open(&saved_rb)
-                .with_context(|| format!("read prior rollback snapshot {}", saved_rb.display()))?;
-        }
+    if ensure_regular_snapshot_path(
+        &saved_rb,
+        "cannot replace or remove registry rollback snapshot",
+    )?
+    .is_some()
+        && plan_has_entries
+    {
+        fs::File::open(&saved_rb)
+            .with_context(|| format!("read prior rollback snapshot {}", saved_rb.display()))?;
     }
 
     // Phase 3: Freeze running daemons, then execute microsecond CAS `update-preflight --commit`.
@@ -3198,36 +3202,27 @@ async fn run_upgrade(
     let saved_rb_bak = prep
         .prefix
         .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
-    let mut saved_rb_prior_symlink: Option<PathBuf> = None;
     let mut saved_rb_had_prior_file = false;
     let mut saved_rb_modified = false;
     let activate_res = (|| -> Result<()> {
         let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
-        if let Ok(meta) = fs::symlink_metadata(&saved_rb) {
-            if meta.file_type().is_dir() {
-                bail!(
-                    "cannot replace or remove registry rollback snapshot {}: Is a directory",
-                    saved_rb.display()
-                );
+        if ensure_regular_snapshot_path(
+            &saved_rb,
+            "cannot replace or remove registry rollback snapshot",
+        )?
+        .is_some()
+        {
+            let _ = fs::remove_file(&saved_rb_bak);
+            if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
+                fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
+                    format!(
+                        "backup prior rollback snapshot {} -> {}",
+                        saved_rb.display(),
+                        saved_rb_bak.display()
+                    )
+                })?;
             }
-            if meta.file_type().is_symlink() {
-                saved_rb_prior_symlink = Some(
-                    fs::read_link(&saved_rb)
-                        .with_context(|| format!("read symlink {}", saved_rb.display()))?,
-                );
-            } else if meta.file_type().is_file() {
-                let _ = fs::remove_file(&saved_rb_bak);
-                if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
-                    fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
-                        format!(
-                            "backup prior rollback snapshot {} -> {}",
-                            saved_rb.display(),
-                            saved_rb_bak.display()
-                        )
-                    })?;
-                }
-                saved_rb_had_prior_file = true;
-            }
+            saved_rb_had_prior_file = true;
         }
         if has_registry_rollback {
             let old_cur_target = fs::read_link(install_layout::current_link(&prep.prefix)).ok();
@@ -3241,7 +3236,7 @@ async fn run_upgrade(
                 .context("serialize bound registry rollback snapshot")?;
             write_private_bytes_atomic(&saved_rb, &bytes)?;
             saved_rb_modified = true;
-        } else if saved_rb_had_prior_file || saved_rb_prior_symlink.is_some() {
+        } else if saved_rb_had_prior_file {
             fs::remove_file(&saved_rb).with_context(|| {
                 format!(
                     "remove stale registry rollback snapshot {}",
@@ -3259,8 +3254,6 @@ async fn run_upgrade(
                 if fs::rename(&saved_rb_bak, &saved_rb).is_err() {
                     let _ = fs::copy(&saved_rb_bak, &saved_rb);
                 }
-            } else if let Some(ref target) = saved_rb_prior_symlink {
-                let _ = install_layout::atomic_symlink_swap(&saved_rb, target);
             } else {
                 let _ = fs::remove_file(&saved_rb);
             }

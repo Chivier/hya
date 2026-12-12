@@ -625,4 +625,15 @@ fi
 [[ "$(readlink "$conflict_prefix/lib/hya/previous")" == "$prev_999" ]] || fail 'directory at rollback snapshot changed previous symlink'
 rmdir "$rb_snap"
 
+# 13. Standalone installer must fail BEFORE switching current/previous when .last-registry-rollback.json is a FIFO.
+mkfifo "$rb_snap"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.8 2>&1)"; then
+  rm -f "$rb_snap"
+  fail 'installer succeeded despite FIFO at .last-registry-rollback.json'
+fi
+[[ "$("$conflict_prefix/bin/hya" --version)" == 'hya 9.9.9' ]] || fail "FIFO at rollback snapshot changed active binary: $out"
+[[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_999" ]] || fail 'FIFO at rollback snapshot changed current symlink'
+[[ "$(readlink "$conflict_prefix/lib/hya/previous")" == "$prev_999" ]] || fail 'FIFO at rollback snapshot changed previous symlink'
+rm -f "$rb_snap"
+
 printf 'hya installer contract: ok\n'

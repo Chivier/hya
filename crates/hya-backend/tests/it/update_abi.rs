@@ -2807,4 +2807,297 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
             "rejected rollback identity check must not mutate unrelated pre-identity DB schema"
         );
     }
+
+    // Case 11 (Round 6 Finding #1 — compensation must NOT rebind prior snapshot to a divergent
+    // copy): original and copied data dir share `registry_id` and generation 2 (different
+    // `commit_id`). Running a failed 9.9.3 upgrade against the copy commits gen 3 and compensates
+    // back to gen 4; `rebase_prior_rollback_after_compensation` must verify `previous_commit_id`
+    // matches `prior_rb.commit_id` and leave the original 9.9.2 snapshot untouched.
+    {
+        let env = UpdateEnv::new();
+        let work = env.root.join("r6-comp-rebind");
+        let sample_dir = work.join("sample");
+        fs::create_dir_all(&sample_dir).unwrap();
+
+        let hya_for_data = |data_dir: &Path| {
+            let mut cmd = Command::new(hya_bin());
+            cmd.current_dir(&work)
+                .env("HYA_BUILTIN_BUNDLES", "bare")
+                .env_remove("HYA_HOME")
+                .env("XDG_CONFIG_HOME", env.root.join("config"))
+                .env("XDG_DATA_HOME", data_dir)
+                .env("XDG_STATE_HOME", env.root.join("state"))
+                .env("XDG_CACHE_HOME", env.root.join("cache"));
+            cmd
+        };
+
+        for v in [1u32, 2u32, 3u32, 4u32] {
+            write(
+                &sample_dir.join("bundle.yaml"),
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: test/sample, publisher: test, version: {v}.0.0 }}\n"
+                ),
+            );
+            succeeded(
+                hya_for_data(&env.root.join("data"))
+                    .args(["bundle", "pack"])
+                    .arg(&sample_dir)
+                    .arg(work.join(format!("{v}.hyabundle")))
+                    .output()
+                    .unwrap(),
+            );
+        }
+        succeeded(
+            hya_for_data(&env.root.join("data"))
+                .args(["bundle", "install"])
+                .arg(work.join("1.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+
+        fn copy_tree_r6(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for ent in fs::read_dir(src).unwrap() {
+                let ent = ent.unwrap();
+                let ty = ent.file_type().unwrap();
+                let to = dst.join(ent.file_name());
+                if ty.is_dir() {
+                    copy_tree_r6(&ent.path(), &to);
+                } else {
+                    fs::copy(ent.path(), &to).unwrap();
+                }
+            }
+        }
+        let other_data = env.root.join("other-data");
+        copy_tree_r6(&env.root.join("data"), &other_data);
+
+        let plan2 = work.join("plan2.json");
+        write(
+            &plan2,
+            serde_json::to_string(&json!({
+                "expected_generation": 1,
+                "bundles_mode": "all",
+                "entries": [{
+                    "bundle_id": "test/sample",
+                    "version": "2.0.0",
+                    "archive_path": work.join("2.hyabundle"),
+                    "native_abi_required": false
+                }]
+            }))
+            .unwrap(),
+        );
+        let plan4 = work.join("plan4.json");
+        write(
+            &plan4,
+            serde_json::to_string(&json!({
+                "expected_generation": 2,
+                "bundles_mode": "all",
+                "entries": [{
+                    "bundle_id": "test/sample",
+                    "version": "4.0.0",
+                    "archive_path": work.join("4.hyabundle"),
+                    "native_abi_required": false
+                }]
+            }))
+            .unwrap(),
+        );
+
+        for (version, plan_opt, chmod_bundles_on_commit) in [
+            ("9.9.1", None, false),
+            ("9.9.2", Some(plan2.as_path()), false),
+            ("9.9.3", Some(plan4.as_path()), true),
+        ] {
+            let name = format!("hya-{version}-{target}");
+            let package = env.releases.join(&name);
+            let preflight_arm = match (plan_opt, chmod_bundles_on_commit) {
+                (Some(pf), true) => format!(
+                    "update-preflight) if [ \"$2\" = --plan ]; then cp '{}' \"$3\"; elif [ \"$2\" = --commit ]; then \"$HYA_TEST_REAL_HYA\" \"$@\" || exit 1; chmod 555 \"$HYA_TEST_FAIL_DIR\"; else exec \"$HYA_TEST_REAL_HYA\" \"$@\"; fi ;;",
+                    pf.display()
+                ),
+                (Some(pf), false) => format!(
+                    "update-preflight) if [ \"$2\" = --plan ]; then cp '{}' \"$3\"; else exec \"$HYA_TEST_REAL_HYA\" \"$@\"; fi ;;",
+                    pf.display()
+                ),
+                (None, _) => "update-preflight) exec \"$HYA_TEST_REAL_HYA\" \"$@\";;".to_owned(),
+            };
+            executable(
+                &package.join("bin/hya"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n{preflight_arm}\n--version) echo 'hya {version}';;\n*) exit 0;;\nesac\n"
+                ),
+            );
+            executable(
+                &package.join("lib/hya/bin/bun"),
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+            );
+            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+            let opentui_dir =
+                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+            write(
+                &opentui_dir.join("package.json"),
+                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+            );
+            write(&package.join("lib/hya/bun-adapter/build"), version);
+            write(
+                &package.join("lib/hya/tui/frontend-version.ts"),
+                format!("export const frontendVersion = \"{version}\"\n"),
+            );
+            write(&package.join("lib/hya/tui-web/build"), version);
+            if version == "9.9.3" {
+                write(
+                    &package.join("bundles/hya-coding-extras.hyabundle"),
+                    "9.9.3",
+                );
+            }
+            let dir = env.releases.join(format!("download/v{version}"));
+            fs::create_dir_all(&dir).unwrap();
+            let filename = format!("{name}.tar.gz");
+            let archive = dir.join(&filename);
+            succeeded(
+                Command::new("tar")
+                    .args(["-czf"])
+                    .arg(&archive)
+                    .arg(&name)
+                    .current_dir(&env.releases)
+                    .output()
+                    .unwrap(),
+            );
+            write(
+                &dir.join("SHA256SUMS"),
+                format!(
+                    "{}  {filename}\n",
+                    digest_bytes(&fs::read(&archive).unwrap())
+                ),
+            );
+        }
+
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--version", "9.9.1", "--no-bundles", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--version", "9.9.2", "--bundles=all", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        // Diverge `other_data` to generation 2 with 3.0.0.
+        succeeded(
+            hya_for_data(&other_data)
+                .args(["bundle", "install"])
+                .arg(work.join("3.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+
+        let saved_rb = env.prefix.join("lib/hya/.last-registry-rollback.json");
+        let saved_rb_before = fs::read(&saved_rb).unwrap();
+        let bundles_dir = env.prefix.join("bundles");
+        fs::create_dir_all(&bundles_dir).unwrap();
+
+        let u3 = env
+            .hya(Path::new(&hya_bin()))
+            .env("XDG_DATA_HOME", &other_data)
+            .env("HYA_TEST_FAIL_DIR", &bundles_dir)
+            .args(["update", "--version", "9.9.3", "--bundles=all", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        fs::set_permissions(&bundles_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !u3.status.success(),
+            "9.9.3 upgrade must fail when bundles dir becomes read-only"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        assert_eq!(
+            fs::read(&saved_rb).unwrap(),
+            saved_rb_before,
+            "compensation on divergent copy must NOT rebind prior snapshot"
+        );
+        let rb_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&saved_rb).unwrap()).unwrap();
+        assert_eq!(
+            rb_json["committed_generation"].as_u64(),
+            Some(2),
+            "prior snapshot must stay at generation 2, got: {rb_json}"
+        );
+
+        // Rollback against `other_data` must NOT overwrite `other_data`'s 3.0.0 with 1.0.0
+        // (snapshot stayed bound to gen 2 / original commit_id, while `other_data` is at gen 4).
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .env("XDG_DATA_HOME", &other_data)
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let other_list = hya_for_data(&other_data)
+            .args(["bundle", "list"])
+            .output()
+            .unwrap();
+        succeeded(other_list.clone());
+        let other_txt = String::from_utf8_lossy(&other_list.stdout);
+        assert!(
+            other_txt.contains("3.0.0") && !other_txt.contains("1.0.0"),
+            "divergent copy must stay on 3.0.0 (never overwritten with 1.0.0), got:\n{other_txt}"
+        );
+        let orig_list = bundle_list(&env, &work);
+        assert!(
+            orig_list.contains("2.0.0") && !orig_list.contains("1.0.0"),
+            "original registry must remain untouched on 2.0.0, got:\n{orig_list}"
+        );
+    }
+
+    // Case 12 (Round 6 Finding #2 — FIFO at `.last-registry-rollback.json`): both
+    // `--bundles=none` upgrade and `--rollback` must reject a named pipe immediately without
+    // hanging or publishing a new release.
+    {
+        let (env, _work) = setup_v2("r6-fifo-snapshot");
+        let saved_rb = env.prefix.join("lib/hya/.last-registry-rollback.json");
+        fs::remove_file(&saved_rb).unwrap();
+        succeeded(Command::new("mkfifo").arg(&saved_rb).output().unwrap());
+
+        let u3 = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--version", "9.9.3", "--bundles=none", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !u3.status.success(),
+            "binary-only upgrade must reject a FIFO at .last-registry-rollback.json"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+
+        let rb_fifo = env
+            .hya(Path::new(&hya_bin()))
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !rb_fifo.status.success(),
+            "rollback must immediately reject a FIFO at .last-registry-rollback.json without blocking"
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+
+        fs::remove_file(&saved_rb).unwrap();
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+    }
 }
