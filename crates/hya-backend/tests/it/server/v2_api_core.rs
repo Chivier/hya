@@ -1280,6 +1280,29 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
             "{state}"
         );
     }
+    let live: Value = patch(
+        "CONFIG",
+        json!([{"path":["context","compact_max_context"],"value":42000}]),
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert!(live.get("restartRequired").is_none(), "{live}");
+    client
+        .post(format!("{}/v2/server:reload", server.url))
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let running: Value = client
+        .get(format!("{}/v2/config", server.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(running["values"]["context"]["compact_max_context"], 42000.0);
     patch(
         "CONFIG",
         json!([{"path":["permission_preset"],"value":"other"}]),
@@ -1328,6 +1351,11 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
         &next,
         "schema_version = 1\n[presets.future]\n[presets.other]\n",
     )?;
+    // The active profile masks the base preset, but another Project may inherit it.
+    std::fs::write(
+        scratch.0.join("profiles/work.toml"),
+        "permission_preset = 'other'\n",
+    )?;
     let before = std::fs::read_to_string(&cfg)?;
     let response = patch(
         "CONFIG",
@@ -1342,6 +1370,10 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
     )
     .await?
     .error_for_status()?;
+    std::fs::write(
+        scratch.0.join("profiles/work.toml"),
+        "permission_preset = 'review'\n",
+    )?;
     let response = patch("PERMISSIONS", json!([{"path":["presets","other"]}])).await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
