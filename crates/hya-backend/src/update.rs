@@ -2605,6 +2605,23 @@ async fn run_rollback(
                                 }
                             );
                         }
+                        if live_gen > rb.committed_generation {
+                            let hist_commit =
+                                reg.commit_id_at_generation(rb.committed_generation).await?;
+                            if hist_commit.as_deref() != Some(expected_commit) {
+                                bail!(
+                                    "refusing rollback: saved bundle registry snapshot commit {expected_commit} (gen {}) is not an ancestor of active registry commit {} (gen {live_gen})",
+                                    rb.committed_generation,
+                                    hist_commit.as_deref().filter(|c| !c.is_empty()).unwrap_or(
+                                        if actual_commit.is_empty() {
+                                            "uninitialized"
+                                        } else {
+                                            actual_commit
+                                        }
+                                    )
+                                );
+                            }
+                        }
                     }
                 }
                 Some(rb)

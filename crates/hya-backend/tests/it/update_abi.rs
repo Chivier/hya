@@ -3029,17 +3029,35 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
             "prior snapshot must stay at generation 2, got: {rb_json}"
         );
 
-        // Rollback against `other_data` must NOT overwrite `other_data`'s 3.0.0 with 1.0.0
-        // (snapshot stayed bound to gen 2 / original commit_id, while `other_data` is at gen 4).
-        succeeded(
-            env.hya(Path::new(&hya_bin()))
-                .env("XDG_DATA_HOME", &other_data)
-                .args(["update", "--rollback", "--prefix"])
-                .arg(&env.prefix)
-                .output()
-                .unwrap(),
+        let cur_before_rb = fs::read_link(env.prefix.join("lib/hya/current")).unwrap();
+        let prev_before_rb = fs::read_link(env.prefix.join("lib/hya/previous")).unwrap();
+        let other_db = other_data.join("hya/bundles/registry.sqlite3");
+        let other_db_before = fs::read(&other_db).unwrap();
+
+        // Rollback against `other_data` (gen 4, divergent history at gen 2) MUST be rejected
+        // BEFORE changing release links, SQLite, or `.last-registry-rollback.json`.
+        let rb_other = env
+            .hya(Path::new(&hya_bin()))
+            .env("XDG_DATA_HOME", &other_data)
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap();
+        assert!(
+            !rb_other.status.success(),
+            "rollback must reject divergent copy whose history does not descend from snapshot commit"
         );
-        assert_eq!(installed_version(&env), "hya 9.9.1");
+        assert_eq!(installed_version(&env), "hya 9.9.2");
+        assert_eq!(
+            fs::read_link(env.prefix.join("lib/hya/current")).unwrap(),
+            cur_before_rb
+        );
+        assert_eq!(
+            fs::read_link(env.prefix.join("lib/hya/previous")).unwrap(),
+            prev_before_rb
+        );
+        assert_eq!(fs::read(&saved_rb).unwrap(), saved_rb_before);
+        assert_eq!(fs::read(&other_db).unwrap(), other_db_before);
         let other_list = hya_for_data(&other_data)
             .args(["bundle", "list"])
             .output()
@@ -3048,12 +3066,65 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
         let other_txt = String::from_utf8_lossy(&other_list.stdout);
         assert!(
             other_txt.contains("3.0.0") && !other_txt.contains("1.0.0"),
-            "divergent copy must stay on 3.0.0 (never overwritten with 1.0.0), got:\n{other_txt}"
+            "divergent copy must stay on 3.0.0, got:\n{other_txt}"
         );
+
+        // Returning to the original data dir STILL rolls back cleanly to 9.9.1 and restores 1.0.0.
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
         let orig_list = bundle_list(&env, &work);
         assert!(
-            orig_list.contains("2.0.0") && !orig_list.contains("1.0.0"),
-            "original registry must remain untouched on 2.0.0, got:\n{orig_list}"
+            orig_list.contains("1.0.0") && !orig_list.contains("2.0.0"),
+            "original registry must still roll back to 1.0.0, got:\n{orig_list}"
+        );
+        // Divergent copy remains completely untouched on 3.0.0.
+        let other_list_after = hya_for_data(&other_data)
+            .args(["bundle", "list"])
+            .output()
+            .unwrap();
+        succeeded(other_list_after.clone());
+        assert!(String::from_utf8_lossy(&other_list_after.stdout).contains("3.0.0"));
+    }
+
+    // Case 12 (Round 7 genuine same-registry intervening edit control): installing 3.0.0 on the
+    // SAME registry after upgrading 9.9.1 -> 9.9.2 advances gen 2 -> gen 3 while preserving
+    // `(2, C2)` in `bundle_registry_commit_history`, so rollback MUST succeed, switch binary to
+    // 9.9.1, and preserve 3.0.0.
+    {
+        let (env, work) = setup_v2("r7-same-registry-advance");
+        succeeded(
+            Command::new(hya_bin())
+                .current_dir(&work)
+                .env("HYA_BUILTIN_BUNDLES", "bare")
+                .env_remove("HYA_HOME")
+                .env("XDG_CONFIG_HOME", env.root.join("config"))
+                .env("XDG_DATA_HOME", env.root.join("data"))
+                .env("XDG_STATE_HOME", env.root.join("state"))
+                .env("XDG_CACHE_HOME", env.root.join("cache"))
+                .args(["bundle", "install"])
+                .arg(work.join("3.hyabundle"))
+                .arg("-y")
+                .output()
+                .unwrap(),
+        );
+        succeeded(
+            env.hya(Path::new(&hya_bin()))
+                .args(["update", "--rollback", "--prefix"])
+                .arg(&env.prefix)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(installed_version(&env), "hya 9.9.1");
+        let list = bundle_list(&env, &work);
+        assert!(
+            list.contains("test/sample") && list.contains("3.0.0") && !list.contains("1.0.0"),
+            "genuine same-registry intervening edit must allow binary-only rollback preserving 3.0.0, got:\n{list}"
         );
     }
 

@@ -42,6 +42,11 @@ const REGISTRY_IDENTITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS bundle_registr
     registry_id TEXT NOT NULL,
     commit_id TEXT NOT NULL DEFAULT ''
 )";
+const REGISTRY_COMMIT_HISTORY_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS bundle_registry_commit_history (
+    generation INTEGER PRIMARY KEY,
+    commit_id TEXT NOT NULL
+)";
 const MIGRATION_STATE: &str = "SELECT (SELECT user_version FROM pragma_user_version), \
      EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_disabled'), \
      EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_enabled')";
@@ -2012,18 +2017,34 @@ impl BundleRegistry {
             }
         }
         let actual_generation = Self::generation_in(&mut tx).await?;
-        if actual_generation > rollback.committed_generation {
-            let _ = tx.rollback().await;
-            return Ok(RollbackApplyOutcome::GenerationMismatch {
-                expected: rollback.committed_generation,
-                actual: actual_generation,
-            });
-        }
         if let Some(expected_commit) = rollback.commit_id.as_deref() {
             let actual_commit = actual_identity
                 .as_ref()
                 .map(|(_, c)| c.as_str())
                 .unwrap_or("");
+            if actual_generation > rollback.committed_generation {
+                let hist_commit =
+                    commit_id_at_generation_conn(&mut tx, rollback.committed_generation).await?;
+                let _ = tx.rollback().await;
+                if hist_commit.as_deref() == Some(expected_commit) {
+                    return Ok(RollbackApplyOutcome::GenerationMismatch {
+                        expected: rollback.committed_generation,
+                        actual: actual_generation,
+                    });
+                }
+                return Ok(RollbackApplyOutcome::CommitIdentityMismatch {
+                    expected: expected_commit.to_owned(),
+                    actual: hist_commit.filter(|c| !c.is_empty()).unwrap_or_else(|| {
+                        if actual_commit.is_empty() {
+                            "uninitialized".to_owned()
+                        } else {
+                            actual_commit.to_owned()
+                        }
+                    }),
+                    expected_generation: rollback.committed_generation,
+                    actual_generation,
+                });
+            }
             if actual_generation < rollback.committed_generation || actual_commit != expected_commit
             {
                 let _ = tx.rollback().await;
@@ -2469,6 +2490,16 @@ impl BundleRegistry {
     ) -> Result<Option<(String, String)>, BundleRegistryError> {
         let mut conn = self.pool.acquire().await?;
         read_registry_identity_conn(&mut conn).await
+    }
+
+    /// Returns the historical `commit_id` recorded when this registry reached `generation` without
+    /// performing any schema writes, or `Ok(None)` if no history entry exists.
+    pub(crate) async fn commit_id_at_generation(
+        &self,
+        generation: u64,
+    ) -> Result<Option<String>, BundleRegistryError> {
+        let mut conn = self.pool.acquire().await?;
+        commit_id_at_generation_conn(&mut conn, generation).await
     }
 
     async fn generation_in(tx: &mut Transaction<'_, Sqlite>) -> Result<u64, BundleRegistryError> {
@@ -3629,6 +3660,30 @@ async fn read_registry_identity_conn(
     }
 }
 
+async fn commit_id_at_generation_conn(
+    conn: &mut sqlx::SqliteConnection,
+    generation: u64,
+) -> Result<Option<String>, BundleRegistryError> {
+    let Ok(gen_i64) = i64::try_from(generation) else {
+        return Ok(None);
+    };
+    let has_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_registry_commit_history')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_table {
+        return Ok(None);
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT commit_id FROM bundle_registry_commit_history WHERE generation = ?",
+    )
+    .bind(gen_i64)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(Into::into)
+}
+
 async fn read_registry_identity_in(
     tx: &mut Transaction<'_, Sqlite>,
 ) -> Result<Option<(String, String)>, BundleRegistryError> {
@@ -3685,8 +3740,14 @@ async fn advance_generation_with_identity(
     let next = current
         .checked_add(1)
         .ok_or_else(|| data_err("bundle registry generation overflow"))?;
+    let stored_current = i64::try_from(current)
+        .map_err(|_| data_err("bundle registry generation exceeds SQLite range"))?;
     let stored = i64::try_from(next)
         .map_err(|_| data_err("bundle registry generation exceeds SQLite range"))?;
+    let prior_commit_id = read_registry_identity_in(tx)
+        .await?
+        .map(|(_, c)| c)
+        .filter(|c| !c.is_empty());
     if sqlx::query("UPDATE bundle_registry_generation SET generation = ? WHERE singleton = 1")
         .bind(stored)
         .execute(&mut **tx)
@@ -3697,6 +3758,25 @@ async fn advance_generation_with_identity(
         return Err(data_err("bundle registry generation row is missing"));
     }
     let (registry_id, commit_id) = rotate_commit_identity_in(tx).await?;
+    sqlx::query(REGISTRY_COMMIT_HISTORY_TABLE)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(prev_c) = prior_commit_id {
+        sqlx::query(
+            "INSERT OR IGNORE INTO bundle_registry_commit_history (generation, commit_id) VALUES (?, ?)",
+        )
+        .bind(stored_current)
+        .bind(&prev_c)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT OR REPLACE INTO bundle_registry_commit_history (generation, commit_id) VALUES (?, ?)",
+    )
+    .bind(stored)
+    .bind(&commit_id)
+    .execute(&mut **tx)
+    .await?;
     Ok((next, registry_id, commit_id))
 }
 
