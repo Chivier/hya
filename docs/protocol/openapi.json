@@ -1548,12 +1548,8 @@
           "description": {
             "type": "string"
           },
-          "request_schema": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
-          "response_schema": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          }
+          "request_schema": {},
+          "response_schema": {}
         }
       },
       "ListBundleApisResponse": {
@@ -1587,9 +1583,7 @@
           "string> query": {
             "$ref": "#/components/schemas/map<string,"
           },
-          "body": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
+          "body": {},
           "body_json": {
             "type": "string",
             "contentEncoding": "base64"
@@ -1612,9 +1606,7 @@
           "string> query": {
             "$ref": "#/components/schemas/map<string,"
           },
-          "body": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
+          "body": {},
           "body_json": {
             "type": "string",
             "contentEncoding": "base64"
@@ -1638,9 +1630,7 @@
           "content_type": {
             "type": "string"
           },
-          "body": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
+          "body": {},
           "body_json": {
             "type": "string",
             "contentEncoding": "base64"
@@ -2899,9 +2889,7 @@
           "kind": {
             "type": "string"
           },
-          "payload": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          }
+          "payload": {}
         }
       },
       "CatalogUpdated": {
@@ -6050,9 +6038,7 @@
           "source": {
             "type": "string"
           },
-          "value": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          }
+          "value": {}
         }
       },
       "SettingsState": {
@@ -6089,9 +6075,7 @@
               "type": "string"
             }
           },
-          "value": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          }
+          "value": {}
         }
       },
       "UpdateSettingsRequest": {
