@@ -343,8 +343,15 @@ pub(crate) async fn logout(
     account: AccountLogout<'_>,
     forget: bool,
     kinds: Option<&ProviderKinds>,
+    config_path: &std::path::Path,
+    provider: &str,
 ) -> std::io::Result<Option<&'static str>> {
-    logout_with_http(account, forget, kinds, default_oauth_http).await
+    logout_with_http(account, forget, kinds, || {
+        let proxy = config::configured_proxy(config_path, provider)
+            .map_err(|e| OAuthError::Config(e.to_string()))?;
+        oauth_http(proxy.as_deref())
+    })
+    .await
 }
 
 pub(crate) async fn logout_with_http(
@@ -849,6 +856,17 @@ base_url = "https://configured.invalid/v1"
         fn default_model(&self) -> &'static str {
             "model"
         }
+        fn supports_revoke(&self) -> bool {
+            true
+        }
+        fn revoke<'a>(
+            &'a self,
+            _: &'a OAuthCredential,
+            http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'a, Result<(), OAuthError>> {
+            self.0.lock().unwrap().push(http.proxy().map(str::to_owned));
+            Box::pin(async { Ok(()) })
+        }
         fn login(
             &self,
             _request: OAuthLoginRequest,
@@ -895,11 +913,23 @@ base_url = "https://configured.invalid/v1"
 
         // Without one, the entry's own proxy applies.
         let (_, opts) = login_fixture(dir.path(), "oauth-test");
-        login(opts, &kinds).await.unwrap();
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [Some(proxy.to_owned()), Some(proxy.to_owned())]
-        );
+        let saved = login(opts, &kinds).await.unwrap();
+        let store = JsonFileCredentialStore::new(saved.auth_path);
+        let account = store
+            .begin_logout("oauth-test", saved.account)
+            .unwrap()
+            .unwrap();
+        let warning = logout(
+            account,
+            false,
+            Some(&kinds),
+            &dir.path().join("config.toml"),
+            "oauth-test",
+        )
+        .await
+        .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(*seen.lock().unwrap(), vec![Some(proxy.to_owned()); 3]);
 
         // Another scheme is refused before any HTTP and changes nothing.
         let (_, mut opts) = login_fixture(dir.path(), "oauth-test");
@@ -909,7 +939,7 @@ base_url = "https://configured.invalid/v1"
             matches!(err, OAuthError::Config(ref m) if m.contains("proxy")),
             "{err}"
         );
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().unwrap().len(), 3);
         assert_eq!(std::fs::read_to_string(&models_path).unwrap(), written);
     }
 

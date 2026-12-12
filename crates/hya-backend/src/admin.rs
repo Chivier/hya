@@ -1714,7 +1714,15 @@ pub(crate) async fn cmd_auth(
             } else {
                 None
             };
-            if let Some(w) = oauth::logout(logout, forget, kinds.as_deref()).await? {
+            if let Some(w) = oauth::logout(
+                logout,
+                forget,
+                kinds.as_deref(),
+                &active_config_path(),
+                &provider,
+            )
+            .await?
+            {
                 eprintln!("hya: `{provider}` account {id}: {w}");
             }
             println!("Logged out `{provider}` account {id} ({lbl}).");
@@ -1989,13 +1997,17 @@ pub(crate) async fn cmd_provider(
             };
             let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
             let probe_id = named.clone().unwrap_or_else(|| suggested_id(&base_url));
+            let probe_proxy = match (&proxy, &named) {
+                (None, Some(id)) => config::configured_proxy(&active_config_path(), id)?,
+                _ => proxy.clone(),
+            };
             eprintln!("Fetching models from {base_url}/models …");
             let disc = config::probe_provider(
                 &probe_id,
                 &protocol,
                 &base_url,
                 api_key.as_deref(),
-                proxy.as_deref(),
+                probe_proxy.as_deref(),
                 &kinds,
             )
             .await
