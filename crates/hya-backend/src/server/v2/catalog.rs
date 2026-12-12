@@ -181,7 +181,7 @@ async fn refresh_scope(
         })
         .collect();
     if r.changed || session.is_some() {
-        st.notify_catalog_updated();
+        st.notify_catalog_updated_with_generation(None, st.server_generation(), r.changed);
     }
     let errors = r
         .errors

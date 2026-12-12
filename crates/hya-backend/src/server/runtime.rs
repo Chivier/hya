@@ -1268,6 +1268,7 @@ pub struct ServerState {
     pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
     pub(crate) session_gen_updates:
         broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
+    pub(crate) session_handoffs: broadcast::Sender<SessionId>,
     pub(crate) reload_control: Arc<std::sync::OnceLock<Arc<dyn ServerReloadControl>>>,
 }
 
@@ -1354,6 +1355,7 @@ impl AppState {
                 drain_client: Arc::new(Mutex::new(None)),
                 server_gen_updates: broadcast::channel(16).0,
                 session_gen_updates: broadcast::channel(256).0,
+                session_handoffs: broadcast::channel(256).0,
                 reload_control: Arc::new(std::sync::OnceLock::new()),
                 engine,
                 agent,
@@ -1560,6 +1562,32 @@ impl ServerState {
         ev: hya_api::v2::SessionGenerationChanged,
     ) {
         let _ = self.session_gen_updates.send((session, ev));
+    }
+    pub(crate) fn notify_session_handoff(&self, sessions: &[SessionId]) {
+        for &sid in sessions {
+            let _ = self.session_handoffs.send(sid);
+        }
+    }
+    /// Collect `root` and all transitive descendant sessions using BFS.
+    pub(crate) async fn collect_session_tree(&self, root: SessionId) -> Vec<SessionId> {
+        let mut sessions = vec![root];
+        let mut seen = HashSet::from([root]);
+        let mut idx = 0;
+        while let Some(&parent) = sessions.get(idx) {
+            if let Ok(children) = self.store().list_child_sessions(parent).await {
+                for child in children {
+                    if seen.insert(child) {
+                        sessions.push(child);
+                    }
+                }
+            }
+            idx += 1;
+        }
+        sessions
+    }
+    /// Return whether `session` is a root session (has no parent).
+    pub(crate) async fn is_root_session(&self, session: SessionId) -> bool {
+        matches!(self.frames.resolve_parent(self, session).await, Some(None))
     }
     pub(crate) fn set_reload_control(&self, control: Arc<dyn ServerReloadControl>) {
         let _ = self.reload_control.set(control);

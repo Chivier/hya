@@ -187,7 +187,7 @@ pub(super) async fn respond_interaction(
     if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
         for base in drain_urls {
             let url = format!(
-                "{}/v2/interactions/{id}:respond",
+                "{}/v2/interactions/{id}/respond",
                 base.trim_end_matches('/')
             );
             if let Ok(resp) = client.post(url).json(&req).send().await

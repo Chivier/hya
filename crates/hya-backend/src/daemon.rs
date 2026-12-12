@@ -803,44 +803,35 @@ struct ServerDrainHandler {
     client: std::sync::OnceLock<Arc<DrainClient>>,
 }
 
-impl ServerDrainHandler {
-    async fn collect_tree(&self, root: SessionId) -> Vec<SessionId> {
-        let mut sessions = vec![root];
-        let mut seen = HashSet::from([root]);
-        let mut idx = 0;
-        while let Some(&parent) = sessions.get(idx) {
-            if let Ok(children) = self.state.store().list_child_sessions(parent).await {
-                for child in children {
-                    if seen.insert(child) {
-                        sessions.push(child);
-                    }
-                }
-            }
-            idx += 1;
-        }
-        sessions
-    }
-}
-
 impl DrainControlHandler for ServerDrainHandler {
     fn cancel_session(&self, session: SessionId) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            let tree = self.collect_tree(session).await;
+            let is_root = self.state.is_root_session(session).await;
+            let tree = if is_root {
+                self.state.collect_session_tree(session).await
+            } else {
+                vec![session]
+            };
             let mut cancelled = false;
             for &sid in &tree {
                 if self.state.cancel_run(sid).await {
                     cancelled = true;
                 }
             }
-            // Interrupting a pinned session unpins it once its turn settles so the
-            // subsequent restart lands natively on the new server generation.
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                self.state.runs.wait_sessions_idle(&tree),
-            )
-            .await;
-            if let Some(client) = self.client.get() {
-                client.unpin_sessions(tree).await;
+            // Interrupting a pinned root session unpins its tree once settled and emits
+            // per-session `ServerStopping { reason: "handoff" }` so clients transition
+            // cleanly to $G_{new}$. Cancelling a non-root child subagent keeps the tree pinned.
+            if is_root {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.state.runs.wait_sessions_idle(&tree),
+                )
+                .await;
+                self.state.notify_session_handoff(&tree);
+                tokio::task::yield_now().await;
+                if let Some(client) = self.client.get() {
+                    client.unpin_sessions(tree).await;
+                }
             }
             cancelled
         })
@@ -852,7 +843,7 @@ impl DrainControlHandler for ServerDrainHandler {
         force_cancel: bool,
     ) -> BoxFuture<'_, ReloadUnpinResult> {
         Box::pin(async move {
-            let tree = self.collect_tree(session).await;
+            let tree = self.state.collect_session_tree(session).await;
             let any_busy = tree.iter().any(|&s| self.state.is_busy(s));
             if any_busy && !force_cancel {
                 return ReloadUnpinResult {
@@ -871,6 +862,8 @@ impl DrainControlHandler for ServerDrainHandler {
                 )
                 .await;
             }
+            self.state.notify_session_handoff(&tree);
+            tokio::task::yield_now().await;
             if let Some(client) = self.client.get() {
                 client.unpin_sessions(tree.clone()).await;
             }

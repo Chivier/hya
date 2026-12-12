@@ -675,3 +675,450 @@ fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestRes
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     Ok(())
 }
+
+fn open_session_sse(url: &str, session_id: &str) -> Result<TcpStream, Box<dyn std::error::Error>> {
+    let mut s = TcpStream::connect(authority(url)?)?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    write!(
+        s,
+        "GET /v2/sessions/{session_id}/events/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+    )?;
+    let mut head = [0u8; 64];
+    let n = s.read(&mut head)?;
+    assert!(
+        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
+        "session SSE did not return 200"
+    );
+    Ok(s)
+}
+
+#[test]
+fn tier1_reload_session_refreshes_initial_context_when_requested() -> TestResult {
+    let scratch = Scratch::new("hya-hr-t1-ctx")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_srv = Arc::clone(&captured);
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = lis.accept() {
+            let cap = Arc::clone(&cap_srv);
+            std::thread::spawn(move || {
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    return;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_text = String::new();
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                    body_text = String::from_utf8_lossy(&body).into_owned();
+                }
+                if body_text.contains("turn-one") || body_text.contains("turn-two") {
+                    cap.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(body_text);
+                }
+                let sse = concat!(
+                    "data: {\"id\":\"chatcmpl-ctx\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ack\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-ctx\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
+    )?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    std::fs::write(scratch.0.join("AGENTS.md"), "CONTEXT_MARKER_V1\n")?;
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    let pid = pid_of(&info)?;
+    daemons.0.push(pid);
+    let url = info["url"].as_str().ok_or("no url")?.to_owned();
+
+    let (st, sess) = http_json(
+        &url,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200);
+    let sid = sess["session"]["id"].as_str().ok_or("no sid")?.to_owned();
+
+    let (st, _) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{sid}/turns"),
+        Some(&json!({ "prompt": { "text": "turn-one" } })),
+    )?;
+    assert_eq!(st, 200);
+    wait_until("turn 1 finishes", Duration::from_secs(10), || {
+        captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|b| b.contains("turn-one"))
+            && http_json(&url, "GET", &format!("/v2/sessions/{sid}/messages"), None)
+                .ok()
+                .is_some_and(|(_, m)| m.to_string().contains("FINISH_REASON"))
+    })?;
+
+    // Update AGENTS.md and reload session with refreshContext: true.
+    std::fs::write(scratch.0.join("AGENTS.md"), "CONTEXT_MARKER_V2\n")?;
+    wait_until("reload with refreshContext", Duration::from_secs(5), || {
+        http_json(
+            &url,
+            "POST",
+            &format!("/v2/sessions/{sid}/reload"),
+            Some(&json!({ "refreshContext": true })),
+        )
+        .ok()
+        .is_some_and(|(code, _)| code == 200)
+    })?;
+
+    let (st, _) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{sid}/turns"),
+        Some(&json!({ "prompt": { "text": "turn-two" } })),
+    )?;
+    assert_eq!(st, 200);
+    wait_until("turn 2 captured", Duration::from_secs(10), || {
+        captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|b| b.contains("turn-two"))
+    })?;
+
+    let bodies = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let t1 = bodies
+        .iter()
+        .find(|b| b.contains("turn-one"))
+        .ok_or("missing turn-one")?;
+    let t2 = bodies
+        .iter()
+        .find(|b| b.contains("turn-two"))
+        .ok_or("missing turn-two")?;
+    assert!(t1.contains("CONTEXT_MARKER_V1") && !t1.contains("CONTEXT_MARKER_V2"));
+    assert!(
+        t2.contains("CONTEXT_MARKER_V2"),
+        "reload with refreshContext=true must include CONTEXT_MARKER_V2 in turn 2"
+    );
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> TestResult {
+    let scratch = Scratch::new("hya-hr-t2-multi")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    // Mock LLM that:
+    // - gates `pin-s1` and `pin-s3` until released/cancelled,
+    // - emits a `bash` tool call on `ask-perm` (triggering a permission prompt), then finishes after tool result.
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    let (s1_hit_tx, s1_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (s3_hit_tx, s3_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (s3_rel_tx, s3_rel_rx) = std::sync::mpsc::channel::<()>();
+    let s3_rel_rx = Arc::new(Mutex::new(Some(s3_rel_rx)));
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = lis.accept() {
+            let s1_hit_tx = s1_hit_tx.clone();
+            let s3_hit_tx = s3_hit_tx.clone();
+            let s3_rel_rx = Arc::clone(&s3_rel_rx);
+            std::thread::spawn(move || {
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    return;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_text = String::new();
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                    body_text = String::from_utf8_lossy(&body).into_owned();
+                }
+
+                let sse = if body_text.contains("ask-perm")
+                    && !body_text.contains("\"role\":\"tool\"")
+                {
+                    concat!(
+                        "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_perm_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo perm_ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    if body_text.contains("pin-s1") {
+                        let _ = s1_hit_tx.send(());
+                        std::thread::sleep(Duration::from_secs(15));
+                    } else if body_text.contains("pin-s3") {
+                        let _ = s3_hit_tx.send(());
+                        if let Some(rx) = s3_rel_rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        {
+                            let _ = rx.recv_timeout(Duration::from_secs(20));
+                        }
+                    }
+                    concat!(
+                        "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done_after_perm\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
+    )?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+
+    // Trust scratch dir at Limited so bash tool asks for permission.
+    assert_success(
+        "trust set",
+        &run_bounded(
+            scratch
+                .hya()
+                .args(["trust", "set", "limited"])
+                .arg(&scratch.0),
+            Duration::from_secs(15),
+        )?,
+    );
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info1 = json_out(&started)?;
+    let pid1 = pid_of(&info1)?;
+    daemons.0.push(pid1);
+    let url = info1["url"].as_str().ok_or("no url")?.to_owned();
+
+    // Create S1 (pinned turn), S3 (pinned turn), and SP (pinned awaiting permission).
+    let create_s = || -> Result<String, Box<dyn std::error::Error>> {
+        let (st, s) = http_json(
+            &url,
+            "POST",
+            "/v2/sessions",
+            Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+        )?;
+        assert_eq!(st, 200);
+        Ok(s["session"]["id"].as_str().ok_or("no sid")?.to_owned())
+    };
+    let s1 = create_s()?;
+    let s3 = create_s()?;
+    let sp = create_s()?;
+
+    let mut s1_sse = open_session_sse(&url, &s1)?;
+
+    let (st, t1) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{s1}/turns"),
+        Some(&json!({ "prompt": { "text": "pin-s1" } })),
+    )?;
+    assert_eq!(st, 200);
+    let t1_id = t1["turn"]["id"].as_str().ok_or("no t1 id")?.to_owned();
+
+    let (st, _) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{s3}/turns"),
+        Some(&json!({ "prompt": { "text": "pin-s3" } })),
+    )?;
+    assert_eq!(st, 200);
+
+    let (st, _) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{sp}/turns"),
+        Some(&json!({ "prompt": { "text": "ask-perm" } })),
+    )?;
+    assert_eq!(st, 200);
+
+    s1_hit_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "s1 never hit mock LLM")?;
+    s3_hit_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "s3 never hit mock LLM")?;
+
+    // Wait for SP's pending permission interaction on G0.
+    let mut perm_id = String::new();
+    wait_until("pending permission on SP", Duration::from_secs(15), || {
+        if let Ok((200, body)) =
+            http_json(&url, "GET", &format!("/v2/interactions?session={sp}"), None)
+            && let Some(id) = body["interactions"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v["id"].as_str())
+        {
+            perm_id = id.to_owned();
+            return true;
+        }
+        false
+    })?;
+
+    // Upgrade G0 -> G1 while S1, S3, and SP are all pinned!
+    let upgraded = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert_success("server upgrade", &upgraded);
+    let info2 = json_out(&upgraded)?;
+    let pid2 = pid_of(&info2)?;
+    daemons.0.push(pid2);
+    assert!(alive(pid1), "G0 must remain alive draining S1, S3, SP");
+
+    // 1. Finding #3: Cancelling S1 via G1 while S3 is STILL pinned MUST emit
+    //    `serverStopping: {"reason": "handoff"}` on S1's session SSE stream!
+    let (st, cancel_resp) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{s1}/turns/{t1_id}/cancel"),
+        Some(&json!({})),
+    )?;
+    assert_eq!(st, 200, "cancel S1: {cancel_resp}");
+    let s1_frames = read_sse_until(
+        &mut s1_sse,
+        "\"reason\":\"handoff\"",
+        Duration::from_secs(10),
+    )?;
+    assert!(
+        s1_frames.contains("serverStopping") && s1_frames.contains("\"reason\":\"handoff\""),
+        "S1 SSE missing handoff stop notice: {s1_frames}"
+    );
+    assert!(
+        alive(pid1),
+        "G0 must still be alive because S3 and SP remain pinned"
+    );
+
+    // 2. Finding #2: Responding to SP's permission prompt via G1's main URL
+    //    MUST forward cleanly to G0's `/v2/interactions/{id}/respond` (200 OK) and unblock SP!
+    let (st, perm_resp) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/interactions/{perm_id}/respond"),
+        Some(&json!({ "permission": { "allowed": true, "persist": false } })),
+    )?;
+    assert_eq!(st, 200, "forwarded respond_interaction failed: {perm_resp}");
+    assert_eq!(perm_resp["applied"], Value::Bool(true));
+
+    wait_until(
+        "SP finishes after forwarded permission approval",
+        Duration::from_secs(15),
+        || {
+            http_json(&url, "GET", &format!("/v2/sessions/{sp}/messages"), None)
+                .ok()
+                .is_some_and(|(code, body)| {
+                    let text = body.to_string();
+                    code == 200
+                        && text.contains("done_after_perm")
+                        && text.contains("FINISH_REASON")
+                })
+        },
+    )?;
+
+    // Release S3 and reload both S3 and SP so G0 drains cleanly to exit!
+    let _ = s3_rel_tx.send(());
+    wait_until("S3 finishes", Duration::from_secs(15), || {
+        http_json(&url, "GET", &format!("/v2/sessions/{s3}/messages"), None)
+            .ok()
+            .is_some_and(|(code, body)| code == 200 && body.to_string().contains("FINISH_REASON"))
+    })?;
+    for sid in [&s3, &sp] {
+        wait_until(
+            "reload remaining pinned session",
+            Duration::from_secs(5),
+            || {
+                http_json(
+                    &url,
+                    "POST",
+                    &format!("/v2/sessions/{sid}/reload"),
+                    Some(&json!({})),
+                )
+                .ok()
+                .is_some_and(|(code, _)| code == 200)
+            },
+        )?;
+    }
+    wait_until(
+        "G0 exits after all pinned sessions unpin",
+        Duration::from_secs(10),
+        || !alive(pid1),
+    )?;
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}

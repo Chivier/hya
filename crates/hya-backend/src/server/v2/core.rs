@@ -149,6 +149,14 @@ pub(super) async fn reload_session(
                 "session has an active turn; pass force_cancel=true or cancel it first",
             ));
         }
+        if req.refresh_context {
+            let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+            let _ = st
+                .engine
+                .refresh_initial_context(s)
+                .await
+                .map_err(|e| map_session_err(&id, e))?;
+        }
         st.bump_metadata_epoch();
         st.notify_session_generation_changed(
             s,
@@ -170,24 +178,25 @@ pub(super) async fn reload_session(
 
     // Case 2: Request hit draining predecessor ($G_{old}$) directly.
     if st.is_draining() {
-        if st.is_busy(s) {
+        let tree = st.collect_session_tree(s).await;
+        let any_busy = tree.iter().any(|&sid| st.is_busy(sid));
+        if any_busy {
             if !req.force_cancel {
                 return Err(V2Error::failed_precondition(
                     "session has an active turn; pass force_cancel=true or cancel it first",
                 ));
             }
-            let _ = st.cancel_run(s).await;
+            for &sid in &tree {
+                let _ = st.cancel_run(sid).await;
+            }
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                st.runs.wait_sessions_idle(&[s]),
+                st.runs.wait_sessions_idle(&tree),
             )
             .await;
         }
+        st.notify_session_handoff(&tree);
         if let Some(dc) = st.drain_client() {
-            let mut tree = vec![s];
-            if let Ok(children) = st.store().list_child_sessions(s).await {
-                tree.extend(children);
-            }
             dc.unpin_sessions(tree).await;
         }
         let target_url = st.replacement_url().unwrap_or_default();
@@ -228,6 +237,14 @@ pub(super) async fn reload_session(
         }
         Err(crate::engine::SessionRebindError::Core(err)) => return Err(err.into()),
     };
+    if req.refresh_context {
+        let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+        let _ = st
+            .engine
+            .refresh_initial_context(s)
+            .await
+            .map_err(|e| map_session_err(&id, e))?;
+    }
     let effective_new = new_gen.max(st.server_generation());
     st.bump_metadata_epoch();
     st.notify_session_generation_changed(
@@ -2999,19 +3016,20 @@ pub(super) async fn cancel_turn(
         };
         if signalled {
             let eng = st.engine.clone();
-            let dc = st.drain_client();
+            let st_bg = st.clone();
             st.spawn_background(async move {
                 finish.await;
                 if !only_cur {
                     let _ = eng.cancel_service_work(s).await;
                 }
-                // On a draining predecessor, cancelling a pinned turn unpins the session
-                // so the next restart runs natively on the new generation.
-                if let Some(client) = dc {
-                    let mut tree = vec![s];
-                    if let Ok(children) = eng.store().list_child_sessions(s).await {
-                        tree.extend(children);
-                    }
+                // On a draining predecessor, cancelling a pinned root session unpins its
+                // full tree and emits per-session `ServerStopping { reason: "handoff" }`.
+                // Cancelling a non-root child subagent keeps the root tree pinned.
+                if let Some(client) = st_bg.drain_client()
+                    && st_bg.is_root_session(s).await
+                {
+                    let tree = st_bg.collect_session_tree(s).await;
+                    st_bg.notify_session_handoff(&tree);
                     client.unpin_sessions(tree).await;
                 }
             });
