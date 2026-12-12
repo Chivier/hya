@@ -30,7 +30,7 @@ impl SessionEngine {
         let (errors, (_, depth), router) = (
             HostErrors::default(),
             self.session_lineage(session).await?,
-            self.provider_router(),
+            self.provider_router_for_session(Some(session)),
         );
         let (log, models) = (
             TurnLog {

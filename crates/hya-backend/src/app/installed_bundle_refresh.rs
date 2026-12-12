@@ -1227,10 +1227,9 @@ impl InstalledBundleRefresh {
                         let changed = reducers.len() != old_r.len()
                             || reducers.iter().zip(old_r).any(|(a, b)| !Arc::ptr_eq(a, b));
                         if changed {
-                            engine
-                                .store()
-                                .set_stateful_reducers(reducers)
+                            let reg = crate::store::ReducerRegistry::new(reducers)
                                 .map_err(|e| pub_err(&e))?;
+                            engine.store().set_reducer_registry(&reg);
                         }
                         for g in retired_native.iter().filter_map(|n| n.governor.as_ref()) {
                             g.retire();
@@ -1287,7 +1286,9 @@ impl InstalledBundleRefresh {
         {
             drop((_owner_transfer, applied_gen, reg_guard, watched_configs));
             // Detached: the retired generations already left the base, so a dropped request
-            // future must not skip stopping them.
+            // future must not skip stopping their daemon-level services. Their LoadedV3,
+            // tools, hooks, and reducers stay alive via Arc<RuntimeGeneration> until the
+            // last pinned session unpins or closes.
             #[cfg(test)]
             let stop_gate = self.stop_services_gate.clone();
             let stops = tokio::spawn(async move {

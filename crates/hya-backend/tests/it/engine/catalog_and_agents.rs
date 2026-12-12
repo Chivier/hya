@@ -3438,7 +3438,7 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
         Arc::new(local_runtime(t, cat))
     };
 
-    // Case A: new tool published between rounds is advertised in round 2.
+    // Case A: strict generation isolation keeps round 2 pinned to round 1's tools.
     let (pa, ca) = (
         RecordingProvider::new().with_first_tools(false, &[("marker", json!({}))]),
         Arc::new(AtomicUsize::new(0)),
@@ -3469,16 +3469,16 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
         .unwrap(),
         FinishReason::Stop
     );
-    assert_eq!(ca.load(Ordering::SeqCst), 2);
+    assert_eq!(ca.load(Ordering::SeqCst), 1);
     let ra = pa.requests();
     assert!(
         ra.len() == 2
             && !req_tools(&ra[0]).contains(&"late_tool".into())
             && req_tools(&ra[0]).contains(&"marker".into())
-            && req_tools(&ra[1]).contains(&"late_tool".into())
+            && !req_tools(&ra[1]).contains(&"late_tool".into())
     );
 
-    // Case B: rebind failure is fail-open and keeps activation-time tools.
+    // Case B: mid-turn rounds do not re-trigger catalog refresh and keep activation-time tools.
     let (pb, cb) = (
         RecordingProvider::new().with_first_tools(false, &[("marker", json!({}))]),
         Arc::new(AtomicUsize::new(0)),
@@ -3511,10 +3511,10 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
     let rb = pb.requests();
     assert_eq!(
         (cb.load(Ordering::SeqCst), rb.len(), req_tools(&rb[1])),
-        (2, 2, req_tools(&rb[0]))
+        (1, 2, req_tools(&rb[0]))
     );
 
-    // Case C: agent prompt update at round boundary replaces v1 with v2 without stacking.
+    // Case C: agent prompt stays pinned to v1 across mid-turn rounds under generation isolation.
     let mk_heated = |p: &str| {
         let mut a = prep_agent("heated-agent");
         a.prompt = Some(p.into());
@@ -3552,7 +3552,7 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
         FinishReason::Stop
     );
     let rc = pc.requests();
-    assert_eq!((cc.load(Ordering::SeqCst), rc.len()), (2, 2));
+    assert_eq!((cc.load(Ordering::SeqCst), rc.len()), (1, 2));
     assert!(
         rc[0]
             .system
@@ -3561,7 +3561,7 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             .contains("round-rebind prompt v1")
     );
     let s2 = rc[1].system.as_deref().unwrap_or("");
-    assert!(s2.contains("round-rebind prompt v2") && !s2.contains("round-rebind prompt v1"));
+    assert!(s2.contains("round-rebind prompt v1") && !s2.contains("round-rebind prompt v2"));
 }
 
 async fn round_rebind_initial_context_member_isolation_and_hooks() {
@@ -3680,9 +3680,10 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         req_tools(&req0).contains(&"generation_n".into())
             && !req_tools(&req0).contains(&"generation_n_plus_1".into())
     );
+    // Strict generation isolation: round 2 of the active turn stays pinned to generation_n.
     assert!(
-        req_tools(&req1).contains(&"generation_n_plus_1".into())
-            && !req_tools(&req1).contains(&"generation_n".into())
+        req_tools(&req1).contains(&"generation_n".into())
+            && !req_tools(&req1).contains(&"generation_n_plus_1".into())
     );
     assert_eq!(
         (
@@ -3697,6 +3698,8 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
             if name.as_str() == "skill" && output["title"].as_str() == Some("Loaded skill: skill_n")
     )));
 
+    // Explicit `/reload` rebinds the idle session to generation_n_plus_1 while InitialContext stays fixed.
+    engine.rebind_session_generation(sess).unwrap();
     assert_eq!(
         prompt_turn(&engine, sess, "second", &spec).await.unwrap(),
         FinishReason::Stop
@@ -3722,11 +3725,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
             _ => None,
         })
         .collect();
-    assert!(
-        gens.len() == 3
-            && gens[0].get() < published.get()
-            && (gens[1], gens[2]) == (published, published)
-    );
+    assert!(gens.len() == 2 && gens[0].get() < published.get() && gens[1] == published);
 
     // Part B: a fenced child's rounds on its resolved runtime trigger no refresh.
     let tools_m = support::stand_in_registry();

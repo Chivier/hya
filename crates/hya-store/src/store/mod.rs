@@ -23,6 +23,7 @@ mod project;
 mod projection_cache;
 mod projection_size;
 mod recovery;
+mod reducer_pins;
 mod runtime_owner;
 mod session_index;
 mod session_placement;
@@ -41,7 +42,8 @@ use projection_cache::ProjectionCache;
 mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
 pub use stateful_reducer::{
-    ReducerBatch, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle, StatefulReducer,
+    ReducerBatch, ReducerRegistry, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle,
+    StatefulReducer,
 };
 
 use connect::MemoryFallbackInfo;
@@ -787,11 +789,11 @@ impl SessionStore {
         session: SessionId,
         base_override: Option<(projection_cache::Base, u64)>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
-        let epoch = self.projections.reducers_epoch();
-        let registry = self.projections.stateful();
+        let registry = self.projections.registry_for(session);
+        let reg_id = registry.id();
         let signature = registry.signature();
         let base = match base_override {
-            Some((base, generation)) if generation == epoch => Some(base),
+            Some((base, _)) if base.registry.id() == reg_id => Some(base),
             _ => match self.projections.get(session) {
                 Some(base) => Some(base),
                 None => projection_cache::load_base(conn, session, &signature, &registry).await?,
@@ -810,7 +812,7 @@ impl SessionStore {
             base_projection,
             sidecar,
             rendered_clean,
-            Some((registry, epoch)),
+            Some((registry, reg_id)),
         )
         .await?;
         Ok((prepared.with_base_bytes(bytes), persisted_seq, unpersisted))
@@ -949,9 +951,10 @@ impl SessionStore {
         session: SessionId,
     ) -> Result<projection_cache::Base, StoreError> {
         loop {
+            let reg_id = self.projections.registry_for(session).id();
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
-            if self.projections.reducers_epoch() == epoch {
+            if self.projections.registry_for(session).id() == reg_id {
                 return result;
             }
         }
@@ -1000,6 +1003,7 @@ impl SessionStore {
                                 session,
                                 Some((
                                     projection_cache::Base {
+                                        registry: Arc::clone(&first.registry),
                                         projection: Arc::clone(&first.projection),
                                         sidecar: first.sidecar.clone(),
                                         rendered_clean: first.rendered_clean,

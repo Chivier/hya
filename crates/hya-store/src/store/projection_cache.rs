@@ -36,7 +36,9 @@ pub use transcript::{TranscriptChange, TranscriptChanges};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
+
+use arc_swap::ArcSwap;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream::FuturesUnordered};
 use hashlink::LinkedHashMap;
@@ -63,7 +65,9 @@ pub const DEFAULT_PROJECTION_CACHE_BYTES: usize = 1_610_612_736;
 pub(crate) struct ProjectionCache {
     entries: Mutex<Entries>,
     reducers_epoch: AtomicU64,
-    stateful: RwLock<Arc<Registry>>,
+    stateful: ArcSwap<Registry>,
+    session_pins: ArcSwap<HashMap<SessionId, Arc<Registry>>>,
+    pin_edit: Mutex<()>,
     snapshot_interval: AtomicU64,
     spill: Arc<tokio::sync::Mutex<()>>,
     spill_requests: AtomicU64,
@@ -96,6 +100,7 @@ impl Drop for PublicationCharge<'_> {
 }
 
 struct Entry {
+    registry: Arc<Registry>,
     sidecar: Option<Arc<Sidecar>>,
     charged_sidecar_bytes: usize,
     rendered_clean: bool,
@@ -117,6 +122,7 @@ impl Entry {
 
     fn base(&self) -> Base {
         Base {
+            registry: Arc::clone(&self.registry),
             sidecar: self.sidecar.clone(),
             rendered_clean: self.rendered_clean,
             projection: Arc::clone(&self.projection),
@@ -300,6 +306,55 @@ impl Entries {
         }
     }
 
+    fn clear_unpinned_reducers(&mut self, pinned_sessions: &HashMap<SessionId, Arc<Registry>>) {
+        if pinned_sessions.is_empty() {
+            self.clear();
+            return;
+        }
+        let drop_idle: Vec<SessionId> = self
+            .idle
+            .keys()
+            .copied()
+            .filter(|s| !pinned_sessions.contains_key(s))
+            .collect();
+        for session in drop_idle {
+            if let Some(entry) = self.idle.remove(&session) {
+                self.retire(&entry, 1);
+            }
+            if let Some(journal) = self.transcript_journals.get_mut(&session) {
+                *journal = transcript::Journal::default();
+            }
+        }
+        let drop_pinned: Vec<SessionId> = self
+            .pinned
+            .keys()
+            .copied()
+            .filter(|s| !pinned_sessions.contains_key(s))
+            .collect();
+        for session in drop_pinned {
+            if let Some(entry) = self.pinned.remove(&session) {
+                self.retire(&entry, 1);
+                self.set_pinned_bytes(session, 0);
+            }
+            if let Some(journal) = self.transcript_journals.get_mut(&session) {
+                *journal = transcript::Journal::default();
+            }
+        }
+        let drop_oversized: Vec<SessionId> = self
+            .oversized
+            .keys()
+            .copied()
+            .filter(|s| !pinned_sessions.contains_key(s))
+            .collect();
+        for session in drop_oversized {
+            if let Some(entry) = self.oversized.remove(&session) {
+                self.retire(&entry, 1);
+                self.set_pinned_bytes(session, 0);
+            }
+        }
+        self.spill_target();
+    }
+
     fn trim_idle(&mut self, target: usize) {
         while self.total_bytes() > target {
             let Some((_, entry)) = self.idle.pop_front() else {
@@ -391,6 +446,7 @@ impl Drop for ProjectionPinGuard {
 
 /// Starting point for one fold.
 pub(crate) struct Base {
+    pub(crate) registry: Arc<Registry>,
     pub(crate) sidecar: Option<Arc<Sidecar>>,
     pub(crate) rendered_clean: bool,
     pub(crate) projection: Arc<Projection>,
@@ -409,6 +465,7 @@ pub(crate) struct PreparedFold {
     missing_anchor: Option<Arc<Projection>>,
     sidecar: Option<Arc<Sidecar>>,
     rendered_clean: bool,
+    registry: Arc<Registry>,
     stateful: Option<Arc<Registry>>,
     generation: Option<u64>,
 }
@@ -470,6 +527,7 @@ impl PreparedFold {
             }
         }
         Folded {
+            registry: self.registry,
             sidecar: None,
             rendered_clean: true,
             projection: self.projection,
@@ -482,6 +540,7 @@ impl PreparedFold {
 
 /// Result of folding a session log onto a base.
 pub(crate) struct Folded {
+    pub(crate) registry: Arc<Registry>,
     pub(crate) sidecar: Option<Arc<Sidecar>>,
     pub(crate) rendered_clean: bool,
     pub(crate) projection: Arc<Projection>,
@@ -497,6 +556,7 @@ pub(crate) struct Folded {
 impl Folded {
     pub(crate) fn into_base(self, persisted_seq: u64, unpersisted: u64) -> Base {
         Base {
+            registry: self.registry,
             projection: self.projection,
             sidecar: self.sidecar,
             rendered_clean: self.rendered_clean,
@@ -525,7 +585,9 @@ impl ProjectionCache {
                 in_flight_bytes: 0,
             }),
             reducers_epoch: AtomicU64::new(0),
-            stateful: RwLock::default(),
+            stateful: ArcSwap::from_pointee(Registry::default()),
+            session_pins: ArcSwap::from_pointee(HashMap::new()),
+            pin_edit: Mutex::new(()),
             snapshot_interval: AtomicU64::new(DEFAULT_SNAPSHOT_INTERVAL),
             spill: Arc::new(tokio::sync::Mutex::new(())),
             spill_requests: AtomicU64::new(0),
@@ -647,7 +709,7 @@ impl ProjectionCache {
     }
 
     async fn spill_one(&self, writer: &sqlx::SqlitePool, timeout: std::time::Duration) -> bool {
-        let (session, view, epoch, oversized) = {
+        let (session, view, _epoch, oversized) = {
             let mut entries = self.entries();
             if let Some((&session, entry)) = entries.oversized.front() {
                 (
@@ -704,7 +766,8 @@ impl ProjectionCache {
                 return false;
             }
         };
-        let sig = self.signature();
+        let sig = base.registry.signature();
+        let reg_id = base.registry.id();
         let payload = match tokio::task::spawn_blocking(move || {
             encode_snapshot_bounded(
                 &rendered,
@@ -746,7 +809,7 @@ impl ProjectionCache {
         };
         let projection = base.projection;
         let mut entries = self.entries();
-        if self.reducers_epoch() != epoch {
+        if self.registry_for(session).id() != reg_id {
             return false;
         }
         if oversized {
@@ -788,30 +851,121 @@ impl ProjectionCache {
     }
 
     pub(crate) fn stateful(&self) -> Arc<Registry> {
-        self.stateful
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.stateful.load_full()
+    }
+
+    /// Wait-free lookup of the active reducer registry for `session`: returns
+    /// the session's pinned generation registry if pinned, else the current
+    /// default registry.
+    pub(crate) fn registry_for(&self, session: SessionId) -> Arc<Registry> {
+        let pins = self.session_pins.load();
+        if !pins.is_empty()
+            && let Some(reg) = pins.get(&session)
+        {
+            return Arc::clone(reg);
+        }
+        self.stateful.load_full()
     }
 
     pub(crate) fn signature(&self) -> String {
-        self.stateful().signature()
+        self.stateful.load().signature()
     }
 
     pub(crate) fn set_stateful_reducers(
         &self,
         reducers: Vec<Arc<dyn StatefulReducer>>,
     ) -> Result<(), StoreError> {
-        let next = Registry::new(reducers)?;
-        let mut entries = self.entries();
-        let mut registry = self
-            .stateful
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.clear();
-        *registry = Arc::new(next);
-        self.reducers_epoch.fetch_add(1, Ordering::Release);
+        let next = Arc::new(Registry::new(reducers)?);
+        self.set_stateful_registry(next);
         Ok(())
+    }
+
+    pub(crate) fn set_stateful_registry(&self, next: Arc<Registry>) {
+        let _pin_guard = self
+            .pin_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.entries();
+        let pins = self.session_pins.load();
+        entries.clear_unpinned_reducers(&pins);
+        self.stateful.store(next);
+        self.reducers_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn pin_session_reducers(&self, session: SessionId, registry: Arc<Registry>) {
+        let _pin_guard = self
+            .pin_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target_id = registry.id();
+        let mut next = (**self.session_pins.load()).clone();
+        next.insert(session, registry);
+        self.session_pins.store(Arc::new(next));
+        let mut entries = self.entries();
+        let mismatched = entries
+            .get(session)
+            .is_some_and(|e| e.registry.id() != target_id);
+        if mismatched {
+            entries.remove(session, 1);
+            entries.set_pinned_bytes(session, 0);
+            if let Some(journal) = entries.transcript_journals.get_mut(&session) {
+                *journal = transcript::Journal::default();
+            }
+        }
+        if entries
+            .oversized
+            .get(&session)
+            .is_some_and(|e| e.registry.id() != target_id)
+            && let Some(entry) = entries.oversized.remove(&session)
+        {
+            entries.retire(&entry, 1);
+            entries.set_pinned_bytes(session, 0);
+        }
+    }
+
+    pub(crate) fn unpin_session_reducers(&self, sessions: &[SessionId]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let _pin_guard = self
+            .pin_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.session_pins.load();
+        if current.is_empty() || !sessions.iter().any(|s| current.contains_key(s)) {
+            return;
+        }
+        let mut next = (**current).clone();
+        let mut removed = Vec::new();
+        for &s in sessions {
+            if next.remove(&s).is_some() {
+                removed.push(s);
+            }
+        }
+        self.session_pins.store(Arc::new(next));
+        let default_id = self.stateful.load().id();
+        let mut entries = self.entries();
+        for session in removed {
+            if entries
+                .get(session)
+                .is_some_and(|e| e.registry.id() != default_id)
+            {
+                entries.remove(session, 1);
+                entries.set_pinned_bytes(session, 0);
+                if let Some(journal) = entries.transcript_journals.get_mut(&session) {
+                    *journal = transcript::Journal::default();
+                }
+            }
+            if entries
+                .oversized
+                .get(&session)
+                .is_some_and(|e| e.registry.id() != default_id)
+                && let Some(entry) = entries.oversized.remove(&session)
+            {
+                entries.retire(&entry, 1);
+                entries.set_pinned_bytes(session, 0);
+            }
+        }
     }
 
     fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
@@ -988,9 +1142,31 @@ impl ProjectionCache {
         }
     }
 
-    /// The cached base for `session`, if any.
+    /// The cached base for `session`, if any and matching its active reducer registry.
     pub(crate) fn get(&self, session: SessionId) -> Option<Base> {
-        let view = self.materialized(self.entries().get(session)?);
+        let target_id = self.registry_for(session).id();
+        let view = {
+            let mut entries = self.entries();
+            let entry = entries.get(session)?;
+            if entry.registry.id() != target_id {
+                return None;
+            }
+            self.materialized(entry)
+        };
+        Some(self.finish_materialization(session, view, false))
+    }
+
+    /// The cached base for `session` only if it matches `registry`.
+    pub(crate) fn get_for_registry(&self, session: SessionId, registry: &Registry) -> Option<Base> {
+        let target_id = registry.id();
+        let view = {
+            let mut entries = self.entries();
+            let entry = entries.get(session)?;
+            if entry.registry.id() != target_id {
+                return None;
+            }
+            self.materialized(entry)
+        };
         Some(self.finish_materialization(session, view, false))
     }
 
@@ -1005,8 +1181,12 @@ impl ProjectionCache {
     }
 
     pub(crate) fn verified_base(&self, session: SessionId, queued_seq: u64) -> Option<Base> {
+        let target_id = self.registry_for(session).id();
         let mut entries = self.entries();
         let entry = entries.get(session)?;
+        if entry.registry.id() != target_id {
+            return None;
+        }
         let visible_seq = entry.committed_seq?.max(queued_seq);
         if entry.last_seq() != visible_seq {
             return None;
@@ -1031,10 +1211,15 @@ impl ProjectionCache {
             })
     }
 
-    // A periodic snapshot must describe committed rows only.
+    // A periodic snapshot must describe committed rows only and match the
+    // default reducer registry (since `write_queue` encodes under `self.signature()`).
     pub(crate) fn periodic_snapshot(&self, session: SessionId) -> Option<(Base, u64)> {
+        let default_id = self.stateful.load().id();
         let mut entries = self.entries();
         let entry = entries.get(session)?;
+        if entry.registry.id() != default_id {
+            return None;
+        }
         if entry.snapshot_due(self.snapshot_interval()) {
             let epoch = self.reducers_epoch();
             let view = self.materialized(entry);
@@ -1099,12 +1284,12 @@ impl ProjectionCache {
         &self,
         events: impl Iterator<Item = (SessionId, &'a Envelope)>,
     ) {
-        let registry = self.stateful();
         let mut sessions = BTreeMap::<_, Vec<_>>::new();
         for (session, event) in events {
             sessions.entry(session).or_default().push(event);
         }
         for (session, envelopes) in sessions {
+            let registry = self.registry_for(session);
             self.apply_session_envelopes_sync(session, &envelopes, false, &registry);
         }
     }
@@ -1114,23 +1299,28 @@ impl ProjectionCache {
         events: impl Iterator<Item = (SessionId, &'a Envelope)>,
         committed: bool,
     ) -> impl std::future::Future<Output = Vec<SessionId>> + Send + 'a {
-        let registry = self.stateful();
         let mut sessions = BTreeMap::<SessionId, Vec<&'a Envelope>>::new();
         for (session, event) in events {
             sessions.entry(session).or_default().push(event);
         }
         async move {
             let mut due = Vec::new();
-            let (pure_core, stateful): (BTreeMap<_, _>, BTreeMap<_, _>) =
-                sessions.into_iter().partition(|(_, events)| {
-                    committed && events.iter().all(|event| registry.route(event).is_none())
-                });
-            self.apply_core_sessions_in_place(&pure_core, &registry, &mut due);
-            let registry = &registry;
+            let mut pure_core = BTreeMap::new();
+            let mut stateful = Vec::new();
+            for (session, events) in sessions {
+                let registry = self.registry_for(session);
+                if committed && events.iter().all(|event| registry.route(event).is_none()) {
+                    pure_core.insert(session, events);
+                } else {
+                    stateful.push((session, events, registry));
+                }
+            }
+            let default_reg = self.stateful();
+            self.apply_core_sessions_in_place(&pure_core, &default_reg, &mut due);
             let mut pending = FuturesUnordered::new();
-            for (session, events) in stateful {
+            for (session, events, registry) in stateful {
                 pending.push(async move {
-                    self.apply_session_envelopes_async(session, &events, committed, registry)
+                    self.apply_session_envelopes_async(session, &events, committed, &registry)
                         .await
                         .then_some(session)
                 });
@@ -1168,17 +1358,27 @@ impl ProjectionCache {
     ) {
         const CHUNK: usize = 32;
         let interval = self.snapshot_interval();
+        let mut pinned_stateful = Vec::new();
         for chunk in sessions.chunks(CHUNK) {
             let mut entries = self.entries();
-            if !Arc::ptr_eq(registry, &self.stateful()) {
-                return;
-            }
+            let default_reg = self.stateful();
+            let default_matches = Arc::ptr_eq(registry, &default_reg);
             entries.reap_retained(chunk.len());
             let budget = entries.budget;
             let mut grew = false;
             let mut oversized_sessions = Vec::new();
             for &(session, envelopes) in chunk {
                 if envelopes.is_empty() {
+                    continue;
+                }
+                let session_reg = self.registry_for(session);
+                if session_reg.id() == default_reg.id() && !default_matches {
+                    continue;
+                }
+                if !session_reg.is_empty()
+                    && envelopes.iter().any(|env| session_reg.route(env).is_some())
+                {
+                    pinned_stateful.push((session, envelopes, session_reg));
                     continue;
                 }
                 let last = envelopes[envelopes.len() - 1].seq.0;
@@ -1194,6 +1394,9 @@ impl ProjectionCache {
                     else {
                         continue;
                     };
+                    if entry.registry.id() != session_reg.id() {
+                        continue;
+                    }
                     if let Some(seq) = &mut entry.committed_seq {
                         *seq = (*seq).max(last);
                     }
@@ -1268,6 +1471,11 @@ impl ProjectionCache {
                 }
             }
         }
+        for (session, envelopes, session_reg) in pinned_stateful {
+            if self.apply_session_envelopes_sync(session, envelopes, true, &session_reg) {
+                due.push(session);
+            }
+        }
     }
 
     fn take_entry_for_batch<'a>(
@@ -1276,13 +1484,15 @@ impl ProjectionCache {
         envelopes: &'a [&'a Envelope],
         committed: bool,
         registry: &Arc<Registry>,
-        epoch: u64,
     ) -> TakenBatch<'a, '_> {
         let mut entries = self.entries();
-        if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
+        if !Arc::ptr_eq(registry, &self.registry_for(session)) {
             return None;
         }
         let (entry, tail, base_seq) = if let Some(entry) = entries.get(session) {
+            if entry.registry.id() != registry.id() {
+                return None;
+            }
             let last = envelopes[envelopes.len() - 1].seq.0;
             if committed && let Some(seq) = &mut entry.committed_seq {
                 *seq = (*seq).max(last);
@@ -1309,6 +1519,7 @@ impl ProjectionCache {
             let projection = Arc::new(Projection::default());
             let bytes = projection_size::projection_bytes(&projection);
             let entry = Entry {
+                registry: Arc::clone(registry),
                 sidecar: None,
                 charged_sidecar_bytes: 0,
                 rendered_clean: true,
@@ -1347,10 +1558,9 @@ impl ProjectionCache {
         changes: Option<transcript::Journal>,
         committed: bool,
         registry: &Arc<Registry>,
-        epoch: u64,
     ) -> bool {
         let mut entries = self.entries();
-        if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
+        if !Arc::ptr_eq(registry, &self.registry_for(session)) {
             return false;
         }
         if let Some(existing) = entries.get(session) {
@@ -1380,9 +1590,8 @@ impl ProjectionCache {
         if envelopes.is_empty() {
             return false;
         }
-        let epoch = self.reducers_epoch();
         let (mut entry, tail, base_seq, mut changes, charge) =
-            match self.take_entry_for_batch(session, envelopes, committed, registry, epoch) {
+            match self.take_entry_for_batch(session, envelopes, committed, registry) {
                 Some(Ok(taken)) => taken,
                 Some(Err(due)) => return due,
                 None => return false,
@@ -1441,9 +1650,7 @@ impl ProjectionCache {
             }
         }
         drop(charge);
-        self.commit_session_batch(
-            session, entry, base_seq, changes, committed, registry, epoch,
-        )
+        self.commit_session_batch(session, entry, base_seq, changes, committed, registry)
     }
 
     pub(super) async fn apply_session_envelopes_async(
@@ -1451,14 +1658,14 @@ impl ProjectionCache {
         session: SessionId,
         envelopes: &[&Envelope],
         committed: bool,
-        registry: &Arc<Registry>,
+        _default_registry: &Arc<Registry>,
     ) -> bool {
         if envelopes.is_empty() {
             return false;
         }
-        let epoch = self.reducers_epoch();
+        let registry = self.registry_for(session);
         let (mut entry, tail, base_seq, mut changes, charge) =
-            match self.take_entry_for_batch(session, envelopes, committed, registry, epoch) {
+            match self.take_entry_for_batch(session, envelopes, committed, &registry) {
                 Some(Ok(taken)) => taken,
                 Some(Err(due)) => return due,
                 None => return false,
@@ -1488,7 +1695,7 @@ impl ProjectionCache {
                     projection,
                     &mut bytes,
                     &mut states,
-                    registry,
+                    &registry,
                     &tail[start..end],
                     changes.as_mut(),
                 )
@@ -1518,9 +1725,7 @@ impl ProjectionCache {
             }
         }
         drop(charge);
-        self.commit_session_batch(
-            session, entry, base_seq, changes, committed, registry, epoch,
-        )
+        self.commit_session_batch(session, entry, base_seq, changes, committed, &registry)
     }
 
     /// Advance an active cached fold without holding the cache mutex while running reducers.
@@ -1532,7 +1737,7 @@ impl ProjectionCache {
         env: &Envelope,
         committed: bool,
     ) -> bool {
-        let registry = self.stateful();
+        let registry = self.registry_for(session);
         self.apply_session_envelopes_sync(session, &[env], committed, &registry)
     }
 
@@ -1567,7 +1772,9 @@ impl ProjectionCache {
     ) -> impl std::future::Future<Output = (Folded, u64, u64, bool)> + Send + 'a {
         let extra_tail: Vec<&'a Envelope> = tail.collect();
         async move {
-            let generation = prepared.generation;
+            let fold_registry = prepared.registry;
+            let fold_reg_id = fold_registry.id();
+            let check_registry = prepared.generation.is_some();
             let mut sidecar = prepared.sidecar;
             let mut rendered_clean = prepared.rendered_clean;
             let mut bytes = prepared
@@ -1588,7 +1795,7 @@ impl ProjectionCache {
                         transcript_changes = Some(transcript::Journal::at(projection.last_seq));
                     }
                     if Arc::strong_count(&projection) == 2
-                        && generation.is_none_or(|epoch| self.reducers_epoch() == epoch)
+                        && (!check_registry || self.registry_for(session).id() == fold_reg_id)
                         && can_publish()
                         && entries.get(session).is_some_and(|entry| {
                             entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
@@ -1645,6 +1852,7 @@ impl ProjectionCache {
                 }
             }
             let mut folded = Folded {
+                registry: Arc::clone(&fold_registry),
                 projection,
                 sidecar,
                 rendered_clean,
@@ -1654,7 +1862,7 @@ impl ProjectionCache {
             };
             let mut entries = self.entries();
             if degraded
-                || generation.is_some_and(|epoch| self.reducers_epoch() != epoch)
+                || (check_registry && self.registry_for(session).id() != fold_reg_id)
                 || !can_publish()
             {
                 return (folded, persisted_seq, unpersisted, false);
@@ -1702,6 +1910,7 @@ impl ProjectionCache {
             entries.insert(
                 session,
                 Entry {
+                    registry: fold_registry,
                     charged_sidecar_bytes,
                     rendered_clean: folded.rendered_clean,
                     projection: Arc::clone(&folded.projection),
@@ -1722,8 +1931,23 @@ impl ProjectionCache {
     /// Drop every entry for `sessions` (e.g. a deleted session and its
     /// descendants); unknown sessions are ignored.
     pub(crate) fn remove_all(&self, sessions: impl IntoIterator<Item = SessionId>) {
+        let removed: Vec<SessionId> = sessions.into_iter().collect();
+        if !removed.is_empty() {
+            let _pin_guard = self
+                .pin_edit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.session_pins.load();
+            if !current.is_empty() && removed.iter().any(|s| current.contains_key(s)) {
+                let mut next = (**current).clone();
+                for s in &removed {
+                    next.remove(s);
+                }
+                self.session_pins.store(Arc::new(next));
+            }
+        }
         let mut entries = self.entries();
-        for session in sessions {
+        for session in removed {
             entries.remove(session, 1);
             if let Some(entry) = entries.oversized.remove(&session) {
                 entries.retire(&entry, 1);
@@ -1792,7 +2016,7 @@ pub(crate) async fn load_base(
     conn: &mut SqliteConnection,
     session: SessionId,
     signature: &str,
-    registry: &Registry,
+    registry: &Arc<Registry>,
 ) -> Result<Option<Base>, StoreError> {
     let Some(mut projection) = load_snapshot(conn, session, signature).await? else {
         return Ok(None);
@@ -1814,6 +2038,7 @@ pub(crate) async fn load_base(
         }
     };
     Ok(Some(Base {
+        registry: Arc::clone(registry),
         sidecar,
         rendered_clean: true,
         persisted_seq: projection.last_seq,
@@ -1834,9 +2059,10 @@ pub(crate) async fn fold_with_states(
     stateful: Option<(Arc<Registry>, u64)>,
 ) -> Result<PreparedFold, StoreError> {
     let generation = stateful.as_ref().map(|(_, epoch)| *epoch);
-    let stateful = stateful
-        .map(|(registry, _)| registry)
-        .filter(|registry| !registry.is_empty());
+    let registry = stateful
+        .as_ref()
+        .map_or_else(|| Arc::new(Registry::default()), |(r, _)| Arc::clone(r));
+    let stateful = (!registry.is_empty()).then(|| Arc::clone(&registry));
     let key = session.storage_key();
     let base = base.filter(|base| base.last_seq > 0);
     if let Some(base) = &base {
@@ -1875,6 +2101,7 @@ pub(crate) async fn fold_with_states(
                 missing_anchor: None,
                 sidecar,
                 rendered_clean,
+                registry,
                 stateful,
                 generation,
             });
@@ -1908,6 +2135,7 @@ pub(crate) async fn fold_with_states(
         missing_anchor: base,
         sidecar: None,
         rendered_clean: true,
+        registry,
         stateful,
         generation,
     })
@@ -2164,6 +2392,7 @@ mod tests {
         cache.entries().insert(
             session,
             super::Entry {
+                registry: cache.stateful(),
                 projection: std::sync::Arc::new(proj),
                 sidecar: None,
                 charged_sidecar_bytes: 0,
@@ -2615,6 +2844,7 @@ mod tests {
             cache.entries().insert(
                 session,
                 Entry {
+                    registry: cache.stateful(),
                     projection: Arc::clone(&base),
                     sidecar: None,
                     charged_sidecar_bytes: 0,

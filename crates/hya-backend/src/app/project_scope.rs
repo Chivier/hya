@@ -271,6 +271,10 @@ impl ProjectScopeRefresh {
     pub(crate) fn installed(&self) -> &Arc<InstalledBundleRefresh> {
         &self.installed
     }
+    #[allow(dead_code)]
+    pub(crate) fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.changes.subscribe_notify()
+    }
     pub(crate) fn permissions_snapshot(&self) -> anyhow::Result<Arc<PermissionsFile>> {
         match &self.permissions {
             Some(p) => Ok(p.refresh()),
