@@ -303,7 +303,8 @@ impl TurnNestedTools {
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
         let (result, mut capture) = loop {
-            let (slot, cap) = prepare_capture(&resolved, &input, &ctx, reported.as_deref()).await?;
+            let (slot, cap) =
+                prepare_capture(&resolved, &input, &ctx, reported.as_ref().map(|_| &ef)).await?;
             self.validate().await.map_err(core_err)?;
             let run_in = (*input).clone();
             if let Some(r) = perm

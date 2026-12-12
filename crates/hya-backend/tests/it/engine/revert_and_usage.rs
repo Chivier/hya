@@ -168,6 +168,76 @@ fn git_cmd(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "{out:?}");
 }
 
+#[tokio::test]
+async fn reported_uri_preserves_the_declared_local_write_for_undo() {
+    use hya_backend::tool::effects::{
+        Candidate, EffectClass, EffectQuery, EffectSelector, Exclusivity, ReportedEffects,
+    };
+    struct Query;
+    impl EffectQuery for Query {
+        fn query<'a>(
+            &'a self,
+            _: &'a Path,
+            calls: &'a [Candidate<'a>],
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Vec<ReportedEffects>, hya_backend::tool::ToolError>,
+        > {
+            Box::pin(async move {
+                assert_eq!(calls.len(), 1);
+                Ok(vec![ReportedEffects {
+                    class: EffectClass::WorkspaceWrite,
+                    exclusivity: Exclusivity::Concurrent,
+                    reads: vec![],
+                    writes: vec!["virt://entry".into()],
+                }])
+            })
+        }
+    }
+    let tools = support::stand_in_registry();
+    let mut write = tools
+        .resolve("write")
+        .unwrap()
+        .with_effect_selector(Some(EffectSelector {
+            effect_class: EffectClass::WorkspaceWrite,
+            exclusivity: Some(Exclusivity::Concurrent),
+            read_set: vec![],
+            write_set: vec!["/path".into()],
+        }));
+    write.effect_query = Some(Arc::new(Query));
+    tools.remove("write");
+    tools.register_resolved(write, &[], None).unwrap();
+    let dir = support::TestDir::new("revert-uri");
+    let file = dir.path().join("local.txt");
+    std::fs::write(&file, "before").unwrap();
+    let provider = FakeProvider::scripted_turns(tool_turn(
+        "write",
+        json!({"path":"local.txt","content":"after"}),
+    ));
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        support::test_runtime(Arc::new(tools)),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+    engine
+        .admit_user_prompt(session, "write".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    engine
+        .revert_session(session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+}
+
 async fn write_revert_redo_and_prompt_commit() {
     let dir = support::TestDir::new("revert-write");
     let canon = dir.path().canonicalize().unwrap();
