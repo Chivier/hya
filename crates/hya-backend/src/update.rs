@@ -2093,17 +2093,51 @@ impl Drop for TempFilesCleanup {
     }
 }
 
+fn preflight_writable_dir(dir: &Path, purpose: &str) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    ensure!(
+        dir.is_dir(),
+        "{} is not a directory ({purpose})",
+        dir.display()
+    );
+    let probe = dir.join(format!(".hya-write-probe.{}", std::process::id()));
+    let _ = fs::remove_file(&probe);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let f = opts
+        .open(&probe)
+        .with_context(|| format!("directory {} is not writable for {purpose}", dir.display()))?;
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
 /// Validates that activating `release_dir` into `prefix` has no obvious filesystem destination
-/// conflicts (e.g. a directory occupying a `bin/*` or shipped `bundles/hya-*.hyabundle` path).
+/// conflicts (e.g. a directory occupying a `bin/*` or shipped `bundles/hya-*.hyabundle` path,
+/// or a non-writable `lib/hya` / `bin` / `bundles` directory).
 fn validate_activation_targets(prefix: &Path, release_dir: &Path) -> Result<()> {
+    preflight_writable_dir(
+        &prefix.join("lib/hya"),
+        "release links and rollback snapshot",
+    )?;
+
     let release_bin = release_dir.join("bin");
     let prefix_bin = prefix.join("bin");
+    let mut has_bins = false;
     if release_bin.is_dir() {
         for ent in fs::read_dir(&release_bin)
             .with_context(|| format!("read release bin {}", release_bin.display()))?
         {
             let ent = ent?;
             if !ent.file_type()?.is_dir() {
+                has_bins = true;
                 let name = ent.file_name();
                 let dst = prefix_bin.join(&name);
                 if let Ok(meta) = fs::symlink_metadata(&dst)
@@ -2119,9 +2153,24 @@ fn validate_activation_targets(prefix: &Path, release_dir: &Path) -> Result<()> 
             }
         }
     }
+    if has_bins {
+        preflight_writable_dir(&prefix_bin, "release entry points")?;
+    }
     let rel_bundles = release_dir.join("bundles");
     let live_bundles = prefix.join("bundles");
-    if rel_bundles.is_dir()
+    let mut has_shipped_sources = false;
+    if rel_bundles.is_dir() {
+        for ent in fs::read_dir(&rel_bundles)
+            .with_context(|| format!("read release bundles {}", rel_bundles.display()))?
+        {
+            let ent = ent?;
+            if is_shipped_bundle_name(&ent.file_name()) && !ent.file_type()?.is_dir() {
+                has_shipped_sources = true;
+                break;
+            }
+        }
+    }
+    if has_shipped_sources
         && let Ok(meta) = fs::symlink_metadata(&live_bundles)
         && !meta.file_type().is_dir()
     {
@@ -2130,6 +2179,7 @@ fn validate_activation_targets(prefix: &Path, release_dir: &Path) -> Result<()> 
             live_bundles.display()
         );
     }
+    let mut has_existing_shipped = false;
     if live_bundles.is_dir() {
         for ent in fs::read_dir(&live_bundles)
             .with_context(|| format!("read live bundles {}", live_bundles.display()))?
@@ -2142,8 +2192,12 @@ fn validate_activation_targets(prefix: &Path, release_dir: &Path) -> Result<()> 
                     "cannot replace shipped bundle directory {}",
                     ent.path().display()
                 );
+                has_existing_shipped = true;
             }
         }
+    }
+    if has_shipped_sources || has_existing_shipped {
+        preflight_writable_dir(&live_bundles, "shipped bundles")?;
     }
     Ok(())
 }
@@ -2494,10 +2548,16 @@ async fn run_rollback(
         };
         if let Some(reg) = admin::existing_registry().await? {
             let fresh_rb = reg.rollback_update_plan(&inv).await?;
-            // Keep the saved rollback file generation-aligned for a future retry.
-            if let Ok(bytes) = serde_json::to_vec_pretty(&fresh_rb) {
-                let _ = write_private_bytes_atomic(&saved_path, &bytes);
-            }
+            // Keep the saved rollback file generation-aligned for a future retry; propagate any
+            // persistence failure instead of silently leaving a stale generation on disk.
+            let bytes = serde_json::to_vec_pretty(&fresh_rb)
+                .context("serialize refreshed registry rollback snapshot")?;
+            write_private_bytes_atomic(&saved_path, &bytes).with_context(|| {
+                format!(
+                    "persist refreshed registry rollback snapshot {}",
+                    saved_path.display()
+                )
+            })?;
         }
         Ok(())
     };
@@ -2553,7 +2613,53 @@ async fn run_rollback(
         false,
         None,
     );
-    if let Err(err) = activate_release_at(&prep.prefix, &prev_target, &prev_dir) {
+    let saved_rb_bak = prep
+        .prefix
+        .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
+    let mut saved_rb_had_prior = false;
+    let mut saved_rb_replaced = false;
+    let activate_res = (|| -> Result<()> {
+        if let Some(ref inv) = inverse_registry_rb {
+            let bytes = serde_json::to_vec_pretty(inv)
+                .context("serialize inverse registry rollback snapshot")?;
+            if let Ok(meta) = fs::symlink_metadata(&saved_rb_path) {
+                if meta.file_type().is_dir() {
+                    bail!(
+                        "persist inverse registry rollback snapshot {}: Is a directory",
+                        saved_rb_path.display()
+                    );
+                }
+                if meta.file_type().is_file() {
+                    let _ = fs::remove_file(&saved_rb_bak);
+                    if fs::hard_link(&saved_rb_path, &saved_rb_bak).is_err() {
+                        fs::copy(&saved_rb_path, &saved_rb_bak).with_context(|| {
+                            format!(
+                                "backup prior rollback snapshot {} -> {}",
+                                saved_rb_path.display(),
+                                saved_rb_bak.display()
+                            )
+                        })?;
+                    }
+                    saved_rb_had_prior = true;
+                }
+            }
+            write_private_bytes_atomic(&saved_rb_path, &bytes)?;
+            saved_rb_replaced = true;
+        }
+        activate_release_at(&prep.prefix, &prev_target, &prev_dir)?;
+        Ok(())
+    })();
+    if let Err(err) = activate_res {
+        if saved_rb_replaced {
+            if saved_rb_had_prior {
+                if fs::rename(&saved_rb_bak, &saved_rb_path).is_err() {
+                    let _ = fs::copy(&saved_rb_bak, &saved_rb_path);
+                }
+            } else {
+                let _ = fs::remove_file(&saved_rb_path);
+            }
+        }
+        let _ = fs::remove_file(&saved_rb_bak);
         let mut comp_errs = Vec::new();
         if let Err(e) = compensate_registry(inverse_registry_rb, saved_rb_path.clone()).await {
             comp_errs.push(format!("compensate bundle registry: {e:#}"));
@@ -2577,7 +2683,10 @@ async fn run_rollback(
         }
         return Err(err.context(comp_errs.join("; ")));
     }
-    let _ = fs::remove_file(&saved_rb_path);
+    let _ = fs::remove_file(&saved_rb_bak);
+    if inverse_registry_rb.is_none() {
+        let _ = fs::remove_file(&saved_rb_path);
+    }
     progress.emit(
         "complete",
         100,
@@ -2589,6 +2698,60 @@ async fn run_rollback(
         println!("Rolled back to hya {prev_version}");
     }
     Ok(())
+}
+
+/// If a failed follow-up upgrade committed a registry plan (`plan_path` -> `rb_path`) and then
+/// compensated it via `update-preflight --rollback <rb_path>`, and `saved_rb` holds the prior
+/// upgrade's rollback snapshot whose `committed_generation` matched `plan.expected_generation`
+/// AND the live registry is now at `new_rb.committed_generation + 1`, rebase `saved_rb`'s
+/// `committed_generation` to `new_rb.committed_generation + 1` while preserving strict CAS.
+async fn rebase_prior_rollback_after_compensation(
+    saved_rb: &Path,
+    plan_path: &Path,
+    rb_path: &Path,
+) -> Result<()> {
+    if !saved_rb.is_file() {
+        return Ok(());
+    }
+    let Ok(plan_bytes) = fs::read(plan_path) else {
+        return Ok(());
+    };
+    let Ok(plan) = serde_json::from_slice::<UpdatePreflightPlan>(&plan_bytes) else {
+        return Ok(());
+    };
+    let Ok(new_rb_bytes) = fs::read(rb_path) else {
+        return Ok(());
+    };
+    let Ok(new_rb) = serde_json::from_slice::<UpdateRegistryRollback>(&new_rb_bytes) else {
+        return Ok(());
+    };
+    let prior_bytes = fs::read(saved_rb)
+        .with_context(|| format!("read prior rollback snapshot {}", saved_rb.display()))?;
+    let Ok(mut prior_rb) = serde_json::from_slice::<UpdateRegistryRollback>(&prior_bytes) else {
+        return Ok(());
+    };
+    let expected_post_gen = new_rb.committed_generation.saturating_add(1);
+    if prior_rb.committed_generation != plan.expected_generation
+        || new_rb.committed_generation != plan.expected_generation.saturating_add(1)
+    {
+        return Ok(());
+    }
+    let Some(reg) = admin::existing_registry().await? else {
+        return Ok(());
+    };
+    let snap = reg.snapshot().await?;
+    if snap.generation != expected_post_gen {
+        return Ok(());
+    }
+    prior_rb.committed_generation = expected_post_gen;
+    let updated = serde_json::to_vec_pretty(&prior_rb)
+        .context("serialize rebased prior registry rollback snapshot")?;
+    write_private_bytes_atomic(saved_rb, &updated).with_context(|| {
+        format!(
+            "persist rebased prior registry rollback snapshot {}",
+            saved_rb.display()
+        )
+    })
 }
 
 async fn run_upgrade(
@@ -2807,7 +2970,16 @@ async fn run_upgrade(
                     .args(["update-preflight", "--rollback"])
                     .arg(&rb_path);
                 match rb_cmd.status().await {
-                    Ok(st) if st.success() => {}
+                    Ok(st) if st.success() => {
+                        let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
+                        if let Err(e) = rebase_prior_rollback_after_compensation(
+                            &saved_rb, &plan_path, &rb_path,
+                        )
+                        .await
+                        {
+                            rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
+                        }
+                    }
                     Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
                     Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
                 }
@@ -2910,7 +3082,16 @@ async fn run_upgrade(
                     .args(["update-preflight", "--rollback"])
                     .arg(&rb_path);
                 match rb_cmd.status().await {
-                    Ok(st) if st.success() => {}
+                    Ok(st) if st.success() => {
+                        let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
+                        if let Err(e) = rebase_prior_rollback_after_compensation(
+                            &saved_rb, &plan_path, &rb_path,
+                        )
+                        .await
+                        {
+                            rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
+                        }
+                    }
                     Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
                     Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
                 }

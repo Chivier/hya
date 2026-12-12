@@ -625,17 +625,21 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   mkdir -p "$pub_bak/bin" "$pub_bak/bundles"
   staged_bundles_dir="$prefix/bundles/.hya-bundle-stage.$$"
   rm -rf "$staged_bundles_dir"
+  links_modified=0
+  bundles_modified=0
 
   restore_immutable_pub() {
-    if [ "$has_old_current" -eq 1 ]; then
-      atomic_symlink_swap "$prefix/lib/hya/current" "$old_current" 2>/dev/null || true
-    else
-      rm -f "$prefix/lib/hya/current" 2>/dev/null || true
-    fi
-    if [ "$has_old_previous" -eq 1 ]; then
-      atomic_symlink_swap "$prefix/lib/hya/previous" "$old_previous" 2>/dev/null || true
-    else
-      rm -f "$prefix/lib/hya/previous" 2>/dev/null || true
+    if [ "$links_modified" -eq 1 ]; then
+      if [ "$has_old_current" -eq 1 ]; then
+        atomic_symlink_swap "$prefix/lib/hya/current" "$old_current" 2>/dev/null || true
+      else
+        rm -f "$prefix/lib/hya/current" 2>/dev/null || true
+      fi
+      if [ "$has_old_previous" -eq 1 ]; then
+        atomic_symlink_swap "$prefix/lib/hya/previous" "$old_previous" 2>/dev/null || true
+      else
+        rm -f "$prefix/lib/hya/previous" 2>/dev/null || true
+      fi
     fi
     for b_meta in "$pub_bak/bin"/*.state; do
       [ -e "$b_meta" ] || continue
@@ -652,7 +656,7 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
           ;;
       esac
     done
-    if [ -d "$prefix/bundles" ]; then
+    if [ "$bundles_modified" -eq 1 ] && [ -d "$prefix/bundles" ]; then
       for cur_b in "$prefix"/bundles/hya-*.hyabundle; do
         [ -e "$cur_b" ] || continue
         rm -f "$cur_b" 2>/dev/null || true
@@ -704,6 +708,7 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   fi
 
   if [ "$pub_ok" -eq 1 ]; then
+    links_modified=1
     if [ "$has_old_current" -eq 1 ] && [ "$old_current" != "releases/$release_id" ]; then
       atomic_symlink_swap "$prefix/lib/hya/previous" "$old_current" || pub_ok=0
     fi
@@ -714,6 +719,7 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
 
   if [ "$pub_ok" -eq 1 ]; then
     if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
+      bundles_modified=1
       for old_b in "$prefix"/bundles/hya-*.hyabundle; do
         [ -e "$old_b" ] || continue
         rm -f "$old_b" || { pub_ok=0; break; }
@@ -725,6 +731,7 @@ if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
         done
       fi
     elif [ -d "$prefix/bundles" ]; then
+      bundles_modified=1
       for old_b in "$prefix"/bundles/hya-*.hyabundle; do
         [ -e "$old_b" ] || continue
         rm -f "$old_b" || { pub_ok=0; break; }

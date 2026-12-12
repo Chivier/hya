@@ -367,9 +367,14 @@ async function runUpdate({ store, client }: CommandContext, { args }: CommandInv
   if (parsed.action === "check") {
     const progressSeq = store.state.updateProgressSeq
     const res = await client.checkUpdate({ ...(parsed.version ? { version: parsed.version } : {}), ...(parsed.bundlesMode ? { bundlesMode: parsed.bundlesMode } : {}) })
-    if (!res.inProgress && store.state.updateProgress && store.state.updateProgressSeq === progressSeq) {
-      store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
-      store.set("updateProgress", undefined)
+    if (store.state.updateProgressSeq === progressSeq) {
+      if (!res.inProgress && store.state.updateProgress) {
+        store.set("updateProgressSeq", progressSeq + 1)
+        store.set("updateProgress", undefined)
+      } else if (res.inProgress && !store.state.updateProgress) {
+        store.set("updateProgressSeq", progressSeq + 1)
+        store.set("updateProgress", { phase: "in_progress", ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: "update in progress" })
+      }
     }
     const cur = res.currentVersion || store.state.serverVersion || "unknown"
     const tgt = res.targetVersion || cur
@@ -390,6 +395,7 @@ async function runUpdate({ store, client }: CommandContext, { args }: CommandInv
     const res = await client.applyUpdate({ ...(parsed.version ? { version: parsed.version } : {}), ...(parsed.bundlesMode ? { bundlesMode: parsed.bundlesMode } : {}), ...(parsed.force ? { force: true } : {}) })
     if (res.started) {
       if (store.state.updateProgressSeq === progressSeq) {
+        store.set("updateProgressSeq", progressSeq + 1)
         store.set("updateProgress", { phase: "starting", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting update" })
         store.set("status", res.message || `Update started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
       }
@@ -402,6 +408,7 @@ async function runUpdate({ store, client }: CommandContext, { args }: CommandInv
   const res = await client.rollbackUpdate({ ...(parsed.force ? { force: true } : {}) })
   if (res.started) {
     if (store.state.updateProgressSeq === progressSeq) {
+      store.set("updateProgressSeq", progressSeq + 1)
       store.set("updateProgress", { phase: "rolling_back", percent: 0, ...(res.targetVersion ? { version: res.targetVersion } : {}), detail: res.message || "starting rollback" })
       store.set("status", res.message || `Rollback started${res.targetVersion ? ` → hya ${res.targetVersion}` : ""} · watching progress…`)
     }

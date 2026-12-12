@@ -588,4 +588,18 @@ fi
 [[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_before" ]] || fail 'failed installer changed current symlink'
 [[ ! -L "$conflict_prefix/lib/hya/previous" ]] || fail 'failed installer unexpectedly created previous symlink'
 
+# 10. Standalone installer must not delete live shipped bundles if backing them up fails before live swap.
+backup_prefix="$scratch/bundle-backup-fail"
+out="$(HYA_INSTALL_SKIP_PROFILE=1 install_into "$backup_prefix" --version 9.9.8 2>&1)" || fail "initial 9.9.8 non-bare install failed: $out"
+live_bundle="$backup_prefix/bundles/hya-coding-extras.hyabundle"
+[[ "$(cat "$live_bundle")" == '9.9.8' ]] || fail 'expected 9.9.8 shipped bundle before backup-failure test'
+chmod 000 "$live_bundle"
+if out="$(HYA_INSTALL_SKIP_PROFILE=1 install_into "$backup_prefix" --version 9.9.9 2>&1)"; then
+  chmod 644 "$live_bundle"
+  fail 'installer succeeded despite unreadable live shipped bundle during backup'
+fi
+chmod 644 "$live_bundle"
+[[ "$("$backup_prefix/bin/hya" --version)" == 'hya 9.9.8' ]] || fail "backup failure changed active binary: $out"
+[[ -f "$live_bundle" && "$(cat "$live_bundle")" == '9.9.8' ]] || fail 'backup failure deleted or corrupted live shipped bundle'
+
 printf 'hya installer contract: ok\n'

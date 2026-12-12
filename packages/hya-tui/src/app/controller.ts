@@ -536,25 +536,30 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (overlay) overlayDirty = true
     if (!flushTimer) flushTimer = setTimeout(flushNow, 40)
   }
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined
+  const clearReconcileTimer = () => { if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = undefined } }
   const applyUpdateProgress = (p: NonNullable<StreamEvent["updateProgress"]>) => {
+    clearReconcileTimer()
     store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
     store.set("updateProgress", p.done ? undefined : p)
     status(formatUpdateProgress(p))
   }
   const reconcileUpdateProgress = async () => {
-    if (!store.state.updateProgress || store.state.updateProgress.done) return
+    clearReconcileTimer()
+    if (closing || !store.state.updateProgress || store.state.updateProgress.done) return
     const seq = store.state.updateProgressSeq
     try {
       const res = await client.checkUpdate({})
-      if (store.state.updateProgressSeq !== seq) return
+      if (closing || store.state.updateProgressSeq !== seq) return
       if (!res.inProgress) {
         store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
         store.set("updateProgress", undefined)
       }
     } catch {
-      if (store.state.updateProgressSeq === seq) {
-        store.set("updateProgressSeq", store.state.updateProgressSeq + 1)
-        store.set("updateProgress", undefined)
+      // Distinguish transient check failure (e.g. 503/offline) from confirmed idle: keep
+      // the live progress state intact and retry reconciliation once connectivity recovers.
+      if (!closing && store.state.updateProgressSeq === seq && store.state.updateProgress && !store.state.updateProgress.done) {
+        reconcileTimer = setTimeout(() => { reconcileTimer = undefined; void reconcileUpdateProgress() }, 2_000)
       }
     }
   }
@@ -649,7 +654,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`

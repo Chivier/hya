@@ -601,4 +601,94 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     await app.waitFor(() => app!.store.state.updateProgress === undefined, "stale updateProgress cleared on reconnect")
     await app.waitForGone("Updating hya (0.65.0)")
   })
+
+  test("transient 503 reconnect check preserves live progress, /update check restores inProgress, and delayed idle check cannot erase a new rollback", async () => {
+    let inProgress = true
+    let mode: "ok" | "error" | "delay" = "ok"
+    let checkHit = false
+    let releaseDelay!: () => void
+    const delayGate = new Promise<void>((r) => (releaseDelay = r))
+
+    app = await renderApp({
+      preset: "statusline",
+      seed: {
+        version: "0.64.0",
+        generation: "1",
+        instanceId: "inst-1",
+        sessions: [{
+          id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work",
+          kind: "SESSION_KIND_PROJECT", runtimeGeneration: "1", latestGeneration: "1",
+        }],
+        onRequest: async (method, path) => {
+          if (method === "GET" && path.startsWith("/v2/system/update/check")) {
+            if (mode === "error") {
+              checkHit = true
+              return new Response("offline", { status: 503 })
+            }
+            if (mode === "delay") {
+              checkHit = true
+              await delayGate
+              return jsonResponse({ currentVersion: "0.64.0", targetVersion: "0.65.0", inProgress: false })
+            }
+            return jsonResponse({
+              currentVersion: "0.64.0",
+              targetVersion: "0.65.0",
+              updateAvailable: true,
+              onlineHandoff: true,
+              bundlesUpdateNeeded: false,
+              bundlesToUpdate: [],
+              rollbackAvailable: true,
+              inProgress,
+            })
+          }
+          return undefined
+        },
+      },
+      startup: { continue: false, session: "hysec_1" },
+    })
+
+    // 1. Round 2 Finding #6: transient 503 on reconnect check does NOT drop live progress.
+    await app.submit("/update apply --version 0.65.0")
+    app.backend.emitGlobal({
+      updateProgress: { phase: "downloading", percent: 55, version: "0.65.0", detail: "hya-0.65.0.tar.xz" },
+    })
+    await app.waitForText("Updating hya (0.65.0) · downloading 55% · hya-0.65.0.tar.xz")
+
+    mode = "error"
+    checkHit = false
+    app.backend.closeAllStreams()
+    await app.waitFor(() => checkHit, "reconnect check hit 503")
+    await Bun.sleep(40)
+    expect(app.store.state.updateProgress?.phase).toBe("downloading")
+    expect(app.store.state.updateProgress?.percent).toBe(55)
+
+    // And if updateProgress was absent, `/update check` with inProgress:true restores a live banner.
+    app.store.set("updateProgress", undefined)
+    mode = "ok"
+    inProgress = true
+    await app.submit("/update check")
+    await app.waitForText("Update in progress (0.64.0 → 0.65.0)")
+    expect(app.store.state.updateProgress?.phase).toBe("in_progress")
+
+    // 2. Round 2 Finding #5: a delayed reconnect check returning inProgress:false must NOT
+    // erase a newly acknowledged `/update rollback` (because rollback bumped updateProgressSeq).
+    app.backend.emitGlobal({ updateProgress: { phase: "downloading", percent: 70, version: "0.65.0" } })
+    await app.waitFor(() => app!.store.state.updateProgress?.percent === 70, "70% frame applied")
+
+    mode = "delay"
+    checkHit = false
+    inProgress = false
+    app.backend.closeAllStreams()
+    app.backend.emitGlobal({ updateProgress: { phase: "done", percent: 100, done: true } })
+    await app.waitFor(() => checkHit, "delayed reconnect check started")
+
+    const seqBefore = app.store.state.updateProgressSeq
+    await app.submit("/update rollback")
+    await app.waitFor(() => app!.store.state.updateProgress?.phase === "rolling_back", "rollback started")
+    expect(app.store.state.updateProgressSeq).toBeGreaterThan(seqBefore)
+
+    releaseDelay()
+    await Bun.sleep(50)
+    expect(app.store.state.updateProgress?.phase).toBe("rolling_back")
+  })
 })
