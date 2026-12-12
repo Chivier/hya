@@ -49,6 +49,8 @@ impl FileIdentity {
 }
 
 pub(crate) struct FileChanges {
+    #[cfg(test)]
+    pub(crate) path_updates: AtomicU64,
     generation: Arc<AtomicU64>,
     notify: Arc<tokio::sync::Notify>,
     unreliable: Arc<AtomicBool>,
@@ -121,6 +123,8 @@ impl FileChanges {
             .flatten();
         let polling = AtomicBool::new(native.is_none());
         Self {
+            #[cfg(test)]
+            path_updates: AtomicU64::new(0),
             generation,
             notify,
             unreliable,
@@ -151,6 +155,8 @@ impl FileChanges {
     }
 
     pub(crate) fn set_paths(&self, paths: impl IntoIterator<Item = (PathBuf, WatchPath)>) {
+        #[cfg(test)]
+        self.path_updates.fetch_add(1, Ordering::Relaxed);
         let Ok(cwd) = std::env::current_dir() else {
             self.unreliable.store(true, Ordering::Release);
             return;

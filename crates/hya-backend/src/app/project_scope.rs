@@ -233,6 +233,13 @@ impl RuntimePermissions {
 }
 
 impl ProjectScopeRefresh {
+    #[cfg(test)]
+    pub(crate) fn path_updates(&self) -> u64 {
+        self.changes
+            .path_updates
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn new(installed: Arc<InstalledBundleRefresh>) -> Self {
         Self {
@@ -1103,25 +1110,21 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
                 (root.join(".hya/config.local.toml"), WatchPath::File),
             ]);
         }
-        let (live, key) = (runtime.scope_keys(), scope.key());
-        let mut watched = lock_unpoison(&self.watched_scopes);
-        let (was_empty, before) = (watched.is_empty(), watched.len());
-        watched.retain(|k, _| live.contains(k) || *k == key);
-        let mut changed = was_empty || watched.len() != before;
-        let existing = watched.entry(key).or_insert_with(|| {
-            changed = true;
-            Vec::new()
-        });
-        let before_p = existing.len();
-        existing.retain(|(p, _)| trusted.iter().any(|r| p.starts_with(r)));
-        changed |= existing.len() != before_p;
-        for p in paths {
-            if !existing.contains(&p) {
-                existing.push(p);
-                changed = true;
+        let mut desired = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !desired.contains(&path) {
+                desired.push(path);
             }
         }
+        let (live, key) = (runtime.scope_keys(), scope.key());
+        let mut watched = lock_unpoison(&self.watched_scopes);
+        let before = watched.len();
+        watched.retain(|k, _| live.contains(k) || *k == key);
+        let changed = watched.get(&key) != Some(&desired);
         if changed {
+            watched.insert(key, desired);
+        }
+        if changed || watched.len() != before {
             self.changes.set_paths(
                 self.global_paths()
                     .into_iter()
