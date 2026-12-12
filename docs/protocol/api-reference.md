@@ -504,6 +504,9 @@ process disposal/upgrade, and the one-round-trip bootstrap snapshot.
 | `GetBootstrap` | `GET /v2/bootstrap` | `hya.v2.Process.GetBootstrap` | `GetBootstrapRequest` | `Bootstrap` |
 | `HydrateTui` | `POST /v2/tui-hydrate` | `hya.v2.Process.HydrateTui` | `HydrateTuiRequest` | `HydrateTuiResponse` |
 | `ReloadServer` | `POST /v2/server:reload` | `hya.v2.Process.ReloadServer` | `ReloadServerRequest` | `ReloadServerResponse` |
+| `CheckUpdate` | `GET /v2/system/update/check` | `hya.v2.Process.CheckUpdate` | `CheckUpdateRequest` | `CheckUpdateResponse` |
+| `ApplyUpdate` | `POST /v2/system/update:apply` | `hya.v2.Process.ApplyUpdate` | `ApplyUpdateRequest` | `ApplyUpdateResponse` |
+| `RollbackUpdate` | `POST /v2/system/update:rollback` | `hya.v2.Process.RollbackUpdate` | `RollbackUpdateRequest` | `RollbackUpdateResponse` |
 
 ### `Process.GetHealth`
 
@@ -546,6 +549,26 @@ Trigger an online server hot-reload: Tier 1 (`binary = false`) reloads
 config, providers, MCP declarations, and bundle runtime generations in
 process; Tier 2 (`binary = true`) hands off listeners to an updated
 `hya` binary on disk while draining active sessions without interruption.
+
+
+### `Process.CheckUpdate`
+
+Check whether a newer prebuilt `hya` release is available, whether
+coordinated bundle updates are needed, and whether zero-downtime Tier 2
+handoff is supported.
+
+
+### `Process.ApplyUpdate`
+
+Start a detached in-app `hya update` upgrade against the running
+installation. Structured progress is streamed over `StreamGlobalEvents`
+via `UpdateProgress` frames.
+
+
+### `Process.RollbackUpdate`
+
+Roll back the active release symlink to `previous` and perform a reverse
+Tier 2 handoff on running daemons.
 
 
 ## Service `Project`
@@ -1775,6 +1798,7 @@ One curated projected event or live-only notification.
 | `session_cost_changed` (31) | `oneof `payload`: SessionCostChanged` | A descendant recorded usage. On scoped streams with include_descendants, this live-only notice (seq 0) names the watched ancestor. Re-read its SessionInfo for the current descendant-inclusive cost. |
 | `server_generation_available` (32) | `oneof `payload`: ServerGenerationAvailable` | A newer Tier 2 server binary generation (or TUI build) is live while the current server process is draining active sessions. Live-only and process-wide (`seq` 0, empty `session`). Active streams stay open. |
 | `session_generation_changed` (33) | `oneof `payload`: SessionGenerationChanged` | A session's runtime generation or pending-reload state changed. Live-only (`seq` 0, `session` names the root session). |
+| `update_progress` (34) | `oneof `payload`: UpdateProgress` | Live progress update emitted while an in-app `ApplyUpdate` or `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`). |
 
 ### `JobUpdated`
 
@@ -1819,6 +1843,20 @@ A newer Tier 2 server binary generation (or TUI build) is live.
 | `drain_url` (4) | `string` | Private loopback URL of this draining process for pinned-session controls (`CancelTurn`, `RespondInteraction`, `GetSession`, `ListMessages`, session stream). |
 | `tui_build_id` (5) | `string` | Fingerprint of the installed TUI + SDK assets on disk next to the new server. |
 | `current_process_draining` (6) | `bool` | True when the process emitting this frame is draining and no longer accepts new sessions. |
+| `tui_web_build_id` (7) | `string` | Fingerprint of the installed `hya-tui-web` static assets on disk next to the new server. |
+
+### `UpdateProgress`
+
+Live progress notification for an in-flight system update or rollback.
+
+| Field | Type | Description |
+|---|---|---|
+| `phase` (1) | `string` | Machine phase identifier (`checking`, `downloading`, `verifying`, `staging`, `preflight`, `freezing`, `handoff`, `activating`, `rolling_back`, `done`, `failed`). |
+| `percent` (2) | `uint32` | Completion percentage (`0..=100`). |
+| `version` (3) | `string` | Target release version being applied or rolled back to, when known. |
+| `detail` (4) | `string` | Human-readable status detail for the current phase. |
+| `done` (5) | `bool` | True when the update operation has reached a terminal state (success or failure). |
+| `error` (6) | `string` | Non-empty error text when the update failed. |
 
 ### `SessionGenerationChanged`
 
@@ -2683,6 +2721,7 @@ Where this backend runs and which directory it serves.
 | `drain_url` (8) | `string` | Optional private loopback URL for pinned-session RPCs while draining. |
 | `replacement_url` (9) | `string` | URL of the replacement server generation (may equal the main URL on same-port FD handoff). |
 | `tui_build_id` (10) | `string` | Digest/version fingerprint of the installed TUI + SDK assets on disk next to the server. |
+| `tui_web_build_id` (11) | `string` | Digest/version fingerprint of the installed `hya-tui-web` static assets on disk next to the server. |
 
 ### `GetConfigRequest`
 
@@ -2810,6 +2849,66 @@ One-round-trip TUI startup hydration snapshot.
 | `next_url` (5) | `string` | URL of the active server generation for new connections. |
 | `tui_build_id` (6) | `string` | Fingerprint of the installed TUI + SDK assets on disk. |
 | `errors` (7) | `repeated BundleRefreshError` | Non-fatal bundle/component refresh errors; failed bundles kept their previous generation. |
+
+### `CheckUpdateRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `version` (1) | `string` | Optional target release version (for example `0.65.0`); empty checks the latest release. |
+| `bundles_mode` (2) | `string` | Optional bundle upgrade policy (`profile`, `compat`, `all`, or `none`); empty uses `profile`. |
+
+### `CheckUpdateResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `current_version` (1) | `string` | Currently running backend release version. |
+| `target_version` (2) | `string` | Resolved target release version (equals `current_version` when already up to date). |
+| `update_available` (3) | `bool` | True when an update to `target_version` is available. |
+| `online_handoff` (4) | `bool` | True when the update can perform zero-downtime Tier 2 handoff without restarting active sessions. |
+| `handoff_note` (5) | `string` | Human-readable explanation when `online_handoff` is false or constrained. |
+| `bundles_update_needed` (6) | `bool` | True when one or more installed bundles will be upgraded alongside the core release. |
+| `bundles_to_update` (7) | `repeated string` | Identifiers of bundles scheduled for coordinated upgrade. |
+| `release_url` (8) | `string` | Release page or manifest source URL, when available. |
+| `summary` (9) | `string` | Short human-readable summary of the check result. |
+| `rollback_available` (10) | `bool` | True when a `previous` release is present on disk and available for rollback. |
+| `previous_version` (11) | `string` | Release version pointed to by `previous`, when `rollback_available` is true. |
+| `in_progress` (12) | `bool` | True when an update or rollback operation is currently in flight. |
+
+### `ApplyUpdateRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `version` (1) | `string` | Optional target release version (for example `0.65.0`); empty upgrades to latest. |
+| `bundles_mode` (2) | `string` | Bundle upgrade policy: `profile` (default), `compat`, `all`, or `none`. |
+| `force` (3) | `bool` | Reinstall even when the target version matches the running version. |
+
+### `ApplyUpdateResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `started` (1) | `bool` | True when the background update job was started. |
+| `target_version` (2) | `string` | Target version being applied (or `latest` when resolved asynchronously). |
+| `message` (3) | `string` | Human-readable status message. |
+
+### `RollbackUpdateRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `force` (1) | `bool` | Optional force flag to proceed even when warnings are present. |
+
+### `RollbackUpdateResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `started` (1) | `bool` | True when the background rollback job was started. |
+| `target_version` (2) | `string` | Previous release version being restored, when known. |
+| `message` (3) | `string` | Human-readable status message. |
 
 ### `ProjectInfo`
 

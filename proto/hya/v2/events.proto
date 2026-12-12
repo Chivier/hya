@@ -242,6 +242,9 @@ message StreamEvent {
     // A session's runtime generation or pending-reload state changed.
     // Live-only (`seq` 0, `session` names the root session).
     SessionGenerationChanged session_generation_changed = 33;
+    // Live progress update emitted while an in-app `ApplyUpdate` or
+    // `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`).
+    UpdateProgress update_progress = 34;
   }
 }
 
@@ -293,6 +296,26 @@ message ServerGenerationAvailable {
   string tui_build_id = 5;
   // True when the process emitting this frame is draining and no longer accepts new sessions.
   bool current_process_draining = 6;
+  // Fingerprint of the installed `hya-tui-web` static assets on disk next to the new server.
+  string tui_web_build_id = 7;
+}
+
+// Live progress notification for an in-flight system update or rollback.
+message UpdateProgress {
+  // Machine phase identifier (`checking`, `downloading`, `verifying`,
+  // `staging`, `preflight`, `freezing`, `handoff`, `activating`,
+  // `rolling_back`, `done`, `failed`).
+  string phase = 1;
+  // Completion percentage (`0..=100`).
+  uint32 percent = 2;
+  // Target release version being applied or rolled back to, when known.
+  string version = 3;
+  // Human-readable status detail for the current phase.
+  string detail = 4;
+  // True when the update operation has reached a terminal state (success or failure).
+  bool done = 5;
+  // Non-empty error text when the update failed.
+  string error = 6;
 }
 
 // A session's pinned generation or reload-pending state changed.

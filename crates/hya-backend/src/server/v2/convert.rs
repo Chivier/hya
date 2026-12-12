@@ -1035,6 +1035,17 @@ fn sse(
                         }
                         SseAction::Other
                     }
+                    res = s.update_progress.recv(), if s.open[10] => {
+                        match res {
+                            Ok(ev) => {
+                                write_sse_frame(&mut buf, &notice_frame("", P::UpdateProgress(ev)));
+                                count += 1;
+                            }
+                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
+                            Err(RecvError::Closed) => { s.open[10] = false; }
+                        }
+                        SseAction::Other
+                    }
                     res = s.session_gen.recv(), if s.open[8] => {
                         match res {
                             Ok((sid, ev)) => {
@@ -1234,7 +1245,8 @@ struct SubState {
     server_gen: Receiver<pb::ServerGenerationAvailable>,
     session_gen: Receiver<(SessionId, pb::SessionGenerationChanged)>,
     session_handoffs: Receiver<SessionId>,
-    open: [bool; 10],
+    update_progress: Receiver<pb::UpdateProgress>,
+    open: [bool; 11],
     done: bool,
 }
 
@@ -1295,7 +1307,8 @@ impl SubState {
             server_gen: st.server_gen_updates.subscribe(),
             session_gen: st.session_gen_updates.subscribe(),
             session_handoffs: st.session_handoffs.subscribe(),
-            open: [true, true, true, true, true, g, g, true, true, !g],
+            update_progress: st.update_progress.subscribe(),
+            open: [true, true, true, true, true, g, g, true, true, !g, g],
             done: false,
             st,
             scope,
@@ -1360,6 +1373,11 @@ pub(crate) fn frame_stream(
                     Ok(ev) => Some(notice_frame("", P::ServerGenerationAvailable(ev))),
                     Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
                     Err(RecvError::Closed) => { s.open[7] = false; None }
+                },
+                res = s.update_progress.recv(), if s.open[10] => match res {
+                    Ok(ev) => Some(notice_frame("", P::UpdateProgress(ev))),
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[10] = false; None }
                 },
                 res = s.session_gen.recv(), if s.open[8] => match res {
                     Ok((sid, ev)) => {

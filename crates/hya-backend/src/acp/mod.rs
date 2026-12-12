@@ -2648,7 +2648,7 @@ pub(super) async fn run(
         db,
         flags,
         allow_hosts: Vec::new(),
-        exe: std::env::current_exe()?,
+        exe: crate::install_layout::active_bin_hya()?,
     };
     let url = daemon::start(&spec, daemon::START_WAIT)
         .await?

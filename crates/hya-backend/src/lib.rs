@@ -5,6 +5,7 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
+pub mod install_layout;
 pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
@@ -203,6 +204,7 @@ fn build_rt(multi: bool) -> Result<tokio::runtime::Runtime> {
 /// Runs the `hya` command line; the binary's `main` only calls this.
 pub fn cli_main() -> Result<()> {
     daemon::take_ready_fd();
+    install_layout::acquire_startup_leases();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
@@ -616,8 +618,13 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         Some(Command::Doctor(jf)) => {
             std::process::exit(admin::cmd_doctor(db(), &rt_flags(), jf.json).await?)
         }
-        Some(Command::UpdatePreflight { socket, args }) => update::preflight(&socket, &args).await,
-        Some(Command::Update(a)) => update::run(&a, cli.db.as_deref()).await,
+        Some(Command::UpdatePreflight(args)) => {
+            update::preflight(&args, cli.bundles.as_deref()).await
+        }
+        Some(Command::Update(a)) => {
+            update::run(&a, cli.db.as_deref(), cli.bundles.as_deref()).await
+        }
+        Some(Command::DetachedRestart(a)) => update::detached_restart(&a).await,
         Some(Command::Completions { shell }) => {
             let cmd =
                 bundle_cli::build_full_command(cli.bare, cli.bundles.as_deref(), cli.pure).await?;

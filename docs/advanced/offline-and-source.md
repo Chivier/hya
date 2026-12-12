@@ -25,7 +25,7 @@ This creates a self-contained static registry directory containing all prebuilt 
 
 Copy `install.sh` (from `https://hya.ed-aisys.com/install.sh`), your `./bundle-mirror` directory, and the core release assets onto your transfer drive or internal mirror:
 
-1. **Hya release archive + checksums:** Place `hya-<version>-<target>.tar.xz` and `SHA256SUMS` under `<mirror>/releases/download/v<version>/` (matching GitHub's release directory layout). A mirror is verified against its own `SHA256SUMS` only: the Sigstore check of `SHA256SUMS` that `hya update` runs applies to the official GitHub releases.
+1. **Hya release archive + checksums:** Place `hya-<version>-<target>.tar.xz`, `SHA256SUMS`, and (when published) `release-manifest.json` under `<mirror>/releases/download/v<version>/` (matching GitHub's release directory layout). A mirror is verified against its own `SHA256SUMS` only: the Sigstore check of `SHA256SUMS` and `release-manifest.json` that `hya update` runs applies to the official GitHub releases.
 2. **Pinned Bun `1.4.2` and `@opentui/core` `0.5.12`:** Release `.tar.xz` archives keep downloads small by provisioning the TUI's pinned runtimes separately on first install. Supply them in either of two ways:
    - **Official archives (verified against built-in per-target SHA-256 checksums):**
      - Bun `1.4.2` zip from `oven-sh/bun` `bun-v1.4.2` (`bun-linux-x64.zip`, `bun-linux-x64-baseline.zip` for CPUs without AVX2, `bun-linux-aarch64.zip`, or `bun-darwin-aarch64.zip`) via `HYA_BUN_RELEASES_URL`.
@@ -43,7 +43,7 @@ HYA_RELEASES_URL=file:///mnt/hya-media/releases \
     --registry file:///mnt/hya-media/bundle-mirror
 ```
 
-Once `<prefix>/lib/hya/bin/bun` and `@opentui/core` are provisioned in the prefix, future offline `hya update` runs automatically reuse both without needing them re-staged. You can also install or upgrade bundles directly from your mirror at any time:
+Once Bun and `@opentui/core` are provisioned under `<prefix>/lib/hya/runtimes/`, future offline `hya update` runs automatically reuse both across immutable release directories (`<prefix>/lib/hya/releases/<version>-<digest>/`) without needing them re-staged. You can also install or upgrade bundles directly from your mirror at any time:
 
 ```sh
 hya bundle install --profile default --registry file:///mnt/hya-media/bundle-mirror -y
@@ -67,13 +67,15 @@ curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
 
 # Upgrade, pin, or roll back an existing installation to an exact release
 hya update --version v0.60.0
+hya update --rollback
 
-# Reinstall the current version cleanly or pull from a custom mirror
+# Control coordinated bundle upgrades or pull from a custom mirror
+hya update --bundles=compat
 hya update --force
 hya update --registry https://packages.internal.example/hya
 ```
 
-If a daemon restart or native ABI bundle swap fails partway through `hya update`, Hya automatically rolls back both the binary prefix and any staged bundle replacements so your working installation stays intact. If `hya update` is interrupted, run `hya update` again using the installed `bin/hya`. Before fetching the requested release, the retry undoes a partial release swap or keeps a finished one, even if the previous run stopped while replacing `lib/hya`. When the requested release is already installed, the retry still replaces native bundles built for an older ABI.
+Every `hya update` stages into a fresh immutable release directory under `<prefix>/lib/hya/releases/` and verifies daemon handoff **before** flipping the `<prefix>/lib/hya/current` symlink. If a canary daemon handoff or preflight bundle upgrade fails partway through, Hya automatically performs a reverse Tier 2 hot rollback on already-switched daemons and restores `registry.sqlite3` so active sessions and your working installation stay intact. If `hya update` is interrupted before completion, running `hya update` again safely cleans up incomplete `.staging.*` directories while leaving active `current` and `previous` releases untouched.
 
 `hya update` uses `HYA_VERSION` when `--version` is omitted. Pass `--version ''` to select the latest release even when `HYA_VERSION` is set.
 

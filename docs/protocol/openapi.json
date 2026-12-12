@@ -1114,6 +1114,39 @@
         "x-server-streaming": false
       }
     },
+    "/v2/system/update/check": {
+      "get": {
+        "operationId": "Process.CheckUpdate",
+        "summary": "Check whether a newer prebuilt `hya` release is available, whether",
+        "tags": [
+          "Process"
+        ],
+        "x-grpc-method": "hya.v2.Process.CheckUpdate",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/system/update:apply": {
+      "post": {
+        "operationId": "Process.ApplyUpdate",
+        "summary": "Start a detached in-app `hya update` upgrade against the running",
+        "tags": [
+          "Process"
+        ],
+        "x-grpc-method": "hya.v2.Process.ApplyUpdate",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/system/update:rollback": {
+      "post": {
+        "operationId": "Process.RollbackUpdate",
+        "summary": "Roll back the active release symlink to `previous` and perform a reverse",
+        "tags": [
+          "Process"
+        ],
+        "x-grpc-method": "hya.v2.Process.RollbackUpdate",
+        "x-server-streaming": false
+      }
+    },
     "/v2/tools": {
       "get": {
         "operationId": "Catalog.ListTools",
@@ -2818,6 +2851,9 @@
           },
           "session_generation_changed": {
             "$ref": "#/components/schemas/SessionGenerationChanged"
+          },
+          "update_progress": {
+            "$ref": "#/components/schemas/UpdateProgress"
           }
         }
       },
@@ -2885,6 +2921,34 @@
           },
           "current_process_draining": {
             "type": "boolean"
+          },
+          "tui_web_build_id": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateProgress": {
+        "type": "object",
+        "description": "Live progress notification for an in-flight system update or rollback.",
+        "properties": {
+          "phase": {
+            "type": "string"
+          },
+          "percent": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
           }
         }
       },
@@ -4353,6 +4417,9 @@
           },
           "tui_build_id": {
             "type": "string"
+          },
+          "tui_web_build_id": {
+            "type": "string"
           }
         }
       },
@@ -4669,6 +4736,117 @@
             "items": {
               "$ref": "#/components/schemas/BundleRefreshError"
             }
+          }
+        }
+      },
+      "CheckUpdateRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "bundles_mode": {
+            "type": "string"
+          }
+        }
+      },
+      "CheckUpdateResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "current_version": {
+            "type": "string"
+          },
+          "target_version": {
+            "type": "string"
+          },
+          "update_available": {
+            "type": "boolean"
+          },
+          "online_handoff": {
+            "type": "boolean"
+          },
+          "handoff_note": {
+            "type": "string"
+          },
+          "bundles_update_needed": {
+            "type": "boolean"
+          },
+          "bundles_to_update": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "release_url": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "rollback_available": {
+            "type": "boolean"
+          },
+          "previous_version": {
+            "type": "string"
+          },
+          "in_progress": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ApplyUpdateRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "bundles_mode": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ApplyUpdateResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "started": {
+            "type": "boolean"
+          },
+          "target_version": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "RollbackUpdateRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "force": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RollbackUpdateResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "started": {
+            "type": "boolean"
+          },
+          "target_version": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
           }
         }
       },

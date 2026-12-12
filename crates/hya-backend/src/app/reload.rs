@@ -7,8 +7,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use hya_api::v2 as pb;
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
 use crate::daemon::{DaemonSpec, upgrade_with_relay};
+use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TTL_SECS};
 use crate::headless::RunFlags;
 use crate::server::{ApiError as V2Error, AppState, ServerReloadControl};
 
@@ -43,6 +44,7 @@ pub(crate) struct ServerReloader {
     flags: RunFlags,
     relay: RelayFlags,
     gate: Mutex<Applied>,
+    freeze_until: StdMutex<Option<Instant>>,
 }
 
 impl ServerReloader {
@@ -69,6 +71,7 @@ impl ServerReloader {
             flags,
             relay,
             gate: Mutex::new(initial.map(|v| v.applied).unwrap_or_default()),
+            freeze_until: StdMutex::new(None),
         })
     }
 
@@ -154,7 +157,54 @@ impl ServerReloader {
         })
     }
 
+    /// Pause background filesystem-watch reloads for up to `ttl` (default/capped at 60s)
+    /// so `hya update` can commit `registry.sqlite3` without triggering $G_{old}$ to load
+    /// next-generation bundles.
+    pub(crate) fn freeze_updates(&self, ttl: Duration) -> u64 {
+        let secs = if ttl.is_zero() {
+            DEFAULT_UPDATE_FREEZE_TTL_SECS
+        } else {
+            ttl.as_secs().clamp(1, MAX_UPDATE_FREEZE_TTL_SECS)
+        };
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        *self
+            .freeze_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(deadline);
+        secs
+    }
+
+    /// Resume background filesystem-watch reloads immediately.
+    pub(crate) fn thaw_updates(&self) {
+        *self
+            .freeze_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Return `true` when background filesystem-watch reloads are currently paused,
+    /// automatically clearing an expired freeze deadline so a crashed updater self-heals.
+    #[must_use]
+    pub(crate) fn is_update_frozen(&self) -> bool {
+        let mut guard = self
+            .freeze_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match *guard {
+            Some(deadline) if Instant::now() < deadline => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     async fn reconcile_from_fs(&self) -> Result<(), V2Error> {
+        if self.is_update_frozen() {
+            tracing::debug!("background file-watch reload suppressed during UpdateFreeze");
+            return Ok(());
+        }
         self.reload(None, true).await.map(|_| ())
     }
 
@@ -295,6 +345,7 @@ impl ServerReloader {
                 .notify_catalog_updated_with_generation(None, next_gen, bundles_changed);
         }
         let tui_build_id = self.state.refresh_tui_build_id();
+        let _ = self.state.refresh_tui_web_build_id();
 
         Ok(pb::ReloadServerResponse {
             generation: next_gen,
@@ -319,8 +370,8 @@ impl ServerReloader {
                 paths.control_socket.display()
             )));
         }
-        let exe = std::env::current_exe().map_err(|err| {
-            V2Error::internal(format!("resolve current hya executable for upgrade: {err}"))
+        let exe = crate::install_layout::active_bin_hya().map_err(|err| {
+            V2Error::internal(format!("resolve active hya executable for upgrade: {err}"))
         })?;
         let current_url = crate::daemon::read_discovery(&paths.discovery)
             .map(|d| d.url)
@@ -359,5 +410,17 @@ impl ServerReloadControl for ServerReloader {
         binary: bool,
     ) -> Pin<Box<dyn Future<Output = Result<pb::ReloadServerResponse, V2Error>> + Send + '_>> {
         Box::pin(self.execute_reload(directory, binary))
+    }
+
+    fn freeze_updates(&self, ttl: Duration) -> u64 {
+        Self::freeze_updates(self, ttl)
+    }
+
+    fn thaw_updates(&self) {
+        Self::thaw_updates(self);
+    }
+
+    fn is_update_frozen(&self) -> bool {
+        Self::is_update_frozen(self)
     }
 }

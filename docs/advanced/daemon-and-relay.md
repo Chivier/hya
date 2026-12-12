@@ -29,14 +29,17 @@ hya server stop                 # Drain active turns (up to 45s) and stop (--for
 Hya supports two-tier online hot-reload with strict **session generation isolation**:
 
 - **Tier 1 (`hya server reload`, live bundle changes, or `/reload server`)** publishes a new immutable runtime generation (`config.toml`, providers, MCP, hooks, and stateful/stateless `.hyabundle` runtimes including native ABI v3 `cdylib`s) in-process without dropping connections.
-- **Tier 2 (`hya server upgrade [--exe <PATH>]` or `hya update`)** spawns the new `hya` binary, hands off listening sockets (`SCM_RIGHTS`) and SQLite write ownership to the new process, and lets the old process drain in the background until its pinned sessions finish.
-- **Strict generation isolation**:
+- **Tier 2 (`hya server upgrade [--exe <PATH>]`, `hya update`, or `/update apply`)** stages the new release into an immutable directory (`<prefix>/lib/hya/releases/<ver>-<digest>/`), freezes old-generation watchers briefly while committing bundle metadata, negotiates handoff protocol capabilities and SQLite schema migration compatibility (`OnlineAdditive` vs `BreakingRequiresDrain`), hands off listening sockets (`SCM_RIGHTS`) and SQLite write ownership to the new binary, and only then atomically flips `<prefix>/lib/hya/current` and `previous`. If a multi-profile upgrade fails partway, already-switched daemons roll back via a reverse Tier 2 handoff rather than forcing a disruptive restart.
+- **Immutable release isolation & lease-gated GC**:
+  - Each running daemon and frontend holds a shared OS `flock` lease on its own `releases/<id>/.lease` and shared `runtimes/*/.lease`, keeping old binaries, adapters, and `@hya/tui-sdk` assets completely intact while draining.
+  - Once a draining daemon finishes its last pinned session (`DrainComplete`) and exits, the kernel releases its lease automatically and unreferenced releases older than `current` and `previous` are garbage-collected.
+- **Strict generation isolation & full-stack frontend reload**:
   - Currently running sessions stay pinned to their old generation (and old server process during Tier 2 upgrades) — **including any subagents they spawn after the update**.
   - New behavior applies only to:
     1. **Newly created sessions** (`/new`, which connect directly to the new generation with zero proxy hop),
     2. **An existing session after it is interrupted (`Esc` / `/cancel`) and restarted** (its next turn rebinds cleanly, and a draining server silently hands the session stream off to the new binary), or
-    3. **An explicit `/reload` in the TUI** (rebinds the session via `POST /v2/sessions/{session}/reload`, reloads changed TUI extensions in-process, or re-execs the TUI seamlessly if TUI code on disk changed; pass `/reload --force` to cancel an active turn first).
-  - While an update is waiting, the TUI displays a non-intrusive one-line footer banner and reports generation and server instance details in `/status`.
+    3. **An explicit `/reload` in the TUI** (rebinds the session via `POST /v2/sessions/{session}/reload`, reloads changed TUI extensions in-process, or triggers an exit-75 update reload that refreshes `hya-tui-web` static assets via `SIGHUP` without disconnecting active browser tabs and `execv`s the launcher into the new `current/bin/hya` on the same PID and TTY; pass `/reload --force` to cancel an active turn first).
+  - While an in-app `/update apply` or `/update rollback` runs, or when a newer generation is waiting, the TUI displays a non-intrusive one-line footer banner and reports generation, instance, and update progress in `/status`.
 
 ### Custom host/port binding and isolated instances
 
