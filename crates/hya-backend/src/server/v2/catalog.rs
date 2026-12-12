@@ -937,6 +937,7 @@ pub(super) async fn list_tui_extensions(
     Ok(Json(pb::ListTuiExtensionsResponse {
         extensions: tui_extension_rows(&st, &catalog_scope(&st, &req.directory).await?, &known)
             .await?,
+        generation: st.server_generation(),
     }))
 }
 pub(super) async fn list_runtime_schemas(State(st): State<ServerState>) -> Json<Value> {

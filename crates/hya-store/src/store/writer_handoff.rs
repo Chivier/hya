@@ -19,6 +19,9 @@ use crate::store::{
     BundleClaim, BundleStateEntry, GuardedAppend, SavedPermission, SessionStore, StoreError,
 };
 
+/// Return type of [`DelegatedWriteTransport::append_guarded`].
+pub type GuardedAppendResult = Result<(Vec<Envelope>, Vec<BundleClaim>), StoreError>;
+
 /// Remote write transport used only by a draining predecessor server process after
 /// handing SQLite writer ownership to its successor.
 pub trait DelegatedWriteTransport: Send + Sync {
@@ -31,10 +34,7 @@ pub trait DelegatedWriteTransport: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>>;
 
     /// Forward a guarded append batch (fences, expected seqs, claims, events, blobs).
-    fn append_guarded(
-        &self,
-        batch: GuardedAppend,
-    ) -> BoxFuture<'_, Result<(Vec<Envelope>, Vec<BundleClaim>), StoreError>>;
+    fn append_guarded(&self, batch: GuardedAppend) -> BoxFuture<'_, GuardedAppendResult>;
 
     /// Forward a `bundle_state` upsert/CAS mutation.
     fn put_scoped_bundle_state(
@@ -377,7 +377,11 @@ mod tests {
             key: String,
         ) -> BoxFuture<'_, Result<bool, StoreError>> {
             let target = self.target.clone();
-            Box::pin(async move { target.delete_scoped_bundle_state(&bundle, &scope, &key).await })
+            Box::pin(async move {
+                target
+                    .delete_scoped_bundle_state(&bundle, &scope, &key)
+                    .await
+            })
         }
 
         fn acquire_bundle_claim_at(
@@ -523,9 +527,7 @@ mod tests {
 
         // Successor connects via handoff mode (preserving discovery file).
         let new_owner = OwnerRunId::new();
-        let new_store = SessionStore::connect_runtime_handoff(db_str)
-            .await
-            .unwrap();
+        let new_store = SessionStore::connect_runtime_handoff(db_str).await.unwrap();
         new_store.claim_runtime_owner(new_owner).unwrap();
         assert!(paths.discovery.exists());
 
@@ -545,9 +547,21 @@ mod tests {
             .unwrap();
         assert_eq!((recovered.sessions, recovered.messages), (1, 1));
         let pinned_proj = new_store.read_projection(pinned).await.unwrap();
-        assert!(pinned_proj.session.messages.iter().any(|m| m.finish.is_none()));
+        assert!(
+            pinned_proj
+                .session
+                .messages
+                .iter()
+                .any(|m| m.finish.is_none())
+        );
         let abandoned_proj = new_store.read_projection(abandoned).await.unwrap();
-        assert!(abandoned_proj.session.messages.iter().all(|m| m.finish.is_some()));
+        assert!(
+            abandoned_proj
+                .session
+                .messages
+                .iter()
+                .all(|m| m.finish.is_some())
+        );
 
         // Pinned session in old_store writes through DelegatedWriteTransport into new_store.
         let (delegated_seq, _) = old_store

@@ -314,7 +314,9 @@ impl SessionStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         if let Some(transport) = self.handoff.delegated_or_wait().await {
-            return transport.release_bundle_claim_at(claim.clone(), now_ms).await;
+            return transport
+                .release_bundle_claim_at(claim.clone(), now_ms)
+                .await;
         }
         let bytes = claim.bundle.len() + claim.claim_key.len() + claim.owner.len();
         self.mutate(

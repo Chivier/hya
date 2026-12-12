@@ -193,9 +193,46 @@ pub fn database_paths(db: &str) -> std::io::Result<Option<DatabasePaths>> {
         log: with(".server.log"),
         stop: with(".server.stop"),
         relay_identity: with(".relay-identity.json"),
-        control_socket: with(".server.ctl.sock"),
+        control_socket: control_socket_path(&database, with(".server.ctl.sock")),
         database,
     }))
+}
+
+/// Choose a Unix control-socket path guaranteed to fit well below POSIX `SUN_LEN`
+/// (104 bytes on macOS, 108 bytes on Linux), including our temporary `.pid.tmp` suffix.
+fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+
+    const MAX_BASE_BYTES: usize = 84;
+    if beside_db.as_os_str().len() <= MAX_BASE_BYTES {
+        return beside_db;
+    }
+    #[cfg(unix)]
+    let uid = {
+        // SAFETY: geteuid has no side effects and never fails.
+        unsafe { libc::geteuid() }
+    };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+
+    let runtime_root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.as_os_str().len() <= 40)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        hasher.update(database.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        hasher.update(database.to_string_lossy().as_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    runtime_root
+        .join(format!("hya-ctl-{uid}"))
+        .join(format!("{}.sock", &digest[..16]))
 }
 
 fn resolve_database_path(path: &Path, links_left: &mut usize) -> std::io::Result<PathBuf> {

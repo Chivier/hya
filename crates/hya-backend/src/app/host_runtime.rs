@@ -97,6 +97,7 @@ struct InteractionQueues {
     control: Option<Arc<dyn crate::server::PermissionsControl>>,
     catalog_updates: tokio::sync::broadcast::Sender<Value>,
     metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
+    drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
 fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
@@ -377,6 +378,7 @@ impl AppHostRuntime {
             control: st.permissions_control.clone(),
             catalog_updates: st.catalog_updates.clone(),
             metadata_epoch: st.metadata_epoch.clone(),
+            drain_client: Arc::clone(&st.drain_client),
         });
         for mut rx in [
             st.permission_requests.subscribe(),
@@ -791,6 +793,15 @@ impl AppHostRuntime {
             )
             .await
             .map_err(map_core)?;
+        // If this process is a draining Tier 2 predecessor, immediately pin the newly
+        // spawned subagent session so its turns & events stay isolated in this generation.
+        if let Some(dc) = self
+            .interactions
+            .get()
+            .and_then(|q| q.drain_client.lock().ok().and_then(|g| g.clone()))
+        {
+            dc.pin_sessions(vec![child]).await;
+        }
         let lease = engine.try_begin_turn(child).map_err(map_turn)?;
         let turn_id = lease.turn_id();
         if let Some(started) = started {

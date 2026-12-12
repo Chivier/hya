@@ -150,7 +150,8 @@ impl SessionStore {
             if exclude.contains(&session) {
                 continue;
             }
-            let closed = self.close_open_turns(session, FinishCause::Interrupted, INTERRUPTED_REASON);
+            let closed =
+                self.close_open_turns(session, FinishCause::Interrupted, INTERRUPTED_REASON);
             // One unreadable session must not keep the others, or the daemon,
             // from starting; its open turns stay for a later repair.
             let envelopes = match closed.await {

@@ -1024,6 +1024,36 @@ fn sse(
                         }
                         SseAction::Other
                     }
+                    res = s.server_gen.recv(), if s.open[7] => {
+                        match res {
+                            Ok(ev) => {
+                                write_sse_frame(&mut buf, &notice_frame("", P::ServerGenerationAvailable(ev)));
+                                count += 1;
+                            }
+                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
+                            Err(RecvError::Closed) => { s.open[7] = false; }
+                        }
+                        SseAction::Other
+                    }
+                    res = s.session_gen.recv(), if s.open[8] => {
+                        match res {
+                            Ok((sid, ev)) => {
+                                let allowed = match s.scope {
+                                    StreamScope::Global { .. } => true,
+                                    StreamScope::Session { session, descendants } => {
+                                        sid == session || (descendants && is_same_or_descendant(&s.st, sid, session).await)
+                                    }
+                                };
+                                if allowed {
+                                    write_sse_frame(&mut buf, &notice_frame(&sid.to_string(), P::SessionGenerationChanged(ev)));
+                                    count += 1;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
+                            Err(RecvError::Closed) => { s.open[8] = false; }
+                        }
+                        SseAction::Other
+                    }
                     res = s.perms.recv(), if s.open[1] => {
                         if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await {
                             write_sse_frame(&mut buf, &f);
@@ -1173,7 +1203,9 @@ struct SubState {
     catalogs: Receiver<J>,
     projects: Receiver<()>,
     sessions: Receiver<SessionListNotice>,
-    open: [bool; 7],
+    server_gen: Receiver<pb::ServerGenerationAvailable>,
+    session_gen: Receiver<(SessionId, pb::SessionGenerationChanged)>,
+    open: [bool; 9],
     done: bool,
 }
 
@@ -1231,7 +1263,9 @@ impl SubState {
             catalogs: st.catalog_updates.subscribe(),
             projects: st.projects_updates.subscribe(),
             sessions: st.session_list.subscribe(),
-            open: [true, true, true, true, true, g, g],
+            server_gen: st.server_gen_updates.subscribe(),
+            session_gen: st.session_gen_updates.subscribe(),
+            open: [true, true, true, true, true, g, g, true, true],
             done: false,
             st,
             scope,
@@ -1291,6 +1325,24 @@ pub(crate) fn frame_stream(
                     Ok(n) => Some(session_list_frame(n)),
                     Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
                     Err(RecvError::Closed) => { s.open[6] = false; None }
+                },
+                res = s.server_gen.recv(), if s.open[7] => match res {
+                    Ok(ev) => Some(notice_frame("", P::ServerGenerationAvailable(ev))),
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[7] = false; None }
+                },
+                res = s.session_gen.recv(), if s.open[8] => match res {
+                    Ok((sid, ev)) => {
+                        let allowed = match s.scope {
+                            StreamScope::Global { .. } => true,
+                            StreamScope::Session { session, descendants } => {
+                                sid == session || (descendants && is_same_or_descendant(&s.st, sid, session).await)
+                            }
+                        };
+                        allowed.then(|| notice_frame(&sid.to_string(), P::SessionGenerationChanged(ev)))
+                    }
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[8] = false; None }
                 },
                 res = s.perms.recv(), if s.open[1] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await,
                 res = s.quests.recv(), if s.open[2] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await,
@@ -1471,7 +1523,16 @@ fn catalog_frame(v: &J) -> pb::StreamFrame {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    notice_frame("", P::CatalogUpdated(pb::CatalogUpdated { project_id }))
+    let generation = v["properties"]["generation"].as_u64().unwrap_or(0);
+    let bundles_changed = v["properties"]["bundlesChanged"].as_bool().unwrap_or(false);
+    notice_frame(
+        "",
+        P::CatalogUpdated(pb::CatalogUpdated {
+            project_id,
+            generation,
+            bundles_changed,
+        }),
+    )
 }
 fn session_list_frame(n: SessionListNotice) -> pb::StreamFrame {
     match n {

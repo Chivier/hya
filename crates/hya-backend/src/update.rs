@@ -613,6 +613,54 @@ async fn restart(exe: &Path, servers: &[Running]) -> Result<()> {
     Ok(())
 }
 
+async fn upgrade_servers(exe: &Path, servers: &[Running]) -> Result<()> {
+    for s in servers {
+        let mut cmd = Command::new(exe);
+        cmd.env_remove("HYA_PROFILE");
+        cmd.env_remove("HYA_CONFIG");
+        if let Some(c) = &s.launch.config {
+            cmd.arg("--config").arg(std::path::absolute(c)?);
+        }
+        match (s.launch.profile_source, &s.launch.explicit_profile) {
+            (crate::daemon::ProfileLaunchSource::Cli, Some(p)) => {
+                cmd.args(["--profile", p]);
+            }
+            (crate::daemon::ProfileLaunchSource::Env, Some(p)) => {
+                cmd.env("HYA_PROFILE", p);
+            }
+            _ => {}
+        }
+        // Prefer zero-downtime Tier 2 online handoff (`server upgrade`); fall back to
+        // `server restart` when downgrading to an older release binary that predates `server upgrade`.
+        let out = cmd
+            .args(["--db", &s.db, "server", "upgrade"])
+            .output()
+            .await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("unrecognized subcommand") {
+                restart(exe, std::slice::from_ref(s)).await?;
+                continue;
+            }
+            if !out.stdout.is_empty() {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out.stdout);
+            }
+            if !out.stderr.is_empty() {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), &out.stderr);
+            }
+            bail!(
+                "backend could not upgrade the daemon on {} ({})",
+                s.db,
+                out.status
+            );
+        }
+        if !out.stdout.is_empty() {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), &out.stdout);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<()> {
     let (prefix, lock) = prepare_release(args.prefix.as_deref())?;
     let version = args
@@ -688,7 +736,7 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<(
         });
     }
     let exe = act.prefix.join("bin/hya");
-    let rr = restart(&exe, &running).await;
+    let rr = upgrade_servers(&exe, &running).await;
     let reg = finish_ho(sock, child, rr.is_ok()).await;
     let (err, mut fails) = match (rr, reg) {
         (Ok(()), reg) => {

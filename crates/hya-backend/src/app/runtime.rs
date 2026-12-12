@@ -1,6 +1,6 @@
 //! Backend runtime bootstrap: config -> store -> session engine -> optional HTTP router.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -444,13 +444,19 @@ impl RuntimeStoreOpenError {
 }
 
 pub(crate) async fn open_runtime_store(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
-    open_store_inner(db, false).await
+    open_store_inner(db, false, false).await
+}
+
+pub(crate) async fn open_runtime_store_handoff(
+    db: &str,
+) -> Result<SessionStore, RuntimeStoreOpenError> {
+    open_store_inner(db, false, true).await
 }
 
 pub(crate) async fn open_runtime_store_or_memory(
     db: &str,
 ) -> Result<SessionStore, RuntimeStoreOpenError> {
-    let store = open_store_inner(db, true).await?;
+    let store = open_store_inner(db, true, false).await?;
     if let Some((path, reason)) = store.memory_fallback() {
         eprintln!(
             "warning: could not open store at {} ({reason}); running in memory — nothing will be persisted",
@@ -460,14 +466,19 @@ pub(crate) async fn open_runtime_store_or_memory(
     Ok(store)
 }
 
-async fn open_store_inner(db: &str, fallback: bool) -> Result<SessionStore, RuntimeStoreOpenError> {
+async fn open_store_inner(
+    db: &str,
+    fallback: bool,
+    handoff: bool,
+) -> Result<SessionStore, RuntimeStoreOpenError> {
     // This process can run tools: stop those that hya processes which died
     // without cleaning up left behind.
     crate::core_kernel::kernel::tools::tool_owner::sweep_orphans_in_background();
-    let res = match (db, fallback) {
-        ("", _) => SessionStore::connect_memory().await,
-        (_, true) => SessionStore::connect_runtime_or_memory(db).await,
-        (_, false) => SessionStore::connect_runtime(db).await,
+    let res = match (db, fallback, handoff) {
+        ("", _, _) => SessionStore::connect_memory().await,
+        (_, _, true) => SessionStore::connect_runtime_handoff(db).await,
+        (_, true, false) => SessionStore::connect_runtime_or_memory(db).await,
+        (_, false, false) => SessionStore::connect_runtime(db).await,
     };
     res.map_err(|source| RuntimeStoreOpenError {
         context: if db.is_empty() {
@@ -696,6 +707,32 @@ async fn build_session_engine_inner(
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
 ) -> anyhow::Result<BuiltSessionEngine> {
+    build_session_engine_inner_excluding(
+        store,
+        router,
+        agent,
+        mcp,
+        plugins,
+        tool_config,
+        options,
+        preloaded_bundles,
+        &HashSet::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_session_engine_inner_excluding(
+    store: SessionStore,
+    router: ProviderRouter,
+    agent: &AgentSpec,
+    mcp: BTreeMap<String, McpServerConfig>,
+    plugins: Vec<PluginSpec>,
+    tool_config: (PermissionModel, config::EngineSettings),
+    options: EngineBuild,
+    preloaded_bundles: Option<PreloadedRegistry>,
+    exclude_recovery: &HashSet<SessionId>,
+) -> anyhow::Result<BuiltSessionEngine> {
     let (process_model, mut settings) = tool_config;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
     let store = settings
@@ -710,10 +747,17 @@ async fn build_session_engine_inner(
         store: store.clone(),
         owner: Some(owner_run_id),
     };
-    store
-        .recover_interrupted_turns(owner_run_id)
-        .await
-        .context("close turns a stopped process left open")?;
+    if exclude_recovery.is_empty() {
+        store
+            .recover_interrupted_turns(owner_run_id)
+            .await
+            .context("close turns a stopped process left open")?;
+    } else {
+        store
+            .recover_interrupted_turns_excluding(owner_run_id, exclude_recovery)
+            .await
+            .context("close non-pinned turns a stopped process left open")?;
+    }
     startup_trace::mark("interrupted_turns_recovered", None);
     startup_trace::mark("store_recovery", None);
     let (builtins, categories, router) = (
@@ -1045,7 +1089,15 @@ pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static
 }
 
 impl ServerEngine {
-    pub async fn build(store: SessionStore, mut runtime: RuntimeConfig) -> anyhow::Result<Self> {
+    pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
+        Self::build_with_handoff(store, runtime, &HashSet::new()).await
+    }
+
+    pub(crate) async fn build_with_handoff(
+        store: SessionStore,
+        mut runtime: RuntimeConfig,
+        exclude_recovery: &HashSet<SessionId>,
+    ) -> anyhow::Result<Self> {
         let selection = runtime.settings.builtin_bundles().clone();
         let (catalog, preloaded) = match runtime.active_bundles.take() {
             Some(a) => (
@@ -1067,7 +1119,7 @@ impl ServerEngine {
             defer_cached_services: defer_sideplanes(),
             ..Default::default()
         };
-        let built = build_session_engine_inner(
+        let built = build_session_engine_inner_excluding(
             store,
             runtime.router,
             &agent,
@@ -1076,6 +1128,7 @@ impl ServerEngine {
             (runtime.permission, runtime.settings),
             options,
             preloaded,
+            exclude_recovery,
         )
         .await?;
         Ok(Self {
@@ -1124,6 +1177,18 @@ impl ServerEngine {
 impl ServerRuntime {
     pub fn app_state(&self) -> &AppState {
         &self.state
+    }
+
+    pub(crate) fn owner_run_id(&self) -> Option<OwnerRunId> {
+        self.built.runtime_owner
+    }
+
+    pub(crate) fn catalog_refresh(&self) -> Arc<ProjectScopeRefresh> {
+        Arc::clone(&self.built.catalog_refresh)
+    }
+
+    pub(crate) fn provider_manager(&self) -> Arc<ProviderManager> {
+        Arc::clone(&self.provider_manager)
     }
 
     pub fn spawn_provider_catalog_refresh(

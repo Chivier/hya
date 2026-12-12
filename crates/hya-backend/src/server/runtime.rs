@@ -64,7 +64,65 @@ impl Origin {
 
 str_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ShutdownReason { Stop => "stop", Restart => "restart", Signal => "signal" }
+    pub enum ShutdownReason {
+        Stop => "stop",
+        Restart => "restart",
+        Signal => "signal",
+        Upgrade => "upgrade",
+        Handoff => "handoff",
+    }
+}
+
+/// Live-reload hook implemented by `app::reload::ServerReloader`.
+pub trait ServerReloadControl: Send + Sync {
+    /// Execute a Tier 1 in-process reload (or spawn Tier 2 binary upgrade when `binary == true`).
+    fn reload_server(
+        &self,
+        directory: Option<String>,
+        binary: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<hya_api::v2::ReloadServerResponse, V2Error>> + Send + '_>>;
+}
+
+/// Active connection set returned when [`Server::serve_with_handoff`] yields its listener FD
+/// without closing active client connections.
+pub(crate) struct ActiveServerConns {
+    pub(crate) graceful: CancellationToken,
+    pub(crate) conns: TaskTracker,
+}
+
+impl ActiveServerConns {
+    pub(crate) async fn shutdown(self) {
+        cancel_and_join(&self.graceful, &self.conns).await;
+    }
+}
+
+/// Outcome of [`Server::serve_with_handoff`].
+pub(crate) enum ServeOutcome {
+    Stopped,
+    HandedOff {
+        listener: TcpListener,
+        conns: ActiveServerConns,
+    },
+}
+
+/// Compute a lightweight build/version identifier for the installed TUI bundle so
+/// connected TUI clients can detect whether a server upgrade also updated the TUI.
+#[must_use]
+pub(crate) fn compute_tui_build_id() -> String {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(prefix) = exe.parent().and_then(std::path::Path::parent)
+    {
+        for rel in ["lib/hya/tui/package.json", "lib/hya/tui/src/main.ts"] {
+            let p = prefix.join(rel);
+            if let Ok(meta) = std::fs::metadata(&p)
+                && let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                return format!("{}-{}", crate::version::BACKEND_VERSION, dur.as_secs());
+            }
+        }
+    }
+    crate::version::BACKEND_VERSION.to_owned()
 }
 
 // --- Infra ---
@@ -248,12 +306,29 @@ impl Server {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) {
+        let _ = self
+            .serve_with_handoff(listener, shutdown, std::future::pending())
+            .await;
+    }
+
+    /// Serve `listener` until either `shutdown` fires (dropping the listener and draining
+    /// connections) or `handoff_pause` fires (returning the live `TcpListener` and active
+    /// connection tracker so the FD can be handed off via `SCM_RIGHTS` without dropping
+    /// active HTTP/SSE/gRPC/WS connections).
+    pub(crate) async fn serve_with_handoff(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        handoff_pause: impl Future<Output = ()> + Send,
+    ) -> ServeOutcome {
         let (graceful, conns) = (CancellationToken::new(), TaskTracker::new());
         tokio::pin!(shutdown);
-        loop {
+        tokio::pin!(handoff_pause);
+        let handed_off = loop {
             tokio::select! {
                 biased;
-                () = &mut shutdown => break,
+                () = &mut shutdown => break false,
+                () = &mut handoff_pause => break true,
                 res = listener.accept() => match res {
                     Ok((tcp, remote)) => {
                         let _ = tcp.set_nodelay(true);
@@ -270,9 +345,16 @@ impl Server {
                     }
                 },
             }
+        };
+        if handed_off {
+            return ServeOutcome::HandedOff {
+                listener,
+                conns: ActiveServerConns { graceful, conns },
+            };
         }
         drop(listener);
         cancel_and_join(&graceful, &conns).await;
+        ServeOutcome::Stopped
     }
 }
 
@@ -797,6 +879,7 @@ with_lock!(RunRegistry, |r| &r.0.state => {
         st.busy_updates.push(tx);
     }
     pub(crate) fn is_busy(&self, s: SessionId) -> bool |st| { st.runs.contains_key(&s) }
+    pub(crate) fn active_sessions(&self) -> Vec<SessionId> |st| { st.runs.keys().copied().collect() }
     pub(crate) fn admitted_turn(&self, s: SessionId) -> Option<MessageId> |st| { st.runs.get(&s).and_then(|r| r.turn) }
     pub(crate) fn subscribe_completion(&self, s: SessionId, turn: MessageId) -> Option<watch::Receiver<Option<CompletionResult>>> |st| {
         st.completions.get(&s).filter(|e| e.turn == turn).map(|e| e.result.subscribe())
@@ -1174,6 +1257,18 @@ pub struct ServerState {
     pub(crate) hosts: Arc<HostPolicy>,
     pub(crate) ephemeral_grace: EphemeralGrace,
     pub(crate) watchers: SessionWatchers,
+    pub(crate) instance_id: String,
+    pub(crate) server_generation: Arc<AtomicU64>,
+    pub(crate) draining: Arc<AtomicBool>,
+    pub(crate) drain_url: Arc<Mutex<Option<String>>>,
+    pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
+    pub(crate) tui_build_id: Arc<Mutex<String>>,
+    pub(crate) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
+    pub(crate) drain_client: Arc<Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
+    pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
+    pub(crate) session_gen_updates:
+        broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
+    pub(crate) reload_control: Arc<std::sync::OnceLock<Arc<dyn ServerReloadControl>>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -1249,6 +1344,17 @@ impl AppState {
                 hosts: Arc::new(HostPolicy::loopback()),
                 ephemeral_grace: EphemeralGrace::default(),
                 watchers: SessionWatchers::default(),
+                instance_id: uuid::Uuid::now_v7().to_string(),
+                server_generation: Arc::new(AtomicU64::new(1)),
+                draining: Arc::new(AtomicBool::new(false)),
+                drain_url: Arc::new(Mutex::new(None)),
+                replacement_url: Arc::new(Mutex::new(None)),
+                tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
+                draining_peers: Arc::new(crate::daemon_handoff::DrainingPeers::new()),
+                drain_client: Arc::new(Mutex::new(None)),
+                server_gen_updates: broadcast::channel(16).0,
+                session_gen_updates: broadcast::channel(256).0,
+                reload_control: Arc::new(std::sync::OnceLock::new()),
                 engine,
                 agent,
             },
@@ -1301,6 +1407,9 @@ impl AppStateBuilder {
         pub fn with_agent_model_control(c: PersistentAgentModelControl) => agent_model_control = Some(Arc::new(c));
         pub fn with_provider_control(c: Arc<ProviderManager>) => provider_control = Some(c);
         pub(crate) fn with_bundle_control(c: BundleManager) => bundle_control = Some(Arc::new(c));
+        pub(crate) fn with_instance_id(id: String) => instance_id = id;
+        pub(crate) fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
+        pub(crate) fn with_draining_peers(p: Arc<crate::daemon_handoff::DrainingPeers>) => draining_peers = p;
     }
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
         let s = &mut self.state;
@@ -1380,7 +1489,81 @@ impl ServerState {
     }
     pub fn notify_catalog_updated(&self) {
         self.bump_metadata_epoch();
-        publish_catalog_updated(&self.catalog_updates, None);
+        publish_catalog_updated_gen(&self.catalog_updates, None, self.server_generation(), false);
+    }
+    pub(crate) fn notify_catalog_updated_with_generation(
+        &self,
+        project: Option<ProjectId>,
+        generation: u64,
+        bundles_changed: bool,
+    ) {
+        self.bump_metadata_epoch();
+        publish_catalog_updated_gen(&self.catalog_updates, project, generation, bundles_changed);
+    }
+    #[must_use]
+    pub(crate) fn server_generation(&self) -> u64 {
+        self.server_generation.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_server_generation(&self, generation: u64) {
+        self.server_generation.store(generation, Ordering::Release);
+    }
+    #[must_use]
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+    pub(crate) fn mark_draining(
+        &self,
+        drain_url: String,
+        replacement_url: String,
+        client: Arc<crate::daemon_handoff::DrainClient>,
+    ) {
+        *lock(&self.drain_url) = Some(drain_url);
+        *lock(&self.replacement_url) = Some(replacement_url);
+        *lock(&self.drain_client) = Some(client);
+        self.draining.store(true, Ordering::Release);
+    }
+    #[must_use]
+    pub(crate) fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
+        lock(&self.drain_client).clone()
+    }
+    #[must_use]
+    pub(crate) fn drain_url(&self) -> Option<String> {
+        lock(&self.drain_url)
+            .clone()
+            .or_else(|| self.draining_peers.any_drain_url())
+    }
+    #[must_use]
+    pub(crate) fn replacement_url(&self) -> Option<String> {
+        lock(&self.replacement_url).clone()
+    }
+    #[must_use]
+    pub(crate) fn tui_build_id(&self) -> String {
+        lock(&self.tui_build_id).clone()
+    }
+    pub(crate) fn refresh_tui_build_id(&self) -> String {
+        let next = compute_tui_build_id();
+        *lock(&self.tui_build_id) = next.clone();
+        next
+    }
+    pub(crate) fn notify_server_generation_available(
+        &self,
+        ev: hya_api::v2::ServerGenerationAvailable,
+    ) {
+        let _ = self.server_gen_updates.send(ev);
+    }
+    pub(crate) fn notify_session_generation_changed(
+        &self,
+        session: SessionId,
+        ev: hya_api::v2::SessionGenerationChanged,
+    ) {
+        let _ = self.session_gen_updates.send((session, ev));
+    }
+    pub(crate) fn set_reload_control(&self, control: Arc<dyn ServerReloadControl>) {
+        let _ = self.reload_control.set(control);
+    }
+    #[must_use]
+    pub(crate) fn reload_control(&self) -> Option<Arc<dyn ServerReloadControl>> {
+        self.reload_control.get().cloned()
     }
     pub(crate) fn notify_projects_updated(&self) {
         let _ = self.projects_updates.send(());
@@ -1406,6 +1589,9 @@ impl ServerState {
         turn || model || service
     }
     pub(crate) async fn delete_session(&self, session: SessionId) -> Result<bool, ApiError> {
+        if let Some(peer) = self.draining_peers.peer_for_session(session) {
+            let _ = peer.unpin_and_reload_session(session, true).await;
+        }
         self.engine.ensure_session_delete_allowed(session).await?;
         let (mut sessions, mut visited, mut i) = (vec![session], HashSet::from([session]), 0);
         while let Some(&parent) = sessions.get(i) {
@@ -1461,7 +1647,20 @@ pub(crate) fn publish_catalog_updated(
     sender: &broadcast::Sender<Value>,
     project: Option<ProjectId>,
 ) {
-    let props = project.map_or_else(|| json!({}), |p| json!({ "projectId": p.to_string() }));
+    publish_catalog_updated_gen(sender, project, 0, false);
+}
+
+pub(crate) fn publish_catalog_updated_gen(
+    sender: &broadcast::Sender<Value>,
+    project: Option<ProjectId>,
+    generation: u64,
+    bundles_changed: bool,
+) {
+    let mut props = project.map_or_else(|| json!({}), |p| json!({ "projectId": p.to_string() }));
+    if let Some(obj) = props.as_object_mut() {
+        obj.insert("generation".into(), json!(generation));
+        obj.insert("bundlesChanged".into(), json!(bundles_changed));
+    }
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());

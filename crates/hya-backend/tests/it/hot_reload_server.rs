@@ -1,0 +1,652 @@
+//! End-to-end Tier 1 (in-process) and Tier 2 (cross-binary `SCM_RIGHTS` + SQLite
+//! single-writer handoff) hot-reload integration tests against real `hya` daemon processes.
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::common::{Daemons, Scratch, TestResult, assert_success, run_bounded, wait_until};
+
+fn serve(scratch: &Scratch, db: &Path, args: &[&str]) -> Command {
+    let mut cmd = scratch.hya();
+    cmd.arg("server").args(args).arg("--db").arg(db);
+    cmd
+}
+
+fn run(scratch: &Scratch, db: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+    run_bounded(&mut serve(scratch, db, args), Duration::from_secs(60))
+}
+
+fn json_out(out: &Output) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn pid_of(v: &Value) -> Result<i32, Box<dyn std::error::Error>> {
+    Ok(i32::try_from(v["pid"].as_i64().ok_or("missing pid")?)?)
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks process existence.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn authority(url: &str) -> Result<&str, Box<dyn std::error::Error>> {
+    Ok(url
+        .strip_prefix("http://")
+        .ok_or("not http url")?
+        .trim_end_matches('/'))
+}
+
+fn http_json(
+    url: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), Box<dyn std::error::Error>> {
+    let mut s = TcpStream::connect(authority(url)?)?;
+    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let payload = body.map(serde_json::to_vec).transpose()?;
+    let body_bytes = payload.as_deref().unwrap_or(&[]);
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    )?;
+    if !body_bytes.is_empty() {
+        s.write_all(body_bytes)?;
+    }
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, rest) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .ok_or("missing HTTP status")?
+        .parse()?;
+    let val = if rest.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(rest).unwrap_or_else(|_| Value::String(rest.to_owned()))
+    };
+    Ok((status, val))
+}
+
+fn open_sse(url: &str) -> Result<TcpStream, Box<dyn std::error::Error>> {
+    let mut s = TcpStream::connect(authority(url)?)?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    write!(
+        s,
+        "GET /v2/events/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+    )?;
+    let mut head = [0u8; 64];
+    let n = s.read(&mut head)?;
+    assert!(
+        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
+        "SSE did not return 200"
+    );
+    Ok(s)
+}
+
+fn read_sse_until(
+    stream: &mut TcpStream,
+    needle: &str,
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let deadline = Instant::now() + timeout;
+    let mut acc = String::new();
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if acc.contains(needle) {
+                    return Ok(acc);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(format!("timed out waiting for `{needle}` in SSE stream; saw:\n{acc}").into())
+}
+
+fn parse_u64_field(v: &Value, key: &str) -> u64 {
+    v[key]
+        .as_u64()
+        .or_else(|| v[key].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
+}
+
+struct GatedMockLlm {
+    url: String,
+    hit_rx: std::sync::mpsc::Receiver<()>,
+    release: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+}
+
+/// Start a minimal local OpenAI-compatible mock server that blocks the first chat/responses
+/// request on a barrier so tests can trigger a Tier 2 upgrade deterministically mid-turn.
+fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_holder = Arc::new(Mutex::new(Some(release_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = lis.accept() {
+            let hit_tx = hit_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            std::thread::spawn(move || {
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    return;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+
+                // First inference call blocks until test releases the gate!
+                let gate = release_rx.lock().ok().and_then(|mut g| g.take());
+                if let Some(rx) = gate {
+                    let _ = hit_tx.send(());
+                    let _ = rx.recv_timeout(Duration::from_secs(20));
+                }
+
+                let sse = concat!(
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello from gated mock\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    Ok(GatedMockLlm {
+        url: format!("http://{addr}/v1"),
+        hit_rx,
+        release: release_holder,
+    })
+}
+
+#[test]
+fn tier1_live_reload_bumps_generation_preserves_listener_and_validates_config() -> TestResult {
+    let scratch = Scratch::new("hya-hr-t1")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    let pid = pid_of(&info)?;
+    daemons.0.push(pid);
+    let url = info["url"].as_str().ok_or("no url")?.to_owned();
+
+    // 1. Verify initial /v2/health & /v2/location generation metadata.
+    let (st, health) = http_json(&url, "GET", "/v2/health", None)?;
+    assert_eq!(st, 200);
+    assert_eq!(health["ok"], Value::Bool(true));
+    assert_eq!(parse_u64_field(&health, "generation"), 1);
+    let inst1 = health["instanceId"]
+        .as_str()
+        .ok_or("no instanceId")?
+        .to_owned();
+    assert!(!inst1.is_empty());
+
+    let (st, loc) = http_json(&url, "GET", "/v2/location", None)?;
+    assert_eq!(st, 200);
+    assert_eq!(parse_u64_field(&loc, "generation"), 1);
+    assert_eq!(loc["instanceId"].as_str(), Some(inst1.as_str()));
+    assert!(!loc["tuiBuildId"].as_str().unwrap_or_default().is_empty());
+
+    // 2. Open SSE stream, trigger `hya server reload --json`, verify generation bumps with same PID.
+    let mut sse = open_sse(&url)?;
+    let reloaded = run(&scratch, &db, &["reload", "--json"])?;
+    assert_success("server reload", &reloaded);
+    let rinfo = json_out(&reloaded)?;
+    assert_eq!(parse_u64_field(&rinfo, "generation"), 2);
+    assert_eq!(rinfo["instanceId"].as_str(), Some(inst1.as_str()));
+    assert!(alive(pid));
+    let seen = read_sse_until(&mut sse, "catalogUpdated", Duration::from_secs(5))?;
+    assert!(
+        seen.contains("\"generation\":\"2\"") || seen.contains("\"generation\":2"),
+        "{seen}"
+    );
+
+    // 3. Trigger HTTP POST /v2/server:reload -> generation 3.
+    let (st, http_rel) = http_json(&url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(st, 200, "POST /v2/server:reload: {http_rel}");
+    assert_eq!(parse_u64_field(&http_rel, "generation"), 3);
+
+    // 4. Trigger SIGUSR1 -> generation 4 without killing server!
+    // SAFETY: sending SIGUSR1 to our own child daemon pid.
+    unsafe { libc::kill(pid, libc::SIGUSR1) };
+    wait_until(
+        "SIGUSR1 bumps generation to 4",
+        Duration::from_secs(5),
+        || {
+            http_json(&url, "GET", "/v2/health", None)
+                .ok()
+                .is_some_and(|(_, h)| parse_u64_field(&h, "generation") >= 4)
+        },
+    )?;
+    assert!(alive(pid));
+
+    // 5. Corrupt config.toml -> POST /v2/server:reload fails atomically (400) without bumping gen.
+    let cfg_path = scratch.0.join("config/hya/config.toml");
+    std::fs::create_dir_all(cfg_path.parent().ok_or("cfg parent")?)?;
+    std::fs::write(&cfg_path, "this is = [not valid toml\n")?;
+    let (st, err_body) = http_json(&url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(st, 400, "invalid config must fail atomically: {err_body}");
+    let (_, health_after) = http_json(&url, "GET", "/v2/health", None)?;
+    assert_eq!(parse_u64_field(&health_after, "generation"), 4);
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn tier2_online_binary_upgrade_transfers_fd_keeps_same_url_and_exits_idle_predecessor() -> TestResult
+{
+    let scratch = Scratch::new("hya-hr-t2-idle")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info1 = json_out(&started)?;
+    let pid1 = pid_of(&info1)?;
+    daemons.0.push(pid1);
+    let url1 = info1["url"].as_str().ok_or("no url")?.to_owned();
+
+    let (_, h1) = http_json(&url1, "GET", "/v2/health", None)?;
+    let inst1 = h1["instanceId"].as_str().ok_or("no inst1")?.to_owned();
+
+    // Create a session before upgrade.
+    let (st, s1) = http_json(
+        &url1,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200, "create session 1: {s1}");
+    let s1_id = s1["session"]["id"]
+        .as_str()
+        .or_else(|| s1["id"].as_str())
+        .ok_or("no s1 id")?
+        .to_owned();
+
+    // Open SSE stream before upgrade to verify ServerGenerationAvailable notice.
+    let mut sse = open_sse(&url1)?;
+
+    // Run Tier 2 online upgrade (`hya server upgrade --json`).
+    let upgraded = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert_success("server upgrade", &upgraded);
+    let info2 = json_out(&upgraded)?;
+    let pid2 = pid_of(&info2)?;
+    daemons.0.push(pid2);
+    let url2 = info2["url"].as_str().ok_or("no url2")?.to_owned();
+
+    // Core Tier 2 invariants: new PID, EXACT SAME URL/port via SCM_RIGHTS, new instanceId!
+    assert_ne!(pid2, pid1, "upgrade must spawn a new server process");
+    assert_eq!(
+        url2, url1,
+        "SCM_RIGHTS handoff must preserve the exact listening URL"
+    );
+    assert_eq!(info2["upgraded"], Value::Bool(true));
+
+    let (st, h2) = http_json(&url1, "GET", "/v2/health", None)?;
+    assert_eq!(st, 200);
+    let inst2 = h2["instanceId"].as_str().ok_or("no inst2")?.to_owned();
+    assert_ne!(inst2, inst1);
+    assert!(parse_u64_field(&h2, "generation") >= 2);
+    assert_ne!(h2["draining"], Value::Bool(true));
+
+    // Pre-upgrade SSE stream received ServerGenerationAvailable.
+    let seen = read_sse_until(
+        &mut sse,
+        "serverGenerationAvailable",
+        Duration::from_secs(5),
+    )?;
+    assert!(
+        seen.contains(&inst2),
+        "SSE did not name new instance {inst2}: {seen}"
+    );
+
+    // With 0 active turns, predecessor exits cleanly and leaves successor's files intact.
+    wait_until("idle predecessor exits", Duration::from_secs(10), || {
+        !alive(pid1)
+    })?;
+    assert!(PathBuf::from(format!("{}.server.json", db.display())).exists());
+    let db_paths =
+        hya_backend::store::database_paths(db.to_str().ok_or("utf8 db")?)?.ok_or("db paths")?;
+    assert!(db_paths.control_socket.exists());
+
+    // Successor serves existing session S1 and creates brand-new session S2 natively.
+    let (st, s2) = http_json(
+        &url1,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200, "create session 2: {s2}");
+    let s2_id = s2["session"]["id"]
+        .as_str()
+        .or_else(|| s2["id"].as_str())
+        .ok_or("no s2 id")?
+        .to_owned();
+    let (st, list) = http_json(&url1, "GET", "/v2/sessions", None)?;
+    assert_eq!(st, 200);
+    let body_str = list.to_string();
+    assert!(body_str.contains(&s1_id) && body_str.contains(&s2_id));
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload() -> TestResult {
+    let scratch = Scratch::new("hya-hr-t2-pin")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let mock = start_gated_mock_llm()?;
+    let (mock_url, hit_rx, release_holder) = (mock.url, mock.hit_rx, mock.release);
+
+    // Configure provider pointing at our gated mock OpenAI server.
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
+    )?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info1 = json_out(&started)?;
+    let pid1 = pid_of(&info1)?;
+    daemons.0.push(pid1);
+    let url1 = info1["url"].as_str().ok_or("no url1")?.to_owned();
+    let (_, h1) = http_json(&url1, "GET", "/v2/health", None)?;
+    let inst1 = h1["instanceId"].as_str().ok_or("no inst1")?.to_owned();
+
+    // Create session R and start a turn that blocks inside our gated mock LLM.
+    let (st, s_r) = http_json(
+        &url1,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200, "create session R: {s_r}");
+    let r_id = s_r["session"]["id"]
+        .as_str()
+        .or_else(|| s_r["id"].as_str())
+        .ok_or("no R id")?
+        .to_owned();
+
+    let (st, turn_resp) = http_json(
+        &url1,
+        "POST",
+        &format!("/v2/sessions/{r_id}/turns"),
+        Some(&json!({ "prompt": { "text": "hello mid-turn" } })),
+    )?;
+    assert_eq!(st, 200, "start turn R: {turn_resp}");
+
+    // Wait until the mock LLM receives R's request (guaranteed mid-turn!).
+    hit_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "mock LLM never received turn R request")?;
+
+    // Perform Tier 2 online upgrade WHILE session R is mid-turn!
+    let upgraded = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert_success("server upgrade mid-turn", &upgraded);
+    let info2 = json_out(&upgraded)?;
+    let pid2 = pid_of(&info2)?;
+    daemons.0.push(pid2);
+    let url2 = info2["url"].as_str().ok_or("no url2")?.to_owned();
+    assert_ne!(pid2, pid1);
+    assert_eq!(url2, url1);
+
+    let (_, h2) = http_json(&url1, "GET", "/v2/health", None)?;
+    let inst2 = h2["instanceId"].as_str().ok_or("no inst2")?.to_owned();
+    assert_ne!(inst2, inst1);
+
+    // Predecessor G1 MUST still be alive draining session R!
+    assert!(
+        alive(pid1),
+        "predecessor exited while pinned session R was mid-turn!"
+    );
+
+    // G2 reports R as pinned to G1 with reloadPending=true & serverUpdateAvailable=true.
+    let (st, r_info) = http_json(&url1, "GET", &format!("/v2/sessions/{r_id}"), None)?;
+    assert_eq!(st, 200);
+    assert_eq!(r_info["reloadPending"], Value::Bool(true), "{r_info}");
+    assert_eq!(
+        r_info["serverUpdateAvailable"],
+        Value::Bool(true),
+        "{r_info}"
+    );
+    assert_eq!(
+        r_info["pinnedServerInstance"].as_str(),
+        Some(inst1.as_str())
+    );
+
+    // A brand-new session N created on url1 lands natively on G2 with reloadPending=false!
+    let (st, s_n) = http_json(
+        &url1,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200, "create session N on G2: {s_n}");
+    let s_n_info = if s_n["session"].is_object() {
+        &s_n["session"]
+    } else {
+        &s_n
+    };
+    assert_ne!(s_n_info["reloadPending"], Value::Bool(true));
+    assert_eq!(
+        s_n_info["pinnedServerInstance"].as_str(),
+        Some(inst2.as_str())
+    );
+
+    // Release mock LLM barrier so R's turn finishes inside G1 and commits via DelegatedWriteTransport!
+    if let Some(tx) = release_holder
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let _ = tx.send(());
+    }
+
+    // Wait for G2 to see R's completed assistant message from SQLite!
+    wait_until(
+        "G2 observes delegated completion of R",
+        Duration::from_secs(15),
+        || {
+            http_json(&url1, "GET", &format!("/v2/sessions/{r_id}/messages"), None)
+                .ok()
+                .is_some_and(|(code, body)| {
+                    code == 200 && body.to_string().contains("hello from gated mock")
+                })
+        },
+    )?;
+
+    // Explicitly reload session R via POST /v2/sessions/{R}/reload on G2 -> unpins R from G1!
+    let (st, rel_r) = http_json(
+        &url1,
+        "POST",
+        &format!("/v2/sessions/{r_id}/reload"),
+        Some(&json!({})),
+    )?;
+    assert_eq!(st, 200, "reload session R: {rel_r}");
+    assert_ne!(rel_r["session"]["reloadPending"], Value::Bool(true));
+    assert_eq!(
+        rel_r["session"]["pinnedServerInstance"].as_str(),
+        Some(inst2.as_str())
+    );
+
+    // Now that P = ∅, draining predecessor G1 MUST exit cleanly!
+    wait_until(
+        "draining predecessor exits once last pinned session unpins",
+        Duration::from_secs(10),
+        || !alive(pid1),
+    )?;
+    assert!(alive(pid2), "successor G2 must remain running");
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestResult {
+    let scratch = Scratch::new("hya-hr-t2-int")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let mock = start_gated_mock_llm()?;
+    let (mock_url, hit_rx, _release_holder) = (mock.url, mock.hit_rx, mock.release);
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    let valid_cfg = "schema_version = 3\ndefault_model = \"mock/test-model\"\n";
+    std::fs::write(cfg_dir.join("config.toml"), valid_cfg)?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info1 = json_out(&started)?;
+    let pid1 = pid_of(&info1)?;
+    daemons.0.push(pid1);
+    let url1 = info1["url"].as_str().ok_or("no url1")?.to_owned();
+    let (_, h1) = http_json(&url1, "GET", "/v2/health", None)?;
+    let inst1 = h1["instanceId"].as_str().ok_or("no inst1")?.to_owned();
+
+    // 1. Pre-commit abort: corrupt config.toml causes `server upgrade` to fail in Phase A
+    //    while G1 stays alive and healthy on the exact same PID and instanceId!
+    std::fs::write(cfg_dir.join("config.toml"), "broken = [toml\n")?;
+    let bad_upgrade = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert!(
+        !bad_upgrade.status.success(),
+        "upgrade with invalid config must fail"
+    );
+    assert!(alive(pid1), "G1 must survive aborted upgrade");
+    let (st, h_after_abort) = http_json(&url1, "GET", "/v2/health", None)?;
+    assert_eq!(st, 200);
+    assert_eq!(h_after_abort["instanceId"].as_str(), Some(inst1.as_str()));
+
+    // Restore valid config.toml.
+    std::fs::write(cfg_dir.join("config.toml"), valid_cfg)?;
+
+    // 2. Start mid-turn session R, upgrade to G2, then cancel R's turn via G2 ->
+    //    G2 forwards CancelSession to G1, cancels & unpins R, and G1 exits cleanly!
+    let (st, s_r) = http_json(
+        &url1,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200);
+    let r_id = s_r["session"]["id"].as_str().ok_or("no R id")?.to_owned();
+
+    let (st, turn_resp) = http_json(
+        &url1,
+        "POST",
+        &format!("/v2/sessions/{r_id}/turns"),
+        Some(&json!({ "prompt": { "text": "hold open for cancel" } })),
+    )?;
+    assert_eq!(st, 200);
+    let turn_id = turn_resp["turn"]["id"]
+        .as_str()
+        .ok_or("no turn id")?
+        .to_owned();
+
+    hit_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "mock LLM never received turn R request")?;
+
+    let upgraded = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert_success("server upgrade", &upgraded);
+    let info2 = json_out(&upgraded)?;
+    let pid2 = pid_of(&info2)?;
+    daemons.0.push(pid2);
+    let (_, h2) = http_json(&url1, "GET", "/v2/health", None)?;
+    let inst2 = h2["instanceId"].as_str().ok_or("no inst2")?.to_owned();
+    assert!(alive(pid1), "G1 must stay alive while R is pinned");
+
+    // Cancel R via G2's main URL -> forwards to G1, cancels, and unpins R!
+    let (st, cancel_resp) = http_json(
+        &url1,
+        "POST",
+        &format!("/v2/sessions/{r_id}/turns/{turn_id}/cancel"),
+        Some(&json!({})),
+    )?;
+    assert_eq!(st, 200, "cancel pinned turn via G2: {cancel_resp}");
+
+    // G1 now has 0 pinned sessions and must exit cleanly; R now belongs to G2!
+    wait_until(
+        "G1 exits after pinned turn cancel",
+        Duration::from_secs(10),
+        || !alive(pid1),
+    )?;
+    let (st, r_after) = http_json(&url1, "GET", &format!("/v2/sessions/{r_id}"), None)?;
+    assert_eq!(st, 200);
+    assert_ne!(r_after["reloadPending"], Value::Bool(true));
+    assert_eq!(
+        r_after["pinnedServerInstance"].as_str(),
+        Some(inst2.as_str())
+    );
+
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}

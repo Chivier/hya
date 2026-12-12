@@ -64,7 +64,7 @@ fn release(root: &Path, version: &str, restart_fails: bool, format: ReleaseForma
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart') {restart} ;; *) exit 1;; esac;;\nesac\n"
+            "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart'|*' server upgrade') {restart} ;; *) exit 1;; esac;;\nesac\n"
         ),
     );
     if matches!(format, ReleaseFormat::TarGzWithBun) {
@@ -501,14 +501,14 @@ fn release_delegating(root: &Path, version: &str, fail_restart: bool, format: Re
     let restart_body = if fail_restart {
         // Stop the old daemon so rollback must restart it with its original launch precedence,
         // then fail the restart to trigger rollback.
-        "\"$HYA_TEST_REAL_HYA\" $(printf '%s\\n' \"$@\" | sed 's/^restart$/stop/') >/dev/null 2>&1 || true; exit 42"
+        "\"$HYA_TEST_REAL_HYA\" $(printf '%s\\n' \"$@\" | sed 's/^restart$/stop/;s/^upgrade$/stop/') >/dev/null 2>&1 || true; exit 42"
     } else {
         "exec \"$HYA_TEST_REAL_HYA\" \"$@\""
     };
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*' server restart') {restart_body} ;;\n*) exit 1;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*' server restart'|*' server upgrade') {restart_body} ;;\n*) exit 1;;\nesac\n"
         ),
     );
     if matches!(format, ReleaseFormat::TarGzWithBun) {
@@ -635,7 +635,11 @@ async fn update_preserves_explicit_and_implicit_profile_precedence_and_custom_db
             .unwrap(),
     );
 
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let register_project = |url: String, project: std::path::PathBuf| {
         let client = client.clone();
         async move {

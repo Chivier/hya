@@ -699,6 +699,9 @@ impl Session {
         Ok(())
     }
     fn stop_notice(&self, c: &Editor, w: u8, s: &pb::ServerStopping) -> Result<()> {
+        if matches!(s.reason.as_str(), "upgrade" | "handoff") {
+            return Ok(());
+        }
         if (w & 4) != 0 && !self.stopping.swap(true, Relaxed) {
             let n = Notice::new(NoticeSeverity::Warning, "The hya daemon is stopping")
                 .description(&*s.reason);

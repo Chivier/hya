@@ -161,10 +161,12 @@ cli_structs! {
 
 cli_enums! {
     ServerCommand [Subcommand, Clone, Debug, PartialEq, Eq] {
-        Run { #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")] bind: String, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[arg(long)] ephemeral: bool, #[command(flatten)] relay: RelayFlags },
+        Run { #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")] bind: String, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[arg(long)] ephemeral: bool, #[arg(long = "upgrade-from", hide = true, value_name = "SOCK")] upgrade_from: Option<PathBuf>, #[command(flatten)] relay: RelayFlags },
         Start { #[arg(long)] json: bool, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
         Stop { #[arg(long)] force: bool, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64 },
         Restart { #[arg(long)] json: bool, #[arg(long)] force: bool, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
+        Reload { #[arg(long)] json: bool, #[arg(long)] binary: bool, #[arg(long, value_name = "DIR")] directory: Option<PathBuf> },
+        Upgrade { #[arg(long)] json: bool, #[arg(long, value_name = "PATH")] exe: Option<PathBuf>, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
         Status(JsonFlag),
         List(JsonFlag),
         Logs { #[arg(short = 'f', long)] follow: bool, #[arg(short = 'n', long, default_value_t = 100, value_name = "N")] lines: usize },
@@ -241,7 +243,8 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Config { command: C::Schema { .. } } => "hya config": NONE, Command::Config { command: C::Show { .. } } => "hya config": CONFIG_SHOW, Command::Config { .. } => "hya config": DB_ONLY,
         Command::Attach(_) => "hya attach": ATTACH, Command::Exec(_) => "hya exec": HEADLESS_RUNTIME, Command::Acp(_) => "hya acp": ACP,
         Command::Server { action: S::Run { .. } } => "hya server run": FULL_RUNTIME, Command::Server { action: S::Start { .. } } => "hya server start": FULL_RUNTIME,
-        Command::Server { action: S::Restart { .. } } => "hya server restart": FULL_RUNTIME, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
+        Command::Server { action: S::Restart { .. } } => "hya server restart": FULL_RUNTIME, Command::Server { action: S::Upgrade { .. } } => "hya server upgrade": FULL_RUNTIME,
+        Command::Server { action: S::Reload { .. } } => "hya server reload": DB_ONLY, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
         Command::Server { action: S::Status(_) } => "hya server status": DB_ONLY, Command::Server { action: S::Logs { .. } } => "hya server logs": DB_ONLY,
         Command::Server { action: S::List(_) } => "hya server list": NONE,
         Command::Relay { command: R::Proxy(_) } => "hya relay proxy": NONE, Command::Relay { command: R::Bridge(_) } => "hya relay bridge": NONE,

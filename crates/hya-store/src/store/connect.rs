@@ -14,9 +14,9 @@ use crate::store::preferences::PreferenceCache;
 use crate::store::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock_with, runtime_owner_lock_error,
 };
-use crate::store::writer_handoff::WriterHandoffState;
 use crate::store::session_index::SessionSummaryIndex;
 use crate::store::wal::{self, WalCheckpointer, WalProgress};
+use crate::store::writer_handoff::WriterHandoffState;
 use crate::store::{
     DatabasePaths, ExitDrainReport, OPEN_TIMEOUT, ProjectionCache, READ_TIMEOUT, SessionStore,
     StoreError, StoreHealth, WRITE_TIMEOUT, WriteQueueConfig, WriteQueueMetrics, database_paths,
@@ -522,12 +522,11 @@ impl SessionStore {
         let pool = Self::read_pool_options(1).connect_with(opts).await?;
         let db_display = paths.database.display().to_string();
         let _ = Self::verify_read_only_schema(&pool, &db_display).await?;
-        let version: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1",
-        )
-        .fetch_optional(&pool)
-        .await?
-        .flatten();
+        let version: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_optional(&pool)
+                .await?
+                .flatten();
         pool.close().await;
         Ok(version)
     }

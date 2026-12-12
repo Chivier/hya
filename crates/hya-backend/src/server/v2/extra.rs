@@ -104,77 +104,101 @@ pub(super) async fn respond_interaction(
     Json(req): Json<pb::RespondInteractionRequest>,
 ) -> V2Res<pb::RespondInteractionResponse> {
     use pb::respond_interaction_request::Response as R;
-    st.interactive(async {
-        let nf = || V2Error::not_found(format!("interaction not found: {id}"));
-        let (applied, notify) = match req.response {
-            Some(R::Permission(p)) => {
-                let s = st
-                    .permission_requests
-                    .session_for(&id)
-                    .await
-                    .ok_or_else(nf)?;
-                let r = match (p.allowed, p.persist) {
-                    (true, true) => PermissionReply::Always,
-                    (true, false) => PermissionReply::Once,
-                    (false, true) => PermissionReply::RejectGroup,
-                    (false, false) => PermissionReply::Reject,
-                };
-                (
-                    st.permission_requests
-                        .reply(s, &id, r, None, st.permissions_control.as_deref())
-                        .await?,
-                    p.allowed && p.persist,
-                )
-            }
-            Some(R::PermissionGroup(g)) => {
-                let persists = g.scope == pb::ApprovalScope::Always as i32;
-                (
-                    st.permission_requests
-                        .reply_group(&st.engine, &id, g, st.permissions_control.as_deref())
-                        .await?,
-                    persists,
-                )
-            }
-            Some(R::Question(q)) => {
-                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
-                let ok = if q.rejected {
-                    if !q.answer.is_empty() {
-                        return Err(V2Error::invalid_argument(
-                            "cannot combine `rejected` with `answer`",
-                        ));
-                    }
-                    if q.unsupported_reason.is_empty() {
-                        st.question_requests.reject(s, &id).await?
+    // Fast-path check for draining predecessor interactions only when local lookup misses.
+    let local_res = st
+        .interactive(async {
+            let nf = || V2Error::not_found(format!("interaction not found: {id}"));
+            let (applied, notify) = match req.response.clone() {
+                Some(R::Permission(p)) => {
+                    let s = st
+                        .permission_requests
+                        .session_for(&id)
+                        .await
+                        .ok_or_else(nf)?;
+                    let r = match (p.allowed, p.persist) {
+                        (true, true) => PermissionReply::Always,
+                        (true, false) => PermissionReply::Once,
+                        (false, true) => PermissionReply::RejectGroup,
+                        (false, false) => PermissionReply::Reject,
+                    };
+                    (
+                        st.permission_requests
+                            .reply(s, &id, r, None, st.permissions_control.as_deref())
+                            .await?,
+                        p.allowed && p.persist,
+                    )
+                }
+                Some(R::PermissionGroup(g)) => {
+                    let persists = g.scope == pb::ApprovalScope::Always as i32;
+                    (
+                        st.permission_requests
+                            .reply_group(&st.engine, &id, g, st.permissions_control.as_deref())
+                            .await?,
+                        persists,
+                    )
+                }
+                Some(R::Question(q)) => {
+                    let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                    let ok = if q.rejected {
+                        if !q.answer.is_empty() {
+                            return Err(V2Error::invalid_argument(
+                                "cannot combine `rejected` with `answer`",
+                            ));
+                        }
+                        if q.unsupported_reason.is_empty() {
+                            st.question_requests.reject(s, &id).await?
+                        } else {
+                            st.question_requests
+                                .fail_unsupported(s, &id, q.unsupported_reason)
+                                .await?
+                        }
                     } else {
+                        if !q.unsupported_reason.is_empty() {
+                            return Err(V2Error::invalid_argument(
+                                "`unsupportedReason` requires `rejected`",
+                            ));
+                        }
                         st.question_requests
-                            .fail_unsupported(s, &id, q.unsupported_reason)
+                            .reply(s, &id, vec![vec![q.answer]])
                             .await?
-                    }
-                } else {
-                    if !q.unsupported_reason.is_empty() {
-                        return Err(V2Error::invalid_argument(
-                            "`unsupportedReason` requires `rejected`",
-                        ));
-                    }
-                    st.question_requests
-                        .reply(s, &id, vec![vec![q.answer]])
-                        .await?
-                };
-                (ok, false)
+                    };
+                    (ok, false)
+                }
+                Some(R::QuestionBatch(batch)) => {
+                    let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                    let answers = batch.answers.into_iter().map(|a| a.labels).collect();
+                    (st.question_requests.reply(s, &id, answers).await?, false)
+                }
+                None => return Err(V2Error::invalid_argument("missing interaction response")),
+            };
+            if applied && notify && st.permissions_control.is_some() {
+                st.notify_catalog_updated();
             }
-            Some(R::QuestionBatch(batch)) => {
-                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
-                let answers = batch.answers.into_iter().map(|a| a.labels).collect();
-                (st.question_requests.reply(s, &id, answers).await?, false)
+            Ok(Json(pb::RespondInteractionResponse { applied }))
+        })
+        .await;
+    if local_res.is_ok() {
+        return local_res;
+    }
+    let drain_urls = st.draining_peers.all_drain_urls();
+    if drain_urls.is_empty() {
+        return local_res;
+    }
+    if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+        for base in drain_urls {
+            let url = format!(
+                "{}/v2/interactions/{id}:respond",
+                base.trim_end_matches('/')
+            );
+            if let Ok(resp) = client.post(url).json(&req).send().await
+                && resp.status().is_success()
+                && let Ok(parsed) = resp.json::<pb::RespondInteractionResponse>().await
+            {
+                return Ok(Json(parsed));
             }
-            None => return Err(V2Error::invalid_argument("missing interaction response")),
-        };
-        if applied && notify && st.permissions_control.is_some() {
-            st.notify_catalog_updated();
         }
-        Ok(Json(pb::RespondInteractionResponse { applied }))
-    })
-    .await
+    }
+    local_res
 }
 
 impl From<PermissionRequestView> for pb::Interaction {
@@ -1060,6 +1084,18 @@ pub(crate) enum PtyEvent {
 }
 #[derive(Clone, Default)]
 pub(crate) struct PtyState(Arc<RwLock<PtyRuntime>>);
+impl PtyState {
+    pub(crate) async fn active_ids(&self) -> Vec<String> {
+        self.0
+            .read()
+            .await
+            .sessions
+            .values()
+            .filter(|s| s.running)
+            .map(|s| s.id.clone())
+            .collect()
+    }
+}
 #[derive(Default)]
 struct PtyRuntime {
     next: u64,
@@ -1258,6 +1294,7 @@ pub(super) async fn create_pty(
     rt.sessions.insert(id.clone(), sess);
     drop(rt);
     let rt = Arc::downgrade(&st.pty.0);
+    let drain_state = st.clone();
     spawn_pty_reader(rt.clone(), id.clone(), stdout);
     spawn_pty_reader(rt.clone(), id.clone(), stderr);
     let closed = st.streams.closed();
@@ -1280,6 +1317,9 @@ pub(super) async fn create_pty(
                 let _ = child.0.wait().await;
             }
             () = wait => {}
+        }
+        if let Some(dc) = drain_state.drain_client() {
+            dc.unpin_pty(id.clone()).await;
         }
         let Some(rt) = rt.upgrade() else {
             return;

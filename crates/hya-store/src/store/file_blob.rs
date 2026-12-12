@@ -116,7 +116,7 @@ impl SessionStore {
 
     /// Append across sessions, including any content-addressed blobs in the batch.
     /// Like ordinary appends, a storage stall can acknowledge the batch before commit.
-    pub(crate) async fn append_batch_with_blobs(
+    pub async fn append_batch_with_blobs(
         &self,
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
