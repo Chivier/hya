@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
@@ -19,6 +20,7 @@ const WEB_READY: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(8);
 const RELOAD_EXIT: i32 = 75;
 const EXIT_FILE_ENV: &str = "HYA_TUI_EXIT_FILE";
+const FRONTEND_EXEC_STATE_ENV: &str = "HYA_FRONTEND_EXEC_STATE";
 
 pub(crate) fn should_launch(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -329,11 +331,29 @@ pub(crate) fn sanitize_url_for_log(raw: &str) -> String {
     }
 }
 
-fn format_frontends_stopped_log(outcome: &Result<(i32, Option<ExitMetadata>)>) -> String {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct FrontendExecState {
+    argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+enum TuiRunOutcome {
+    Exited(i32, Option<ExitMetadata>),
+    ExecUpgrade { exe: PathBuf, state_file: PathBuf },
+}
+
+fn format_frontends_stopped_log(outcome: &Result<TuiRunOutcome>) -> String {
     match outcome {
-        Ok((code, exit_meta)) => format!(
+        Ok(TuiRunOutcome::Exited(code, exit_meta)) => format!(
             "hya: frontends stopped (exit_code={code}, has_exit_metadata={})",
             exit_meta.is_some()
+        ),
+        Ok(TuiRunOutcome::ExecUpgrade { exe, .. }) => format!(
+            "hya: frontends stopped for in-place supervisor upgrade ({})",
+            exe.display()
         ),
         Err(e) => format!("hya: frontends stopped (error: {e})"),
     }
@@ -403,6 +423,7 @@ struct LaunchCtx {
     bun: PathBuf,
     tui: PathBuf,
     web: PathBuf,
+    current_link: Option<PathBuf>,
     cwd: PathBuf,
     exe: PathBuf,
     port: u16,
@@ -411,29 +432,101 @@ struct LaunchCtx {
     profile: Option<String>,
 }
 
+struct CurrentWebPaths {
+    static_dir: Option<PathBuf>,
+    tab_bun: PathBuf,
+    tab_tui_entry: PathBuf,
+    tab_hya: Option<PathBuf>,
+}
+
+fn resolve_web_current_paths(
+    current_link: Option<&Path>,
+    fallback_bun: &Path,
+    fallback_tui: &Path,
+    fallback_hya: Option<&Path>,
+    env_bun: bool,
+    env_tui: bool,
+    env_web: bool,
+) -> CurrentWebPaths {
+    if let Some(cur) = current_link {
+        let static_cand = cur.join("lib/hya/tui-web/dist/web");
+        let static_dir =
+            (!env_web && static_cand.join("index.html").is_file()).then_some(static_cand);
+        let bun_cand = cur.join("lib/hya/bin/bun");
+        let tab_bun = if !env_bun && bun_cand.is_file() {
+            bun_cand
+        } else {
+            fallback_bun.to_path_buf()
+        };
+        let tui_cand = cur.join("lib/hya/tui/src/main.ts");
+        let tab_tui_entry = if !env_tui && tui_cand.is_file() {
+            tui_cand
+        } else {
+            fallback_tui.join("src/main.ts")
+        };
+        let hya_cand = cur.join("bin/hya");
+        let tab_hya = if fallback_hya.is_some() && hya_cand.is_file() {
+            Some(hya_cand)
+        } else {
+            fallback_hya.map(Path::to_path_buf)
+        };
+        return CurrentWebPaths {
+            static_dir,
+            tab_bun,
+            tab_tui_entry,
+            tab_hya,
+        };
+    }
+    CurrentWebPaths {
+        static_dir: None,
+        tab_bun: fallback_bun.to_path_buf(),
+        tab_tui_entry: fallback_tui.join("src/main.ts"),
+        tab_hya: fallback_hya.map(Path::to_path_buf),
+    }
+}
+
+fn tui_command_argv(
+    bun: &Path,
+    tui_entry: &Path,
+    cwd: &Path,
+    b: &BackendLink,
+    hya_override: Option<&Path>,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec![
+        bun.to_path_buf().into(),
+        "--config=/dev/null".into(),
+        tui_entry.to_path_buf().into(),
+    ];
+    if !b.url.is_empty() {
+        a.extend(["--server".into(), b.url.as_str().into()]);
+    }
+    a.extend(["--dir".into(), cwd.to_path_buf().into()]);
+    if let Some(db) = &b.db {
+        a.extend(["--db".into(), db.into()]);
+    }
+    if let Some(h) = hya_override.or(b.hya.as_deref()) {
+        a.extend(["--hya".into(), h.to_path_buf().into()]);
+    }
+    if let Some(r) = &b.remote {
+        a.extend(["--remote".into(), "--server-label".into(), r.into()]);
+    }
+    a
+}
+
 impl LaunchCtx {
     fn tui_argv(&self, b: &BackendLink) -> Vec<OsString> {
-        let mut a: Vec<OsString> = vec![
-            self.bun.clone().into(),
-            "--config=/dev/null".into(),
-            self.tui.join("src/main.ts").into(),
-        ];
-        if !b.url.is_empty() {
-            a.extend(["--server".into(), b.url.as_str().into()]);
-        }
-        a.extend(["--dir".into(), self.cwd.clone().into()]);
-        if let Some(db) = &b.db {
-            a.extend(["--db".into(), db.into()]);
-        }
-        if let Some(h) = &b.hya {
-            a.extend(["--hya".into(), h.into()]);
-        }
-        if let Some(r) = &b.remote {
-            a.extend(["--remote".into(), "--server-label".into(), r.into()]);
-        }
-        a
+        tui_command_argv(&self.bun, &self.tui.join("src/main.ts"), &self.cwd, b, None)
     }
     fn web_argv(&self, b: &BackendLink) -> Vec<OsString> {
+        let paths = resolve_web_current_paths(
+            self.current_link.as_deref(),
+            &self.bun,
+            &self.tui,
+            b.hya.as_deref(),
+            crate::env_path("BUN").is_some(),
+            crate::env_path("HYA_TUI_DIR").is_some(),
+            crate::env_path("HYA_TUI_WEB_DIR").is_some(),
+        );
         let mut a: Vec<OsString> = vec![
             self.bun.clone().into(),
             "--config=/dev/null".into(),
@@ -444,10 +537,18 @@ impl LaunchCtx {
             self.port.to_string().into(),
             "--cwd".into(),
             self.cwd.clone().into(),
-            "--shift-enter-lf".into(),
-            "--".into(),
         ];
-        a.extend(self.tui_argv(b));
+        if let Some(static_dir) = paths.static_dir {
+            a.extend(["--static-dir".into(), static_dir.into()]);
+        }
+        a.extend(["--shift-enter-lf".into(), "--".into()]);
+        a.extend(tui_command_argv(
+            &paths.tab_bun,
+            &paths.tab_tui_entry,
+            &self.cwd,
+            b,
+            paths.tab_hya.as_deref(),
+        ));
         a.push("--web-tab".into());
         a
     }
@@ -473,6 +574,7 @@ impl LaunchCtx {
 
 fn frontend_env(cmd: &mut std::process::Command, b: &BackendLink, profile: Option<&str>) {
     cmd.env_remove(relay::LINK_ENV);
+    cmd.env_remove(FRONTEND_EXEC_STATE_ENV);
     // The TUI finds its state by HYA_STATE_PROFILE. HYA_PROFILE goes on only for an explicit
     // --profile: a server the TUI starts must keep applying Projects' own `profile` overlays.
     if let Some(p) = profile {
@@ -518,8 +620,10 @@ fn atomic_json(path: &Path, v: &serde_json::Value) {
 
 pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     crate::app::startup_trace::mark("frontend_launch", None);
+    let exec_state = take_frontend_exec_state();
     let bun = check_bun(crate::app::plugins::find_bun()).map_err(anyhow::Error::msg)?;
     let exe = std::env::current_exe().context("find the hya binary")?;
+    let current_link = crate::install_layout::active_current_link();
     let m = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = m.parent().and_then(Path::parent).unwrap_or(m);
     let tui = resolve_asset(
@@ -633,6 +737,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
         bun,
         tui,
         web,
+        current_link,
         cwd,
         exe,
         port: req.port,
@@ -708,23 +813,36 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
         )
     };
 
-    let mut argv = ctx.tui_argv(&tui_backend);
-    if let Some(p) = &sr_file {
-        argv.extend(["--server-ready-file".into(), p.into()]);
-    }
-    argv.extend(["--web-status-file".into(), ctx.web_status.clone().into()]);
-    match &req.resume {
-        Some(Resume::Continue) => argv.push("--continue".into()),
-        Some(Resume::Pick) => argv.push("--resume".into()),
-        Some(Resume::Session(id)) => argv.extend(["--resume".into(), id.into()]),
-        None => {}
-    }
+    let (argv, initial_rstate) = if let Some(es) = exec_state {
+        let mut a: Vec<OsString> = vec![
+            ctx.bun.clone().into(),
+            "--config=/dev/null".into(),
+            ctx.tui.join("src/main.ts").into(),
+        ];
+        a.extend(rewrite_exec_tui_args(&es.argv, &ctx.exe, &ctx.web_status));
+        (a, Some(format_reload_env(es.draft, es.reason)))
+    } else {
+        let mut a = ctx.tui_argv(&tui_backend);
+        if let Some(p) = &sr_file {
+            a.extend(["--server-ready-file".into(), p.into()]);
+        }
+        a.extend(["--web-status-file".into(), ctx.web_status.clone().into()]);
+        match &req.resume {
+            Some(Resume::Continue) => a.push("--continue".into()),
+            Some(Resume::Pick) => a.push("--resume".into()),
+            Some(Resume::Session(id)) => a.extend(["--resume".into(), id.into()]),
+            None => {}
+        }
+        (a, None)
+    };
     let outcome = run_tui(
         &argv,
         &ctx.tui,
+        initial_rstate,
         &term,
         &tui_backend,
         ctx.profile.as_deref(),
+        &ctx.web_slot,
         &mut signals,
         launch_dir.path(),
     )
@@ -736,7 +854,11 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     eprintln!("{}", format_frontends_stopped_log(&outcome));
     term.restore();
     match outcome {
-        Ok((code, exit_meta)) => {
+        Ok(TuiRunOutcome::ExecUpgrade { exe, state_file }) => {
+            drop(launch_dir);
+            Err(exec_replace_process(&exe, &state_file))
+        }
+        Ok(TuiRunOutcome::Exited(code, exit_meta)) => {
             if code == 0
                 && let Some(meta) = exit_meta
                 && let Some(hint) = format_exit_resume_hint(&req.resume_launch, &meta)
@@ -860,26 +982,186 @@ async fn start_web_host(
     }
 }
 
+fn format_reload_env(draft: Option<serde_json::Value>, reason: Option<String>) -> String {
+    let mut state = serde_json::Map::new();
+    if let Some(d) = draft {
+        state.insert("draft".into(), d);
+    }
+    if let Some(r) = reason {
+        state.insert("reason".into(), serde_json::Value::String(r));
+    }
+    serde_json::Value::Object(state).to_string()
+}
+
+fn write_frontend_exec_state(state: &FrontendExecState) -> Result<PathBuf> {
+    let mut f = tempfile::Builder::new()
+        .prefix("hya-frontend-exec-")
+        .suffix(".json")
+        .tempfile()
+        .context("create frontend exec state temp file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(f.path(), std::fs::Permissions::from_mode(0o600))
+            .context("chmod 0600 frontend exec state file")?;
+    }
+    let bytes = serde_json::to_vec(state).context("serialize frontend exec state")?;
+    f.write_all(&bytes)
+        .and_then(|()| f.flush())
+        .context("write frontend exec state")?;
+    let (_, path) = f
+        .keep()
+        .map_err(|e| anyhow::Error::new(e.error).context("persist frontend exec state file"))?;
+    Ok(path)
+}
+
+fn take_frontend_exec_state_from(path: &Path) -> Option<FrontendExecState> {
+    let raw = std::fs::read_to_string(path).ok();
+    let _ = std::fs::remove_file(path);
+    let txt = raw?;
+    let mut state: FrontendExecState = serde_json::from_str(&txt).ok()?;
+    state.reason = state
+        .reason
+        .filter(|r| matches!(r.as_str(), "reload" | "update" | "restart"));
+    Some(state)
+}
+
+fn take_frontend_exec_state() -> Option<FrontendExecState> {
+    let p = std::env::var_os(FRONTEND_EXEC_STATE_ENV)?;
+    if p.is_empty() {
+        return None;
+    }
+    take_frontend_exec_state_from(Path::new(&p))
+}
+
+fn rewrite_exec_tui_args(
+    saved_argv: &[String],
+    new_exe: &Path,
+    new_web_status: &Path,
+) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(saved_argv.len() + 2);
+    let mut saw_web_status = false;
+    let mut i = 0;
+    while i < saved_argv.len() {
+        let a = saved_argv[i].as_str();
+        if a == "--hya" && i + 1 < saved_argv.len() {
+            out.push("--hya".into());
+            out.push(new_exe.to_path_buf().into());
+            i += 2;
+            continue;
+        }
+        if a == "--web-status-file" && i + 1 < saved_argv.len() {
+            out.push("--web-status-file".into());
+            out.push(new_web_status.to_path_buf().into());
+            saw_web_status = true;
+            i += 2;
+            continue;
+        }
+        if a == "--server-ready-file" && i + 1 < saved_argv.len() {
+            i += 2;
+            continue;
+        }
+        out.push(OsString::from(&saved_argv[i]));
+        i += 1;
+    }
+    if !saw_web_status {
+        out.push("--web-status-file".into());
+        out.push(new_web_status.to_path_buf().into());
+    }
+    out
+}
+
+fn exec_upgrade_target(self_root: Option<&Path>, active_root: Option<&Path>) -> Option<PathBuf> {
+    let next = active_root?;
+    if self_root == Some(next) {
+        return None;
+    }
+    let bin = next.join("bin/hya");
+    bin.is_file().then_some(bin)
+}
+
+fn resolve_active_tui_prefix(
+    active_root: Option<&Path>,
+    fallback_prefix: &[OsString],
+    fallback_dir: &Path,
+    env_bun: bool,
+    env_tui: bool,
+) -> (Vec<OsString>, PathBuf) {
+    let Some(root) = active_root else {
+        return (fallback_prefix.to_vec(), fallback_dir.to_path_buf());
+    };
+    let bun = if !env_bun && root.join("lib/hya/bin/bun").is_file() {
+        OsString::from(root.join("lib/hya/bin/bun"))
+    } else {
+        fallback_prefix[0].clone()
+    };
+    let tui_dir = if !env_tui && root.join("lib/hya/tui/src/main.ts").is_file() {
+        root.join("lib/hya/tui")
+    } else {
+        fallback_dir.to_path_buf()
+    };
+    (
+        vec![
+            bun,
+            "--config=/dev/null".into(),
+            tui_dir.join("src/main.ts").into(),
+        ],
+        tui_dir,
+    )
+}
+
+async fn reload_web_host_assets(web_slot: &Arc<tokio::sync::Mutex<Option<Child>>>) -> bool {
+    let mut guard = web_slot.lock().await;
+    let Some(ch) = guard.as_mut() else {
+        return false;
+    };
+    if ch.try_wait().is_ok_and(|s| s.is_some()) {
+        return false;
+    }
+    let Some(pid) = ch.id().and_then(|p| i32::try_from(p).ok()) else {
+        return false;
+    };
+    // SAFETY: `pid` is the live `hya-tui-web` child process owned by this supervisor.
+    unsafe { libc::kill(pid, libc::SIGHUP) == 0 }
+}
+
+#[cfg(unix)]
+fn exec_replace_process(exe: &Path, state_file: &Path) -> anyhow::Error {
+    use std::os::unix::process::CommandExt as _;
+    let orig_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let err = std::process::Command::new(exe)
+        .args(&orig_args)
+        .env(FRONTEND_EXEC_STATE_ENV, state_file)
+        .exec();
+    let _ = std::fs::remove_file(state_file);
+    anyhow::Error::new(err).context(format!("execv {}", exe.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_tui(
     argv: &[OsString],
     dir: &Path,
+    initial_rstate: Option<String>,
     term: &Terminal,
     b: &BackendLink,
     profile: Option<&str>,
+    web_slot: &Arc<tokio::sync::Mutex<Option<Child>>>,
     signals: &mut crate::headless::HangupSignals,
     tmp: &Path,
-) -> Result<(i32, Option<ExitMetadata>)> {
+) -> Result<TuiRunOutcome> {
     ensure!(
         argv.len() >= 3,
         "TUI command needs Bun, --config flag, and an entry script"
     );
-    let (prefix, rf, ef) = (
+    let (mut prefix, mut cur_dir, rf, ef) = (
         argv[..3].to_vec(),
+        dir.to_path_buf(),
         tmp.join("reload.json"),
         tmp.join("exit.json"),
     );
     let _cleanup_exit = CleanupFile(&ef);
-    let (mut cur, mut rstate, mut reloaded) = (argv.to_vec(), None::<String>, false);
+    let mut reloaded = initial_rstate.is_some();
+    let (mut cur, mut rstate) = (argv.to_vec(), initial_rstate);
     crate::app::startup_trace::mark("tui_supervisor_entry", None);
     loop {
         match std::fs::remove_file(&ef) {
@@ -921,7 +1203,7 @@ async fn run_tui(
         };
         let mut ch = cmd
             .args(args)
-            .current_dir(dir)
+            .current_dir(&cur_dir)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr)
@@ -929,7 +1211,7 @@ async fn run_tui(
             .spawn()?;
         let code = tokio::select! {
             biased;
-            sig = signals.recv_sig() => { eprintln!("hya: signal {sig}; stopping the TUI"); stop_child(&mut ch, "TUI").await; return Ok((128 + sig, None)); }
+            sig = signals.recv_sig() => { eprintln!("hya: signal {sig}; stopping the TUI"); stop_child(&mut ch, "TUI").await; return Ok(TuiRunOutcome::Exited(128 + sig, None)); }
             st = ch.wait() => st.map(exit_code)?,
         };
         if code == RELOAD_EXIT
@@ -938,20 +1220,52 @@ async fn run_tui(
             let _ = std::fs::remove_file(&rf);
             let _ = std::fs::remove_file(&ef);
             if let Some((na, dr, reason)) = parse_reload(&txt) {
+                if reason.as_deref() == Some("update") {
+                    if reload_web_host_assets(web_slot).await {
+                        eprintln!("hya: signalled web host (SIGHUP) to reload static assets");
+                    }
+                    let self_root = crate::install_layout::self_release_root();
+                    let active_root = crate::install_layout::active_release_root();
+                    if let Some(candidate_bin) =
+                        exec_upgrade_target(self_root.as_deref(), active_root.as_deref())
+                    {
+                        let next_exe =
+                            crate::install_layout::active_bin_hya().unwrap_or(candidate_bin);
+                        match write_frontend_exec_state(&FrontendExecState {
+                            argv: na.clone(),
+                            draft: dr.clone(),
+                            reason: reason.clone(),
+                        }) {
+                            Ok(state_file) => {
+                                return Ok(TuiRunOutcome::ExecUpgrade {
+                                    exe: next_exe,
+                                    state_file,
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "hya: failed to persist supervisor exec state ({e}); falling back to in-process TUI reload"
+                                );
+                            }
+                        }
+                    }
+                    let (next_prefix, next_dir) = resolve_active_tui_prefix(
+                        active_root.as_deref(),
+                        &prefix,
+                        &cur_dir,
+                        crate::env_path("BUN").is_some(),
+                        crate::env_path("HYA_TUI_DIR").is_some(),
+                    );
+                    prefix = next_prefix;
+                    cur_dir = next_dir;
+                }
                 eprintln!("hya: reloading TUI ({} args)", na.len());
                 cur = prefix
                     .iter()
                     .cloned()
                     .chain(na.into_iter().map(OsString::from))
                     .collect();
-                let mut state = serde_json::Map::new();
-                if let Some(d) = dr {
-                    state.insert("draft".into(), d);
-                }
-                if let Some(r) = reason {
-                    state.insert("reason".into(), serde_json::Value::String(r));
-                }
-                rstate = Some(serde_json::Value::Object(state).to_string());
+                rstate = Some(format_reload_env(dr, reason));
                 reloaded = true;
                 continue;
             }
@@ -963,7 +1277,7 @@ async fn run_tui(
         } else {
             None
         };
-        return Ok((code, exit_meta));
+        return Ok(TuiRunOutcome::Exited(code, exit_meta));
     }
 }
 
@@ -1271,7 +1585,7 @@ mod tests {
             r#"{"session_id":"hya://relay.example/room#TOP_SECRET_PSK","resumable":true,"exit_mode":"archive"}"#,
         )
         .unwrap();
-        let outcome: Result<(i32, Option<ExitMetadata>)> = Ok((0, Some(secret_meta)));
+        let outcome: Result<TuiRunOutcome> = Ok(TuiRunOutcome::Exited(0, Some(secret_meta)));
         let line = format_frontends_stopped_log(&outcome);
         assert_eq!(
             line,
@@ -1280,7 +1594,7 @@ mod tests {
         assert!(!line.contains("TOP_SECRET_PSK"));
         assert!(!line.contains("hya://"));
 
-        let empty_outcome: Result<(i32, Option<ExitMetadata>)> = Ok((130, None));
+        let empty_outcome: Result<TuiRunOutcome> = Ok(TuiRunOutcome::Exited(130, None));
         assert_eq!(
             format_frontends_stopped_log(&empty_outcome),
             "hya: frontends stopped (exit_code=130, has_exit_metadata=false)"
@@ -1311,5 +1625,142 @@ mod tests {
         let (_, _, unknown) =
             parse_reload(r#"{"argv":["--session","hysec_2"],"reason":"bogus"}"#).unwrap();
         assert_eq!(unknown, None);
+    }
+
+    #[test]
+    fn current_web_paths_exec_upgrade_state_and_tui_prefix_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let rel_old = root.path().join("lib/hya/releases/0.64.0-aaa");
+        let rel_new = root.path().join("lib/hya/releases/0.65.0-bbb");
+        for rel in [&rel_old, &rel_new] {
+            std::fs::create_dir_all(rel.join("bin")).unwrap();
+            std::fs::create_dir_all(rel.join("lib/hya/bin")).unwrap();
+            std::fs::create_dir_all(rel.join("lib/hya/tui/src")).unwrap();
+            std::fs::create_dir_all(rel.join("lib/hya/tui-web/dist/web")).unwrap();
+            std::fs::write(rel.join("bin/hya"), b"bin").unwrap();
+            std::fs::write(rel.join("lib/hya/bin/bun"), b"bun").unwrap();
+            std::fs::write(rel.join("lib/hya/tui/src/main.ts"), b"// tui").unwrap();
+            std::fs::write(rel.join("lib/hya/tui-web/dist/web/index.html"), b"<html/>").unwrap();
+        }
+        let current = root.path().join("lib/hya/current");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&rel_new, &current).unwrap();
+
+        let resolved = resolve_web_current_paths(
+            Some(&current),
+            &rel_old.join("lib/hya/bin/bun"),
+            &rel_old.join("lib/hya/tui"),
+            Some(&rel_old.join("bin/hya")),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            resolved.static_dir,
+            Some(current.join("lib/hya/tui-web/dist/web"))
+        );
+        assert_eq!(resolved.tab_bun, current.join("lib/hya/bin/bun"));
+        assert_eq!(
+            resolved.tab_tui_entry,
+            current.join("lib/hya/tui/src/main.ts")
+        );
+        assert_eq!(resolved.tab_hya, Some(current.join("bin/hya")));
+
+        // Respects explicit env overrides
+        let overridden = resolve_web_current_paths(
+            Some(&current),
+            Path::new("/custom/bun"),
+            Path::new("/custom/tui"),
+            Some(&rel_old.join("bin/hya")),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(overridden.static_dir, None);
+        assert_eq!(overridden.tab_bun, PathBuf::from("/custom/bun"));
+        assert_eq!(
+            overridden.tab_tui_entry,
+            PathBuf::from("/custom/tui/src/main.ts")
+        );
+
+        // Exec upgrade target only fires when active_release_root != self_release_root
+        assert_eq!(
+            exec_upgrade_target(Some(&rel_old), Some(&rel_new)),
+            Some(rel_new.join("bin/hya"))
+        );
+        assert_eq!(exec_upgrade_target(Some(&rel_new), Some(&rel_new)), None);
+        assert_eq!(exec_upgrade_target(None, None), None);
+
+        // Re-resolving TUI prefix updates bun and entry script from active_root
+        let old_prefix = vec![
+            OsString::from(rel_old.join("lib/hya/bin/bun")),
+            OsString::from("--config=/dev/null"),
+            OsString::from(rel_old.join("lib/hya/tui/src/main.ts")),
+        ];
+        let (next_prefix, next_dir) = resolve_active_tui_prefix(
+            Some(&rel_new),
+            &old_prefix,
+            &rel_old.join("lib/hya/tui"),
+            false,
+            false,
+        );
+        assert_eq!(next_dir, rel_new.join("lib/hya/tui"));
+        assert_eq!(
+            next_prefix[0],
+            OsString::from(rel_new.join("lib/hya/bin/bun"))
+        );
+        assert_eq!(
+            next_prefix[2],
+            OsString::from(rel_new.join("lib/hya/tui/src/main.ts"))
+        );
+
+        // FrontendExecState persists with 0600 and is deleted when consumed
+        let state = FrontendExecState {
+            argv: vec![
+                "--server".into(),
+                "http://127.0.0.1:4096".into(),
+                "--hya".into(),
+                "/old/hya".into(),
+                "--server-ready-file".into(),
+                "/tmp/old-ready.json".into(),
+                "--web-status-file".into(),
+                "/tmp/old-web.json".into(),
+                "--session".into(),
+                "hysec_9".into(),
+            ],
+            draft: Some(json!({"text": "draft text", "cursor": 4})),
+            reason: Some("update".into()),
+        };
+        let state_path = write_frontend_exec_state(&state).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let consumed = take_frontend_exec_state_from(&state_path).unwrap();
+        assert_eq!(consumed, state);
+        assert!(!state_path.exists());
+        assert_eq!(take_frontend_exec_state_from(&state_path), None);
+
+        // Arg rewriting replaces stale --hya & --web-status-file and drops --server-ready-file
+        let rewritten = rewrite_exec_tui_args(
+            &consumed.argv,
+            Path::new("/new/hya"),
+            Path::new("/tmp/new-web.json"),
+        );
+        assert_eq!(
+            rewritten,
+            vec![
+                OsString::from("--server"),
+                OsString::from("http://127.0.0.1:4096"),
+                OsString::from("--hya"),
+                OsString::from("/new/hya"),
+                OsString::from("--web-status-file"),
+                OsString::from("/tmp/new-web.json"),
+                OsString::from("--session"),
+                OsString::from("hysec_9"),
+            ]
+        );
     }
 }

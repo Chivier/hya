@@ -4,9 +4,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { reloadNoticeFor } from "../src/app/run"
 import { HyaClient } from "../src/client"
-import { GrpcHyaClient, type GrpcWire } from "../src/grpc_client"
+import { completeCommand, parseUpdateCommand } from "../src/commands"
+import { GrpcHyaClient, resolveGrpcOperation, type GrpcWire } from "../src/grpc_client"
 import { useCompiledBundle } from "../src/main"
 import { parseReloadRequest, reloadArguments, requestReload, supervise, takeReloadState } from "../src/reload"
+import { formatUpdateProgress } from "../src/state/store"
 import { builtinTuiCatalogEntry, renderApp, type RenderedApp } from "./support/appHarness"
 import { jsonResponse, tuiCatalogEntry } from "./support/mockBackend"
 
@@ -344,5 +346,143 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     expect(app.store.state.serverDraining).toBe(false)
     expect(app.store.state.pendingServerUpdate).toBeUndefined()
     expect(submitted[0]).toContain("after upgrade exit")
+  })
+
+  test("parseUpdateCommand, completion, formatUpdateProgress, and gRPC route mapping for /v2/system/update/*", () => {
+    expect(parseUpdateCommand([])).toEqual({ action: "check" })
+    expect(parseUpdateCommand(["check", "--version", "0.65.0", "--bundles=all"])).toEqual({
+      action: "check", version: "0.65.0", bundlesMode: "all",
+    })
+    expect(parseUpdateCommand(["apply", "--version=0.65.0", "--bundles", "compat", "--force"])).toEqual({
+      action: "apply", version: "0.65.0", bundlesMode: "compat", force: true,
+    })
+    expect(parseUpdateCommand(["apply", "--no-bundles"])).toEqual({
+      action: "apply", bundlesMode: "none",
+    })
+    expect(parseUpdateCommand(["rollback", "--force"])).toEqual({
+      action: "rollback", force: true,
+    })
+    for (const bad of [["bogus"], ["check", "--force"], ["apply", "--bundles=invalid"], ["apply", "--version"], ["rollback", "--version", "0.64.0"]]) {
+      expect(() => parseUpdateCommand(bad)).toThrow()
+    }
+
+    const ctx = { backendCommands: [], models: [], sessions: [], interactions: [], agents: [], apiOperations: [] }
+    expect(completeCommand("/update ", ctx)).toContain("/update apply")
+    expect(completeCommand("/update ", ctx)).toContain("/update rollback")
+    expect(completeCommand("/update apply --bundles ", ctx)).toEqual([
+      "/update apply --bundles all",
+      "/update apply --bundles compat",
+      "/update apply --bundles none",
+      "/update apply --bundles profile",
+    ])
+
+    expect(formatUpdateProgress({ phase: "downloading", percent: 45, version: "0.65.0", detail: "fetching archive" })).toBe(
+      "Updating hya (0.65.0) · downloading 45% · fetching archive",
+    )
+    expect(formatUpdateProgress({ phase: "done", percent: 100, version: "0.65.0", done: true })).toBe(
+      "Update complete (0.65.0)",
+    )
+    expect(formatUpdateProgress({ phase: "failed", version: "0.65.0", done: true, error: "checksum mismatch" })).toBe(
+      "Update failed (0.65.0): checksum mismatch",
+    )
+
+    expect(resolveGrpcOperation("GET", "/v2/system/update/check?version=0.65.0&bundlesMode=profile", undefined, "/w")).toEqual({
+      service: "Process", method: "CheckUpdate", streaming: false,
+      request: { directory: "/w", version: "0.65.0", bundlesMode: "profile" },
+    })
+    expect(resolveGrpcOperation("POST", "/v2/system/update:apply", { version: "0.65.0", bundlesMode: "all", force: true }, "/w")).toEqual({
+      service: "Process", method: "ApplyUpdate", streaming: false,
+      request: { directory: "/w", version: "0.65.0", bundlesMode: "all", force: true },
+    })
+    expect(resolveGrpcOperation("POST", "/v2/system/update:rollback", { force: true }, "/w")).toEqual({
+      service: "Process", method: "RollbackUpdate", streaming: false,
+      request: { directory: "/w", force: true },
+    })
+  })
+
+  test("/update check, apply, rollback, live UpdateProgress banner, and tuiWebBuildId reload propagation", async () => {
+    const reloadTuiCalls: Array<{ reason?: string; server?: string }> = []
+    app = await renderApp({
+      preset: "statusline",
+      reloadTui: (opts) => reloadTuiCalls.push(opts ?? {}),
+      seed: {
+        version: "0.64.0",
+        generation: "1",
+        instanceId: "inst-1",
+        tuiBuildId: "tui-v1",
+        tuiWebBuildId: "web-v1",
+        sessions: [{
+          id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work",
+          kind: "SESSION_KIND_PROJECT", runtimeGeneration: "1", latestGeneration: "1",
+        }],
+        onRequest: (method, path) => {
+          if (method === "GET" && path.startsWith("/v2/system/update/check")) {
+            return jsonResponse({
+              currentVersion: "0.64.0",
+              targetVersion: "0.65.0",
+              updateAvailable: true,
+              onlineHandoff: true,
+              bundlesUpdateNeeded: true,
+              bundlesToUpdate: ["hya/basic-tui-components"],
+              rollbackAvailable: true,
+              previousVersion: "0.63.1",
+              summary: "Hot-reloadable release",
+            })
+          }
+          return undefined
+        },
+      },
+      startup: { continue: false, session: "hysec_1" },
+    })
+    expect(app.store.state.tuiWebBuildId).toBe("web-v1")
+
+    // /update defaults to check
+    await app.submit("/update")
+    await app.waitForText("Update available: hya 0.64.0 → 0.65.0")
+    expect(app.frame()).toContain("Zero-downtime hot-reload: yes")
+    expect(app.frame()).toContain("hya/basic-tui-components")
+    expect(app.frame()).toContain("Rollback available: 0.63.1")
+
+    // /update apply passes version, bundlesMode, and force
+    await app.submit("/update apply --version 0.65.0 --bundles=all --force")
+    await app.waitFor(
+      () => app!.backend.calls.some((c) => c.path === "/v2/system/update:apply" && (c.body as { version?: string; bundlesMode?: string; force?: boolean })?.version === "0.65.0" && (c.body as { bundlesMode?: string })?.bundlesMode === "all" && (c.body as { force?: boolean })?.force === true),
+      "apply update call",
+    )
+
+    // Live UpdateProgress frames render in the 1-row update banner
+    app.backend.emitGlobal({
+      updateProgress: { phase: "downloading", percent: 55, version: "0.65.0", detail: "hya-0.65.0.tar.xz" },
+    })
+    await app.waitForText("Updating hya (0.65.0) · downloading 55% · hya-0.65.0.tar.xz")
+
+    // Terminal UpdateProgress clears the in-progress banner
+    app.backend.emitGlobal({
+      updateProgress: { phase: "done", percent: 100, version: "0.65.0", detail: "ready", done: true },
+    })
+    await app.waitForGone("Updating hya (0.65.0)")
+    expect(app.store.state.updateProgress).toBeUndefined()
+
+    // /update rollback calls POST /v2/system/update:rollback
+    await app.submit("/update rollback")
+    await app.waitFor(() => app!.backend.calls.some((c) => c.path === "/v2/system/update:rollback"), "rollback call")
+    app.backend.emitGlobal({ updateProgress: { phase: "done", percent: 100, done: true } })
+    await app.waitFor(() => app!.store.state.updateProgress === undefined, "rollback progress cleared")
+
+    // ServerGenerationAvailable with changed tuiWebBuildId alone triggers reloadTui({ reason: "update" })
+    app.backend.emitGlobal({
+      serverGenerationAvailable: {
+        instanceId: "inst-2",
+        version: "0.65.0",
+        url: "http://127.0.0.1:9999",
+        tuiBuildId: "tui-v1",
+        tuiWebBuildId: "web-v2",
+        currentProcessDraining: true,
+      },
+    })
+    await app.waitForText("hya 0.65.0 ready · /reload to switch")
+    expect(app.store.state.pendingServerUpdate?.tuiWebBuildId).toBe("web-v2")
+    await app.submit("/reload")
+    expect(reloadTuiCalls).toEqual([{ reason: "update", server: "http://127.0.0.1:9999" }])
   })
 })

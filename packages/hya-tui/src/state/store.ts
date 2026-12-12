@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
-import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
+import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
 import { apiOperationNames, operations, type CompletionContext } from "../commands"
 import { formatBytes, type VimMode } from "../composer/input"
 import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
@@ -742,7 +742,19 @@ export function activityText(state: AppState): string | undefined {
 }
 /** A turn runs in the open session: one this client started, or one the projection reports busy (another client, or before a reopen). */
 export const turnActive = (s: Pick<AppState, "running" | "selected">) => s.running || s.selected?.busy === true
-export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "sessions" | "pendingServerUpdate">): string | undefined {
+export function formatUpdateProgress(p: UpdateProgress): string {
+  const pct = typeof p.percent === "number" && Number.isFinite(p.percent) ? ` ${Math.max(0, Math.min(100, Math.round(p.percent)))}%` : ""
+  const ver = p.version ? ` (${stripTerminalControls(p.version)})` : ""
+  if (p.error) return `Update failed${ver}: ${stripTerminalControls(p.error)}`
+  const phase = p.phase ? stripTerminalControls(p.phase) : "updating"
+  const detail = p.detail ? ` · ${stripTerminalControls(p.detail)}` : ""
+  if (p.done) return `Update complete${ver}${detail}`
+  return `Updating hya${ver} · ${phase}${pct}${detail}`
+}
+export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "sessions" | "pendingServerUpdate" | "updateProgress">): string | undefined {
+  if (s.updateProgress && !s.updateProgress.done) {
+    return formatUpdateProgress(s.updateProgress)
+  }
   const sel = s.selected, busy = turnActive(s) || hasBusyDescendant(s)
   if (s.pendingServerUpdate || sel?.serverUpdateAvailable) {
     const ver = s.pendingServerUpdate?.version
@@ -778,7 +790,7 @@ const initialState = () => ({
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
-  serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined,
+  serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", tuiWebBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined, updateProgress: undefined as UpdateProgress | undefined,
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
@@ -926,7 +938,7 @@ export function createAppStore() {
   return {
     state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
-    applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.location?.generation) set("serverGeneration", b.location.generation); if (b.location?.instanceId) set("serverInstanceId", b.location.instanceId); set("serverDraining", b.location?.draining === true); if (b.location?.tuiBuildId && !state.tuiBuildId) set("tuiBuildId", b.location.tuiBuildId); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
+    applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.location?.generation) set("serverGeneration", b.location.generation); if (b.location?.instanceId) set("serverInstanceId", b.location.instanceId); set("serverDraining", b.location?.draining === true); if (b.location?.tuiBuildId && !state.tuiBuildId) set("tuiBuildId", b.location.tuiBuildId); if (b.location?.tuiWebBuildId && !state.tuiWebBuildId) set("tuiWebBuildId", b.location.tuiWebBuildId); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
     applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
