@@ -35,7 +35,7 @@ pub(crate) const HANDOFF_PROTOCOL_VERSION: u32 = 1;
 /// Hard cap on a single IPC JSON frame (32 MiB) to guard against corrupt peers.
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum FDs transferred in one `SCM_RIGHTS` control message.
-const MAX_HANDOFF_FDS: usize = 16;
+pub(crate) const MAX_HANDOFF_FDS: usize = 32;
 
 /// Serializable relay state transferred across Tier 2 binary upgrades so `hya://`
 /// links and ephemeral keys survive seamlessly without rotating rooms.
@@ -69,6 +69,15 @@ pub(crate) struct ControlReloadSummary {
     pub(crate) errors: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InheritedDrainPeer {
+    pub(crate) instance_id: String,
+    pub(crate) drain_url: String,
+    pub(crate) pinned_sessions: Vec<SessionId>,
+    pub(crate) pinned_ptys: Vec<String>,
+}
+
 /// Metadata transferred from $G_{old}$ to $G_{new}$ during Phase B handoff.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +91,8 @@ pub(crate) struct HandoffPayload {
     pub(crate) allow_hosts: Vec<String>,
     pub(crate) launch: Option<DiscoveredLaunch>,
     pub(crate) relay: Option<RelayHandoffState>,
+    #[serde(default)]
+    pub(crate) inherited_peers: Vec<InheritedDrainPeer>,
     pub(crate) pinned_sessions: Vec<SessionId>,
     pub(crate) pinned_ptys: Vec<String>,
 }
@@ -551,8 +562,16 @@ async fn write_frame<T: Serialize>(writer: &mut OwnedWriteHalf, msg: &T) -> io::
 }
 
 async fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut OwnedReadHalf) -> io::Result<T> {
-    let mut len_bytes = [0u8; 4];
-    reader.read_exact(&mut len_bytes).await?;
+    let first = reader.read_u8().await?;
+    read_frame_tail(reader, first).await
+}
+
+async fn read_frame_tail<T: for<'de> Deserialize<'de>>(
+    reader: &mut OwnedReadHalf,
+    first: u8,
+) -> io::Result<T> {
+    let mut len_bytes = [first, 0, 0, 0];
+    reader.read_exact(&mut len_bytes[1..]).await?;
     let len = u32::from_be_bytes(len_bytes) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -735,10 +754,16 @@ pub(crate) type EnvelopePublisher = Arc<dyn Fn(&[Envelope]) + Send + Sync>;
 pub(crate) struct DrainingPeerHandle {
     pub(crate) instance_id: String,
     pub(crate) drain_url: String,
-    tx: mpsc::UnboundedSender<DrainFrame>,
-    next_id: AtomicU64,
-    pending_new_reqs: Mutex<HashMap<u64, oneshot::Sender<NewToOldResp>>>,
+    tx: mpsc::UnboundedSender<PeerCommand>,
+    task: Mutex<Option<tokio::task::JoinHandle<Option<UnixStream>>>>,
 }
+
+enum PeerCommand {
+    Call(NewToOldReq, oneshot::Sender<NewToOldResp>),
+    Suspend,
+}
+
+pub(crate) type SuspendedPeers = Vec<(InheritedDrainPeer, UnixStream)>;
 
 impl std::fmt::Debug for DrainingPeerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -751,19 +776,10 @@ impl std::fmt::Debug for DrainingPeerHandle {
 
 impl DrainingPeerHandle {
     async fn call(&self, req: NewToOldReq) -> Result<NewToOldResp> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_new_reqs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
-        if self.tx.send(DrainFrame::NewReq { id, req }).is_err() {
-            self.pending_new_reqs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
-            bail!("draining peer {} disconnected", self.instance_id);
-        }
+        self.tx
+            .send(PeerCommand::Call(req, tx))
+            .map_err(|_| anyhow!("draining peer {} disconnected", self.instance_id))?;
         rx.await
             .map_err(|_| anyhow!("draining peer {} closed before answering", self.instance_id))
     }
@@ -971,6 +987,85 @@ impl DrainingPeers {
         orphaned
     }
 
+    pub(crate) async fn suspend_for_handoff(&self) -> SuspendedPeers {
+        let peers = self.table.load_full();
+        let mut suspended = Vec::new();
+        for peer in peers.peers.values() {
+            let _ = peer.tx.send(PeerCommand::Suspend);
+            let task = peer
+                .task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(task) = task
+                && let Ok(Some(stream)) = task.await
+            {
+                // Snapshot only after the final pin/unpin dispatch has returned.
+                let table = self.table.load();
+                suspended.push((
+                    InheritedDrainPeer {
+                        instance_id: peer.instance_id.clone(),
+                        drain_url: peer.drain_url.clone(),
+                        pinned_sessions: table
+                            .sessions
+                            .iter()
+                            .filter_map(|(id, p)| Arc::ptr_eq(p, peer).then_some(*id))
+                            .collect(),
+                        pinned_ptys: table
+                            .ptys
+                            .iter()
+                            .filter(|(_, p)| Arc::ptr_eq(p, peer))
+                            .map(|(id, _)| id.clone())
+                            .collect(),
+                    },
+                    stream,
+                ));
+            }
+        }
+        suspended
+    }
+
+    pub(crate) fn attach_inherited(
+        self: &Arc<Self>,
+        peers: SuspendedPeers,
+        store: &SessionStore,
+        publish: &EnvelopePublisher,
+    ) {
+        for (meta, stream) in peers {
+            self.attach_peer(
+                stream,
+                meta.instance_id,
+                meta.drain_url,
+                meta.pinned_sessions,
+                meta.pinned_ptys,
+                store.clone(),
+                Arc::clone(publish),
+            );
+        }
+    }
+
+    pub(crate) fn commit_handoff_drop(&self, peers: SuspendedPeers) {
+        for (meta, _) in peers {
+            self.remove_peer(&meta.instance_id);
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let peers = self.table.load_full();
+        for peer in peers.peers.values() {
+            let task = peer
+                .task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(task) = task {
+                task.abort();
+                let _ = task.await;
+            }
+            self.remove_peer(&peer.instance_id);
+        }
+    }
+
     /// Attach a committed handoff UDS stream on $G_{new}$ and spawn its background
     /// delegated-write & crash-recovery service tasks.
     #[allow(clippy::too_many_arguments)]
@@ -985,69 +1080,69 @@ impl DrainingPeers {
         publish_envelopes: EnvelopePublisher,
     ) -> Arc<DrainingPeerHandle> {
         let (mut reader, mut writer) = stream.into_split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<DrainFrame>();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = Arc::new(DrainingPeerHandle {
             instance_id: instance_id.clone(),
             drain_url,
-            tx: tx.clone(),
-            next_id: AtomicU64::new(1),
-            pending_new_reqs: Mutex::new(HashMap::new()),
+            tx,
+            task: Mutex::new(None),
         });
         self.register_peer(Arc::clone(&handle), &initial_sessions, &initial_ptys);
-
-        // Writer task
-        let inst_w = instance_id.clone();
-        tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if let Err(err) = write_frame(&mut writer, &frame).await {
-                    tracing::debug!(instance = %inst_w, %err, "drain server writer closed");
-                    break;
-                }
-            }
-        });
-
-        // Reader / dispatcher task
         let registry = Arc::clone(self);
         let peer = Arc::clone(&handle);
-        tokio::spawn(async move {
+        // One ordered pump owns both halves. A suspend is a FIFO barrier: finish
+        // dispatches and writes inline, and keep reading until prior control RPCs
+        // have replied (they may themselves require delegated writes).
+        let task = tokio::spawn(async move {
+            let mut pending = HashMap::new();
+            let mut next_id = 1;
+            let mut suspending = false;
             let mut clean_complete = false;
             loop {
-                let frame: DrainFrame = match read_frame(&mut reader).await {
-                    Ok(f) => f,
-                    Err(err) => {
-                        if err.kind() != ErrorKind::UnexpectedEof {
-                            tracing::warn!(instance = %instance_id, %err, "drain peer stream error");
+                if suspending && pending.is_empty() {
+                    return reader.reunite(writer).ok();
+                }
+                // Only the first byte is cancellation safe; never select away
+                // from a partially consumed length prefix or frame body.
+                let first = tokio::select! {
+                    cmd = rx.recv(), if !suspending => match cmd {
+                        Some(PeerCommand::Call(req, reply)) => {
+                            let id = next_id;
+                            next_id += 1;
+                            pending.insert(id, reply);
+                            if write_frame(&mut writer, &DrainFrame::NewReq { id, req }).await.is_err() { break; }
+                            continue;
                         }
-                        break;
-                    }
+                        Some(PeerCommand::Suspend) | None => {
+                            rx.close();
+                            suspending = true;
+                            continue;
+                        }
+                    },
+                    byte = reader.read_u8() => match byte { Ok(b) => b, Err(_) => break },
+                };
+                let Ok(frame) = read_frame_tail(&mut reader, first).await else {
+                    break;
                 };
                 match frame {
                     DrainFrame::OldReq { id, req } => {
-                        if matches!(req, OldToNewReq::DrainComplete) {
-                            clean_complete = true;
-                            let _ = tx.send(DrainFrame::OldResp {
-                                id,
-                                resp: OldToNewResp::Unit,
-                            });
+                        clean_complete = matches!(req, OldToNewReq::DrainComplete);
+                        let resp = if clean_complete {
+                            OldToNewResp::Unit
+                        } else {
+                            dispatch_old_to_new(&registry, &peer, &store, &publish_envelopes, req)
+                                .await
+                        };
+                        if write_frame(&mut writer, &DrainFrame::OldResp { id, resp })
+                            .await
+                            .is_err()
+                            || clean_complete
+                        {
                             break;
                         }
-                        let reg = Arc::clone(&registry);
-                        let p = Arc::clone(&peer);
-                        let st = store.clone();
-                        let pub_ev = Arc::clone(&publish_envelopes);
-                        let tx_resp = tx.clone();
-                        tokio::spawn(async move {
-                            let resp = dispatch_old_to_new(&reg, &p, &st, &pub_ev, req).await;
-                            let _ = tx_resp.send(DrainFrame::OldResp { id, resp });
-                        });
                     }
                     DrainFrame::NewResp { id, resp } => {
-                        let waiter = peer
-                            .pending_new_reqs
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&id);
-                        if let Some(waiter) = waiter {
+                        if let Some(waiter) = pending.remove(&id) {
                             let _ = waiter.send(resp);
                         }
                     }
@@ -1056,17 +1151,19 @@ impl DrainingPeers {
                     }
                 }
             }
-
-            // Fail any pending NewToOld RPC waiters.
-            let pending = std::mem::take(
-                &mut *peer
-                    .pending_new_reqs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
             drop(pending);
-
-            let orphaned = registry.remove_peer(&instance_id);
+            drop(rx);
+            drop(writer);
+            if clean_complete {
+                store.try_checkpoint_wal().await;
+            }
+            let orphaned: Vec<_> = registry
+                .table
+                .load()
+                .sessions
+                .iter()
+                .filter_map(|(id, p)| Arc::ptr_eq(p, &peer).then_some(*id))
+                .collect();
             if !clean_complete && !orphaned.is_empty() {
                 tracing::warn!(
                     instance = %instance_id,
@@ -1090,8 +1187,10 @@ impl DrainingPeers {
                     }
                 }
             }
+            registry.remove_peer(&instance_id);
+            None
         });
-
+        *handle.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         handle
     }
 }
@@ -1258,6 +1357,7 @@ pub(crate) struct DrainClient {
     pins: Mutex<DrainPinState>,
     drained: Notify,
     completed: AtomicBool,
+    disconnected: AtomicBool,
 }
 
 impl DrainClient {
@@ -1280,6 +1380,7 @@ impl DrainClient {
                 ptys: initial_ptys,
             }),
             drained: Notify::new(),
+            disconnected: AtomicBool::new(false),
             completed: AtomicBool::new(already_empty),
         });
 
@@ -1342,6 +1443,8 @@ impl DrainClient {
             }
             // Peer closed; fail all pending waiters.
             if let Some(c) = weak_client.upgrade() {
+                c.disconnected.store(true, Ordering::Release);
+                c.drained.notify_waiters();
                 let pending = std::mem::take(
                     &mut *c
                         .pending_old_reqs
@@ -1365,7 +1468,9 @@ impl DrainClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, tx);
-        if self.tx.send(DrainFrame::OldReq { id, req }).is_err() {
+        if self.disconnected.load(Ordering::Acquire)
+            || self.tx.send(DrainFrame::OldReq { id, req }).is_err()
+        {
             self.pending_old_reqs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1401,17 +1506,17 @@ impl DrainClient {
         if sessions.is_empty() {
             return;
         }
-        let now_empty = {
+        {
             let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
             for sid in &sessions {
                 pins.sessions.remove(sid);
             }
-            pins.sessions.is_empty() && pins.ptys.is_empty()
-        };
+        }
         let _ = self
             .call_old_to_new(OldToNewReq::UnpinSessions { sessions })
             .await;
-        if now_empty {
+        let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+        if pins.sessions.is_empty() && pins.ptys.is_empty() {
             self.completed.store(true, Ordering::Release);
             self.drained.notify_waiters();
         }
@@ -1419,13 +1524,13 @@ impl DrainClient {
 
     /// Unpin a closed PTY and wake [`Self::wait_until_drained`] if empty.
     pub(crate) async fn unpin_pty(&self, pty_id: String) {
-        let now_empty = {
+        {
             let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
             pins.ptys.remove(&pty_id);
-            pins.sessions.is_empty() && pins.ptys.is_empty()
-        };
+        }
         let _ = self.call_old_to_new(OldToNewReq::UnpinPty { pty_id }).await;
-        if now_empty {
+        let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+        if pins.sessions.is_empty() && pins.ptys.is_empty() {
             self.completed.store(true, Ordering::Release);
             self.drained.notify_waiters();
         }
@@ -1468,6 +1573,9 @@ impl DrainClient {
             let notified = self.drained.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            if self.disconnected.load(Ordering::Acquire) {
+                return;
+            }
             if self.completed.load(Ordering::Acquire) {
                 break;
             }
@@ -1781,6 +1889,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_client_wakes_on_successor_eof_with_pins() {
+        let (server, stream) = UnixStream::pair().unwrap();
+        let client = DrainClient::start(
+            stream,
+            HashSet::from([SessionId::new()]),
+            HashSet::new(),
+            Arc::new(TestHandler {
+                cancelled: Arc::default(),
+            }),
+        );
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(2), client.wait_until_drained())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn drain_ipc_delegates_writes_routes_control_and_recovers_on_crash() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("drain.db");
@@ -1834,14 +1959,14 @@ mod tests {
 
         let peers = Arc::new(DrainingPeers::new());
         assert!(peers.peer_for_session(pinned).is_none());
-        let handle = peers.attach_peer(
+        peers.attach_peer(
             s_new,
             "inst-old".into(),
             "http://127.0.0.1:45555".into(),
             vec![pinned, orphan],
             Vec::new(),
             new_store.clone(),
-            publisher,
+            Arc::clone(&publisher),
         );
 
         let cancelled = Arc::new(AtomicUsize::new(0));
@@ -1856,6 +1981,32 @@ mod tests {
         guard
             .commit(Arc::clone(&drain_client) as Arc<dyn DelegatedWriteTransport>)
             .await;
+
+        // Abort while a delegated request is buffered on the suspended socket.
+        let suspended = peers.suspend_for_handoff().await;
+        assert_eq!(suspended.len(), 1);
+        let rollback = new_store.quiesce_for_handoff(new_owner).await.unwrap();
+        {
+            let title = Event::SessionTitled {
+                session: pinned,
+                title: "during abort".into(),
+            };
+            let write = old_store.append_event(pinned, &title);
+            tokio::pin!(write);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut write)
+                    .await
+                    .is_err()
+            );
+            rollback.abort().unwrap();
+
+            peers.attach_inherited(suspended, &new_store, &publisher);
+            tokio::time::timeout(Duration::from_secs(2), write)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let handle = peers.peer_for_session(pinned).unwrap();
 
         // Delegated write from old_store commits in new_store and publishes to EventBus hook.
         let (seq, _) = old_store

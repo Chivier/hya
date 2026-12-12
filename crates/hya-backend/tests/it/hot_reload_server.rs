@@ -187,7 +187,9 @@ fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
                     let gate = release_rx.lock().ok().and_then(|mut g| g.take());
                     if let Some(rx) = gate {
                         let _ = hit_tx.send(());
-                        let _ = rx.recv_timeout(Duration::from_secs(20));
+                        // Failsafe only: tests release (or cancel) explicitly. Sized to keep a
+                        // turn pinned across a chained multi-generation upgrade on a slow host.
+                        let _ = rx.recv_timeout(Duration::from_secs(60));
                     }
                 }
 
@@ -1119,6 +1121,207 @@ fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> Tes
         Duration::from_secs(10),
         || !alive(pid1),
     )?;
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_cleanly()
+-> TestResult {
+    let scratch = Scratch::new("hya-hr-t2-chain")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+
+    let mock = start_gated_mock_llm()?;
+    let (mock_url, hit_rx, release_holder) = (mock.url, mock.hit_rx, mock.release);
+
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
+    )?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+
+    // Start G0.
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("server start G0", &started);
+    let info0 = json_out(&started)?;
+    let pid0 = pid_of(&info0)?;
+    daemons.0.push(pid0);
+    let url = info0["url"].as_str().ok_or("no url")?.to_owned();
+    let (_, h0) = http_json(&url, "GET", "/v2/health", None)?;
+    let inst0 = h0["instanceId"].as_str().ok_or("no inst0")?.to_owned();
+
+    // Create session R and open its session SSE stream: the accepted TCP connection
+    // belongs to G0 and must stay attached to G0 across both listener handoffs.
+    let (st, s_r) = http_json(
+        &url,
+        "POST",
+        "/v2/sessions",
+        Some(&json!({ "workdir": scratch.0.to_string_lossy() })),
+    )?;
+    assert_eq!(st, 200, "create session R: {s_r}");
+    let r_id = s_r["session"]["id"].as_str().ok_or("no R id")?.to_owned();
+    let mut r_sse = open_session_sse(&url, &r_id)?;
+
+    // Start a turn that blocks inside the gated mock LLM, pinning R to G0.
+    let (st, turn_resp) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{r_id}/turns"),
+        Some(&json!({ "prompt": { "text": "hello mid-turn" } })),
+    )?;
+    assert_eq!(st, 200, "start turn R: {turn_resp}");
+    hit_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "mock LLM never received turn R request")?;
+
+    // Upgrade #1: G0 -> G1 while R is mid-turn.
+    let up1 = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert_success("upgrade G0 -> G1", &up1);
+    let info1 = json_out(&up1)?;
+    let pid1 = pid_of(&info1)?;
+    daemons.0.push(pid1);
+    assert_ne!(pid1, pid0);
+    assert_eq!(info1["url"].as_str(), Some(url.as_str()));
+    let (_, h1) = http_json(&url, "GET", "/v2/health", None)?;
+    let inst1 = h1["instanceId"].as_str().ok_or("no inst1")?.to_owned();
+    assert_ne!(inst1, inst0);
+    assert!(
+        alive(pid0),
+        "G0 must keep draining R after the first upgrade"
+    );
+
+    // Upgrade #2: G1 -> G2 while R is STILL mid-turn on G0.
+    let up2 = run(&scratch, &db, &["upgrade", "--json"])?;
+    assert_success("upgrade G1 -> G2", &up2);
+    let info2 = json_out(&up2)?;
+    let pid2 = pid_of(&info2)?;
+    daemons.0.push(pid2);
+    assert_ne!(pid2, pid1);
+    assert_ne!(pid2, pid0);
+    assert_eq!(
+        info2["url"].as_str(),
+        Some(url.as_str()),
+        "SCM_RIGHTS handoff must preserve the URL across the whole chain"
+    );
+    let (st, h2) = http_json(&url, "GET", "/v2/health", None)?;
+    assert_eq!(st, 200);
+    let inst2 = h2["instanceId"].as_str().ok_or("no inst2")?.to_owned();
+    assert_ne!(inst2, inst1);
+    assert_ne!(inst2, inst0);
+    assert!(parse_u64_field(&h2, "generation") >= 3);
+
+    // The middle generation G1 has no locally pinned sessions (R stays pinned to G0,
+    // whose drain-peer connection G2 inherits), so G1 must exit cleanly on its own.
+    wait_until(
+        "middle generation G1 exits",
+        Duration::from_secs(10),
+        || !alive(pid1),
+    )?;
+
+    // The chained upgrade must NOT interrupt G0 or R's in-flight turn: G0 is alive,
+    // R is still pinned to G0 via G2's view, and no assistant reply landed yet.
+    assert!(alive(pid0), "G0 exited while R was still mid-turn!");
+    let (st, r_info) = http_json(&url, "GET", &format!("/v2/sessions/{r_id}"), None)?;
+    assert_eq!(st, 200);
+    assert_eq!(r_info["reloadPending"], Value::Bool(true), "{r_info}");
+    assert_eq!(
+        r_info["pinnedServerInstance"].as_str(),
+        Some(inst0.as_str()),
+        "R must remain pinned to G0 across the chained upgrade: {r_info}"
+    );
+    let (st, msgs_mid) = http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)?;
+    assert_eq!(st, 200);
+    assert!(
+        !msgs_mid.to_string().contains("hello from gated mock"),
+        "turn R finished early; the gate did not hold it mid-turn: {msgs_mid}"
+    );
+
+    // Release the gate: R's turn completes inside G0, which commits via writes
+    // delegated directly to G2 (the live SQLite writer) now that G1 is gone.
+    if let Some(tx) = release_holder
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let _ = tx.send(());
+    }
+    wait_until(
+        "G2 observes R's completion delegated by G0",
+        Duration::from_secs(15),
+        || {
+            http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)
+                .ok()
+                .is_some_and(|(code, body)| {
+                    let s = body.to_string();
+                    code == 200
+                        && s.contains("hello from gated mock")
+                        && s.contains("FINISH_REASON")
+                })
+        },
+    )?;
+
+    // Reload R via G2 -> forwarded over the inherited drain connection to G0, which
+    // emits the per-session `serverStopping {"reason":"handoff"}` notice and unpins R.
+    let mut rel_r = Value::Null;
+    wait_until(
+        "reload R via G2 settles",
+        Duration::from_secs(5),
+        || match http_json(
+            &url,
+            "POST",
+            &format!("/v2/sessions/{r_id}/reload"),
+            Some(&json!({})),
+        ) {
+            Ok((200, body)) => {
+                rel_r = body;
+                true
+            }
+            _ => false,
+        },
+    )?;
+    assert_ne!(rel_r["session"]["reloadPending"], Value::Bool(true));
+    assert_eq!(
+        rel_r["session"]["pinnedServerInstance"].as_str(),
+        Some(inst2.as_str()),
+        "{rel_r}"
+    );
+    let frames = read_sse_until(
+        &mut r_sse,
+        "\"reason\":\"handoff\"",
+        Duration::from_secs(10),
+    )?;
+    assert!(
+        frames.contains("serverStopping"),
+        "R session SSE missing per-session handoff notice: {frames}"
+    );
+
+    // With its last pinned session unpinned, G0 exits cleanly, leaving G2 serving on
+    // the original URL with its discovery and control-socket files intact.
+    wait_until("G0 exits after R unpins", Duration::from_secs(10), || {
+        !alive(pid0)
+    })?;
+    assert!(alive(pid2), "successor G2 must remain running");
+    assert!(PathBuf::from(format!("{}.server.json", db.display())).exists());
+    // Long paths place the socket under the daemon's private runtime directory,
+    // not necessarily the test runner's. Exercise the socket from the same environment.
+    assert_success(
+        "G2 control reload",
+        &run(&scratch, &db, &["reload", "--json"])?,
+    );
+    let (st, h_final) = http_json(&url, "GET", "/v2/health", None)?;
+    assert_eq!(st, 200);
+    assert_eq!(h_final["ok"], Value::Bool(true));
+    assert_eq!(h_final["instanceId"].as_str(), Some(inst2.as_str()));
+
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     Ok(())
 }

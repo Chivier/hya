@@ -1260,6 +1260,7 @@ pub struct ServerState {
     pub(crate) instance_id: String,
     pub(crate) server_generation: Arc<AtomicU64>,
     pub(crate) draining: Arc<AtomicBool>,
+    pub(crate) drain_token: CancellationToken,
     pub(crate) drain_url: Arc<Mutex<Option<String>>>,
     pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
     pub(crate) tui_build_id: Arc<Mutex<String>>,
@@ -1348,6 +1349,7 @@ impl AppState {
                 instance_id: uuid::Uuid::now_v7().to_string(),
                 server_generation: Arc::new(AtomicU64::new(1)),
                 draining: Arc::new(AtomicBool::new(false)),
+                drain_token: CancellationToken::new(),
                 drain_url: Arc::new(Mutex::new(None)),
                 replacement_url: Arc::new(Mutex::new(None)),
                 tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
@@ -1526,6 +1528,24 @@ impl ServerState {
         *lock(&self.replacement_url) = Some(replacement_url);
         *lock(&self.drain_client) = Some(client);
         self.draining.store(true, Ordering::Release);
+        // Wake reload-related background work (config file watcher, SIGUSR1
+        // listener) so a draining predecessor stops reloading configs.
+        self.drain_token.cancel();
+    }
+    /// Like `spawn_background`, but the task additionally stops once this
+    /// process enters draining mode, so draining predecessors do not keep
+    /// running reload work (config watcher, SIGUSR1 Tier 1 reloads).
+    pub(crate) fn spawn_background_until_drained(
+        &self,
+        fut: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let drained = self.drain_token.clone();
+        self.spawn_background(async move {
+            tokio::select! {
+                () = drained.cancelled() => {}
+                () = fut => {}
+            }
+        });
     }
     #[must_use]
     pub(crate) fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {

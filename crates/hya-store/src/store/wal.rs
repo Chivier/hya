@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use libsqlite3_sys as ffi;
-use sqlx::ConnectOptions as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions as _, Connection as _};
 use tokio::sync::{Mutex, Notify};
 
 use crate::store::StoreError;
@@ -164,6 +164,10 @@ pub(super) struct WalCheckpointer {
     progress: Arc<WalProgress>,
     options: SqliteConnectOptions,
     conn: Mutex<Option<SqliteConnection>>,
+    /// Set under the `conn` lock by [`Self::stop_and_close`]; once set, no
+    /// path reopens the dedicated connection, so a draining predecessor
+    /// retains zero read-write SQLite connections after writer handoff.
+    closed: AtomicBool,
     stop: Notify,
     checkpoint_timeout: Duration,
 }
@@ -182,15 +186,21 @@ impl WalCheckpointer {
                 .busy_timeout(Duration::ZERO)
                 .pragma("wal_autocheckpoint", "0"),
             conn: Mutex::new(None),
+            closed: AtomicBool::new(false),
             stop: Notify::new(),
             checkpoint_timeout,
         })
     }
 
+    // The caller holds the `conn` lock through `slot`, ordering this load
+    // against the close in `stop_and_close`.
     async fn connect_if_needed<'a>(
         &self,
         slot: &'a mut Option<SqliteConnection>,
     ) -> Result<&'a mut SqliteConnection, StoreError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(sqlx::Error::PoolClosed.into());
+        }
         if slot.is_none() {
             let mut conn = self.options.connect().await?;
             sqlx::query("SELECT 1 FROM sqlite_schema LIMIT 1")
@@ -259,6 +269,51 @@ impl WalCheckpointer {
             }
             // Leave SQLite's checkpoint and writer locks free while readers drain.
             tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+        }
+    }
+
+    /// Best-effort, non-blocking `PRAGMA main.wal_checkpoint(TRUNCATE)`.
+    ///
+    /// The dedicated connection runs with `busy_timeout = 0`, so a reader
+    /// holding an old snapshot (or a concurrent checkpoint) makes this a
+    /// no-op instead of a stall: failures are non-fatal and never retried.
+    pub(super) async fn try_truncate(&self) {
+        let mut slot = self.conn.lock().await;
+        let result = async {
+            let conn = self.connect_if_needed(&mut slot).await?;
+            let (busy, _, _): (i64, i64, i64) =
+                sqlx::query_as("PRAGMA main.wal_checkpoint(TRUNCATE)")
+                    .fetch_one(&mut *conn)
+                    .await?;
+            Ok::<i64, StoreError>(busy)
+        }
+        .await;
+        match result {
+            Ok(0) => {
+                self.progress.bytes.store(0, Ordering::Relaxed);
+                self.progress.pressure.store(false, Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "best-effort WAL truncate skipped"),
+        }
+    }
+
+    /// Stop the background checkpoint task and close the dedicated SQLite
+    /// connection for good, so a draining predecessor holds no read-write
+    /// connection after writer handoff. Later checkpoint attempts are no-ops.
+    pub(super) async fn stop_and_close(&self) {
+        self.stop.notify_one();
+        // Mark closed under the lock so no concurrent caller reopens the
+        // connection between the take and the close.
+        let conn = {
+            let mut slot = self.conn.lock().await;
+            self.closed.store(true, Ordering::Relaxed);
+            slot.take()
+        };
+        if let Some(conn) = conn
+            && let Err(error) = conn.close().await
+        {
+            tracing::debug!(%error, "close WAL checkpointer connection failed");
         }
     }
 
@@ -450,5 +505,22 @@ mod tests {
         checkpointer.prepare_write(false).await?;
         assert!(checkpointer.conn.lock().await.is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_and_close_takes_the_connection_and_blocks_reopening() {
+        let progress = Arc::new(WalProgress::new(TEST_CEILING));
+        let checkpointer = WalCheckpointer::lazy(
+            SqliteConnectOptions::new(),
+            progress,
+            Duration::from_secs(1),
+        );
+        checkpointer.try_truncate().await;
+        assert!(checkpointer.conn.lock().await.is_some());
+        checkpointer.stop_and_close().await;
+        assert!(checkpointer.conn.lock().await.is_none());
+        // A later best-effort checkpoint must not reopen the connection.
+        checkpointer.try_truncate().await;
+        assert!(checkpointer.conn.lock().await.is_none());
     }
 }

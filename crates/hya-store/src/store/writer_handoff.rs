@@ -248,6 +248,22 @@ impl SessionStore {
         self.handoff.is_delegated()
     }
 
+    /// Best-effort, non-blocking `PRAGMA main.wal_checkpoint(TRUNCATE)` to keep
+    /// the WAL bounded.
+    ///
+    /// Runs on the dedicated checkpointer connection with `busy_timeout = 0`:
+    /// a reader holding an old snapshot (or a concurrent checkpoint) turns it
+    /// into a no-op instead of a stall. Does nothing for in-memory stores or
+    /// once writes are delegated to a successor process, which owns the WAL.
+    pub async fn try_checkpoint_wal(&self) {
+        if self.handoff.is_delegated() {
+            return;
+        }
+        if let Some(queue) = &self.write_queue {
+            queue.try_checkpoint_wal().await;
+        }
+    }
+
     /// Quiesce local writes, drain the `WriteQueue` to disk, and release
     /// `<db>.runtime-owner.lock` so a successor server can acquire writer ownership.
     pub async fn quiesce_for_handoff(
@@ -258,7 +274,14 @@ impl SessionStore {
         self.handoff.begin_quiesce()?;
         let raw_guard = match &self.write_queue {
             Some(queue) => match queue.acquire_raw_barrier().await {
-                Ok(guard) => Some(guard),
+                Ok(guard) => {
+                    // Local writes are drained behind the barrier: hand the
+                    // successor a truncated WAL. Best-effort and non-blocking
+                    // (`busy_timeout = 0`), so a reader holding an old snapshot
+                    // never adds handoff latency.
+                    queue.try_checkpoint_wal().await;
+                    Some(guard)
+                }
                 Err(err) => {
                     self.handoff.abort();
                     return Err(err);
@@ -498,6 +521,61 @@ mod tests {
         // Second runtime owner must still be rejected because lock was re-acquired.
         let other = SessionStore::connect_runtime(db_str).await;
         assert!(matches!(other, Err(StoreError::RuntimeOwnerBusy)));
+    }
+
+    #[tokio::test]
+    async fn handoff_checkpoints_wal_and_keeps_it_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wal-bound.db");
+        let db_str = db.to_str().unwrap();
+        let wal_path = dir.path().join("wal-bound.db-wal");
+        let old_owner = OwnerRunId::new();
+        let old_store = SessionStore::connect_runtime(db_str).await.unwrap();
+        old_store.claim_runtime_owner(old_owner).unwrap();
+
+        let sid = SessionId::new();
+        old_store
+            .append_event(sid, &session_created(sid))
+            .await
+            .unwrap();
+        for _ in 0..32 {
+            old_store
+                .append_event(sid, &assistant_started(sid))
+                .await
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+
+        // Quiesce drains local writes and truncates the WAL before the owner
+        // lock is released, so the successor starts from a bounded WAL.
+        let guard = old_store.quiesce_for_handoff(old_owner).await.unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+
+        let new_owner = OwnerRunId::new();
+        let new_store = SessionStore::connect_runtime_handoff(db_str).await.unwrap();
+        new_store.claim_runtime_owner(new_owner).unwrap();
+        let transport: Arc<dyn DelegatedWriteTransport> = Arc::new(LoopbackTransport {
+            target: new_store.clone(),
+        });
+        guard.commit(transport).await;
+        assert!(old_store.is_writer_delegated());
+
+        // Delegated writes land in the successor and regrow the shared WAL.
+        for _ in 0..32 {
+            old_store
+                .append_event(sid, &assistant_started(sid))
+                .await
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+
+        // The drained predecessor closed its writer pool and checkpointer, so
+        // its checkpoint request is a no-op and reopens no connection...
+        old_store.try_checkpoint_wal().await;
+        assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+        // ...while the successor, the sole writer, keeps the WAL bounded.
+        new_store.try_checkpoint_wal().await;
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
     }
 
     #[tokio::test]

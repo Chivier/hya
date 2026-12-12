@@ -1252,9 +1252,16 @@ impl WriteQueue {
 
     pub(super) async fn stop_for_drain(&self) {
         let inner = &self.0.0;
-        inner.wal.stop();
+        inner.wal.stop_and_close().await;
         inner.shutdown.notify_one();
         inner.writer_pool.close().await;
+    }
+
+    /// Best-effort, non-blocking `PRAGMA main.wal_checkpoint(TRUNCATE)` on the
+    /// dedicated checkpointer connection (`busy_timeout = 0`); a reader holding
+    /// an old snapshot turns it into a no-op instead of a stall.
+    pub(super) async fn try_checkpoint_wal(&self) {
+        self.0.0.wal.try_truncate().await;
     }
 
     /// Keep the acknowledged tail alive while a tree replay takes its SQL snapshot.

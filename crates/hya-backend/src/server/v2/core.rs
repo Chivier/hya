@@ -211,19 +211,26 @@ pub(super) async fn reload_session(
     }
 
     // Case 3: Steady-state Tier 1 generation rebind on current server.
-    if st.is_busy(s) {
-        if !req.force_cancel {
-            st.engine.mark_rebind_on_next_start(s);
-            return Err(V2Error::failed_precondition(
-                "session has an active turn; pass force_cancel=true or cancel it first",
-            ));
+    if st.is_busy(s) && !req.force_cancel {
+        st.engine.mark_rebind_on_next_start(s);
+        return Err(V2Error::failed_precondition(
+            "session has an active turn; pass force_cancel=true or cancel it first",
+        ));
+    }
+    if req.force_cancel {
+        // Match Case 2: cancel the full session tree (root plus subagents) so
+        // the generation rebind below does not fail on busy descendants.
+        let tree = st.collect_session_tree(s).await;
+        if tree.iter().any(|&sid| st.is_busy(sid)) {
+            for &sid in &tree {
+                let _ = st.cancel_run(sid).await;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                st.runs.wait_sessions_idle(&tree),
+            )
+            .await;
         }
-        let _ = st.cancel_run(s).await;
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            st.runs.wait_sessions_idle(&[s]),
-        )
-        .await;
     }
     let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
         Ok(pair) => pair,

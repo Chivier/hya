@@ -51,7 +51,7 @@ impl ServerReloader {
     pub(crate) fn spawn_watcher(self: &Arc<Self>) {
         let notify = self.catalog_refresh.subscribe_notify();
         let reloader = Arc::clone(self);
-        self.state.spawn_background(async move {
+        self.state.spawn_background_until_drained(async move {
             loop {
                 notify.notified().await;
                 // Coalesce burst writes briefly (e.g. editor rename/save sequences).

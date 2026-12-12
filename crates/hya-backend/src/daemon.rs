@@ -23,9 +23,9 @@ use tokio_util::sync::CancellationToken;
 use crate::cli_args::{RelayFlags, ServerCommand};
 use crate::daemon_handoff::{
     ControlReloadSummary, ControlRequest, ControlResponse, DrainClient, DrainControlHandler,
-    DrainingPeers, HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, ReloadUnpinResult,
-    bind_control_socket, owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request,
-    send_json_with_fds, verify_peer_uid,
+    DrainingPeers, HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, MAX_HANDOFF_FDS,
+    ReloadUnpinResult, SuspendedPeers, bind_control_socket, owned_fd_to_tcp_listener,
+    recv_json_with_fds, send_control_request, send_json_with_fds, verify_peer_uid,
 };
 use crate::headless::HangupSignals;
 use crate::relay;
@@ -899,6 +899,7 @@ async fn collect_pinned_sessions(state: &crate::server::AppState) -> Vec<Session
 }
 
 struct AdoptedHandoff {
+    inherited: SuspendedPeers,
     stream: UnixStream,
     payload: HandoffPayload,
     main_lis: tokio::net::TcpListener,
@@ -933,8 +934,9 @@ async fn perform_successor_handoff_prepare(
         successor_tui_build_id: tui_build_id.to_owned(),
     };
     send_json_with_fds(&mut stream, &prepare, &[]).await?;
-    let (resp, fds): (ControlResponse, Vec<OwnedFd>) = recv_json_with_fds(&mut stream, 8).await?;
-    let (fd_kinds, payload) = match resp {
+    let (resp, fds): (ControlResponse, Vec<OwnedFd>) =
+        recv_json_with_fds(&mut stream, MAX_HANDOFF_FDS).await?;
+    let (fd_kinds, mut payload) = match resp {
         ControlResponse::HandoffAccepted { fd_kinds, payload } => (fd_kinds, *payload),
         ControlResponse::Error { code, message } => {
             bail!("predecessor rejected handoff ({code}): {message}");
@@ -949,6 +951,7 @@ async fn perform_successor_handoff_prepare(
     );
     let mut main_lis = None;
     let mut extra_lis = None;
+    let mut inherited = Vec::new();
     for (kind, fd) in fd_kinds.into_iter().zip(fds) {
         match kind {
             HandoffFdKind::MainListener => {
@@ -957,12 +960,26 @@ async fn perform_successor_handoff_prepare(
             HandoffFdKind::GrpcListener => {
                 extra_lis = Some(owned_fd_to_tcp_listener(fd)?);
             }
-            HandoffFdKind::DrainPeer { .. } => {}
+            HandoffFdKind::DrainPeer { instance_id } => {
+                let index = payload
+                    .inherited_peers
+                    .iter()
+                    .position(|p| p.instance_id == instance_id)
+                    .context("missing drain peer metadata")?;
+                let socket = std::os::unix::net::UnixStream::from(fd);
+                socket.set_nonblocking(true)?;
+                inherited.push((
+                    payload.inherited_peers.swap_remove(index),
+                    UnixStream::from_std(socket)?,
+                ));
+            }
         }
     }
+    ensure!(payload.inherited_peers.is_empty(), "missing drain peer FD");
     let main_lis = main_lis.context("predecessor did not transfer MainListener FD")?;
     let new_generation = payload.old_generation.saturating_add(1).max(2);
     Ok(AdoptedHandoff {
+        inherited,
         stream,
         payload,
         main_lis,
@@ -1073,7 +1090,14 @@ pub(crate) async fn cmd_serve(
         let sel = cfg.settings.builtin_bundles().clone();
         let exclude_recovery: HashSet<SessionId> = adopted
             .as_ref()
-            .map(|h| h.payload.pinned_sessions.iter().copied().collect())
+            .map(|h| {
+                h.payload
+                    .pinned_sessions
+                    .iter()
+                    .chain(h.inherited.iter().flat_map(|(p, _)| &p.pinned_sessions))
+                    .copied()
+                    .collect()
+            })
             .unwrap_or_default();
         let engine =
             crate::app::ServerEngine::build_with_handoff(store.clone(), cfg, &exclude_recovery)
@@ -1155,6 +1179,7 @@ pub(crate) async fn cmd_serve(
             let publisher: crate::daemon_handoff::EnvelopePublisher = Arc::new(move |envs| {
                 eng.publish_envelopes(envs.to_vec());
             });
+            draining_peers.attach_inherited(ho.inherited, &store, &publisher);
             draining_peers.attach_peer(
                 ho.stream,
                 ho.payload.old_instance_id,
@@ -1333,7 +1358,7 @@ pub(crate) async fn cmd_serve(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
             .ok()
             .map(|mut sig| {
-                tokio::spawn(async move {
+                rt.app_state().spawn_background_until_drained(async move {
                     while sig.recv().await.is_some() {
                         if let Err(err) = rc.reload_server(None, false).await {
                             tracing::warn!(error = %err.message(), "SIGUSR1 Tier 1 reload failed");
@@ -1532,6 +1557,7 @@ pub(crate) async fn cmd_serve(
                         ShutdownReason::parse(v["reason"].as_str()?)
                     })
                     .unwrap_or(ShutdownReason::Signal);
+                draining_peers.shutdown().await;
                 rt.drain(reason, || stopping.cancel()).await;
                 LoopBreak::Signal
             }
@@ -1621,6 +1647,28 @@ pub(crate) async fn cmd_serve(
                     continue;
                 };
 
+                let suspended = draining_peers.suspend_for_handoff().await;
+                let resume_after_abort = |peers| {
+                    let eng = Arc::clone(&rt.app_state().engine);
+                    let publisher: crate::daemon_handoff::EnvelopePublisher =
+                        Arc::new(move |envs| eng.publish_envelopes(envs.to_vec()));
+                    draining_peers.attach_inherited(peers, rt.app_state().store(), &publisher);
+                };
+                if suspended.len() + 1 + usize::from(cur_extra.is_some()) > MAX_HANDOFF_FDS {
+                    resume_after_abort(suspended);
+                    let _ = send_json_with_fds(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            code: "too_many_peers".into(),
+                            message: "too many draining peers to transfer".into(),
+                        },
+                        &[],
+                    )
+                    .await;
+                    main_lis = cur_main;
+                    extra_lis = cur_extra;
+                    continue;
+                }
                 let quiesce_guard = match rt.app_state().store().quiesce_for_handoff(owner).await {
                     Ok(g) => g,
                     Err(err) => {
@@ -1633,6 +1681,7 @@ pub(crate) async fn cmd_serve(
                             &[],
                         )
                         .await;
+                        resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
                         continue;
@@ -1652,6 +1701,7 @@ pub(crate) async fn cmd_serve(
                             &[],
                         )
                         .await;
+                        resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
                         continue;
@@ -1666,7 +1716,16 @@ pub(crate) async fn cmd_serve(
                     fds.push(ex.as_raw_fd());
                     fd_kinds.push(HandoffFdKind::GrpcListener);
                 }
+                let mut inherited_peers = Vec::new();
+                for (meta, socket) in &suspended {
+                    fds.push(socket.as_raw_fd());
+                    fd_kinds.push(HandoffFdKind::DrainPeer {
+                        instance_id: meta.instance_id.clone(),
+                    });
+                    inherited_peers.push(meta.clone());
+                }
                 let payload = HandoffPayload {
+                    inherited_peers,
                     db: db.clone(),
                     main_url: url.clone(),
                     grpc_url: extra_url.clone(),
@@ -1691,6 +1750,7 @@ pub(crate) async fn cmd_serve(
                 .is_err()
                 {
                     let _ = quiesce_guard.abort();
+                    resume_after_abort(suspended);
                     main_lis = cur_main;
                     extra_lis = cur_extra;
                     continue;
@@ -1710,6 +1770,7 @@ pub(crate) async fn cmd_serve(
                             l.published = false;
                             l.owns_control_socket = false;
                         }
+                        draining_peers.commit_handoff_drop(suspended);
                         ctl_stop.cancel();
                         rh.disconnect_control_keep_streams().await;
                         // Trigger Hyper graceful_shutdown on inherited listeners' connections
@@ -1763,6 +1824,7 @@ pub(crate) async fn cmd_serve(
                         let _ = quiesce_guard.abort();
                         let _ =
                             send_json_with_fds(&mut stream, &ControlResponse::Aborted, &[]).await;
+                        resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
                         continue;
