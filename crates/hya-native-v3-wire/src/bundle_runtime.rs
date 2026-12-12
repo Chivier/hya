@@ -615,7 +615,8 @@ pub unsafe fn enter_managed(
             1
         };
         let rt = Builder::new_multi_thread()
-            .enable_all()
+            .enable_io()
+            .enable_time()
             .worker_threads(w)
             .max_blocking_threads(2)
             .thread_name(format!("hya-v3:{bundle_id}"))
