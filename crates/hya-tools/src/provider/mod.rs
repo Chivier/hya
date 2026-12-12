@@ -910,6 +910,17 @@ pub mod kinds {
         pub fn labels(&self) -> impl Iterator<Item = &str> {
             self.kinds.keys().map(String::as_str)
         }
+        /// Returns who registered a kind: a bundle id, or `core` for hya's
+        /// built-in OpenAI-compatible protocol.
+        #[must_use]
+        pub fn source(&self, l: &str) -> Option<&str> {
+            self.kinds.get(l).map(|(src, _)| src.as_str())
+        }
+        /// Returns who registered a sign-in flow: a bundle id.
+        #[must_use]
+        pub fn flow_source(&self, t: &str) -> Option<&str> {
+            self.flows.get(t).map(|(src, _)| src.as_str())
+        }
         pub fn oauth_types(&self) -> impl Iterator<Item = &str> {
             self.flows.keys().map(String::as_str)
         }

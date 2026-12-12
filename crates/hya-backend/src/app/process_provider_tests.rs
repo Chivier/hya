@@ -271,6 +271,8 @@ assets:
     };
     let kinds = load_from_active(&active).await.unwrap();
     assert!(kinds.protocol("mock-proc").is_some());
+    // "Add provider" names the bundle that registered the kind.
+    assert_eq!(kinds.source("mock-proc"), Some("hya/provider-anthropic"));
     assert!(kinds.protocol("claude-sdk").is_some());
     let pk = kinds.process_provider("claude-sdk").unwrap();
     assert_eq!(pk.kind(), "mock-proc");

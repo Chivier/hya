@@ -137,7 +137,9 @@ enum ProviderTypeAuth {
 // One kind of provider a person can add.
 message ProviderType {
   // Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a
-  // custom endpoint, or `sign-in:<oauth_type>` for a sign-in flow.
+  // custom endpoint, `bundle:<kind>` for a provider a bundle runs itself
+  // (a process provider, such as one that drives a local CLI), or
+  // `sign-in:<oauth_type>` for a sign-in flow.
   string id = 1;
   // Short name for a picker.
   string label = 2;
@@ -158,6 +160,10 @@ message ProviderType {
   // `base_url`, `api_key` and `proxy` to `UpsertProvider`, and
   // `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`.
   repeated FormField fields = 9;
+  // Bundle that registered the protocol or sign-in flow, such as
+  // `anyin233/agy`; empty for hya's built-in protocol and presets. A type
+  // appears when its bundle is enabled and leaves when it is removed.
+  string bundle_id = 10;
 }
 
 // What a form field holds.

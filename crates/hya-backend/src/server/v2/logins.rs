@@ -8,10 +8,10 @@ use hya_api::v2 as pb;
 
 use crate::app::config;
 use crate::app::provider_control::ProviderManager;
+use crate::app::provider_kinds::ProviderKinds;
 use crate::app::provider_login::{
     CODE_FIELD, LoginError, LoginPhase, LoginSnapshot, LoginStart, LoginStep,
 };
-use crate::provider::ProviderKinds;
 use crate::provider::login::LoginWait;
 use crate::server::ServerState;
 use crate::server::v2::{Json, QMap, V2Error, V2Res, query_request};
@@ -170,6 +170,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             oauth_type: String::new(),
             supports_loopback: false,
             fields,
+            bundle_id: String::new(),
         });
     }
     for label in kinds.labels() {
@@ -180,7 +181,17 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         if protocol.kind() != label {
             continue;
         }
+        let bundle_id = kinds
+            .source(label)
+            .filter(|src| *src != "core")
+            .unwrap_or_default()
+            .to_owned();
+        if kinds.process_provider(label).is_some() {
+            out.push(process_type(label, protocol.description(), bundle_id));
+            continue;
+        }
         out.push(pb::ProviderType {
+            bundle_id,
             id: format!("protocol:{label}"),
             label: format!("Custom {label} endpoint"),
             description: protocol.description().into(),
@@ -219,6 +230,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         // default provider id, and the person can change it.
         let suggested = oauth_type.split('-').next().unwrap_or(oauth_type);
         out.push(pb::ProviderType {
+            bundle_id: kinds.flow_source(oauth_type).unwrap_or_default().to_owned(),
             id: format!("sign-in:{oauth_type}"),
             label: oauth_type.into(),
             description: format!(
@@ -253,6 +265,52 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         });
     }
     out
+}
+
+/// The type of a provider a bundle runs itself. hya still needs an
+/// `http(s)` base URL in the entry, which such a provider may ignore, so the
+/// form starts with a placeholder the person can replace.
+///
+/// * `kind` - the process provider's kind.
+/// * `description` - what the bundle says it is.
+/// * `bundle_id` - the bundle that registered it.
+fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::ProviderType {
+    use pb::FormFieldKind as K;
+    pb::ProviderType {
+        id: format!("bundle:{kind}"),
+        label: kind.into(),
+        description: if description.is_empty() {
+            format!("Models served by the {bundle_id} bundle.")
+        } else {
+            description.into()
+        },
+        auth: pb::ProviderTypeAuth::None as i32,
+        kind: kind.into(),
+        suggested_provider_id: kind.into(),
+        oauth_type: String::new(),
+        supports_loopback: false,
+        fields: vec![
+            id_field(kind),
+            field(
+                "base_url",
+                "Base URL",
+                "Passed to the bundle's provider; keep the default unless its documentation asks for an endpoint.",
+                K::Url,
+                true,
+                &format!("http://{kind}.invalid"),
+            ),
+            field(
+                "api_key",
+                "API key",
+                "Only if the bundle's documentation asks for one; most sign in on their own.",
+                K::Secret,
+                false,
+                "",
+            ),
+            proxy_field(),
+        ],
+        bundle_id,
+    }
 }
 
 /// The form of a "paste the code" step.
@@ -396,4 +454,32 @@ pub(super) async fn cancel_provider_login(
 ) -> V2Res<pb::ProviderLogin> {
     let snap = manager(&st)?.logins().cancel(&id).map_err(api_error)?;
     Ok(Json(to_pb(&st, snap)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_provider_is_a_bundle_type_with_a_ready_form() {
+        let t = process_type("agy", "Gemini through agy", "anyin233/agy".into());
+        assert_eq!(
+            (t.id.as_str(), t.label.as_str(), t.bundle_id.as_str()),
+            ("bundle:agy", "agy", "anyin233/agy")
+        );
+        assert_eq!(t.suggested_provider_id, "agy");
+        let keys: Vec<&str> = t.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["provider_id", "base_url", "api_key", "proxy"]);
+        // Required fields start filled, so the form can be sent as is.
+        assert!(
+            t.fields
+                .iter()
+                .filter(|f| f.required)
+                .all(|f| !f.default_value.is_empty()),
+            "{t:?}"
+        );
+        let unnamed = process_type("x", "", "acme/x".into());
+        assert!(unnamed.description.contains("acme/x"), "{unnamed:?}");
+    }
 }

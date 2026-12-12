@@ -2844,7 +2844,9 @@ pub struct ListProviderTypesResponse {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderType {
     /// Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a
-    /// custom endpoint, or `sign-in:<oauth_type>` for a sign-in flow.
+    /// custom endpoint, `bundle:<kind>` for a provider a bundle runs itself
+    /// (a process provider, such as one that drives a local CLI), or
+    /// `sign-in:<oauth_type>` for a sign-in flow.
     #[prost(string, tag = "1")]
     #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
     pub id: ::prost::alloc::string::String,
@@ -2890,6 +2892,12 @@ pub struct ProviderType {
     #[prost(message, repeated, tag = "9")]
     #[serde(rename = "fields", skip_serializing_if = "Vec::is_empty")]
     pub fields: ::prost::alloc::vec::Vec<FormField>,
+    /// Bundle that registered the protocol or sign-in flow, such as
+    /// `anyin233/agy`; empty for hya's built-in protocol and presets. A type
+    /// appears when its bundle is enabled and leaves when it is removed.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "bundleId", skip_serializing_if = "String::is_empty")]
+    pub bundle_id: ::prost::alloc::string::String,
 }
 /// One field of a form a server or bundle asks a client to show.
 #[derive(serde::Serialize)]

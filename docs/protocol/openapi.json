@@ -1676,6 +1676,9 @@
             "items": {
               "$ref": "#/components/schemas/FormField"
             }
+          },
+          "bundle_id": {
+            "type": "string"
           }
         }
       },

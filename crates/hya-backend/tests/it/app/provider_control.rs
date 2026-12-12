@@ -1125,6 +1125,15 @@ async fn provider_types_and_remove_inner() {
     assert_eq!(sign_in["auth"], "PROVIDER_TYPE_AUTH_SIGN_IN");
     assert_eq!(sign_in["oauthType"], "acme-oauth");
     assert_eq!(sign_in["suggestedProviderId"], "acme");
+    // Types name the bundle that registered their protocol or flow.
+    assert_eq!(sign_in["bundleId"], "test/bundle");
+    let wire = types
+        .iter()
+        .find(|t| t["id"] == "protocol:acme-wire")
+        .unwrap();
+    assert_eq!(wire["bundleId"], "test/bundle");
+    let core = types.iter().find(|t| t["id"] == "protocol:openai").unwrap();
+    assert_eq!(core.get("bundleId"), None, "{core}");
     assert_eq!(sign_in["fields"][0]["key"], "provider_id");
     let ollama = types.iter().find(|t| t["id"] == "preset:ollama").unwrap();
     assert_eq!(ollama["auth"], "PROVIDER_TYPE_AUTH_NONE");
