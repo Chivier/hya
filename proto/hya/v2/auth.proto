@@ -159,6 +159,8 @@ message ProviderType {
   // `base_url`, `api_key` and `proxy` to `UpsertProvider`, and
   // `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`.
   repeated FormField fields = 9;
+  // Only offer this flow to clients with a browser on the server's machine.
+  bool requires_loopback = 10;
 }
 
 // What a form field holds.
@@ -203,7 +205,7 @@ message StartProviderLoginRequest {
   string oauth_type = 2;
   // The client runs on the server's machine, so a browser it opens can
   // reach the server's loopback listener. When false, a flow that offers a
-  // pasted code uses it instead.
+  // pasted code uses it instead. A flow with requires_loopback is rejected.
   bool local = 3;
   // Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits).
   string label = 4;

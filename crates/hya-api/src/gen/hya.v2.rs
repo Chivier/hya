@@ -2049,8 +2049,8 @@ pub mod catalog_client {
         }
         /// Remove a provider from `models.toml` together with its saved
         /// credentials and cached models (what `hya provider remove` does), and
-        /// apply it live. A preset id keeps working from its built-in defaults
-        /// when an environment key is set.
+        /// apply it live. An environment key alone does not restore a removed
+        /// provider entry. Automatic discovery of local providers still applies.
         ///
         /// hya.http: DELETE /v2/providers/{provider_id}
         pub async fn remove_provider(
@@ -2594,6 +2594,13 @@ pub struct ProviderType {
     #[prost(message, repeated, tag = "9")]
     #[serde(rename = "fields", skip_serializing_if = "Vec::is_empty")]
     pub fields: ::prost::alloc::vec::Vec<FormField>,
+    /// Only offer this flow to clients with a browser on the server's machine.
+    #[prost(bool, tag = "10")]
+    #[serde(
+        rename = "requiresLoopback",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub requires_loopback: bool,
 }
 /// One field of a form a server or bundle asks a client to show.
 #[derive(serde::Serialize)]
@@ -2650,7 +2657,7 @@ pub struct StartProviderLoginRequest {
     pub oauth_type: ::prost::alloc::string::String,
     /// The client runs on the server's machine, so a browser it opens can
     /// reach the server's loopback listener. When false, a flow that offers a
-    /// pasted code uses it instead.
+    /// pasted code uses it instead. A flow with requires_loopback is rejected.
     #[prost(bool, tag = "3")]
     #[serde(rename = "local", skip_serializing_if = "crate::protojson::is_default")]
     pub local: bool,

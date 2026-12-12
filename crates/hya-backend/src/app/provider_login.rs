@@ -131,7 +131,7 @@ pub(crate) enum LoginError {
 }
 
 /// Runs once a sign-in has saved its account, with the provider id.
-type AfterLogin = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+type AfterLogin = Box<dyn FnOnce(String) -> BoxFuture<'static, ()> + Send>;
 
 /// Where a sign-in writes; `None` means hya's usual files.
 #[derive(Clone, Debug, Default)]
@@ -195,20 +195,22 @@ impl ProviderLogins {
     ///
     /// * `manager` - provider control, for the flows and the live rebuild.
     /// * `start` - what to sign in to.
+    /// * `on_refresh` - publishes the updated catalog to connected clients.
     pub(crate) fn start(
         &self,
         manager: &ProviderManager,
         start: LoginStart,
+        on_refresh: impl FnOnce() + Send + 'static,
     ) -> Result<LoginSnapshot, LoginError> {
         let kinds = manager.shared_kinds().load_full();
         let manager = manager.clone();
-        let after: AfterLogin = Arc::new(move |provider: String| {
-            let manager = manager.clone();
+        let after: AfterLogin = Box::new(move |provider: String| {
             Box::pin(async move {
                 // The account is saved either way; a failed rebuild only
                 // delays when its models show up.
-                if let Err(e) = manager.refresh_provider(&provider).await {
-                    tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}");
+                match manager.refresh_provider(&provider).await {
+                    Ok(_) => on_refresh(),
+                    Err(e) => tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}"),
                 }
             })
         });
@@ -239,6 +241,12 @@ impl ProviderLogins {
                 if known.is_empty() { "none" } else { &known }
             )));
         };
+        if !start.local && kind.flow.requires_loopback() {
+            return Err(LoginError::Invalid(format!(
+                "sign-in flow `{}` requires a browser on the server's machine",
+                kind.flow.oauth_type()
+            )));
+        }
         let loopback = start.local && kind.flow.supports_loopback();
         let oauth_type = kind.flow.oauth_type().to_owned();
         let mut logins = lock(&self.logins);
@@ -463,9 +471,11 @@ mod tests {
     use hya_native_v3_wire::domain::{MessageId, SessionId};
 
     /// A flow that asks for a pasted code and accepts only `good#state`.
-    struct PasteFlow;
+    struct TestFlow {
+        local_only: bool,
+    }
 
-    impl ProviderAuthFlow for PasteFlow {
+    impl ProviderAuthFlow for TestFlow {
         fn oauth_type(&self) -> &'static str {
             "test-plan"
         }
@@ -474,6 +484,12 @@ mod tests {
         }
         fn default_model(&self) -> &'static str {
             "model"
+        }
+        fn supports_loopback(&self) -> bool {
+            self.local_only
+        }
+        fn requires_loopback(&self) -> bool {
+            self.local_only
         }
         fn login(
             &self,
@@ -519,7 +535,7 @@ mod tests {
         }
     }
 
-    impl Protocol for PasteFlow {
+    impl Protocol for TestFlow {
         fn kind(&self) -> &str {
             "test-oauth"
         }
@@ -543,14 +559,14 @@ mod tests {
         }
     }
 
-    /// Flows with [`PasteFlow`] registered.
-    fn kinds() -> Arc<ProviderKinds> {
+    /// Flows with [`TestFlow`] registered.
+    fn kinds(local_only: bool) -> Arc<ProviderKinds> {
         let mut k = ProviderKinds::core();
         k.register(
             "test",
             ProviderKindEntry {
-                protocol: Arc::new(PasteFlow),
-                auth_flow: Some(Arc::new(PasteFlow)),
+                protocol: Arc::new(TestFlow { local_only }),
+                auth_flow: Some(Arc::new(TestFlow { local_only })),
             },
         )
         .unwrap();
@@ -567,7 +583,7 @@ mod tests {
         launch_with_after(
             logins,
             dir,
-            Arc::new(move |p| {
+            Box::new(move |p| {
                 lock(&after).push(p);
                 Box::pin(async {})
             }),
@@ -580,7 +596,7 @@ mod tests {
         after: AfterLogin,
     ) -> Result<LoginSnapshot, LoginError> {
         logins.launch(
-            kinds(),
+            kinds(false),
             LoginStart {
                 provider: "acme".into(),
                 oauth_type: "test-plan".into(),
@@ -670,9 +686,9 @@ mod tests {
         let first = launch_with_after(&logins, dir.path(), {
             let refreshing = Arc::clone(&refreshing);
             let finish = Arc::clone(&finish);
-            Arc::new(move |_| {
+            Box::new(move |_| {
                 refreshing.notify_one();
-                Box::pin(Arc::clone(&finish).notified_owned())
+                Box::pin(finish.notified_owned())
             })
         })
         .unwrap();
@@ -751,25 +767,30 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flow_is_refused() {
+    fn invalid_or_local_only_flow_is_refused_before_starting() {
         let logins = ProviderLogins::default();
-        let err = logins
-            .launch(
-                kinds(),
-                LoginStart {
-                    provider: "acme".into(),
-                    oauth_type: "nope".into(),
-                    local: true,
-                    label: None,
-                    new_account: false,
-                    account: None,
-                    base_url: None,
-                    proxy: None,
-                },
-                LoginPaths::default(),
-                Arc::new(|_| Box::pin(async {})),
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("test-plan"), "{err}");
+        for (oauth_type, expected) in [
+            ("nope", "test-plan"),
+            ("test-plan", "browser on the server"),
+        ] {
+            let err = logins
+                .launch(
+                    kinds(true),
+                    LoginStart {
+                        provider: "acme".into(),
+                        oauth_type: oauth_type.into(),
+                        local: false,
+                        label: None,
+                        new_account: false,
+                        account: None,
+                        base_url: None,
+                        proxy: None,
+                    },
+                    LoginPaths::default(),
+                    Box::new(|_| Box::pin(async {})),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 }

@@ -169,6 +169,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             suggested_provider_id: (*id).into(),
             oauth_type: String::new(),
             supports_loopback: false,
+            requires_loopback: false,
             fields,
         });
     }
@@ -189,6 +190,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             suggested_provider_id: String::new(),
             oauth_type: String::new(),
             supports_loopback: false,
+            requires_loopback: false,
             fields: vec![
                 id_field(""),
                 field(
@@ -230,6 +232,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             suggested_provider_id: suggested.into(),
             oauth_type: oauth_type.into(),
             supports_loopback: kind.flow.supports_loopback(),
+            requires_loopback: kind.flow.requires_loopback(),
             fields: vec![
                 id_field(suggested),
                 field(
@@ -340,6 +343,7 @@ pub(super) async fn start_provider_login(
     Json(req): Json<pb::StartProviderLoginRequest>,
 ) -> V2Res<pb::ProviderLogin> {
     let m = manager(&st)?;
+    let notify = st.clone();
     let snap = m
         .logins()
         .start(
@@ -357,6 +361,7 @@ pub(super) async fn start_provider_login(
                     .filter(|p| !p.trim().is_empty())
                     .map(crate::provider::SecretString::new),
             },
+            move || notify.notify_catalog_updated(),
         )
         .map_err(api_error)?;
     Ok(Json(to_pb(&st, snap)))

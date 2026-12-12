@@ -2754,6 +2754,7 @@ assets:
         let oauth_kind = kinds.oauth_kind("mock-claude-plan").unwrap();
         assert_eq!(oauth_kind.flow.oauth_type(), "mock-claude-plan");
         assert!(oauth_kind.flow.supports_loopback());
+        assert!(!oauth_kind.flow.requires_loopback());
         assert!(!oauth_kind.flow.supports_revoke());
 
         // Discovery honors OAuth account-level base_url and case-insensitive header overrides.

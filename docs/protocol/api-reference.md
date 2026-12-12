@@ -256,8 +256,8 @@ list into the model cache, and apply it live.
 
 Remove a provider from `models.toml` together with its saved
 credentials and cached models (what `hya provider remove` does), and
-apply it live. A preset id keeps working from its built-in defaults
-when an environment key is set.
+apply it live. An environment key alone does not restore a removed
+provider entry. Automatic discovery of local providers still applies.
 
 
 ### `Catalog.RefreshBundles`
@@ -1182,6 +1182,7 @@ One kind of provider a person can add.
 | `oauth_type` (7) | `string` | For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`. |
 | `supports_loopback` (8) | `bool` | For a sign-in flow: whether it can finish through hya's loopback listener, which needs a browser on the server's machine. |
 | `fields` (9) | `repeated FormField` | The form to show, in order. Keys a client passes on: `provider_id`, `base_url`, `api_key` and `proxy` to `UpsertProvider`, and `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`. |
+| `requires_loopback` (10) | `bool` | Only offer this flow to clients with a browser on the server's machine. |
 
 ### `FormField`
 
@@ -1205,7 +1206,7 @@ One field of a form a server or bundle asks a client to show.
 |---|---|---|
 | `provider_id` (1) | `string` | Provider id the account is saved under; created in `models.toml` when missing. |
 | `oauth_type` (2) | `string` | Sign-in flow, a `ProviderType.oauth_type`. |
-| `local` (3) | `bool` | The client runs on the server's machine, so a browser it opens can reach the server's loopback listener. When false, a flow that offers a pasted code uses it instead. |
+| `local` (3) | `bool` | The client runs on the server's machine, so a browser it opens can reach the server's loopback listener. When false, a flow that offers a pasted code uses it instead. A flow with requires_loopback is rejected. |
 | `label` (4) | `string` | Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits). |
 | `new_account` (5) | `bool` | Add another account instead of replacing the active one. |
 | `account` (6) | `optional uint32` | Sign in again to this existing account id. |

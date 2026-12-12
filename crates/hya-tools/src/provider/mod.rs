@@ -1892,6 +1892,10 @@ pub mod oauth {
         fn supports_loopback(&self) -> bool {
             false
         }
+        /// Whether sign-in requires a browser on the server's machine.
+        fn requires_loopback(&self) -> bool {
+            false
+        }
         fn supports_revoke(&self) -> bool {
             false
         }

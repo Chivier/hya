@@ -49,8 +49,8 @@ service Catalog {
 
   // Remove a provider from `models.toml` together with its saved
   // credentials and cached models (what `hya provider remove` does), and
-  // apply it live. A preset id keeps working from its built-in defaults
-  // when an environment key is set.
+  // apply it live. An environment key alone does not restore a removed
+  // provider entry. Automatic discovery of local providers still applies.
   //
   // hya.http: DELETE /v2/providers/{provider_id}
   rpc RemoveProvider(RemoveProviderRequest) returns (RemoveProviderResponse);

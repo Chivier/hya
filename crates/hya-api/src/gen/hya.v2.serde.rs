@@ -741,6 +741,7 @@ crate::protojson::impl_de_msg!(
         (oauth_type, "oauthType" | "oauth_type", plain),
         (supports_loopback, "supportsLoopback" | "supports_loopback", plain),
         (fields, "fields", plain),
+        (requires_loopback, "requiresLoopback" | "requires_loopback", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
