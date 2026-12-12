@@ -140,6 +140,9 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/health" => get(core::health);
         "/v2/location" => get(core::location);
         "/v2/server:reload" => post(core::reload_server);
+        "/v2/system/update/check" => get(core::check_update);
+        "/v2/system/update:apply" => post(core::apply_update);
+        "/v2/system/update:rollback" => post(core::rollback_update);
         "/v2/config" => get(core::get_config).patch(core::update_config);
         "/v2/bootstrap" => get(core::bootstrap);
         "/v2/tui-hydrate" => post(core::hydrate_tui);

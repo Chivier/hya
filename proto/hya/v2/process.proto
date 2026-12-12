@@ -56,6 +56,26 @@ service Process {
   //
   // hya.http: POST /v2/server:reload
   rpc ReloadServer(ReloadServerRequest) returns (ReloadServerResponse);
+
+  // Check whether a newer prebuilt `hya` release is available, whether
+  // coordinated bundle updates are needed, and whether zero-downtime Tier 2
+  // handoff is supported.
+  //
+  // hya.http: GET /v2/system/update/check
+  rpc CheckUpdate(CheckUpdateRequest) returns (CheckUpdateResponse);
+
+  // Start a detached in-app `hya update` upgrade against the running
+  // installation. Structured progress is streamed over `StreamGlobalEvents`
+  // via `UpdateProgress` frames.
+  //
+  // hya.http: POST /v2/system/update:apply
+  rpc ApplyUpdate(ApplyUpdateRequest) returns (ApplyUpdateResponse);
+
+  // Roll back the active release symlink to `previous` and perform a reverse
+  // Tier 2 handoff on running daemons.
+  //
+  // hya.http: POST /v2/system/update:rollback
+  rpc RollbackUpdate(RollbackUpdateRequest) returns (RollbackUpdateResponse);
 }
 
 message GetHealthRequest {}
@@ -102,6 +122,8 @@ message LocationInfo {
   string replacement_url = 9;
   // Digest/version fingerprint of the installed TUI + SDK assets on disk next to the server.
   string tui_build_id = 10;
+  // Digest/version fingerprint of the installed `hya-tui-web` static assets on disk next to the server.
+  string tui_web_build_id = 11;
 }
 
 message GetConfigRequest {
@@ -287,4 +309,70 @@ message ReloadServerResponse {
   string tui_build_id = 6;
   // Non-fatal bundle/component refresh errors; failed bundles kept their previous generation.
   repeated BundleRefreshError errors = 7;
+}
+
+message CheckUpdateRequest {
+  // Optional target release version (for example `0.65.0`); empty checks the latest release.
+  string version = 1;
+  // Optional bundle upgrade policy (`profile`, `compat`, `all`, or `none`); empty uses `profile`.
+  string bundles_mode = 2;
+}
+
+message CheckUpdateResponse {
+  // Currently running backend release version.
+  string current_version = 1;
+  // Resolved target release version (equals `current_version` when already up to date).
+  string target_version = 2;
+  // True when an update to `target_version` is available.
+  bool update_available = 3;
+  // True when the update can perform zero-downtime Tier 2 handoff without restarting active sessions.
+  bool online_handoff = 4;
+  // Human-readable explanation when `online_handoff` is false or constrained.
+  string handoff_note = 5;
+  // True when one or more installed bundles will be upgraded alongside the core release.
+  bool bundles_update_needed = 6;
+  // Identifiers of bundles scheduled for coordinated upgrade.
+  repeated string bundles_to_update = 7;
+  // Release page or manifest source URL, when available.
+  string release_url = 8;
+  // Short human-readable summary of the check result.
+  string summary = 9;
+  // True when a `previous` release is present on disk and available for rollback.
+  bool rollback_available = 10;
+  // Release version pointed to by `previous`, when `rollback_available` is true.
+  string previous_version = 11;
+  // True when an update or rollback operation is currently in flight.
+  bool in_progress = 12;
+}
+
+message ApplyUpdateRequest {
+  // Optional target release version (for example `0.65.0`); empty upgrades to latest.
+  string version = 1;
+  // Bundle upgrade policy: `profile` (default), `compat`, `all`, or `none`.
+  string bundles_mode = 2;
+  // Reinstall even when the target version matches the running version.
+  bool force = 3;
+}
+
+message ApplyUpdateResponse {
+  // True when the background update job was started.
+  bool started = 1;
+  // Target version being applied (or `latest` when resolved asynchronously).
+  string target_version = 2;
+  // Human-readable status message.
+  string message = 3;
+}
+
+message RollbackUpdateRequest {
+  // Optional force flag to proceed even when warnings are present.
+  bool force = 1;
+}
+
+message RollbackUpdateResponse {
+  // True when the background rollback job was started.
+  bool started = 1;
+  // Previous release version being restored, when known.
+  string target_version = 2;
+  // Human-readable status message.
+  string message = 3;
 }

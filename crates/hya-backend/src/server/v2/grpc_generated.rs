@@ -58,6 +58,9 @@ routes! {
     "/hya.v2.Process/GetBootstrap" GET "/v2/bootstrap" GetBootstrapRequest Bootstrap;
     "/hya.v2.Process/HydrateTui" POST "/v2/tui-hydrate" HydrateTuiRequest HydrateTuiResponse;
     "/hya.v2.Process/ReloadServer" POST "/v2/server:reload" ReloadServerRequest ReloadServerResponse;
+    "/hya.v2.Process/CheckUpdate" GET "/v2/system/update/check" CheckUpdateRequest CheckUpdateResponse;
+    "/hya.v2.Process/ApplyUpdate" POST "/v2/system/update:apply" ApplyUpdateRequest ApplyUpdateResponse;
+    "/hya.v2.Process/RollbackUpdate" POST "/v2/system/update:rollback" RollbackUpdateRequest RollbackUpdateResponse;
     "/hya.v2.Project/ListProjects" GET "/v2/projects" ListProjectsRequest ListProjectsResponse;
     "/hya.v2.Project/GetCurrentProject" GET "/v2/projects/current" GetCurrentProjectRequest ProjectInfo;
     "/hya.v2.Project/ResolveProject" GET "/v2/projects/resolve" ResolveProjectRequest ResolveProjectResponse;

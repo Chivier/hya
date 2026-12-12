@@ -16,6 +16,7 @@ pub mod error;
 mod file_blob;
 mod handoff;
 mod materialize;
+mod migration_compat;
 pub mod paths;
 mod permission;
 mod preferences;
@@ -60,6 +61,7 @@ pub use error::StoreError;
 pub use file_blob::FileBlob;
 pub use handoff::PendingResume;
 pub use hya_native_v3_wire::domain::OwnerRunId;
+pub use migration_compat::{EVENT_CODEC_VERSION, MigrationCompat};
 pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
 pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
@@ -169,6 +171,9 @@ impl Drop for BoundedReader {
 }
 
 impl SessionStore {
+    /// Current domain `Event` JSON codec version understood by this store binary.
+    pub const EVENT_CODEC_VERSION: u32 = migration_compat::EVENT_CODEC_VERSION;
+
     /// Configure the estimated projection heap budget before starting runtime work.
     /// All clones of this store share the budget.
     #[must_use]

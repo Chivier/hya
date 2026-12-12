@@ -23,14 +23,16 @@ use tokio_util::sync::CancellationToken;
 use crate::cli_args::{RelayFlags, ServerCommand};
 use crate::daemon_handoff::{
     ControlReloadSummary, ControlRequest, ControlResponse, DrainClient, DrainControlHandler,
-    DrainingPeers, HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, MAX_HANDOFF_FDS,
-    ReloadUnpinResult, SuspendedPeers, bind_control_socket, owned_fd_to_tcp_listener,
-    recv_json_with_fds, send_control_request, send_json_with_fds, verify_peer_uid,
+    DrainingPeers, HANDOFF_MAX_PROTOCOL_VERSION, HANDOFF_MIN_PROTOCOL_VERSION,
+    HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, MAX_HANDOFF_FDS, ReloadUnpinResult,
+    SuspendedPeers, advertised_capabilities, bind_control_socket, negotiate_capabilities,
+    negotiate_protocol_version, owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request,
+    send_json_with_fds, verify_peer_uid,
 };
 use crate::headless::HangupSignals;
 use crate::relay;
-use crate::server::{ServeOutcome, ShutdownReason, compute_tui_build_id};
-use crate::store::{DatabasePaths, DelegatedWriteTransport, SessionStore};
+use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build_id};
+use crate::store::{DatabasePaths, DelegatedWriteTransport, MigrationCompat, SessionStore};
 
 pub(crate) const EXIT_DB_IN_USE: i32 = 75;
 pub(crate) const READY_FD_ENV: &str = "HYA_READY_FD";
@@ -912,18 +914,27 @@ async fn perform_successor_handoff_prepare(
     db: &str,
     instance_id: &str,
     tui_build_id: &str,
+    tui_web_build_id: &str,
 ) -> Result<AdoptedHandoff> {
     let mut stream = UnixStream::connect(ctl_sock)
         .await
         .with_context(|| format!("connect predecessor control socket {}", ctl_sock.display()))?;
     verify_peer_uid(&stream).context("verify predecessor uid")?;
     let schema_version = SessionStore::compiled_schema_version();
-    if let Ok(Some(disk_schema)) = SessionStore::schema_version_read_only(db).await {
+    let disk_schema = SessionStore::schema_version_read_only(db)
+        .await
+        .ok()
+        .flatten();
+    if let Some(disk_schema) = disk_schema {
         ensure!(
             disk_schema <= schema_version,
             "cannot downgrade server from schema version {disk_schema} to {schema_version}"
         );
     }
+    let migration_class = disk_schema.map_or(
+        MigrationCompat::OnlineAdditive,
+        SessionStore::pending_migration_compat,
+    );
     let prepare = ControlRequest::HandoffPrepare {
         protocol_version: HANDOFF_PROTOCOL_VERSION,
         schema_version,
@@ -932,12 +943,20 @@ async fn perform_successor_handoff_prepare(
         successor_instance_id: instance_id.to_owned(),
         successor_generation: 0,
         successor_tui_build_id: tui_build_id.to_owned(),
+        min_protocol_version: Some(HANDOFF_MIN_PROTOCOL_VERSION),
+        max_protocol_version: Some(HANDOFF_MAX_PROTOCOL_VERSION),
+        event_codec_version: SessionStore::EVENT_CODEC_VERSION,
+        migration_class,
+        successor_tui_web_build_id: tui_web_build_id.to_owned(),
+        capabilities: advertised_capabilities(),
     };
     send_json_with_fds(&mut stream, &prepare, &[]).await?;
     let (resp, fds): (ControlResponse, Vec<OwnedFd>) =
         recv_json_with_fds(&mut stream, MAX_HANDOFF_FDS).await?;
     let (fd_kinds, mut payload) = match resp {
-        ControlResponse::HandoffAccepted { fd_kinds, payload } => (fd_kinds, *payload),
+        ControlResponse::HandoffAccepted {
+            fd_kinds, payload, ..
+        } => (fd_kinds, *payload),
         ControlResponse::Error { code, message } => {
             bail!("predecessor rejected handoff ({code}): {message}");
         }
@@ -1014,18 +1033,27 @@ pub(crate) async fn cmd_serve(
 
     let instance_id = uuid::Uuid::now_v7().to_string();
     let tui_build_id = compute_tui_build_id();
+    let tui_web_build_id = ServerState::compute_tui_web_build_id();
 
-    // Phase A (for Tier 2 upgrade): pre-warm config/runtime BEFORE contacting $G_{old}$
-    // so any config/bundle error aborts cleanly while $G_{old}$ stays untouched.
+    // Phase A (for Tier 2 upgrade): pre-warm config/runtime/profile/relay config BEFORE
+    // contacting $G_{old}$ so any non-DB error aborts cleanly while $G_{old}$ stays untouched.
     let (store, pre_cfg, mut adopted) = if let Some(ctl_sock) = upgrade_from {
         crate::app::config::first_run_config_bootstrap(false)?;
+        let _ = crate::app::config::state_profile()?;
+        let _ = relay::host_config(&db, &rf);
         let yolo = flags.yolo;
         let cfg = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
             .await?
             .with_yolo(yolo);
         crate::app::startup_trace::mark("runtime_resolved", None);
-        let ho =
-            perform_successor_handoff_prepare(&ctl_sock, &db, &instance_id, &tui_build_id).await?;
+        let ho = perform_successor_handoff_prepare(
+            &ctl_sock,
+            &db,
+            &instance_id,
+            &tui_build_id,
+            &tui_web_build_id,
+        )
+        .await?;
         match crate::app::open_runtime_store_handoff(&db).await {
             Ok(s) => (s, Some(cfg), Some(ho)),
             Err(e) => {
@@ -1162,6 +1190,13 @@ pub(crate) async fn cmd_serve(
             eprintln!("hya: provider catalog refresh failed ({e:#})")
         });
         let (lis, extra, adopted_relay) = if let Some(mut ho) = adopted.take() {
+            // Execute any deferred SQLite migrations only after all non-DB initialization
+            // (config, bundles, engine assembly, permissions) has succeeded, right before
+            // HandoffCommit, so pre-commit failures leave sessions.db untouched.
+            if let Err(err) = store.run_pending_migrations().await {
+                abort_successor_handoff(ho.stream, &err.to_string()).await;
+                return Err(err.into());
+            }
             let addr = ho.main_lis.local_addr()?;
             let replacement_url = connect_url(addr);
             send_json_with_fds(
@@ -1375,10 +1410,16 @@ pub(crate) async fn cmd_serve(
         HandoffPrepare {
             stream: UnixStream,
             protocol_version: u32,
+            min_protocol_version: Option<u32>,
+            max_protocol_version: Option<u32>,
+            event_codec_version: u32,
+            migration_class: MigrationCompat,
             schema_version: i64,
             successor_version: String,
             successor_instance_id: String,
             successor_tui_build_id: String,
+            successor_tui_web_build_id: String,
+            capabilities: Vec<String>,
         },
     }
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<CtlEvent>(4);
@@ -1418,8 +1459,34 @@ pub(crate) async fn cmd_serve(
                                             generation: st.server_generation(),
                                             draining: st.is_draining(),
                                             pinned_sessions: pinned,
+                                            update_frozen: rc.is_update_frozen(),
+                                            event_codec_version: SessionStore::EVENT_CODEC_VERSION,
+                                            schema_version: SessionStore::compiled_schema_version(),
+                                            tui_web_build_id: st.tui_web_build_id(),
+                                            capabilities: advertised_capabilities(),
                                         };
                                         let _ = send_json_with_fds(&mut stream, &resp, &[]).await;
+                                    }
+                                    ControlRequest::UpdateFreeze { ttl_secs } => {
+                                        let effective_ttl =
+                                            rc.freeze_updates(Duration::from_secs(ttl_secs));
+                                        let _ = send_json_with_fds(
+                                            &mut stream,
+                                            &ControlResponse::Frozen {
+                                                ttl_secs: effective_ttl,
+                                            },
+                                            &[],
+                                        )
+                                        .await;
+                                    }
+                                    ControlRequest::UpdateThaw => {
+                                        rc.thaw_updates();
+                                        let _ = send_json_with_fds(
+                                            &mut stream,
+                                            &ControlResponse::Thawed,
+                                            &[],
+                                        )
+                                        .await;
                                     }
                                     ControlRequest::Reload { directory, binary } => {
                                         let resp = match rc.reload_server(directory, binary).await {
@@ -1428,6 +1495,7 @@ pub(crate) async fn cmd_serve(
                                                 instance_id: r.instance_id,
                                                 version: r.version,
                                                 tui_build_id: r.tui_build_id,
+                                                tui_web_build_id: st.tui_web_build_id(),
                                                 errors: r
                                                     .errors
                                                     .into_iter()
@@ -1449,10 +1517,16 @@ pub(crate) async fn cmd_serve(
                                     }
                                     ControlRequest::HandoffPrepare {
                                         protocol_version,
+                                        min_protocol_version,
+                                        max_protocol_version,
+                                        event_codec_version,
+                                        migration_class,
                                         schema_version,
                                         successor_version,
                                         successor_instance_id,
                                         successor_tui_build_id,
+                                        successor_tui_web_build_id,
+                                        capabilities,
                                         ..
                                     } => {
                                         if st.is_draining() {
@@ -1471,10 +1545,16 @@ pub(crate) async fn cmd_serve(
                                             .send(CtlEvent::HandoffPrepare {
                                                 stream,
                                                 protocol_version,
+                                                min_protocol_version,
+                                                max_protocol_version,
+                                                event_codec_version,
+                                                migration_class,
                                                 schema_version,
                                                 successor_version,
                                                 successor_instance_id,
                                                 successor_tui_build_id,
+                                                successor_tui_web_build_id,
+                                                capabilities,
                                             })
                                             .await;
                                     }
@@ -1582,10 +1662,16 @@ pub(crate) async fn cmd_serve(
             LoopBreak::Handoff(CtlEvent::HandoffPrepare {
                 mut stream,
                 protocol_version,
+                min_protocol_version,
+                max_protocol_version,
+                event_codec_version,
+                migration_class,
                 schema_version,
                 successor_version,
                 successor_instance_id,
                 successor_tui_build_id,
+                successor_tui_web_build_id,
+                capabilities,
             }) => {
                 let (cur_main, cur_main_conns) = match main_outcome {
                     ServeOutcome::HandedOff { listener, conns } => (listener, conns),
@@ -1600,13 +1686,35 @@ pub(crate) async fn cmd_serve(
                     _ => None,
                 };
 
-                if protocol_version != HANDOFF_PROTOCOL_VERSION {
+                let Some(negotiated_protocol_version) = negotiate_protocol_version(
+                    protocol_version,
+                    min_protocol_version,
+                    max_protocol_version,
+                ) else {
                     let _ = send_json_with_fds(
                         &mut stream,
                         &ControlResponse::Error {
                             code: "protocol_mismatch".into(),
                             message: format!(
-                                "unsupported handoff protocol {protocol_version} (expected {HANDOFF_PROTOCOL_VERSION})"
+                                "unsupported handoff protocol {protocol_version} (supported {HANDOFF_MIN_PROTOCOL_VERSION}..={HANDOFF_MAX_PROTOCOL_VERSION})"
+                            ),
+                        },
+                        &[],
+                    )
+                    .await;
+                    main_lis = cur_main;
+                    extra_lis = cur_extra;
+                    continue;
+                };
+                let negotiated_capabilities = negotiate_capabilities(&capabilities);
+                if schema_version < SessionStore::compiled_schema_version() {
+                    let _ = send_json_with_fds(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            code: "schema_downgrade".into(),
+                            message: format!(
+                                "successor schema {schema_version} is older than running schema {}",
+                                SessionStore::compiled_schema_version()
                             ),
                         },
                         &[],
@@ -1616,14 +1724,38 @@ pub(crate) async fn cmd_serve(
                     extra_lis = cur_extra;
                     continue;
                 }
-                if schema_version < SessionStore::compiled_schema_version() {
+
+                // Fast pre-quiesce compatibility gate: reject breaking schema migrations or
+                // event codec downgrades while active sessions are pinned, while allowing
+                // zero-downtime FD handoff when pinned_sessions is empty.
+                let pre_pinned = collect_pinned_sessions(rt.app_state()).await;
+                let inherited_pinned_count = draining_peers.all_pinned_sessions().len();
+                let pre_total_pinned = pre_pinned.len() + inherited_pinned_count;
+                if migration_class == MigrationCompat::BreakingRequiresDrain && pre_total_pinned > 0
+                {
                     let _ = send_json_with_fds(
                         &mut stream,
                         &ControlResponse::Error {
-                            code: "schema_downgrade".into(),
+                            code: "schema_migration_requires_drain".into(),
                             message: format!(
-                                "successor schema {schema_version} is older than running schema {}",
-                                SessionStore::compiled_schema_version()
+                                "successor requires a breaking schema migration to v{schema_version} while {pre_total_pinned} active session(s) are pinned"
+                            ),
+                        },
+                        &[],
+                    )
+                    .await;
+                    main_lis = cur_main;
+                    extra_lis = cur_extra;
+                    continue;
+                }
+                if event_codec_version < SessionStore::EVENT_CODEC_VERSION && pre_total_pinned > 0 {
+                    let _ = send_json_with_fds(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            code: "codec_downgrade_requires_drain".into(),
+                            message: format!(
+                                "successor event codec v{event_codec_version} is older than running codec v{} while {pre_total_pinned} active session(s) are pinned",
+                                SessionStore::EVENT_CODEC_VERSION
                             ),
                         },
                         &[],
@@ -1711,6 +1843,48 @@ pub(crate) async fn cmd_serve(
                 };
                 let drain_url = connect_url(drain_lis.local_addr()?);
                 let pinned_sessions = collect_pinned_sessions(rt.app_state()).await;
+                let total_pinned = pinned_sessions.len()
+                    + suspended
+                        .iter()
+                        .map(|(meta, _)| meta.pinned_sessions.len())
+                        .sum::<usize>();
+                if migration_class == MigrationCompat::BreakingRequiresDrain && total_pinned > 0 {
+                    let _ = quiesce_guard.abort();
+                    let _ = send_json_with_fds(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            code: "schema_migration_requires_drain".into(),
+                            message: format!(
+                                "successor requires a breaking schema migration to v{schema_version} while {total_pinned} active session(s) are pinned"
+                            ),
+                        },
+                        &[],
+                    )
+                    .await;
+                    resume_after_abort(suspended);
+                    main_lis = cur_main;
+                    extra_lis = cur_extra;
+                    continue;
+                }
+                if event_codec_version < SessionStore::EVENT_CODEC_VERSION && total_pinned > 0 {
+                    let _ = quiesce_guard.abort();
+                    let _ = send_json_with_fds(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            code: "codec_downgrade_requires_drain".into(),
+                            message: format!(
+                                "successor event codec v{event_codec_version} is older than running codec v{} while {total_pinned} active session(s) are pinned",
+                                SessionStore::EVENT_CODEC_VERSION
+                            ),
+                        },
+                        &[],
+                    )
+                    .await;
+                    resume_after_abort(suspended);
+                    main_lis = cur_main;
+                    extra_lis = cur_extra;
+                    continue;
+                }
                 let pinned_ptys = rt.app_state().pty.active_ids().await;
                 let mut fds = vec![cur_main.as_raw_fd()];
                 let mut fd_kinds = vec![HandoffFdKind::MainListener];
@@ -1739,12 +1913,15 @@ pub(crate) async fn cmd_serve(
                     relay: rh.export_handoff_state(),
                     pinned_sessions: pinned_sessions.clone(),
                     pinned_ptys: pinned_ptys.clone(),
+                    old_event_codec_version: SessionStore::EVENT_CODEC_VERSION,
                 };
                 if send_json_with_fds(
                     &mut stream,
                     &ControlResponse::HandoffAccepted {
                         fd_kinds,
                         payload: Box::new(payload),
+                        negotiated_protocol_version,
+                        negotiated_capabilities,
                     },
                     &fds,
                 )
@@ -1816,6 +1993,7 @@ pub(crate) async fn cmd_serve(
                                 drain_url,
                                 tui_build_id: successor_tui_build_id,
                                 current_process_draining: true,
+                                tui_web_build_id: successor_tui_web_build_id,
                             },
                         );
                         handed_off_client = Some((drain_client, drain_lis));
@@ -1932,7 +2110,7 @@ pub(crate) async fn cmd_server_action(
                 db: db.clone(),
                 flags,
                 allow_hosts: hosts,
-                exe: std::env::current_exe()?,
+                exe: crate::install_layout::active_bin_hya()?,
             };
             if let Some((force, timeout)) = restart {
                 do_stop(timeout, force, json, ShutdownReason::Restart).await?;
@@ -2051,7 +2229,7 @@ pub(crate) async fn cmd_server_action(
             };
             let exe_path = match exe {
                 Some(p) => p,
-                None => std::env::current_exe()?,
+                None => crate::install_layout::active_bin_hya()?,
             };
             let spec = DaemonSpec {
                 db: db.clone(),

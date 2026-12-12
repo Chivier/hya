@@ -93,7 +93,19 @@ install_into() {
     sh "$installer" --prefix "$dest" "$@"
 }
 
-frontend_version_of() { awk -F '"' '/frontendVersion =/ { print $2; exit }' "$1/lib/hya/tui/frontend-version.ts"; }
+frontend_version_of() {
+  local f="$1/lib/hya/current/lib/hya/tui/frontend-version.ts"
+  [[ -f "$f" ]] || f="$1/lib/hya/tui/frontend-version.ts"
+  awk -F '"' '/frontendVersion =/ { print $2; exit }' "$f"
+}
+
+active_lib_of() {
+  if [[ -L "$1/lib/hya/current" ]]; then
+    printf '%s\n' "$1/lib/hya/current/lib/hya"
+  else
+    printf '%s\n' "$1/lib/hya"
+  fi
+}
 
 assert_profile() {
   local dest=$1 profile=$2
@@ -116,10 +128,14 @@ printf mine >"$prefix/bundles/my-own.hyabundle"
 out="$(install_into "$prefix" 2>&1)" || fail "unified install failed: $out"
 assert_profile "$prefix" default
 [[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'version mismatch'
+[[ "$(readlink "$prefix/bin/hya")" == '../lib/hya/current/bin/hya' ]] || fail 'bin/hya is not symlinked to current'
+[[ -L "$prefix/lib/hya/current" ]] || fail 'missing lib/hya/current symlink'
+[[ -f "$prefix/lib/hya/current/.complete" && -f "$prefix/lib/hya/current/.lease" ]] || fail 'missing release .complete/.lease'
 [[ "$("$prefix/bin/hya-migration" --version)" == 'hya-migration 9.9.1' ]] || fail 'hya-migration version mismatch'
 [[ "$(frontend_version_of "$prefix")" == '9.9.1' ]] || fail 'frontend version mismatch'
-[[ -x "$prefix/lib/hya/bin/bun" ]] || fail 'missing packaged Bun'
-[[ -f "$prefix/lib/hya/bun-adapter/src/main.ts" && -f "$prefix/lib/hya/tui/src/main.ts" && -f "$prefix/lib/hya/tui-web/src/main.ts" && -f "$prefix/lib/hya/tui-sdk/src/main.ts" ]] || fail 'missing runtime payload'
+active_lib="$(active_lib_of "$prefix")"
+[[ -x "$active_lib/bin/bun" ]] || fail 'missing packaged Bun'
+[[ -f "$active_lib/bun-adapter/src/main.ts" && -f "$active_lib/tui/src/main.ts" && -f "$active_lib/tui-web/src/main.ts" && -f "$active_lib/tui-sdk/src/main.ts" ]] || fail 'missing runtime payload'
 [[ "$(cat "$prefix/lib/hya/claude-adapter/marker")" == keep ]] || fail 'foreign lib entry changed'
 [[ "$(cat "$prefix/bundles/my-own.hyabundle")" == mine ]] || fail 'foreign bundle changed'
 
@@ -127,17 +143,21 @@ assert_profile "$prefix" default
 # Older archives above still install and preserve an existing adapter.
 make_release 9.9.5 9.9.5 0 9.9.5 1
 out="$(install_into "$scratch/with-claude" --version 9.9.5 2>&1)" || fail "Claude adapter install failed: $out"
-[[ $(<"$scratch/with-claude/lib/hya/claude-adapter/src/main.ts") == claude ]] || fail 'missing release Claude adapter'
+[[ $(<"$(active_lib_of "$scratch/with-claude")/claude-adapter/src/main.ts") == claude ]] || fail 'missing release Claude adapter'
 
-# Reinstall is a no-op; --force replaces the payload.
-touch "$prefix/lib/hya/bun-adapter/untouched"
+# Reinstall is a no-op; --force installs a fresh immutable release and updates previous.
+first_release="$(readlink "$prefix/lib/hya/current")"
+touch "$active_lib/bun-adapter/untouched"
 : >"$profile_log"
 out="$(install_into "$prefix" 2>&1)" || fail "repeat install failed: $out"
 grep -q 'hya 9.9.1 is already installed' <<<"$out" || fail "no-op was not reported: $out"
-[[ -e "$prefix/lib/hya/bun-adapter/untouched" ]] || fail 'no-op replaced files'
+[[ -e "$active_lib/bun-adapter/untouched" ]] || fail 'no-op replaced files'
 [[ ! -s "$profile_log" ]] || fail 'no-op ran profile installation'
 out="$(install_into "$prefix" --force 2>&1)" || fail "force install failed: $out"
-[[ ! -e "$prefix/lib/hya/bun-adapter/untouched" ]] || fail 'force did not replace files'
+second_release="$(readlink "$prefix/lib/hya/current")"
+[[ "$second_release" != "$first_release" ]] || fail 'force did not create a new immutable release'
+[[ "$(readlink "$prefix/lib/hya/previous")" == "$first_release" ]] || fail 'force did not record previous release'
+[[ ! -e "$(active_lib_of "$prefix")/bun-adapter/untouched" ]] || fail 'force did not replace active files'
 assert_profile "$prefix" default
 
 # Checksum failure must not touch the installed release.
@@ -146,19 +166,19 @@ if out="$(install_into "$prefix" --version 9.9.2 2>&1)"; then fail 'corrupt rele
 grep -qi checksum <<<"$out" || fail "checksum error is unclear: $out"
 [[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'checksum failure changed installation'
 
-# A release whose binary or frontend reports the wrong version is rolled back.
+# A release whose binary or frontend reports the wrong version is rejected before activation.
 make_release 9.9.3 0.0.1
 if out="$(install_into "$prefix" --version v9.9.3 2>&1)"; then fail 'misreporting binary installed'; fi
-grep -q 'restored the previous installation' <<<"$out" || fail "rollback was not reported: $out"
-[[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'rollback did not restore hya'
-[[ "$("$prefix/bin/hya-migration" --version)" == 'hya-migration 9.9.1' ]] || fail 'rollback did not restore hya-migration'
-[[ "$(cat "$prefix/bundles/hya-coding-extras.hyabundle")" == 9.9.1 ]] || fail 'rollback did not restore bundles'
+grep -q 'reports version' <<<"$out" || fail "version mismatch was not reported: $out"
+[[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'failed binary changed hya'
+[[ "$("$prefix/bin/hya-migration" --version)" == 'hya-migration 9.9.1' ]] || fail 'failed binary changed hya-migration'
+[[ "$(cat "$prefix/bundles/hya-coding-extras.hyabundle")" == 9.9.1 ]] || fail 'failed binary changed bundles'
 
 make_release 9.9.4 9.9.4 0 0.0.2
 if out="$(install_into "$prefix" --version 9.9.4 2>&1)"; then fail 'misreporting frontend installed'; fi
-grep -q 'restored the previous installation' <<<"$out" || fail "frontend rollback was not reported: $out"
-[[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'frontend rollback did not restore hya'
-[[ "$(frontend_version_of "$prefix")" == '9.9.1' ]] || fail 'frontend rollback did not restore frontend'
+grep -q 'reports version' <<<"$out" || fail "frontend mismatch was not reported: $out"
+[[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'failed frontend changed hya'
+[[ "$(frontend_version_of "$prefix")" == '9.9.1' ]] || fail 'failed frontend changed frontend'
 
 # Pre-release versions (`vx.x.x-dev.x` and `x.x.x-dev.x`) install when pinned with --version, while latest stays stable.
 make_release 9.10.0-dev.1
@@ -211,10 +231,10 @@ assert_profile "$scratch/slim" tui --registry 'file:///my mirror'
 make_release 9.9.7 0.0.1 0 9.9.7 0 1
 : >"$profile_log"
 if out="$(install_into "$prefix" --version 9.9.7 2>&1)"; then fail 'misreporting slim archive installed'; fi
-grep -q 'restored the previous installation' <<<"$out" || fail "slim rollback was not reported: $out"
-[[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'slim rollback did not restore hya'
-[[ "$(cat "$prefix/bundles/hya-coding-extras.hyabundle")" == 9.9.1 ]] || fail 'slim rollback did not restore bundles'
-[[ ! -s "$profile_log" ]] || fail 'slim rollback ran profile installation'
+grep -q 'reports version' <<<"$out" || fail "slim mismatch was not reported: $out"
+[[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'slim failure changed hya'
+[[ "$(cat "$prefix/bundles/hya-coding-extras.hyabundle")" == 9.9.1 ]] || fail 'slim failure changed bundles'
+[[ ! -s "$profile_log" ]] || fail 'slim failure ran profile installation'
 
 if out="$(PROFILE_STATUS=1 install_into "$prefix" --version 9.9.6 --registry 'file:///mirror/$release' 2>&1)"; then
   fail 'bundle installation failure returned success'
@@ -336,12 +356,14 @@ out="$(HYA_BUN_PATH="$good_bun" HYA_BUN_RELEASES_URL="file://$scratch/missing-bu
   install_into "$scratch/xz-path" --bare --version 10.0.1 2>&1)" ||
   fail ".tar.xz install with HYA_BUN_PATH + HYA_OPENTUI_PATH failed: $out"
 [[ "$("$scratch/xz-path/bin/hya" --version)" == 'hya 10.0.1' ]] || fail '.tar.xz version mismatch'
-[[ "$("$scratch/xz-path/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail '.tar.xz Bun version mismatch'
-grep -q 'marker: from-path' "$scratch/xz-path/lib/hya/bin/bun" || fail 'HYA_BUN_PATH binary was not copied'
-grep -q 'opentui-marker: from-path' "$scratch/xz-path/$opentui_rel" || fail 'HYA_OPENTUI_PATH library was not copied'
-grep -q '"0.5.12"' "$scratch/xz-path/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json" || fail 'missing OpenTUI version metadata'
-[[ -f "$scratch/xz-path/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'missing OpenTUI LICENSE'
-[[ -f "$scratch/xz-path/lib/hya/tui-web/dist/web/index.html" ]] || fail 'missing prebuilt tui-web asset'
+[[ "$("$scratch/xz-path/lib/hya/current/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail '.tar.xz Bun version mismatch'
+[[ -L "$scratch/xz-path/lib/hya/current/lib/hya/bin/bun" ]] || fail 'Bun is not symlinked into runtimes pool'
+grep -q 'marker: from-path' "$scratch/xz-path/lib/hya/current/lib/hya/bin/bun" || fail 'HYA_BUN_PATH binary was not copied'
+grep -q 'opentui-marker: from-path' "$scratch/xz-path/lib/hya/current/$opentui_rel" || fail 'HYA_OPENTUI_PATH library was not copied'
+[[ -L "$scratch/xz-path/lib/hya/current/lib/hya/tui/node_modules/@opentui/core-linux-x64" ]] || fail 'OpenTUI is not symlinked into runtimes pool'
+grep -q '"0.5.12"' "$scratch/xz-path/lib/hya/current/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json" || fail 'missing OpenTUI version metadata'
+[[ -f "$scratch/xz-path/lib/hya/current/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'missing OpenTUI LICENSE'
+[[ -f "$scratch/xz-path/lib/hya/current/lib/hya/tui-web/dist/web/index.html" ]] || fail 'missing prebuilt tui-web asset'
 
 # Standalone HYA_OPENTUI_PATH without sibling package.json synthesizes 0.5.12 package.json.
 bare_opentui="$scratch/bare-libopentui.so"
@@ -349,8 +371,8 @@ printf 'opentui-marker: bare-file\n' >"$bare_opentui"
 out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$bare_opentui" \
   install_into "$scratch/xz-bare-opentui" --bare --version 10.0.1 2>&1)" ||
   fail "standalone HYA_OPENTUI_PATH failed: $out"
-grep -q 'opentui-marker: bare-file' "$scratch/xz-bare-opentui/$opentui_rel" || fail 'standalone OpenTUI not copied'
-grep -q '"0.5.12"' "$scratch/xz-bare-opentui/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json" || fail 'standalone OpenTUI missing synthesized package.json'
+grep -q 'opentui-marker: bare-file' "$scratch/xz-bare-opentui/lib/hya/current/$opentui_rel" || fail 'standalone OpenTUI not copied'
+grep -q '"0.5.12"' "$scratch/xz-bare-opentui/lib/hya/current/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json" || fail 'standalone OpenTUI missing synthesized package.json'
 
 # Invalid HYA_BUN_PATH or HYA_OPENTUI_PATH fails clearly without touching prefix.
 if out="$(HYA_BUN_PATH="$old_bun" HYA_OPENTUI_PATH="$good_opentui" install_into "$scratch/xz-bad-bun" --bare --version 10.0.1 2>&1)"; then
@@ -374,7 +396,7 @@ make_xz_release 10.0.2
 )
 out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$good_opentui" install_into "$scratch/xz-preferred" --bare --version 10.0.2 2>&1)" ||
   fail '.tar.xz preference install failed'
-[[ -f "$scratch/xz-preferred/lib/hya/tui-web/dist/web/index.html" ]] || fail 'installer did not prefer .tar.xz over .tar.gz'
+[[ -f "$scratch/xz-preferred/lib/hya/current/lib/hya/tui-web/dist/web/index.html" ]] || fail 'installer did not prefer .tar.xz over .tar.gz'
 
 # 3. .tar.xz install fetching & SHA-256 verifying Bun zip + OpenTUI tgz from local file:// mirrors.
 bun_mirror="$scratch/bun-mirror"
@@ -407,10 +429,10 @@ out="$(HYA_BUN_RELEASES_URL="file://$bun_mirror" HYA_BUN_SHA256="$bun_zip_sha" \
   HYA_OPENTUI_TARBALL_URL="file://$opentui_tgz" HYA_OPENTUI_SHA256="$opentui_tgz_sha" \
   install_into "$scratch/xz-mirror" --bare --version 10.0.1 2>&1)" ||
   fail ".tar.xz install from Bun + OpenTUI mirrors failed: $out"
-[[ "$("$scratch/xz-mirror/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail 'mirrored Bun version mismatch'
-grep -q 'marker: from-mirror' "$scratch/xz-mirror/lib/hya/bin/bun" || fail 'mirrored Bun binary not installed'
-grep -q 'opentui-marker: from-mirror' "$scratch/xz-mirror/$opentui_rel" || fail 'mirrored OpenTUI library not installed'
-[[ -f "$scratch/xz-mirror/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'mirrored OpenTUI LICENSE missing'
+[[ "$("$scratch/xz-mirror/lib/hya/current/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail 'mirrored Bun version mismatch'
+grep -q 'marker: from-mirror' "$scratch/xz-mirror/lib/hya/current/lib/hya/bin/bun" || fail 'mirrored Bun binary not installed'
+grep -q 'opentui-marker: from-mirror' "$scratch/xz-mirror/lib/hya/current/$opentui_rel" || fail 'mirrored OpenTUI library not installed'
+[[ -f "$scratch/xz-mirror/lib/hya/current/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'mirrored OpenTUI LICENSE missing'
 
 # Reject OpenTUI tgz whose package.json reports the wrong version.
 bad_opentui_tgz="$opentui_mirror/core-linux-x64-0.5.11.tgz"
@@ -447,7 +469,7 @@ grep -qi 'checksum mismatch' <<<"$out" || fail "unclear corrupted Bun zip error:
 # Verify python3 -m zipfile fallback when unzip is absent from PATH.
 no_unzip_bin="$scratch/no-unzip-bin"
 mkdir -p "$no_unzip_bin"
-for tool in sh awk basename cat chmod cp curl dirname env grep mkdir mktemp mv printf rm sed sha256sum shasum tar uname xz; do
+for tool in sh awk basename cat chmod cp curl cut dirname env grep ln mkdir mktemp mv printf readlink rm sed sha256sum shasum tar tr uname xz; do
   if tool_path="$(command -v "$tool" 2>/dev/null)"; then
     ln -sf "$tool_path" "$no_unzip_bin/$tool"
   fi
@@ -457,7 +479,7 @@ out="$(PATH="$no_unzip_bin" HYA_BUN_RELEASES_URL="file://$bun_mirror" HYA_BUN_SH
   HYA_OPENTUI_PATH="$good_opentui" \
   install_into "$scratch/xz-python-zip" --bare --version 10.0.1 2>&1)" ||
   fail "python3 zipfile fallback failed: $out"
-[[ "$("$scratch/xz-python-zip/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail 'python3 zipfile Bun version mismatch'
+[[ "$("$scratch/xz-python-zip/lib/hya/current/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail 'python3 zipfile Bun version mismatch'
 
 # 4. Reuse existing $prefix Bun + OpenTUI offline across upgrades.
 make_xz_release 10.0.3
@@ -470,8 +492,9 @@ out="$(HYA_BUN_RELEASES_URL="file://$scratch/missing-bun" \
   install_into "$reuse_prefix" --bare --version 10.0.3 2>&1)" ||
   fail "upgrade did not reuse existing prefix Bun + OpenTUI: $out"
 [[ "$("$reuse_prefix/bin/hya" --version)" == 'hya 10.0.3' ]] || fail 'reused upgrade version mismatch'
-grep -q 'marker: from-path' "$reuse_prefix/lib/hya/bin/bun" || fail 'existing prefix Bun was not reused'
-grep -q 'opentui-marker: from-path' "$reuse_prefix/$opentui_rel" || fail 'existing prefix OpenTUI was not reused'
+grep -q 'marker: from-path' "$reuse_prefix/lib/hya/current/lib/hya/bin/bun" || fail 'existing prefix Bun was not reused'
+grep -q 'opentui-marker: from-path' "$reuse_prefix/lib/hya/current/$opentui_rel" || fail 'existing prefix OpenTUI was not reused'
+[[ "$("$reuse_prefix/lib/hya/previous/bin/hya" --version)" == 'hya 10.0.1' ]] || fail 'upgrade did not preserve previous release'
 
 # 5. Reuse via HYA_REUSE_BUN_PATH + HYA_REUSE_OPENTUI_PATH (hya update staging) & self-healing fallback on version mismatch.
 out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$good_bun" \
@@ -512,8 +535,8 @@ opentui_asset_for_target() {
 }
 EOF
 make_xz_release 10.0.4 10.0.4 "$scratch/runtime-pins.sh"
-out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$reuse_prefix/lib/hya/bin/bun" \
-  HYA_REUSE_OPENTUI_PATH="$reuse_prefix/$opentui_rel" HYA_BUN_RELEASES_URL="file://$new_bun_mirror" \
+out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$reuse_prefix/lib/hya/current/lib/hya/bin/bun" \
+  HYA_REUSE_OPENTUI_PATH="$reuse_prefix/lib/hya/current/$opentui_rel" HYA_BUN_RELEASES_URL="file://$new_bun_mirror" \
   install_into "$scratch/xz-new-pins" --bare --version 10.0.4 2>&1)" ||
   fail "install with the archive's runtime pins failed: $out"
 [[ "$("$scratch/xz-new-pins/lib/hya/bin/bun" --version)" == '1.4.3' ]] || fail "old-pin Bun was reused: $out"
@@ -530,5 +553,87 @@ make_release 10.0.5 10.0.5 0 10.0.5 1
 out="$(HYA_SHA256SUMS_FILE="$scratch/verified-sums" install_into "$scratch/verified-sums-tampered" --bare --version 10.0.5 2>&1)" &&
   fail "installed an archive that does not match HYA_SHA256SUMS_FILE: $out"
 grep -q 'checksum mismatch for hya-10.0.5-' <<<"$out" || fail "unexpected failure for a replaced archive: $out"
+
+# 8. Legacy flat install migrates non-destructively into immutable release layout.
+legacy_prefix="$scratch/legacy-flat"
+mkdir -p "$legacy_prefix/bin" "$legacy_prefix/lib/hya/tui" "$legacy_prefix/lib/hya/bun-adapter/src"
+cat >"$legacy_prefix/bin/hya" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = --version ]; then printf 'hya 0.63.1\n'; else printf 'legacy\n'; fi
+EOF
+chmod 755 "$legacy_prefix/bin/hya"
+printf 'export const frontendVersion = "0.63.1"\n' >"$legacy_prefix/lib/hya/tui/frontend-version.ts"
+printf 'legacy-adapter\n' >"$legacy_prefix/lib/hya/bun-adapter/src/main.ts"
+out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$good_opentui" \
+  install_into "$legacy_prefix" --bare --version 10.0.1 2>&1)" ||
+  fail "legacy migration install failed: $out"
+[[ "$("$legacy_prefix/bin/hya" --version)" == 'hya 10.0.1' ]] || fail 'migrated bin/hya version mismatch'
+[[ "$(readlink "$legacy_prefix/bin/hya")" == '../lib/hya/current/bin/hya' ]] || fail 'migrated bin/hya is not symlink'
+[[ "$(readlink "$legacy_prefix/lib/hya/previous")" == 'releases/0.63.1-legacy' ]] || fail 'legacy release not preserved as previous'
+[[ "$("$legacy_prefix/lib/hya/previous/bin/hya" --version)" == 'hya 0.63.1' ]] || fail 'legacy previous binary broken'
+[[ "$(cat "$legacy_prefix/lib/hya/bun-adapter/src/main.ts")" == 'legacy-adapter' ]] || fail 'legacy migration destroyed flat files needed by draining daemon'
+
+# 9. Standalone installer must not publish a release when a secondary bin/* entry point has a directory conflict.
+conflict_prefix="$scratch/bin-conflict"
+make_release 9.9.8
+make_release 9.9.9
+out="$(install_into "$conflict_prefix" --bare --version 9.9.8 2>&1)" || fail "initial 9.9.8 install failed: $out"
+cur_before="$(readlink "$conflict_prefix/lib/hya/current")"
+rm -f "$conflict_prefix/bin/hya-migration"
+mkdir -p "$conflict_prefix/bin/hya-migration"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)"; then
+  fail 'installer succeeded despite directory conflict on bin/hya-migration'
+fi
+[[ "$("$conflict_prefix/bin/hya" --version)" == 'hya 9.9.8' ]] || fail "failed installer changed active binary: $out"
+[[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_before" ]] || fail 'failed installer changed current symlink'
+[[ ! -L "$conflict_prefix/lib/hya/previous" ]] || fail 'failed installer unexpectedly created previous symlink'
+
+# 10. Standalone installer must not delete live shipped bundles if backing them up fails before live swap.
+backup_prefix="$scratch/bundle-backup-fail"
+out="$(HYA_INSTALL_SKIP_PROFILE=1 install_into "$backup_prefix" --version 9.9.8 2>&1)" || fail "initial 9.9.8 non-bare install failed: $out"
+live_bundle="$backup_prefix/bundles/hya-coding-extras.hyabundle"
+[[ "$(cat "$live_bundle")" == '9.9.8' ]] || fail 'expected 9.9.8 shipped bundle before backup-failure test'
+chmod 000 "$live_bundle"
+if out="$(HYA_INSTALL_SKIP_PROFILE=1 install_into "$backup_prefix" --version 9.9.9 2>&1)"; then
+  chmod 644 "$live_bundle"
+  fail 'installer succeeded despite unreadable live shipped bundle during backup'
+fi
+chmod 644 "$live_bundle"
+[[ "$("$backup_prefix/bin/hya" --version)" == 'hya 9.9.8' ]] || fail "backup failure changed active binary: $out"
+[[ -f "$live_bundle" && "$(cat "$live_bundle")" == '9.9.8' ]] || fail 'backup failure deleted or corrupted live shipped bundle'
+
+# 11. Standalone installer invalidates stale .last-registry-rollback.json on success, and preserves it on failure.
+rb_snap="$conflict_prefix/lib/hya/.last-registry-rollback.json"
+printf '{"committed_generation":2,"previous":[]}\n' >"$rb_snap"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)"; then
+  fail 'expected directory conflict failure to preserve rollback snapshot'
+fi
+[[ -f "$rb_snap" ]] || fail 'failed standalone install deleted existing .last-registry-rollback.json'
+rmdir "$conflict_prefix/bin/hya-migration"
+out="$(install_into "$conflict_prefix" --bare --version 9.9.9 2>&1)" || fail "9.9.9 install after clearing conflict failed: $out"
+[[ ! -e "$rb_snap" ]] || fail 'successful standalone install left stale .last-registry-rollback.json behind'
+
+# 12. Standalone installer must fail BEFORE switching current/previous when .last-registry-rollback.json is a directory.
+cur_999="$(readlink "$conflict_prefix/lib/hya/current")"
+prev_999="$(readlink "$conflict_prefix/lib/hya/previous")"
+mkdir -p "$rb_snap"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.8 2>&1)"; then
+  fail 'installer succeeded despite directory at .last-registry-rollback.json'
+fi
+[[ "$("$conflict_prefix/bin/hya" --version)" == 'hya 9.9.9' ]] || fail "directory at rollback snapshot changed active binary: $out"
+[[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_999" ]] || fail 'directory at rollback snapshot changed current symlink'
+[[ "$(readlink "$conflict_prefix/lib/hya/previous")" == "$prev_999" ]] || fail 'directory at rollback snapshot changed previous symlink'
+rmdir "$rb_snap"
+
+# 13. Standalone installer must fail BEFORE switching current/previous when .last-registry-rollback.json is a FIFO.
+mkfifo "$rb_snap"
+if out="$(install_into "$conflict_prefix" --bare --version 9.9.8 2>&1)"; then
+  rm -f "$rb_snap"
+  fail 'installer succeeded despite FIFO at .last-registry-rollback.json'
+fi
+[[ "$("$conflict_prefix/bin/hya" --version)" == 'hya 9.9.9' ]] || fail "FIFO at rollback snapshot changed active binary: $out"
+[[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_999" ]] || fail 'FIFO at rollback snapshot changed current symlink'
+[[ "$(readlink "$conflict_prefix/lib/hya/previous")" == "$prev_999" ]] || fail 'FIFO at rollback snapshot changed previous symlink'
+rm -f "$rb_snap"
 
 printf 'hya installer contract: ok\n'

@@ -10,7 +10,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -26,12 +26,82 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::daemon::DiscoveredLaunch;
 use crate::store::{
-    BundleClaim, BundleStateEntry, DelegatedWriteTransport, GuardedAppend, SavedPermission,
-    SessionStore, StoreError,
+    BundleClaim, BundleStateEntry, DelegatedWriteTransport, GuardedAppend, MigrationCompat,
+    SavedPermission, SessionStore, StoreError,
 };
 
-/// Wire protocol version for `<db>.server.ctl.sock`.
+/// Wire protocol version for `<db>.server.ctl.sock` (kept at `1` for backward
+/// compatibility with pre-negotiation predecessors).
 pub(crate) const HANDOFF_PROTOCOL_VERSION: u32 = 1;
+/// Lowest handoff control protocol version supported by this binary.
+pub(crate) const HANDOFF_MIN_PROTOCOL_VERSION: u32 = 1;
+/// Highest handoff control protocol version supported by this binary.
+pub(crate) const HANDOFF_MAX_PROTOCOL_VERSION: u32 = 2;
+/// Default TTL (seconds) for [`ControlRequest::UpdateFreeze`].
+pub(crate) const DEFAULT_UPDATE_FREEZE_TTL_SECS: u64 = 60;
+/// Maximum allowed TTL (seconds) for [`ControlRequest::UpdateFreeze`].
+pub(crate) const MAX_UPDATE_FREEZE_TTL_SECS: u64 = 60;
+/// Handoff capabilities advertised by this binary during negotiation.
+pub(crate) const HANDOFF_CAPABILITIES: &[&str] = &[
+    "update_freeze",
+    "rehome_peers",
+    "tui_web_build_id",
+    "migration_compat",
+    "event_codec_version",
+];
+
+const fn default_protocol_version() -> u32 {
+    HANDOFF_PROTOCOL_VERSION
+}
+
+const fn default_event_codec_version() -> u32 {
+    1
+}
+
+const fn default_update_freeze_ttl_secs() -> u64 {
+    DEFAULT_UPDATE_FREEZE_TTL_SECS
+}
+
+/// Negotiate the highest common handoff control protocol version between a
+/// peer advertising `(peer_version, peer_min, peer_max)` and this binary.
+#[must_use]
+pub(crate) fn negotiate_protocol_version(
+    peer_version: u32,
+    peer_min: Option<u32>,
+    peer_max: Option<u32>,
+) -> Option<u32> {
+    let (peer_lo, peer_hi) = if peer_min.is_some() || peer_max.is_some() {
+        let lo = peer_min.unwrap_or(peer_version).min(peer_version);
+        let hi = peer_max.unwrap_or(peer_version).max(peer_version);
+        (lo, hi)
+    } else {
+        (peer_version, peer_version)
+    };
+    let lo = peer_lo.max(HANDOFF_MIN_PROTOCOL_VERSION);
+    let hi = peer_hi.min(HANDOFF_MAX_PROTOCOL_VERSION);
+    (lo <= hi).then_some(hi)
+}
+
+/// Compute the ordered intersection of peer capabilities with [`HANDOFF_CAPABILITIES`].
+#[must_use]
+pub(crate) fn negotiate_capabilities(peer_caps: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for cap in peer_caps {
+        if HANDOFF_CAPABILITIES.contains(&cap.as_str()) && !out.contains(cap) {
+            out.push(cap.clone());
+        }
+    }
+    out
+}
+
+/// Owned list of [`HANDOFF_CAPABILITIES`] for wire messages.
+#[must_use]
+pub(crate) fn advertised_capabilities() -> Vec<String> {
+    HANDOFF_CAPABILITIES
+        .iter()
+        .map(|cap| (*cap).to_owned())
+        .collect()
+}
 /// Hard cap on a single IPC JSON frame (32 MiB) to guard against corrupt peers.
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum FDs transferred in one `SCM_RIGHTS` control message.
@@ -39,8 +109,8 @@ pub(crate) const MAX_HANDOFF_FDS: usize = 32;
 
 /// Serializable relay state transferred across Tier 2 binary upgrades so `hya://`
 /// links and ephemeral keys survive seamlessly without rotating rooms.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct RelayHandoffState {
     pub(crate) proxy_url: String,
     pub(crate) transport: String,
@@ -60,17 +130,19 @@ pub(crate) enum HandoffFdKind {
 
 /// Summary returned by Tier 1 control-socket reload.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct ControlReloadSummary {
     pub(crate) generation: u64,
     pub(crate) instance_id: String,
     pub(crate) version: String,
     pub(crate) tui_build_id: String,
+    #[serde(default)]
+    pub(crate) tui_web_build_id: String,
     pub(crate) errors: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct InheritedDrainPeer {
     pub(crate) instance_id: String,
     pub(crate) drain_url: String,
@@ -79,8 +151,8 @@ pub(crate) struct InheritedDrainPeer {
 }
 
 /// Metadata transferred from $G_{old}$ to $G_{new}$ during Phase B handoff.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct HandoffPayload {
     pub(crate) db: String,
     pub(crate) main_url: String,
@@ -95,6 +167,8 @@ pub(crate) struct HandoffPayload {
     pub(crate) inherited_peers: Vec<InheritedDrainPeer>,
     pub(crate) pinned_sessions: Vec<SessionId>,
     pub(crate) pinned_ptys: Vec<String>,
+    #[serde(default = "default_event_codec_version")]
+    pub(crate) old_event_codec_version: u32,
 }
 
 /// Request sent by CLI or successor process over `<db>.server.ctl.sock`.
@@ -105,6 +179,11 @@ pub(crate) enum ControlRequest {
         directory: Option<String>,
         binary: bool,
     },
+    UpdateFreeze {
+        #[serde(default = "default_update_freeze_ttl_secs")]
+        ttl_secs: u64,
+    },
+    UpdateThaw,
     HandoffPrepare {
         protocol_version: u32,
         schema_version: i64,
@@ -113,6 +192,18 @@ pub(crate) enum ControlRequest {
         successor_instance_id: String,
         successor_generation: u64,
         successor_tui_build_id: String,
+        #[serde(default)]
+        min_protocol_version: Option<u32>,
+        #[serde(default)]
+        max_protocol_version: Option<u32>,
+        #[serde(default = "default_event_codec_version")]
+        event_codec_version: u32,
+        #[serde(default)]
+        migration_class: MigrationCompat,
+        #[serde(default)]
+        successor_tui_web_build_id: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     HandoffCommit {
         replacement_url: String,
@@ -128,9 +219,18 @@ pub(crate) enum ControlRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ControlResponse {
     Reloaded(ControlReloadSummary),
+    Frozen {
+        #[serde(default)]
+        ttl_secs: u64,
+    },
+    Thawed,
     HandoffAccepted {
         fd_kinds: Vec<HandoffFdKind>,
         payload: Box<HandoffPayload>,
+        #[serde(default = "default_protocol_version")]
+        negotiated_protocol_version: u32,
+        #[serde(default)]
+        negotiated_capabilities: Vec<String>,
     },
     Committed,
     Aborted,
@@ -141,6 +241,16 @@ pub(crate) enum ControlResponse {
         generation: u64,
         draining: bool,
         pinned_sessions: usize,
+        #[serde(default)]
+        update_frozen: bool,
+        #[serde(default = "default_event_codec_version")]
+        event_codec_version: u32,
+        #[serde(default)]
+        schema_version: i64,
+        #[serde(default)]
+        tui_web_build_id: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     Error {
         code: String,
@@ -755,7 +865,22 @@ pub(crate) struct DrainingPeerHandle {
     pub(crate) instance_id: String,
     pub(crate) drain_url: String,
     tx: mpsc::UnboundedSender<PeerCommand>,
+    cleanly_drained: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<Option<UnixStream>>>>,
+}
+
+fn clean_drain_fallback(req: &NewToOldReq) -> NewToOldResp {
+    match req {
+        NewToOldReq::CancelSession { .. } => NewToOldResp::Bool(false),
+        NewToOldReq::UnpinAndReloadSession { session, .. } => {
+            NewToOldResp::ReloadUnpin(ReloadUnpinResult {
+                unpinned: true,
+                busy: false,
+                unpinned_sessions: vec![*session],
+            })
+        }
+        NewToOldReq::Ping => NewToOldResp::Unit,
+    }
 }
 
 enum PeerCommand {
@@ -776,12 +901,19 @@ impl std::fmt::Debug for DrainingPeerHandle {
 
 impl DrainingPeerHandle {
     async fn call(&self, req: NewToOldReq) -> Result<NewToOldResp> {
+        let fallback = clean_drain_fallback(&req);
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(PeerCommand::Call(req, tx))
-            .map_err(|_| anyhow!("draining peer {} disconnected", self.instance_id))?;
-        rx.await
-            .map_err(|_| anyhow!("draining peer {} closed before answering", self.instance_id))
+        if self.tx.send(PeerCommand::Call(req, tx)).is_err() {
+            if self.cleanly_drained.load(Ordering::Acquire) {
+                return Ok(fallback);
+            }
+            bail!("draining peer {} disconnected", self.instance_id);
+        }
+        match rx.await {
+            Ok(resp) => Ok(resp),
+            Err(_) if self.cleanly_drained.load(Ordering::Acquire) => Ok(fallback),
+            Err(_) => bail!("draining peer {} closed before answering", self.instance_id),
+        }
     }
 
     pub(crate) async fn cancel_session(&self, session: SessionId) -> Result<bool> {
@@ -1085,6 +1217,7 @@ impl DrainingPeers {
             instance_id: instance_id.clone(),
             drain_url,
             tx,
+            cleanly_drained: AtomicBool::new(false),
             task: Mutex::new(None),
         });
         self.register_peer(Arc::clone(&handle), &initial_sessions, &initial_ptys);
@@ -1094,7 +1227,8 @@ impl DrainingPeers {
         // dispatches and writes inline, and keep reading until prior control RPCs
         // have replied (they may themselves require delegated writes).
         let task = tokio::spawn(async move {
-            let mut pending = HashMap::new();
+            let mut pending: HashMap<u64, (NewToOldReq, oneshot::Sender<NewToOldResp>)> =
+                HashMap::new();
             let mut next_id = 1;
             let mut suspending = false;
             let mut clean_complete = false;
@@ -1109,7 +1243,7 @@ impl DrainingPeers {
                         Some(PeerCommand::Call(req, reply)) => {
                             let id = next_id;
                             next_id += 1;
-                            pending.insert(id, reply);
+                            pending.insert(id, (req.clone(), reply));
                             if write_frame(&mut writer, &DrainFrame::NewReq { id, req }).await.is_err() { break; }
                             continue;
                         }
@@ -1127,6 +1261,9 @@ impl DrainingPeers {
                 match frame {
                     DrainFrame::OldReq { id, req } => {
                         clean_complete = matches!(req, OldToNewReq::DrainComplete);
+                        if clean_complete {
+                            peer.cleanly_drained.store(true, Ordering::Release);
+                        }
                         let resp = if clean_complete {
                             OldToNewResp::Unit
                         } else {
@@ -1142,7 +1279,7 @@ impl DrainingPeers {
                         }
                     }
                     DrainFrame::NewResp { id, resp } => {
-                        if let Some(waiter) = pending.remove(&id) {
+                        if let Some((_, waiter)) = pending.remove(&id) {
                             let _ = waiter.send(resp);
                         }
                     }
@@ -1151,11 +1288,24 @@ impl DrainingPeers {
                     }
                 }
             }
+            if clean_complete {
+                peer.cleanly_drained.store(true, Ordering::Release);
+                for (_, (req, waiter)) in pending.drain() {
+                    let _ = waiter.send(clean_drain_fallback(&req));
+                }
+                rx.close();
+                while let Ok(cmd) = rx.try_recv() {
+                    if let PeerCommand::Call(req, waiter) = cmd {
+                        let _ = waiter.send(clean_drain_fallback(&req));
+                    }
+                }
+            }
             drop(pending);
             drop(rx);
             drop(writer);
             if clean_complete {
                 store.try_checkpoint_wal().await;
+                schedule_post_drain_release_gc();
             }
             let orphaned: Vec<_> = registry
                 .table
@@ -1193,6 +1343,44 @@ impl DrainingPeers {
         *handle.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         handle
     }
+}
+
+/// Delay before running lease-gated release GC after a predecessor reports `DrainComplete`.
+const POST_DRAIN_GC_DELAY: Duration = Duration::from_secs(5);
+
+/// Schedule a background lease-gated release GC 5 seconds after `OldToNewReq::DrainComplete`
+/// so the retiring predecessor process has exited and released its `.lease` `flock`.
+fn schedule_post_drain_release_gc() {
+    let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return;
+    };
+    let Ok(prefix) = crate::install_layout::resolve_install_prefix(&exe) else {
+        return;
+    };
+    if !crate::install_layout::releases_dir(&prefix).is_dir() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(POST_DRAIN_GC_DELAY).await;
+        match tokio::task::spawn_blocking(move || crate::install_layout::gc_releases(&prefix)).await
+        {
+            Ok(Ok(report)) => {
+                if !report.removed_releases.is_empty() || !report.removed_runtimes.is_empty() {
+                    tracing::info!(
+                        removed_releases = ?report.removed_releases,
+                        removed_runtimes = ?report.removed_runtimes,
+                        "post-drain release GC completed"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(%err, "post-drain release GC skipped");
+            }
+            Err(err) => {
+                tracing::debug!(%err, "post-drain release GC join failed");
+            }
+        }
+    });
 }
 
 async fn dispatch_old_to_new(
@@ -1356,8 +1544,21 @@ pub(crate) struct DrainClient {
     pending_old_reqs: Mutex<HashMap<u64, oneshot::Sender<OldToNewResp>>>,
     pins: Mutex<DrainPinState>,
     drained: Notify,
+    in_flight_new_reqs: AtomicUsize,
     completed: AtomicBool,
     disconnected: AtomicBool,
+}
+
+struct InFlightControlRpcGuard(Arc<DrainClient>);
+
+impl Drop for InFlightControlRpcGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight_new_reqs.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.0.completed.load(Ordering::SeqCst)
+        {
+            self.0.drained.notify_waiters();
+        }
+    }
 }
 
 impl DrainClient {
@@ -1380,6 +1581,7 @@ impl DrainClient {
                 ptys: initial_ptys,
             }),
             drained: Notify::new(),
+            in_flight_new_reqs: AtomicUsize::new(0),
             disconnected: AtomicBool::new(false),
             completed: AtomicBool::new(already_empty),
         });
@@ -1418,6 +1620,8 @@ impl DrainClient {
                         }
                     }
                     DrainFrame::NewReq { id, req } => {
+                        c.in_flight_new_reqs.fetch_add(1, Ordering::SeqCst);
+                        let guard = InFlightControlRpcGuard(Arc::clone(&c));
                         let h = Arc::clone(&handler);
                         let tx_resp = c.tx.clone();
                         tokio::spawn(async move {
@@ -1434,6 +1638,7 @@ impl DrainClient {
                                 NewToOldReq::Ping => NewToOldResp::Unit,
                             };
                             let _ = tx_resp.send(DrainFrame::NewResp { id, resp });
+                            drop(guard);
                         });
                     }
                     DrainFrame::OldReq { .. } | DrainFrame::NewResp { .. } => {
@@ -1517,7 +1722,7 @@ impl DrainClient {
             .await;
         let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
         if pins.sessions.is_empty() && pins.ptys.is_empty() {
-            self.completed.store(true, Ordering::Release);
+            self.completed.store(true, Ordering::SeqCst);
             self.drained.notify_waiters();
         }
     }
@@ -1531,7 +1736,7 @@ impl DrainClient {
         let _ = self.call_old_to_new(OldToNewReq::UnpinPty { pty_id }).await;
         let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
         if pins.sessions.is_empty() && pins.ptys.is_empty() {
-            self.completed.store(true, Ordering::Release);
+            self.completed.store(true, Ordering::SeqCst);
             self.drained.notify_waiters();
         }
     }
@@ -1567,7 +1772,8 @@ impl DrainClient {
             .collect()
     }
 
-    /// Wait until all pinned sessions and PTYs have unpinned, then send `DrainComplete`.
+    /// Wait until all pinned sessions and PTYs have unpinned and any in-flight
+    /// successor control RPC replies have been queued, then send `DrainComplete`.
     pub(crate) async fn wait_until_drained(&self) {
         loop {
             let notified = self.drained.notified();
@@ -1576,7 +1782,9 @@ impl DrainClient {
             if self.disconnected.load(Ordering::Acquire) {
                 return;
             }
-            if self.completed.load(Ordering::Acquire) {
+            if self.completed.load(Ordering::SeqCst)
+                && self.in_flight_new_reqs.load(Ordering::SeqCst) == 0
+            {
                 break;
             }
             notified.await;
@@ -2058,5 +2266,241 @@ mod tests {
                 .iter()
                 .all(|m| m.finish.is_some())
         );
+    }
+
+    #[test]
+    fn protocol_and_capability_negotiation_matrix() {
+        // Legacy v1 peer (no min/max) negotiates v1.
+        assert_eq!(negotiate_protocol_version(1, None, None), Some(1));
+        // Modern v1..=2 peer negotiates highest common (2).
+        assert_eq!(negotiate_protocol_version(1, Some(1), Some(2)), Some(2));
+        // Future v2..=5 peer still overlaps at 2.
+        assert_eq!(negotiate_protocol_version(2, Some(2), Some(5)), Some(2));
+        // Future v3..=4 peer has no overlap -> None.
+        assert_eq!(negotiate_protocol_version(3, Some(3), Some(4)), None);
+        // Legacy v0 peer has no overlap -> None.
+        assert_eq!(negotiate_protocol_version(0, None, None), None);
+
+        let caps = negotiate_capabilities(&[
+            "update_freeze".into(),
+            "future_unknown_cap".into(),
+            "tui_web_build_id".into(),
+            "update_freeze".into(),
+        ]);
+        assert_eq!(caps, vec!["update_freeze", "tui_web_build_id"]);
+    }
+
+    #[test]
+    fn wire_types_tolerate_legacy_and_future_fields() {
+        // Legacy v1 HandoffPrepare without new negotiation/migration/web-build fields.
+        let legacy_prepare = r#"{
+            "type": "handoff_prepare",
+            "protocol_version": 1,
+            "schema_version": 8,
+            "successor_pid": 42,
+            "successor_version": "0.64.0",
+            "successor_instance_id": "inst-legacy",
+            "successor_generation": 2,
+            "successor_tui_build_id": "0.64.0-123"
+        }"#;
+        let parsed: ControlRequest = serde_json::from_str(legacy_prepare).unwrap();
+        match parsed {
+            ControlRequest::HandoffPrepare {
+                protocol_version,
+                min_protocol_version,
+                max_protocol_version,
+                event_codec_version,
+                migration_class,
+                successor_tui_web_build_id,
+                capabilities,
+                ..
+            } => {
+                assert_eq!(protocol_version, 1);
+                assert_eq!(min_protocol_version, None);
+                assert_eq!(max_protocol_version, None);
+                assert_eq!(event_codec_version, 1);
+                assert_eq!(migration_class, MigrationCompat::OnlineAdditive);
+                assert!(successor_tui_web_build_id.is_empty());
+                assert!(capabilities.is_empty());
+            }
+            other => panic!("unexpected parsed request: {other:?}"),
+        }
+
+        // Future peer sending extra unknown fields on HandoffPayload, InheritedDrainPeer,
+        // RelayHandoffState, and ControlResponse::Status / HandoffAccepted.
+        let future_accepted = r#"{
+            "type": "handoff_accepted",
+            "fd_kinds": [{"kind": "main_listener"}],
+            "payload": {
+                "db": "/tmp/a.db",
+                "mainUrl": "http://127.0.0.1:1234",
+                "oldInstanceId": "inst-1",
+                "oldGeneration": 1,
+                "drainUrl": "http://127.0.0.1:5678",
+                "allowHosts": [],
+                "pinnedSessions": [],
+                "pinnedPtys": [],
+                "relay": {
+                    "proxyUrl": "https://relay.example",
+                    "transport": "ws",
+                    "ephemeral": true,
+                    "futureRelayField": 123
+                },
+                "inheritedPeers": [{
+                    "instanceId": "inst-0",
+                    "drainUrl": "http://127.0.0.1:5000",
+                    "futurePeerField": "ok"
+                }],
+                "futurePayloadField": true
+            },
+            "futureAcceptedField": "ignored"
+        }"#;
+        let accepted: ControlResponse = serde_json::from_str(future_accepted).unwrap();
+        match accepted {
+            ControlResponse::HandoffAccepted {
+                negotiated_protocol_version,
+                negotiated_capabilities,
+                payload,
+                ..
+            } => {
+                assert_eq!(negotiated_protocol_version, 1);
+                assert!(negotiated_capabilities.is_empty());
+                assert_eq!(payload.old_event_codec_version, 1);
+                assert_eq!(payload.inherited_peers.len(), 1);
+                assert!(payload.relay.as_ref().is_some_and(|r| r.ephemeral));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let legacy_status = r#"{
+            "type": "status",
+            "pid": 100,
+            "instance_id": "inst-s",
+            "version": "0.64.0",
+            "generation": 3,
+            "draining": false,
+            "pinned_sessions": 0
+        }"#;
+        let status: ControlResponse = serde_json::from_str(legacy_status).unwrap();
+        match status {
+            ControlResponse::Status {
+                update_frozen,
+                event_codec_version,
+                schema_version,
+                tui_web_build_id,
+                capabilities,
+                ..
+            } => {
+                assert!(!update_frozen);
+                assert_eq!(event_codec_version, 1);
+                assert_eq!(schema_version, 0);
+                assert!(tui_web_build_id.is_empty());
+                assert!(capabilities.is_empty());
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // UpdateFreeze default TTL.
+        let freeze: ControlRequest = serde_json::from_str(r#"{"type":"update_freeze"}"#).unwrap();
+        assert!(matches!(
+            freeze,
+            ControlRequest::UpdateFreeze {
+                ttl_secs: DEFAULT_UPDATE_FREEZE_TTL_SECS
+            }
+        ));
+    }
+
+    struct UnpinningCancelHandler {
+        client: std::sync::OnceLock<Arc<DrainClient>>,
+    }
+
+    impl DrainControlHandler for UnpinningCancelHandler {
+        fn cancel_session(&self, session: SessionId) -> BoxFuture<'_, bool> {
+            Box::pin(async move {
+                if let Some(c) = self.client.get() {
+                    c.unpin_sessions(vec![session]).await;
+                }
+                // Deliberately yield/sleep AFTER unpinning the last session so `wait_until_drained`
+                // would race ahead and send `DrainComplete` if in-flight control RPCs weren't gated.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                true
+            })
+        }
+
+        fn unpin_and_reload_session(
+            &self,
+            session: SessionId,
+            _force_cancel: bool,
+        ) -> BoxFuture<'_, ReloadUnpinResult> {
+            Box::pin(async move {
+                if let Some(c) = self.client.get() {
+                    c.unpin_sessions(vec![session]).await;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                ReloadUnpinResult {
+                    unpinned: true,
+                    busy: false,
+                    unpinned_sessions: vec![session],
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_client_flushes_in_flight_cancel_before_drain_complete_and_clean_drain_falls_back()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drain-race.db");
+        let store = SessionStore::connect_runtime(db.to_str().unwrap())
+            .await
+            .unwrap();
+        let publisher: EnvelopePublisher = Arc::new(|_| {});
+
+        // Case 1: cancel_session unpins the last pinned session and pauses before returning.
+        // Predecessor MUST flush NewToOldResp(Bool(true)) BEFORE sending DrainComplete.
+        let sid = SessionId::new();
+        let (s_new, s_old) = UnixStream::pair().unwrap();
+        let peers = Arc::new(DrainingPeers::new());
+        let handle = peers.attach_peer(
+            s_new,
+            "inst-race-1".into(),
+            "http://127.0.0.1:45556".into(),
+            vec![sid],
+            Vec::new(),
+            store.clone(),
+            Arc::clone(&publisher),
+        );
+        let handler = Arc::new(UnpinningCancelHandler {
+            client: std::sync::OnceLock::new(),
+        });
+        let drain_client = DrainClient::start(
+            s_old,
+            HashSet::from([sid]),
+            HashSet::new(),
+            Arc::clone(&handler) as Arc<dyn DrainControlHandler>,
+        );
+        let _ = handler.client.set(Arc::clone(&drain_client));
+
+        let drain_task = {
+            let c = Arc::clone(&drain_client);
+            tokio::spawn(async move { c.wait_until_drained().await })
+        };
+
+        let cancelled = handle.cancel_session(sid).await.unwrap();
+        assert!(
+            cancelled,
+            "in-flight CancelSession must receive true before DrainComplete"
+        );
+        tokio::time::timeout(Duration::from_secs(2), drain_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Case 2: Once a peer has cleanly drained, a racing late cancel/reload call on the handle
+        // resolves cleanly (Ok(false) / Ok(unpinned=true)) instead of returning an unavailable error.
+        let late_cancel = handle.cancel_session(sid).await.unwrap();
+        assert!(!late_cancel);
+        let late_reload = handle.unpin_and_reload_session(sid, false).await.unwrap();
+        assert!(late_reload.unpinned && !late_reload.busy);
     }
 }
