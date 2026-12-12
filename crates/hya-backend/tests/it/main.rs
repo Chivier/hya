@@ -21,6 +21,8 @@ mod db_writers;
 mod engine;
 #[cfg(unix)]
 mod fault_injection;
+#[cfg(unix)]
+mod hot_reload_server;
 mod http_retry_body;
 mod installed_cli;
 mod loop_cli;

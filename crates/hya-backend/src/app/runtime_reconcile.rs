@@ -157,6 +157,26 @@ impl RuntimeReconciler {
         };
         self.apply_desired_locked(&mut state, next, &retry)
     }
+    pub(crate) fn replace_config_mcp(
+        &self,
+        old: &super::reload::McpMap,
+        new: &super::reload::McpMap,
+    ) -> Result<ReconcilePlan, ReconcileError> {
+        let mut state = lock_unpoison(&self.state);
+        let mut next = state.desired.clone();
+        for name in old.keys().filter(|n| !new.contains_key(*n)) {
+            next.remove(&SourceId::mcp(name.clone()));
+        }
+        for (name, spec) in new {
+            if old.get(name) != Some(spec) {
+                next.insert(
+                    SourceId::mcp(name.clone()),
+                    DesiredSpec::Mcp(normalize_mcp(spec.clone())),
+                );
+            }
+        }
+        self.apply_desired_locked(&mut state, next, &BTreeSet::new())
+    }
     pub(crate) fn upsert_mcp(
         &self,
         name: String,

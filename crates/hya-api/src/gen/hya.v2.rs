@@ -642,6 +642,11 @@ pub struct ListAgentsRequest {
     #[prost(message, optional, tag = "2")]
     #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
+    /// List agents from this session's pinned runtime generation instead of the
+    /// latest scope generation. Wins over `directory`.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
 }
 /// One selectable agent.
 #[derive(serde::Serialize)]
@@ -1042,6 +1047,11 @@ pub struct ListBundlesRequest {
     #[prost(string, tag = "1")]
     #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
     pub directory: ::prost::alloc::string::String,
+    /// Optional session id to inspect the bundle inventory visible to that
+    /// session's pinned generation.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1538,6 +1548,11 @@ pub struct ListToolsRequest {
     #[prost(message, optional, tag = "2")]
     #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
+    /// Optional session id to list tools from that session's pinned runtime
+    /// generation.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
 }
 /// One tool registry entry.
 #[derive(serde::Serialize)]
@@ -1623,6 +1638,11 @@ pub struct ListTuiExtensionsRequest {
     #[prost(string, tag = "1")]
     #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
     pub directory: ::prost::alloc::string::String,
+    /// Optional session id: when set, return the TUI extensions belonging to
+    /// that session's pinned runtime generation so active sessions stay isolated.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1684,6 +1704,14 @@ pub struct ListTuiExtensionsResponse {
     #[prost(message, repeated, tag = "1")]
     #[serde(rename = "extensions", skip_serializing_if = "Vec::is_empty")]
     pub extensions: ::prost::alloc::vec::Vec<TuiExtensionDescriptor>,
+    /// Runtime generation of the returned TUI extension descriptors.
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "generation",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub generation: u64,
 }
 /// Authentication state of a provider route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -4961,7 +4989,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -5083,6 +5111,19 @@ pub mod stream_event {
         /// SessionInfo for the current descendant-inclusive cost.
         #[prost(message, tag = "31")]
         SessionCostChanged(super::SessionCostChanged),
+        /// A newer Tier 2 server binary generation (or TUI build) is live while the
+        /// current server process is draining active sessions. Live-only and
+        /// process-wide (`seq` 0, empty `session`). Active streams stay open.
+        #[prost(message, tag = "32")]
+        ServerGenerationAvailable(super::ServerGenerationAvailable),
+        /// A session's runtime generation or pending-reload state changed.
+        /// Live-only (`seq` 0, `session` names the root session).
+        #[prost(message, tag = "33")]
+        SessionGenerationChanged(super::SessionGenerationChanged),
+        /// Live progress update emitted while an in-app `ApplyUpdate` or
+        /// `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`).
+        #[prost(message, tag = "34")]
+        UpdateProgress(super::UpdateProgress),
     }
 }
 #[derive(serde::Serialize)]
@@ -5129,6 +5170,117 @@ pub struct CatalogUpdated {
     #[prost(string, tag = "1")]
     #[serde(rename = "projectId", skip_serializing_if = "String::is_empty")]
     pub project_id: ::prost::alloc::string::String,
+    /// New runtime generation published for the affected scope (0 if unchanged).
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "generation",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub generation: u64,
+    /// True when bundle/extension/command/skill definitions changed (not just providers/models).
+    #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "bundlesChanged",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub bundles_changed: bool,
+}
+/// A newer Tier 2 server binary generation (or TUI build) is live.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ServerGenerationAvailable {
+    /// Server instance id of the newly active generation.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "instanceId", skip_serializing_if = "String::is_empty")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// Release version of the newly active server generation.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
+    pub version: ::prost::alloc::string::String,
+    /// URL of the newly active server generation (may equal the main URL on same-port FD handoff).
+    #[prost(string, tag = "3")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+    /// Private loopback URL of this draining process for pinned-session controls
+    /// (`CancelTurn`, `RespondInteraction`, `GetSession`, `ListMessages`, session stream).
+    #[prost(string, tag = "4")]
+    #[serde(rename = "drainUrl", skip_serializing_if = "String::is_empty")]
+    pub drain_url: ::prost::alloc::string::String,
+    /// Fingerprint of the installed TUI + SDK assets on disk next to the new server.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "tuiBuildId", skip_serializing_if = "String::is_empty")]
+    pub tui_build_id: ::prost::alloc::string::String,
+    /// True when the process emitting this frame is draining and no longer accepts new sessions.
+    #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "currentProcessDraining",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub current_process_draining: bool,
+    /// Fingerprint of the installed `hya-tui-web` static assets on disk next to the new server.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "tuiWebBuildId", skip_serializing_if = "String::is_empty")]
+    pub tui_web_build_id: ::prost::alloc::string::String,
+}
+/// Live progress notification for an in-flight system update or rollback.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateProgress {
+    /// Machine phase identifier (`checking`, `downloading`, `verifying`,
+    /// `staging`, `preflight`, `freezing`, `handoff`, `activating`,
+    /// `rolling_back`, `done`, `failed`).
+    #[prost(string, tag = "1")]
+    #[serde(rename = "phase", skip_serializing_if = "String::is_empty")]
+    pub phase: ::prost::alloc::string::String,
+    /// Completion percentage (`0..=100`).
+    #[prost(uint32, tag = "2")]
+    #[serde(rename = "percent", skip_serializing_if = "crate::protojson::is_default")]
+    pub percent: u32,
+    /// Target release version being applied or rolled back to, when known.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
+    pub version: ::prost::alloc::string::String,
+    /// Human-readable status detail for the current phase.
+    #[prost(string, tag = "4")]
+    #[serde(rename = "detail", skip_serializing_if = "String::is_empty")]
+    pub detail: ::prost::alloc::string::String,
+    /// True when the update operation has reached a terminal state (success or failure).
+    #[prost(bool, tag = "5")]
+    #[serde(rename = "done", skip_serializing_if = "crate::protojson::is_default")]
+    pub done: bool,
+    /// Non-empty error text when the update failed.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
+    pub error: ::prost::alloc::string::String,
+}
+/// A session's pinned generation or reload-pending state changed.
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SessionGenerationChanged {
+    /// Runtime generation the session is currently pinned to.
+    #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "runtimeGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub runtime_generation: u64,
+    /// Latest runtime generation available for the session's scope.
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "latestGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub latest_generation: u64,
+    /// True when a newer generation is waiting for `/reload` or interrupt+restart.
+    #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "reloadPending",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub reload_pending: bool,
 }
 /// The Project list changed; carries no fields.
 #[derive(serde::Serialize)]
@@ -5140,7 +5292,10 @@ pub struct ProjectsUpdated {}
 pub struct ServerStopping {
     /// `stop`: stopped on purpose (`hya server stop`); do not start another.
     /// `restart`: `hya server restart`; a new server of the same database
-    /// follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything
+    /// follows, attach to it. `handoff`: this draining server process released
+    /// an idle/unpinned session to an already-live replacement generation;
+    /// clients should silently reconnect without entering restart-wait.
+    /// `signal`: SIGTERM/SIGINT/SIGHUP from anything
     /// else (a foreground `hya server` interrupted, a supervisor); treat like
     /// `stop`. A stream that ends without this frame lost its server
     /// unexpectedly (crash, kill, network).
@@ -7666,6 +7821,41 @@ pub struct SessionInfo {
     #[prost(message, optional, tag = "30")]
     #[serde(rename = "totalCost", skip_serializing_if = "Option::is_none")]
     pub total_cost: ::core::option::Option<SessionCost>,
+    /// Runtime generation id this session tree is currently pinned to.
+    #[prost(uint64, tag = "31")]
+    #[serde(
+        rename = "runtimeGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub runtime_generation: u64,
+    /// Latest runtime generation id available for this session's scope.
+    #[prost(uint64, tag = "32")]
+    #[serde(
+        rename = "latestGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub latest_generation: u64,
+    /// True when the session is pinned to an older generation (bundle, config,
+    /// or server) and will upgrade on `/reload` or after interrupt + restart.
+    #[prost(bool, tag = "33")]
+    #[serde(
+        rename = "reloadPending",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub reload_pending: bool,
+    /// Server instance id currently executing/owning this session; empty when idle/unpinned.
+    #[prost(string, tag = "34")]
+    #[serde(rename = "pinnedServerInstance", skip_serializing_if = "String::is_empty")]
+    pub pinned_server_instance: ::prost::alloc::string::String,
+    /// True when a newer Tier 2 server binary generation is live.
+    #[prost(bool, tag = "35")]
+    #[serde(
+        rename = "serverUpdateAvailable",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub server_update_available: bool,
 }
 /// A sum of the known record-time costs of provider calls.
 #[derive(serde::Serialize)]
@@ -8085,6 +8275,66 @@ pub struct RevertSessionResponse {
     #[prost(message, repeated, tag = "2")]
     #[serde(rename = "files", skip_serializing_if = "Vec::is_empty")]
     pub files: ::prost::alloc::vec::Vec<RevertedFile>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReloadSessionRequest {
+    /// Session identifier to rebind to the latest generation.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
+    /// When true, cancel any running turn and subagents before rebinding;
+    /// when false, fails with `session_busy` while work is active.
+    #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "forceCancel",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub force_cancel: bool,
+    /// When true, also invalidate recorded initial context (`AGENTS.md`,
+    /// environment, skill index) so the next turn re-records it.
+    #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "refreshContext",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub refresh_context: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReloadSessionResponse {
+    /// Projection summary of the session after rebinding.
+    #[prost(message, optional, tag = "1")]
+    #[serde(rename = "session", skip_serializing_if = "Option::is_none")]
+    pub session: ::core::option::Option<SessionInfo>,
+    /// Runtime generation the session was previously pinned to.
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "previousGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub previous_generation: u64,
+    /// Runtime generation the session is now bound to.
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "newGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub new_generation: u64,
+    /// True when the session was unpinned from a draining server process and
+    /// the client must reconnect to `target_url` for the new server generation.
+    #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "handoffRequired",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub handoff_required: bool,
+    /// Replacement server URL to reconnect to when `handoff_required` is true.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "targetUrl", skip_serializing_if = "String::is_empty")]
+    pub target_url: ::prost::alloc::string::String,
 }
 /// Source of a session's effective reasoning effort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -8514,6 +8764,36 @@ pub mod session_client {
                 .insert(GrpcMethod::new("hya.v2.Session", "RevertSession"));
             self.inner.unary(req, path, codec).await
         }
+        /// Explicitly rebind this session tree from its pinned generation to the
+        /// latest runtime generation (and signal a Tier 2 server handoff when
+        /// draining). Fails with `session_busy` while a turn runs unless
+        /// `force_cancel` is true.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/reload
+        pub async fn reload_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReloadSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReloadSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/ReloadSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "ReloadSession"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 #[derive(serde::Serialize)]
@@ -8530,6 +8810,22 @@ pub struct GetHealthResponse {
     #[prost(string, tag = "2")]
     #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
     pub version: ::prost::alloc::string::String,
+    /// Current server-wide runtime generation (monotonic counter bumped on Tier 1 reloads).
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "generation",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub generation: u64,
+    /// Unique per-process server instance id (distinguishes Tier 2 server processes even on the same port).
+    #[prost(string, tag = "4")]
+    #[serde(rename = "instanceId", skip_serializing_if = "String::is_empty")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// True while this server process is draining pinned active sessions after Tier 2 handoff.
+    #[prost(bool, tag = "5")]
+    #[serde(rename = "draining", skip_serializing_if = "crate::protojson::is_default")]
+    pub draining: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -8561,6 +8857,38 @@ pub struct LocationInfo {
     #[prost(string, tag = "4")]
     #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
     pub version: ::prost::alloc::string::String,
+    /// Current server-wide runtime generation (bumped on Tier 1 reloads).
+    #[prost(uint64, tag = "5")]
+    #[serde(
+        rename = "generation",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub generation: u64,
+    /// Unique per-process server instance id (distinguishes Tier 2 processes).
+    #[prost(string, tag = "6")]
+    #[serde(rename = "instanceId", skip_serializing_if = "String::is_empty")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// True while this process is draining pinned active sessions after Tier 2 handoff.
+    #[prost(bool, tag = "7")]
+    #[serde(rename = "draining", skip_serializing_if = "crate::protojson::is_default")]
+    pub draining: bool,
+    /// Optional private loopback URL for pinned-session RPCs while draining.
+    #[prost(string, tag = "8")]
+    #[serde(rename = "drainUrl", skip_serializing_if = "String::is_empty")]
+    pub drain_url: ::prost::alloc::string::String,
+    /// URL of the replacement server generation (may equal the main URL on same-port FD handoff).
+    #[prost(string, tag = "9")]
+    #[serde(rename = "replacementUrl", skip_serializing_if = "String::is_empty")]
+    pub replacement_url: ::prost::alloc::string::String,
+    /// Digest/version fingerprint of the installed TUI + SDK assets on disk next to the server.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "tuiBuildId", skip_serializing_if = "String::is_empty")]
+    pub tui_build_id: ::prost::alloc::string::String,
+    /// Digest/version fingerprint of the installed `hya-tui-web` static assets on disk next to the server.
+    #[prost(string, tag = "11")]
+    #[serde(rename = "tuiWebBuildId", skip_serializing_if = "String::is_empty")]
+    pub tui_web_build_id: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -8865,6 +9193,198 @@ pub struct HydrateTuiResponse {
     #[prost(message, repeated, tag = "22")]
     #[serde(rename = "bundles", skip_serializing_if = "Vec::is_empty")]
     pub bundles: ::prost::alloc::vec::Vec<BundleSummary>,
+    /// Runtime generation of the returned catalogs and TUI extensions.
+    #[prost(uint64, tag = "23")]
+    #[serde(
+        rename = "catalogGeneration",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub catalog_generation: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReloadServerRequest {
+    /// Optional directory scope whose Project overlay is also refreshed; empty for global.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
+    pub directory: ::prost::alloc::string::String,
+    /// False: Tier 1 in-process reload of config, providers, MCP, and bundles.
+    /// True: Tier 2 spawn/handoff to an updated `hya` binary on disk.
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "binary", skip_serializing_if = "crate::protojson::is_default")]
+    pub binary: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReloadServerResponse {
+    /// Server runtime generation after the reload.
+    #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "generation",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub generation: u64,
+    /// Server instance id serving new connections after the reload.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "instanceId", skip_serializing_if = "String::is_empty")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// Release version of the active server generation.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
+    pub version: ::prost::alloc::string::String,
+    /// True when a Tier 2 cross-binary handoff was initiated.
+    #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "handoffStarted",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub handoff_started: bool,
+    /// URL of the active server generation for new connections.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "nextUrl", skip_serializing_if = "String::is_empty")]
+    pub next_url: ::prost::alloc::string::String,
+    /// Fingerprint of the installed TUI + SDK assets on disk.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "tuiBuildId", skip_serializing_if = "String::is_empty")]
+    pub tui_build_id: ::prost::alloc::string::String,
+    /// Non-fatal bundle/component refresh errors; failed bundles kept their previous generation.
+    #[prost(message, repeated, tag = "7")]
+    #[serde(rename = "errors", skip_serializing_if = "Vec::is_empty")]
+    pub errors: ::prost::alloc::vec::Vec<BundleRefreshError>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CheckUpdateRequest {
+    /// Optional target release version (for example `0.65.0`); empty checks the latest release.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
+    pub version: ::prost::alloc::string::String,
+    /// Optional bundle upgrade policy (`profile`, `compat`, `all`, or `none`); empty uses `profile`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "bundlesMode", skip_serializing_if = "String::is_empty")]
+    pub bundles_mode: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CheckUpdateResponse {
+    /// Currently running backend release version.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "currentVersion", skip_serializing_if = "String::is_empty")]
+    pub current_version: ::prost::alloc::string::String,
+    /// Resolved target release version (equals `current_version` when already up to date).
+    #[prost(string, tag = "2")]
+    #[serde(rename = "targetVersion", skip_serializing_if = "String::is_empty")]
+    pub target_version: ::prost::alloc::string::String,
+    /// True when an update to `target_version` is available.
+    #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "updateAvailable",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub update_available: bool,
+    /// True when the update can perform zero-downtime Tier 2 handoff without restarting active sessions.
+    #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "onlineHandoff",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub online_handoff: bool,
+    /// Human-readable explanation when `online_handoff` is false or constrained.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "handoffNote", skip_serializing_if = "String::is_empty")]
+    pub handoff_note: ::prost::alloc::string::String,
+    /// True when one or more installed bundles will be upgraded alongside the core release.
+    #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "bundlesUpdateNeeded",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub bundles_update_needed: bool,
+    /// Identifiers of bundles scheduled for coordinated upgrade.
+    #[prost(string, repeated, tag = "7")]
+    #[serde(rename = "bundlesToUpdate", skip_serializing_if = "Vec::is_empty")]
+    pub bundles_to_update: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Release page or manifest source URL, when available.
+    #[prost(string, tag = "8")]
+    #[serde(rename = "releaseUrl", skip_serializing_if = "String::is_empty")]
+    pub release_url: ::prost::alloc::string::String,
+    /// Short human-readable summary of the check result.
+    #[prost(string, tag = "9")]
+    #[serde(rename = "summary", skip_serializing_if = "String::is_empty")]
+    pub summary: ::prost::alloc::string::String,
+    /// True when a `previous` release is present on disk and available for rollback.
+    #[prost(bool, tag = "10")]
+    #[serde(
+        rename = "rollbackAvailable",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub rollback_available: bool,
+    /// Release version pointed to by `previous`, when `rollback_available` is true.
+    #[prost(string, tag = "11")]
+    #[serde(rename = "previousVersion", skip_serializing_if = "String::is_empty")]
+    pub previous_version: ::prost::alloc::string::String,
+    /// True when an update or rollback operation is currently in flight.
+    #[prost(bool, tag = "12")]
+    #[serde(rename = "inProgress", skip_serializing_if = "crate::protojson::is_default")]
+    pub in_progress: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApplyUpdateRequest {
+    /// Optional target release version (for example `0.65.0`); empty upgrades to latest.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "version", skip_serializing_if = "String::is_empty")]
+    pub version: ::prost::alloc::string::String,
+    /// Bundle upgrade policy: `profile` (default), `compat`, `all`, or `none`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "bundlesMode", skip_serializing_if = "String::is_empty")]
+    pub bundles_mode: ::prost::alloc::string::String,
+    /// Reinstall even when the target version matches the running version.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "force", skip_serializing_if = "crate::protojson::is_default")]
+    pub force: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApplyUpdateResponse {
+    /// True when the background update job was started.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "started", skip_serializing_if = "crate::protojson::is_default")]
+    pub started: bool,
+    /// Target version being applied (or `latest` when resolved asynchronously).
+    #[prost(string, tag = "2")]
+    #[serde(rename = "targetVersion", skip_serializing_if = "String::is_empty")]
+    pub target_version: ::prost::alloc::string::String,
+    /// Human-readable status message.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RollbackUpdateRequest {
+    /// Optional force flag to proceed even when warnings are present.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "force", skip_serializing_if = "crate::protojson::is_default")]
+    pub force: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RollbackUpdateResponse {
+    /// True when the background rollback job was started.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "started", skip_serializing_if = "crate::protojson::is_default")]
+    pub started: bool,
+    /// Previous release version being restored, when known.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "targetVersion", skip_serializing_if = "String::is_empty")]
+    pub target_version: ::prost::alloc::string::String,
+    /// Human-readable status message.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
 }
 /// Generated client implementations.
 #[cfg(feature = "client")]
@@ -9112,6 +9632,122 @@ pub mod process_client {
             );
             let mut req = request.into_request();
             req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "HydrateTui"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Trigger an online server hot-reload: Tier 1 (`binary = false`) reloads
+        /// config, providers, MCP declarations, and bundle runtime generations in
+        /// process; Tier 2 (`binary = true`) hands off listeners to an updated
+        /// `hya` binary on disk while draining active sessions without interruption.
+        ///
+        /// hya.http: POST /v2/server:reload
+        pub async fn reload_server(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReloadServerRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReloadServerResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/ReloadServer",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "ReloadServer"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Check whether a newer prebuilt `hya` release is available, whether
+        /// coordinated bundle updates are needed, and whether zero-downtime Tier 2
+        /// handoff is supported.
+        ///
+        /// hya.http: GET /v2/system/update/check
+        pub async fn check_update(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CheckUpdateRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CheckUpdateResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/CheckUpdate",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "CheckUpdate"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Start a detached in-app `hya update` upgrade against the running
+        /// installation. Structured progress is streamed over `StreamGlobalEvents`
+        /// via `UpdateProgress` frames.
+        ///
+        /// hya.http: POST /v2/system/update:apply
+        pub async fn apply_update(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ApplyUpdateRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ApplyUpdateResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/ApplyUpdate",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "ApplyUpdate"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Roll back the active release symlink to `previous` and perform a reverse
+        /// Tier 2 handoff on running daemons.
+        ///
+        /// hya.http: POST /v2/system/update:rollback
+        pub async fn rollback_update(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RollbackUpdateRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RollbackUpdateResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/RollbackUpdate",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "RollbackUpdate"));
             self.inner.unary(req, path, codec).await
         }
     }

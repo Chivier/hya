@@ -85,6 +85,7 @@ export interface RenderAppOptions {
   home?: ControllerOptions["home"]
   reconnect?: ControllerOptions["reconnect"]
   probe?: ControllerOptions["probe"]
+  reloadTui?: ControllerOptions["reloadTui"]
   copyAccepts?: boolean
   /** Skip `controller.start()` when testing pre-connect states. */
   skipStart?: boolean
@@ -171,10 +172,10 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   }
 
   const refreshExtensions = loadExtensions
-    ? async (): Promise<void> => {
+    ? async (sessionId?: string): Promise<void> => {
       try {
         const remote = options.remote === true ? client.baseUrl : false
-        const catalog = await client.listTuiExtensions(extensionCacheDir(join(configDir, "ext-cache"), remote))
+        const catalog = await client.listTuiExtensions(extensionCacheDir(join(configDir, "ext-cache"), remote), sessionId ?? store.state.selected?.id)
         const { extensionEnabled = {}, extensionTrusted = {} } = loadPreferences(preferencesPath).preferences
         const rejected = await extensionManager.load(catalog, {
           enabled: (id) => extensionEnabled[id],
@@ -205,6 +206,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     ...(options.home ? { home: options.home } : {}),
     ...(options.reconnect ? { reconnect: options.reconnect } : {}),
     ...(options.probe ? { probe: options.probe } : {}),
+    ...(options.reloadTui ? { reloadTui: options.reloadTui } : {}),
     ...(refreshExtensions ? { refreshExtensions, onScopeChanged: refreshExtensions } : {}),
     structure,
   })

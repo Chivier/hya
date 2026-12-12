@@ -106,14 +106,35 @@ impl SessionEngine {
     }
 
     pub fn cancel_turn(&self, s: SessionId, c: FinishCause) -> bool {
-        self.turn_gate.cancel_where(s, c, |_| true)
+        let cancelled = self.turn_gate.cancel_where(s, c, |_| true);
+        if c == FinishCause::UserCancel
+            && self
+                .turn_gate
+                .bundle_sessions
+                .known_root(s)
+                .is_none_or(|r| r == s)
+        {
+            self.mark_rebind_on_next_start(s);
+        }
+        cancelled
     }
     pub fn cancel_user_turn(&self, s: SessionId) -> bool {
         self.cancel_turn(s, FinishCause::UserCancel)
     }
     pub fn cancel_user_turn_matching(&self, s: SessionId, m: MessageId) -> bool {
-        self.turn_gate
-            .cancel_where(s, FinishCause::UserCancel, |t| t.message == Some(m))
+        let cancelled = self
+            .turn_gate
+            .cancel_where(s, FinishCause::UserCancel, |t| t.message == Some(m));
+        if cancelled
+            && self
+                .turn_gate
+                .bundle_sessions
+                .known_root(s)
+                .is_none_or(|r| r == s)
+        {
+            self.mark_rebind_on_next_start(s);
+        }
+        cancelled
     }
 
     fn active_leases(&self) -> Vec<(SessionId, u64)> {

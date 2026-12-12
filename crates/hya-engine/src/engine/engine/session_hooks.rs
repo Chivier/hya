@@ -218,7 +218,12 @@ impl SessionEngine {
     }
     pub(super) fn session_native_hook_chain(&self, s: SessionId) -> Option<Arc<HookChain>> {
         self.active_turn_binding(s).map_or_else(
-            || self.runtime.native_hook_chain(true),
+            || {
+                self.pinned_generation(s).map_or_else(
+                    || self.runtime.native_hook_chain(true),
+                    |g| g.snapshot.stateful_hooks(),
+                )
+            },
             |b| b.stateful_native_hook_chain(),
         )
     }

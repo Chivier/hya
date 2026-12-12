@@ -48,6 +48,8 @@ mod project_scope;
 pub(crate) mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
+/// Live Tier 1 in-process hot-reload coordinator (`ServerReloader`).
+pub(crate) mod reload;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
 mod runtime_reconcile;
@@ -86,6 +88,7 @@ pub(crate) use runtime::installed_agent_catalog;
 pub use runtime::offline_router;
 pub(crate) use runtime::offline_runtime;
 pub(crate) use runtime::open_runtime_store;
+pub(crate) use runtime::open_runtime_store_handoff;
 pub(crate) use runtime::open_runtime_store_or_memory;
 pub use runtime::open_store;
 pub(crate) use runtime::resolve_headless_agent_name;

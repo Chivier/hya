@@ -27,7 +27,11 @@ impl PermissionsManager {
 
     async fn refresh_after_mutation(&self) -> Result<(), String> {
         self.engine.invalidate_catalog_inputs();
-        self.refresh.refresh_permission_slots().await.map_err(diag)
+        self.refresh
+            .refresh_permission_slots()
+            .await
+            .map(|_| ())
+            .map_err(diag)
     }
 }
 

@@ -328,7 +328,7 @@ fn fixture_library(mode: u32) -> usize {
     }
     let payload = fixture(mode);
     let handle = pinned_library(payload, Sha256::digest(payload).into()).unwrap();
-    *cache.lock().unwrap().entry(mode).or_insert(handle)
+    *cache.lock().unwrap().entry(mode).or_insert(handle.raw())
 }
 
 #[test]
