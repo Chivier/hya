@@ -235,6 +235,13 @@ message StreamEvent {
     // this live-only notice (seq 0) names the watched ancestor. Re-read its
     // SessionInfo for the current descendant-inclusive cost.
     SessionCostChanged session_cost_changed = 31;
+    // A newer Tier 2 server binary generation (or TUI build) is live while the
+    // current server process is draining active sessions. Live-only and
+    // process-wide (`seq` 0, empty `session`). Active streams stay open.
+    ServerGenerationAvailable server_generation_available = 32;
+    // A session's runtime generation or pending-reload state changed.
+    // Live-only (`seq` 0, `session` names the root session).
+    SessionGenerationChanged session_generation_changed = 33;
   }
 }
 
@@ -265,6 +272,37 @@ message CatalogUpdated {
   // The Project whose catalog tier changed; empty for a global change
   // (provider/model catalog, or an unknown set of scopes).
   string project_id = 1;
+  // New runtime generation published for the affected scope (0 if unchanged).
+  uint64 generation = 2;
+  // True when bundle/extension/command/skill definitions changed (not just providers/models).
+  bool bundles_changed = 3;
+}
+
+// A newer Tier 2 server binary generation (or TUI build) is live.
+message ServerGenerationAvailable {
+  // Server instance id of the newly active generation.
+  string instance_id = 1;
+  // Release version of the newly active server generation.
+  string version = 2;
+  // URL of the newly active server generation (may equal the main URL on same-port FD handoff).
+  string url = 3;
+  // Private loopback URL of this draining process for pinned-session controls
+  // (`CancelTurn`, `RespondInteraction`, `GetSession`, `ListMessages`, session stream).
+  string drain_url = 4;
+  // Fingerprint of the installed TUI + SDK assets on disk next to the new server.
+  string tui_build_id = 5;
+  // True when the process emitting this frame is draining and no longer accepts new sessions.
+  bool current_process_draining = 6;
+}
+
+// A session's pinned generation or reload-pending state changed.
+message SessionGenerationChanged {
+  // Runtime generation the session is currently pinned to.
+  uint64 runtime_generation = 1;
+  // Latest runtime generation available for the session's scope.
+  uint64 latest_generation = 2;
+  // True when a newer generation is waiting for `/reload` or interrupt+restart.
+  bool reload_pending = 3;
 }
 
 // The Project list changed; carries no fields.
@@ -274,7 +312,10 @@ message ProjectsUpdated {}
 message ServerStopping {
   // `stop`: stopped on purpose (`hya server stop`); do not start another.
   // `restart`: `hya server restart`; a new server of the same database
-  // follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything
+  // follows, attach to it. `handoff`: this draining server process released
+  // an idle/unpinned session to an already-live replacement generation;
+  // clients should silently reconnect without entering restart-wait.
+  // `signal`: SIGTERM/SIGINT/SIGHUP from anything
   // else (a foreground `hya server` interrupted, a supervisor); treat like
   // `stop`. A stream that ends without this frame lost its server
   // unexpectedly (crash, kill, network).

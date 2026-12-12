@@ -57,6 +57,7 @@ routes! {
     "/hya.v2.Process/UpdateConfig" PATCH "/v2/config" UpdateConfigRequest GetConfigResponse;
     "/hya.v2.Process/GetBootstrap" GET "/v2/bootstrap" GetBootstrapRequest Bootstrap;
     "/hya.v2.Process/HydrateTui" POST "/v2/tui-hydrate" HydrateTuiRequest HydrateTuiResponse;
+    "/hya.v2.Process/ReloadServer" POST "/v2/server:reload" ReloadServerRequest ReloadServerResponse;
     "/hya.v2.Project/ListProjects" GET "/v2/projects" ListProjectsRequest ListProjectsResponse;
     "/hya.v2.Project/GetCurrentProject" GET "/v2/projects/current" GetCurrentProjectRequest ProjectInfo;
     "/hya.v2.Project/ResolveProject" GET "/v2/projects/resolve" ResolveProjectRequest ResolveProjectResponse;
@@ -92,6 +93,7 @@ routes! {
     "/hya.v2.Session/CompactSession" POST "/v2/sessions/{session}/compact" CompactSessionRequest CompactSessionResponse;
     "/hya.v2.Session/RefreshSessionContext" POST "/v2/sessions/{session}/refresh-context" RefreshSessionContextRequest RefreshSessionContextResponse;
     "/hya.v2.Session/RevertSession" POST "/v2/sessions/{session}/revert" RevertSessionRequest RevertSessionResponse;
+    "/hya.v2.Session/ReloadSession" POST "/v2/sessions/{session}/reload" ReloadSessionRequest ReloadSessionResponse;
     "/hya.v2.Turn/CreateTurn" POST "/v2/sessions/{session}/turns" CreateTurnRequest CreateTurnResponse;
     "/hya.v2.Turn/GetTurn" GET "/v2/sessions/{session}/turns/{turn}" GetTurnRequest TurnInfo;
     "/hya.v2.Turn/CancelTurn" POST "/v2/sessions/{session}/turns/{turn}/cancel" CancelTurnRequest TurnInfo;
