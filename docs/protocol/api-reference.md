@@ -142,7 +142,8 @@ callback URL.
 
 ### `Auth.CancelProviderLogin`
 
-Stop a sign-in that has not finished; nothing is saved.
+Stop a sign-in before it starts saving. Once saving begins, return the
+current state and let the sign-in finish. CANCELLED means nothing was saved.
 
 
 ## Service `BundleApi`

@@ -108,7 +108,7 @@
     "/v2/auth/logins/{login_id}/cancel": {
       "post": {
         "operationId": "Auth.CancelProviderLogin",
-        "summary": "Stop a sign-in that has not finished; nothing is saved.",
+        "summary": "Stop a sign-in before it starts saving. Once saving begins, return the",
         "tags": [
           "Auth"
         ],

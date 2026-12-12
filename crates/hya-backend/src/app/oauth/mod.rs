@@ -127,6 +127,14 @@ pub(crate) async fn login(
     opts: OAuthLoginOptions,
     kinds: &ProviderKinds,
 ) -> Result<OAuthLoginResult, OAuthError> {
+    login_if_active(opts, kinds, || true).await
+}
+
+pub(super) async fn login_if_active(
+    opts: OAuthLoginOptions,
+    kinds: &ProviderKinds,
+    begin_save: impl FnOnce() -> bool,
+) -> Result<OAuthLoginResult, OAuthError> {
     let p = opts.provider.trim();
     if p.is_empty() {
         return Err(OAuthError::Protocol(
@@ -244,6 +252,9 @@ pub(crate) async fn login(
         .base_url
         .clone()
         .unwrap_or_else(|| flow.default_base_url().into());
+    if !begin_save() {
+        return Err(OAuthError::Protocol("the sign-in was cancelled".into()));
+    }
     let (provider_config, saved) = config::with_oauth_provider(
         &config_path,
         p,

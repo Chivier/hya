@@ -55,7 +55,8 @@ service Auth {
   // hya.http: POST /v2/auth/logins/{login_id}/answer
   rpc AnswerProviderLogin(AnswerProviderLoginRequest) returns (ProviderLogin);
 
-  // Stop a sign-in that has not finished; nothing is saved.
+  // Stop a sign-in before it starts saving. Once saving begins, return the
+  // current state and let the sign-in finish. CANCELLED means nothing was saved.
   //
   // hya.http: POST /v2/auth/logins/{login_id}/cancel
   rpc CancelProviderLogin(CancelProviderLoginRequest) returns (ProviderLogin);

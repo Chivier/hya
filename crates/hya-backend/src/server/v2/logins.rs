@@ -284,7 +284,7 @@ fn to_pb(st: &ServerState, s: LoginSnapshot) -> pb::ProviderLogin {
         ..Default::default()
     };
     out.state = match s.phase {
-        LoginPhase::Working => S::Working,
+        LoginPhase::Working | LoginPhase::Saving => S::Working,
         LoginPhase::Waiting(LoginStep {
             url,
             verification_code,
@@ -385,7 +385,6 @@ pub(super) async fn answer_provider_login(
     let snap = manager(&st)?
         .logins()
         .answer(&id, req.values.into_iter().collect())
-        .await
         .map_err(api_error)?;
     Ok(Json(to_pb(&st, snap)))
 }

@@ -3276,7 +3276,8 @@ pub mod auth_client {
                 .insert(GrpcMethod::new("hya.v2.Auth", "AnswerProviderLogin"));
             self.inner.unary(req, path, codec).await
         }
-        /// Stop a sign-in that has not finished; nothing is saved.
+        /// Stop a sign-in before it starts saving. Once saving begins, return the
+        /// current state and let the sign-in finish. CANCELLED means nothing was saved.
         ///
         /// hya.http: POST /v2/auth/logins/{login_id}/cancel
         pub async fn cancel_provider_login(
