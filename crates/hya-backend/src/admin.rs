@@ -20,7 +20,7 @@ use crate::app::config::{
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
 use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use crate::app::{auth, model_cache, provider_kinds};
+use crate::app::{auth, provider_kinds};
 use crate::cli_args::*;
 use crate::daemon::{self, Writer};
 use crate::jobj;
@@ -2139,8 +2139,6 @@ pub(crate) async fn cmd_provider(
             );
             config::remove_provider_entry(&active_config_path(), &id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            auth::remove_token(&id)?;
-            model_cache::remove_provider(&id)?;
             println!("Removed provider `{id}`");
             for path in config::provider_model_references(&id)? {
                 println!("warning: `{path}` in config.toml still names a model of `{id}`");

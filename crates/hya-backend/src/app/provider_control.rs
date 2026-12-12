@@ -348,8 +348,6 @@ impl ProviderManager {
         let _g = self.lock.lock().await;
         let removed =
             config::remove_provider_entry(&config::active_config_path(), id).map_err(edit_err)?;
-        auth::remove_token(id).map_err(fail)?;
-        crate::app::model_cache::remove_provider(id).map_err(fail)?;
         self.engine.invalidate_catalog_inputs();
         self.rebuild(id, DM::Never).await?;
         let references = config::provider_model_references(id).map_err(fail)?;

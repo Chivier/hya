@@ -1434,6 +1434,13 @@ pub(crate) fn edit_models_at<R>(
     f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
 ) -> Result<R, ConfigEditError> {
     let _lock = lock_for(path)?;
+    edit_models_locked(path, f)
+}
+
+fn edit_models_locked<R>(
+    path: &Path,
+    f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
+) -> Result<R, ConfigEditError> {
     let mut doc = parse_models_document(path, read_opt(path)?)?;
     let (dirty, out) = f(&mut doc)?;
     if dirty {
@@ -1718,14 +1725,20 @@ pub fn remove_model_entry(cfg: &Path, pid: &str, mid: &str) -> Result<bool, Conf
 }
 
 pub(crate) fn remove_provider_entry(cfg: &Path, id: &str) -> Result<bool, ConfigEditError> {
-    edit_models(cfg, |doc| {
+    // Match the models-then-auth lock order of with_oauth_provider.
+    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
+    let _lock = lock_for(&path)?;
+    let removed = edit_models_locked(&path, |doc| {
         let r = doc
             .get_mut("providers")
             .and_then(Item::as_table_like_mut)
             .and_then(|p| p.remove(id))
             .is_some();
         Ok((r, r))
-    })
+    })?;
+    super::auth::remove_token(id).map_err(anyhow::Error::from)?;
+    super::model_cache::remove_provider(id).map_err(anyhow::Error::from)?;
+    Ok(removed)
 }
 
 pub(crate) fn set_default_model(cfg: &Path, model: &str) -> Result<(), ConfigEditError> {
