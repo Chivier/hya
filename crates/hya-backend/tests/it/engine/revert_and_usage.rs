@@ -228,9 +228,10 @@ async fn undo_mixed_write(directory: bool) {
     std::fs::create_dir(dir.path().join("out")).unwrap();
     let file = dir.path().join("out/local.txt");
     std::fs::write(&file, "before").unwrap();
+    std::os::unix::fs::symlink("local.txt", dir.path().join("out/link.txt")).unwrap();
     let provider = FakeProvider::scripted_turns(tool_turn(
         "write",
-        json!({"path":"out/local.txt","content":"after"}),
+        json!({"path":"out/link.txt","content":"after"}),
     ));
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
@@ -249,11 +250,15 @@ async fn undo_mixed_write(directory: bool) {
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
-    engine
+    let undo = engine
         .revert_session(session, RevertTarget::LastUserMessage)
         .await
         .unwrap();
+    assert_eq!(undo.files.len(), 1, "{:?}", undo.files);
+    assert!(undo.files[0].error.is_none(), "{:?}", undo.files);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    engine.unrevert_session(session).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
 }
 
 async fn write_revert_redo_and_prompt_commit() {

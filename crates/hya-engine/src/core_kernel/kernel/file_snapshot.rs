@@ -1,4 +1,5 @@
 use super::ToolFileCheckpoint;
+use crate::tool::effects::{ResourceKey, ToolCallEffects};
 use crate::{
     core_kernel::error::CoreError,
     store::{FileBlob, SessionStore},
@@ -35,29 +36,61 @@ enum Capture {
 pub struct FileCapture(Capture);
 impl FileCapture {
     pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
+        Self::before_with_effects(tool, input, wd, None).await
+    }
+
+    pub(crate) async fn before_with_effects(
+        tool: &str,
+        input: &Value,
+        wd: &Path,
+        effects: Option<&ToolCallEffects>,
+    ) -> Self {
+        let virtual_targets = effects.is_some_and(|e| {
+            e.read_set
+                .iter()
+                .chain(&e.write_set)
+                .any(|t| matches!(t, ResourceKey::Uri(_)))
+        });
+        let local = |p: &str, write: bool| {
+            let Some(e) = effects else {
+                return (!p.contains("://")).then(|| resolve(wd, p));
+            };
+            let target = ResourceKey::for_path(wd, p)?;
+            let keys = if write { &e.write_set } else { &e.read_set };
+            // A virtual document can name an unrelated local file. Only
+            // capture names covered by a local file or directory target.
+            if virtual_targets && !keys.iter().any(|k| k.covers_file(&target)) {
+                return None;
+            }
+            let ResourceKey::Path(resource) = target else {
+                return None;
+            };
+            Some(resource.path().to_owned())
+        };
         match tool {
             "read" | "lsp" | "grep" => {
                 let raw = txt(input, "path")
                     .filter(|p| !p.is_empty())
                     .or_else(|| txt(input, "filePath"));
-                let p = raw.filter(|p| !p.contains("://")).map(|p| resolve(wd, p));
+                let p = raw.and_then(|p| local(p, false));
+                if virtual_targets && p.is_none() {
+                    return Self::default();
+                }
                 Self(Capture::Read(p, (tool == "grep").then(|| wd.to_path_buf())))
             }
             "write" | "edit" | "apply_patch" | "patch" => {
-                let paths: Vec<_> = if matches!(tool, "write" | "edit") {
-                    let raw = txt(input, "path").or_else(|| txt(input, "file_path"));
-                    raw.filter(|p| !p.contains("://"))
-                        .map(|p| resolve(wd, p))
+                let paths: BTreeSet<_> = if matches!(tool, "write" | "edit") {
+                    txt(input, "path")
+                        .or_else(|| txt(input, "file_path"))
+                        .and_then(|p| local(p, true))
                         .into_iter()
                         .collect()
                 } else {
                     crate::tool::path::patch_input_paths(input)
-                        .map(|p| resolve(wd, p))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
+                        .filter_map(|p| local(p, true))
                         .collect()
                 };
-                let mut cap = Self(Capture::Paths(Vec::with_capacity(paths.len())));
+                let mut cap = Self::default();
                 cap.add_paths(paths).await;
                 cap
             }
@@ -414,6 +447,35 @@ impl BatchBlobBudget {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn mixed_effects_do_not_capture_an_unrelated_local_namesake() {
+        use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let dir = tempfile::tempdir().unwrap();
+        let effects = ReportedEffects {
+            class: EffectClass::WorkspaceWrite,
+            exclusivity: Exclusivity::Concurrent,
+            reads: vec!["config.txt".into()],
+            writes: vec!["virt://doc.txt".into(), "cache.txt".into()],
+        }
+        .resolve(dir.path());
+        let cap = FileCapture::before_with_effects(
+            "write",
+            &json!({"path":"doc.txt", "cache":"cache.txt"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        assert!(matches!(cap.0, Capture::None));
+        let read = FileCapture::before_with_effects(
+            "read",
+            &json!({"path":"config.txt"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        assert!(matches!(read.0, Capture::Read(Some(p), _) if p.ends_with("config.txt")));
+    }
 
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {

@@ -1675,7 +1675,7 @@ impl TurnToolGate<'_> {
             Err(e) if !ctx.cancel.is_cancelled() => Err(e),
             _ => result,
         };
-        execution.take_secondary(&mut fcap).await;
+        execution.finish_capture(&mut fcap, &result).await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating {
@@ -2025,16 +2025,8 @@ pub(crate) async fn prepare_capture(
     queried: Option<&ToolCallEffects>,
 ) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
-    // Use the same combined selector and query targets as the scheduler.
-    // A virtual write can also declare real local files for undo.
-    let mut cap = if queried.is_some_and(|e| {
-        let mut targets = e.read_set.iter().chain(&e.write_set).peekable();
-        targets.peek().is_some() && targets.all(|t| matches!(t, ResourceKey::Uri(_)))
-    }) {
-        FileCapture::default()
-    } else {
-        FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await
-    };
+    let mut cap =
+        FileCapture::before_with_effects(resolved.tool.name(), input, &ctx.workdir, queried).await;
     if let Some(effects) = queried {
         capture_reported_writes(&mut cap, ctx, effects).await;
     }
@@ -2078,11 +2070,21 @@ pub(crate) struct ExecutionContext {
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
     write_preflight: Arc<AtomicBool>,
+    reserved_write: Arc<AtomicBool>,
 }
 
 impl ExecutionContext {
-    pub(crate) async fn take_secondary(&self, cap: &mut FileCapture) {
-        if self.write_preflight.load(Ordering::Relaxed) {
+    pub(crate) async fn finish_capture(
+        &self,
+        cap: &mut FileCapture,
+        result: &Result<Value, ToolError>,
+    ) {
+        // Invalid arguments reject the primary edit. Keep any writes the tool
+        // explicitly reserved, including secondary targets captured below.
+        if self.write_preflight.load(Ordering::Relaxed)
+            || (matches!(result, Err(ToolError::Input(_)))
+                && !self.reserved_write.load(Ordering::Relaxed))
+        {
             *cap = FileCapture::default();
         }
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
@@ -2157,6 +2159,7 @@ pub(crate) async fn execute_body(
             })
         })
     };
+    let reserved = exec.reserved_write.clone();
     let meta = th::Metadata {
         raw_input: exec.raw_input.clone(),
         notices: exec.notices.clone(),
@@ -2172,7 +2175,10 @@ pub(crate) async fn execute_body(
                 .as_ref()?
                 .iter()
                 .any(|key| key.covers_file(&target))
-                .then(|| Arc::new(()) as Arc<dyn Send + Sync>)
+                .then(|| {
+                    reserved.store(true, Ordering::Relaxed);
+                    Arc::new(()) as Arc<dyn Send + Sync>
+                })
         }),
     };
     let body = WRITE_PREFLIGHT.scope(exec.write_preflight.clone(), body);

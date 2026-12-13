@@ -336,7 +336,7 @@ impl TurnNestedTools {
             (ctx.permission, gen_id) =
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
         };
-        exec.take_secondary(&mut capture).await;
+        exec.finish_capture(&mut capture, &result).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }

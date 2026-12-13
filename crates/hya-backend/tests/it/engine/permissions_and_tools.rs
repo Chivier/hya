@@ -1189,6 +1189,27 @@ const FORMATTED_HEADER: &str = "// formatted\n";
 
 #[tokio::test]
 async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
+    check_rejected_edit(false).await;
+    check_rejected_edit(true).await;
+}
+
+async fn check_rejected_edit(custom: bool) {
+    struct Reject;
+    impl Tool for Reject {
+        fn name(&self) -> &str {
+            "edit"
+        }
+        fn schema(&self) -> ToolSchema {
+            YieldingEdit.schema()
+        }
+        fn execute<'a>(
+            &'a self,
+            _: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async { Err(ToolError::Input("invalid edit".into())) })
+        }
+    }
     struct WaitForShell(std::path::PathBuf);
     impl NativeHook for WaitForShell {
         fn id(&self) -> &str {
@@ -1238,9 +1259,20 @@ async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
-    let engine = support::engine_with_provider(Arc::new(provider), crate::common::bypass())
-        .await
-        .with_hook_list(vec![Arc::new(WaitForShell(dir.path().to_owned()))]);
+    let tools = support::stand_in_registry();
+    if custom {
+        let mut edit = tools.resolve("edit").unwrap();
+        edit.tool = Arc::new(Reject);
+        tools.remove("edit");
+        tools.register_resolved(edit, &[], None).unwrap();
+    }
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        support::test_runtime(Arc::new(tools)),
+        crate::common::bypass(),
+    )
+    .await
+    .with_hook_list(vec![Arc::new(WaitForShell(dir.path().to_owned()))]);
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "edit and run shell".into())
