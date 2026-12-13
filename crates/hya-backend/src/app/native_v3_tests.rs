@@ -44,6 +44,9 @@ fn prepared() -> &'static PreparedCatalog {
     CATALOG.get_or_init(|| prepare_host_peer(1))
 }
 
+#[path = "../../../../tests/fixtures/native_library.rs"]
+pub(super) mod native_library;
+
 fn host_peer_library_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
@@ -60,13 +63,8 @@ fn host_peer_library_bytes() -> &'static [u8] {
             .find(|p| p.is_file())
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("stripped_host_peer.so");
-        let stripped = std::process::Command::new("strip")
-            .args(["--strip-unneeded", "-o"])
-            .arg(&out)
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let out = tmp.path().join(path.file_name().unwrap());
+        let stripped = native_library::strip(&path, &out).is_ok();
         std::fs::read(if stripped { &out } else { &path }).unwrap()
     })
 }

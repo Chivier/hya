@@ -205,7 +205,7 @@ async fn stamp(p: &Path) -> Option<FileStamp> {
     let abs = std::path::absolute(p).ok()?;
     stamp_metadata(&abs, tokio::fs::metadata(&abs).await)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn stamp_sync(p: &Path) -> Option<FileStamp> {
     stamp_metadata(p, std::fs::metadata(p))
 }

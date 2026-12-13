@@ -1160,7 +1160,7 @@ async fn nested_workspace_state_is_sessions_file_revision() {
             _ => None,
         })
         .unwrap();
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         let [s0, s1, s2] = [0, 1, 2].map(|i| states[i].as_str().unwrap().to_string());
         assert!(s0.starts_with(&format!("{session}:")));
         assert_eq!(s0, s1);

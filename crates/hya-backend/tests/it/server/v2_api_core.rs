@@ -464,7 +464,7 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let _ = ok_post(&app, "/v2/projects/ensure", json!({"path": scope})).await;
     assert_eq!(
         ok_get(&app, "/v2/projects").await["projects"][0]["roots"],
-        json!([scope])
+        json!([root.canonicalize().unwrap()])
     );
     let vcs = ok_get(&app, &format!("/v2/vcs?directory={}", enc(&scope))).await;
     assert!(vcs["branch"].is_null() || vcs["branch"] == json!(""));

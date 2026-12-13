@@ -2045,7 +2045,7 @@ impl Drop for BashGroupFile {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn bash_pipe_holder_and_detached_writer_cleanup_suite() {
     const CAP: u64 = 128 * 1024;
@@ -2055,12 +2055,13 @@ async fn bash_pipe_holder_and_detached_writer_cleanup_suite() {
         bash_stops_separate_group_writer(false).await;
         bash_closes_pipes_passed_to_a_preexisting_daemon().await;
         bash_stops_detached_writers_on_timeout_and_cancellation().await;
+        #[cfg(target_os = "linux")]
         bash_closes_pipes_to_nondumpable_writers(CAP).await;
     })
     .await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn bash_stops_capture_writers_after_the_shell_exits() {
     let dir = super::support::TestDir::new("kernel-tool");
     let pid_file = PidFile(dir.path().join("writer.pid"));
@@ -2092,18 +2093,13 @@ echo started
             .starts_with("started\n[exit code: 0]\n[Foreground Bash left processes running.")
     );
     let pid = std::fs::read_to_string(&pid_file.0).unwrap();
-    let proc_stat = format!("/proc/{}/stat", pid.trim());
-    assert!(
-        !std::fs::read_to_string(&proc_stat)
-            .unwrap()
-            .contains(") Z ")
-    );
+    assert!(capture_writer_live(pid.trim()));
     // The child starts filling the capture only after the tool has returned.
     std::fs::write(dir.path().join("write"), []).unwrap();
-    assert_capture_writer_stopped(&proc_stat).await;
+    assert_capture_writer_stopped(pid.trim()).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn bash_stops_separate_group_writer(background: bool) {
     let dir = super::support::TestDir::new("kernel-tool");
     let pid_file = PidFile(dir.path().join("writer.pid"));
@@ -2135,7 +2131,6 @@ time.sleep(30)
     .unwrap()
     .unwrap();
     let pid = std::fs::read_to_string(&pid_file.0).unwrap();
-    let proc_stat = format!("/proc/{}/stat", pid.trim());
     if background {
         assert!(
             tool_result_text(&result)
@@ -2146,10 +2141,10 @@ time.sleep(30)
         assert_eq!(result["exit_code"], Value::Null);
         assert!(result.get("timed_out").is_none());
     }
-    assert_capture_writer_stopped(&proc_stat).await;
+    assert_capture_writer_stopped(pid.trim()).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn bash_closes_pipes_passed_to_a_preexisting_daemon() {
     for stop in ["cap", "timeout"] {
         let dir = super::support::TestDir::new("kernel-tool");
@@ -2217,9 +2212,13 @@ sleep 30
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn bash_stops_detached_writers_on_timeout_and_cancellation() {
-    for (launcher, cancel_call) in [("timeout 30", false), ("setsid", true)] {
+    #[cfg(target_os = "linux")]
+    let cases = [("timeout 30", "", false), ("setsid", "", true)];
+    #[cfg(target_os = "macos")]
+    let cases = [("", "os.setpgid(0, 0)", false), ("", "os.setsid()", true)];
+    for (launcher, setup, cancel_call) in cases {
         let dir = super::support::TestDir::new("kernel-tool");
         let pid_file = PidFile(dir.path().join("writer.pid"));
         let cancel = CancellationToken::new();
@@ -2228,6 +2227,7 @@ async fn bash_stops_detached_writers_on_timeout_and_cancellation() {
         let command = format!(
             r#"{launcher} python3 -c '
 import os, time
+{setup}
 open("writer.tmp", "w").write(str(os.getpid()))
 os.rename("writer.tmp", "writer.pid")
 time.sleep(30)
@@ -2250,7 +2250,7 @@ time.sleep(30)
             assert_eq!(result.unwrap()["metadata"]["timedOut"], true);
         }
         let pid = std::fs::read_to_string(&pid_file.0).unwrap();
-        assert_capture_writer_stopped(&format!("/proc/{pid}/stat")).await;
+        assert_capture_writer_stopped(pid.trim()).await;
     }
 }
 
@@ -2296,7 +2296,7 @@ else:
         }
         wait_for_bash_test_file(&dir.path().join("pipe.closed")).await;
         let pid = std::fs::read_to_string(&pid_file.0).unwrap();
-        assert_capture_writer_stopped(&format!("/proc/{pid}/stat")).await;
+        assert_capture_writer_stopped(pid.trim()).await;
     }
 }
 
@@ -2514,7 +2514,7 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn wait_for_bash_test_file(path: &Path) {
     tokio::time::timeout(Duration::from_secs(4), async {
         while !path.exists() {
@@ -2526,17 +2526,34 @@ async fn wait_for_bash_test_file(path: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-async fn assert_capture_writer_stopped(proc_stat: &str) {
+fn capture_writer_live(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat.contains(") Z "),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("cannot inspect capture writer {pid}: {e}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn capture_writer_live(pid: &str) -> bool {
+    let pid = pid.parse::<libc::pid_t>().unwrap();
+    assert!(pid > 1);
+    // SAFETY: signal 0 only checks whether the test's process still exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn assert_capture_writer_stopped(pid: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match std::fs::read_to_string(proc_stat) {
-                Ok(stat) if stat.contains(") Z ") => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                result => {
-                    result.unwrap();
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
+        while capture_writer_live(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -2769,7 +2786,7 @@ async fn bash_background_and_timeout_validation() {
     assert_eq!(results[0]["exit_code"], 3);
     let started = tool_result_text(results[0]);
     assert!(started.starts_with("started\n[exit code: 3]"), "{started}");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(
         started.contains("Foreground Bash left processes running"),
         "{started}"
@@ -2817,9 +2834,9 @@ async fn bash_timeout_kills_group_and_returns_partial_output() {
             Some(libc::ESRCH)
         );
         let pid = std::fs::read_to_string(dir.path().join("child")).unwrap();
-        #[cfg(target_os = "linux")]
-        assert_capture_writer_stopped(&format!("/proc/{}/stat", pid.trim())).await;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_capture_writer_stopped(pid.trim()).await;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let child = std::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", pid.trim()])
@@ -3072,7 +3089,7 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     assert_eq!(wakes.lock().unwrap().len(), 1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     use hya_backend::tool::jobs;
@@ -3420,7 +3437,7 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
     assert_eq!(results.len(), 4);
     let launch = tool_result_text(results[0]);
     assert!(launch.starts_with("launched\n[exit code: 0]"), "{launch}");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(
         launch.contains("Foreground Bash left processes running"),
         "{launch}"
@@ -4765,7 +4782,7 @@ async fn outside_edits_between_rounds_and_during_shell() {
             _ => None,
         })
         .collect();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let external = {
         let [(baseline_seq, baseline), change] = external.as_slice() else {
             panic!("expected initial W and one incremental event: {external:?}");
@@ -4869,13 +4886,13 @@ async fn file_stamps_survive_reopening_the_database() {
             _ => None,
         })
         .collect();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let observed = {
         assert_eq!(observed.len(), 2);
         assert_eq!(observed[0][0].size, Some(3));
         &observed[1..]
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let observed = observed.as_slice();
     let [[file]] = observed else {
         panic!("expected one deletion: {observed:?}");
@@ -4894,7 +4911,7 @@ async fn file_stamps_survive_reopening_the_database() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart() {
     use std::fs::{self, FileTimes};
     use std::os::unix::fs::symlink;
@@ -6048,7 +6065,7 @@ async fn kernel_suite_7() {
     file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git().await;
     outside_edits_between_rounds_and_during_shell().await;
     file_stamps_survive_reopening_the_database().await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart().await;
     dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt().await;
 }

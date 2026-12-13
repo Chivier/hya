@@ -13,6 +13,7 @@ use futures::StreamExt;
 use hya_native_v3_wire::domain::{FinishReason, Message, ModelRef, Part, PartId};
 use serde_json::{Value, json};
 
+use super::super::tests::native_library;
 use super::*;
 use crate::app::provider_kinds::ProviderKinds;
 
@@ -46,13 +47,8 @@ runtime:
   capabilities: [providers, rewriters, tools, services]
 "#;
         let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("stripped_provider_peer.so");
-        let stripped = std::process::Command::new("strip")
-            .args(["--strip-unneeded", "-o"])
-            .arg(&out)
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let out = tmp.path().join(path.file_name().unwrap());
+        let stripped = native_library::strip(&path, &out).is_ok();
         let lib_bytes = std::fs::read(if stripped { &out } else { &path }).unwrap();
         crate::bundle::prepare::prepare_package(BundleSource::new(
             "test-provider-peer",
