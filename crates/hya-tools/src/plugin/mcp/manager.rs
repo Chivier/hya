@@ -644,6 +644,11 @@ for line in sys.stdin:
     /// hya#491: tools whose `mcp__demo__{tool}` name exceeds 64 bytes get a
     /// provider-safe alias, and calls still reach the advertised tool name.
     async fn prepare_aliases_long_tool_names_and_routes_calls() {
+        use crate::tool::{
+            Mode, PermissionModel, PermissionPolicy, PermissionRuleSpec, ResolvedTool,
+            ToolPermission,
+        };
+
         let long = |n: usize, tail: &str| format!("{}{tail}", "x".repeat(n - tail.len()));
         let advertised = [
             "ping".to_string(),
@@ -694,7 +699,30 @@ for line in sys.stdin:
         assert_eq!(unique.len(), names.len(), "{names:?}");
         for (tool, source) in tools.iter().zip(&advertised) {
             assert_eq!(server.source_tool_name(tool.name()), Some(source.as_str()));
-            let ctx = ctx_allowing_mcp(&format!("mcp__demo__{source}"));
+            let original = format!("mcp__demo__{source}");
+            let ctx = ctx_allowing_mcp(&original);
+            let inv = ResolvedTool::new(tool.clone(), ToolPermission::Mcp)
+                .invocation(&json!({}))
+                .unwrap();
+            for model in [PermissionModel::Default, PermissionModel::DontAsk] {
+                let plane = ctx.permission.with_invocation_model(model);
+                assert_eq!(
+                    plane.evaluate_invocation(&inv).mode,
+                    Mode::Allow,
+                    "{original} {model:?}"
+                );
+            }
+            let deny = PermissionPolicy::compile(PermissionRuleSpec {
+                allow: vec!["mcp__demo__*".into()],
+                deny: vec![original.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                deny.evaluate_invocation(&inv, None).mode,
+                Mode::Deny,
+                "{original}"
+            );
             let out = tool.execute(&ctx, json!({})).await.unwrap();
             assert_eq!(out["output"], *source, "{}", tool.name());
         }

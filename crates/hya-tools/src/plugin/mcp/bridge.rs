@@ -112,6 +112,9 @@ impl Tool for McpTool {
     fn name(&self) -> &str {
         self.schema.name.as_str()
     }
+    fn mcp_permission_name(&self) -> &str {
+        &self.permission_name
+    }
     fn schema(&self) -> ToolSchema {
         self.schema.clone()
     }
