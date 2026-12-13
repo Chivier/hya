@@ -382,27 +382,34 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
     .concat();
     let fx = revert_fixture(&root, script).await;
     fx.prompt("link moved during write").await;
-    fx.engine
-        .store()
-        .append_event(
-            fx.session,
-            &Event::FilesChanged {
-                session: fx.session,
-                message: *fx.visible().await.last().unwrap(),
-                call: None,
-                files: vec![hya_native_v3_wire::domain::FileChange {
-                    path: link.to_str().unwrap().into(),
-                    before: FileState::Omitted {
-                        size: 0,
-                        reason: "link target changed during write".into(),
-                    },
-                    observed: false,
-                    pinned: false,
-                }],
-            },
-        )
-        .await
-        .unwrap();
+    let message = *fx.visible().await.last().unwrap();
+    // Two tool calls can record changes under the same assistant message.
+    for before in [
+        FileState::Absent,
+        FileState::Omitted {
+            size: 0,
+            reason: "link target changed during write".into(),
+        },
+    ] {
+        fx.engine
+            .store()
+            .append_event(
+                fx.session,
+                &Event::FilesChanged {
+                    session: fx.session,
+                    message,
+                    call: None,
+                    files: vec![hya_native_v3_wire::domain::FileChange {
+                        path: link.to_str().unwrap().into(),
+                        before,
+                        observed: false,
+                        pinned: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
     fx.prompt("stable write").await;
     assert_eq!(read_opt(&target).as_deref(), Some("edited"));
     std::fs::remove_file(&link).unwrap();

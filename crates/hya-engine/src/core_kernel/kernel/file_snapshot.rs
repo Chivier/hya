@@ -241,8 +241,8 @@ impl FileCapture {
                             pr.session
                                 .messages
                                 .iter()
-                                .rev()
                                 .flat_map(|m| &m.file_changes)
+                                .rev()
                                 .find(|f| {
                                     Path::new(&f.path) != target
                                         && names.contains(Path::new(&f.path))
