@@ -860,6 +860,14 @@ impl Tool for Nester {
         input: Value,
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
+            if let Some(shell) = input.get("bash") {
+                let (edit, bash) = tokio::join!(
+                    ctx.nested.call("edit", input["edit"].clone()),
+                    ctx.nested.call("bash", shell.clone()),
+                );
+                assert!(edit.is_err());
+                return bash;
+            }
             let listed: Vec<_> = ctx
                 .nested
                 .list()
@@ -973,6 +981,8 @@ fn nested_catalog() -> Arc<AgentCatalog> {
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
+                    "harness:tool/bash".into(),
+                    "harness:tool/edit".into(),
                     "harness:tool/probe".into(),
                     "harness:tool/stater".into(),
                     "harness:tool/write".into(),
@@ -1189,12 +1199,17 @@ const FORMATTED_HEADER: &str = "// formatted\n";
 
 #[tokio::test]
 async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
-    check_rejected_edit(false).await;
-    check_rejected_edit(true).await;
+    check_rejected_edit(None, false).await;
+    check_rejected_edit(Some(|| ToolError::Input("invalid edit".into())), false).await;
+    check_rejected_edit(Some(|| ToolError::Other("edit unavailable".into())), false).await;
+    check_rejected_edit(None, true).await;
 }
 
-async fn check_rejected_edit(custom: bool) {
-    struct Reject;
+async fn check_rejected_edit(custom: Option<fn() -> ToolError>, nested: bool) {
+    struct Reject {
+        error: fn() -> ToolError,
+        writer: Arc<dyn Tool>,
+    }
     impl Tool for Reject {
         fn name(&self) -> &str {
             "edit"
@@ -1212,7 +1227,13 @@ async fn check_rejected_edit(custom: bool) {
                 let _reserved = hya_backend::tool::tool_host::CONTEXT
                     .with(|m| (m.reserve)(&path))
                     .unwrap();
-                Err(ToolError::Input("invalid edit".into()))
+                // The first effect writes a secondary file before the next one fails.
+                let extend = hya_backend::tool::tool_host::CONTEXT.with(|m| m.extend.clone());
+                extend(vec!["secondary.txt".to_owned()], true).await?;
+                self.writer
+                    .execute(ctx, json!({"path":"secondary.txt","content":"partial"}))
+                    .await?;
+                Err((self.error)())
             })
         }
     }
@@ -1251,35 +1272,46 @@ async fn check_rejected_edit(custom: bool) {
     let dir = support::TestDir::new("failed-edit");
     let file = dir.path().join("a.txt");
     std::fs::write(&file, "original").unwrap();
-    let provider = FakeProvider::scripted_turns(vec![
+    let edit = json!({"path":"a.txt", "old":"missing", "new":"replacement"});
+    let bash = json!({"command":"for i in {1..500}; do if test -f rejected; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"});
+    let mut steps = if nested {
+        vec![FakeStep::ToolCall {
+            name: "nester".into(),
+            input: json!({"edit":edit,"bash":bash}),
+        }]
+    } else {
         vec![
             FakeStep::ToolCall {
                 name: "edit".into(),
-                input: json!({"path":"a.txt", "old":"missing", "new":"replacement"}),
+                input: edit,
             },
             FakeStep::ToolCall {
                 name: "bash".into(),
-                input: json!({"command":"for i in {1..500}; do if test -f rejected; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"}),
+                input: bash,
             },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![FakeStep::Finish(FinishReason::Stop)],
-    ]);
-    let tools = support::stand_in_registry();
-    if custom {
+        ]
+    };
+    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+    let provider =
+        FakeProvider::scripted_turns(vec![steps, vec![FakeStep::Finish(FinishReason::Stop)]]);
+    let tools = nested_tools();
+    if let Some(error) = custom {
         let mut edit = tools.resolve("edit").unwrap();
-        edit.tool = Arc::new(Reject);
+        edit.tool = Arc::new(Reject {
+            error,
+            writer: tools.resolve("write").unwrap().tool,
+        });
         tools.remove("edit");
         tools.register_resolved(edit, &[], None).unwrap();
     }
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        support::test_runtime(Arc::new(tools)),
+        Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
         crate::common::bypass(),
     )
     .await
     .with_hook_list(vec![Arc::new(WaitForShell(dir.path().to_owned()))]);
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "edit and run shell".into())
         .await
@@ -1287,12 +1319,16 @@ async fn check_rejected_edit(custom: bool) {
     engine
         .run_turn(
             session,
-            &support::agent_spec("build", "fake", dir.path()),
+            &support::agent_spec("nesting-agent", "fake", dir.path()),
             CancellationToken::new(),
         )
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "shell");
+    let secondary = dir.path().join("secondary.txt");
+    if custom.is_some() {
+        assert_eq!(std::fs::read_to_string(&secondary).unwrap(), "partial");
+    }
     let undo = engine
         .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
         .await
@@ -1303,7 +1339,13 @@ async fn check_rejected_edit(custom: bool) {
         "{:?}",
         undo.files
     );
-    assert!(undo.files.is_empty(), "{:?}", undo.files);
+    assert!(!secondary.exists(), "{:?}", undo.files);
+    assert_eq!(
+        undo.files.len(),
+        usize::from(custom.is_some()),
+        "{:?}",
+        undo.files
+    );
 }
 
 struct FormatAfterWrite {

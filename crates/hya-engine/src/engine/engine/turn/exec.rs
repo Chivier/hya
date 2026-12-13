@@ -31,7 +31,7 @@ use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
-use crate::core_kernel::kernel::tools::blocking_mutation::{WRITE_PREFLIGHT, track};
+use crate::core_kernel::kernel::tools::blocking_mutation::track;
 use crate::core_kernel::kernel::tools::process_group::with_shell_job_context;
 use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
 use crate::core_kernel::output_cap::{cap_tool_output_spilling, cap_tool_output_with_policy};
@@ -56,6 +56,7 @@ use crate::tool::{
 
 #[derive(Clone)]
 pub(crate) struct TurnContext {
+    pub(super) processes: Arc<ProcessActivity>,
     pub(crate) engine: SessionEngine,
     pub(crate) session: SessionId,
     pub(crate) message: MessageId,
@@ -629,6 +630,7 @@ struct RanCall<'a> {
     effect: Option<EffectClass>,
     par_rep: Option<Result<Value, ToolError>>,
     capture: FileCapture,
+    execution: ExecutionContext,
     artifact: BashArtifactGuard,
     staged: StagedEventsGuard<'a>,
     stamps: BTreeMap<String, FileStamp>,
@@ -1462,7 +1464,7 @@ impl TurnToolGate<'_> {
         let mut input_for_after = after_hooks.map(|_| call.input.clone());
         let staged = ctx.tc.engine.open_staged_events(ctx.session, call.call);
         let started = std::time::Instant::now();
-        let execution = ExecutionContext {
+        let mut execution = ExecutionContext {
             raw_input: call.raw_input.clone(),
             ..ExecutionContext::default()
         };
@@ -1583,6 +1585,7 @@ impl TurnToolGate<'_> {
                                 }
                             }
                         }
+                        execution.observe_processes(&ctx, effect);
                         let (slot, cap) = match prepare_capture(
                             resolved,
                             &call.input,
@@ -1675,7 +1678,6 @@ impl TurnToolGate<'_> {
             Err(e) if !ctx.cancel.is_cancelled() => Err(e),
             _ => result,
         };
-        execution.finish_capture(&mut fcap, &result).await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating {
@@ -1712,6 +1714,7 @@ impl TurnToolGate<'_> {
             effect,
             par_rep,
             capture: fcap,
+            execution,
             artifact,
             staged,
             stamps,
@@ -1831,6 +1834,9 @@ impl TurnToolGate<'_> {
         if r.after_hooks.is_some() {
             acc.cp_file = None;
         }
+        r.execution
+            .finish_capture(&ctx, &mut r.capture, r.result.is_err())
+            .await;
         let (blobs, changed, stamps) = Box::pin(r.capture.finish_in_wave(
             &ctx.engine.store,
             ctx.session,
@@ -2064,30 +2070,43 @@ pub(crate) fn call_effects(
     ef
 }
 
+// Both top-level and nested calls share this turn's process activity.
+#[derive(Default)]
+pub(super) struct ProcessActivity {
+    active: TaskTracker,
+    starts: AtomicU64,
+}
+
 #[derive(Default)]
 pub(crate) struct ExecutionContext {
     raw_input: Option<Arc<str>>,
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
-    write_preflight: Arc<AtomicBool>,
+    written: th::WrittenFiles,
+    expected_starts: Option<u64>,
 }
 
 impl ExecutionContext {
+    pub(crate) fn observe_processes(&mut self, tc: &TurnContext, effect: Option<EffectClass>) {
+        let starts = tc.processes.starts.load(Ordering::Acquire);
+        self.expected_starts = tc
+            .processes
+            .active
+            .is_empty()
+            .then_some(starts + u64::from(effect == Some(EffectClass::ProcessExec)));
+    }
+
     pub(crate) async fn finish_capture(
         &self,
+        tc: &TurnContext,
         cap: &mut FileCapture,
-        result: &Result<Value, ToolError>,
+        failed: bool,
     ) {
-        // A reservation precedes validation. Invalid input rejects the call
-        // before it writes, even if it already reserved secondary targets.
-        if matches!(result, Err(ToolError::Input(_))) {
-            *cap = FileCapture::default();
-            return;
-        }
-        if self.write_preflight.load(Ordering::Relaxed) {
-            *cap = FileCapture::default();
-        }
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
+        // A concurrent process may be the sole writer of a reserved target.
+        if failed && self.expected_starts != Some(tc.processes.starts.load(Ordering::Acquire)) {
+            cap.retain_writes(&lock(&self.written));
+        }
     }
 }
 
@@ -2133,6 +2152,13 @@ pub(crate) async fn execute_body(
     exec: &ExecutionContext,
     slot: Option<OwnedSemaphorePermit>,
 ) -> Result<Value, ToolError> {
+    let _process = effects
+        .is_some_and(|ef| ef.effect_class == EffectClass::ProcessExec)
+        .then(|| {
+            let token = tc.processes.active.token();
+            tc.processes.starts.fetch_add(1, Ordering::Release);
+            token
+        });
     let body = perm.execute_tool(resolved.tool.as_ref(), ctx, input);
     if resolved.tool.name() == "bash" {
         return with_shell_job_context(jobs.clone(), body).await;
@@ -2162,6 +2188,7 @@ pub(crate) async fn execute_body(
     let meta = th::Metadata {
         raw_input: exec.raw_input.clone(),
         notices: exec.notices.clone(),
+        written: exec.written.clone(),
         bundle_slot: std::sync::Mutex::new(slot),
         extend,
         message: tc.message,
@@ -2177,7 +2204,6 @@ pub(crate) async fn execute_body(
                 .then(|| Arc::new(()) as Arc<dyn Send + Sync>)
         }),
     };
-    let body = WRITE_PREFLIGHT.scope(exec.write_preflight.clone(), body);
     let run = th::CONTEXT.scope(meta, track(mutations.clone(), body));
     let r = tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r };
     mutations.close();

@@ -386,8 +386,22 @@ struct WriteArgs {
     content: String,
 }
 
+// Truncation already changes a file, even when a later write fails.
+fn write_recorder() -> impl FnOnce(PathBuf) {
+    let written = crate::tool::tool_host::CONTEXT
+        .try_with(|m| m.written.clone())
+        .ok();
+    move |path| {
+        if let Some(files) = written {
+            files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path);
+        }
+    }
+}
+
 async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-    let started = blocking_mutation::prepare_write();
     check_cancel(ctx)?;
     let WriteArgs { path, content } = args(input)?;
     ensure!(!path.is_empty(), "write requires a non-empty `path` string");
@@ -405,7 +419,6 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
             .assert(Action::Edit, Resource::Path(path.clone()))
             .await?;
         check_cancel(ctx)?;
-        started();
         let WriteHandleOutcome::Handled(reply) = r
             .write_uri(ctx.session, &path, &content)
             .await
@@ -424,10 +437,11 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     }
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
     let (ef, text) = (file.clone(), content);
+    let record_write = write_recorder();
     let (existed, content) = blocking_mutation::spawn(move || {
         match OpenOptions::new().write(true).truncate(true).open(&ef) {
             Ok(mut f) => {
-                started();
+                record_write(ef);
                 f.write_all(text.as_bytes())?;
                 Ok((true, text))
             }
@@ -435,8 +449,8 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
                 if let Some(p) = ef.parent() {
                     fs::create_dir_all(p)?;
                 }
-                let mut f = fs::File::create(ef)?;
-                started();
+                let mut f = fs::File::create(&ef)?;
+                record_write(ef);
                 f.write_all(text.as_bytes())?;
                 Ok((false, text))
             }
@@ -482,7 +496,6 @@ struct EditArgs {
 }
 
 async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-    let started = blocking_mutation::prepare_write();
     check_cancel(ctx)?;
     let EditArgs { path, old, new } = args(input)?;
     ensure!(!path.is_empty(), "edit requires a non-empty `path` string");
@@ -493,6 +506,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     ensure!(!old.is_empty(), "`old` must be non-empty");
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
     let (ef, ep, cancel) = (file.clone(), path.clone(), ctx.cancel.clone());
+    let record_write = write_recorder();
     let (mut bytes, start, old, new) = blocking_mutation::spawn(move || {
         let mut text = fs::read_to_string(&ef)?;
         let ch = old
@@ -520,8 +534,8 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let mut f = fs::File::create(ef)?;
-        started();
+        let mut f = fs::File::create(&ef)?;
+        record_write(ef);
         f.write_all(text.as_bytes())?;
         Ok((text.len(), start, old, new))
     })

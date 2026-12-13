@@ -1,8 +1,8 @@
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
@@ -22,6 +22,9 @@ pub type Extend = dyn Fn(
     + Sync;
 type BatchEntry = (Box<dyn Any + Send>, fn(Box<dyn Any + Send>));
 
+/// Files actually opened for mutation by this call, independent of its reservations.
+pub type WrittenFiles = Arc<Mutex<BTreeSet<PathBuf>>>;
+
 pub struct Metadata {
     pub raw_input: Option<Arc<str>>,
     pub notices: Arc<OnceLock<crate::tool::Notices>>,
@@ -30,6 +33,7 @@ pub struct Metadata {
     pub stager: Option<Arc<Stage>>,
     pub reserve: Arc<Reserve>,
     pub extend: Arc<Extend>,
+    pub written: WrittenFiles,
     pub bundle_slot: Mutex<Option<OwnedSemaphorePermit>>,
     pub tasks: TaskTracker,
 }

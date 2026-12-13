@@ -425,6 +425,7 @@ pub(super) struct ToolScope {
     pub expired: CancellationToken,
     pub reserve: Option<Arc<crate::tool::tool_host::Reserve>>,
     pub extend: Option<Arc<crate::tool::tool_host::Extend>>,
+    pub written: Option<crate::tool::tool_host::WrittenFiles>,
     pub effects: Mutex<Reservations>,
     pub reverse_calls: tokio_util::task::TaskTracker,
     pub permit: StdMutex<Option<tokio::sync::OwnedSemaphorePermit>>,
@@ -864,6 +865,9 @@ impl Tool for NativeTool {
                 metadata,
                 reserve,
                 extend,
+                written: crate::tool::tool_host::CONTEXT
+                    .try_with(|m| m.written.clone())
+                    .ok(),
                 expired: CancellationToken::new(),
                 effects: Mutex::default(),
                 reverse_calls: Default::default(),

@@ -301,7 +301,8 @@ impl TurnNestedTools {
         let mut after_in = after_hooks.map(|_| (*input).clone());
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
-        let exec = ExecutionContext::default();
+        let mut exec = ExecutionContext::default();
+        exec.observe_processes(self, Some(ef.effect_class));
         let (result, mut capture) = loop {
             let (slot, cap) =
                 prepare_capture(&resolved, &input, &ctx, reported.as_ref().map(|_| &ef)).await?;
@@ -336,7 +337,6 @@ impl TurnNestedTools {
             (ctx.permission, gen_id) =
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
         };
-        exec.finish_capture(&mut capture, &result).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
@@ -368,6 +368,8 @@ impl TurnNestedTools {
             }
             _ => par_rep,
         };
+        exec.finish_capture(self, &mut capture, result.is_err())
+            .await;
         let (blobs, changed, stamps) = Box::pin(capture.finish(
             &self.engine.store,
             self.session,

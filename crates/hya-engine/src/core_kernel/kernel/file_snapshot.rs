@@ -130,6 +130,11 @@ impl FileCapture {
             self.writes.entry(target).or_insert(capture);
         }
     }
+    pub(crate) fn retain_writes(&mut self, written: &BTreeSet<PathBuf>) {
+        self.writes
+            .retain(|target, (named, _)| written.contains(target) || written.contains(named));
+    }
+
     pub async fn finish(
         self,
         store: &SessionStore,

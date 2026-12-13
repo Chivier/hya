@@ -1246,6 +1246,9 @@ async fn apply_effect(
             if !tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_file()) { return Err(invalid("post-write requires a regular file")); }
             let plane = ctx.post_write.as_ref().ok_or(STATUS_UNAVAILABLE)?;
             let out = crate::tool::tool_host::with_post_write_cancel(&ctx.cancel, plane.normalize(&ctx.workdir, &canon)).await;
+            if out.modified && let Some(files) = &scope.written {
+                super::rpc::lock(files).insert(canon);
+            }
             O::PostWrite(h::PostWriteOutcome { modified: out.modified, warnings: out.warnings })
         },
         E::CallNested(i) => O::Nested(scope.nested(call, req, i, reply).await?),
@@ -1282,8 +1285,19 @@ async fn apply_effect(
                     scope.maybe_extend(call, p.to_str().ok_or_else(|| invalid("target path must be UTF-8"))?.to_owned(), true).await?;
                     let parent = p.parent().ok_or_else(|| invalid("missing parent directory for local URI"))?;
                     tokio::fs::create_dir_all(parent).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
-                    tokio::fs::write(p, &content).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
-                    serde_json::json!({"ok": true, "bytes": content.len()})
+                    let written = scope.written.clone();
+                    let bytes = content.len();
+                    tokio::task::spawn_blocking(move || {
+                        use std::io::Write as _;
+                        let target = crate::tool::project_scope::resolve_path(&p)
+                            .map_err(|_| std::io::Error::other("unresolvable local URI target"))?;
+                        let mut file = std::fs::File::create(&p)?;
+                        if let Some(files) = written {
+                            super::rpc::lock(&files).insert(target);
+                        }
+                        file.write_all(content.as_bytes())
+                    }).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
+                    serde_json::json!({"ok": true, "bytes": bytes})
                 }
             };
             O::UriResult(json(reply, &val)?)
@@ -2032,6 +2046,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_uri_effect_keeps_only_the_earlier_local_write() {
+        use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy, ToolCtx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path().canonicalize().unwrap();
+        let written = crate::tool::tool_host::WrittenFiles::default();
+        let scope = ToolScope {
+            ctx: ToolCtx::new(
+                wd.clone(),
+                PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
+                CancellationToken::new(),
+            ),
+            name: "test".into(),
+            metadata: Default::default(),
+            expired: CancellationToken::new(),
+            reserve: None,
+            extend: None,
+            written: Some(written.clone()),
+            effects: Default::default(),
+            reverse_calls: Default::default(),
+            permit: Default::default(),
+        };
+        let call = Incoming::for_test(CallOptions::default());
+        let mut req = Request::default();
+        let mut reply = Request::default();
+        let first = text_att(&mut req, "partial".into()).unwrap();
+        let second = json(&mut req, &serde_json::json!({})).unwrap();
+        for (uri, content) in [("local://first", first), ("local://second", second)] {
+            let effect = h::tool_effect::Effect::WriteUri(h::UriWriteEffect {
+                uri: uri.into(),
+                content: Some(content),
+            });
+            let result = apply_effect(&call, &scope, &mut req, &mut reply, Some(effect)).await;
+            if uri == "local://first" {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code, STATUS_INVALID_ARGUMENT);
+            }
+        }
+        let first = wd.join(".hya/local/first");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "partial");
+        assert_eq!(*written.lock().unwrap(), [first].into());
+    }
+
+    #[tokio::test]
     async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
         use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
 
@@ -2061,6 +2120,7 @@ mod tests {
             expired: CancellationToken::new(),
             reserve: None,
             extend: None,
+            written: None,
             effects: Default::default(),
             reverse_calls: Default::default(),
             permit: Default::default(),
