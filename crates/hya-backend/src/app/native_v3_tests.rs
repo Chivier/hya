@@ -623,6 +623,7 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
 }
 
 // A cold descriptor cache loads the peer eagerly, so there is no deferred START.
+// Hold StableEnvGuard from priming through refresh because HYA_HOME selects the cache.
 async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
     let bundle = &catalog.bundles()[0];
     if Negotiated::try_load_cached(bundle, false)
@@ -638,6 +639,7 @@ async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
 
 #[tokio::test]
 async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
+    let _env = crate::app::test_env::StableEnvGuard::new();
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = BundleRegistry::connect(path.to_str().unwrap())
@@ -694,6 +696,7 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
 
 #[tokio::test]
 async fn deferred_service_start_handles_retirement_late_start_and_failure_replacement() {
+    let _env = crate::app::test_env::StableEnvGuard::new();
     cache_host_peer_descriptor(prepared()).await;
     // 1. Retired generation blocks deferred start before the detached stop_services task runs.
     {
@@ -851,6 +854,7 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
 // Current-thread runtime: a load started in the background cannot finish before `send` returns.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
+    let _env = crate::app::test_env::StableEnvGuard::new();
     cache_host_peer_descriptor(prepared()).await;
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
