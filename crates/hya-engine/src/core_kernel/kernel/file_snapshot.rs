@@ -244,10 +244,10 @@ impl FileCapture {
                                 .rev()
                                 .flat_map(|m| &m.file_changes)
                                 .find(|f| {
-                                    !f.pinned
-                                        && Path::new(&f.path) != target
+                                    Path::new(&f.path) != target
                                         && names.contains(Path::new(&f.path))
                                 })
+                                .filter(|f| !f.pinned && f.before.restorable())
                                 .map(|f| PathBuf::from(&f.path))
                         })
                         .await?
