@@ -324,7 +324,9 @@ and a JSON argument attachment to `Run`.
 | `{"action":"restore","expected":"R2","target":"R1","operation_id":"ID"}` | Restore the content of R1 only if the workspace still matches R2. Check the precondition atomically with the write. Return the actual resulting revision, which can differ from R1. |
 
 Return the opaque revision as UTF-8 stdout with exit code zero. Surrounding whitespace
-is trimmed. Use a nonzero exit code and a reason in stderr to refuse an operation.
+is trimmed. A nonzero exit code with a reason in stderr means the operation was
+refused without writing. The host records `restore_refused` and captures any new
+local edits on a subsequent attempt.
 For `workspace.state`, the host combines the driver revision with the session,
 provider identity and the local file revision when native tracking is available.
 Treat the resulting token as opaque. A driver must honor cancellation of a pending

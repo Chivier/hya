@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{SessionEngine, TurnBinding, TurnLease};
 use crate::core_kernel::CoreError;
-use crate::tool::host_runtime::{DriverRequest, NativeDriver};
+use crate::tool::host_runtime::{DriverReport, DriverRequest, NativeDriver};
 
 // A host-owned extension key, outside the publisher/name bundle namespace.
 const WORKSPACE: &str = "hya.workspace.v1";
@@ -44,12 +44,11 @@ impl<'a> Workspace<'a> {
         session: SessionId,
         args: Value,
         cancel: &CancellationToken,
-    ) -> Result<String, CoreError> {
+    ) -> Result<DriverReport, CoreError> {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        let report = self
-            .driver
+        self.driver
             .run(
                 DriverRequest {
                     session,
@@ -67,7 +66,18 @@ impl<'a> Workspace<'a> {
                 } else {
                     CoreError::bundle(e)
                 }
-            })?;
+            })
+    }
+
+    async fn state(
+        &self,
+        session: SessionId,
+        cancel: &CancellationToken,
+    ) -> Result<String, CoreError> {
+        self.revision(self.run(session, json!({"action":"state"}), cancel).await?)
+    }
+
+    fn revision(&self, report: DriverReport) -> Result<String, CoreError> {
         let revision = report.stdout.trim();
         if report.exit_code != 0 {
             return Err(CoreError::Invalid(format!(
@@ -93,7 +103,7 @@ pub(super) async fn state(
     let Some(ws) = Workspace::bound(binding)? else {
         return Ok(None);
     };
-    let revision = ws.run(session, json!({"action":"state"}), cancel).await?;
+    let revision = ws.state(session, cancel).await?;
     Ok(Some(format!("{session}:{}:{revision}", ws.owner)))
 }
 
@@ -107,7 +117,7 @@ pub(super) async fn checkpoint(
     let Some(ws) = Workspace::bound(binding)? else {
         return Ok(None);
     };
-    let revision = ws.run(session, json!({"action":"state"}), cancel).await?;
+    let revision = ws.state(session, cancel).await?;
     Ok(Some(Event::Extension {
         session,
         bundle: WORKSPACE.into(),
@@ -134,7 +144,7 @@ fn plan<'a>(
     let mut current = None;
     let mut open = None;
     for event in events {
-        if event["kind"] == "restoring" {
+        if event["kind"] == "restoring" || event["kind"] == "restore_refused" {
             continue;
         }
         let p = &event["payload"];
@@ -238,13 +248,29 @@ impl SessionEngine {
                 .await?;
             }
         }
-        let revision = ws
+        let report = ws
             .run(
                 session,
                 json!({"action":"restore","expected":r.expected,"target":r.target,"operation_id":operation}),
                 &cancel,
             )
             .await?;
+        if report.exit_code != 0 {
+            // A definitive refusal leaves the workspace untouched. A subsequent
+            // attempt gets a new ID and can save edits made since the refusal.
+            self.emit_for_actor(
+                None,
+                session,
+                Event::Extension {
+                    session,
+                    bundle: WORKSPACE.into(),
+                    kind: "restore_refused".into(),
+                    payload: json!({"operation_id":operation}),
+                },
+            )
+            .await?;
+        }
+        let revision = ws.revision(report)?;
         Ok(Some(Event::Extension {
             session,
             bundle: WORKSPACE.into(),

@@ -198,6 +198,13 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
                 if args["action"] == "state" {
                     return report(current);
                 }
+                if request.workdir.join("refuse").exists() {
+                    return Ok(DriverReport {
+                        exit_code: 1,
+                        stderr: "restore declined".into(),
+                        ..Default::default()
+                    });
+                }
                 let target = args["target"].as_str().unwrap();
                 let mut last = self.0.lock().unwrap();
                 if last.as_ref() == Some(&args) && args["operation_id"].is_string() {
@@ -242,10 +249,18 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let dir = support::TestDir::new("workspace-retry");
     let file = dir.path().join("shared.txt");
     std::fs::write(&file, "before").unwrap();
-    let provider = FakeProvider::scripted_turns(tool_turn(
-        "write",
-        json!({"path":"shared.txt","content":"after"}),
-    ));
+    let local = dir.path().join("local.txt");
+    let refuse = dir.path().join("refuse");
+    std::fs::write(&local, "original").unwrap();
+    let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"local.txt", "content":"tool"}),
+        },
+    );
+    let provider = FakeProvider::scripted_turns(script);
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         runtime,
@@ -264,17 +279,31 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
         .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
+    // A refused attempt must not freeze the redo preimages of a later attempt.
+    std::fs::write(&refuse, "").unwrap();
+    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    std::fs::remove_file(&refuse).unwrap();
+    std::fs::write(&local, "manual").unwrap();
+    // The next attempt commits remotely but loses the reply.
     assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
     let projection = engine.store().read_projection(session).await.unwrap();
     assert!(projection.session.messages.iter().any(|m| m.id == user));
     let undo = undo().await.unwrap();
-    assert_eq!(undo.files.len(), 1);
-    assert!(undo.files[0].can_redo(), "{:?}", undo.files);
-    assert_ne!(undo.files[0].saved, undo.files[0].restored);
+    assert_eq!(undo.files.len(), 2);
+    assert!(
+        undo.files
+            .iter()
+            .all(|f| f.can_redo() && f.saved != f.restored),
+        "{:?}",
+        undo.files
+    );
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "original");
     let redo = engine.unrevert_session(session).await.unwrap();
-    assert!(redo[0].error.is_none(), "{redo:?}");
+    assert!(redo.iter().all(|f| f.error.is_none()), "{redo:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "manual");
 }
 
 #[tokio::test]
