@@ -1883,11 +1883,11 @@ pub(crate) async fn cmd_provider(
     db: String,
     flags: &crate::app::RuntimeFlags,
 ) -> Result<()> {
-    let confirm_rep = |id: &str, yes: bool| -> Result<()> {
-        if let Some(ex) = config::provider_declarations()?
+    let confirm_rep = |id: &str, yes: bool| -> Result<Option<config::ProviderDeclaration>> {
+        let current = config::provider_declarations()?
             .into_iter()
-            .find(|p| p.id == id)
-        {
+            .find(|p| p.id == id);
+        if let Some(ex) = &current {
             ensure!(
                 yes || confirm(&format!(
                     "Provider `{id}` exists ({}, {}). Replace it?",
@@ -1896,15 +1896,14 @@ pub(crate) async fn cmd_provider(
                 "provider `{id}` left unchanged"
             );
         }
-        Ok(())
+        Ok(current)
     };
     match cmd {
         ProviderCommand::Add(args) => {
             let named = match &args.name {
                 Some(n) => {
                     check_provider_id(n).map_err(anyhow::Error::msg)?;
-                    confirm_rep(n, args.yes)?;
-                    Some(n.clone())
+                    Some((n.clone(), confirm_rep(n, args.yes)?))
                 }
                 None => None,
             };
@@ -2006,17 +2005,26 @@ pub(crate) async fn cmd_provider(
                 )?
             };
             let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
-            let id = match named {
-                Some(id) => id,
+            let (id, current) = match named {
+                Some(pair) => pair,
                 None => {
                     let sug = suggested_id(&base_url);
                     let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
                         let id = if a.is_empty() { sug.clone() } else { a };
                         check_provider_id(&id).map(|()| id)
                     })?;
-                    confirm_rep(&id, args.yes)?;
-                    id
+                    let current = confirm_rep(&id, args.yes)?;
+                    (id, current)
                 }
+            };
+            // Probe a retained key only for the same provider and endpoint.
+            let retained_key = if keep_key
+                && current.is_some_and(|p| p.kind == protocol && p.base_url == base_url)
+                && let Some(auth::AuthCredential::Api { token }) = auth::load_credential(&id)?
+            {
+                Some(token)
+            } else {
+                None
             };
             let probe_proxy = match &proxy {
                 Some(p) => Some(p.clone()),
@@ -2031,7 +2039,7 @@ pub(crate) async fn cmd_provider(
                 &id,
                 &protocol,
                 &base_url,
-                api_key.as_deref(),
+                retained_key.as_deref().or(api_key.as_deref()),
                 probe_proxy.as_deref(),
                 &kinds,
             )

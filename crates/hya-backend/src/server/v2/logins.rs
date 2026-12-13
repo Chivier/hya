@@ -307,7 +307,7 @@ fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::Provide
         field(
             "api_key",
             "API key",
-            "Optional when the provider signs in itself.",
+            "Supply the key if your provider requires one. Leave empty for a provider that signs in itself.",
             K::Secret,
             false,
             "",
@@ -322,7 +322,7 @@ fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::Provide
         } else {
             description.into()
         },
-        auth: pb::ProviderTypeAuth::None as i32,
+        auth: pb::ProviderTypeAuth::ApiKey as i32,
         kind: kind.into(),
         suggested_provider_id: suggested,
         oauth_type: String::new(),
@@ -509,6 +509,7 @@ mod tests {
             assert!(crate::provider::valid_provider_id(&t.suggested_provider_id));
         }
         let keyed = process_type("x", "", "acme/x".into());
+        assert_eq!(keyed.auth, pb::ProviderTypeAuth::ApiKey as i32);
         assert!(keyed.description.contains("acme/x"), "{keyed:?}");
     }
 }
