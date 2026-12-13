@@ -292,7 +292,7 @@ fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
                             .into_iter()
                             .find_map(|p| lt.strip_prefix(p).map(|r| (p.trim(), r.trim())))
                             .unwrap_or(("", lt));
-                        if let Some((kind, name)) = body.split_once(' ')
+                        if let Some((kind, name)) = body.rsplit_once(' ')
                             && let name = name.trim()
                             && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
                         {
@@ -444,7 +444,12 @@ fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Re
         let props: Map<_, _> = m
             .items
             .iter()
-            .map(|f| (f.name.clone(), json_schema_type(f)))
+            .map(|f| {
+                (
+                    heck::AsLowerCamelCase(&f.name).to_string(),
+                    json_schema_type(f),
+                )
+            })
             .collect();
         schemas.insert(
             m.name.clone(),
@@ -552,6 +557,26 @@ fn write_grpc_routes(path: &Path, c: &Contract) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openapi_uses_json_field_names_and_keeps_map_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let proto = dir.path().join("field.proto");
+        fs::write(
+            &proto,
+            "syntax = \"proto3\";\npackage hya.v2;\nmessage Fields {\n  map<string, string> form_values = 1;\n}\n",
+        )?;
+        let out = dir.path().join("openapi.json");
+        write_openapi_and_tui_ops(
+            &out,
+            &dir.path().join("ops.json"),
+            &parse_contract(&[proto])?,
+        )?;
+        let doc: Value = serde_json::from_slice(&fs::read(out)?)?;
+        let field = &doc["components"]["schemas"]["Fields"]["properties"]["formValues"];
+        assert_eq!(field["additionalProperties"]["type"], "string");
+        Ok(())
+    }
 
     #[test]
     fn any_mapping_binds_every_method_and_collides_with_explicit_ones() -> Result<()> {
