@@ -257,6 +257,7 @@ pub(super) async fn login_if_active(
     }
     let (provider_config, saved) = config::with_oauth_provider(
         &config_path,
+        kinds,
         p,
         &kind,
         &base_url,
@@ -997,6 +998,10 @@ base_url = "https://configured.invalid/v1"
             ("schema_version = 1\n[providers.oauth-test\n", false),
             (
                 "schema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\n",
+                true,
+            ),
+            (
+                "schema_version = 1\n[providers.other]\nkind = 'test-oauth'\n",
                 true,
             ),
         ] {

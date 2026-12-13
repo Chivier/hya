@@ -1433,18 +1433,25 @@ pub(crate) fn parse_models_document(
 }
 
 pub(crate) fn validate_models_document(doc: &DocumentMut) -> Result<String, ConfigEditError> {
-    validate_models_document_for(doc, None)
+    validate_models_document_for(doc, None, None)
 }
 
 /// Validates the enabled providers in `only`, or all of them when `only` is `None`.
 fn validate_models_document_for(
     doc: &DocumentMut,
     only: Option<&BTreeSet<String>>,
+    kinds: Option<&super::provider_kinds::ProviderKinds>,
 ) -> Result<String, ConfigEditError> {
     let s = doc.to_string();
-    provider::parse_models(&s)
+    let entries = provider::parse_models(&s)
         .and_then(|f| provider::resolve_providers_filtered(&f, None, only, false))
         .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
+    if let Some(kinds) = kinds {
+        for p in entries {
+            p.require_endpoint(kinds)
+                .map_err(ConfigEditError::Invalid)?;
+        }
+    }
     Ok(s)
 }
 
@@ -1544,6 +1551,7 @@ pub(crate) fn configured_proxy(cfg: &Path, id: &str) -> anyhow::Result<Option<St
 
 pub(super) fn with_oauth_provider<R>(
     cfg: &Path,
+    kinds: &super::provider_kinds::ProviderKinds,
     id: &str,
     kind: &str,
     url: &str,
@@ -1564,8 +1572,8 @@ pub(super) fn with_oauth_provider<R>(
     // A new or changed entry publishes the whole document, so validate all of it. An untouched
     // entry leaves models.toml as is and runtime rebuilds only this provider, so validate it alone.
     let only = (!created).then(|| BTreeSet::from([id.to_owned()]));
-    let body =
-        validate_models_document_for(&doc, only.as_ref()).map_err(|e| config_error(e.into()))?;
+    let body = validate_models_document_for(&doc, only.as_ref(), Some(kinds))
+        .map_err(|e| config_error(e.into()))?;
     let pending = created
         .then(|| stage_doc(&path, &body))
         .transpose()

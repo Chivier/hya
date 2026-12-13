@@ -857,6 +857,10 @@ fn variant_labels(kinds: &ProviderKinds, pr: &dyn Protocol) -> Vec<String> {
 }
 
 impl ParsedProvider {
+    pub(super) fn require_endpoint(&self, kinds: &ProviderKinds) -> Result<(), String> {
+        require_endpoint(kinds, &self.id, &self.kind, &self.base_url)
+    }
+
     fn discovery_endpoint<'a>(
         &'a self,
         account: Option<(Option<&'a str>, &'a BTreeMap<String, String>)>,
@@ -1334,7 +1338,7 @@ fn build_route(
     ms: &[ModelEntry],
     sh: bool,
 ) -> anyhow::Result<PlannedRoute> {
-    require_endpoint(kinds, &p.id, &p.kind, &p.base_url).map_err(anyhow::Error::msg)?;
+    p.require_endpoint(kinds).map_err(anyhow::Error::msg)?;
     let (pc, ids) = (
         p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache()),
         ms.iter().map(|m| m.id.clone()),
@@ -1598,7 +1602,7 @@ async fn discover(
         scope: None,
         error,
     };
-    if let Err(e) = require_endpoint(kinds, &p.id, &p.kind, &p.base_url) {
+    if let Err(e) = p.require_endpoint(kinds) {
         return mk(cred.status(), PCR::Unavailable, None, Some(e));
     }
     let (entry, cur) = if let Some(path) = &cred.saved {

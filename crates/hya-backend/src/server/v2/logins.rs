@@ -301,7 +301,21 @@ fn process_type(
     bundle_id: String,
 ) -> pb::ProviderType {
     use pb::FormFieldKind as K;
-    let mut fields = vec![id_field(kind)];
+    let mut suggested: String = kind
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if suggested == "hya" {
+        suggested.push_str("-provider");
+    }
+    let mut fields = vec![id_field(&suggested)];
     if !signs_in_itself {
         fields.push(field(
             "api_key",
@@ -323,7 +337,7 @@ fn process_type(
         },
         auth: pb::ProviderTypeAuth::None as i32,
         kind: kind.into(),
-        suggested_provider_id: kind.into(),
+        suggested_provider_id: suggested,
         oauth_type: String::new(),
         supports_loopback: false,
         requires_loopback: false,
@@ -500,6 +514,13 @@ mod tests {
                 .all(|f| !f.default_value.is_empty()),
             "{t:?}"
         );
+        for kind in ["community.cli", "hya", &"a".repeat(256)] {
+            let t = process_type(kind, "", false, "test/bundle".into());
+            assert_eq!(t.kind, kind);
+            assert_eq!(t.fields[0].default_value, t.suggested_provider_id);
+            assert_ne!(t.suggested_provider_id, "hya");
+            assert!(crate::provider::valid_provider_id(&t.suggested_provider_id));
+        }
         let keyed = process_type("x", "", false, "acme/x".into());
         let keys: Vec<&str> = keyed.fields.iter().map(|f| f.key.as_str()).collect();
         assert_eq!(keys, ["provider_id", "api_key", "proxy"]);
