@@ -866,6 +866,14 @@ impl Tool for Nester {
                 .into_iter()
                 .map(|s| s.name.to_string())
                 .collect();
+            if let Some(edit) = input.get("parallel_edit") {
+                let (first, second) = tokio::join!(
+                    ctx.nested.call("mutate", input["input"].clone()),
+                    ctx.nested.call("edit", edit.clone()),
+                );
+                first?;
+                return second;
+            }
             let outcome = match ctx
                 .nested
                 .call(
@@ -1971,7 +1979,10 @@ impl Tool for RetargetAlias {
     }
 }
 
-struct YieldingEdit;
+#[derive(Default)]
+struct YieldingEdit {
+    read: Option<Arc<tokio::sync::Notify>>,
+}
 
 impl Tool for YieldingEdit {
     fn name(&self) -> &str {
@@ -1995,8 +2006,13 @@ impl Tool for YieldingEdit {
         Box::pin(async move {
             let file = ctx.workdir.join(input["path"].as_str().unwrap());
             let text = std::fs::read_to_string(&file)?;
-            // Both calls read before either writes if the scheduler admits both.
-            tokio::task::yield_now().await;
+            if let Some(read) = &self.read {
+                read.notify_one();
+                // Keep this write in progress while the other call resumes.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
             std::fs::write(
                 file,
                 text.replace(
@@ -2012,7 +2028,7 @@ impl Tool for YieldingEdit {
 #[tokio::test]
 async fn queried_write_snapshots_the_link_destination_after_approval() {
     use hya_backend::tool::effects::{
-        Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects,
+        Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
     };
     use hya_backend::tool::{NamedTool, ResolvedTool, ToolPermission};
 
@@ -2043,30 +2059,56 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let tools = support::stand_in_registry();
         let mut tool = ResolvedTool::new(
-            Arc::new(NamedTool::new("mutate", Arc::new(YieldingEdit))),
+            Arc::new(NamedTool::new("mutate", Arc::new(YieldingEdit::default()))),
             ToolPermission::Tool,
         );
         tool.effect_query = Some(Arc::new(Query));
         tools.register_resolved(tool, &[], None).unwrap();
         tools.register(Arc::new(Nester)).unwrap();
+        let read = Arc::new(tokio::sync::Notify::new());
+        tools.remove("edit");
+        tools
+            .register_resolved(
+                ResolvedTool::new(
+                    Arc::new(YieldingEdit {
+                        read: Some(read.clone()),
+                    }),
+                    ToolPermission::Tool,
+                )
+                .with_effects(Arc::new(|input, wd| {
+                    ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                        .with_path(wd, input["path"].as_str(), true, true)
+                })),
+                &[],
+                None,
+            )
+            .unwrap();
+        let parallel = json!({"path":"second.txt","old":"other","new":"edited"});
         let input = json!({"path":"alias.txt","old":"old","new":"new"});
-        let (name, input) = if nested {
-            ("nester", json!({"name":"mutate","input":input}))
+        let mut calls = if nested {
+            vec![FakeStep::ToolCall {
+                name: "nester".into(),
+                input: json!({"input":input, "parallel_edit":parallel}),
+            }]
         } else {
-            ("mutate", input)
-        };
-        let provider = FakeProvider::scripted_turns(vec![
             vec![
                 FakeStep::ToolCall {
-                    name: name.into(),
+                    name: "mutate".into(),
                     input,
                 },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![FakeStep::Finish(FinishReason::Stop)],
-        ]);
-        let (permission, mut asks) =
-            PermissionPlane::new(crate::common::policy(&["Tool(nester)", "Edit"], &[]));
+                FakeStep::ToolCall {
+                    name: "edit".into(),
+                    input: parallel,
+                },
+            ]
+        };
+        calls.push(FakeStep::Finish(FinishReason::ToolCalls));
+        let provider =
+            FakeProvider::scripted_turns(vec![calls, vec![FakeStep::Finish(FinishReason::Stop)]]);
+        let (permission, mut asks) = PermissionPlane::new(crate::common::policy(
+            &["Tool(nester)", "Tool(edit)", "Edit"],
+            &[],
+        ));
         let engine = Arc::new(SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
@@ -2077,11 +2119,18 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
         let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
         let turn = spawn_mode_turn(&engine, session, dir.path());
         let ask = next_ask(&mut asks).await;
+        tokio::time::timeout(Duration::from_secs(5), read.notified())
+            .await
+            .expect("independent edit starts during approval");
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         ask.reply.send(Decision::AllowOnce).unwrap();
         assert_eq!(join_turn(turn).await, FinishReason::Stop);
-        assert_eq!(std::fs::read_to_string(&second).unwrap(), "other new");
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "edited new",
+            "nested={nested}"
+        );
         engine
             .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
             .await
@@ -2123,12 +2172,11 @@ async fn queued_effects_refresh_after_tools_that_can_retarget_paths() {
         tools.remove("edit");
         tools
             .register_resolved(
-                ResolvedTool::new(Arc::new(YieldingEdit), ToolPermission::Tool).with_effects(
-                    Arc::new(|input, wd| {
+                ResolvedTool::new(Arc::new(YieldingEdit::default()), ToolPermission::Tool)
+                    .with_effects(Arc::new(|input, wd| {
                         ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
                             .with_path(wd, input["path"].as_str(), true, true)
-                    }),
-                ),
+                    })),
                 &[],
                 None,
             )
