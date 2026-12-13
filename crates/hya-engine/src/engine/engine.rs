@@ -1364,7 +1364,7 @@ impl SessionEngine {
             .iter()
             .chain(proj.session.revert.iter().flat_map(|r| &r.hidden))
             .flat_map(|m| &m.file_changes)
-            .filter(|r| seen.insert(r.path.clone()))
+            .filter(|r| seen.insert(r.path.as_str()))
             .map(|r| (r.path.clone(), r.before.clone(), r.observed))
             .collect();
         // Save every current file before writing any, so a failed snapshot changes nothing.
@@ -1382,7 +1382,15 @@ impl SessionEngine {
             .await
             .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(targets.len());
+        let mut destinations = BTreeSet::new();
         for ((path, restored, observed), saved) in targets.into_iter().zip(snapshots) {
+            // Recorded names can alias one destination across turns. Restore
+            // the first preimage only, preserving snapshot order for retries.
+            let path = match crate::tool::project_scope::resolve_path(Path::new(&path)) {
+                Ok(target) if !destinations.insert(target.clone()) => continue,
+                Ok(target) => target.to_string_lossy().into_owned(),
+                Err(_) => path,
+            };
             files.push(
                 self.restore_file(session, path, restored, saved, observed, revision.is_some())
                     .await,
