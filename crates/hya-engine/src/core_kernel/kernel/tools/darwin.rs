@@ -607,10 +607,14 @@ mod tests {
         };
         let spawn = |owner: Owner, scope| {
             let mut cmd = Command::new("/bin/sleep");
-            cmd.arg("20")
-                .kill_on_drop(true)
-                .env(OWNER_ENV, owner.encode());
-            mark(&mut cmd, owner, Some(scope)).unwrap();
+            cmd.arg("20").kill_on_drop(true);
+            super::super::tool_owner::mark_environment(&mut cmd, owner, Some(scope));
+            let descriptor = mark(&mut cmd, owner, Some(scope)).unwrap();
+            // The environment is readable on some Darwin hosts. Check both channels.
+            assert_eq!(
+                fd_marker(std::process::id(), descriptor.as_raw_fd()),
+                Some(Marker { owner, scope })
+            );
             cmd.spawn().unwrap()
         };
         let mut orphan = spawn(gone, 91);

@@ -75,6 +75,18 @@ pub fn sweep_orphans_in_background() {
     tracked::sweep_in_background();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn mark_environment(
+    cmd: &mut tokio::process::Command,
+    owner: tracked::Owner,
+    scope: Option<u64>,
+) {
+    cmd.env(OWNER_ENV, owner.encode());
+    if let Some(id) = scope {
+        cmd.env(CAPTURE_SCOPE_ENV, format!("{}-{id}", owner.pid));
+    }
+}
+
 /// Mark `cmd` as a tool process of this hya process and make sure the
 /// watchdog runs before it starts.
 pub(super) fn mark(
@@ -84,10 +96,7 @@ pub(super) fn mark(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(me) = tracked::Identity::current() {
         tracked::ensure_watchdog(me);
-        cmd.env(OWNER_ENV, me.owner.encode());
-        if let Some(id) = scope {
-            cmd.env(CAPTURE_SCOPE_ENV, format!("{}-{id}", me.owner.pid));
-        }
+        mark_environment(cmd, me.owner, scope);
         #[cfg(target_os = "macos")]
         match super::darwin::mark(cmd, me.owner, scope) {
             Ok(fd) => return Some(fd),
