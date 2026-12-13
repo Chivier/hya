@@ -204,6 +204,10 @@ impl ToolOperation {
 }
 
 pub trait Tool: Send + Sync {
+    /// Every local write is recorded in the call's host context, even on failure.
+    fn records_local_writes(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     fn schema(&self) -> ToolSchema;
     fn result_policy(&self) -> ToolResultPolicy {
@@ -231,6 +235,9 @@ impl NamedTool {
     }
 }
 impl Tool for NamedTool {
+    fn records_local_writes(&self) -> bool {
+        self.inner.records_local_writes()
+    }
     fn name(&self) -> &str {
         &self.name
     }

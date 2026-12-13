@@ -1246,9 +1246,6 @@ async fn apply_effect(
             if !tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_file()) { return Err(invalid("post-write requires a regular file")); }
             let plane = ctx.post_write.as_ref().ok_or(STATUS_UNAVAILABLE)?;
             let out = crate::tool::tool_host::with_post_write_cancel(&ctx.cancel, plane.normalize(&ctx.workdir, &canon)).await;
-            if out.modified && let Some(files) = &scope.written {
-                super::rpc::lock(files).insert(canon);
-            }
             O::PostWrite(h::PostWriteOutcome { modified: out.modified, warnings: out.warnings })
         },
         E::CallNested(i) => O::Nested(scope.nested(call, req, i, reply).await?),
@@ -1285,19 +1282,8 @@ async fn apply_effect(
                     scope.maybe_extend(call, p.to_str().ok_or_else(|| invalid("target path must be UTF-8"))?.to_owned(), true).await?;
                     let parent = p.parent().ok_or_else(|| invalid("missing parent directory for local URI"))?;
                     tokio::fs::create_dir_all(parent).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
-                    let written = scope.written.clone();
-                    let bytes = content.len();
-                    tokio::task::spawn_blocking(move || {
-                        use std::io::Write as _;
-                        let target = crate::tool::project_scope::resolve_path(&p)
-                            .map_err(|_| std::io::Error::other("unresolvable local URI target"))?;
-                        let mut file = std::fs::File::create(&p)?;
-                        if let Some(files) = written {
-                            super::rpc::lock(&files).insert(target);
-                        }
-                        file.write_all(content.as_bytes())
-                    }).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
-                    serde_json::json!({"ok": true, "bytes": bytes})
+                    tokio::fs::write(p, &content).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
+                    serde_json::json!({"ok": true, "bytes": content.len()})
                 }
             };
             O::UriResult(json(reply, &val)?)
@@ -2051,7 +2037,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path().canonicalize().unwrap();
-        let written = crate::tool::tool_host::WrittenFiles::default();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let scope = ToolScope {
             ctx: ToolCtx::new(
                 wd.clone(),
@@ -2062,8 +2048,20 @@ mod tests {
             metadata: Default::default(),
             expired: CancellationToken::new(),
             reserve: None,
-            extend: None,
-            written: Some(written.clone()),
+            extend: Some(Arc::new({
+                let captured = captured.clone();
+                move |targets, write| {
+                    assert!(write);
+                    for target in targets {
+                        let path = PathBuf::from(target);
+                        if path.is_absolute() {
+                            assert!(!path.exists());
+                            captured.lock().unwrap().push(path);
+                        }
+                    }
+                    Box::pin(async { Ok(()) })
+                }
+            })),
             effects: Default::default(),
             reverse_calls: Default::default(),
             permit: Default::default(),
@@ -2087,7 +2085,7 @@ mod tests {
         }
         let first = wd.join(".hya/local/first");
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "partial");
-        assert_eq!(*written.lock().unwrap(), [first].into());
+        assert_eq!(*captured.lock().unwrap(), [first]);
     }
 
     #[tokio::test]
@@ -2120,7 +2118,6 @@ mod tests {
             expired: CancellationToken::new(),
             reserve: None,
             extend: None,
-            written: None,
             effects: Default::default(),
             reverse_calls: Default::default(),
             permit: Default::default(),

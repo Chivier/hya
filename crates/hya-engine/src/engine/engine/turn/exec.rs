@@ -56,7 +56,6 @@ use crate::tool::{
 
 #[derive(Clone)]
 pub(crate) struct TurnContext {
-    pub(super) processes: Arc<ProcessActivity>,
     pub(crate) engine: SessionEngine,
     pub(crate) session: SessionId,
     pub(crate) message: MessageId,
@@ -630,7 +629,6 @@ struct RanCall<'a> {
     effect: Option<EffectClass>,
     par_rep: Option<Result<Value, ToolError>>,
     capture: FileCapture,
-    execution: ExecutionContext,
     artifact: BashArtifactGuard,
     staged: StagedEventsGuard<'a>,
     stamps: BTreeMap<String, FileStamp>,
@@ -1464,7 +1462,7 @@ impl TurnToolGate<'_> {
         let mut input_for_after = after_hooks.map(|_| call.input.clone());
         let staged = ctx.tc.engine.open_staged_events(ctx.session, call.call);
         let started = std::time::Instant::now();
-        let mut execution = ExecutionContext {
+        let execution = ExecutionContext {
             raw_input: call.raw_input.clone(),
             ..ExecutionContext::default()
         };
@@ -1585,7 +1583,6 @@ impl TurnToolGate<'_> {
                                 }
                             }
                         }
-                        execution.observe_processes(&ctx, effect);
                         let (slot, cap) = match prepare_capture(
                             resolved,
                             &call.input,
@@ -1678,6 +1675,7 @@ impl TurnToolGate<'_> {
             Err(e) if !ctx.cancel.is_cancelled() => Err(e),
             _ => result,
         };
+        execution.finish_capture(&mut fcap, effects.as_ref()).await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating {
@@ -1714,7 +1712,6 @@ impl TurnToolGate<'_> {
             effect,
             par_rep,
             capture: fcap,
-            execution,
             artifact,
             staged,
             stamps,
@@ -1834,9 +1831,6 @@ impl TurnToolGate<'_> {
         if r.after_hooks.is_some() {
             acc.cp_file = None;
         }
-        r.execution
-            .finish_capture(&ctx, &mut r.capture, r.result.is_err())
-            .await;
         let (blobs, changed, stamps) = Box::pin(r.capture.finish_in_wave(
             &ctx.engine.store,
             ctx.session,
@@ -2064,17 +2058,11 @@ pub(crate) fn call_effects(
             eff
         }
     };
+    ef.records_local_writes = r.tool.records_local_writes();
     if r.tool.ends_turn() {
         (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
     }
     ef
-}
-
-// Both top-level and nested calls share this turn's process activity.
-#[derive(Default)]
-pub(super) struct ProcessActivity {
-    active: TaskTracker,
-    starts: AtomicU64,
 }
 
 #[derive(Default)]
@@ -2083,28 +2071,16 @@ pub(crate) struct ExecutionContext {
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
     written: th::WrittenFiles,
-    expected_starts: Option<u64>,
 }
 
 impl ExecutionContext {
-    pub(crate) fn observe_processes(&mut self, tc: &TurnContext, effect: Option<EffectClass>) {
-        let starts = tc.processes.starts.load(Ordering::Acquire);
-        self.expected_starts = tc
-            .processes
-            .active
-            .is_empty()
-            .then_some(starts + u64::from(effect == Some(EffectClass::ProcessExec)));
-    }
-
     pub(crate) async fn finish_capture(
         &self,
-        tc: &TurnContext,
         cap: &mut FileCapture,
-        failed: bool,
+        effects: Option<&ToolCallEffects>,
     ) {
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
-        // A concurrent process may be the sole writer of a reserved target.
-        if failed && self.expected_starts != Some(tc.processes.starts.load(Ordering::Acquire)) {
+        if effects.is_some_and(|ef| ef.records_local_writes) {
             cap.retain_writes(&lock(&self.written));
         }
     }
@@ -2152,13 +2128,6 @@ pub(crate) async fn execute_body(
     exec: &ExecutionContext,
     slot: Option<OwnedSemaphorePermit>,
 ) -> Result<Value, ToolError> {
-    let _process = effects
-        .is_some_and(|ef| ef.effect_class == EffectClass::ProcessExec)
-        .then(|| {
-            let token = tc.processes.active.token();
-            tc.processes.starts.fetch_add(1, Ordering::Release);
-            token
-        });
     let body = perm.execute_tool(resolved.tool.as_ref(), ctx, input);
     if resolved.tool.name() == "bash" {
         return with_shell_job_context(jobs.clone(), body).await;

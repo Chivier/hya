@@ -44,6 +44,7 @@ pub struct ToolCallEffects {
     pub write_set: BTreeSet<ResourceKey>,
     pub exclusivity: Exclusivity,
     pub barrier: bool,
+    pub records_local_writes: bool,
 }
 enum BatchRole {
     Read,
@@ -124,6 +125,7 @@ impl ToolCallEffects {
                 exclusivity
             },
             barrier,
+            records_local_writes: false,
         }
     }
     pub fn read_only() -> Self {
@@ -154,6 +156,21 @@ impl ToolCallEffects {
         let (Some(earlier), Some(later)) = (earlier, later) else {
             return true;
         };
+        // When a process names no targets, a before/after diff alone cannot
+        // distinguish its writes from a direct edit that returned unchanged.
+        let ambiguous = |process: &Self, other: &Self| {
+            process.effect_class == EffectClass::ProcessExec
+                && process.read_set.is_empty()
+                && process.write_set.is_empty()
+                && !other.records_local_writes
+                && other
+                    .write_set
+                    .iter()
+                    .any(|key| matches!(key, ResourceKey::Path(_)))
+        };
+        if ambiguous(earlier, later) || ambiguous(later, earlier) {
+            return true;
+        }
         match (earlier.batch_role(), later.batch_role()) {
             (Serial, _) | (_, Serial) => true,
             (Read, Read) => false,
@@ -302,9 +319,18 @@ mod tests {
     fn batch_dependencies_follow_declared_targets() {
         let wd = Path::new(".");
         let read = ToolCallEffects::read_only().with_path(wd, Some("a"), true, false);
-        let write = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+        let mut write = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
             .with_path(wd, Some("a"), true, true);
         let exec = bash_effects(&json!({"command": "echo hi > a"}), wd);
+        assert!(ToolCallEffects::waits_for_earlier(
+            Some(&write),
+            Some(&exec)
+        ));
+        assert!(ToolCallEffects::waits_for_earlier(
+            Some(&exec),
+            Some(&write)
+        ));
+        write.records_local_writes = true;
         for (earlier, expected) in [
             (&read, [false, true, false]),
             (&write, [true, true, false]),

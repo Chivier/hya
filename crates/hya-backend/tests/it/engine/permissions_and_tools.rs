@@ -19,6 +19,7 @@ use hya_backend::bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
     ResourceView, SourceFile,
 };
+use hya_backend::code_mode::{self, CodeModeConfig, CodeModeTool};
 use hya_backend::engine::hooks::NativePermissionApproveInput;
 use hya_backend::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
@@ -981,6 +982,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
+                    "harness:tool/code-mode__run".into(),
                     "harness:tool/bash".into(),
                     "harness:tool/edit".into(),
                     "harness:tool/probe".into(),
@@ -1021,7 +1023,12 @@ fn nested_catalog() -> Arc<AgentCatalog> {
 }
 
 fn nested_tools() -> ToolRegistry {
+    nested_tools_with_code_mode(CodeModeConfig::default())
+}
+
+fn nested_tools_with_code_mode(config: CodeModeConfig) -> ToolRegistry {
     let tools = support::stand_in_registry();
+    code_mode::register(&tools, Arc::new(CodeModeTool::new(config))).unwrap();
     tools.register(Arc::new(Nester)).unwrap();
     tools.register(Arc::new(Probe)).unwrap();
     tools.register(Arc::new(Stater)).unwrap();
@@ -1193,24 +1200,105 @@ async fn nested_workspace_state_is_sessions_file_revision() {
     }
 }
 
-/// Prefixes a header to every file a `write` call wrote, as a formatter hook
-/// would rewrite it.
-const FORMATTED_HEADER: &str = "// formatted\n";
-
 #[tokio::test]
 async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
-    check_rejected_edit(None, false).await;
-    check_rejected_edit(Some(|| ToolError::Input("invalid edit".into())), false).await;
-    check_rejected_edit(Some(|| ToolError::Other("edit unavailable".into())), false).await;
-    check_rejected_edit(None, true).await;
+    check_parallel_edit(None, false).await;
+    check_parallel_edit(Some(|| Err(ToolError::Input("invalid edit".into()))), false).await;
+    check_parallel_edit(
+        Some(|| Err(ToolError::Other("edit unavailable".into()))),
+        false,
+    )
+    .await;
+    check_parallel_edit(None, true).await;
 }
 
-async fn check_rejected_edit(custom: Option<fn() -> ToolError>, nested: bool) {
-    struct Reject {
-        error: fn() -> ToolError,
+#[tokio::test]
+async fn successful_noop_edit_does_not_claim_parallel_shell_write() {
+    check_parallel_edit(Some(|| Ok(json!({"output":"already current"}))), false).await;
+}
+
+#[tokio::test]
+async fn code_mode_preserves_partial_edit_without_a_shell() {
+    struct PartialEdit;
+    impl Tool for PartialEdit {
+        fn name(&self) -> &str {
+            "edit"
+        }
+        fn schema(&self) -> ToolSchema {
+            YieldingEdit.schema()
+        }
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let file = ctx.workdir.join(input["path"].as_str().unwrap());
+                let _reserved = hya_backend::tool::tool_host::CONTEXT
+                    .with(|m| (m.reserve)(&file))
+                    .unwrap();
+                std::fs::write(file, "partial")?;
+                Err(ToolError::Other("could not finish".into()))
+            })
+        }
+    }
+    let dir = support::TestDir::new("code-mode-partial");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "original").unwrap();
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "code-mode__run".into(),
+                input: json!({"script":"await tools.edit({path:'a.txt'})"}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]);
+    let tools = nested_tools_with_code_mode(CodeModeConfig {
+        config_dir: dir.path().into(),
+        ..Default::default()
+    });
+    let mut edit = tools.resolve("edit").unwrap();
+    edit.tool = Arc::new(PartialEdit);
+    tools.remove("edit");
+    tools.register_resolved(edit, &[], None).unwrap();
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "run".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(
+            session,
+            &support::agent_spec("nesting-agent", "fake", dir.path()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial");
+    engine
+        .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, nested: bool) {
+    struct HostEdit {
+        outcome: fn() -> Result<Value, ToolError>,
         writer: Arc<dyn Tool>,
     }
-    impl Tool for Reject {
+    impl Tool for HostEdit {
+        fn records_local_writes(&self) -> bool {
+            true
+        }
         fn name(&self) -> &str {
             "edit"
         }
@@ -1227,13 +1315,13 @@ async fn check_rejected_edit(custom: Option<fn() -> ToolError>, nested: bool) {
                 let _reserved = hya_backend::tool::tool_host::CONTEXT
                     .with(|m| (m.reserve)(&path))
                     .unwrap();
-                // The first effect writes a secondary file before the next one fails.
+                // Only the secondary target changes, regardless of the result.
                 let extend = hya_backend::tool::tool_host::CONTEXT.with(|m| m.extend.clone());
                 extend(vec!["secondary.txt".to_owned()], true).await?;
                 self.writer
                     .execute(ctx, json!({"path":"secondary.txt","content":"partial"}))
                     .await?;
-                Err((self.error)())
+                (self.outcome)()
             })
         }
     }
@@ -1252,7 +1340,6 @@ async fn check_rejected_edit(custom: Option<fn() -> ToolError>, nested: bool) {
         {
             Box::pin(async move {
                 if input.tool == "edit" {
-                    assert!(!matches!(input.result, NativeToolResult::Ok { .. }));
                     std::fs::write(self.0.join("rejected"), "").unwrap();
                     tokio::time::timeout(Duration::from_secs(8), async {
                         while !self.0.join("done").exists() {
@@ -1295,10 +1382,10 @@ async fn check_rejected_edit(custom: Option<fn() -> ToolError>, nested: bool) {
     let provider =
         FakeProvider::scripted_turns(vec![steps, vec![FakeStep::Finish(FinishReason::Stop)]]);
     let tools = nested_tools();
-    if let Some(error) = custom {
+    if let Some(outcome) = custom {
         let mut edit = tools.resolve("edit").unwrap();
-        edit.tool = Arc::new(Reject {
-            error,
+        edit.tool = Arc::new(HostEdit {
+            outcome,
             writer: tools.resolve("write").unwrap().tool,
         });
         tools.remove("edit");
@@ -1347,6 +1434,8 @@ async fn check_rejected_edit(custom: Option<fn() -> ToolError>, nested: bool) {
         undo.files
     );
 }
+
+const FORMATTED_HEADER: &str = "// formatted\n";
 
 struct FormatAfterWrite {
     workdir: std::path::PathBuf,

@@ -2043,7 +2043,6 @@ impl SessionEngine {
                 None => 0,
             };
             let tc = Arc::new(TurnContext {
-                processes: Default::default(),
                 engine: self.clone(),
                 session,
                 message,

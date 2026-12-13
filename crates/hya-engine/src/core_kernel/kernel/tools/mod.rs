@@ -61,6 +61,10 @@ enum StdTool {
 }
 
 impl Tool for StdTool {
+    fn records_local_writes(&self) -> bool {
+        matches!(self, Self::Write | Self::Edit)
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::Read => "read",

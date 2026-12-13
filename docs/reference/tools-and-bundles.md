@@ -29,7 +29,9 @@ metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` o
 `.hya/tool-output` directory disables `artifact://` handles. Large tool results
 still show a shortened excerpt, with no full-output handle.
 
-Within one assistant message, shell commands can overlap each other and file tools.
+Within one assistant message, shell commands can overlap each other, reads, and
+built-in `edit` and `write` calls. Hya runs tools that declare direct local file
+writes separately from shell commands so that undo can identify their changes.
 Hya orders conflicting declared targets, including reads after writes to the same file.
 It does not infer paths from shell command text. Submit dependent commands in separate
 steps, for example finishing an edit before building the edited file. Exclusive calls,
