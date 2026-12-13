@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -22,8 +22,13 @@ pub type Extend = dyn Fn(
     + Sync;
 type BatchEntry = (Box<dyn Any + Send>, fn(Box<dyn Any + Send>));
 
-/// Files actually opened for mutation by this call, independent of its reservations.
-pub type WrittenFiles = Arc<Mutex<BTreeSet<PathBuf>>>;
+/// Evidence from the tool body, independent of file reservations.
+pub enum FileWrite {
+    Opened,
+    Overwritten(String),
+    NormalizedDuringJob,
+}
+pub type WrittenFiles = BTreeMap<PathBuf, FileWrite>;
 
 pub struct Metadata {
     pub raw_input: Option<Arc<str>>,
@@ -33,7 +38,7 @@ pub struct Metadata {
     pub stager: Option<Arc<Stage>>,
     pub reserve: Arc<Reserve>,
     pub extend: Arc<Extend>,
-    pub written: WrittenFiles,
+    pub written: Arc<Mutex<WrittenFiles>>,
     pub bundle_slot: Mutex<Option<OwnedSemaphorePermit>>,
     pub tasks: TaskTracker,
 }

@@ -41,6 +41,16 @@ impl PathResource {
         self.inode.is_some()
     }
 }
+/// What a recorded file open tells the scheduler and the undo capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteTracking {
+    Untracked,
+    /// Track actual writes, including overwrites that may reproduce the original bytes.
+    Opened,
+    /// Each recorded path represents a change even alongside an unscoped process.
+    Changed,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCallEffects {
     pub effect_class: EffectClass,
@@ -48,7 +58,7 @@ pub struct ToolCallEffects {
     pub write_set: BTreeSet<ResourceKey>,
     pub exclusivity: Exclusivity,
     pub barrier: bool,
-    pub identifies_local_changes: bool,
+    pub write_tracking: WriteTracking,
 }
 enum BatchRole {
     Read,
@@ -129,7 +139,7 @@ impl ToolCallEffects {
                 exclusivity
             },
             barrier,
-            identifies_local_changes: false,
+            write_tracking: WriteTracking::Untracked,
         }
     }
     pub fn read_only() -> Self {
@@ -166,7 +176,7 @@ impl ToolCallEffects {
             process.effect_class == EffectClass::ProcessExec
                 && process.read_set.is_empty()
                 && process.write_set.is_empty()
-                && !other.identifies_local_changes
+                && other.write_tracking != WriteTracking::Changed
                 && other
                     .write_set
                     .iter()
@@ -334,7 +344,7 @@ mod tests {
             Some(&exec),
             Some(&write)
         ));
-        write.identifies_local_changes = true;
+        write.write_tracking = WriteTracking::Changed;
         for (earlier, expected) in [
             (&read, [false, true, false]),
             (&write, [true, true, false]),

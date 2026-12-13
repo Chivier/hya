@@ -42,7 +42,8 @@ use crate::engine::hooks::{
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 use crate::tool::effects::{
-    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey, ToolCallEffects,
+    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey,
+    ToolCallEffects, WriteTracking,
 };
 use crate::tool::permission_batch::{
     ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
@@ -2076,7 +2077,7 @@ fn call_effects(
             if r.permission == crate::tool::ToolPermission::Task {
                 (eff.barrier, eff.exclusivity) = (true, Exclusivity::Exclusive);
             }
-            eff.identifies_local_changes = r.tool.identifies_local_changes(&eff);
+            eff.write_tracking = r.tool.write_tracking(&eff);
             eff
         }
     };
@@ -2085,8 +2086,11 @@ fn call_effects(
     }
     // A normalizer can restore the original bytes before a concurrent process
     // writes. Reading the file afterward cannot identify which call changed it.
-    if r.tool.name() == "edit" && !b.post_write().is_empty() {
-        ef.identifies_local_changes = false;
+    if ef.write_tracking == WriteTracking::Changed
+        && r.tool.name() == "edit"
+        && !b.post_write().is_empty()
+    {
+        ef.write_tracking = WriteTracking::Opened;
     }
     ef
 }
@@ -2096,7 +2100,7 @@ pub(crate) struct ExecutionContext {
     raw_input: Option<Arc<str>>,
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
-    written: th::WrittenFiles,
+    written: Arc<std::sync::Mutex<th::WrittenFiles>>,
 }
 
 impl ExecutionContext {
@@ -2106,8 +2110,8 @@ impl ExecutionContext {
         effects: Option<&ToolCallEffects>,
     ) {
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
-        if effects.is_some_and(|ef| ef.identifies_local_changes) {
-            cap.retain_writes(&lock(&self.written));
+        if effects.is_some_and(|ef| ef.write_tracking != WriteTracking::Untracked) {
+            cap.retain_writes(std::mem::take(&mut *lock(&self.written)));
         }
     }
 }

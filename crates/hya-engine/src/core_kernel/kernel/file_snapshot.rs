@@ -27,6 +27,7 @@ enum Prior {
     Absent,
     NotFile,
     Content(Vec<u8>),
+    NormalizedDuringJob(Vec<u8>),
     Omitted(u64, Option<SystemTime>, &'static str),
 }
 #[derive(Clone, Debug, Default)]
@@ -57,6 +58,30 @@ fn local_target(wd: &Path, raw: &str, keys: Option<&BTreeSet<ResourceKey>>) -> O
 }
 
 impl FileCapture {
+    pub(crate) fn retain_writes(&mut self, written: crate::tool::tool_host::WrittenFiles) {
+        use crate::tool::tool_host::FileWrite;
+        self.writes.retain(|target, (names, prior)| {
+            let record = std::iter::once(target)
+                .chain(names.iter())
+                .find_map(|name| written.get(name));
+            let Some(record) = record else { return false };
+            if let Prior::Content(bytes) = prior {
+                match record {
+                    FileWrite::Opened => {}
+                    FileWrite::Overwritten(content) => {
+                        return content.as_bytes() != bytes.as_slice();
+                    }
+                    // A normalizer reports that it wrote, but not which bytes it left
+                    // behind. Keep the preimage only for comparison if a job overlapped.
+                    FileWrite::NormalizedDuringJob => {
+                        *prior = Prior::NormalizedDuringJob(std::mem::take(bytes));
+                    }
+                }
+            }
+            true
+        });
+    }
+
     pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
         Self::before_with_effects(tool, input, wd, None).await
     }
@@ -137,10 +162,6 @@ impl FileCapture {
                 .or_insert_with(|| (BTreeSet::new(), prior));
             existing.extend(names);
         }
-    }
-    pub(crate) fn retain_writes(&mut self, written: &BTreeSet<PathBuf>) {
-        self.writes
-            .retain(|target, (names, _)| written.contains(target) || !names.is_disjoint(written));
     }
 
     pub async fn finish(
@@ -407,8 +428,8 @@ async fn changed_since(p: &Path, prior: &Prior) -> bool {
         (Prior::Absent, None) => false,
         (Prior::Absent, Some(m)) => m.is_file(),
         (Prior::NotFile, m) => m.is_some_and(|m| m.is_file()),
-        (Prior::Content(_) | Prior::Omitted(..), None) => true,
-        (Prior::Content(b), Some(m)) => {
+        (Prior::Content(_) | Prior::NormalizedDuringJob(_) | Prior::Omitted(..), None) => true,
+        (Prior::Content(b) | Prior::NormalizedDuringJob(b), Some(m)) => {
             !m.is_file()
                 || m.len() != b.len() as u64
                 || tokio::fs::read(p).await.map_or(true, |c| c != *b)
@@ -465,6 +486,12 @@ impl BatchBlobBudget {
         let bytes = match prior {
             Prior::Absent | Prior::NotFile => return Ok(FileState::Absent),
             Prior::Content(b) => b,
+            Prior::NormalizedDuringJob(b) => {
+                return omitted(
+                    b.len() as u64,
+                    "normalized while a background job was running",
+                );
+            }
             Prior::Omitted(size, _, r) => return omitted(size, r),
         };
         let size = bytes.len() as u64;
