@@ -74,9 +74,10 @@ const ALIAS_HASH_LEN: usize = 10;
 /// Model-facing name of MCP tool `tool` on `server`: `mcp__{server}__{tool}`.
 ///
 /// When that exceeds [`MAX_TOOL_NAME_LEN`], the tool part is shortened to
-/// `{head}_{hash}`, where `hash` is a SHA-256 prefix of the full server/tool
-/// identity. The alias keeps the `mcp__{server}__` prefix, is stable across
-/// restarts, and differs for long names that share a prefix. Returns `None`
+/// `{head}_{hash}` (using `-` after a trailing `_`). The hash is a SHA-256
+/// prefix of the full server/tool identity. The alias keeps the
+/// `mcp__{server}__` prefix, is stable across restarts, and differs for
+/// long names that share a prefix. Returns `None`
 /// for invalid tokens or a server name too long to leave room for an alias.
 #[must_use]
 pub fn namespaced_tool_name(server: &str, tool: &str) -> Option<String> {
@@ -105,7 +106,10 @@ pub fn namespaced_tool_name(server: &str, tool: &str) -> Option<String> {
         .map(|n| char::from_digit(u32::from(n), 16).unwrap_or('0'))
         .collect();
     // `tool` is ASCII (checked by `valid_token`), so any byte index is a char boundary.
-    Some(format!("{}{}_{hash}", &full[..prefix_len], &tool[..head]))
+    let head = &tool[..head];
+    // The registry reserves `__` for namespace boundaries.
+    let separator = if head.ends_with('_') { '-' } else { '_' };
+    Some(format!("{}{head}{separator}{hash}", &full[..prefix_len]))
 }
 
 impl Tool for McpTool {
@@ -354,6 +358,10 @@ mod tests {
             assert_eq!(alias, name(n), "alias must be stable");
         }
         assert_ne!(name(54), name(55));
+        let boundary = format!("{}_list_entries", "x".repeat(41));
+        let alias = namespaced_tool_name("demo", &boundary).unwrap();
+        assert_eq!(alias.len(), MAX_TOOL_NAME_LEN);
+        assert_eq!(alias.split("__").count(), 3, "{alias}");
         // Long names sharing their whole visible head still get distinct aliases.
         let shared = "y".repeat(80);
         let a = namespaced_tool_name("demo", &format!("{shared}_alpha")).unwrap();
