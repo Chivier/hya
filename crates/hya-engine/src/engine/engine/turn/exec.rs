@@ -2070,7 +2070,6 @@ pub(crate) struct ExecutionContext {
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
     write_preflight: Arc<AtomicBool>,
-    reserved_write: Arc<AtomicBool>,
 }
 
 impl ExecutionContext {
@@ -2079,12 +2078,13 @@ impl ExecutionContext {
         cap: &mut FileCapture,
         result: &Result<Value, ToolError>,
     ) {
-        // Invalid arguments reject the primary edit. Keep any writes the tool
-        // explicitly reserved, including secondary targets captured below.
-        if self.write_preflight.load(Ordering::Relaxed)
-            || (matches!(result, Err(ToolError::Input(_)))
-                && !self.reserved_write.load(Ordering::Relaxed))
-        {
+        // A reservation precedes validation. Invalid input rejects the call
+        // before it writes, even if it already reserved secondary targets.
+        if matches!(result, Err(ToolError::Input(_))) {
+            *cap = FileCapture::default();
+            return;
+        }
+        if self.write_preflight.load(Ordering::Relaxed) {
             *cap = FileCapture::default();
         }
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
@@ -2159,7 +2159,6 @@ pub(crate) async fn execute_body(
             })
         })
     };
-    let reserved = exec.reserved_write.clone();
     let meta = th::Metadata {
         raw_input: exec.raw_input.clone(),
         notices: exec.notices.clone(),
@@ -2175,10 +2174,7 @@ pub(crate) async fn execute_body(
                 .as_ref()?
                 .iter()
                 .any(|key| key.covers_file(&target))
-                .then(|| {
-                    reserved.store(true, Ordering::Relaxed);
-                    Arc::new(()) as Arc<dyn Send + Sync>
-                })
+                .then(|| Arc::new(()) as Arc<dyn Send + Sync>)
         }),
     };
     let body = WRITE_PREFLIGHT.scope(exec.write_preflight.clone(), body);

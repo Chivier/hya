@@ -1204,10 +1204,16 @@ async fn check_rejected_edit(custom: bool) {
         }
         fn execute<'a>(
             &'a self,
-            _: &'a ToolCtx,
-            _: Value,
+            ctx: &'a ToolCtx,
+            input: Value,
         ) -> BoxFuture<'a, Result<Value, ToolError>> {
-            Box::pin(async { Err(ToolError::Input("invalid edit".into())) })
+            Box::pin(async move {
+                let path = ctx.workdir.join(input["path"].as_str().unwrap());
+                let _reserved = hya_backend::tool::tool_host::CONTEXT
+                    .with(|m| (m.reserve)(&path))
+                    .unwrap();
+                Err(ToolError::Input("invalid edit".into()))
+            })
         }
     }
     struct WaitForShell(std::path::PathBuf);
