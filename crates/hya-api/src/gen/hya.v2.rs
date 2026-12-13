@@ -845,6 +845,12 @@ pub struct ProviderSummary {
     #[prost(uint32, tag = "9")]
     #[serde(rename = "modelCount", skip_serializing_if = "crate::protojson::is_default")]
     pub model_count: u32,
+    /// Config `proxy`: the `<http://`> or `<https://`> proxy this provider's
+    /// requests go through; empty when unset (the `HTTPS_PROXY` environment
+    /// applies). Credentials in the URL are replaced by `***`.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "proxy", skip_serializing_if = "String::is_empty")]
+    pub proxy: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -937,7 +943,7 @@ pub struct UpsertProviderRequest {
     pub provider_id: ::prost::alloc::string::String,
     /// Protocol kind: one of `ListProvidersResponse.protocols` or one of its
     /// aliases (`openai-compatible` and `openai-completion` for `openai`);
-    /// another value is rejected with `PROVIDER_INVALID_REQUEST`.
+    /// another value is rejected with `invalid_argument`.
     #[prost(string, tag = "3")]
     #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
     pub kind: ::prost::alloc::string::String,
@@ -951,6 +957,14 @@ pub struct UpsertProviderRequest {
     #[prost(string, optional, tag = "5")]
     #[serde(rename = "apiKey", skip_serializing_if = "Option::is_none")]
     pub api_key: ::core::option::Option<::prost::alloc::string::String>,
+    /// `<http://`> or `<https://`> proxy to send this provider's requests through
+    /// (for example `<http://127.0.0.1:7890`>), overriding `HTTPS_PROXY`. Absent
+    /// keeps the current setting; empty removes it; a value is written to the
+    /// provider's `models.toml` entry. Another scheme is rejected with
+    /// `invalid_argument`.
+    #[prost(string, optional, tag = "6")]
+    #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
+    pub proxy: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1713,6 +1727,27 @@ pub struct ListTuiExtensionsResponse {
     )]
     pub generation: u64,
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveProviderRequest {
+    /// Provider to remove.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "providerId", skip_serializing_if = "String::is_empty")]
+    pub provider_id: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveProviderResponse {
+    /// Whether `models.toml` had an entry for the provider.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "removed", skip_serializing_if = "crate::protojson::is_default")]
+    pub removed: bool,
+    /// `config.toml` keys that still name a model of the provider (such as
+    /// `default_model`); they fail until changed.
+    #[prost(string, repeated, tag = "2")]
+    #[serde(rename = "references", skip_serializing_if = "Vec::is_empty")]
+    pub references: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// Authentication state of a provider route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -2010,6 +2045,36 @@ pub mod catalog_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Catalog", "RefreshProvider"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Remove a provider from `models.toml` together with its saved
+        /// credentials and cached models (what `hya provider remove` does), and
+        /// apply it live. An environment key alone does not restore a removed
+        /// provider entry. Automatic discovery of local providers still applies.
+        ///
+        /// hya.http: DELETE /v2/providers/{provider_id}
+        pub async fn remove_provider(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoveProviderRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RemoveProviderResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/RemoveProvider",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "RemoveProvider"));
             self.inner.unary(req, path, codec).await
         }
         /// Refresh the installed-bundle catalog and the directory's Project
@@ -2467,6 +2532,479 @@ pub struct RemoveProviderAuthResponse {
     #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
     pub provider: ::core::option::Option<ProviderInfo>,
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListProviderTypesRequest {}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListProviderTypesResponse {
+    /// Presets first, then custom protocols, then sign-in flows.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "types", skip_serializing_if = "Vec::is_empty")]
+    pub types: ::prost::alloc::vec::Vec<ProviderType>,
+}
+/// One kind of provider a person can add.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderType {
+    /// Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a
+    /// custom endpoint, `bundle:<kind>` for a provider a bundle runs itself
+    /// (a process provider, such as one that drives a local CLI), or
+    /// `sign-in:<oauth_type>` for a sign-in flow.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    /// Short name for a picker.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "label", skip_serializing_if = "String::is_empty")]
+    pub label: ::prost::alloc::string::String,
+    /// One line on what the type is for.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "description", skip_serializing_if = "String::is_empty")]
+    pub description: ::prost::alloc::string::String,
+    /// How it authenticates.
+    #[prost(enumeration = "ProviderTypeAuth", tag = "4")]
+    #[serde(
+        rename = "auth",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ProviderTypeAuth>::ser"
+    )]
+    pub auth: i32,
+    /// Protocol `kind` the provider entry uses.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
+    pub kind: ::prost::alloc::string::String,
+    /// Provider id to suggest for a new provider; the person may change it.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "suggestedProviderId", skip_serializing_if = "String::is_empty")]
+    pub suggested_provider_id: ::prost::alloc::string::String,
+    /// For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "oauthType", skip_serializing_if = "String::is_empty")]
+    pub oauth_type: ::prost::alloc::string::String,
+    /// For a sign-in flow: whether it can finish through hya's loopback
+    /// listener, which needs a browser on the server's machine.
+    #[prost(bool, tag = "8")]
+    #[serde(
+        rename = "supportsLoopback",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub supports_loopback: bool,
+    /// The form to show, in order. Keys a client passes on: `provider_id`,
+    /// `base_url`, `api_key` and `proxy` to `UpsertProvider`, and
+    /// `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`.
+    #[prost(message, repeated, tag = "9")]
+    #[serde(rename = "fields", skip_serializing_if = "Vec::is_empty")]
+    pub fields: ::prost::alloc::vec::Vec<FormField>,
+    /// Bundle that registered the protocol or sign-in flow, such as
+    /// `anyin233/agy`; empty for hya's built-in protocol and presets. A type
+    /// appears when its bundle is enabled and leaves when it is removed.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "bundleId", skip_serializing_if = "String::is_empty")]
+    pub bundle_id: ::prost::alloc::string::String,
+    /// Only offer this flow to clients with a browser on the server's machine.
+    #[prost(bool, tag = "11")]
+    #[serde(
+        rename = "requiresLoopback",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub requires_loopback: bool,
+}
+/// One field of a form a server or bundle asks a client to show.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FormField {
+    /// Key the value is returned under.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "key", skip_serializing_if = "String::is_empty")]
+    pub key: ::prost::alloc::string::String,
+    /// Label shown beside the field.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "label", skip_serializing_if = "String::is_empty")]
+    pub label: ::prost::alloc::string::String,
+    /// One line of help under the label.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "help", skip_serializing_if = "String::is_empty")]
+    pub help: ::prost::alloc::string::String,
+    /// What the field holds.
+    #[prost(enumeration = "FormFieldKind", tag = "4")]
+    #[serde(
+        rename = "kind",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FormFieldKind>::ser"
+    )]
+    pub kind: i32,
+    /// Whether a value is needed to go on.
+    #[prost(bool, tag = "5")]
+    #[serde(rename = "required", skip_serializing_if = "crate::protojson::is_default")]
+    pub required: bool,
+    /// Value to start with; empty for none.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "defaultValue", skip_serializing_if = "String::is_empty")]
+    pub default_value: ::prost::alloc::string::String,
+    /// Hint shown while the field is empty.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "placeholder", skip_serializing_if = "String::is_empty")]
+    pub placeholder: ::prost::alloc::string::String,
+    /// For `FORM_FIELD_KIND_CHOICE`: the allowed values.
+    #[prost(string, repeated, tag = "8")]
+    #[serde(rename = "choices", skip_serializing_if = "Vec::is_empty")]
+    pub choices: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StartProviderLoginRequest {
+    /// Provider id the account is saved under; created in `models.toml` when
+    /// missing.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "providerId", skip_serializing_if = "String::is_empty")]
+    pub provider_id: ::prost::alloc::string::String,
+    /// Sign-in flow, a `ProviderType.oauth_type`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "oauthType", skip_serializing_if = "String::is_empty")]
+    pub oauth_type: ::prost::alloc::string::String,
+    /// The client runs on the server's machine, so a browser it opens can
+    /// reach the server's loopback listener. When false, a flow that offers a
+    /// pasted code uses it instead. A flow with requires_loopback is rejected.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "local", skip_serializing_if = "crate::protojson::is_default")]
+    pub local: bool,
+    /// Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits).
+    #[prost(string, tag = "4")]
+    #[serde(rename = "label", skip_serializing_if = "String::is_empty")]
+    pub label: ::prost::alloc::string::String,
+    /// Add another account instead of replacing the active one.
+    #[prost(bool, tag = "5")]
+    #[serde(rename = "newAccount", skip_serializing_if = "crate::protojson::is_default")]
+    pub new_account: bool,
+    /// Sign in again to this existing account id.
+    #[prost(uint32, optional, tag = "6")]
+    #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+    pub account: ::core::option::Option<u32>,
+    /// Endpoint override for this account; empty keeps the flow's.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "baseUrl", skip_serializing_if = "String::is_empty")]
+    pub base_url: ::prost::alloc::string::String,
+    /// `<http://`> or `<https://`> proxy for this provider. The sign-in's own HTTP
+    /// goes through it, and it is written to the provider's `models.toml`
+    /// entry. Absent or empty keeps the entry's current `proxy`, if any.
+    #[prost(string, optional, tag = "8")]
+    #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
+    pub proxy: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// One step that needs the person.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderLoginStep {
+    /// Page to open; empty when the step only asks for `fields`.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+    /// Code to type on that page (device-code flows).
+    #[prost(string, tag = "2")]
+    #[serde(rename = "verificationCode", skip_serializing_if = "String::is_empty")]
+    pub verification_code: ::prost::alloc::string::String,
+    /// How the flow waits.
+    #[prost(enumeration = "ProviderLoginWait", tag = "3")]
+    #[serde(
+        rename = "wait",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ProviderLoginWait>::ser"
+    )]
+    pub wait: i32,
+    /// Instructions from the flow.
+    #[prost(string, tag = "4")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
+    /// Whether the flow expects the page opened in a browser right away. The
+    /// server never opens one; the client does.
+    #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "openBrowser",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub open_browser: bool,
+    /// For `PROVIDER_LOGIN_WAIT_ANSWER`: the form to answer.
+    #[prost(message, repeated, tag = "6")]
+    #[serde(rename = "fields", skip_serializing_if = "Vec::is_empty")]
+    pub fields: ::prost::alloc::vec::Vec<FormField>,
+}
+/// What a finished sign-in saved.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderLoginResult {
+    /// Account id under the provider.
+    #[prost(uint32, tag = "1")]
+    #[serde(rename = "account", skip_serializing_if = "crate::protojson::is_default")]
+    pub account: u32,
+    /// Endpoint the account uses.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "endpoint", skip_serializing_if = "String::is_empty")]
+    pub endpoint: ::prost::alloc::string::String,
+    /// Models the provider listed right after sign-in; empty when the list
+    /// could not be fetched yet.
+    #[prost(string, repeated, tag = "3")]
+    #[serde(rename = "models", skip_serializing_if = "Vec::is_empty")]
+    pub models: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The provider after the live rebuild; unset when it could not be read.
+    #[prost(message, optional, tag = "4")]
+    #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
+    pub provider: ::core::option::Option<ProviderInfo>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderLogin {
+    /// Id for the other login calls.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+    /// Provider the account is saved under.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "providerId", skip_serializing_if = "String::is_empty")]
+    pub provider_id: ::prost::alloc::string::String,
+    /// Flow in use.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "oauthType", skip_serializing_if = "String::is_empty")]
+    pub oauth_type: ::prost::alloc::string::String,
+    /// Where the sign-in is.
+    #[prost(enumeration = "ProviderLoginState", tag = "4")]
+    #[serde(
+        rename = "state",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ProviderLoginState>::ser"
+    )]
+    pub state: i32,
+    /// Set while `state` is `PROVIDER_LOGIN_STATE_WAITING`.
+    #[prost(message, optional, tag = "5")]
+    #[serde(rename = "step", skip_serializing_if = "Option::is_none")]
+    pub step: ::core::option::Option<ProviderLoginStep>,
+    /// Set when `state` is `PROVIDER_LOGIN_STATE_FAILED`.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
+    pub error: ::prost::alloc::string::String,
+    /// Set when `state` is `PROVIDER_LOGIN_STATE_SUCCEEDED`.
+    #[prost(message, optional, tag = "7")]
+    #[serde(rename = "result", skip_serializing_if = "Option::is_none")]
+    pub result: ::core::option::Option<ProviderLoginResult>,
+    /// Grows with every change; pass it to `GetProviderLogin.after`.
+    #[prost(uint64, tag = "8")]
+    #[serde(
+        rename = "revision",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub revision: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetProviderLoginRequest {
+    /// Sign-in id.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+    /// Wait for a revision newer than this one.
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "after",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub after: u64,
+    /// Longest wait in milliseconds; 0 answers at once. Capped at 30000.
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "waitMs",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub wait_ms: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerProviderLoginRequest {
+    /// Sign-in id.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+    /// Values of the current step's fields, by key.
+    #[prost(map = "string, string", tag = "2")]
+    #[serde(
+        rename = "values",
+        skip_serializing_if = "::std::collections::HashMap::is_empty"
+    )]
+    pub values: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelProviderLoginRequest {
+    /// Sign-in id.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+}
+/// How a provider of a type proves who is calling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProviderTypeAuth {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// An API key, saved with `SetProviderAuth` or `UpsertProvider`.
+    ApiKey = 1,
+    /// No credential (a local server such as Ollama).
+    None = 2,
+    /// An interactive sign-in started with `StartProviderLogin`.
+    SignIn = 3,
+}
+impl ProviderTypeAuth {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROVIDER_TYPE_AUTH_UNSPECIFIED",
+            Self::ApiKey => "PROVIDER_TYPE_AUTH_API_KEY",
+            Self::None => "PROVIDER_TYPE_AUTH_NONE",
+            Self::SignIn => "PROVIDER_TYPE_AUTH_SIGN_IN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROVIDER_TYPE_AUTH_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROVIDER_TYPE_AUTH_API_KEY" => Some(Self::ApiKey),
+            "PROVIDER_TYPE_AUTH_NONE" => Some(Self::None),
+            "PROVIDER_TYPE_AUTH_SIGN_IN" => Some(Self::SignIn),
+            _ => None,
+        }
+    }
+}
+/// What a form field holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FormFieldKind {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// One line of text.
+    Text = 1,
+    /// A secret: shown masked and never echoed back by the server.
+    Secret = 2,
+    /// An `<http://`> or `<https://`> URL.
+    Url = 3,
+    /// One of `choices`.
+    Choice = 4,
+}
+impl FormFieldKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FORM_FIELD_KIND_UNSPECIFIED",
+            Self::Text => "FORM_FIELD_KIND_TEXT",
+            Self::Secret => "FORM_FIELD_KIND_SECRET",
+            Self::Url => "FORM_FIELD_KIND_URL",
+            Self::Choice => "FORM_FIELD_KIND_CHOICE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FORM_FIELD_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "FORM_FIELD_KIND_TEXT" => Some(Self::Text),
+            "FORM_FIELD_KIND_SECRET" => Some(Self::Secret),
+            "FORM_FIELD_KIND_URL" => Some(Self::Url),
+            "FORM_FIELD_KIND_CHOICE" => Some(Self::Choice),
+            _ => None,
+        }
+    }
+}
+/// Where a sign-in is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProviderLoginState {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// The flow is working; nothing is asked of the person.
+    Working = 1,
+    /// `step` says what the person must do.
+    Waiting = 2,
+    /// Signed in; `result` is set.
+    Succeeded = 3,
+    /// Stopped with `error`; nothing was saved.
+    Failed = 4,
+    /// Cancelled; nothing was saved.
+    Cancelled = 5,
+}
+impl ProviderLoginState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROVIDER_LOGIN_STATE_UNSPECIFIED",
+            Self::Working => "PROVIDER_LOGIN_STATE_WORKING",
+            Self::Waiting => "PROVIDER_LOGIN_STATE_WAITING",
+            Self::Succeeded => "PROVIDER_LOGIN_STATE_SUCCEEDED",
+            Self::Failed => "PROVIDER_LOGIN_STATE_FAILED",
+            Self::Cancelled => "PROVIDER_LOGIN_STATE_CANCELLED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROVIDER_LOGIN_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROVIDER_LOGIN_STATE_WORKING" => Some(Self::Working),
+            "PROVIDER_LOGIN_STATE_WAITING" => Some(Self::Waiting),
+            "PROVIDER_LOGIN_STATE_SUCCEEDED" => Some(Self::Succeeded),
+            "PROVIDER_LOGIN_STATE_FAILED" => Some(Self::Failed),
+            "PROVIDER_LOGIN_STATE_CANCELLED" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+/// How the flow waits once the person has the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProviderLoginWait {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// The browser returns to hya's loopback listener by itself.
+    Callback = 1,
+    /// hya polls the provider until the person approves (device code).
+    Poll = 2,
+    /// The person answers `fields` with `AnswerProviderLogin`.
+    Answer = 3,
+}
+impl ProviderLoginWait {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROVIDER_LOGIN_WAIT_UNSPECIFIED",
+            Self::Callback => "PROVIDER_LOGIN_WAIT_CALLBACK",
+            Self::Poll => "PROVIDER_LOGIN_WAIT_POLL",
+            Self::Answer => "PROVIDER_LOGIN_WAIT_ANSWER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROVIDER_LOGIN_WAIT_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROVIDER_LOGIN_WAIT_CALLBACK" => Some(Self::Callback),
+            "PROVIDER_LOGIN_WAIT_POLL" => Some(Self::Poll),
+            "PROVIDER_LOGIN_WAIT_ANSWER" => Some(Self::Answer),
+            _ => None,
+        }
+    }
+}
 /// Generated client implementations.
 #[cfg(feature = "client")]
 pub mod auth_client {
@@ -2644,6 +3182,138 @@ pub mod auth_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Auth", "RemoveProviderAuth"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Kinds of provider a person can add: hya's presets, a custom endpoint
+        /// for each registered protocol, and each sign-in flow the enabled bundles
+        /// register. Each type carries the form a settings UI shows for it.
+        ///
+        /// hya.http: GET /v2/auth/provider-types
+        pub async fn list_provider_types(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListProviderTypesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListProviderTypesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/ListProviderTypes",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "ListProviderTypes"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Start an interactive sign-in (OAuth or device code) with one of the
+        /// flows in `ListProviderTypes`. The server runs the flow, including its
+        /// loopback listener, and reports each step that needs the person through
+        /// `GetProviderLogin`. On success the account is saved, a missing provider
+        /// entry is created in `models.toml`, and the provider is rebuilt live.
+        ///
+        /// hya.http: POST /v2/auth/logins
+        pub async fn start_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::StartProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/StartProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "StartProviderLogin"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// A sign-in's state. With `wait_ms`, waits up to that long for a revision
+        /// newer than `after` (long poll).
+        ///
+        /// hya.http: GET /v2/auth/logins/{login_id}
+        pub async fn get_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/GetProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "GetProviderLogin"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Answer the current step's form, such as a pasted `code#state` or
+        /// callback URL.
+        ///
+        /// hya.http: POST /v2/auth/logins/{login_id}/answer
+        pub async fn answer_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::AnswerProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/AnswerProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "AnswerProviderLogin"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Stop a sign-in before it starts saving. Once saving begins, return the
+        /// current state and let the sign-in finish. CANCELLED means nothing was saved.
+        ///
+        /// hya.http: POST /v2/auth/logins/{login_id}/cancel
+        pub async fn cancel_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CancelProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/CancelProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "CancelProviderLogin"));
             self.inner.unary(req, path, codec).await
         }
     }

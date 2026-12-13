@@ -258,6 +258,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     let kinds = kinds();
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
     assert!(flow.supports_loopback());
+    assert!(flow.requires_loopback());
     let host_id = root.path().join("data/oauth-host-id");
     let http = Arc::new(OAuthHttp {
         host_id: host_id.clone(),
@@ -269,6 +270,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
         loopback: false,
         browser: Some(false),
         timeout: Duration::from_secs(5),
+        interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
     };
     let cred: OAuthCredential = flow.login(req, http.clone()).await.unwrap();
     assert_eq!(cred.access_token, ACCESS_JWT);

@@ -356,6 +356,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `providers.<id>.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (`auth.json` takes priority). |
 | `providers.<id>.enabled` | `bool` | `true` | Enable or disable this provider route. |
 | `providers.<id>.headers` | `map<string, string>` | `{}` | Extra HTTP headers sent on requests to this provider. |
+| `providers.<id>.proxy` | `string` | — | `http://` or `https://` proxy for every request made for this provider (inference, model discovery, sign-in and token refresh). Overrides `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY`; SOCKS is not supported. Credentials in the URL (`http://user:pass@host:port`) are sent to the proxy and shown redacted by the API. |
 | `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
 | `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |
 | `providers.<id>.retry` | `ProviderRetryFile` | Inherits `[provider_retry]` | Per-provider `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. |

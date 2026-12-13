@@ -271,6 +271,8 @@ assets:
     };
     let kinds = load_from_active(&active).await.unwrap();
     assert!(kinds.protocol("mock-proc").is_some());
+    // "Add provider" names the bundle that registered the kind.
+    assert_eq!(kinds.source("mock-proc"), Some("hya/provider-anthropic"));
     assert!(kinds.protocol("claude-sdk").is_some());
     let pk = kinds.process_provider("claude-sdk").unwrap();
     assert_eq!(pk.kind(), "mock-proc");
@@ -300,6 +302,7 @@ assets:
         "https://api.anthropic.com/v1",
         None,
         &BTreeMap::new(),
+        None,
     )
     .await;
     match sub {
@@ -317,6 +320,7 @@ assets:
         "claude-sdk",
         "https://api.anthropic.com/v1",
         Some("sk-good"),
+        None,
         &kinds,
     )
     .await
@@ -332,6 +336,7 @@ assets:
             "https://api.anthropic.com/v1",
             Some(RouteCredential::new("sk-good", None)),
             &BTreeMap::new(),
+            None,
         )
         .await;
     assert!(matches!(
@@ -346,6 +351,7 @@ assets:
             "https://api.anthropic.com/v1",
             Some(RouteCredential::new("sk-bad", None)),
             &BTreeMap::new(),
+            None,
         )
         .await;
     assert!(matches!(api_bad, ProviderDiscoveryOutcome::AuthRejected));
@@ -356,6 +362,7 @@ assets:
             "https://api.anthropic.com/v1",
             None,
             &BTreeMap::from([("x-test-mode".into(), "auth_required".into())]),
+            None,
         )
         .await;
     assert!(matches!(auth_req, ProviderDiscoveryOutcome::AuthRequired));
@@ -971,6 +978,7 @@ assets:
                 "https://api.anthropic.com/v1",
                 Some(RouteCredential::new("sk-ant-test", None)),
                 &hdrs,
+                None,
             )
             .await
         }

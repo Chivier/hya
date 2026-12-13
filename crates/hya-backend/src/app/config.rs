@@ -36,7 +36,8 @@ pub(crate) use provider::{
     DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, is_local as is_local_provider,
     merged_provider_accounts, preset as provider_preset, probe_provider, rebuild_providers,
     refresh_pending_catalogs, resolve_probe_target, resolve_secret, store_discovery,
-    unavailable_bundles as unavailable_provider_bundles, unknown_kind, validate_base_url,
+    unavailable_bundles as unavailable_provider_bundles, unknown_kind, update_pending,
+    validate_base_url, validated_proxy,
 };
 pub use provider::{
     ParsedConfig, PendingCatalogDiscovery, models_path_from_report, parse, resolve,
@@ -174,6 +175,8 @@ pub struct ProviderDeclaration {
     pub id: String,
     pub kind: String,
     pub base_url: String,
+    /// The configured `proxy` with credentials redacted; empty when unset.
+    pub proxy: String,
     pub inline_api_key: bool,
 }
 
@@ -1450,6 +1453,13 @@ pub(crate) fn edit_models_at<R>(
     f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
 ) -> Result<R, ConfigEditError> {
     let _lock = lock_for(path)?;
+    edit_models_locked(path, f)
+}
+
+fn edit_models_locked<R>(
+    path: &Path,
+    f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
+) -> Result<R, ConfigEditError> {
     let mut doc = parse_models_document(path, read_opt(path)?)?;
     let (dirty, out) = f(&mut doc)?;
     if dirty {
@@ -1475,15 +1485,18 @@ pub fn ensure_oauth_provider(
     kind: &str,
     url: &str,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
-    let provider = edit_models(cfg, |doc| oauth_provider_entry(doc, id, kind, url))?;
+    let provider = edit_models(cfg, |doc| oauth_provider_entry(doc, id, kind, url, None))?;
     Ok((provider.kind, provider.base_url))
 }
 
+/// Creates the entry when it is missing and sets its `proxy` when one is
+/// given. Returns whether the document changed, and the entry.
 fn oauth_provider_entry(
     doc: &mut DocumentMut,
     id: &str,
     kind: &str,
     url: &str,
+    proxy: Option<&str>,
 ) -> Result<(bool, provider::ProviderConfig), ConfigEditError> {
     let providers = table_at(doc.as_table_mut(), "providers")?;
     let created = !providers
@@ -1495,11 +1508,19 @@ fn oauth_provider_entry(
         set_value(entry, "base_url", url);
         entry.insert("models", value(Array::new()));
     }
+    let mut changed = created;
+    if let Some(px) = proxy {
+        let entry = table_at(providers, id)?;
+        if entry.get("proxy").and_then(Item::as_str) != Some(px) {
+            set_value(entry, "proxy", px);
+            changed = true;
+        }
+    }
     let provider = provider::parse_models(&doc.to_string())?
         .providers
         .remove(id)
         .with_context(|| format!("read provider {id}"))?;
-    Ok((created, provider))
+    Ok((changed, provider))
 }
 
 pub(super) struct OAuthProviderConfig {
@@ -1507,6 +1528,18 @@ pub(super) struct OAuthProviderConfig {
     pub kind: Option<String>,
     pub base_url: Option<String>,
     pub headers: BTreeMap<String, String>,
+    /// The entry's `proxy`, after this sign-in's change.
+    pub proxy: Option<String>,
+}
+
+/// The `proxy` configured for provider `id`, validated.
+///
+/// * `cfg` - the active `config.toml`, which locates `models.toml`.
+/// * `id` - provider id.
+pub(crate) fn configured_proxy(cfg: &Path, id: &str) -> anyhow::Result<Option<String>> {
+    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
+    let file = provider::load_models_at(&path)?;
+    validated_proxy(id, file.providers.get(id).and_then(|p| p.proxy.as_deref()))
 }
 
 pub(super) fn with_oauth_provider<R>(
@@ -1514,6 +1547,7 @@ pub(super) fn with_oauth_provider<R>(
     id: &str,
     kind: &str,
     url: &str,
+    proxy: Option<&str>,
     save_credential: impl FnOnce(
         &OAuthProviderConfig,
         Option<tempfile::NamedTempFile>,
@@ -1526,9 +1560,9 @@ pub(super) fn with_oauth_provider<R>(
     let mut doc = parse_models_document(&path, read_opt(&path).map_err(config_error)?)
         .map_err(|e| config_error(e.into()))?;
     let (created, provider) =
-        oauth_provider_entry(&mut doc, id, kind, url).map_err(|e| config_error(e.into()))?;
-    // A new entry publishes the whole document, so validate all of it. An existing entry
-    // leaves models.toml untouched and runtime rebuilds only this provider, so validate it alone.
+        oauth_provider_entry(&mut doc, id, kind, url, proxy).map_err(|e| config_error(e.into()))?;
+    // A new or changed entry publishes the whole document, so validate all of it. An untouched
+    // entry leaves models.toml as is and runtime rebuilds only this provider, so validate it alone.
     let only = (!created).then(|| BTreeSet::from([id.to_owned()]));
     let body =
         validate_models_document_for(&doc, only.as_ref()).map_err(|e| config_error(e.into()))?;
@@ -1541,17 +1575,23 @@ pub(super) fn with_oauth_provider<R>(
         kind: provider.effective_kind(id).map(str::to_owned),
         base_url: provider.effective_base_url(id).map(str::to_owned),
         headers: provider::expand_hdrs(&provider.headers, true).map_err(config_error)?,
+        proxy: validated_proxy(id, provider.proxy.as_deref()).map_err(config_error)?,
     };
     // Keep the models lock through credential save and publication or rollback.
     let saved = save_credential(&provider_config, pending)?;
     Ok((provider_config, saved))
 }
 
+/// Creates or updates `[providers.<id>]` with its kind and base URL.
+///
+/// * `proxy` - `Some(url)` writes `proxy`, `Some("")` removes it, `None`
+///   leaves it as it is.
 pub fn upsert_provider_entry(
     cfg: &Path,
     id: &str,
     kind: &str,
     url: &str,
+    proxy: Option<&str>,
 ) -> Result<bool, ConfigEditError> {
     edit_models(cfg, |doc| {
         let ps = table_at(doc.as_table_mut(), "providers")?;
@@ -1559,6 +1599,13 @@ pub fn upsert_provider_entry(
         let p = table_at(ps, id)?;
         set_value(p, "kind", kind);
         set_value(p, "base_url", url);
+        match proxy.map(str::trim) {
+            Some("") => {
+                p.remove("proxy");
+            }
+            Some(px) => set_value(p, "proxy", px),
+            None => {}
+        }
         if !p.contains_key("models") {
             p.insert("models", value(Array::new()));
         }
@@ -1697,14 +1744,20 @@ pub fn remove_model_entry(cfg: &Path, pid: &str, mid: &str) -> Result<bool, Conf
 }
 
 pub(crate) fn remove_provider_entry(cfg: &Path, id: &str) -> Result<bool, ConfigEditError> {
-    edit_models(cfg, |doc| {
+    // Match the models-then-auth lock order of with_oauth_provider.
+    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
+    let _lock = lock_for(&path)?;
+    let removed = edit_models_locked(&path, |doc| {
         let r = doc
             .get_mut("providers")
             .and_then(Item::as_table_like_mut)
             .and_then(|p| p.remove(id))
             .is_some();
         Ok((r, r))
-    })
+    })?;
+    super::auth::remove_token(id).map_err(anyhow::Error::from)?;
+    super::model_cache::remove_provider(id).map_err(anyhow::Error::from)?;
+    Ok(removed)
 }
 
 pub(crate) fn set_default_model(cfg: &Path, model: &str) -> Result<(), ConfigEditError> {
@@ -1758,6 +1811,13 @@ pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
             Ok(ProviderDeclaration {
                 kind: kind.into(),
                 base_url: url.into(),
+                proxy: p
+                    .proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(crate::provider::redact_proxy_url)
+                    .unwrap_or_default(),
                 inline_api_key: p.api_key.as_deref().map_or(pk, |k| !k.trim().is_empty()),
                 id,
             })

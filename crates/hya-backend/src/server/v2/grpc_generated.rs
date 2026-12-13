@@ -11,6 +11,11 @@ routes! {
     "/hya.v2.Auth/ListProviderAuth" GET "/v2/auth" ListProviderAuthRequest ListProviderAuthResponse;
     "/hya.v2.Auth/SetProviderAuth" PUT "/v2/auth/{providerId}" SetProviderAuthRequest SetProviderAuthResponse;
     "/hya.v2.Auth/RemoveProviderAuth" DELETE "/v2/auth/{providerId}" RemoveProviderAuthRequest RemoveProviderAuthResponse;
+    "/hya.v2.Auth/ListProviderTypes" GET "/v2/auth/provider-types" ListProviderTypesRequest ListProviderTypesResponse;
+    "/hya.v2.Auth/StartProviderLogin" POST "/v2/auth/logins" StartProviderLoginRequest ProviderLogin;
+    "/hya.v2.Auth/GetProviderLogin" GET "/v2/auth/logins/{loginId}" GetProviderLoginRequest ProviderLogin;
+    "/hya.v2.Auth/AnswerProviderLogin" POST "/v2/auth/logins/{loginId}/answer" AnswerProviderLoginRequest ProviderLogin;
+    "/hya.v2.Auth/CancelProviderLogin" POST "/v2/auth/logins/{loginId}/cancel" CancelProviderLoginRequest ProviderLogin;
     "/hya.v2.BundleApi/ListBundleApis" GET "/v2/bundle-apis" ListBundleApisRequest ListBundleApisResponse;
     "/hya.v2.Catalog/ListAgents" GET "/v2/agents" ListAgentsRequest ListAgentsResponse;
     "/hya.v2.Catalog/ListModels" GET "/v2/models" ListModelsRequest ListModelsResponse;
@@ -18,6 +23,7 @@ routes! {
     "/hya.v2.Catalog/GetProvider" GET "/v2/providers/{providerId}" GetProviderRequest ProviderInfo;
     "/hya.v2.Catalog/UpsertProvider" PUT "/v2/providers/{providerId}" UpsertProviderRequest ProviderUpdate;
     "/hya.v2.Catalog/RefreshProvider" POST "/v2/providers/{providerId}/refresh" RefreshProviderRequest ProviderUpdate;
+    "/hya.v2.Catalog/RemoveProvider" DELETE "/v2/providers/{providerId}" RemoveProviderRequest RemoveProviderResponse;
     "/hya.v2.Catalog/RefreshBundles" POST "/v2/bundles:refresh" RefreshBundlesRequest RefreshBundlesResponse;
     "/hya.v2.Catalog/ListBundles" GET "/v2/bundles" ListBundlesRequest ListBundlesResponse;
     "/hya.v2.Catalog/InstallBundle" POST "/v2/bundles:install" InstallBundleRequest BundleChange;

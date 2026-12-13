@@ -464,17 +464,19 @@ pub(crate) fn provider_rows(
             pb::AuthStatus::Credentialed
         }) as i32
     };
-    let mk =
-        |id: &str, auth, result: &str, kind, base_url, ks: ProviderKeySource| pb::ProviderSummary {
+    let mk = |id: &str, auth, result: &str, kind, base_url, proxy, ks: ProviderKeySource| {
+        pb::ProviderSummary {
             id: id.into(),
             name: id.into(),
             auth,
             result: result.into(),
             kind,
             base_url,
+            proxy,
             key_source: ks.as_str().into(),
             ..Default::default()
-        };
+        }
+    };
     let mut rows = BTreeMap::new();
     for p in snap.providers() {
         let cfg = settings.get(&p.provider_id);
@@ -500,13 +502,13 @@ pub(crate) fn provider_rows(
             },
             |c| c.kind.clone(),
         );
-        let (base_url, ks) = cfg.map_or_else(
-            || (String::new(), ProviderKeySource::None),
-            |c| (c.base_url.clone(), c.key_source),
+        let (base_url, proxy, ks) = cfg.map_or_else(
+            || (String::new(), String::new(), ProviderKeySource::None),
+            |c| (c.base_url.clone(), c.proxy.clone(), c.key_source),
         );
         rows.insert(
             p.provider_id.clone(),
-            mk(&p.provider_id, auth, res, kind, base_url, ks),
+            mk(&p.provider_id, auth, res, kind, base_url, proxy, ks),
         );
     }
     for (id, c) in &settings {
@@ -517,6 +519,7 @@ pub(crate) fn provider_rows(
                 "unavailable",
                 c.kind.clone(),
                 c.base_url.clone(),
+                c.proxy.clone(),
                 c.key_source,
             )
         });
@@ -529,7 +532,7 @@ pub(crate) fn provider_rows(
     rows.into_values().collect()
 }
 
-fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderInfo> {
+pub(super) fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderInfo> {
     let snap = st.engine.provider_catalog_snapshot();
     let summary = provider_rows(st, &snap).into_iter().find(|r| r.id == pid)?;
     let models = model_rows(&snap)
@@ -581,7 +584,8 @@ ep!(path_json upsert_provider(st, pid, req: pb::UpsertProviderRequest) -> pb::Pr
     check_pid(&pid)?;
     if pid == "hya" { return Err(V2Error::invalid_argument("provider id `hya` is reserved for the offline provider")); }
     let key = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-    p_update(&st, &pid, p_ctrl(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key).await?)
+    let proxy = req.proxy.as_deref().map(str::trim);
+    p_update(&st, &pid, p_ctrl(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key, proxy).await?)
 });
 pub(super) async fn refresh_provider(
     State(st): State<ServerState>,
@@ -1063,6 +1067,12 @@ pub(super) async fn set_provider_auth(
         discovery: ch.discovery,
     }))
 }
+ep!(path remove_provider(st, pid) -> pb::RemoveProviderResponse {
+    check_pid(&pid)?;
+    let (removed, references) = p_ctrl(&st)?.remove_provider(&pid).await?;
+    st.notify_catalog_updated();
+    pb::RemoveProviderResponse { removed, references }
+});
 ep!(path remove_provider_auth(st, pid) -> pb::RemoveProviderAuthResponse {
     check_pid(&pid)?;
     let ch = p_ctrl(&st)?.remove_key(&pid).await?;

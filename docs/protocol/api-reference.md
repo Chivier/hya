@@ -88,6 +88,11 @@ third-party service connectors, which are out of scope for v2.
 | `ListProviderAuth` | `GET /v2/auth` | `hya.v2.Auth.ListProviderAuth` | `ListProviderAuthRequest` | `ListProviderAuthResponse` |
 | `SetProviderAuth` | `PUT /v2/auth/{provider_id}` | `hya.v2.Auth.SetProviderAuth` | `SetProviderAuthRequest` | `SetProviderAuthResponse` |
 | `RemoveProviderAuth` | `DELETE /v2/auth/{provider_id}` | `hya.v2.Auth.RemoveProviderAuth` | `RemoveProviderAuthRequest` | `RemoveProviderAuthResponse` |
+| `ListProviderTypes` | `GET /v2/auth/provider-types` | `hya.v2.Auth.ListProviderTypes` | `ListProviderTypesRequest` | `ListProviderTypesResponse` |
+| `StartProviderLogin` | `POST /v2/auth/logins` | `hya.v2.Auth.StartProviderLogin` | `StartProviderLoginRequest` | `ProviderLogin` |
+| `GetProviderLogin` | `GET /v2/auth/logins/{login_id}` | `hya.v2.Auth.GetProviderLogin` | `GetProviderLoginRequest` | `ProviderLogin` |
+| `AnswerProviderLogin` | `POST /v2/auth/logins/{login_id}/answer` | `hya.v2.Auth.AnswerProviderLogin` | `AnswerProviderLoginRequest` | `ProviderLogin` |
+| `CancelProviderLogin` | `POST /v2/auth/logins/{login_id}/cancel` | `hya.v2.Auth.CancelProviderLogin` | `CancelProviderLoginRequest` | `ProviderLogin` |
 
 ### `Auth.ListProviderAuth`
 
@@ -105,6 +110,40 @@ models also fetches its model list.
 
 Delete the stored credentials for a provider and rebuild its route live
 (an inline config `api_key`, if any, applies again).
+
+
+### `Auth.ListProviderTypes`
+
+Kinds of provider a person can add: hya's presets, a custom endpoint
+for each registered protocol, and each sign-in flow the enabled bundles
+register. Each type carries the form a settings UI shows for it.
+
+
+### `Auth.StartProviderLogin`
+
+Start an interactive sign-in (OAuth or device code) with one of the
+flows in `ListProviderTypes`. The server runs the flow, including its
+loopback listener, and reports each step that needs the person through
+`GetProviderLogin`. On success the account is saved, a missing provider
+entry is created in `models.toml`, and the provider is rebuilt live.
+
+
+### `Auth.GetProviderLogin`
+
+A sign-in's state. With `wait_ms`, waits up to that long for a revision
+newer than `after` (long poll).
+
+
+### `Auth.AnswerProviderLogin`
+
+Answer the current step's form, such as a pasted `code#state` or
+callback URL.
+
+
+### `Auth.CancelProviderLogin`
+
+Stop a sign-in before it starts saving. Once saving begins, return the
+current state and let the sign-in finish. CANCELLED means nothing was saved.
 
 
 ## Service `BundleApi`
@@ -163,6 +202,7 @@ rebuilds that provider's route and the catalog, and emits
 | `GetProvider` | `GET /v2/providers/{provider_id}` | `hya.v2.Catalog.GetProvider` | `GetProviderRequest` | `ProviderInfo` |
 | `UpsertProvider` | `PUT /v2/providers/{provider_id}` | `hya.v2.Catalog.UpsertProvider` | `UpsertProviderRequest` | `ProviderUpdate` |
 | `RefreshProvider` | `POST /v2/providers/{provider_id}/refresh` | `hya.v2.Catalog.RefreshProvider` | `RefreshProviderRequest` | `ProviderUpdate` |
+| `RemoveProvider` | `DELETE /v2/providers/{provider_id}` | `hya.v2.Catalog.RemoveProvider` | `RemoveProviderRequest` | `RemoveProviderResponse` |
 | `RefreshBundles` | `POST /v2/bundles:refresh` | `hya.v2.Catalog.RefreshBundles` | `RefreshBundlesRequest` | `RefreshBundlesResponse` |
 | `ListBundles` | `GET /v2/bundles` | `hya.v2.Catalog.ListBundles` | `ListBundlesRequest` | `ListBundlesResponse` |
 | `InstallBundle` | `POST /v2/bundles:install` | `hya.v2.Catalog.InstallBundle` | `InstallBundleRequest` | `BundleChange` |
@@ -210,6 +250,14 @@ reports it.
 
 Re-read the provider's config entry and key, fetch its remote model
 list into the model cache, and apply it live.
+
+
+### `Catalog.RemoveProvider`
+
+Remove a provider from `models.toml` together with its saved
+credentials and cached models (what `hya provider remove` does), and
+apply it live. An environment key alone does not restore a removed
+provider entry. Automatic discovery of local providers still applies.
 
 
 ### `Catalog.RefreshBundles`
@@ -1124,6 +1172,128 @@ OAuth tokens captured from a completed provider flow.
 |---|---|---|
 | `provider` (1) | `ProviderInfo` | The provider after the live rebuild; unset when the id is not a configured provider. |
 
+### `ListProviderTypesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ListProviderTypesResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `types` (1) | `repeated ProviderType` | Presets first, then custom protocols, then sign-in flows. |
+
+### `ProviderType`
+
+One kind of provider a person can add.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` | Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a custom endpoint, `bundle:<kind>` for a provider a bundle runs itself (a process provider, such as one that drives a local CLI), or `sign-in:<oauth_type>` for a sign-in flow. |
+| `label` (2) | `string` | Short name for a picker. |
+| `description` (3) | `string` | One line on what the type is for. |
+| `auth` (4) | `ProviderTypeAuth` | How it authenticates. |
+| `kind` (5) | `string` | Protocol `kind` the provider entry uses. |
+| `suggested_provider_id` (6) | `string` | Provider id to suggest for a new provider; the person may change it. |
+| `oauth_type` (7) | `string` | For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`. |
+| `supports_loopback` (8) | `bool` | For a sign-in flow: whether it can finish through hya's loopback listener, which needs a browser on the server's machine. |
+| `fields` (9) | `repeated FormField` | The form to show, in order. Keys a client passes on: `provider_id`, `base_url`, `api_key` and `proxy` to `UpsertProvider`, and `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`. |
+| `bundle_id` (10) | `string` | Bundle that registered the protocol or sign-in flow, such as `anyin233/agy`; empty for hya's built-in protocol and presets. A type appears when its bundle is enabled and leaves when it is removed. |
+| `requires_loopback` (11) | `bool` | Only offer this flow to clients with a browser on the server's machine. |
+
+### `FormField`
+
+One field of a form a server or bundle asks a client to show.
+
+| Field | Type | Description |
+|---|---|---|
+| `key` (1) | `string` | Key the value is returned under. |
+| `label` (2) | `string` | Label shown beside the field. |
+| `help` (3) | `string` | One line of help under the label. |
+| `kind` (4) | `FormFieldKind` | What the field holds. |
+| `required` (5) | `bool` | Whether a value is needed to go on. |
+| `default_value` (6) | `string` | Value to start with; empty for none. |
+| `placeholder` (7) | `string` | Hint shown while the field is empty. |
+| `choices` (8) | `repeated string` | For `FORM_FIELD_KIND_CHOICE`: the allowed values. |
+
+### `StartProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `provider_id` (1) | `string` | Provider id the account is saved under; created in `models.toml` when missing. |
+| `oauth_type` (2) | `string` | Sign-in flow, a `ProviderType.oauth_type`. |
+| `local` (3) | `bool` | The client runs on the server's machine, so a browser it opens can reach the server's loopback listener. When false, a flow that offers a pasted code uses it instead. A flow with requires_loopback is rejected. |
+| `label` (4) | `string` | Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits). |
+| `new_account` (5) | `bool` | Add another account instead of replacing the active one. |
+| `account` (6) | `optional uint32` | Sign in again to this existing account id. |
+| `base_url` (7) | `string` | Endpoint override for this account; empty keeps the flow's. |
+| `proxy` (8) | `optional string` | `http://` or `https://` proxy for this provider. The sign-in's own HTTP goes through it, and it is written to the provider's `models.toml` entry. Absent or empty keeps the entry's current `proxy`, if any. |
+
+### `ProviderLoginStep`
+
+One step that needs the person.
+
+| Field | Type | Description |
+|---|---|---|
+| `url` (1) | `string` | Page to open; empty when the step only asks for `fields`. |
+| `verification_code` (2) | `string` | Code to type on that page (device-code flows). |
+| `wait` (3) | `ProviderLoginWait` | How the flow waits. |
+| `message` (4) | `string` | Instructions from the flow. |
+| `open_browser` (5) | `bool` | Whether the flow expects the page opened in a browser right away. The server never opens one; the client does. |
+| `fields` (6) | `repeated FormField` | For `PROVIDER_LOGIN_WAIT_ANSWER`: the form to answer. |
+
+### `ProviderLoginResult`
+
+What a finished sign-in saved.
+
+| Field | Type | Description |
+|---|---|---|
+| `account` (1) | `uint32` | Account id under the provider. |
+| `endpoint` (2) | `string` | Endpoint the account uses. |
+| `models` (3) | `repeated string` | Models the provider listed right after sign-in; empty when the list could not be fetched yet. |
+| `provider` (4) | `ProviderInfo` | The provider after the live rebuild; unset when it could not be read. |
+
+### `ProviderLogin`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Id for the other login calls. |
+| `provider_id` (2) | `string` | Provider the account is saved under. |
+| `oauth_type` (3) | `string` | Flow in use. |
+| `state` (4) | `ProviderLoginState` | Where the sign-in is. |
+| `step` (5) | `ProviderLoginStep` | Set while `state` is `PROVIDER_LOGIN_STATE_WAITING`. |
+| `error` (6) | `string` | Set when `state` is `PROVIDER_LOGIN_STATE_FAILED`. |
+| `result` (7) | `ProviderLoginResult` | Set when `state` is `PROVIDER_LOGIN_STATE_SUCCEEDED`. |
+| `revision` (8) | `uint64` | Grows with every change; pass it to `GetProviderLogin.after`. |
+
+### `GetProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Sign-in id. |
+| `after` (2) | `uint64` | Wait for a revision newer than this one. |
+| `wait_ms` (3) | `uint64` | Longest wait in milliseconds; 0 answers at once. Capped at 30000. |
+
+### `AnswerProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Sign-in id. |
+| `values` (2) | `map<string, string>` | Values of the current step's fields, by key. |
+
+### `CancelProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Sign-in id. |
+
 ### `ListBundleApisRequest`
 
 
@@ -1290,6 +1460,7 @@ One provider route with aggregate auth state.
 | `base_url` (7) | `string` | Config `base_url`; empty for the offline provider. |
 | `key_source` (8) | `string` | Where the provider's credential comes from: `saved` (an API key in `auth/<id>.yaml`), `oauth` (a saved OAuth bundle), `config` (an inline `api_key` in `config.yaml`), or `none`. Never the secret itself. |
 | `model_count` (9) | `uint32` | Number of model rows the provider currently serves. |
+| `proxy` (10) | `string` | Config `proxy`: the `http://` or `https://` proxy this provider's requests go through; empty when unset (the `HTTPS_PROXY` environment applies). Credentials in the URL are replaced by `***`. |
 
 ### `ListProvidersResponse`
 
@@ -1336,9 +1507,10 @@ Provider detail with its model rows.
 |---|---|---|
 | `directory` (1) | `string` | Directory context (unused; providers are process-wide). |
 | `provider_id` (2) | `string` | Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is reserved for the offline provider). |
-| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `PROVIDER_INVALID_REQUEST`. |
+| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `invalid_argument`. |
 | `base_url` (4) | `string` | API root, `http://` or `https://` (for example `https://api.openai.com/v1`). |
 | `api_key` (5) | `optional string` | API key to save in `auth/<id>.yaml`; absent or empty keeps the current credential. |
+| `proxy` (6) | `optional string` | `http://` or `https://` proxy to send this provider's requests through (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent keeps the current setting; empty removes it; a value is written to the provider's `models.toml` entry. Another scheme is rejected with `invalid_argument`. |
 
 ### `RefreshProviderRequest`
 
@@ -1707,6 +1879,21 @@ List verified, prepared frontend extension descriptors visible in a directory.
 |---|---|---|
 | `extensions` (1) | `repeated TuiExtensionDescriptor` |  |
 | `generation` (2) | `uint64` | Runtime generation of the returned TUI extension descriptors. |
+
+### `RemoveProviderRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `provider_id` (1) | `string` | Provider to remove. |
+
+### `RemoveProviderResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `removed` (1) | `bool` | Whether `models.toml` had an entry for the provider. |
+| `references` (2) | `repeated string` | `config.toml` keys that still name a model of the provider (such as `default_model`); they fail until changed. |
 
 ### `Error`
 
@@ -3905,6 +4092,53 @@ Which tier resolved an agent's effective base model.
 | `AGENT_MODEL_SOURCE_CONFIGURED` | 2 | The agent has an explicit direct model or category policy. |
 | `AGENT_MODEL_SOURCE_REMEMBERED` | 3 | A durable preference retained and matching the current catalog. |
 | `AGENT_MODEL_SOURCE_DEFAULT` | 4 | No configured or retained model; the process base is used. |
+
+### `ProviderTypeAuth`
+
+How a provider of a type proves who is calling.
+
+| Value | Number | Description |
+|---|---|---|
+| `PROVIDER_TYPE_AUTH_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `PROVIDER_TYPE_AUTH_API_KEY` | 1 | An API key, saved with `SetProviderAuth` or `UpsertProvider`. |
+| `PROVIDER_TYPE_AUTH_NONE` | 2 | No credential (a local server such as Ollama). |
+| `PROVIDER_TYPE_AUTH_SIGN_IN` | 3 | An interactive sign-in started with `StartProviderLogin`. |
+
+### `FormFieldKind`
+
+What a form field holds.
+
+| Value | Number | Description |
+|---|---|---|
+| `FORM_FIELD_KIND_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `FORM_FIELD_KIND_TEXT` | 1 | One line of text. |
+| `FORM_FIELD_KIND_SECRET` | 2 | A secret: shown masked and never echoed back by the server. |
+| `FORM_FIELD_KIND_URL` | 3 | An `http://` or `https://` URL. |
+| `FORM_FIELD_KIND_CHOICE` | 4 | One of `choices`. |
+
+### `ProviderLoginState`
+
+Where a sign-in is.
+
+| Value | Number | Description |
+|---|---|---|
+| `PROVIDER_LOGIN_STATE_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `PROVIDER_LOGIN_STATE_WORKING` | 1 | The flow is working; nothing is asked of the person. |
+| `PROVIDER_LOGIN_STATE_WAITING` | 2 | `step` says what the person must do. |
+| `PROVIDER_LOGIN_STATE_SUCCEEDED` | 3 | Signed in; `result` is set. |
+| `PROVIDER_LOGIN_STATE_FAILED` | 4 | Stopped with `error`; nothing was saved. |
+| `PROVIDER_LOGIN_STATE_CANCELLED` | 5 | Cancelled; nothing was saved. |
+
+### `ProviderLoginWait`
+
+How the flow waits once the person has the page.
+
+| Value | Number | Description |
+|---|---|---|
+| `PROVIDER_LOGIN_WAIT_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `PROVIDER_LOGIN_WAIT_CALLBACK` | 1 | The browser returns to hya's loopback listener by itself. |
+| `PROVIDER_LOGIN_WAIT_POLL` | 2 | hya polls the provider until the person approves (device code). |
+| `PROVIDER_LOGIN_WAIT_ANSWER` | 3 | The person answers `fields` with `AnswerProviderLogin`. |
 
 ### `AuthStatus`
 

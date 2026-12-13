@@ -916,7 +916,7 @@ impl std::fmt::Debug for ProviderCredentialWire {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModelsParams {
     pub kind: String,
     pub provider_id: String,
@@ -924,6 +924,23 @@ pub struct ProviderModelsParams {
     pub credential: Option<ProviderCredentialWire>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// `http(s)://` proxy to send this provider's requests through; unset
+    /// keeps the process's own proxy settings. May carry credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderModelsParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderModelsParams")
+            .field("kind", &self.kind)
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("credential", &self.credential)
+            .field("headers", &self.headers)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -995,7 +1012,7 @@ pub struct ProviderModelsResult {
     pub error: Option<ProviderModelsErrorWire>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderStreamStartParams {
     pub stream_id: String,
     pub kind: String,
@@ -1023,6 +1040,37 @@ pub struct ProviderStreamStartParams {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub compat: Value,
+    /// `http(s)://` proxy to send this provider's requests through; unset
+    /// keeps the process's own proxy settings. May carry credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderStreamStartParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderStreamStartParams")
+            .field("stream_id", &self.stream_id)
+            .field("kind", &self.kind)
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("credential", &self.credential)
+            .field("session", &self.session)
+            .field("message", &self.message)
+            .field("model", &self.model)
+            .field("system", &self.system)
+            .field("messages", &self.messages)
+            .field("tools", &self.tools)
+            .field("temperature", &self.temperature)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("output_limit", &self.output_limit)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("images", &self.images)
+            .field("prompt_cache", &self.prompt_cache)
+            .field("headers", &self.headers)
+            .field("compat", &self.compat)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1071,7 +1119,7 @@ pub struct ProviderStreamCancelParams {
     pub stream_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderOAuthStartParams {
     pub oauth_type: String,
     #[serde(default)]
@@ -1082,6 +1130,23 @@ pub struct ProviderOAuthStartParams {
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_hint: Option<String>,
+    /// `http(s)://` proxy to send this provider's requests through; unset
+    /// keeps the process's own proxy settings. May carry credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderOAuthStartParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderOAuthStartParams")
+            .field("oauth_type", &self.oauth_type)
+            .field("loopback", &self.loopback)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .field("login_hint", &self.login_hint)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1102,6 +1167,10 @@ pub struct ProviderOAuthExchangeParams {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// `http(s)://` proxy to send this provider's requests through; unset
+    /// keeps the process's own proxy settings. May carry credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderOAuthExchangeParams {
@@ -1111,6 +1180,7 @@ impl std::fmt::Debug for ProviderOAuthExchangeParams {
             .field("flow_id", &self.flow_id)
             .field("code", &"[REDACTED]")
             .field("state", &self.state.as_ref().map(|_| "[REDACTED]"))
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -1121,6 +1191,10 @@ pub struct ProviderOAuthRefreshParams {
     pub refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// `http(s)://` proxy to send this provider's requests through; unset
+    /// keeps the process's own proxy settings. May carry credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderOAuthRefreshParams {
@@ -1129,6 +1203,7 @@ impl std::fmt::Debug for ProviderOAuthRefreshParams {
             .field("oauth_type", &self.oauth_type)
             .field("refresh_token", &"[REDACTED]")
             .field("client_id", &self.client_id)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -1139,6 +1214,10 @@ pub struct ProviderOAuthRevokeParams {
     pub refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// `http(s)://` proxy to send this provider's requests through; unset
+    /// keeps the process's own proxy settings. May carry credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderOAuthRevokeParams {
@@ -1147,6 +1226,7 @@ impl std::fmt::Debug for ProviderOAuthRevokeParams {
             .field("oauth_type", &self.oauth_type)
             .field("refresh_token", &"[REDACTED]")
             .field("client_id", &self.client_id)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -1257,6 +1337,28 @@ mod tests {
     }
 
     #[test]
+    fn provider_wire_proxy_is_omitted_when_unset_and_accepted_when_absent() {
+        let mut params = ProviderModelsParams {
+            kind: "test".into(),
+            provider_id: "test".into(),
+            base_url: "https://example.invalid".into(),
+            credential: None,
+            headers: BTreeMap::new(),
+            proxy: None,
+        };
+        let json = serde_json::to_value(&params).unwrap();
+        assert!(json.get("proxy").is_none(), "{json}");
+        // A bundle built before `proxy` existed sends none.
+        let back: ProviderModelsParams = serde_json::from_value(json).unwrap();
+        assert_eq!(back.proxy, None);
+        params.proxy = Some("http://127.0.0.1:7890".into());
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["proxy"],
+            "http://127.0.0.1:7890"
+        );
+    }
+
+    #[test]
     fn provider_wire_debug_redacts_secrets() {
         const TOKEN: &str = "sentinel-api-key";
         const CODE: &str = "sentinel-authorization-code";
@@ -1264,6 +1366,7 @@ mod tests {
         const REFRESH: &str = "sentinel-refresh-token";
         const ACCESS: &str = "sentinel-access-token";
         const ID_TOKEN: &str = "sentinel-id-token";
+        const PROXY: &str = "http://user:sentinel-proxy-password@proxy.example:8080";
         let credential = ProviderCredentialWire {
             token: TOKEN.into(),
             account_id: None,
@@ -1274,16 +1377,19 @@ mod tests {
             flow_id: "flow".into(),
             code: CODE.into(),
             state: Some(STATE.into()),
+            proxy: Some(PROXY.into()),
         };
         let refresh = ProviderOAuthRefreshParams {
             oauth_type: "test".into(),
             refresh_token: REFRESH.into(),
             client_id: None,
+            proxy: Some(PROXY.into()),
         };
         let revoke = ProviderOAuthRevokeParams {
             oauth_type: "test".into(),
             refresh_token: REFRESH.into(),
             client_id: None,
+            proxy: Some(PROXY.into()),
         };
         let oauth = ProviderOAuthCredentialWire {
             oauth_type: "test".into(),
@@ -1294,7 +1400,25 @@ mod tests {
             account_id: None,
             id_token: Some(ID_TOKEN.into()),
         };
+        let models = ProviderModelsParams {
+            kind: "test".into(),
+            provider_id: "test".into(),
+            base_url: "https://example.invalid".into(),
+            credential: Some(credential.clone()),
+            headers: BTreeMap::new(),
+            proxy: Some(PROXY.into()),
+        };
+        let start = ProviderOAuthStartParams {
+            oauth_type: "test".into(),
+            loopback: false,
+            redirect_uri: None,
+            client_id: None,
+            login_hint: None,
+            proxy: Some(PROXY.into()),
+        };
         for output in [
+            format!("{models:?}"),
+            format!("{start:?}"),
             format!("{credential:?}"),
             format!("{exchange:?}"),
             format!("{refresh:?}"),
@@ -1302,7 +1426,16 @@ mod tests {
             format!("{oauth:?}"),
         ] {
             assert!(output.contains("[REDACTED]"));
-            for secret in [TOKEN, CODE, STATE, REFRESH, ACCESS, ID_TOKEN] {
+            for secret in [
+                TOKEN,
+                CODE,
+                STATE,
+                REFRESH,
+                ACCESS,
+                ID_TOKEN,
+                PROXY,
+                "sentinel-proxy-password",
+            ] {
                 assert!(!output.contains(secret));
             }
         }

@@ -1547,6 +1547,7 @@ impl HostRuntime for AppHostRuntime {
                             &target.base_url,
                             target.credential,
                             &target.headers,
+                            target.proxy.as_deref(),
                             probe_timeout,
                         ),
                     )
@@ -1590,12 +1591,16 @@ impl HostRuntime for AppHostRuntime {
                     (probe_url, headers)
                 };
 
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(5))
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .map_err(|e| HostError::Internal(e.to_string()))?;
+                let client = crate::provider::apply_proxy(
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_secs(5))
+                        .timeout(std::time::Duration::from_secs(10)),
+                    target.proxy.as_deref(),
+                )
+                .map_err(HostError::Internal)?
+                .build()
+                .map_err(|e| HostError::Internal(e.to_string()))?;
                 let started = std::time::Instant::now();
                 match client.get(probe_url).headers(headers).send().await {
                     Ok(resp) => {
