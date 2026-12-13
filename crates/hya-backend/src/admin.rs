@@ -2019,7 +2019,12 @@ pub(crate) async fn cmd_provider(
             };
             // Probe a retained key only for the same provider and endpoint.
             let retained_key = if keep_key
-                && current.is_some_and(|p| p.kind == protocol && p.base_url == base_url)
+                && current.is_some_and(|p| {
+                    p.base_url.trim_end_matches('/') == base_url
+                        && kinds
+                            .protocol(&p.kind)
+                            .is_some_and(|pr| pr.kind() == protocol)
+                })
                 && let Some(auth::AuthCredential::Api { token }) = auth::load_credential(&id)?
             {
                 Some(token)
