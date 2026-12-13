@@ -77,6 +77,8 @@ message FileChange {
   bytes path = 1;
   FileState before = 2;
   bool observed = 3;
+  // True when the path is a resolved destination and must not be redirected.
+  bool pinned = 4;
 }
 
 message FileRestore {

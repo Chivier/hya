@@ -296,6 +296,7 @@ impl Script {
                         path: format!("/tmp/scripted/f{}", self.rng.below(4)),
                         before: self.file_state(),
                         observed: false,
+                        pinned: false,
                     }],
                 },
                 None => self.title(),

@@ -2088,6 +2088,18 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
             .unwrap();
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "other old");
+
+        // A reported write can arrive at capture already resolved to second.txt.
+        std::fs::rename(&second, dir.path().join("moved.txt")).unwrap();
+        std::fs::write(&first, "other old").unwrap();
+        std::os::unix::fs::symlink(&first, &second).unwrap();
+        let redo = engine.unrevert_session(session).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "other old",
+            "{redo:?}"
+        );
+        assert!(redo[0].error.is_some());
     }
 }
 

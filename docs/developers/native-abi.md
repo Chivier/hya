@@ -207,6 +207,14 @@ Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#
 - **Authorized batch execution (`SubmitBatch` & `CancelBatch`):** The host checks permissions, orders dependent read, write, and exec calls within a batch, and submits ready calls with a per-call `context_token` and `staging_token`. With `conduit_completions: true` (the default in `Tools<T>`), `SubmitBatch` acknowledges immediately and streams terminal `ToolOutput` records back over a host-owned `LOSSLESS_ORDERED` completion conduit while respecting cooperative cancellation (`ctx.cancellation()`). A terminal the host rejects (for example, output over the conduit's per-session byte cap) fails only its own call with `FAILED_PRECONDITION`. The conduit and the other calls continue.
 - **Scoped reverse effects (`host.ToolHost`, ID `13`):** Using the call's `context_token`, a tool can invoke `ApplyEffects` (dynamic target authorization and file capture before writes, scoped file tokens for post-write normalization, user `permission` / `ask` prompts, URI reads), `ListNested` / `CallNested`, `WorkspaceState`, `RunAgent`, `ReadSkill`, `ReadContext` (parent session & authorized agent roster), and `StoreArtifact`. A nonzero `staging_token` also lets the tool stage an atomic `Event::Extension` alongside the tool result via `SessionStore.StageExtensionEvent`.
 
+#### Recorded file destinations
+
+A structured write through several names for one file records one `FileChange` and
+updates observations for each name. In a `FilesChanged` event, `FileChange.pinned`
+(field 4, boolean) is true when the host recorded a resolved destination.
+Local undo and redo refuse to follow a new link at that path. Missing or false
+keeps the recorded name semantics of older sessions.
+
 ### 2. Projection Reducers (`bundle.Reducer`)
 
 State in Hya is event-sourced. Instead of maintaining a side database that can drift on `/undo` or fork, register a `ReducerRegistration` (`owner_bundle`, `schema_version`, and optional `observed_bundles`) wrapped in `hya_bundle_sdk::reducer::Reducers<R>`:

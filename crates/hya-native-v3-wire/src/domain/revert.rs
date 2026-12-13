@@ -40,6 +40,7 @@ pub_struct! {
     FileChange {
         path: String, before: FileState,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pinned: bool,
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     FileRestore {
@@ -52,6 +53,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] call: Option<ToolCallId>,
         path: String, before: FileState,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pinned: bool,
     };
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     RevertProjection {
