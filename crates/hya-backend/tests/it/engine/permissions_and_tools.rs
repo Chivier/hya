@@ -1291,9 +1291,6 @@ async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
             _ => None,
         })
         .unwrap();
-    if with_driver {
-        assert!(states[0].as_str().unwrap().contains("remote-head"));
-    }
     if cfg!(target_os = "linux") {
         let [s0, s1, s2] = [0, 1, 2].map(|i| states[i].as_str().unwrap().to_string());
         assert!(s0.starts_with(&format!("{session}:")));
@@ -1314,6 +1311,9 @@ async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
         assert_eq!(external[0][0].path, outside.to_string_lossy());
     } else if !with_driver {
         assert_eq!(states, json!([null, null, null]));
+    }
+    if with_driver {
+        assert!(states[0].as_str().unwrap().contains("remote-head"));
     }
 }
 
