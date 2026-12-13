@@ -409,12 +409,13 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
     let other = root.join("file-\u{fffd}");
     std::fs::write(&file, "x").unwrap();
     std::fs::write(&other, "y").unwrap();
+    let script = ["earlier", "y"]
+        .map(|value| tool_turn("write", json!({"path":"link","content":value})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("ordinary file").await;
+    std::fs::remove_file(root.join("link")).unwrap();
     std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
-    let fx = revert_fixture(
-        &root,
-        tool_turn("write", json!({"path":"link","content":"y"})),
-    )
-    .await;
     fx.prompt("write").await;
     assert_eq!(read_opt(&file).as_deref(), Some("y"));
     let undo = fx
@@ -423,7 +424,9 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
         .await
         .unwrap();
     assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
-    assert_eq!(read_opt(&file).as_deref(), Some("x"));
+    assert_eq!(read_opt(&file).as_deref(), Some("x"), "{:?}", undo.files);
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("y"), "{redo:?}");
 }
 
 #[tokio::test]
