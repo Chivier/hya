@@ -528,11 +528,17 @@ mod tests {
         .await;
         let store = SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
-        let (_, _, stamps) = cap.finish(
-            &store, SessionId::new(), MessageId::new(), ToolCallId::new(),
-            Some(&json!({"metadata":{"display":{"groups":[{"path":"src.txt"},{"path":"index"}]}}})),
-            (&watches, dir.path())
-        ).await.unwrap();
+        let (_, _, stamps) = cap
+            .finish(
+                &store,
+                SessionId::new(),
+                MessageId::new(),
+                ToolCallId::new(),
+                Some(&json!({"metadata":{"display":{"groups":[{"path":"src.txt"},{"path":"index"}]}}})),
+                (&watches, dir.path()),
+            )
+            .await
+            .unwrap();
         assert_eq!(stamps.len(), 1);
         assert!(stamps[0].path.ends_with("src.txt"));
     }
