@@ -1111,9 +1111,12 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     assert_eq!(outcome(4)["ok"]["connected"], false);
 }
 
-fn nested_workspace_runtime(block: Option<Arc<tokio::sync::Notify>>) -> Arc<RuntimeRegistry> {
+fn nested_workspace_runtime(
+    block: Option<(usize, Arc<tokio::sync::Notify>)>,
+) -> Arc<RuntimeRegistry> {
     use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
-    struct Driver(Option<Arc<tokio::sync::Notify>>);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Driver(Option<(usize, Arc<tokio::sync::Notify>)>, AtomicUsize);
     impl NativeDriver for Driver {
         fn name(&self) -> &str {
             "hya.workspace.v1"
@@ -1125,7 +1128,9 @@ fn nested_workspace_runtime(block: Option<Arc<tokio::sync::Notify>>) -> Arc<Runt
         ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
             Box::pin(async move {
                 assert_eq!(request.args, json!({"action":"state"}));
-                if let Some(started) = &self.0 {
+                if let Some((call, started)) = &self.0
+                    && self.1.fetch_add(1, Ordering::Relaxed) == *call
+                {
                     started.notify_one();
                     cancel.cancelled().await;
                     return Err(HostError::Cancelled);
@@ -1149,7 +1154,7 @@ fn nested_workspace_runtime(block: Option<Arc<tokio::sync::Notify>>) -> Arc<Runt
             r.upsert_sources(vec![RuntimeSource::new(
                 RuntimeSourceId::bundle("acme/files"),
                 [1; 32],
-                Arc::new(Owner(vec![Arc::new(Driver(block))])),
+                Arc::new(Owner(vec![Arc::new(Driver(block, AtomicUsize::new(0)))])),
                 vec![],
             )])
         })
@@ -1163,7 +1168,7 @@ async fn drain_cancels_a_pending_workspace_checkpoint() {
     let started = Arc::new(tokio::sync::Notify::new());
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
-        nested_workspace_runtime(Some(started.clone())),
+        nested_workspace_runtime(Some((0, started.clone()))),
         crate::common::bypass(),
     )
     .await;
@@ -1190,6 +1195,40 @@ async fn drain_cancels_a_pending_workspace_checkpoint() {
     assert_eq!(turn.unwrap(), FinishReason::Cancelled);
     assert_eq!(report.cancelled, [session]);
     assert!(report.stragglers.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_during_the_final_workspace_checkpoint_finishes_as_cancelled() {
+    let dir = support::TestDir::new("workspace-after-cancel");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = FakeProvider::scripted_turns(vec![vec![FakeStep::Finish(FinishReason::Stop)]]);
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        nested_workspace_runtime(Some((1, started.clone()))),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "state".into())
+        .await
+        .unwrap();
+    let agent = support::agent_spec("nesting-agent", "fake", dir.path());
+    let turn = engine.run_turn(session, &agent, CancellationToken::new());
+    let cancel = async {
+        started.notified().await;
+        assert!(engine.cancel_user_turn(session));
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(turn, cancel) })
+            .await
+            .unwrap();
+    let projection = engine.store().read_projection(session).await.unwrap();
+    assert_eq!(
+        projection.session.messages.last().unwrap().finish,
+        Some(FinishReason::Cancelled)
+    );
+    assert_eq!(result.unwrap(), FinishReason::Cancelled);
 }
 
 async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {

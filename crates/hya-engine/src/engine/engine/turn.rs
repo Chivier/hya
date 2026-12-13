@@ -1817,16 +1817,17 @@ impl SessionEngine {
         )
         .await?;
         if finish != FinishReason::Cancelled {
-            self.end_turn_message(
-                ctx.claim(),
-                ctx.session,
-                ctx.message,
-                finish,
-                None,
-                None,
-                None,
-            )
-            .await?;
+            return self
+                .end_turn_message(
+                    ctx.claim(),
+                    ctx.session,
+                    ctx.message,
+                    finish,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
         }
         Ok(finish)
     }
@@ -2186,16 +2187,17 @@ impl SessionEngine {
                 }
                 let finish = out?;
                 if finish != FinishReason::Cancelled {
-                    self.end_turn_message(
-                        actor_claim,
-                        session,
-                        message,
-                        finish,
-                        None,
-                        h.s.total_tokens,
-                        None,
-                    )
-                    .await?;
+                    return self
+                        .end_turn_message(
+                            actor_claim,
+                            session,
+                            message,
+                            finish,
+                            None,
+                            h.s.total_tokens,
+                            None,
+                        )
+                        .await;
                 }
                 Ok(finish)
             });
