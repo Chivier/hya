@@ -29,11 +29,27 @@ enum Prior {
 enum Capture {
     #[default]
     None,
-    Read(Option<PathBuf>, Option<PathBuf>),
+    Read {
+        path: Option<PathBuf>,
+        grep_wd: Option<PathBuf>,
+        local_reads: Option<BTreeSet<ResourceKey>>,
+    },
     Paths(Vec<(PathBuf, Prior)>),
 }
 #[derive(Clone, Debug, Default)]
 pub struct FileCapture(Capture);
+// Unlike a reservation, a snapshot can cover a new directory before it
+// exists. Compare resolved path components so a virtual name cannot add
+// unrelated files or duplicate a symlink's target.
+fn local_target(wd: &Path, raw: &str, keys: &BTreeSet<ResourceKey>) -> Option<PathBuf> {
+    let ResourceKey::Path(target) = ResourceKey::for_path(wd, raw)? else {
+        return None;
+    };
+    keys.iter()
+        .any(|key| matches!(key, ResourceKey::Path(p) if target.path().starts_with(p.path())))
+        .then(|| target.path().to_owned())
+}
+
 impl FileCapture {
     pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
         Self::before_with_effects(tool, input, wd, None).await
@@ -45,49 +61,57 @@ impl FileCapture {
         wd: &Path,
         effects: Option<&ToolCallEffects>,
     ) -> Self {
-        let virtual_targets = effects.is_some_and(|e| {
+        let mixed = effects.filter(|e| {
             e.read_set
                 .iter()
                 .chain(&e.write_set)
                 .any(|t| matches!(t, ResourceKey::Uri(_)))
         });
-        let local = |p: &str, write: bool| {
-            let Some(e) = effects else {
-                return (!p.contains("://")).then(|| resolve(wd, p));
-            };
-            let target = ResourceKey::for_path(wd, p)?;
-            let keys = if write { &e.write_set } else { &e.read_set };
-            // A virtual document can name an unrelated local file. Only
-            // capture names covered by a local file or directory target.
-            if virtual_targets && !keys.iter().any(|k| k.covers_file(&target)) {
-                return None;
+        let local_write = |raw: &str| {
+            if let Some(e) = mixed {
+                return local_target(wd, raw, &e.write_set);
             }
-            let ResourceKey::Path(resource) = target else {
-                return None;
-            };
-            Some(resource.path().to_owned())
+            if effects.is_some() {
+                let ResourceKey::Path(p) = ResourceKey::for_path(wd, raw)? else {
+                    return None;
+                };
+                return Some(p.path().to_owned());
+            }
+            (!raw.contains("://")).then(|| resolve(wd, raw))
         };
         match tool {
             "read" | "lsp" | "grep" => {
                 let raw = txt(input, "path")
                     .filter(|p| !p.is_empty())
                     .or_else(|| txt(input, "filePath"));
-                let p = raw.and_then(|p| local(p, false));
-                if virtual_targets && p.is_none() {
+                let path = match mixed {
+                    Some(e) => raw.and_then(|p| local_target(wd, p, &e.read_set)),
+                    None => raw.filter(|p| !p.contains("://")).map(|p| resolve(wd, p)),
+                };
+                let grep_wd = (tool == "grep"
+                    && mixed.is_none_or(|e| {
+                        e.read_set.iter().any(|k| matches!(k, ResourceKey::Path(_)))
+                    }))
+                .then(|| wd.to_path_buf());
+                if path.is_none() && grep_wd.is_none() {
                     return Self::default();
                 }
-                Self(Capture::Read(p, (tool == "grep").then(|| wd.to_path_buf())))
+                Self(Capture::Read {
+                    path,
+                    grep_wd,
+                    local_reads: mixed.map(|e| e.read_set.clone()),
+                })
             }
             "write" | "edit" | "apply_patch" | "patch" => {
                 let paths: BTreeSet<_> = if matches!(tool, "write" | "edit") {
                     txt(input, "path")
                         .or_else(|| txt(input, "file_path"))
-                        .and_then(|p| local(p, true))
+                        .and_then(local_write)
                         .into_iter()
                         .collect()
                 } else {
                     crate::tool::path::patch_input_paths(input)
-                        .filter_map(|p| local(p, true))
+                        .filter_map(local_write)
                         .collect()
                 };
                 let mut cap = Self::default();
@@ -102,7 +126,7 @@ impl FileCapture {
         for p in paths {
             let list = match &mut self.0 {
                 Capture::Paths(v) => v,
-                Capture::None | Capture::Read(..) => extra.get_or_insert_with(Vec::new),
+                Capture::None | Capture::Read { .. } => extra.get_or_insert_with(Vec::new),
             };
             if !list.iter().any(|(e, _)| e == &p) {
                 list.push((p.clone(), read_prior(&p, MAX_FILE_BYTES).await));
@@ -122,7 +146,7 @@ impl FileCapture {
                     }
                 }
             }
-            Capture::None | Capture::Read(..) => self.0 = Capture::Paths(late),
+            Capture::None | Capture::Read { .. } => self.0 = Capture::Paths(late),
         }
     }
     pub async fn finish(
@@ -168,18 +192,23 @@ impl FileCapture {
         }
         let changed = match self.0 {
             Capture::None => unreachable!("empty capture returned above"),
-            Capture::Read(path, grep_wd) => {
+            Capture::Read {
+                path,
+                grep_wd,
+                local_reads,
+            } => {
                 if let Some(out) = output {
                     let mut ps: BTreeSet<PathBuf> = path.into_iter().collect();
                     let gs = out
                         .pointer("/metadata/display/groups")
                         .and_then(Value::as_array);
                     if let (Some(wd), Some(gs)) = (grep_wd, gs) {
-                        ps.extend(
-                            gs.iter()
-                                .filter_map(|g| txt(g, "path"))
-                                .map(|p| resolve(&wd, p)),
-                        );
+                        ps.extend(gs.iter().filter_map(|g| txt(g, "path")).filter_map(|p| {
+                            match &local_reads {
+                                Some(keys) => local_target(&wd, p, keys),
+                                None => Some(resolve(&wd, p)),
+                            }
+                        }));
                     }
                     for p in ps {
                         if let Some(s) = stamp(&p).await
@@ -474,7 +503,38 @@ mod tests {
             Some(&effects),
         )
         .await;
-        assert!(matches!(read.0, Capture::Read(Some(p), _) if p.ends_with("config.txt")));
+        assert!(matches!(read.0, Capture::Read {path:Some(p), ..} if p.ends_with("config.txt")));
+    }
+
+    #[tokio::test]
+    async fn mixed_grep_observes_local_groups_without_an_input_path() {
+        use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let dir = tempfile::tempdir().unwrap();
+        let effects = ReportedEffects {
+            class: EffectClass::ReadOnly,
+            exclusivity: Exclusivity::Concurrent,
+            reads: vec!["src.txt".into(), "virt://index".into()],
+            writes: vec![],
+        }
+        .resolve(dir.path());
+        std::fs::write(dir.path().join("src.txt"), "needle").unwrap();
+        std::fs::write(dir.path().join("index"), "unrelated").unwrap();
+        let cap = FileCapture::before_with_effects(
+            "grep",
+            &json!({"pattern":"needle"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let (_, _, stamps) = cap.finish(
+            &store, SessionId::new(), MessageId::new(), ToolCallId::new(),
+            Some(&json!({"metadata":{"display":{"groups":[{"path":"src.txt"},{"path":"index"}]}}})),
+            (&watches, dir.path())
+        ).await.unwrap();
+        assert_eq!(stamps.len(), 1);
+        assert!(stamps[0].path.ends_with("src.txt"));
     }
 
     #[tokio::test]
