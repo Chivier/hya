@@ -36,8 +36,8 @@ pub(crate) use provider::{
     DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, is_local as is_local_provider,
     merged_provider_accounts, preset as provider_preset, probe_provider, rebuild_providers,
     refresh_pending_catalogs, resolve_probe_target, resolve_secret, store_discovery,
-    unavailable_bundles as unavailable_provider_bundles, unknown_kind, validate_base_url,
-    validated_proxy,
+    unavailable_bundles as unavailable_provider_bundles, unknown_kind, update_pending,
+    validate_base_url, validated_proxy,
 };
 pub use provider::{
     ParsedConfig, PendingCatalogDiscovery, models_path_from_report, parse, resolve,
