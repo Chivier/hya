@@ -63,8 +63,8 @@ enum StdTool {
 impl Tool for StdTool {
     fn identifies_local_changes(&self, effects: &ToolCallEffects) -> bool {
         use crate::tool::effects::ResourceKey;
-        // Edit tracks changes through normalization. An overwrite may
-        // reproduce the original bytes even though it opened the file.
+        // Creation and a plain edit change contents. The turn scheduler
+        // accounts for post-write normalization when resolving edit effects.
         match self {
             Self::Edit => true,
             Self::Write => !effects
@@ -401,17 +401,17 @@ struct WriteArgs {
 }
 
 // Truncation already changes a file, even when a later write fails.
-fn write_recorder() -> impl FnOnce(PathBuf) -> bool {
+fn write_recorder() -> impl FnOnce(PathBuf) {
     let written = crate::tool::tool_host::CONTEXT
         .try_with(|m| m.written.clone())
         .ok();
     move |path| {
-        written.is_some_and(|files| {
+        if let Some(files) = written {
             files
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(path)
-        })
+                .insert(path);
+        }
     }
 }
 
@@ -521,8 +521,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
     let (ef, ep, cancel) = (file.clone(), path.clone(), ctx.cancel.clone());
     let record_write = write_recorder();
-    let normalizing = !is_handle && ctx.post_write.as_ref().is_some_and(|p| !p.is_empty());
-    let (mut bytes, start, old, new, original) = blocking_mutation::spawn(move || {
+    let (mut bytes, start, old, new) = blocking_mutation::spawn(move || {
         let mut text = fs::read_to_string(&ef)?;
         let ch = old
             .chars()
@@ -545,21 +544,14 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
             )));
         }
         let start = text[..first].bytes().filter(|&b| b == b'\n').count() + 1;
-        let original = normalizing.then(|| text.clone());
         text.replace_range(first..first + old.len(), &new);
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
         let mut f = fs::File::create(&ef)?;
-        let first_write = record_write(ef);
+        record_write(ef);
         f.write_all(text.as_bytes())?;
-        Ok((
-            text.len(),
-            start,
-            old,
-            new,
-            original.filter(|_| first_write),
-        ))
+        Ok((text.len(), start, old, new))
     })
     .await
     .map_err(io::Error::other)??;
@@ -586,15 +578,6 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         meta["handle"] = json!(title);
     }
     if let Some(b) = post_write_norm(ctx, &file, is_handle, &mut out, &mut meta).await? {
-        // A normalizer can undo this edit before a parallel command writes.
-        if original.as_ref().is_some_and(|s| s.as_bytes() == b) {
-            crate::tool::tool_host::CONTEXT.with(|m| {
-                m.written
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&file);
-            });
-        }
         bytes = b.len();
         meta["bytes"] = json!(bytes);
     }

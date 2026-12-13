@@ -1240,7 +1240,7 @@ async fn successful_noop_edit_does_not_claim_parallel_shell_write() {
 }
 
 #[tokio::test]
-async fn normalized_edit_does_not_claim_parallel_shell_write() {
+async fn normalized_edit_finishes_before_shell_and_leaves_its_write_out_of_undo() {
     for nested in [false, true] {
         check_parallel_edit(EditCase::Normalized, nested).await;
     }
@@ -1357,7 +1357,10 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
             })
         }
     }
-    struct WaitForShell(std::path::PathBuf);
+    struct WaitForShell {
+        root: std::path::PathBuf,
+        normalize: bool,
+    }
     impl NativeHook for WaitForShell {
         fn id(&self) -> &str {
             "test.wait-for-shell"
@@ -1372,14 +1375,16 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
         {
             Box::pin(async move {
                 if input.tool == "edit" {
-                    std::fs::write(self.0.join("rejected"), "").unwrap();
-                    tokio::time::timeout(Duration::from_secs(8), async {
-                        while !self.0.join("done").exists() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    })
-                    .await
-                    .expect("parallel shell did not write while edit was finishing");
+                    std::fs::write(self.root.join("finished"), "").unwrap();
+                    if !self.normalize {
+                        tokio::time::timeout(Duration::from_secs(8), async {
+                            while !self.root.join("done").exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .expect("parallel shell did not write while edit was finishing");
+                    }
                 }
                 Ok(NativeToolAfterOutcome::Continue {
                     result: input.result,
@@ -1394,7 +1399,12 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     let normalize = matches!(case, EditCase::Normalized);
     let old = if normalize { "original" } else { "missing" };
     let edit = json!({"path":"a.txt", "old":old, "new":"replacement"});
-    let bash = json!({"command":"for i in {1..500}; do if test -f rejected; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"});
+    let command = if normalize {
+        "test -f finished && printf shell > a.txt"
+    } else {
+        "for i in {1..500}; do if test -f finished; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"
+    };
+    let bash = json!({"command":command});
     let mut steps = if nested {
         vec![FakeStep::ToolCall {
             name: "nester".into(),
@@ -1431,7 +1441,10 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
         crate::common::bypass(),
     )
     .await
-    .with_hook_list(vec![Arc::new(WaitForShell(dir.path().to_owned()))]);
+    .with_hook_list(vec![Arc::new(WaitForShell {
+        root: dir.path().to_owned(),
+        normalize,
+    })]);
     if normalize {
         use hya_backend::tool::{PostWriteNormalizer, PostWriteOutcome};
         struct RestoreOriginal;
@@ -1444,6 +1457,8 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
                 Box::pin(async move {
                     assert_eq!(std::fs::read_to_string(file).unwrap(), "replacement");
                     std::fs::write(file, "original").unwrap();
+                    // A normalizer may do more work after its final write.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     PostWriteOutcome {
                         modified: true,
                         warnings: vec![],

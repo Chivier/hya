@@ -29,10 +29,13 @@ metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` o
 `.hya/tool-output` directory disables `artifact://` handles. Large tool results
 still show a shortened excerpt, with no full-output handle.
 
-Within one assistant message, shell commands can overlap each other, reads, and
-built-in `edit` calls and file creation. Hya runs `write` on existing files and
-tools that declare direct local writes separately from shell commands so that
-undo can identify their changes.
+Within one assistant message, shell commands can overlap each other, reads,
+file creation and built-in `edit` calls without post-write normalizers.
+When a normalizer is registered, Hya finishes the edit and its file snapshot
+before starting a later shell command. A normalizer can restore the original
+contents, so undo needs to distinguish the edit from any subsequent shell write.
+Hya also runs `write` on existing files and tools that declare direct local
+writes separately from shell commands.
 Hya orders conflicting declared targets, including reads after writes to the same file.
 It does not infer paths from shell command text. Submit dependent commands in separate
 steps, for example finishing an edit before building the edited file. Exclusive calls,

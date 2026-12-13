@@ -137,7 +137,7 @@ impl TurnContext {
         input: &Value,
         rep: Option<&ReportedEffects>,
     ) -> ToolCallEffects {
-        call_effects(self.wd(), r, input, rep)
+        call_effects(&self.binding, r, input, rep)
     }
 }
 
@@ -1588,6 +1588,7 @@ impl TurnToolGate<'_> {
                             }
                         }
                         let (slot, cap, queried) = match prepare_capture(
+                            &ctx.binding,
                             resolved,
                             &call.input,
                             &tctx,
@@ -2023,6 +2024,7 @@ async fn drive_while<T, O>(
 }
 
 pub(crate) async fn prepare_capture(
+    binding: &TurnBinding,
     resolved: &ResolvedTool,
     input: &Value,
     ctx: &ToolCtx,
@@ -2038,7 +2040,7 @@ pub(crate) async fn prepare_capture(
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
     // A link may have moved while the call waited for approval or a bundle slot.
     // Use the same current targets for the snapshot and the tool's reservations.
-    let queried = reported.map(|rep| call_effects(&ctx.workdir, resolved, input, Some(rep)));
+    let queried = reported.map(|rep| call_effects(binding, resolved, input, Some(rep)));
     let mut cap = FileCapture::before_with_effects(
         resolved.tool.name(),
         input,
@@ -2053,16 +2055,16 @@ pub(crate) async fn prepare_capture(
 }
 
 fn call_effects(
-    wd: &Path,
+    b: &TurnBinding,
     r: &ResolvedTool,
     input: &Value,
     reported: Option<&ReportedEffects>,
 ) -> ToolCallEffects {
-    let dec = r.call_effects(input, wd);
+    let dec = r.call_effects(input, b.workdir());
     let mut ef = match reported {
         None => dec,
         Some(rep) => {
-            let mut eff = rep.resolve(wd);
+            let mut eff = rep.resolve(b.workdir());
             if r.has_declared_effects() {
                 eff.read_set.extend(dec.read_set);
                 eff.write_set.extend(dec.write_set);
@@ -2080,6 +2082,11 @@ fn call_effects(
     };
     if r.tool.ends_turn() {
         (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
+    }
+    // A normalizer can restore the original bytes before a concurrent process
+    // writes. Reading the file afterward cannot identify which call changed it.
+    if r.tool.name() == "edit" && !b.post_write().is_empty() {
+        ef.identifies_local_changes = false;
     }
     ef
 }
