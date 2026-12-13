@@ -1996,14 +1996,25 @@ pub(crate) async fn cmd_provider(
                 )?
             };
             let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
-            let probe_id = named.clone().unwrap_or_else(|| suggested_id(&base_url));
-            let probe_proxy = match (&proxy, &named) {
-                (None, Some(id)) => config::configured_proxy(&active_config_path(), id)?,
-                _ => proxy.clone(),
+            let id = match named {
+                Some(id) => id,
+                None => {
+                    let sug = suggested_id(&base_url);
+                    let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
+                        let id = if a.is_empty() { sug.clone() } else { a };
+                        check_provider_id(&id).map(|()| id)
+                    })?;
+                    confirm_rep(&id, args.yes)?;
+                    id
+                }
+            };
+            let probe_proxy = match &proxy {
+                Some(p) => Some(p.clone()),
+                None => config::configured_proxy(&active_config_path(), &id)?,
             };
             eprintln!("Fetching models from {base_url}/models …");
             let disc = config::probe_provider(
-                &probe_id,
+                &id,
                 &protocol,
                 &base_url,
                 api_key.as_deref(),
@@ -2045,18 +2056,6 @@ pub(crate) async fn cmd_provider(
                     "provider not saved: {reason}"
                 );
             }
-            let id = match named {
-                Some(id) => id,
-                None => {
-                    let sug = suggested_id(&base_url);
-                    let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
-                        let id = if a.is_empty() { sug.clone() } else { a };
-                        check_provider_id(&id).map(|()| id)
-                    })?;
-                    confirm_rep(&id, args.yes)?;
-                    id
-                }
-            };
             let key_op = api_key
                 .as_deref()
                 .map_or(SavedProviderKey::Remove, SavedProviderKey::Set);
