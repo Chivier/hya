@@ -1028,21 +1028,7 @@ fn load_layers_for_profile(
     load_layers_from_base(cfg, roots, profile, base)
 }
 
-// A pending edit must resolve relative paths and profiles against the real config path.
-fn load_layers_from_base(
-    cfg: &Path,
-    roots: &[PathBuf],
-    profile: Option<&str>,
-    base: Option<toml::Table>,
-) -> anyhow::Result<EffectiveConfigReport> {
-    if let Some(b) = &base {
-        ensure!(
-            b.get("schema_version").and_then(TV::as_integer)
-                == Some(i64::from(CONFIG_SCHEMA_VERSION)),
-            "{} requires schema_version = 3",
-            cfg.display()
-        );
-    }
+fn project_layers(cfg: &Path, roots: &[PathBuf]) -> anyhow::Result<Vec<(toml::Table, CS)>> {
     let mut proj_layers = Vec::new();
     for (file, local) in [("config.toml", false), ("config.local.toml", true)] {
         for root in roots.iter().rev() {
@@ -1067,6 +1053,38 @@ fn load_layers_from_base(
             }
         }
     }
+    Ok(proj_layers)
+}
+
+fn profile_override(profile: Option<&str>) -> Option<(String, CS)> {
+    profile
+        .map(str::to_owned)
+        .or_else(cli_profile)
+        .map(|n| (n, CS::Cli("--profile".into())))
+        .or_else(|| {
+            std::env::var("HYA_PROFILE")
+                .ok()
+                .filter(|n| !n.is_empty())
+                .map(|n| (n, CS::Env("HYA_PROFILE".into())))
+        })
+}
+
+// A pending edit must resolve relative paths and profiles against the real config path.
+fn load_layers_from_base(
+    cfg: &Path,
+    roots: &[PathBuf],
+    profile: Option<&str>,
+    base: Option<toml::Table>,
+) -> anyhow::Result<EffectiveConfigReport> {
+    if let Some(b) = &base {
+        ensure!(
+            b.get("schema_version").and_then(TV::as_integer)
+                == Some(i64::from(CONFIG_SCHEMA_VERSION)),
+            "{} requires schema_version = 3",
+            cfg.display()
+        );
+    }
+    let proj_layers = project_layers(cfg, roots)?;
     let (base_src, mut active) = (
         CS::BaseConfig(cfg.into()),
         ("default".to_owned(), CS::Default),
@@ -1084,17 +1102,7 @@ fn load_layers_from_base(
             active = (n.into(), s.clone());
         }
     }
-    let (name, src) = profile
-        .map(str::to_owned)
-        .or_else(cli_profile)
-        .map(|n| (n, CS::Cli("--profile".into())))
-        .or_else(|| {
-            std::env::var("HYA_PROFILE")
-                .ok()
-                .filter(|n| !n.is_empty())
-                .map(|n| (n, CS::Env("HYA_PROFILE".into())))
-        })
-        .unwrap_or(active);
+    let (name, src) = profile_override(profile).unwrap_or(active);
     let (mut table, mut prov) = (toml::Table::new(), LayerProvenance::new());
     if let Some(b) = base {
         merge_layer(&mut table, b, &mut prov, &base_src);
@@ -1217,6 +1225,19 @@ fn add_external_bundles(cfg: &Path, r: &mut EffectiveConfigReport) -> anyhow::Re
     Ok(())
 }
 
+fn validate_project_preset(f: &PermissionsFile, name: &str, profile: &str) -> anyhow::Result<()> {
+    let p = f
+        .presets
+        .get(name)
+        .with_context(|| format!("unknown permission preset {name:?}"))?;
+    ensure!(
+        p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
+        "project configuration cannot select profile {:?} with a bypass permission preset",
+        profile
+    );
+    Ok(())
+}
+
 impl EffectiveConfigReport {
     /// The permission preset, when it comes from a profile that a Project file selected.
     fn project_selected_preset(&self) -> Option<&str> {
@@ -1233,15 +1254,7 @@ impl EffectiveConfigReport {
         f: &PermissionsFile,
     ) -> anyhow::Result<()> {
         if let Some(name) = self.project_selected_preset() {
-            let p = f
-                .presets
-                .get(name)
-                .with_context(|| format!("unknown permission preset {name:?}"))?;
-            ensure!(
-                p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
-                "project configuration cannot select profile {:?} with a bypass permission preset",
-                self.settings.active_profile()
-            );
+            validate_project_preset(f, name, self.settings.active_profile())?;
         }
         Ok(())
     }

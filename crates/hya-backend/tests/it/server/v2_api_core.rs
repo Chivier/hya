@@ -1369,6 +1369,23 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
         scratch.0.join("profiles/work.toml"),
         "permission_preset = 'other'\n",
     )?;
+    // The role on the first root can be resolved only with its sibling.
+    let sibling = scratch.0.join("sibling");
+    std::fs::create_dir_all(sibling.join(".hya"))?;
+    std::fs::write(
+        scratch.0.join(".hya/config.toml"),
+        "profile = 'project'\n[roles]\nmain = '@dep'\n",
+    )?;
+    std::fs::write(
+        sibling.join(".hya/config.toml"),
+        "[roles]\ndep = 'hya/offline'\n",
+    )?;
+    patch(
+        "PERMISSIONS",
+        json!([{"path":["projects",sibling,"trust"],"value":"all"}]),
+    )
+    .await?
+    .error_for_status()?;
     let before = std::fs::read_to_string(&cfg)?;
     let response = patch(
         "CONFIG",
@@ -1389,6 +1406,15 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
     )?;
     let response = patch("PERMISSIONS", json!([{"path":["presets","other"]}])).await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    std::fs::write(&perms, "invalid = [")?;
+    std::fs::write(scratch.0.join("replacement.toml"), rules)?;
+    patch(
+        "CONFIG",
+        json!([{"path":["permissions_file"],"value":"replacement.toml"}]),
+    )
+    .await?
+    .error_for_status()?;
+    assert!(std::fs::read_to_string(&cfg)?.contains("replacement.toml"));
     Ok(())
 }
 

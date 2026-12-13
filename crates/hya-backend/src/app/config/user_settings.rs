@@ -5,6 +5,7 @@
 //! files' comments and layout and pass the same validation as startup.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Map, Value as J};
@@ -58,10 +59,11 @@ pub(crate) struct SettingsContext {
     config: PathBuf,
     permissions: PathBuf,
     preset: Option<String>,
+    live: Option<Arc<PermissionsStore>>,
 }
 
 impl SettingsContext {
-    pub(crate) fn capture(store: Option<&PermissionsStore>, flags: &RunFlags) -> Self {
+    pub(crate) fn capture(store: Option<&Arc<PermissionsStore>>, flags: &RunFlags) -> Self {
         let config = active_config_path();
         let report = load_effective_config(&config, &[]).ok();
         let (permissions, preset) = match store {
@@ -85,6 +87,7 @@ impl SettingsContext {
             config,
             permissions,
             preset,
+            live: store.cloned(),
         }
     }
 
@@ -245,20 +248,35 @@ fn validate_project_presets(
     base: Option<&toml::Table>,
     permissions: &super::PermissionsFile,
 ) -> anyhow::Result<()> {
+    if super::profile_override(None).is_some() {
+        return Ok(());
+    }
     let roots: Vec<_> = permissions.projects.keys().map(PathBuf::from).collect();
     for root in permissions_file::runtime_roots_trust(permissions, &roots).trusted_all_roots {
-        // A Project with invalid files of its own cannot select a usable profile.
-        let Ok(project) = super::load_layers_from_base(&ctx.config, &[root], None, base.cloned())
+        // A root can reference roles defined by a sibling. Only the selected
+        // profile and its ancestors can override the user's base preset.
+        let Ok(layers) = super::project_layers(&ctx.config, &[root]) else {
+            continue;
+        };
+        let Some(profile) = layers
+            .iter()
+            .rev()
+            .find_map(|(layer, _)| layer.get("profile")?.as_str())
         else {
             continue;
         };
-        project.validate_project_permission_preset(permissions)?;
-        permissions_file::compile_effective_policy(
-            permissions,
-            project.settings.permission_preset(),
-            &[],
-            None,
-        )?;
+        let Ok(chain) = super::profile_chain(&ctx.config, profile, true) else {
+            continue;
+        };
+        let preset = chain
+            .iter()
+            .rev()
+            .find_map(|(_, layer)| layer.get("permission_preset")?.as_str());
+        if let Some(name) = preset {
+            super::validate_project_preset(permissions, name, profile)?;
+        }
+        let effective = preset.or_else(|| base?.get("permission_preset")?.as_str());
+        permissions_file::compile_effective_policy(permissions, effective, &[], None)?;
     }
     Ok(())
 }
@@ -272,11 +290,18 @@ fn validate_candidate(ctx: &SettingsContext, raw: &str) -> anyhow::Result<()> {
         .agents(&report.settings.categories()?, |_| true)?;
     let pending = super::permissions_path_from_report(path, &report);
     if pending != ctx.permissions {
-        let live = PermissionsStore::with_preset(
-            ctx.permissions.clone(),
-            report.settings.file.permission_preset.clone(),
+        // A malformed old file leaves the daemon on its last valid snapshot.
+        let live = match PermissionsStore::open(ctx.permissions.clone()) {
+            Ok(store) => store.snapshot(),
+            Err(e) => ctx.live.as_ref().ok_or(e)?.snapshot(),
+        };
+        permissions_file::compile_effective_policy(
+            &live,
+            report.settings.permission_preset(),
+            &[],
+            None,
         )?;
-        validate_project_presets(ctx, Some(&base), &live.snapshot())?;
+        validate_project_presets(ctx, Some(&base), &live)?;
     }
     let next = report.validate_with_permissions(path, pending)?;
     validate_project_presets(ctx, Some(&base), &next)?;
