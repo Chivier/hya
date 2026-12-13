@@ -44,6 +44,17 @@ If the workspace cannot be watched, Hya checks known file timestamps and sizes
 and returns no state token. On macOS, files beyond the descriptor budget are
 checked by metadata during reconciliation.
 
+An enabled native bundle exporting the [workspace driver](../developers/native-abi.md#workspace-revisions-and-restore)
+extends `/undo` and `/redo` to its workspace, including any shell changes the
+driver captured. No command changes are needed. Local edits still use the built-in
+file snapshots. The response's file list covers local paths only. When the
+driver has already restored a file to its saved state, Hya reports success even
+if the local redo snapshot exceeded the size limit. In that case redo relies
+on the driver. Keep the same
+bundle and backing store available for the turns you want to restore. If the
+driver refuses a restore, the transcript remains in place. Earlier turns without
+driver checkpoints keep their original local restore behavior.
+
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
 `{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the

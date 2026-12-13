@@ -866,6 +866,14 @@ impl Tool for Nester {
                 .into_iter()
                 .map(|s| s.name.to_string())
                 .collect();
+            if let Some(edit) = input.get("parallel_edit") {
+                let (first, second) = tokio::join!(
+                    ctx.nested.call("mutate", input["input"].clone()),
+                    ctx.nested.call("edit", edit.clone()),
+                );
+                first?;
+                return second;
+            }
             let outcome = match ctx
                 .nested
                 .call(
@@ -1111,7 +1119,134 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     assert_eq!(outcome(4)["ok"]["connected"], false);
 }
 
-async fn nested_workspace_state_is_sessions_file_revision() {
+fn nested_workspace_runtime(
+    block: Option<(usize, Arc<tokio::sync::Notify>)>,
+) -> Arc<RuntimeRegistry> {
+    use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Driver(Option<(usize, Arc<tokio::sync::Notify>)>, AtomicUsize);
+    impl NativeDriver for Driver {
+        fn name(&self) -> &str {
+            "hya.workspace.v1"
+        }
+        fn run<'a>(
+            &'a self,
+            request: DriverRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+            Box::pin(async move {
+                assert_eq!(request.args, json!({"action":"state"}));
+                if let Some((call, started)) = &self.0
+                    && self.1.fetch_add(1, Ordering::Relaxed) == *call
+                {
+                    started.notify_one();
+                    cancel.cancelled().await;
+                    if *call == 1 {
+                        return Ok(DriverReport {
+                            exit_code: 130,
+                            stderr: "cancelled".into(),
+                            ..Default::default()
+                        });
+                    }
+                    return Err(HostError::Cancelled);
+                }
+                Ok(DriverReport {
+                    stdout: "remote-head".into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    struct Owner(Vec<Arc<dyn NativeDriver>>);
+    impl hya_backend::engine::RuntimeSourceOwner for Owner {
+        fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+            &self.0
+        }
+    }
+    let runtime = Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog()));
+    runtime
+        .refresh(|r| {
+            r.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::bundle("acme/files"),
+                [1; 32],
+                Arc::new(Owner(vec![Arc::new(Driver(block, AtomicUsize::new(0)))])),
+                vec![],
+            )])
+        })
+        .unwrap();
+    runtime
+}
+
+#[tokio::test]
+async fn drain_cancels_a_pending_workspace_checkpoint() {
+    let dir = support::TestDir::new("workspace-drain");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        nested_workspace_runtime(Some((0, started.clone()))),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "state".into())
+        .await
+        .unwrap();
+    let agent = support::agent_spec("nesting-agent", "fake", dir.path());
+    let turn = engine.run_turn(session, &agent, CancellationToken::new());
+    let drain = async {
+        started.notified().await;
+        engine
+            .drain_turns(
+                hya_native_v3_wire::domain::FinishCause::Shutdown,
+                Duration::from_secs(2),
+            )
+            .await
+    };
+    let (turn, report) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(turn, drain) })
+            .await
+            .unwrap();
+    assert_eq!(turn.unwrap(), FinishReason::Cancelled);
+    assert_eq!(report.cancelled, [session]);
+    assert!(report.stragglers.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_during_the_final_workspace_checkpoint_finishes_as_cancelled() {
+    let dir = support::TestDir::new("workspace-after-cancel");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = FakeProvider::scripted_turns(vec![vec![FakeStep::Finish(FinishReason::Stop)]]);
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        nested_workspace_runtime(Some((1, started.clone()))),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "state".into())
+        .await
+        .unwrap();
+    let agent = support::agent_spec("nesting-agent", "fake", dir.path());
+    let turn = engine.run_turn(session, &agent, CancellationToken::new());
+    let cancel = async {
+        started.notified().await;
+        assert!(engine.cancel_user_turn(session));
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(turn, cancel) })
+            .await
+            .unwrap();
+    let projection = engine.store().read_projection(session).await.unwrap();
+    assert_eq!(
+        projection.session.messages.last().unwrap().finish,
+        Some(FinishReason::Cancelled)
+    );
+    assert_eq!(result.unwrap(), FinishReason::Cancelled);
+}
+
+async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
     let workdir = support::TestDir::new("nested-state");
     let written = workdir.path().join("a.txt");
     let outside = workdir.path().join("b.txt");
@@ -1127,7 +1262,11 @@ async fn nested_workspace_state_is_sessions_file_revision() {
     ]);
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog())),
+        if with_driver {
+            nested_workspace_runtime(None)
+        } else {
+            Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog()))
+        },
         crate::common::policy(&["Tool(stater)", "Edit"], &[]),
     )
     .await;
@@ -1178,8 +1317,11 @@ async fn nested_workspace_state_is_sessions_file_revision() {
             .collect();
         assert_eq!(external.len(), 1);
         assert_eq!(external[0][0].path, outside.to_string_lossy());
-    } else {
+    } else if !with_driver {
         assert_eq!(states, json!([null, null, null]));
+    }
+    if with_driver {
+        assert!(states[0].as_str().unwrap().contains("remote-head"));
     }
 }
 
@@ -1659,7 +1801,8 @@ async fn permissions_and_tools_suite_1() {
 async fn permissions_and_tools_suite_2() {
     tool_filtering_base_tools_gpt_patch_websearch_human_and_variants().await;
     nested_calls_run_in_callers_view_and_record_against_caller().await;
-    nested_workspace_state_is_sessions_file_revision().await;
+    nested_workspace_state_is_sessions_file_revision(false).await;
+    nested_workspace_state_is_sessions_file_revision(true).await;
     after_hook_rewrites_are_stamped_as_the_tools_own_change().await;
 }
 
@@ -1836,7 +1979,10 @@ impl Tool for RetargetAlias {
     }
 }
 
-struct YieldingEdit;
+#[derive(Default)]
+struct YieldingEdit {
+    read: Option<Arc<tokio::sync::Notify>>,
+}
 
 impl Tool for YieldingEdit {
     fn name(&self) -> &str {
@@ -1860,8 +2006,13 @@ impl Tool for YieldingEdit {
         Box::pin(async move {
             let file = ctx.workdir.join(input["path"].as_str().unwrap());
             let text = std::fs::read_to_string(&file)?;
-            // Both calls read before either writes if the scheduler admits both.
-            tokio::task::yield_now().await;
+            if let Some(read) = &self.read {
+                read.notify_one();
+                // Keep this write in progress while the other call resumes.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
             std::fs::write(
                 file,
                 text.replace(
@@ -1871,6 +2022,133 @@ impl Tool for YieldingEdit {
             )?;
             Ok(json!({"output": "edited"}))
         })
+    }
+}
+
+#[tokio::test]
+async fn queried_write_snapshots_the_link_destination_after_approval() {
+    use hya_backend::tool::effects::{
+        Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
+    };
+    use hya_backend::tool::{NamedTool, ResolvedTool, ToolPermission};
+
+    struct Query;
+    impl EffectQuery for Query {
+        fn query<'a>(
+            &'a self,
+            _: &'a Path,
+            calls: &'a [Candidate<'a>],
+        ) -> BoxFuture<'a, Result<Vec<ReportedEffects>, ToolError>> {
+            Box::pin(async move {
+                Ok(vec![ReportedEffects {
+                    class: EffectClass::WorkspaceWrite,
+                    exclusivity: Exclusivity::Concurrent,
+                    reads: vec![],
+                    writes: vec![calls[0].input["path"].as_str().unwrap().into()],
+                }])
+            })
+        }
+    }
+    for nested in [false, true] {
+        let dir = support::TestDir::new("approved-link");
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let link = dir.path().join("alias.txt");
+        std::fs::write(&first, "old").unwrap();
+        std::fs::write(&second, "other old").unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let tools = support::stand_in_registry();
+        let mut tool = ResolvedTool::new(
+            Arc::new(NamedTool::new("mutate", Arc::new(YieldingEdit::default()))),
+            ToolPermission::Tool,
+        );
+        tool.effect_query = Some(Arc::new(Query));
+        tools.register_resolved(tool, &[], None).unwrap();
+        tools.register(Arc::new(Nester)).unwrap();
+        let read = Arc::new(tokio::sync::Notify::new());
+        tools.remove("edit");
+        tools
+            .register_resolved(
+                ResolvedTool::new(
+                    Arc::new(YieldingEdit {
+                        read: Some(read.clone()),
+                    }),
+                    ToolPermission::Tool,
+                )
+                .with_effects(Arc::new(|input, wd| {
+                    ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                        .with_path(wd, input["path"].as_str(), true, true)
+                })),
+                &[],
+                None,
+            )
+            .unwrap();
+        let parallel = json!({"path":"second.txt","old":"other","new":"edited"});
+        let input = json!({"path":"alias.txt","old":"old","new":"new"});
+        let mut calls = if nested {
+            vec![FakeStep::ToolCall {
+                name: "nester".into(),
+                input: json!({"input":input, "parallel_edit":parallel}),
+            }]
+        } else {
+            vec![
+                FakeStep::ToolCall {
+                    name: "mutate".into(),
+                    input,
+                },
+                FakeStep::ToolCall {
+                    name: "edit".into(),
+                    input: parallel,
+                },
+            ]
+        };
+        calls.push(FakeStep::Finish(FinishReason::ToolCalls));
+        let provider =
+            FakeProvider::scripted_turns(vec![calls, vec![FakeStep::Finish(FinishReason::Stop)]]);
+        let (permission, mut asks) = PermissionPlane::new(crate::common::policy(
+            &["Tool(nester)", "Tool(edit)", "Edit"],
+            &[],
+        ));
+        let engine = Arc::new(SessionEngine::new(
+            SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+            support::test_runtime(Arc::new(tools)),
+            permission,
+            EventBus::default(),
+        ));
+        let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        let turn = spawn_mode_turn(&engine, session, dir.path());
+        let ask = next_ask(&mut asks).await;
+        tokio::time::timeout(Duration::from_secs(5), read.notified())
+            .await
+            .expect("independent edit starts during approval");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        ask.reply.send(Decision::AllowOnce).unwrap();
+        assert_eq!(join_turn(turn).await, FinishReason::Stop);
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "edited new",
+            "nested={nested}"
+        );
+        engine
+            .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "other old");
+
+        // A reported write can arrive at capture already resolved to second.txt.
+        std::fs::rename(&second, dir.path().join("moved.txt")).unwrap();
+        std::fs::write(&first, "other old").unwrap();
+        std::os::unix::fs::symlink(&first, &second).unwrap();
+        let redo = engine.unrevert_session(session).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "other old",
+            "{redo:?}"
+        );
+        assert!(redo[0].error.is_some());
     }
 }
 
@@ -1894,12 +2172,11 @@ async fn queued_effects_refresh_after_tools_that_can_retarget_paths() {
         tools.remove("edit");
         tools
             .register_resolved(
-                ResolvedTool::new(Arc::new(YieldingEdit), ToolPermission::Tool).with_effects(
-                    Arc::new(|input, wd| {
+                ResolvedTool::new(Arc::new(YieldingEdit::default()), ToolPermission::Tool)
+                    .with_effects(Arc::new(|input, wd| {
                         ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
                             .with_path(wd, input["path"].as_str(), true, true)
-                    }),
-                ),
+                    })),
                 &[],
                 None,
             )
