@@ -169,6 +169,37 @@
         "x-server-streaming": false
       }
     },
+    "/v2/bundle-registries": {
+      "get": {
+        "operationId": "Catalog.ListBundleRegistries",
+        "summary": "The bundle registries installs read from, in the order they are tried",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.ListBundleRegistries",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/bundle-registries/{name}": {
+      "put": {
+        "operationId": "Catalog.AddBundleRegistry",
+        "summary": "Add a bundle registry, or point an existing name at a new URL",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.AddBundleRegistry",
+        "x-server-streaming": false
+      },
+      "delete": {
+        "operationId": "Catalog.RemoveBundleRegistry",
+        "summary": "Remove a bundle registry (`hya bundle registry remove NAME`); removing",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.RemoveBundleRegistry",
+        "x-server-streaming": false
+      }
+    },
     "/v2/bundles": {
       "get": {
         "operationId": "Catalog.ListBundles",
@@ -243,6 +274,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/bundles:install-from-registry": {
+      "post": {
+        "operationId": "Catalog.InstallRegistryBundle",
+        "summary": "Install a bundle from a bundle registry into the user registry (what",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.InstallRegistryBundle",
+        "x-server-streaming": false
+      }
+    },
     "/v2/bundles:refresh": {
       "post": {
         "operationId": "Catalog.RefreshBundles",
@@ -273,6 +315,17 @@
           "Catalog"
         ],
         "x-grpc-method": "hya.v2.Catalog.UninstallBundle",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/bundles:update": {
+      "post": {
+        "operationId": "Catalog.UpdateBundles",
+        "summary": "Install or update a batch of bundles from the registries. Resolve",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.UpdateBundles",
         "x-server-streaming": false
       }
     },
@@ -832,6 +885,17 @@
           "Pty"
         ],
         "x-grpc-method": "hya.v2.Pty.CreateConnectToken",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/registry-bundles": {
+      "get": {
+        "operationId": "Catalog.SearchRegistryBundles",
+        "summary": "Bundles the registries offer (`hya bundle search`), read from each",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.SearchRegistryBundles",
         "x-server-streaming": false
       }
     },
@@ -2507,6 +2571,209 @@
           },
           "refresh": {
             "$ref": "#/components/schemas/RefreshBundlesResponse"
+          }
+        }
+      },
+      "InstallRegistryBundleRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "bundle": {
+            "type": "string"
+          },
+          "registry": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UpdateBundlesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "bundles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "registry": {
+            "type": "string"
+          }
+        }
+      },
+      "BundlesUpdate": {
+        "type": "object",
+        "description": "The bundles an update installed and the one refresh that followed.",
+        "properties": {
+          "bundleIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refresh": {
+            "$ref": "#/components/schemas/RefreshBundlesResponse"
+          }
+        }
+      },
+      "ListBundleRegistriesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "ListBundleRegistriesResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "registries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRegistryInfo"
+            }
+          }
+        }
+      },
+      "BundleRegistryInfo": {
+        "type": "object",
+        "description": "One bundle registry.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "official": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AddBundleRegistryRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoveBundleRegistryRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoveBundleRegistryResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "registries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRegistryInfo"
+            }
+          }
+        }
+      },
+      "SearchRegistryBundlesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "registry": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchRegistryBundlesResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "bundles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegistryBundle"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRegistryError"
+            }
+          }
+        }
+      },
+      "RegistryBundle": {
+        "type": "object",
+        "description": "One bundle a registry offers, from its index.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "latestVersion": {
+            "type": "string"
+          },
+          "runtimeKind": {
+            "type": "string"
+          },
+          "trustTier": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supportedTargets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "registry": {
+            "type": "string"
+          },
+          "installedVersion": {
+            "type": "string"
+          }
+        }
+      },
+      "BundleRegistryError": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "registry": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
           }
         }
       },

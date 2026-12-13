@@ -182,17 +182,25 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         if protocol.kind() != label {
             continue;
         }
+        let bundle_id = kinds
+            .source(label)
+            .filter(|src| *src != "core")
+            .unwrap_or_default()
+            .to_owned();
+        // A process provider that reaches its service on its own gets a
+        // form without an endpoint; one that calls an HTTP API is a custom
+        // endpoint like any other protocol.
+        if kinds.endpoint_optional(label) {
+            out.push(process_type(label, protocol.description(), bundle_id));
+            continue;
+        }
         let prefix = if kinds.process_provider(label).is_some() {
             "bundle"
         } else {
             "protocol"
         };
         out.push(pb::ProviderType {
-            bundle_id: kinds
-                .source(label)
-                .filter(|src| *src != "core")
-                .unwrap_or_default()
-                .to_owned(),
+            bundle_id,
             id: format!("{prefix}:{label}"),
             label: format!("Custom {label} endpoint"),
             description: protocol.description().into(),
@@ -268,6 +276,61 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         });
     }
     out
+}
+
+/// The type of a provider a bundle runs itself without an endpoint, such
+/// as one driving a local CLI: its process declared `endpoint: none`, so the
+/// form asks for no URL and hya writes the entry without `base_url`.
+///
+/// * `kind` - the process provider's kind.
+/// * `description` - what the bundle says it is.
+/// * `bundle_id` - the bundle that registered it.
+fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::ProviderType {
+    use pb::FormFieldKind as K;
+    let mut suggested: String = kind
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if suggested == "hya" {
+        suggested.push_str("-provider");
+    }
+    // Subscription support does not exclude API key authentication.
+    let fields = vec![
+        id_field(&suggested),
+        field(
+            "api_key",
+            "API key",
+            "Supply the key if your provider requires one. Leave empty for a provider that signs in itself.",
+            K::Secret,
+            false,
+            "",
+        ),
+        proxy_field(),
+    ];
+    pb::ProviderType {
+        id: format!("bundle:{kind}"),
+        label: kind.into(),
+        description: if description.is_empty() {
+            format!("Models served by the {bundle_id} bundle.")
+        } else {
+            description.into()
+        },
+        auth: pb::ProviderTypeAuth::ApiKey as i32,
+        kind: kind.into(),
+        suggested_provider_id: suggested,
+        oauth_type: String::new(),
+        supports_loopback: false,
+        requires_loopback: false,
+        fields,
+        bundle_id,
+    }
 }
 
 /// The form of a "paste the code" step.
@@ -412,4 +475,41 @@ pub(super) async fn cancel_provider_login(
 ) -> V2Res<pb::ProviderLogin> {
     let snap = manager(&st)?.logins().cancel(&id).map_err(api_error)?;
     Ok(Json(to_pb(&st, snap)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_endpointless_process_provider_asks_for_no_url() {
+        let t = process_type("agy", "Gemini through agy", "anyin233/agy".into());
+        assert_eq!(
+            (t.id.as_str(), t.label.as_str(), t.bundle_id.as_str()),
+            ("bundle:agy", "agy", "anyin233/agy")
+        );
+        assert_eq!(t.suggested_provider_id, "agy");
+        let keys: Vec<&str> = t.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["provider_id", "api_key", "proxy"]);
+        assert!(!t.fields[1].required);
+        // Required fields start filled, so the form can be sent as is.
+        assert!(
+            t.fields
+                .iter()
+                .filter(|f| f.required)
+                .all(|f| !f.default_value.is_empty()),
+            "{t:?}"
+        );
+        for kind in ["community.cli", "hya", &"a".repeat(256)] {
+            let t = process_type(kind, "", "test/bundle".into());
+            assert_eq!(t.kind, kind);
+            assert_eq!(t.fields[0].default_value, t.suggested_provider_id);
+            assert_ne!(t.suggested_provider_id, "hya");
+            assert!(crate::provider::valid_provider_id(&t.suggested_provider_id));
+        }
+        let keyed = process_type("x", "", "acme/x".into());
+        assert_eq!(keyed.auth, pb::ProviderTypeAuth::ApiKey as i32);
+        assert!(keyed.description.contains("acme/x"), "{keyed:?}");
+    }
 }

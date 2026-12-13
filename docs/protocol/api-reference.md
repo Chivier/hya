@@ -208,6 +208,12 @@ rebuilds that provider's route and the catalog, and emits
 | `InstallBundle` | `POST /v2/bundles:install` | `hya.v2.Catalog.InstallBundle` | `InstallBundleRequest` | `BundleChange` |
 | `UninstallBundle` | `POST /v2/bundles:uninstall` | `hya.v2.Catalog.UninstallBundle` | `UninstallBundleRequest` | `BundleChange` |
 | `SetBundleEnabled` | `POST /v2/bundles:set-enabled` | `hya.v2.Catalog.SetBundleEnabled` | `SetBundleEnabledRequest` | `BundleChange` |
+| `InstallRegistryBundle` | `POST /v2/bundles:install-from-registry` | `hya.v2.Catalog.InstallRegistryBundle` | `InstallRegistryBundleRequest` | `BundleChange` |
+| `UpdateBundles` | `POST /v2/bundles:update` | `hya.v2.Catalog.UpdateBundles` | `UpdateBundlesRequest` | `BundlesUpdate` |
+| `ListBundleRegistries` | `GET /v2/bundle-registries` | `hya.v2.Catalog.ListBundleRegistries` | `ListBundleRegistriesRequest` | `ListBundleRegistriesResponse` |
+| `AddBundleRegistry` | `PUT /v2/bundle-registries/{name}` | `hya.v2.Catalog.AddBundleRegistry` | `AddBundleRegistryRequest` | `BundleRegistryInfo` |
+| `RemoveBundleRegistry` | `DELETE /v2/bundle-registries/{name}` | `hya.v2.Catalog.RemoveBundleRegistry` | `RemoveBundleRegistryRequest` | `RemoveBundleRegistryResponse` |
+| `SearchRegistryBundles` | `GET /v2/registry-bundles` | `hya.v2.Catalog.SearchRegistryBundles` | `SearchRegistryBundlesRequest` | `SearchRegistryBundlesResponse` |
 | `SetProviderModel` | `PUT /v2/providers/{provider_id}/models` | `hya.v2.Catalog.SetProviderModel` | `SetProviderModelRequest` | `ProviderUpdate` |
 | `RemoveProviderModel` | `DELETE /v2/providers/{provider_id}/models` | `hya.v2.Catalog.RemoveProviderModel` | `RemoveProviderModelRequest` | `ProviderUpdate` |
 | `TestProviderModel` | `POST /v2/providers/{provider_id}/test` | `hya.v2.Catalog.TestProviderModel` | `TestProviderModelRequest` | `TestProviderModelResponse` |
@@ -296,6 +302,51 @@ backend's configuration profile (`hya bundle enable|disable`), then
 refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
 no agents, skills, tools, MCP servers, workflows, APIs, permission
 modes, or TUI extension.
+
+
+### `Catalog.InstallRegistryBundle`
+
+Install a bundle from a bundle registry into the user registry (what
+`hya bundle install [--registry NAME] ID[@VERSION] -y` does): resolve
+its prerequisites, download and verify the archives for this machine,
+install them as one batch, then refresh the scope. Installing a newer
+version of an installed bundle replaces it, so this also upgrades.
+
+
+### `Catalog.UpdateBundles`
+
+Install or update a batch of bundles from the registries. Resolve
+their prerequisites together, download and verify every archive,
+commit the whole batch in one transaction, then refresh the scope once.
+If any release cannot be installed, none is. Profile files are unchanged.
+
+
+### `Catalog.ListBundleRegistries`
+
+The bundle registries installs read from, in the order they are tried
+(what `hya bundle registry list` shows): hya's `official` registry
+first unless it was removed, then the added ones.
+
+
+### `Catalog.AddBundleRegistry`
+
+Add a bundle registry, or point an existing name at a new URL
+(`hya bundle registry add NAME URL`). The list is shared by every
+profile of this user.
+
+
+### `Catalog.RemoveBundleRegistry`
+
+Remove a bundle registry (`hya bundle registry remove NAME`); removing
+`official` turns hya's registry off until it is added again. Installed
+bundles stay installed.
+
+
+### `Catalog.SearchRegistryBundles`
+
+Bundles the registries offer (`hya bundle search`), read from each
+registry's index. A registry that cannot be read is reported in
+`errors`; the others are still listed.
 
 
 ### `Catalog.SetProviderModel`
@@ -1643,6 +1694,120 @@ The bundle a management call changed and the refresh that followed.
 |---|---|---|
 | `bundle_id` (1) | `string` |  |
 | `refresh` (2) | `RefreshBundlesResponse` |  |
+
+### `InstallRegistryBundleRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope of the refresh that follows. |
+| `bundle` (2) | `string` | Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`. |
+| `registry` (3) | `string` | When omitted, use the first registry offering each requested id and version. |
+| `overwrite` (4) | `bool` | Replace installed bundles that claim the same namespace. |
+
+### `UpdateBundlesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope of the refresh that follows. |
+| `bundles` (2) | `repeated string` | Releases to install, each `publisher/name@1.2.3` (or `publisher/name` for the newest), one per bundle; a client sends the releases it showed. |
+| `registry` (3) | `string` | When omitted, use the first registry offering each requested id and version. |
+
+### `BundlesUpdate`
+
+The bundles an update installed and the one refresh that followed.
+
+| Field | Type | Description |
+|---|---|---|
+| `bundle_ids` (1) | `repeated string` | Ids of the requested bundles, in request order. |
+| `refresh` (2) | `RefreshBundlesResponse` |  |
+
+### `ListBundleRegistriesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ListBundleRegistriesResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `registries` (1) | `repeated BundleRegistryInfo` | In the order installs try them. |
+
+### `BundleRegistryInfo`
+
+One bundle registry.
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` | Name `--registry` and `registry` fields take; `official` is hya's own. |
+| `url` (2) | `string` | Root URL of the registry (it serves `v2/index.json`). |
+| `official` (3) | `bool` | hya's official registry, whose artifacts must carry Sigstore proofs. |
+
+### `AddBundleRegistryRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` | ASCII letters, digits, `-`, `_` and `.`. |
+| `url` (2) | `string` | Root URL: `https://`, `http://` on a loopback host, or `file://`. |
+
+### `RemoveBundleRegistryRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` |  |
+
+### `RemoveBundleRegistryResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `registries` (1) | `repeated BundleRegistryInfo` | The registries left, in order. |
+
+### `SearchRegistryBundlesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `query` (1) | `string` | Matched case-insensitively against id, summary, tags and capabilities; empty lists every bundle. |
+| `registry` (2) | `string` | Only this registry; empty searches all of them. |
+
+### `SearchRegistryBundlesResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `bundles` (1) | `repeated RegistryBundle` | Sorted by registry order, then id. |
+| `errors` (2) | `repeated BundleRegistryError` | Registries that could not be read. |
+
+### `RegistryBundle`
+
+One bundle a registry offers, from its index.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` | `publisher/name`. |
+| `summary` (2) | `string` |  |
+| `latest_version` (3) | `string` |  |
+| `runtime_kind` (4) | `string` | `js`, `python`, `native`, ... |
+| `trust_tier` (5) | `string` | `official`, `verified`, `community` or `local`. |
+| `capabilities` (6) | `repeated string` | What it contributes, such as `providers` or `agents`. |
+| `tags` (7) | `repeated string` |  |
+| `supported_targets` (8) | `repeated string` | Platforms with a prebuilt archive; `any` for every platform. |
+| `registry` (9) | `string` | Registry that lists it. |
+| `installed_version` (10) | `string` | Version in the user registry; empty when not installed there. |
+
+### `BundleRegistryError`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `registry` (1) | `string` |  |
+| `message` (2) | `string` |  |
 
 ### `SetProviderModelRequest`
 

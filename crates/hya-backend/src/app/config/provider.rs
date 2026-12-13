@@ -20,6 +20,7 @@ use crate::app::{
         cached_auth_file, merge_account_headers,
     },
     model_cache::{self as mc, CachedModel, CatalogScope, LiteLlmPrices},
+    provider_control::SavedProviderKey,
     provider_kinds::ProviderKinds,
 };
 use crate::provider::{
@@ -334,14 +335,15 @@ impl ProviderConfig {
         self.base_url.as_deref().or_else(|| preset(id).map(|p| p.1))
     }
 
+    /// Returns the entry's kind and base URL. The URL is empty when the
+    /// entry has none: a kind whose process provider declared
+    /// `endpoint: none` needs no URL, and the kinds are not known while the
+    /// file is parsed, so [`require_endpoint`] checks it once they are.
     pub(super) fn endpoint(&self, id: &str) -> anyhow::Result<(&str, &str)> {
         let kind = self
             .effective_kind(id)
             .with_context(|| format!("provider {id} requires kind"))?;
-        let url = self
-            .effective_base_url(id)
-            .with_context(|| format!("provider {id} requires base_url"))?;
-        Ok((kind, url))
+        Ok((kind, self.effective_base_url(id).unwrap_or("")))
     }
 }
 
@@ -464,6 +466,28 @@ pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     } else {
         Ok(raw.into())
     }
+}
+
+/// Checks that a provider has a base URL unless its kind declared it needs
+/// none.
+///
+/// * `kinds` - the registered provider kinds.
+/// * `id` - the provider id, for the message.
+/// * `kind` - the provider's kind.
+/// * `url` - its configured base URL, empty when unset.
+pub(crate) fn require_endpoint(
+    kinds: &ProviderKinds,
+    id: &str,
+    kind: &str,
+    url: &str,
+) -> Result<(), String> {
+    if !url.is_empty() {
+        return validate_base_url(url);
+    }
+    if !kinds.endpoint_optional(kind) {
+        return Err(format!("provider {id} requires base_url"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_base_url(url: &str) -> Result<(), String> {
@@ -698,7 +722,9 @@ pub(super) fn resolve_providers_filtered(
             "invalid provider id: {id}"
         );
         let (kind, base_url) = p.endpoint(id)?;
-        validate_base_url(base_url).map_err(|e| anyhow::anyhow!("provider {id}: {e}"))?;
+        if !base_url.is_empty() {
+            validate_base_url(base_url).map_err(|e| anyhow::anyhow!("provider {id}: {e}"))?;
+        }
         let (mut seen, mut models) = (BTreeSet::new(), Vec::new());
         for m in &p.models {
             let (raw_id, det) = match m {
@@ -835,6 +861,25 @@ fn variant_labels(kinds: &ProviderKinds, pr: &dyn Protocol) -> Vec<String> {
 }
 
 impl ParsedProvider {
+    pub(super) fn require_endpoint(&self, kinds: &ProviderKinds) -> Result<(), String> {
+        require_endpoint(kinds, &self.id, &self.kind, &self.base_url)
+    }
+
+    pub(super) fn validate_endpoints(&self, kinds: &ProviderKinds) -> Result<(), String> {
+        // Unloaded bundles leave their declarations on disk. Only registered
+        // protocols can say whether a missing endpoint is valid.
+        if !self.base_url.is_empty() || kinds.protocol(&self.kind).is_none() {
+            return Ok(());
+        }
+        self.require_endpoint(kinds)?;
+        for model in &self.models {
+            if let Some(pr) = kinds.protocol(&model.kind) {
+                require_endpoint(kinds, &self.id, pr.kind(), &self.base_url)?;
+            }
+        }
+        Ok(())
+    }
+
     fn discovery_endpoint<'a>(
         &'a self,
         account: Option<(Option<&'a str>, &'a BTreeMap<String, String>)>,
@@ -1312,6 +1357,8 @@ fn build_route(
     ms: &[ModelEntry],
     sh: bool,
 ) -> anyhow::Result<PlannedRoute> {
+    // A model can override the provider's default protocol.
+    require_endpoint(kinds, &p.id, pr.kind(), &p.base_url).map_err(anyhow::Error::msg)?;
     let (pc, ids) = (
         p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache()),
         ms.iter().map(|m| m.id.clone()),
@@ -1575,6 +1622,9 @@ async fn discover(
         scope: None,
         error,
     };
+    if let Err(e) = p.require_endpoint(kinds) {
+        return mk(cred.status(), PCR::Unavailable, None, Some(e));
+    }
     let (entry, cur) = if let Some(path) = &cred.saved {
         let auth = cached_auth_file(path.clone());
         let entry = match auth.credential_for(&p.id, None, false) {
@@ -1732,7 +1782,7 @@ pub(crate) async fn probe_provider(
     id: &str,
     kind: &str,
     url: &str,
-    key: Option<&str>,
+    key: SavedProviderKey<'_>,
     proxy: Option<&str>,
     kinds: &ProviderKinds,
 ) -> Result<DiscoveryResult, ConfigEditError> {
@@ -1740,8 +1790,8 @@ pub(crate) async fn probe_provider(
         .protocol(kind)
         .cloned()
         .ok_or_else(|| ConfigEditError::Invalid(unknown_kind(kind, kinds)))?;
-    validate_base_url(url).map_err(ConfigEditError::Invalid)?;
-    let p = ParsedProvider {
+    require_endpoint(kinds, id, kind, url).map_err(ConfigEditError::Invalid)?;
+    let mut p = ParsedProvider {
         id: id.into(),
         kind: kind.into(),
         base_url: url.into(),
@@ -1749,12 +1799,30 @@ pub(crate) async fn probe_provider(
             .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?,
         ..Default::default()
     };
-    let cred = ProviderCred {
-        token: key
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned),
-        ..Default::default()
+    let cred = match key {
+        SavedProviderKey::Keep => {
+            // Use the same account, headers and endpoint as live discovery
+            // when previewing the current provider with its saved credentials.
+            let models = load_models_at(&super::active_models_path()?)?;
+            if let Some(existing) = models.providers.get(id).filter(|e| e.enabled)
+                && let (known_kind, known_url) = existing.endpoint(id)?
+                && known_url.trim_end_matches('/') == url
+                && kinds
+                    .protocol(known_kind)
+                    .is_some_and(|k| k.kind() == pr.kind())
+            {
+                p.api_key = existing.api_key.clone();
+                p.headers = expand_hdrs(&existing.headers, true)?;
+                resolve_cred(&p)?
+            } else {
+                ProviderCred::default()
+            }
+        }
+        SavedProviderKey::Set(token) => ProviderCred {
+            token: Some(token.to_owned()),
+            ..Default::default()
+        },
+        SavedProviderKey::Remove => ProviderCred::default(),
     };
     Ok(discover(kinds, &p, &cred, pr).await)
 }
@@ -2551,6 +2619,140 @@ mod tests {
     use crate::app::provider_kinds::load_from_active;
     use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
     use crate::provider::{OAuthHttpClient, OAuthLoginRequest, ReqwestOAuthHttpClient};
+
+    /// Loads two mock process providers: `cli-proc` declares
+    /// `endpoint: none`, `http-proc` declares nothing.
+    async fn endpoint_kinds() -> Arc<ProviderKinds> {
+        const MOCK_PY: &str = r#"import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        base = {"aliases": [], "description": "mock", "min_output_tokens": 1}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocol_version": 1,
+            "plugin": {"id": "mock-endpoint", "version": "0.1.0", "kind": "bun"},
+            "tools": [], "hooks": [],
+            "providers": [
+                dict(base, kind="cli-proc", endpoint="none", supports_subscription_auth=True),
+                dict(base, kind="http-proc"),
+            ],
+        }}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "shutdown":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}) + "\n")
+        sys.stdout.flush()
+        break
+"#;
+        let prepared = prepare_package(BundleSource::new(
+            "mock-endpoint",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/provider-endpoint
+  version: 0.1.0
+  publisher: test
+namespace: mock-endpoint
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", MOCK_PY.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            unsatisfied: Vec::new(),
+            prerequisite_failures: Default::default(),
+            installed: vec![prepared],
+            profile_overrides: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        load_from_active(&active).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_provider_whose_kind_declares_no_endpoint_needs_no_base_url() {
+        let kinds = endpoint_kinds().await;
+        assert!(kinds.endpoint_optional("cli-proc"));
+        assert!(!kinds.endpoint_optional("http-proc"));
+        assert!(!kinds.endpoint_optional("openai"));
+
+        // The file parses without base_url; the kind decides once known.
+        let file = parse_models(
+            "schema_version = 1\n[providers.agy]\nkind = \"cli-proc\"\n\n[providers.web]\nkind = \"http-proc\"\n",
+        )
+        .unwrap();
+        let parsed = resolve_providers_filtered(&file, None, None, false).unwrap();
+        assert!(parsed.iter().all(|p| p.base_url.is_empty()));
+        assert_eq!(require_endpoint(&kinds, "agy", "cli-proc", ""), Ok(()));
+        assert_eq!(
+            require_endpoint(&kinds, "web", "http-proc", ""),
+            Err("provider web requires base_url".into())
+        );
+        assert_eq!(
+            require_endpoint(&kinds, "web", "http-proc", "https://x.example"),
+            Ok(())
+        );
+
+        // A per-model HTTP codec still needs an endpoint.
+        let file = parse_models(
+            "schema_version = 1\n[providers.agy]\nkind = 'cli-proc'\nmodels = [{ id = 'web', kind = 'openai' }]\n",
+        ).unwrap();
+        let parsed = resolve_providers_filtered(&file, None, None, false).unwrap();
+        let plan = plan_one(
+            &parsed[0],
+            &ProviderCred::default(),
+            kinds.protocol("cli-proc").unwrap(),
+            &[],
+            None,
+            &kinds,
+        );
+        assert!(matches!(plan, Err(e) if e.to_string().contains("requires base_url")));
+
+        // A present base_url is still checked while parsing.
+        let bad = parse_models(
+            "schema_version = 1\n[providers.agy]\nkind = \"cli-proc\"\nbase_url = \"ftp://x\"\n",
+        )
+        .unwrap();
+        assert!(resolve_providers_filtered(&bad, None, None, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn removing_the_endpoint_preserves_models_that_override_the_protocol() {
+        use crate::app::provider_control::persist_provider_upsert;
+        let kinds = endpoint_kinds().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let models = dir.path().join("models.toml");
+        let before = "schema_version = 1\n[providers.agy]\nkind = 'cli-proc'\nbase_url = 'https://models.example'\nmodels = [{id = 'web', kind = 'openai'}]\n";
+        std::fs::write(&cfg, "schema_version = 3\n").unwrap();
+        std::fs::write(&models, before).unwrap();
+        let result = persist_provider_upsert(
+            &cfg,
+            "agy",
+            "cli-proc",
+            "",
+            SavedProviderKey::Keep,
+            None,
+            None,
+            &kinds,
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&models).unwrap(), before);
+        assert!(
+            matches!(result, Err(ConfigEditError::Invalid(e)) if e.contains("requires base_url"))
+        );
+    }
 
     async fn mock_oauth_kinds(redirect_file: &Path) -> Arc<ProviderKinds> {
         let server_py = format!(

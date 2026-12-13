@@ -185,6 +185,9 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/models" => get(cat::list_models);
         "/v2/bundles" => get(cat::list_bundles);
         "/v2/bundles:{verb}" => post(cat::bundle_verb);
+        "/v2/bundle-registries" => get(cat::list_bundle_registries);
+        "/v2/bundle-registries/{name}" => put(cat::add_bundle_registry).delete(cat::remove_bundle_registry);
+        "/v2/registry-bundles" => get(cat::search_registry_bundles);
         "/v2/providers" => get(cat::list_providers);
         "/v2/providers/{provider_id}" => get(cat::get_provider).put(cat::upsert_provider).delete(cat::remove_provider);
         "/v2/providers/{provider_id}/refresh" => post(cat::refresh_provider);
@@ -529,8 +532,9 @@ pub(crate) fn query_request_pairs<'a, T: DeserializeOwned>(
             continue;
         }
         let val = match v.as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
+            "true" | "false" if !matches!(k.as_str(), "query" | "registry") => {
+                Value::Bool(v == "true")
+            }
             _ => Value::String(v.clone()),
         };
         if let Some(f @ ("cursor" | "limit")) = k.strip_prefix("page.") {

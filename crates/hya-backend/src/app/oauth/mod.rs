@@ -257,6 +257,7 @@ pub(super) async fn login_if_active(
     }
     let (provider_config, saved) = config::with_oauth_provider(
         &config_path,
+        kinds,
         p,
         &kind,
         &base_url,
@@ -944,6 +945,19 @@ base_url = "https://configured.invalid/v1"
     }
 
     #[tokio::test]
+    async fn an_unloaded_bundle_without_an_endpoint_does_not_block_other_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.toml");
+        let before = "schema_version = 1\n[providers.offline]\nkind = 'unloaded-cli'\n";
+        std::fs::write(&path, before).unwrap();
+        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+        login(opts, &kinds).await.unwrap();
+        let written = std::fs::read_to_string(path).unwrap();
+        assert!(written.contains("[providers.oauth-test]"));
+        assert!(written.contains("kind = 'unloaded-cli'"));
+    }
+
+    #[tokio::test]
     async fn invalid_or_rejected_login_preflight_leaves_models_and_auth_unchanged() {
         // 1. Duplicate label & mismatched selected account identity leave existing auth & models unchanged.
         for duplicate_label in [true, false] {
@@ -997,6 +1011,10 @@ base_url = "https://configured.invalid/v1"
             ("schema_version = 1\n[providers.oauth-test\n", false),
             (
                 "schema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\n",
+                true,
+            ),
+            (
+                "schema_version = 1\n[providers.other]\nkind = 'test-oauth'\n",
                 true,
             ),
         ] {

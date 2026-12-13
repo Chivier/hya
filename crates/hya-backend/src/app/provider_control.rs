@@ -58,6 +58,7 @@ pub struct ProviderManager {
     logins: Arc<crate::app::provider_login::ProviderLogins>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SavedProviderKey<'a> {
     Keep,
     Set(&'a str),
@@ -110,11 +111,11 @@ pub(crate) async fn persist_provider_upsert(
     if kinds.protocol(kind).is_none() {
         return Err(CE::Invalid(config::unknown_kind(kind, kinds)));
     }
-    config::validate_base_url(url).map_err(CE::Invalid)?;
+    config::require_endpoint(kinds, id, kind, url).map_err(CE::Invalid)?;
     // Checked here for a message that names the provider; models.toml
     // validation would reject it too, but only after the entry is built.
     config::validated_proxy(id, proxy).map_err(|e| CE::Invalid(format!("{e:#}")))?;
-    config::upsert_provider_entry(cfg_path, id, kind, url, proxy)?;
+    config::upsert_provider_entry(cfg_path, id, kind, url, proxy, kinds)?;
     match key {
         SavedProviderKey::Keep => {}
         SavedProviderKey::Set(k) => {

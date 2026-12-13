@@ -754,6 +754,9 @@ export type ProviderDiscoveredModelWire = {
   readonly cost?: ProviderModelCostWire | null
 }
 
+export type ProviderEndpointWire = ("required") |
+("none")
+
 export type ProviderKindInfo = {
   readonly kind: string
   readonly aliases?: ReadonlyArray<string>
@@ -765,6 +768,7 @@ export type ProviderKindInfo = {
   readonly reasoning_variant_labels?: ReadonlyArray<string>
   readonly supports_subscription_auth?: boolean
   readonly oauth?: ProviderOAuthInfo | null
+  readonly endpoint?: ProviderEndpointWire
 }
 
 export type ProviderModelCostWire = {
@@ -1466,8 +1470,13 @@ export function isProviderDiscoveredModelWire(value: unknown): value is Provider
   return isRecord(value) && ("id" in value && typeof value["id"] === "string") && (value["display_name"] === undefined || (value["display_name"] === null || typeof value["display_name"] === "string")) && (value["reasoning_default"] === undefined || (value["reasoning_default"] === null || typeof value["reasoning_default"] === "string")) && (value["reasoning_variants"] === undefined || (Array.isArray(value["reasoning_variants"]) && value["reasoning_variants"].every((item: unknown) => typeof item === "string"))) && (value["context_limit"] === undefined || (value["context_limit"] === null || (typeof value["context_limit"] === "number" && Number.isInteger(value["context_limit"]) && value["context_limit"] >= 0))) && (value["output_limit"] === undefined || (value["output_limit"] === null || (typeof value["output_limit"] === "number" && Number.isInteger(value["output_limit"]) && value["output_limit"] >= 0))) && (value["tools"] === undefined || (value["tools"] === null || typeof value["tools"] === "boolean")) && (value["image_input"] === undefined || (value["image_input"] === null || typeof value["image_input"] === "boolean")) && (value["cost"] === undefined || (value["cost"] === null || isProviderModelCostWire(value["cost"])))
 }
 
+export function isProviderEndpointWire(value: unknown): value is ProviderEndpointWire {
+  return (value === "required") ||
+    (value === "none")
+}
+
 export function isProviderKindInfo(value: unknown): value is ProviderKindInfo {
-  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && (value["aliases"] === undefined || (Array.isArray(value["aliases"]) && value["aliases"].every((item: unknown) => typeof item === "string"))) && ("description" in value && typeof value["description"] === "string") && (value["min_output_tokens"] === undefined || (typeof value["min_output_tokens"] === "number" && Number.isInteger(value["min_output_tokens"]) && value["min_output_tokens"] >= 0)) && (value["prompt_cache"] === undefined || typeof value["prompt_cache"] === "boolean") && (value["tool_images"] === undefined || typeof value["tool_images"] === "boolean") && (value["reasoning_replay"] === undefined || isReasoningReplayWire(value["reasoning_replay"])) && (value["reasoning_variant_labels"] === undefined || (Array.isArray(value["reasoning_variant_labels"]) && value["reasoning_variant_labels"].every((item: unknown) => typeof item === "string"))) && (value["supports_subscription_auth"] === undefined || typeof value["supports_subscription_auth"] === "boolean") && (value["oauth"] === undefined || (value["oauth"] === null || isProviderOAuthInfo(value["oauth"])))
+  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && (value["aliases"] === undefined || (Array.isArray(value["aliases"]) && value["aliases"].every((item: unknown) => typeof item === "string"))) && ("description" in value && typeof value["description"] === "string") && (value["min_output_tokens"] === undefined || (typeof value["min_output_tokens"] === "number" && Number.isInteger(value["min_output_tokens"]) && value["min_output_tokens"] >= 0)) && (value["prompt_cache"] === undefined || typeof value["prompt_cache"] === "boolean") && (value["tool_images"] === undefined || typeof value["tool_images"] === "boolean") && (value["reasoning_replay"] === undefined || isReasoningReplayWire(value["reasoning_replay"])) && (value["reasoning_variant_labels"] === undefined || (Array.isArray(value["reasoning_variant_labels"]) && value["reasoning_variant_labels"].every((item: unknown) => typeof item === "string"))) && (value["supports_subscription_auth"] === undefined || typeof value["supports_subscription_auth"] === "boolean") && (value["oauth"] === undefined || (value["oauth"] === null || isProviderOAuthInfo(value["oauth"]))) && (value["endpoint"] === undefined || isProviderEndpointWire(value["endpoint"]))
 }
 
 export function isProviderModelCostWire(value: unknown): value is ProviderModelCostWire {

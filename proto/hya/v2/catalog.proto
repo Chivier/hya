@@ -92,6 +92,51 @@ service Catalog {
   // hya.http: POST /v2/bundles:set-enabled
   rpc SetBundleEnabled(SetBundleEnabledRequest) returns (BundleChange);
 
+  // Install a bundle from a bundle registry into the user registry (what
+  // `hya bundle install [--registry NAME] ID[@VERSION] -y` does): resolve
+  // its prerequisites, download and verify the archives for this machine,
+  // install them as one batch, then refresh the scope. Installing a newer
+  // version of an installed bundle replaces it, so this also upgrades.
+  //
+  // hya.http: POST /v2/bundles:install-from-registry
+  rpc InstallRegistryBundle(InstallRegistryBundleRequest) returns (BundleChange);
+
+  // Install or update a batch of bundles from the registries. Resolve
+  // their prerequisites together, download and verify every archive,
+  // commit the whole batch in one transaction, then refresh the scope once.
+  // If any release cannot be installed, none is. Profile files are unchanged.
+  //
+  // hya.http: POST /v2/bundles:update
+  rpc UpdateBundles(UpdateBundlesRequest) returns (BundlesUpdate);
+
+  // The bundle registries installs read from, in the order they are tried
+  // (what `hya bundle registry list` shows): hya's `official` registry
+  // first unless it was removed, then the added ones.
+  //
+  // hya.http: GET /v2/bundle-registries
+  rpc ListBundleRegistries(ListBundleRegistriesRequest) returns (ListBundleRegistriesResponse);
+
+  // Add a bundle registry, or point an existing name at a new URL
+  // (`hya bundle registry add NAME URL`). The list is shared by every
+  // profile of this user.
+  //
+  // hya.http: PUT /v2/bundle-registries/{name}
+  rpc AddBundleRegistry(AddBundleRegistryRequest) returns (BundleRegistryInfo);
+
+  // Remove a bundle registry (`hya bundle registry remove NAME`); removing
+  // `official` turns hya's registry off until it is added again. Installed
+  // bundles stay installed.
+  //
+  // hya.http: DELETE /v2/bundle-registries/{name}
+  rpc RemoveBundleRegistry(RemoveBundleRegistryRequest) returns (RemoveBundleRegistryResponse);
+
+  // Bundles the registries offer (`hya bundle search`), read from each
+  // registry's index. A registry that cannot be read is reported in
+  // `errors`; the others are still listed.
+  //
+  // hya.http: GET /v2/registry-bundles
+  rpc SearchRegistryBundles(SearchRegistryBundlesRequest) returns (SearchRegistryBundlesResponse);
+
   // Write one model's entry (with its metadata overrides) into the
   // provider's `models:` in `config.yaml` and apply it live. The model id
   // travels in the body because ids may contain `/` or `:`.
@@ -482,6 +527,108 @@ message SetBundleEnabledRequest {
 message BundleChange {
   string bundle_id = 1;
   RefreshBundlesResponse refresh = 2;
+}
+
+message InstallRegistryBundleRequest {
+  // Directory scope of the refresh that follows.
+  string directory = 1;
+  // Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`.
+  string bundle = 2;
+  // When omitted, use the first registry offering each requested id and version.
+  string registry = 3;
+  // Replace installed bundles that claim the same namespace.
+  bool overwrite = 4;
+}
+
+message UpdateBundlesRequest {
+  // Directory scope of the refresh that follows.
+  string directory = 1;
+  // Releases to install, each `publisher/name@1.2.3` (or `publisher/name`
+  // for the newest), one per bundle; a client sends the releases it showed.
+  repeated string bundles = 2;
+  // When omitted, use the first registry offering each requested id and version.
+  string registry = 3;
+}
+
+// The bundles an update installed and the one refresh that followed.
+message BundlesUpdate {
+  // Ids of the requested bundles, in request order.
+  repeated string bundle_ids = 1;
+  RefreshBundlesResponse refresh = 2;
+}
+
+message ListBundleRegistriesRequest {}
+
+message ListBundleRegistriesResponse {
+  // In the order installs try them.
+  repeated BundleRegistryInfo registries = 1;
+}
+
+// One bundle registry.
+message BundleRegistryInfo {
+  // Name `--registry` and `registry` fields take; `official` is hya's own.
+  string name = 1;
+  // Root URL of the registry (it serves `v2/index.json`).
+  string url = 2;
+  // hya's official registry, whose artifacts must carry Sigstore proofs.
+  bool official = 3;
+}
+
+message AddBundleRegistryRequest {
+  // ASCII letters, digits, `-`, `_` and `.`.
+  string name = 1;
+  // Root URL: `https://`, `http://` on a loopback host, or `file://`.
+  string url = 2;
+}
+
+message RemoveBundleRegistryRequest {
+  string name = 1;
+}
+
+message RemoveBundleRegistryResponse {
+  // The registries left, in order.
+  repeated BundleRegistryInfo registries = 1;
+}
+
+message SearchRegistryBundlesRequest {
+  // Matched case-insensitively against id, summary, tags and capabilities;
+  // empty lists every bundle.
+  string query = 1;
+  // Only this registry; empty searches all of them.
+  string registry = 2;
+}
+
+message SearchRegistryBundlesResponse {
+  // Sorted by registry order, then id.
+  repeated RegistryBundle bundles = 1;
+  // Registries that could not be read.
+  repeated BundleRegistryError errors = 2;
+}
+
+// One bundle a registry offers, from its index.
+message RegistryBundle {
+  // `publisher/name`.
+  string id = 1;
+  string summary = 2;
+  string latest_version = 3;
+  // `js`, `python`, `native`, ...
+  string runtime_kind = 4;
+  // `official`, `verified`, `community` or `local`.
+  string trust_tier = 5;
+  // What it contributes, such as `providers` or `agents`.
+  repeated string capabilities = 6;
+  repeated string tags = 7;
+  // Platforms with a prebuilt archive; `any` for every platform.
+  repeated string supported_targets = 8;
+  // Registry that lists it.
+  string registry = 9;
+  // Version in the user registry; empty when not installed there.
+  string installed_version = 10;
+}
+
+message BundleRegistryError {
+  string registry = 1;
+  string message = 2;
 }
 
 message SetProviderModelRequest {

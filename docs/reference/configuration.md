@@ -352,7 +352,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs. |
 | `catalog.discover_local` | `bool` | `true` | Probe local Ollama and LM Studio endpoints automatically. |
 | `providers.<id>.kind` | `string` | Preset default | Protocol codec (`anthropic`, `openai`, `google`, `grok`, etc.). Required for custom provider IDs. |
-| `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs. |
+| `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs, unless `kind` is a bundle's process provider that declares `endpoint: "none"` (it reaches its service on its own, such as through a local CLI). |
 | `providers.<id>.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (`auth.json` takes priority). |
 | `providers.<id>.enabled` | `bool` | `true` | Enable or disable this provider route. |
 | `providers.<id>.headers` | `map<string, string>` | `{}` | Extra HTTP headers sent on requests to this provider. |

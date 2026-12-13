@@ -845,6 +845,26 @@ pub enum ModelFallbackOutcomeWire {
     GiveUp,
 }
 
+/// Whether a provider kind sends requests to the `base_url` of its
+/// `models.toml` entry. A kind that reaches its service on its own (such as
+/// one driving a local CLI) declares `none`, so the entry may omit
+/// `base_url` and clients do not ask for one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderEndpointWire {
+    #[default]
+    Required,
+    None,
+}
+
+impl ProviderEndpointWire {
+    /// Returns whether this is the default, `required`.
+    #[must_use]
+    pub fn is_required(&self) -> bool {
+        *self == Self::Required
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningReplayWire {
@@ -895,6 +915,8 @@ pub struct ProviderKindInfo {
     pub supports_subscription_auth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<ProviderOAuthInfo>,
+    #[serde(default, skip_serializing_if = "ProviderEndpointWire::is_required")]
+    pub endpoint: ProviderEndpointWire,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1296,6 +1318,25 @@ pub struct ProviderOAuthRevokeResult {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_endpoint_defaults_to_required_and_none_round_trips() {
+        let base = serde_json::json!({"kind": "agy", "description": "agy"});
+        let info: ProviderKindInfo = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(info.endpoint, ProviderEndpointWire::Required);
+        // The default is left out, so older hosts still read the handshake.
+        assert!(
+            serde_json::to_value(&info)
+                .unwrap()
+                .get("endpoint")
+                .is_none()
+        );
+        let mut none = base;
+        none["endpoint"] = "none".into();
+        let info: ProviderKindInfo = serde_json::from_value(none).unwrap();
+        assert_eq!(info.endpoint, ProviderEndpointWire::None);
+        assert_eq!(serde_json::to_value(&info).unwrap()["endpoint"], "none");
+    }
 
     #[test]
     fn oauth_registration_requires_http_base_url_without_userinfo() {
