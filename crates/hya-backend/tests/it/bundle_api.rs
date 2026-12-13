@@ -600,6 +600,10 @@ async fn bundles_update_together_or_not_at_all() -> TestResult {
             .build()?,
         url: info["url"].as_str().ok_or("no url")?.into(),
     };
+    let (st, body) = api
+        .send(Method::DELETE, "/v2/bundle-registries/official", None)
+        .await?;
+    assert_eq!(st, 200, "{body}");
     let url = versioned_registry(
         root,
         &[
@@ -641,10 +645,12 @@ async fn bundles_update_together_or_not_at_all() -> TestResult {
         )
         .await?;
     assert_ne!(st, 200, "{body}");
-    assert_eq!(
-        version(api.row("", "local/alpha", "user").await?),
-        Some(json!("1.0.0"))
-    );
+    for id in ["local/alpha", "local/beta"] {
+        assert_eq!(
+            version(api.row("", id, "user").await?),
+            Some(json!("1.0.0"))
+        );
+    }
 
     let (st, body) = api
         .post(
