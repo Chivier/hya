@@ -1267,7 +1267,7 @@ What a finished sign-in saved.
 | Field | Type | Description |
 |---|---|---|
 | `login_id` (1) | `string` | Sign-in id. |
-| `string> values` (2) | `map<string,` | Values of the current step's fields, by key. |
+| `values` (2) | `map<string, string>` | Values of the current step's fields, by key. |
 
 ### `CancelProviderLoginRequest`
 
@@ -1315,7 +1315,7 @@ One endpoint a published bundle registers.
 | `bundle` (2) | `string` | Bundle identity id; contains `/`, so HTTP carries it percent-encoded as one path segment. |
 | `method` (3) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` (HTTP: the request method). |
 | `path` (4) | `string` | Request path below the bundle mount with a leading `/` (for example `/items/42`); segments may be percent-encoded. |
-| `string> query` (5) | `map<string,` | Query parameters passed to the process verbatim (HTTP: the query string). |
+| `query` (5) | `map<string, string>` | Query parameters passed to the process verbatim (HTTP: the query string). |
 | `body` (6) | `google.protobuf.Value` | JSON request body; absent for none (HTTP: the request body, at most 512 KiB). |
 | `body_json` (7) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
@@ -1327,7 +1327,7 @@ One endpoint a published bundle registers.
 | `bundle` (1) | `string` | Bundle identity id (HTTP: one percent-encoded path segment). |
 | `method` (2) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
 | `path` (3) | `string` | Request path below the bundle mount with a leading `/`. |
-| `string> query` (4) | `map<string,` | Query parameters passed to the process verbatim. |
+| `query` (4) | `map<string, string>` | Query parameters passed to the process verbatim. |
 | `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
 | `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
@@ -2577,7 +2577,7 @@ stdio transport: launch a local command.
 |---|---|---|
 | `command` (1) | `string` | Executable to launch. |
 | `args` (2) | `repeated string` | Arguments passed to the executable. |
-| `string> env` (3) | `map<string,` | Extra environment variables for the child process. |
+| `env` (3) | `map<string, string>` | Extra environment variables for the child process. |
 
 ### `UrlTransport`
 
@@ -3360,7 +3360,7 @@ State snapshot of one PTY session.
 | `cols` (3) | `uint32` | Initial terminal width in columns. |
 | `rows` (4) | `uint32` | Initial terminal height in rows. |
 | `cwd` (5) | `string` | Absolute working directory for the shell; defaults to the scope directory. |
-| `string> env` (6) | `map<string,` | Extra environment variables for the shell process. |
+| `env` (6) | `map<string, string>` | Extra environment variables for the shell process. |
 
 ### `GetPtyRequest`
 

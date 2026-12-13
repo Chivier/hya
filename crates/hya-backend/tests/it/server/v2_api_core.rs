@@ -1386,6 +1386,34 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
     )
     .await?
     .error_for_status()?;
+    client
+        .post(format!("{}/v2/projects", server.url))
+        .json(&json!({"name":"multi","roots":[scratch.0, sibling]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    // A local profile on the first root outranks the sibling's shared one.
+    std::fs::write(
+        scratch.0.join("profiles/unused.toml"),
+        "permission_preset = 'unused'\n",
+    )?;
+    std::fs::write(
+        scratch.0.join(".hya/config.local.toml"),
+        "profile = 'project'\n",
+    )?;
+    std::fs::write(
+        sibling.join(".hya/config.toml"),
+        "profile = 'unused'\n[roles]\ndep = 'hya/offline'\n",
+    )?;
+    patch(
+        "PERMISSIONS",
+        json!([{"path":["presets","unused"],"value":{"default_mode":"plan"}}]),
+    )
+    .await?
+    .error_for_status()?;
+    patch("PERMISSIONS", json!([{"path":["presets","unused"]}]))
+        .await?
+        .error_for_status()?;
     let before = std::fs::read_to_string(&cfg)?;
     let response = patch(
         "CONFIG",

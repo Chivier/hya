@@ -31,7 +31,10 @@ ep!(json update_settings(st, req: pb::UpdateSettingsRequest) -> pb::SettingsStat
     let needs_restart = file == UserFile::Config && (st.reload_control().is_none()
         || edits.iter().any(|(path, _)| !live_setting(path)));
     let settings = st.user_settings.clone();
-    let changed = tokio::task::spawn_blocking(move || us::update_user_file(context(&settings), file, &edits))
+    let projects: Vec<Vec<std::path::PathBuf>> = st.store().list_projects().await?.into_iter()
+        .map(|row| row.project.roots.into_iter().map(Into::into).collect())
+        .collect();
+    let changed = tokio::task::spawn_blocking(move || us::update_user_file(context(&settings), file, &edits, &projects))
         .await
         .map_err(|e| V2Error::internal(format!("settings update task: {e}")))?
         .map_err(|e| V2Error::invalid_argument(format!("{e:#}")))?;
