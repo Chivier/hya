@@ -31,7 +31,7 @@ use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
-use crate::core_kernel::kernel::tools::blocking_mutation::track;
+use crate::core_kernel::kernel::tools::blocking_mutation::{WRITE_PREFLIGHT, track};
 use crate::core_kernel::kernel::tools::process_group::with_shell_job_context;
 use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
 use crate::core_kernel::output_cap::{cap_tool_output_spilling, cap_tool_output_with_policy};
@@ -2080,10 +2080,14 @@ pub(crate) struct ExecutionContext {
     raw_input: Option<Arc<str>>,
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
+    write_preflight: Arc<AtomicBool>,
 }
 
 impl ExecutionContext {
     pub(crate) async fn take_secondary(&self, cap: &mut FileCapture) {
+        if self.write_preflight.load(Ordering::Relaxed) {
+            *cap = FileCapture::default();
+        }
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
     }
 }
@@ -2174,6 +2178,7 @@ pub(crate) async fn execute_body(
                 .then(|| Arc::new(()) as Arc<dyn Send + Sync>)
         }),
     };
+    let body = WRITE_PREFLIGHT.scope(exec.write_preflight.clone(), body);
     let run = th::CONTEXT.scope(meta, track(mutations.clone(), body));
     let r = tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r };
     mutations.close();

@@ -387,6 +387,7 @@ struct WriteArgs {
 }
 
 async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    let started = blocking_mutation::prepare_write();
     check_cancel(ctx)?;
     let WriteArgs { path, content } = args(input)?;
     ensure!(!path.is_empty(), "write requires a non-empty `path` string");
@@ -404,6 +405,7 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
             .assert(Action::Edit, Resource::Path(path.clone()))
             .await?;
         check_cancel(ctx)?;
+        started();
         let WriteHandleOutcome::Handled(reply) = r
             .write_uri(ctx.session, &path, &content)
             .await
@@ -425,6 +427,7 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     let (existed, content) = blocking_mutation::spawn(move || {
         match OpenOptions::new().write(true).truncate(true).open(&ef) {
             Ok(mut f) => {
+                started();
                 f.write_all(text.as_bytes())?;
                 Ok((true, text))
             }
@@ -432,7 +435,9 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
                 if let Some(p) = ef.parent() {
                     fs::create_dir_all(p)?;
                 }
-                fs::write(ef, &text)?;
+                let mut f = fs::File::create(ef)?;
+                started();
+                f.write_all(text.as_bytes())?;
                 Ok((false, text))
             }
             Err(e) => Err(ToolError::Io(e)),
@@ -477,6 +482,7 @@ struct EditArgs {
 }
 
 async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    let started = blocking_mutation::prepare_write();
     check_cancel(ctx)?;
     let EditArgs { path, old, new } = args(input)?;
     ensure!(!path.is_empty(), "edit requires a non-empty `path` string");
@@ -514,7 +520,9 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        fs::write(ef, &text)?;
+        let mut f = fs::File::create(ef)?;
+        started();
+        f.write_all(text.as_bytes())?;
         Ok((text.len(), start, old, new))
     })
     .await

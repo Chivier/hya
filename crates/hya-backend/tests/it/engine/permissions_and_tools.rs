@@ -1187,6 +1187,87 @@ async fn nested_workspace_state_is_sessions_file_revision() {
 /// would rewrite it.
 const FORMATTED_HEADER: &str = "// formatted\n";
 
+#[tokio::test]
+async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
+    struct WaitForShell(std::path::PathBuf);
+    impl NativeHook for WaitForShell {
+        fn id(&self) -> &str {
+            "test.wait-for-shell"
+        }
+        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+            &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
+        }
+        fn tool_execute_after<'a>(
+            &'a self,
+            input: NativeToolAfterInput,
+        ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+        {
+            Box::pin(async move {
+                if input.tool == "edit" {
+                    assert!(!matches!(input.result, NativeToolResult::Ok { .. }));
+                    std::fs::write(self.0.join("rejected"), "").unwrap();
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        while !self.0.join("done").exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("parallel shell did not write while edit was finishing");
+                }
+                Ok(NativeToolAfterOutcome::Continue {
+                    result: input.result,
+                })
+            })
+        }
+    }
+
+    let dir = support::TestDir::new("failed-edit");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "original").unwrap();
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "edit".into(),
+                input: json!({"path":"a.txt", "old":"missing", "new":"replacement"}),
+            },
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: json!({"command":"for i in {1..500}; do if test -f rejected; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]);
+    let engine = support::engine_with_provider(Arc::new(provider), crate::common::bypass())
+        .await
+        .with_hook_list(vec![Arc::new(WaitForShell(dir.path().to_owned()))]);
+    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "edit and run shell".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(
+            session,
+            &support::agent_spec("build", "fake", dir.path()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "shell");
+    let undo = engine
+        .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "shell",
+        "{:?}",
+        undo.files
+    );
+    assert!(undo.files.is_empty(), "{:?}", undo.files);
+}
+
 struct FormatAfterWrite {
     workdir: std::path::PathBuf,
 }
