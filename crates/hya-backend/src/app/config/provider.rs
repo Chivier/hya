@@ -864,6 +864,21 @@ impl ParsedProvider {
         require_endpoint(kinds, &self.id, &self.kind, &self.base_url)
     }
 
+    pub(super) fn validate_endpoints(&self, kinds: &ProviderKinds) -> Result<(), String> {
+        // Unloaded bundles leave their declarations on disk. Only registered
+        // protocols can say whether a missing endpoint is valid.
+        if !self.base_url.is_empty() || kinds.protocol(&self.kind).is_none() {
+            return Ok(());
+        }
+        self.require_endpoint(kinds)?;
+        for model in &self.models {
+            if let Some(pr) = kinds.protocol(&model.kind) {
+                require_endpoint(kinds, &self.id, pr.kind(), &self.base_url)?;
+            }
+        }
+        Ok(())
+    }
+
     fn discovery_endpoint<'a>(
         &'a self,
         account: Option<(Option<&'a str>, &'a BTreeMap<String, String>)>,
@@ -2691,6 +2706,33 @@ assets:
         )
         .unwrap();
         assert!(resolve_providers_filtered(&bad, None, None, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn removing_the_endpoint_preserves_models_that_override_the_protocol() {
+        use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
+        let kinds = endpoint_kinds().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let models = dir.path().join("models.toml");
+        let before = "schema_version = 1\n[providers.agy]\nkind = 'cli-proc'\nbase_url = 'https://models.example'\nmodels = [{id = 'web', kind = 'openai'}]\n";
+        std::fs::write(&cfg, "schema_version = 3\n").unwrap();
+        std::fs::write(&models, before).unwrap();
+        let result = persist_provider_upsert(
+            &cfg,
+            "agy",
+            "cli-proc",
+            "",
+            SavedProviderKey::Keep,
+            None,
+            None,
+            &kinds,
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&models).unwrap(), before);
+        assert!(
+            matches!(result, Err(ConfigEditError::Invalid(e)) if e.contains("requires base_url"))
+        );
     }
 
     async fn mock_oauth_kinds(redirect_file: &Path) -> Arc<ProviderKinds> {

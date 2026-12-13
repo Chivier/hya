@@ -114,7 +114,7 @@ pub(crate) async fn persist_provider_upsert(
     // Checked here for a message that names the provider; models.toml
     // validation would reject it too, but only after the entry is built.
     config::validated_proxy(id, proxy).map_err(|e| CE::Invalid(format!("{e:#}")))?;
-    config::upsert_provider_entry(cfg_path, id, kind, url, proxy)?;
+    config::upsert_provider_entry(cfg_path, id, kind, url, proxy, kinds)?;
     match key {
         SavedProviderKey::Keep => {}
         SavedProviderKey::Set(k) => {
