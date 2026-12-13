@@ -170,15 +170,16 @@ fn git_cmd(dir: &Path, args: &[&str]) {
 
 #[tokio::test]
 async fn reported_uri_preserves_the_declared_local_write_for_undo() {
-    undo_mixed_write(false).await;
+    undo_mixed_write(false, true).await;
 }
 
 #[tokio::test]
 async fn reported_uri_and_local_directory_preserve_the_child_write_for_undo() {
-    undo_mixed_write(true).await;
+    undo_mixed_write(true, true).await;
+    undo_mixed_write(true, false).await;
 }
 
-async fn undo_mixed_write(directory: bool) {
+async fn undo_mixed_write(directory: bool, existing: bool) {
     use hya_backend::tool::effects::{
         Candidate, EffectClass, EffectQuery, EffectSelector, Exclusivity, ReportedEffects,
     };
@@ -225,13 +226,18 @@ async fn undo_mixed_write(directory: bool) {
     tools.remove("write");
     tools.register_resolved(write, &[], None).unwrap();
     let dir = support::TestDir::new("revert-uri");
-    std::fs::create_dir(dir.path().join("out")).unwrap();
     let file = dir.path().join("out/local.txt");
-    std::fs::write(&file, "before").unwrap();
-    std::os::unix::fs::symlink("local.txt", dir.path().join("out/link.txt")).unwrap();
+    let input_path = if existing {
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        std::fs::write(&file, "before").unwrap();
+        std::os::unix::fs::symlink("local.txt", dir.path().join("out/link.txt")).unwrap();
+        "out/link.txt"
+    } else {
+        "out/local.txt"
+    };
     let provider = FakeProvider::scripted_turns(tool_turn(
         "write",
-        json!({"path":"out/link.txt","content":"after"}),
+        json!({"path":input_path,"content":"after"}),
     ));
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
@@ -256,7 +262,7 @@ async fn undo_mixed_write(directory: bool) {
         .unwrap();
     assert_eq!(undo.files.len(), 1, "{:?}", undo.files);
     assert!(undo.files[0].error.is_none(), "{:?}", undo.files);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    assert_eq!(read_opt(&file).as_deref(), existing.then_some("before"));
     engine.unrevert_session(session).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
 }
