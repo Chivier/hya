@@ -943,7 +943,7 @@ pub struct UpsertProviderRequest {
     pub provider_id: ::prost::alloc::string::String,
     /// Protocol kind: one of `ListProvidersResponse.protocols` or one of its
     /// aliases (`openai-compatible` and `openai-completion` for `openai`);
-    /// another value is rejected with `PROVIDER_INVALID_REQUEST`.
+    /// another value is rejected with `invalid_argument`.
     #[prost(string, tag = "3")]
     #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
     pub kind: ::prost::alloc::string::String,
@@ -961,7 +961,7 @@ pub struct UpsertProviderRequest {
     /// (for example `<http://127.0.0.1:7890`>), overriding `HTTPS_PROXY`. Absent
     /// keeps the current setting; empty removes it; a value is written to the
     /// provider's `models.toml` entry. Another scheme is rejected with
-    /// `PROVIDER_INVALID_REQUEST`.
+    /// `invalid_argument`.
     #[prost(string, optional, tag = "6")]
     #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
     pub proxy: ::core::option::Option<::prost::alloc::string::String>,

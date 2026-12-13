@@ -1300,6 +1300,7 @@ async fn upsert_proxy_inner() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_argument");
     assert!(
         std::fs::read_to_string(&models_toml)
             .unwrap()

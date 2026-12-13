@@ -1488,10 +1488,10 @@ Provider detail with its model rows.
 |---|---|---|
 | `directory` (1) | `string` | Directory context (unused; providers are process-wide). |
 | `provider_id` (2) | `string` | Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is reserved for the offline provider). |
-| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `PROVIDER_INVALID_REQUEST`. |
+| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `invalid_argument`. |
 | `base_url` (4) | `string` | API root, `http://` or `https://` (for example `https://api.openai.com/v1`). |
 | `api_key` (5) | `optional string` | API key to save in `auth/<id>.yaml`; absent or empty keeps the current credential. |
-| `proxy` (6) | `optional string` | `http://` or `https://` proxy to send this provider's requests through (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent keeps the current setting; empty removes it; a value is written to the provider's `models.toml` entry. Another scheme is rejected with `PROVIDER_INVALID_REQUEST`. |
+| `proxy` (6) | `optional string` | `http://` or `https://` proxy to send this provider's requests through (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent keeps the current setting; empty removes it; a value is written to the provider's `models.toml` entry. Another scheme is rejected with `invalid_argument`. |
 
 ### `RefreshProviderRequest`
 
