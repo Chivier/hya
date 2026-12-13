@@ -603,6 +603,20 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         sd.clone()
     );
     assert_err(
+        get_json(&app, "/v2/bundle-registries").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+    );
+    assert_eq!(
+        grpc_code(
+            CatalogClient::new(ch.clone())
+                .list_bundle_registries(pb::ListBundleRegistriesRequest::default())
+                .await
+        ),
+        tonic::Code::Unavailable,
+    );
+    covered.insert("Catalog.ListBundleRegistries");
+    assert_err(
         get_json(&app, "/v2/bundles").await,
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",

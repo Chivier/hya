@@ -400,6 +400,34 @@ async fn bundle_registries_are_managed_searched_and_installed_from() -> TestResu
     assert_eq!(body["name"], "fixture");
     assert_eq!(body.get("official").and_then(Value::as_bool), None);
     assert_eq!(api.registry_names().await?, ["fixture"]);
+    // Concurrent changes must both survive, even for names that look like booleans.
+    let (first, second) = tokio::try_join!(
+        api.send(
+            Method::PUT,
+            "/v2/bundle-registries/true",
+            Some(json!({"url":url}))
+        ),
+        api.send(
+            Method::PUT,
+            "/v2/bundle-registries/false",
+            Some(json!({"url":url}))
+        ),
+    )?;
+    assert_eq!((first.0, second.0), (200, 200));
+    let sdk = hya_api::sdk::Sdk::for_local_daemon(&api.url, "")?;
+    let result = sdk.search_registry_bundles("false", "true").await?;
+    assert!(result.bundles.is_empty());
+    for name in ["true", "false"] {
+        let (st, body) = api
+            .send(
+                Method::DELETE,
+                &format!("/v2/bundle-registries/{name}"),
+                None,
+            )
+            .await?;
+        assert_eq!(st, 200, "{body}");
+    }
+
     for (path, body) in [
         (
             "/v2/bundle-registries/bad",
@@ -435,10 +463,21 @@ async fn bundle_registries_are_managed_searched_and_installed_from() -> TestResu
         .await?;
     assert_eq!(st, 404);
 
+    // A failed connection to the first registry must not hide a later match.
+    let offline = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let (st, body) = api
+        .send(
+            Method::PUT,
+            "/v2/bundle-registries/official",
+            Some(json!({"url":format!("http://{offline}")})),
+        )
+        .await?;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(api.registry_names().await?, ["official", "fixture"]);
     let (st, body) = api
         .post(
             "/v2/bundles:install-from-registry",
-            json!({"bundle": "local/greet", "registry": "fixture"}),
+            json!({"bundle": "local/greet"}),
         )
         .await?;
     assert_eq!(st, 200, "{body}");
@@ -455,6 +494,10 @@ async fn bundle_registries_are_managed_searched_and_installed_from() -> TestResu
             .ok_or("installed")?["state"],
         "active"
     );
+    let (st, body) = api
+        .send(Method::DELETE, "/v2/bundle-registries/official", None)
+        .await?;
+    assert_eq!(st, 200, "{body}");
     let (_, body) = api.send(Method::GET, "/v2/registry-bundles", None).await?;
     assert_eq!(body["bundles"][0]["installedVersion"], "1.0.0", "{body}");
 

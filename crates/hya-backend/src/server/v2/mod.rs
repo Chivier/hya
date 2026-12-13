@@ -532,8 +532,9 @@ pub(crate) fn query_request_pairs<'a, T: DeserializeOwned>(
             continue;
         }
         let val = match v.as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
+            "true" | "false" if !matches!(k.as_str(), "query" | "registry") => {
+                Value::Bool(v == "true")
+            }
             _ => Value::String(v.clone()),
         };
         if let Some(f @ ("cursor" | "limit")) = k.strip_prefix("page.") {

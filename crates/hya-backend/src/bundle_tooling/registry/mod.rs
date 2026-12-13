@@ -213,22 +213,28 @@ impl RegistryConfig {
         }
         out
     }
-    pub(crate) fn upsert(mut self, e: RegistryEntry) -> anyhow::Result<()> {
+    pub(crate) fn upsert(e: RegistryEntry) -> anyhow::Result<()> {
         e.validate()?;
-        match self.registries.iter_mut().find(|r| r.name == e.name) {
+        let path = cfg_path();
+        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let mut cfg = Self::load()?;
+        match cfg.registries.iter_mut().find(|r| r.name == e.name) {
             Some(s) => *s = e,
-            None => self.registries.push(e),
+            None => cfg.registries.push(e),
         }
-        atomic_json(&cfg_path(), &self)
+        atomic_json(&path, &cfg)
     }
-    pub(crate) fn remove(mut self, name: &str) -> anyhow::Result<()> {
-        ensure!(
-            self.entries().iter().any(|r| r.name == name),
-            "unknown registry {name:?}"
-        );
-        self.registries.retain(|r| r.name != name);
-        self.official_disabled |= name == "official";
-        atomic_json(&cfg_path(), &self)
+    pub(crate) fn remove(name: &str) -> anyhow::Result<Option<Vec<RegistryEntry>>> {
+        let path = cfg_path();
+        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let mut cfg = Self::load()?;
+        if !cfg.entries().iter().any(|r| r.name == name) {
+            return Ok(None);
+        }
+        cfg.registries.retain(|r| r.name != name);
+        cfg.official_disabled |= name == "official";
+        atomic_json(&path, &cfg)?;
+        Ok(Some(cfg.entries()))
     }
     pub(crate) fn clients(&self, sel: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
         if let Some(u) = sel.filter(|s| s.contains("://")) {
@@ -385,7 +391,10 @@ impl RegistryClient {
         match resp.status() {
             StatusCode::NOT_FOUND => return Ok(Fetch::Missing),
             StatusCode::NOT_MODIFIED if etag.is_some() => return Ok(Fetch::Unchanged),
-            st => ensure!(st.is_success(), "GET {url}: HTTP {st}"),
+            st => {
+                resp.error_for_status_ref()?;
+                ensure!(st.is_success(), "GET {url}: HTTP {st}");
+            }
         }
         if let Some(len) = resp.content_length() {
             ensure!(len <= limit as u64, "response exceeds {limit} bytes: {url}");
@@ -1547,12 +1556,26 @@ pub(crate) async fn find_bundle(
     cs: &[RegistryClient],
     id: &str,
 ) -> anyhow::Result<(RegistryClient, RegistryBundleManifest)> {
+    let mut unavailable = None;
     for c in cs {
-        if let Some(m) = c.bundle(id).await? {
-            return Ok((c.clone(), m));
+        match c.bundle(id).await {
+            Ok(Some(m)) => return Ok((c.clone(), m)),
+            Ok(None) => {}
+            // Keep the registry order and surface malformed manifests immediately.
+            Err(e)
+                if e.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+                    err.is_connect()
+                        || err.is_timeout()
+                        || err.is_body()
+                        || err.status().is_some_and(|status| status.is_server_error())
+                }) =>
+            {
+                unavailable.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
         }
     }
-    Err(RegistryError::BundleNotFound(id.into()).into())
+    Err(unavailable.unwrap_or_else(|| RegistryError::BundleNotFound(id.into()).into()))
 }
 pub(crate) async fn find_profile(
     cs: &[RegistryClient],

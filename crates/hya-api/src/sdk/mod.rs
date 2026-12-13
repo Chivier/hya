@@ -346,6 +346,23 @@ impl Sdk {
             .await?)
     }
 
+    /// Each registry has its own request timeout. Wait for the results from
+    /// all registries, including partial results when one is unavailable.
+    pub async fn search_registry_bundles(
+        &self,
+        query: &str,
+        registry: &str,
+    ) -> SRes<pb::SearchRegistryBundlesResponse> {
+        let q = jq([
+            (!query.is_empty()).then(|| format!("query={}", enc(query))),
+            (!registry.is_empty()).then(|| format!("registry={}", enc(registry))),
+        ]);
+        Ok(self
+            .1
+            .send(Method::GET, "/v2/registry-bundles", q.as_deref(), NB, true)
+            .await?)
+    }
+
     /// Installs a bundle from the bundle registries. Not bounded by the
     /// local-daemon request timeout: it downloads archives and runs the
     /// install's self-checks and a catalog refresh.
@@ -476,7 +493,6 @@ impl Sdk {
         list_bundle_registries() -> pb::ListBundleRegistriesResponse : GET "/v2/bundle-registries";
         add_bundle_registry(name: &str, url: &str) -> pb::BundleRegistryInfo : PUT format!("/v2/bundle-registries/{}", enc(name)), b = &pb::AddBundleRegistryRequest { name: name.into(), url: url.into() };
         remove_bundle_registry(name: &str) -> pb::RemoveBundleRegistryResponse : DELETE format!("/v2/bundle-registries/{}", enc(name));
-        search_registry_bundles(query: &str, registry: &str) -> pb::SearchRegistryBundlesResponse : GET "/v2/registry-bundles", q = jq([(!query.is_empty()).then(|| format!("query={}", enc(query))), (!registry.is_empty()).then(|| format!("registry={}", enc(registry)))]);
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
         reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
         check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);

@@ -885,10 +885,9 @@ async fn user_records() -> anyhow::Result<BTreeMap<String, InstalledBundleSummar
     Ok(summaries)
 }
 pub(super) async fn reg_manage(cmd: RegistryCommand) -> anyhow::Result<()> {
-    let cfg = RegistryConfig::load()?;
     match cmd {
         RegistryCommand::List { json } => {
-            let e = cfg.entries();
+            let e = RegistryConfig::load()?.entries();
             if json {
                 print_json(&e)?;
             } else {
@@ -897,10 +896,12 @@ pub(super) async fn reg_manage(cmd: RegistryCommand) -> anyhow::Result<()> {
                 }
             }
         }
-        RegistryCommand::Add { name, url } => cfg.upsert(RegistryEntry { name, url })?,
-        RegistryCommand::Remove { name } => cfg.remove(&name)?,
+        RegistryCommand::Add { name, url } => RegistryConfig::upsert(RegistryEntry { name, url })?,
+        RegistryCommand::Remove { name } => {
+            RegistryConfig::remove(&name)?.with_context(|| format!("unknown registry {name:?}"))?;
+        }
         RegistryCommand::Refresh { name } => {
-            for c in cfg.clients(name.as_deref())? {
+            for c in RegistryConfig::load()?.clients(name.as_deref())? {
                 println!("{}: {} bundles", c.name(), c.index().await?.bundles.len());
             }
         }

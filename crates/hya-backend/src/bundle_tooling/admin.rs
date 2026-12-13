@@ -810,7 +810,7 @@ impl BundleManager {
             .validate()
             .map_err(|e| invalid(format!("invalid bundle registry: {e:#}")))?;
         let saved = entry.clone();
-        blocking(move || RegistryConfig::load()?.upsert(entry)).await?;
+        blocking(move || RegistryConfig::upsert(entry)).await?;
         Ok(saved.into())
     }
 
@@ -823,15 +823,16 @@ impl BundleManager {
         &self,
         name: String,
     ) -> Result<Vec<RegistryView>, BundleControlError> {
-        let known = self.registries().await?;
-        if !known.iter().any(|r| r.name == name) {
-            return Err(err(
-                BUNDLE_NOT_FOUND,
-                format!("unknown bundle registry `{name}`"),
-            ));
-        }
-        blocking(move || RegistryConfig::load()?.remove(&name)).await?;
-        self.registries().await
+        let key = name.clone();
+        let entries = blocking(move || RegistryConfig::remove(&key))
+            .await?
+            .ok_or_else(|| {
+                err(
+                    BUNDLE_NOT_FOUND,
+                    format!("unknown bundle registry `{name}`"),
+                )
+            })?;
+        Ok(entries.into_iter().map(RegistryView::from).collect())
     }
 
     /// Lists what the registries offer, matched against `query`.
