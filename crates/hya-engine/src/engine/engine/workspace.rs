@@ -1,7 +1,9 @@
 //! Optional workspace revisions supplied by a native driver in the session binding.
 use std::collections::{HashMap, HashSet};
 
-use hya_native_v3_wire::domain::{Event, MessageId, MessageProjection, Projection, SessionId};
+use hya_native_v3_wire::domain::{
+    Event, FileState, MessageId, MessageProjection, Projection, SessionId,
+};
 use serde_json::{Value, json};
 
 use tokio_util::sync::CancellationToken;
@@ -132,6 +134,9 @@ fn plan<'a>(
     let mut current = None;
     let mut open = None;
     for event in events {
+        if event["kind"] == "restoring" {
+            continue;
+        }
         let p = &event["payload"];
         let owner = p["owner"].as_str().ok_or_else(invalid)?;
         let rev = p["revision"].as_str().ok_or_else(invalid)?;
@@ -183,8 +188,9 @@ impl SessionEngine {
         lease: &TurnLease,
         proj: &Projection,
         messages: &[MessageProjection],
-        redo: bool,
+        snapshots: Option<&mut Vec<FileState>>,
     ) -> Result<Option<Event>, CoreError> {
+        let redo = snapshots.is_none();
         let Some(events) = proj.extensions.get(WORKSPACE).and_then(Value::as_array) else {
             return Ok(None);
         };
@@ -206,10 +212,36 @@ impl SessionEngine {
             .ok_or_else(|| {
                 CoreError::Invalid(format!("restore requires workspace driver {}", r.owner))
             })?;
+        // A lost reply must retry the same CAS, even if the driver already advanced.
+        let history = events.iter().filter(|e| e["kind"] != "restoring").count();
+        let operation = format!("{session}:{history}:{}:{redo}", messages[0].id);
+        if let Some(saved) = snapshots.filter(|s| !s.is_empty()) {
+            // A driver may also restore local paths. Keep the original redo preimages.
+            if let Some(pending) = events
+                .iter()
+                .rev()
+                .find(|e| e["kind"] == "restoring" && e["payload"]["operation_id"] == operation)
+            {
+                *saved = serde_json::from_value(pending["payload"]["saved"].clone())
+                    .map_err(CoreError::bundle)?;
+            } else {
+                self.emit_for_actor(
+                    None,
+                    session,
+                    Event::Extension {
+                        session,
+                        bundle: WORKSPACE.into(),
+                        kind: "restoring".into(),
+                        payload: json!({"operation_id":operation,"saved":saved}),
+                    },
+                )
+                .await?;
+            }
+        }
         let revision = ws
             .run(
                 session,
-                json!({"action":"restore","expected":r.expected,"target":r.target}),
+                json!({"action":"restore","expected":r.expected,"target":r.target,"operation_id":operation}),
                 &cancel,
             )
             .await?;
@@ -217,7 +249,7 @@ impl SessionEngine {
             session,
             bundle: WORKSPACE.into(),
             kind: "restored".into(),
-            payload: json!({"owner":r.owner,"revision":revision,"target":r.target}),
+            payload: json!({"owner":r.owner,"revision":revision,"target":r.target,"operation_id":operation}),
         }))
     }
 }

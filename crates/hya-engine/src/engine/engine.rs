@@ -1378,13 +1378,13 @@ impl SessionEngine {
             );
         }
         let revision = self
-            .restore_workspace(&lease, &proj, &msgs[idx..], false)
+            .restore_workspace(&lease, &proj, &msgs[idx..], Some(&mut snapshots))
             .await
             .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(targets.len());
         for ((path, restored, observed), saved) in targets.into_iter().zip(snapshots) {
             files.push(
-                self.restore_file(session, path, restored, saved, observed)
+                self.restore_file(session, path, restored, saved, observed, revision.is_some())
                     .await,
             );
         }
@@ -1408,14 +1408,21 @@ impl SessionEngine {
             .clone()
             .ok_or(RevertError::NoRevertPending)?;
         let revision = self
-            .restore_workspace(&lease, &proj, &revert.hidden, true)
+            .restore_workspace(&lease, &proj, &revert.hidden, None)
             .await
             .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(revert.files.len());
         for f in revert.files {
             files.push(if f.can_redo() {
-                self.restore_file(session, f.path, f.saved, f.restored, f.observed)
-                    .await
+                self.restore_file(
+                    session,
+                    f.path,
+                    f.saved,
+                    f.restored,
+                    f.observed,
+                    revision.is_some(),
+                )
+                .await
             } else {
                 let error = if f.error.is_none() && !f.restored.restorable() && f.saved.restorable()
                 {
@@ -1448,6 +1455,7 @@ impl SessionEngine {
         restored: FileState,
         saved: FileState,
         observed: bool,
+        workspace_restored: bool,
     ) -> FileRestore {
         let error = match (&saved, restored.restorable()) {
             // A revert would lose content that redo could not bring back.
@@ -1457,6 +1465,14 @@ impl SessionEngine {
             (_, true) if restored == saved => verify_restore_snapshot(Path::new(&path), &saved)
                 .await
                 .err(),
+            (_, true)
+                if workspace_restored
+                    && verify_restore_snapshot(Path::new(&path), &restored)
+                        .await
+                        .is_ok() =>
+            {
+                None
+            }
             (_, true) => self
                 .write_state(session, Path::new(&path), &restored, &saved)
                 .await

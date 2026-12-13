@@ -321,7 +321,7 @@ and a JSON argument attachment to `Run`.
 | Arguments | Required behavior |
 | --- | --- |
 | `{"action":"state"}` | Return a stable, nonempty revision for the session's current workspace. Include enough identity to reject a restore in another workspace. |
-| `{"action":"restore","expected":"R2","target":"R1"}` | Restore the content of R1 only if the workspace still matches R2. Check the precondition atomically with the write. Return the actual resulting revision, which can differ from R1. |
+| `{"action":"restore","expected":"R2","target":"R1","operation_id":"ID"}` | Restore the content of R1 only if the workspace still matches R2. Check the precondition atomically with the write. Return the actual resulting revision, which can differ from R1. |
 
 Return the opaque revision as UTF-8 stdout with exit code zero. Surrounding whitespace
 is trimmed. Use a nonzero exit code and a reason in stderr to refuse an operation.
@@ -332,12 +332,21 @@ request. A cancelled turn can lack an `after` checkpoint, preventing undo across
 
 The host records `before` and `after` alongside the assistant message boundaries as
 `hya.workspace.v1` extension events. Their payload contains `owner`, `message` and
-`revision`. Each successful restore records `owner`, `target` and the resulting
+`revision`. Before undoing a turn with local file changes, the host
+persists the redo snapshots in a `restoring` event keyed by `operation_id`.
+Each successful restore records `operation_id`, `owner`, `target` and the resulting
 `revision` in a `restored` event in the same batch as the transcript change.
 Additional undos apply to the newly hidden messages. Redo restores the whole hidden
 range. Incomplete or discontinuous history, an unavailable owner or a refused restore
 blocks the transcript change with `failed_precondition`. A driver manages its own
 storage. Its write and the host event append are separate transactions.
+
+Commit the opaque operation ID and resulting revision atomically with the driver
+write. If the reply or host commit was lost, the host retries with the same ID.
+For identical arguments in the same session and workspace, return the recorded
+result without writing again only while it is still the current revision. Refuse
+a replay after an unrelated change, even if that change recreated the expected
+revision. A new undo or redo after a successful host commit has a new ID.
 
 ### Pending interactions
 

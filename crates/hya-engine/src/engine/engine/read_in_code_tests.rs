@@ -55,6 +55,7 @@ async fn undo_preserves_editor_saves_after_preflight() {
                 restored,
                 saved,
                 false,
+                false,
             )
             .await;
         assert_eq!(
@@ -123,6 +124,7 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
                 size: bytes.len() as u64,
             },
             saved,
+            false,
             false,
         )
         .await;
