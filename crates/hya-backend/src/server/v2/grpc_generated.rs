@@ -30,6 +30,7 @@ routes! {
     "/hya.v2.Catalog/UninstallBundle" POST "/v2/bundles:uninstall" UninstallBundleRequest BundleChange;
     "/hya.v2.Catalog/SetBundleEnabled" POST "/v2/bundles:set-enabled" SetBundleEnabledRequest BundleChange;
     "/hya.v2.Catalog/InstallRegistryBundle" POST "/v2/bundles:install-from-registry" InstallRegistryBundleRequest BundleChange;
+    "/hya.v2.Catalog/UpdateBundles" POST "/v2/bundles:update" UpdateBundlesRequest BundlesUpdate;
     "/hya.v2.Catalog/ListBundleRegistries" GET "/v2/bundle-registries" ListBundleRegistriesRequest ListBundleRegistriesResponse;
     "/hya.v2.Catalog/AddBundleRegistry" PUT "/v2/bundle-registries/{name}" AddBundleRegistryRequest BundleRegistryInfo;
     "/hya.v2.Catalog/RemoveBundleRegistry" DELETE "/v2/bundle-registries/{name}" RemoveBundleRegistryRequest RemoveBundleRegistryResponse;

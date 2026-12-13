@@ -318,6 +318,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/bundles:update": {
+      "post": {
+        "operationId": "Catalog.UpdateBundles",
+        "summary": "Update several installed bundles from the bundle registries at once",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.UpdateBundles",
+        "x-server-streaming": false
+      }
+    },
     "/v2/commands": {
       "get": {
         "operationId": "Catalog.ListCommands",
@@ -2578,6 +2589,39 @@
           },
           "overwrite": {
             "type": "boolean"
+          }
+        }
+      },
+      "UpdateBundlesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "bundles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "registry": {
+            "type": "string"
+          }
+        }
+      },
+      "BundlesUpdate": {
+        "type": "object",
+        "description": "The bundles an update installed and the one refresh that followed.",
+        "properties": {
+          "bundleIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refresh": {
+            "$ref": "#/components/schemas/RefreshBundlesResponse"
           }
         }
       },

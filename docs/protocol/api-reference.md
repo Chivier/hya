@@ -209,6 +209,7 @@ rebuilds that provider's route and the catalog, and emits
 | `UninstallBundle` | `POST /v2/bundles:uninstall` | `hya.v2.Catalog.UninstallBundle` | `UninstallBundleRequest` | `BundleChange` |
 | `SetBundleEnabled` | `POST /v2/bundles:set-enabled` | `hya.v2.Catalog.SetBundleEnabled` | `SetBundleEnabledRequest` | `BundleChange` |
 | `InstallRegistryBundle` | `POST /v2/bundles:install-from-registry` | `hya.v2.Catalog.InstallRegistryBundle` | `InstallRegistryBundleRequest` | `BundleChange` |
+| `UpdateBundles` | `POST /v2/bundles:update` | `hya.v2.Catalog.UpdateBundles` | `UpdateBundlesRequest` | `BundlesUpdate` |
 | `ListBundleRegistries` | `GET /v2/bundle-registries` | `hya.v2.Catalog.ListBundleRegistries` | `ListBundleRegistriesRequest` | `ListBundleRegistriesResponse` |
 | `AddBundleRegistry` | `PUT /v2/bundle-registries/{name}` | `hya.v2.Catalog.AddBundleRegistry` | `AddBundleRegistryRequest` | `BundleRegistryInfo` |
 | `RemoveBundleRegistry` | `DELETE /v2/bundle-registries/{name}` | `hya.v2.Catalog.RemoveBundleRegistry` | `RemoveBundleRegistryRequest` | `RemoveBundleRegistryResponse` |
@@ -310,6 +311,16 @@ Install a bundle from a bundle registry into the user registry (what
 its prerequisites, download and verify the archives for this machine,
 install them as one batch, then refresh the scope. Installing a newer
 version of an installed bundle replaces it, so this also upgrades.
+
+
+### `Catalog.UpdateBundles`
+
+Update several installed bundles from the bundle registries at once
+(what `hya bundle upgrade` does for the listed releases): resolve them
+and their prerequisites together, download and verify every archive,
+install them in one registry transaction, then refresh the scope once,
+so sessions see one new bundle generation instead of one per bundle.
+If any release cannot be installed, none is.
 
 
 ### `Catalog.ListBundleRegistries`
@@ -1695,6 +1706,24 @@ The bundle a management call changed and the refresh that followed.
 | `bundle` (2) | `string` | Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`. |
 | `registry` (3) | `string` | Registry name to install from; empty tries every registry in order. |
 | `overwrite` (4) | `bool` | Replace installed bundles that claim the same namespace. |
+
+### `UpdateBundlesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope of the refresh that follows. |
+| `bundles` (2) | `repeated string` | Releases to install, each `publisher/name@1.2.3` (or `publisher/name` for the newest), one per bundle; a client sends the releases it showed. |
+| `registry` (3) | `string` | Registry name to install from; empty tries every registry in order. |
+
+### `BundlesUpdate`
+
+The bundles an update installed and the one refresh that followed.
+
+| Field | Type | Description |
+|---|---|---|
+| `bundle_ids` (1) | `repeated string` | Ids of the requested bundles, in request order. |
+| `refresh` (2) | `RefreshBundlesResponse` |  |
 
 ### `ListBundleRegistriesRequest`
 

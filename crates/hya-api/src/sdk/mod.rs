@@ -374,6 +374,16 @@ impl Sdk {
         Ok(self.1.send(Method::POST, path, None, Some(r), true).await?)
     }
 
+    /// Updates several installed bundles from the bundle registries in one
+    /// batch and one refresh. Not bounded by the local-daemon request
+    /// timeout, for the same reasons as [`Self::install_registry_bundle`].
+    pub async fn update_bundles(&self, r: &pb::UpdateBundlesRequest) -> SRes<pb::BundlesUpdate> {
+        Ok(self
+            .1
+            .send(Method::POST, "/v2/bundles:update", None, Some(r), true)
+            .await?)
+    }
+
     pub async fn bootstrap(&self) -> SRes<pb::Bootstrap> {
         Ok(self.1.get("/v2/bootstrap", self.dq().as_deref()).await?)
     }
