@@ -1173,7 +1173,7 @@ One kind of provider a person can add.
 
 | Field | Type | Description |
 |---|---|---|
-| `id` (1) | `string` | Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a custom endpoint, or `sign-in:<oauth_type>` for a sign-in flow. |
+| `id` (1) | `string` | Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a custom endpoint, `bundle:<kind>` for a provider a bundle runs itself (a process provider, such as one that drives a local CLI), or `sign-in:<oauth_type>` for a sign-in flow. |
 | `label` (2) | `string` | Short name for a picker. |
 | `description` (3) | `string` | One line on what the type is for. |
 | `auth` (4) | `ProviderTypeAuth` | How it authenticates. |
@@ -1182,7 +1182,8 @@ One kind of provider a person can add.
 | `oauth_type` (7) | `string` | For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`. |
 | `supports_loopback` (8) | `bool` | For a sign-in flow: whether it can finish through hya's loopback listener, which needs a browser on the server's machine. |
 | `fields` (9) | `repeated FormField` | The form to show, in order. Keys a client passes on: `provider_id`, `base_url`, `api_key` and `proxy` to `UpsertProvider`, and `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`. |
-| `requires_loopback` (10) | `bool` | Only offer this flow to clients with a browser on the server's machine. |
+| `bundle_id` (10) | `string` | Bundle that registered the protocol or sign-in flow, such as `anyin233/agy`; empty for hya's built-in protocol and presets. A type appears when its bundle is enabled and leaves when it is removed. |
+| `requires_loopback` (11) | `bool` | Only offer this flow to clients with a browser on the server's machine. |
 
 ### `FormField`
 

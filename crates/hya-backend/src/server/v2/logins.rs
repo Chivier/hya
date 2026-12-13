@@ -8,10 +8,10 @@ use hya_api::v2 as pb;
 
 use crate::app::config;
 use crate::app::provider_control::ProviderManager;
+use crate::app::provider_kinds::ProviderKinds;
 use crate::app::provider_login::{
     CODE_FIELD, LoginError, LoginPhase, LoginSnapshot, LoginStart, LoginStep,
 };
-use crate::provider::ProviderKinds;
 use crate::provider::login::LoginWait;
 use crate::server::ServerState;
 use crate::server::v2::{Json, QMap, V2Error, V2Res, query_request};
@@ -157,6 +157,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         }
         fields.push(proxy_field());
         out.push(pb::ProviderType {
+            bundle_id: String::new(),
             id: format!("preset:{id}"),
             label: (*label).into(),
             description: (*description).into(),
@@ -181,8 +182,18 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         if protocol.kind() != label {
             continue;
         }
+        let prefix = if kinds.process_provider(label).is_some() {
+            "bundle"
+        } else {
+            "protocol"
+        };
         out.push(pb::ProviderType {
-            id: format!("protocol:{label}"),
+            bundle_id: kinds
+                .source(label)
+                .filter(|src| *src != "core")
+                .unwrap_or_default()
+                .to_owned(),
+            id: format!("{prefix}:{label}"),
             label: format!("Custom {label} endpoint"),
             description: protocol.description().into(),
             auth: pb::ProviderTypeAuth::ApiKey as i32,
@@ -221,6 +232,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         // default provider id, and the person can change it.
         let suggested = oauth_type.split('-').next().unwrap_or(oauth_type);
         out.push(pb::ProviderType {
+            bundle_id: kinds.flow_source(oauth_type).unwrap_or_default().to_owned(),
             id: format!("sign-in:{oauth_type}"),
             label: oauth_type.into(),
             description: format!(

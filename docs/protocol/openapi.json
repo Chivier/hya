@@ -1624,6 +1624,9 @@
               "$ref": "#/components/schemas/FormField"
             }
           },
+          "bundle_id": {
+            "type": "string"
+          },
           "requires_loopback": {
             "type": "boolean"
           }
