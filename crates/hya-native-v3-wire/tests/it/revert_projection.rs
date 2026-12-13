@@ -206,7 +206,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                 restored: stored("before-two"),
                 saved: stored("head"),
                 observed: false,
-                pinned: false,
+                pinned: true,
                 error: None,
             }],
         },
@@ -254,6 +254,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
         (&a.saved, &a.restored),
         (&stored("head"), &FileState::Absent)
     );
+    assert!(a.pinned);
     assert!(rev.files.iter().any(|f| f.path == "/w/b.txt"));
 }
 

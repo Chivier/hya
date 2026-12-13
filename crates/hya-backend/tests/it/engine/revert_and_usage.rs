@@ -440,6 +440,39 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redo_keeps_the_pinned_destination_when_an_earlier_undo_followed_a_link() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = support::TestDir::new("revert-pinned-redo");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
+    let link = root.join("link");
+    std::fs::write(&file, "base").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let script = ["x", "y"]
+        .map(|value| tool_turn("write", json!({"path":"link","content":value})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("link").await;
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "x").unwrap();
+    fx.prompt("ordinary file").await;
+    let undo = || {
+        fx.engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+    };
+    undo().await.unwrap();
+    assert_eq!(read_opt(&link).as_deref(), Some("x"));
+    std::fs::rename(&link, root.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    undo().await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("base"));
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("base"), "{redo:?}");
+    assert!(redo[0].error.is_some());
+}
+
 #[tokio::test]
 async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
     for upgrade_before_write in [true, false] {

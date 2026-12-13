@@ -83,6 +83,8 @@ impl FileRestore {
                     } else if file.saved == old.restored {
                         // A driver can restore a saved state omitted from local storage.
                         file.saved = old.saved;
+                        // Redo must honor the destination required by either snapshot.
+                        file.pinned |= old.pinned;
                     }
                 }
                 Some(_) => {}
