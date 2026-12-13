@@ -235,10 +235,16 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     } else {
         "out/local.txt"
     };
-    let provider = FakeProvider::scripted_turns(tool_turn(
-        "write",
-        json!({"path":input_path,"content":"after"}),
-    ));
+    let write = tool_turn("write", json!({"path":input_path,"content":"after"}));
+    let mut script = write.clone();
+    if existing {
+        script.extend(tool_turn(
+            "edit",
+            json!({"path":input_path,"old":"after","new":"middle"}),
+        ));
+        script.extend(write);
+    }
+    let provider = FakeProvider::scripted_turns(script);
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::test_runtime(Arc::new(tools)),
@@ -247,14 +253,18 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
-    engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    let prompt = async |text: &str| {
+        let user = engine
+            .admit_user_prompt(session, text.into())
+            .await
+            .unwrap();
+        engine
+            .run_turn(session, &agent, CancellationToken::new())
+            .await
+            .unwrap();
+        user
+    };
+    prompt("write").await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     let undo = engine
         .revert_session(session, RevertTarget::LastUserMessage)
@@ -265,6 +275,26 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     assert_eq!(read_opt(&file).as_deref(), existing.then_some("before"));
     engine.unrevert_session(session).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    if existing {
+        // A plain edit and a queried write through the same link form one
+        // undo target, even when the second turn restores the initial bytes.
+        let edit = prompt("edit").await;
+        assert_eq!(read_opt(&file).as_deref(), Some("middle"));
+        prompt("write").await;
+        assert_eq!(read_opt(&file).as_deref(), Some("after"));
+        let undo = engine
+            .revert_session(session, RevertTarget::Message(edit))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_opt(&file).as_deref(),
+            Some("after"),
+            "{:?}",
+            undo.files
+        );
+        assert_eq!(undo.files.len(), 1);
+        assert!(undo.files[0].error.is_none(), "{:?}", undo.files);
+    }
 }
 
 async fn write_revert_redo_and_prompt_commit() {

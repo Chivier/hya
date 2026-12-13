@@ -71,13 +71,12 @@ impl FileCapture {
             if let Some(e) = mixed {
                 return local_target(wd, raw, &e.write_set);
             }
-            if effects.is_some() {
-                let ResourceKey::Path(p) = ResourceKey::for_path(wd, raw)? else {
-                    return None;
-                };
-                return Some(p.path().to_owned());
-            }
-            (!raw.contains("://")).then(|| resolve(wd, raw))
+            // Undo groups edits by path across turns. A plain edit and
+            // a queried write through the same link must agree on that path.
+            let ResourceKey::Path(p) = ResourceKey::for_path(wd, raw)? else {
+                return None;
+            };
+            Some(p.path().to_owned())
         };
         match tool {
             "read" | "lsp" | "grep" => {
