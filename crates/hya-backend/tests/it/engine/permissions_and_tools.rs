@@ -1296,7 +1296,10 @@ async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, n
         writer: Arc<dyn Tool>,
     }
     impl Tool for HostEdit {
-        fn records_local_writes(&self) -> bool {
+        fn identifies_local_changes(
+            &self,
+            _: &hya_backend::tool::effects::ToolCallEffects,
+        ) -> bool {
             true
         }
         fn name(&self) -> &str {

@@ -61,8 +61,18 @@ enum StdTool {
 }
 
 impl Tool for StdTool {
-    fn records_local_writes(&self) -> bool {
-        matches!(self, Self::Write | Self::Edit)
+    fn identifies_local_changes(&self, effects: &ToolCallEffects) -> bool {
+        use crate::tool::effects::ResourceKey;
+        // Creation and a successful edit change contents. An overwrite may
+        // reproduce the original bytes even though it opened the file.
+        match self {
+            Self::Edit => true,
+            Self::Write => !effects
+                .write_set
+                .iter()
+                .any(|key| matches!(key, ResourceKey::Path(path) if path.exists())),
+            _ => false,
+        }
     }
 
     fn name(&self) -> &str {
@@ -766,6 +776,25 @@ mod tests {
             apply_todo(json!({"ops":[{"op":"edit","id":"1"}]}), &items, 1),
             Err(ToolError::Input(_))
         ));
+    }
+
+    #[test]
+    fn shell_can_overlap_file_creation_but_not_an_ambiguous_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let tools = standard_registry();
+        let command = crate::tool::effects::bash_effects(&json!({"command":"true"}), wd);
+        let write = tools.resolve("write").unwrap();
+        let input = json!({"path":"a.txt", "content":"original"});
+        for exists in [false, true] {
+            if exists {
+                fs::write(wd.join("a.txt"), "original").unwrap();
+            }
+            let effect = write.call_effects(&input, wd);
+            for (a, b) in [(&command, &effect), (&effect, &command)] {
+                assert_eq!(ToolCallEffects::waits_for_earlier(Some(a), Some(b)), exists);
+            }
+        }
     }
 
     #[tokio::test]

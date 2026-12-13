@@ -2075,10 +2075,10 @@ fn call_effects(
             if r.permission == crate::tool::ToolPermission::Task {
                 (eff.barrier, eff.exclusivity) = (true, Exclusivity::Exclusive);
             }
+            eff.identifies_local_changes = r.tool.identifies_local_changes(&eff);
             eff
         }
     };
-    ef.records_local_writes = r.tool.records_local_writes();
     if r.tool.ends_turn() {
         (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
     }
@@ -2100,7 +2100,7 @@ impl ExecutionContext {
         effects: Option<&ToolCallEffects>,
     ) {
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
-        if effects.is_some_and(|ef| ef.records_local_writes) {
+        if effects.is_some_and(|ef| ef.identifies_local_changes) {
             cap.retain_writes(&lock(&self.written));
         }
     }

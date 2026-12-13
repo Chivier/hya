@@ -36,6 +36,10 @@ impl PathResource {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.inode.is_some()
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCallEffects {
@@ -44,7 +48,7 @@ pub struct ToolCallEffects {
     pub write_set: BTreeSet<ResourceKey>,
     pub exclusivity: Exclusivity,
     pub barrier: bool,
-    pub records_local_writes: bool,
+    pub identifies_local_changes: bool,
 }
 enum BatchRole {
     Read,
@@ -125,7 +129,7 @@ impl ToolCallEffects {
                 exclusivity
             },
             barrier,
-            records_local_writes: false,
+            identifies_local_changes: false,
         }
     }
     pub fn read_only() -> Self {
@@ -157,12 +161,12 @@ impl ToolCallEffects {
             return true;
         };
         // When a process names no targets, a before/after diff alone cannot
-        // distinguish its writes from a direct edit that returned unchanged.
+        // distinguish its writes from a tool that left the contents unchanged.
         let ambiguous = |process: &Self, other: &Self| {
             process.effect_class == EffectClass::ProcessExec
                 && process.read_set.is_empty()
                 && process.write_set.is_empty()
-                && !other.records_local_writes
+                && !other.identifies_local_changes
                 && other
                     .write_set
                     .iter()
@@ -330,7 +334,7 @@ mod tests {
             Some(&exec),
             Some(&write)
         ));
-        write.records_local_writes = true;
+        write.identifies_local_changes = true;
         for (earlier, expected) in [
             (&read, [false, true, false]),
             (&write, [true, true, false]),
