@@ -142,7 +142,8 @@ callback URL.
 
 ### `Auth.CancelProviderLogin`
 
-Stop a sign-in that has not finished; nothing is saved.
+Stop a sign-in before it starts saving. Once saving begins, return the
+current state and let the sign-in finish. CANCELLED means nothing was saved.
 
 
 ## Service `BundleApi`
@@ -260,8 +261,8 @@ list into the model cache, and apply it live.
 
 Remove a provider from `models.toml` together with its saved
 credentials and cached models (what `hya provider remove` does), and
-apply it live. A preset id keeps working from its built-in defaults
-when an environment key is set.
+apply it live. An environment key alone does not restore a removed
+provider entry. Automatic discovery of local providers still applies.
 
 
 ### `Catalog.RefreshBundles`
@@ -1224,6 +1225,7 @@ One kind of provider a person can add.
 | `supports_loopback` (8) | `bool` | For a sign-in flow: whether it can finish through hya's loopback listener, which needs a browser on the server's machine. |
 | `fields` (9) | `repeated FormField` | The form to show, in order. Keys a client passes on: `provider_id`, `base_url`, `api_key` and `proxy` to `UpsertProvider`, and `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`. |
 | `bundle_id` (10) | `string` | Bundle that registered the protocol or sign-in flow, such as `anyin233/agy`; empty for hya's built-in protocol and presets. A type appears when its bundle is enabled and leaves when it is removed. |
+| `requires_loopback` (11) | `bool` | Only offer this flow to clients with a browser on the server's machine. |
 
 ### `FormField`
 
@@ -1247,7 +1249,7 @@ One field of a form a server or bundle asks a client to show.
 |---|---|---|
 | `provider_id` (1) | `string` | Provider id the account is saved under; created in `models.toml` when missing. |
 | `oauth_type` (2) | `string` | Sign-in flow, a `ProviderType.oauth_type`. |
-| `local` (3) | `bool` | The client runs on the server's machine, so a browser it opens can reach the server's loopback listener. When false, a flow that offers a pasted code uses it instead. |
+| `local` (3) | `bool` | The client runs on the server's machine, so a browser it opens can reach the server's loopback listener. When false, a flow that offers a pasted code uses it instead. A flow with requires_loopback is rejected. |
 | `label` (4) | `string` | Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits). |
 | `new_account` (5) | `bool` | Add another account instead of replacing the active one. |
 | `account` (6) | `optional uint32` | Sign in again to this existing account id. |
@@ -1529,10 +1531,10 @@ Provider detail with its model rows.
 |---|---|---|
 | `directory` (1) | `string` | Directory context (unused; providers are process-wide). |
 | `provider_id` (2) | `string` | Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is reserved for the offline provider). |
-| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `PROVIDER_INVALID_REQUEST`. |
+| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `invalid_argument`. |
 | `base_url` (4) | `string` | API root, `http://` or `https://` (for example `https://api.openai.com/v1`). |
 | `api_key` (5) | `optional string` | API key to save in `auth/<id>.yaml`; absent or empty keeps the current credential. |
-| `proxy` (6) | `optional string` | `http://` or `https://` proxy to send this provider's requests through (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent keeps the current setting; empty removes it; a value is written to the provider's `models.toml` entry. Another scheme is rejected with `PROVIDER_INVALID_REQUEST`. |
+| `proxy` (6) | `optional string` | `http://` or `https://` proxy to send this provider's requests through (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent keeps the current setting; empty removes it; a value is written to the provider's `models.toml` entry. Another scheme is rejected with `invalid_argument`. |
 
 ### `RefreshProviderRequest`
 
@@ -3950,7 +3952,7 @@ The user configuration files and how they apply to this process.
 | `permissions` (2) | `SettingsFileState` | `permissions.toml`. |
 | `overrides` (3) | `repeated SettingsOverride` | `config.toml` keys a profile, environment variable or command-line flag overrides for this process. |
 | `profile` (4) | `string` | The active configuration profile. |
-| `restart_required` (5) | `bool` | `config.toml` changed through `UpdateSettings` since this process started; this process applies it after a restart. `permissions.toml` edits apply live. |
+| `restart_required` (5) | `bool` | A config edit since startup may require a restart for full effect. The daemon can reload default_agent, reasoning, context.compact_max_context and bundles.session_idle_secs directly. Permissions edits apply live. |
 
 ### `SettingsEdit`
 

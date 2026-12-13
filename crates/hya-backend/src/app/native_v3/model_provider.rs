@@ -1096,6 +1096,9 @@ mod oauth {
         fn supports_loopback(&self) -> bool {
             self.facts.supports_loopback
         }
+        fn requires_loopback(&self) -> bool {
+            self.facts.loopback_only
+        }
         fn supports_revoke(&self) -> bool {
             self.revision >= 3 && self.facts.supports_revoke
         }

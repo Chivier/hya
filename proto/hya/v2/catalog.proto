@@ -49,8 +49,8 @@ service Catalog {
 
   // Remove a provider from `models.toml` together with its saved
   // credentials and cached models (what `hya provider remove` does), and
-  // apply it live. A preset id keeps working from its built-in defaults
-  // when an environment key is set.
+  // apply it live. An environment key alone does not restore a removed
+  // provider entry. Automatic discovery of local providers still applies.
   //
   // hya.http: DELETE /v2/providers/{provider_id}
   rpc RemoveProvider(RemoveProviderRequest) returns (RemoveProviderResponse);
@@ -374,7 +374,7 @@ message UpsertProviderRequest {
   string provider_id = 2;
   // Protocol kind: one of `ListProvidersResponse.protocols` or one of its
   // aliases (`openai-compatible` and `openai-completion` for `openai`);
-  // another value is rejected with `PROVIDER_INVALID_REQUEST`.
+  // another value is rejected with `invalid_argument`.
   string kind = 3;
   // API root, `http://` or `https://` (for example
   // `https://api.openai.com/v1`).
@@ -386,7 +386,7 @@ message UpsertProviderRequest {
   // (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent
   // keeps the current setting; empty removes it; a value is written to the
   // provider's `models.toml` entry. Another scheme is rejected with
-  // `PROVIDER_INVALID_REQUEST`.
+  // `invalid_argument`.
   optional string proxy = 6;
 }
 

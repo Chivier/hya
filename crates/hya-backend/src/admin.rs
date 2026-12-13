@@ -20,7 +20,7 @@ use crate::app::config::{
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
 use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use crate::app::{auth, model_cache, provider_kinds};
+use crate::app::{auth, provider_kinds};
 use crate::cli_args::*;
 use crate::daemon::{self, Writer};
 use crate::jobj;
@@ -1714,7 +1714,15 @@ pub(crate) async fn cmd_auth(
             } else {
                 None
             };
-            if let Some(w) = oauth::logout(logout, forget, kinds.as_deref()).await? {
+            if let Some(w) = oauth::logout(
+                logout,
+                forget,
+                kinds.as_deref(),
+                &active_config_path(),
+                &provider,
+            )
+            .await?
+            {
                 eprintln!("hya: `{provider}` account {id}: {w}");
             }
             println!("Logged out `{provider}` account {id} ({lbl}).");
@@ -1988,14 +1996,29 @@ pub(crate) async fn cmd_provider(
                 )?
             };
             let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
-            let probe_id = named.clone().unwrap_or_else(|| suggested_id(&base_url));
+            let id = match named {
+                Some(id) => id,
+                None => {
+                    let sug = suggested_id(&base_url);
+                    let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
+                        let id = if a.is_empty() { sug.clone() } else { a };
+                        check_provider_id(&id).map(|()| id)
+                    })?;
+                    confirm_rep(&id, args.yes)?;
+                    id
+                }
+            };
+            let probe_proxy = match &proxy {
+                Some(p) => Some(p.clone()),
+                None => config::configured_proxy(&active_config_path(), &id)?,
+            };
             eprintln!("Fetching models from {base_url}/models …");
             let disc = config::probe_provider(
-                &probe_id,
+                &id,
                 &protocol,
                 &base_url,
                 api_key.as_deref(),
-                proxy.as_deref(),
+                probe_proxy.as_deref(),
                 &kinds,
             )
             .await
@@ -2033,18 +2056,6 @@ pub(crate) async fn cmd_provider(
                     "provider not saved: {reason}"
                 );
             }
-            let id = match named {
-                Some(id) => id,
-                None => {
-                    let sug = suggested_id(&base_url);
-                    let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
-                        let id = if a.is_empty() { sug.clone() } else { a };
-                        check_provider_id(&id).map(|()| id)
-                    })?;
-                    confirm_rep(&id, args.yes)?;
-                    id
-                }
-            };
             let key_op = api_key
                 .as_deref()
                 .map_or(SavedProviderKey::Remove, SavedProviderKey::Set);
@@ -2139,8 +2150,6 @@ pub(crate) async fn cmd_provider(
             );
             config::remove_provider_entry(&active_config_path(), &id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            auth::remove_token(&id)?;
-            model_cache::remove_provider(&id)?;
             println!("Removed provider `{id}`");
             for path in config::provider_model_references(&id)? {
                 println!("warning: `{path}` in config.toml still names a model of `{id}`");

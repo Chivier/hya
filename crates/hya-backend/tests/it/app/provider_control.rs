@@ -711,7 +711,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let _env = env(
         "deferred-notice",
         Some(&format!(
-            "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
+            "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n\n[providers.retired]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
         )),
     );
     let store = SessionStore::connect_memory().await.unwrap();
@@ -723,8 +723,18 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
         .unwrap()
         .assemble(|state| state)
         .unwrap();
-    let mut notices = runtime.app_state().subscribe_catalog_updates();
     let router = hya_backend::server::router(runtime.app_state().clone());
+    // Both entries are pending. A startup job must not revive a deleted provider.
+    let (status, body) = send(
+        &router,
+        Method::DELETE,
+        "/v2/providers/retired",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    let mut notices = runtime.app_state().subscribe_catalog_updates();
     assert!(endpoint.seen.lock().unwrap().model_list_auth.is_empty());
 
     runtime.spawn_provider_catalog_refresh(|error| panic!("deferred discovery: {error:#}"));
@@ -739,6 +749,9 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let (status, body) = send(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(model(&body, "alpha").is_some(), "{body}");
+    let (status, body) = send(&router, Method::GET, "/v2/providers/retired", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(endpoint.seen.lock().unwrap().model_list_auth.len(), 1);
     assert!(matches!(
         notices.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -1167,6 +1180,25 @@ async fn provider_types_and_remove_inner() {
     let (status, _) = send(&app, Method::GET, "/v2/auth/logins/nope", Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    for id in ["logins", "provider-types"] {
+        let path = format!("/v2/auth/{id}");
+        let (status, body) = send(&app, Method::PUT, &path, json!({"apiKey":"fixture"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            hya_backend::app::auth::load_token_in(&env.auth, id)
+                .unwrap()
+                .as_deref(),
+            Some("fixture")
+        );
+        let (status, body) = send(&app, Method::DELETE, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            hya_backend::app::auth::load_token_in(&env.auth, id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     // Add a provider with a key, then remove it with the key.
     let (status, body) = send(
         &app,
@@ -1277,6 +1309,7 @@ async fn upsert_proxy_inner() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_argument");
     assert!(
         std::fs::read_to_string(&models_toml)
             .unwrap()

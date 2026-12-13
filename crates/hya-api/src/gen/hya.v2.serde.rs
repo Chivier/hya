@@ -836,6 +836,7 @@ crate::protojson::impl_de_msg!(
         (supports_loopback, "supportsLoopback" | "supports_loopback", plain),
         (fields, "fields", plain),
         (bundle_id, "bundleId" | "bundle_id", plain),
+        (requires_loopback, "requiresLoopback" | "requires_loopback", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

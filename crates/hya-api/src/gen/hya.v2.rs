@@ -943,7 +943,7 @@ pub struct UpsertProviderRequest {
     pub provider_id: ::prost::alloc::string::String,
     /// Protocol kind: one of `ListProvidersResponse.protocols` or one of its
     /// aliases (`openai-compatible` and `openai-completion` for `openai`);
-    /// another value is rejected with `PROVIDER_INVALID_REQUEST`.
+    /// another value is rejected with `invalid_argument`.
     #[prost(string, tag = "3")]
     #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
     pub kind: ::prost::alloc::string::String,
@@ -961,7 +961,7 @@ pub struct UpsertProviderRequest {
     /// (for example `<http://127.0.0.1:7890`>), overriding `HTTPS_PROXY`. Absent
     /// keeps the current setting; empty removes it; a value is written to the
     /// provider's `models.toml` entry. Another scheme is rejected with
-    /// `PROVIDER_INVALID_REQUEST`.
+    /// `invalid_argument`.
     #[prost(string, optional, tag = "6")]
     #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
     pub proxy: ::core::option::Option<::prost::alloc::string::String>,
@@ -2201,8 +2201,8 @@ pub mod catalog_client {
         }
         /// Remove a provider from `models.toml` together with its saved
         /// credentials and cached models (what `hya provider remove` does), and
-        /// apply it live. A preset id keeps working from its built-in defaults
-        /// when an environment key is set.
+        /// apply it live. An environment key alone does not restore a removed
+        /// provider entry. Automatic discovery of local providers still applies.
         ///
         /// hya.http: DELETE /v2/providers/{provider_id}
         pub async fn remove_provider(
@@ -2898,6 +2898,13 @@ pub struct ProviderType {
     #[prost(string, tag = "10")]
     #[serde(rename = "bundleId", skip_serializing_if = "String::is_empty")]
     pub bundle_id: ::prost::alloc::string::String,
+    /// Only offer this flow to clients with a browser on the server's machine.
+    #[prost(bool, tag = "11")]
+    #[serde(
+        rename = "requiresLoopback",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub requires_loopback: bool,
 }
 /// One field of a form a server or bundle asks a client to show.
 #[derive(serde::Serialize)]
@@ -2954,7 +2961,7 @@ pub struct StartProviderLoginRequest {
     pub oauth_type: ::prost::alloc::string::String,
     /// The client runs on the server's machine, so a browser it opens can
     /// reach the server's loopback listener. When false, a flow that offers a
-    /// pasted code uses it instead.
+    /// pasted code uses it instead. A flow with requires_loopback is rejected.
     #[prost(bool, tag = "3")]
     #[serde(rename = "local", skip_serializing_if = "crate::protojson::is_default")]
     pub local: bool,
@@ -3580,7 +3587,8 @@ pub mod auth_client {
                 .insert(GrpcMethod::new("hya.v2.Auth", "AnswerProviderLogin"));
             self.inner.unary(req, path, codec).await
         }
-        /// Stop a sign-in that has not finished; nothing is saved.
+        /// Stop a sign-in before it starts saving. Once saving begins, return the
+        /// current state and let the sign-in finish. CANCELLED means nothing was saved.
         ///
         /// hya.http: POST /v2/auth/logins/{login_id}/cancel
         pub async fn cancel_provider_login(
@@ -11704,9 +11712,9 @@ pub struct SettingsState {
     #[prost(string, tag = "4")]
     #[serde(rename = "profile", skip_serializing_if = "String::is_empty")]
     pub profile: ::prost::alloc::string::String,
-    /// `config.toml` changed through `UpdateSettings` since this process
-    /// started; this process applies it after a restart. `permissions.toml`
-    /// edits apply live.
+    /// A config edit since startup may require a restart for full effect.
+    /// The daemon can reload default_agent, reasoning, context.compact_max_context
+    /// and bundles.session_idle_secs directly. Permissions edits apply live.
     #[prost(bool, tag = "5")]
     #[serde(
         rename = "restartRequired",

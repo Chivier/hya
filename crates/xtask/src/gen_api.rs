@@ -488,6 +488,7 @@ fn json_schema_type(f: &Fld) -> Value {
         "float" | "double" => json!({"type": "number"}),
         "google.protobuf.Timestamp" => json!({"type": "string", "format": "date-time"}),
         "google.protobuf.Struct" => json!({"type": "object"}),
+        "google.protobuf.Value" => json!({}),
         other => other
             .strip_prefix("map<")
             .and_then(|s| s.strip_suffix('>'))

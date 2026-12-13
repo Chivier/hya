@@ -258,6 +258,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     let kinds = kinds();
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
     assert!(flow.supports_loopback());
+    assert!(flow.requires_loopback());
     let host_id = root.path().join("data/oauth-host-id");
     let http = Arc::new(OAuthHttp {
         host_id: host_id.clone(),

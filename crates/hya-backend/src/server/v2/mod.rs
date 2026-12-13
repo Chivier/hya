@@ -138,6 +138,12 @@ pub(crate) fn router() -> Router<ServerState> {
             .delete(h)
     }
     use {catalog as cat, convert as ev, extra as ex};
+    // Axum selects a static path before dispatching the method. Both names
+    // remain valid provider IDs for PUT and DELETE.
+    let auth_methods = |id: &'static str| {
+        put(move |st, body| cat::set_provider_auth(st, axum::extract::Path(id.to_owned()), body))
+            .delete(move |st| cat::remove_provider_auth(st, axum::extract::Path(id.to_owned())))
+    };
     routes! {
         "/v2/health" => get(core::health);
         "/v2/location" => get(core::location);
@@ -196,8 +202,8 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/permissions/rules" => get(cat::list_saved_rules);
         "/v2/permissions/rules/{rule}" => delete(cat::delete_saved_rule);
         "/v2/auth" => get(cat::list_provider_auth);
-        "/v2/auth/provider-types" => get(logins::list_provider_types);
-        "/v2/auth/logins" => post(logins::start_provider_login);
+        "/v2/auth/provider-types" => get(logins::list_provider_types).merge(auth_methods("provider-types"));
+        "/v2/auth/logins" => post(logins::start_provider_login).merge(auth_methods("logins"));
         "/v2/auth/logins/{login_id}" => get(logins::get_provider_login);
         "/v2/auth/logins/{login_id}/answer" => post(logins::answer_provider_login);
         "/v2/auth/logins/{login_id}/cancel" => post(logins::cancel_provider_login);

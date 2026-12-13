@@ -59,6 +59,8 @@ pub(crate) struct LoginOutcome {
 pub(crate) enum LoginPhase {
     /// The flow is working without the person.
     Working,
+    /// Past the cancellation point, including catalog discovery and refresh.
+    Saving,
     /// The person has to act on the step.
     Waiting(LoginStep),
     /// Signed in.
@@ -129,7 +131,7 @@ pub(crate) enum LoginError {
 }
 
 /// Runs once a sign-in has saved its account, with the provider id.
-type AfterLogin = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+type AfterLogin = Box<dyn FnOnce(String) -> BoxFuture<'static, ()> + Send>;
 
 /// Where a sign-in writes; `None` means hya's usual files.
 #[derive(Clone, Debug, Default)]
@@ -149,10 +151,13 @@ struct Login {
 impl Login {
     /// Replaces the phase and bumps the revision, unless the sign-in has
     /// already ended (a late flow step must not undo a cancel).
-    fn set(&self, phase: LoginPhase) {
+    fn set(&self, phase: LoginPhase) -> bool {
         let ended = phase.finished();
         let changed = self.state.send_if_modified(|s| {
-            if s.phase.finished() {
+            if s.phase.finished()
+                || (s.phase == LoginPhase::Saving
+                    && !matches!(phase, LoginPhase::Succeeded(_) | LoginPhase::Failed(_)))
+            {
                 return false;
             }
             s.phase = phase;
@@ -162,6 +167,7 @@ impl Login {
         if changed && ended {
             *lock(&self.finished_at) = Some(Instant::now());
         }
+        changed
     }
 }
 
@@ -169,6 +175,8 @@ impl Login {
 #[derive(Default)]
 pub(crate) struct ProviderLogins {
     logins: Mutex<HashMap<String, Arc<Login>>>,
+    // An aborted task releases its loopback socket only when Tokio drops its future.
+    flow: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for ProviderLogins {
@@ -182,25 +190,27 @@ impl std::fmt::Debug for ProviderLogins {
 impl ProviderLogins {
     /// Starts a sign-in and returns its first state.
     ///
-    /// Any unfinished sign-in is cancelled first: flows bind fixed loopback
-    /// ports, and a person signs in to one provider at a time.
+    /// Stop the previous interactive flow before reusing its loopback port.
+    /// A sign-in that has already started saving runs to completion.
     ///
     /// * `manager` - provider control, for the flows and the live rebuild.
     /// * `start` - what to sign in to.
+    /// * `on_refresh` - publishes the updated catalog to connected clients.
     pub(crate) fn start(
         &self,
         manager: &ProviderManager,
         start: LoginStart,
+        on_refresh: impl FnOnce() + Send + 'static,
     ) -> Result<LoginSnapshot, LoginError> {
         let kinds = manager.shared_kinds().load_full();
         let manager = manager.clone();
-        let after: AfterLogin = Arc::new(move |provider: String| {
-            let manager = manager.clone();
+        let after: AfterLogin = Box::new(move |provider: String| {
             Box::pin(async move {
                 // The account is saved either way; a failed rebuild only
                 // delays when its models show up.
-                if let Err(e) = manager.refresh_provider(&provider).await {
-                    tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}");
+                match manager.refresh_provider(&provider).await {
+                    Ok(_) => on_refresh(),
+                    Err(e) => tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}"),
                 }
             })
         });
@@ -231,9 +241,19 @@ impl ProviderLogins {
                 if known.is_empty() { "none" } else { &known }
             )));
         };
+        if !start.local && kind.flow.requires_loopback() {
+            return Err(LoginError::Invalid(format!(
+                "sign-in flow `{}` requires a browser on the server's machine",
+                kind.flow.oauth_type()
+            )));
+        }
         let loopback = start.local && kind.flow.supports_loopback();
         let oauth_type = kind.flow.oauth_type().to_owned();
-        self.sweep();
+        let mut logins = lock(&self.logins);
+        for login in logins.values() {
+            cancel(login);
+        }
+        logins.retain(|_, l| lock(&l.finished_at).is_none_or(|at| at.elapsed() < KEEP_FINISHED));
 
         let id = uuid::Uuid::new_v4().simple().to_string();
         let (state, _) = watch::channel(LoginSnapshot {
@@ -273,14 +293,20 @@ impl ProviderLogins {
             interaction,
         };
         let weak = Arc::downgrade(&login);
+        let flow = Arc::clone(&self.flow);
         let task = tokio::spawn(async move {
-            let result = oauth::login(opts, &kinds).await;
+            let guard = flow.lock().await;
+            let result = oauth::login_if_active(opts, &kinds, || {
+                weak.upgrade()
+                    .is_some_and(|login| login.set(LoginPhase::Saving))
+            })
+            .await;
+            drop(guard);
             let Some(login) = weak.upgrade() else {
                 return;
             };
             match result {
                 Ok(done) => {
-                    login.set(LoginPhase::Working);
                     after(done.provider.clone()).await;
                     login.set(LoginPhase::Succeeded(LoginOutcome {
                         account: done.account,
@@ -288,12 +314,14 @@ impl ProviderLogins {
                         models: done.models,
                     }));
                 }
-                Err(e) => login.set(LoginPhase::Failed(e.to_string())),
+                Err(e) => {
+                    login.set(LoginPhase::Failed(e.to_string()));
+                }
             }
         });
         *lock(&login.task) = Some(task);
         let first = login.state.borrow().clone();
-        lock(&self.logins).insert(id, login);
+        logins.insert(id, login);
         Ok(first)
     }
 
@@ -321,42 +349,39 @@ impl ProviderLogins {
     ///
     /// * `id` - sign-in id.
     /// * `values` - field values by key.
-    pub(crate) async fn answer(
+    pub(crate) fn answer(
         &self,
         id: &str,
         values: BTreeMap<String, String>,
     ) -> Result<LoginSnapshot, LoginError> {
         let login = self.find(id)?;
-        let asks = matches!(
-            &login.state.borrow().phase,
-            LoginPhase::Waiting(LoginStep {
-                wait: LoginWait::Paste { .. },
-                ..
-            })
-        );
-        if !asks {
+        if values.get(CODE_FIELD).is_none_or(|v| v.trim().is_empty()) {
+            return Err(LoginError::Invalid(format!("`{CODE_FIELD}` is required")));
+        }
+        let accepted = login.state.send_if_modified(|s| {
+            if !matches!(
+                &s.phase,
+                LoginPhase::Waiting(LoginStep {
+                    wait: LoginWait::Paste { .. },
+                    ..
+                })
+            ) || login.answers.try_send(values).is_err()
+            {
+                return false;
+            }
+            s.phase = LoginPhase::Working;
+            s.revision += 1;
+            true
+        });
+        if !accepted {
             return Err(LoginError::Conflict(
                 "the sign-in is not waiting for an answer".into(),
             ));
         }
-        if values.get(CODE_FIELD).is_none_or(|v| v.trim().is_empty()) {
-            return Err(LoginError::Invalid(format!("`{CODE_FIELD}` is required")));
-        }
-        login
-            .answers
-            .send(values)
-            .await
-            .map_err(|_| LoginError::Conflict("the sign-in has already ended".into()))?;
-        // The flow takes the answer and moves on; report that, not the
-        // stale step.
-        let mut rx = login.state.subscribe();
-        let before = rx.borrow().revision;
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.revision > before))
-            .await;
-        Ok(rx.borrow().clone())
+        Ok(login.state.borrow().clone())
     }
 
-    /// Cancels a sign-in that has not finished.
+    /// Cancels a sign-in before it starts saving.
     ///
     /// * `id` - sign-in id.
     pub(crate) fn cancel(&self, id: &str) -> Result<LoginSnapshot, LoginError> {
@@ -372,24 +397,15 @@ impl ProviderLogins {
             .cloned()
             .ok_or_else(|| LoginError::NotFound(id.to_owned()))
     }
-
-    /// Cancels unfinished sign-ins and drops long-finished ones.
-    fn sweep(&self) {
-        let mut logins = lock(&self.logins);
-        for login in logins.values() {
-            cancel(login);
-        }
-        logins.retain(|_, l| lock(&l.finished_at).is_none_or(|at| at.elapsed() < KEEP_FINISHED));
-    }
 }
 
-/// Stops a sign-in's flow (dropping its loopback listener) and marks it
-/// cancelled, unless it already ended.
+/// Cancellation and the transition to Saving compete under the same state lock.
 fn cancel(login: &Login) {
-    if let Some(task) = lock(&login.task).take() {
+    if login.set(LoginPhase::Cancelled)
+        && let Some(task) = lock(&login.task).take()
+    {
         task.abort();
     }
-    login.set(LoginPhase::Cancelled);
 }
 
 /// Locks a mutex, recovering the data if a panicking holder poisoned it.
@@ -439,9 +455,6 @@ impl LoginInteraction for ApiInteraction {
                 .await
                 .map_err(|_| OAuthError::Timeout("OAuth login".into()))?
                 .ok_or_else(|| OAuthError::Protocol("the sign-in was cancelled".into()))?;
-            if let Some(login) = self.login.upgrade() {
-                login.set(LoginPhase::Working);
-            }
             Ok(values.get(CODE_FIELD).cloned())
         })
     }
@@ -458,9 +471,11 @@ mod tests {
     use hya_native_v3_wire::domain::{MessageId, SessionId};
 
     /// A flow that asks for a pasted code and accepts only `good#state`.
-    struct PasteFlow;
+    struct TestFlow {
+        local_only: bool,
+    }
 
-    impl ProviderAuthFlow for PasteFlow {
+    impl ProviderAuthFlow for TestFlow {
         fn oauth_type(&self) -> &'static str {
             "test-plan"
         }
@@ -469,6 +484,12 @@ mod tests {
         }
         fn default_model(&self) -> &'static str {
             "model"
+        }
+        fn supports_loopback(&self) -> bool {
+            self.local_only
+        }
+        fn requires_loopback(&self) -> bool {
+            self.local_only
         }
         fn login(
             &self,
@@ -514,7 +535,7 @@ mod tests {
         }
     }
 
-    impl Protocol for PasteFlow {
+    impl Protocol for TestFlow {
         fn kind(&self) -> &str {
             "test-oauth"
         }
@@ -538,14 +559,14 @@ mod tests {
         }
     }
 
-    /// Flows with [`PasteFlow`] registered.
-    fn kinds() -> Arc<ProviderKinds> {
+    /// Flows with [`TestFlow`] registered.
+    fn kinds(local_only: bool) -> Arc<ProviderKinds> {
         let mut k = ProviderKinds::core();
         k.register(
             "test",
             ProviderKindEntry {
-                protocol: Arc::new(PasteFlow),
-                auth_flow: Some(Arc::new(PasteFlow)),
+                protocol: Arc::new(TestFlow { local_only }),
+                auth_flow: Some(Arc::new(TestFlow { local_only })),
             },
         )
         .unwrap();
@@ -559,8 +580,23 @@ mod tests {
         dir: &std::path::Path,
         after: Arc<Mutex<Vec<String>>>,
     ) -> Result<LoginSnapshot, LoginError> {
+        launch_with_after(
+            logins,
+            dir,
+            Box::new(move |p| {
+                lock(&after).push(p);
+                Box::pin(async {})
+            }),
+        )
+    }
+
+    fn launch_with_after(
+        logins: &ProviderLogins,
+        dir: &std::path::Path,
+        after: AfterLogin,
+    ) -> Result<LoginSnapshot, LoginError> {
         logins.launch(
-            kinds(),
+            kinds(false),
             LoginStart {
                 provider: "acme".into(),
                 oauth_type: "test-plan".into(),
@@ -575,10 +611,7 @@ mod tests {
                 auth_dir: Some(dir.into()),
                 config_path: Some(dir.join("config.toml")),
             },
-            Arc::new(move |p| {
-                lock(&after).push(p);
-                Box::pin(async {})
-            }),
+            after,
         )
     }
 
@@ -590,7 +623,7 @@ mod tests {
                 .get(&s.id, cur.revision, Duration::from_millis(200))
                 .await
                 .unwrap();
-            if cur.phase != LoginPhase::Working {
+            if !matches!(cur.phase, LoginPhase::Working | LoginPhase::Saving) {
                 return cur;
             }
         }
@@ -617,14 +650,13 @@ mod tests {
             }
         );
 
-        let empty = logins.answer(&first.id, BTreeMap::new()).await;
+        let empty = logins.answer(&first.id, BTreeMap::new());
         assert!(matches!(empty, Err(LoginError::Invalid(_))), "{empty:?}");
         let answered = logins
             .answer(
                 &first.id,
                 BTreeMap::from([(CODE_FIELD.into(), "good#state".into())]),
             )
-            .await
             .unwrap();
         let done = if answered.phase.finished() {
             answered
@@ -646,6 +678,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answering_once_and_cancelling_during_refresh_preserves_the_saved_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = ProviderLogins::default();
+        let refreshing = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let first = launch_with_after(&logins, dir.path(), {
+            let refreshing = Arc::clone(&refreshing);
+            let finish = Arc::clone(&finish);
+            Box::new(move |_| {
+                refreshing.notify_one();
+                Box::pin(finish.notified_owned())
+            })
+        })
+        .unwrap();
+        let waiting = next(&logins, &first).await;
+        let answer = || {
+            logins.answer(
+                &first.id,
+                BTreeMap::from([(CODE_FIELD.into(), "good#state".into())]),
+            )
+        };
+        let accepted = answer().unwrap();
+        assert!(accepted.revision > waiting.revision);
+        assert!(matches!(answer(), Err(LoginError::Conflict(_))));
+        tokio::time::timeout(Duration::from_secs(5), refreshing.notified())
+            .await
+            .unwrap();
+        assert!(dir.path().join("models.toml").exists());
+        let saving = logins.cancel(&first.id).unwrap();
+        assert_eq!(saving.phase, LoginPhase::Saving);
+        finish.notify_one();
+        assert!(matches!(
+            next(&logins, &saving).await.phase,
+            LoginPhase::Succeeded(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn wrong_code_fails_without_running_the_follow_up() {
         let dir = tempfile::tempdir().unwrap();
         let after = Arc::new(Mutex::new(Vec::new()));
@@ -657,7 +727,6 @@ mod tests {
                 &first.id,
                 BTreeMap::from([(CODE_FIELD.into(), "bad#state".into())]),
             )
-            .await
             .unwrap();
         let mut cur = logins.get(&first.id, 0, Duration::ZERO).await.unwrap();
         while !cur.phase.finished() {
@@ -678,12 +747,10 @@ mod tests {
         next(&logins, &first).await;
         let cancelled = logins.cancel(&first.id).unwrap();
         assert_eq!(cancelled.phase, LoginPhase::Cancelled);
-        let late = logins
-            .answer(
-                &first.id,
-                BTreeMap::from([(CODE_FIELD.into(), "good#state".into())]),
-            )
-            .await;
+        let late = logins.answer(
+            &first.id,
+            BTreeMap::from([(CODE_FIELD.into(), "good#state".into())]),
+        );
         assert!(matches!(late, Err(LoginError::Conflict(_))), "{late:?}");
         assert!(!dir.path().join("models.toml").exists());
     }
@@ -700,25 +767,30 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flow_is_refused() {
+    fn invalid_or_local_only_flow_is_refused_before_starting() {
         let logins = ProviderLogins::default();
-        let err = logins
-            .launch(
-                kinds(),
-                LoginStart {
-                    provider: "acme".into(),
-                    oauth_type: "nope".into(),
-                    local: true,
-                    label: None,
-                    new_account: false,
-                    account: None,
-                    base_url: None,
-                    proxy: None,
-                },
-                LoginPaths::default(),
-                Arc::new(|_| Box::pin(async {})),
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("test-plan"), "{err}");
+        for (oauth_type, expected) in [
+            ("nope", "test-plan"),
+            ("test-plan", "browser on the server"),
+        ] {
+            let err = logins
+                .launch(
+                    kinds(true),
+                    LoginStart {
+                        provider: "acme".into(),
+                        oauth_type: oauth_type.into(),
+                        local: false,
+                        label: None,
+                        new_account: false,
+                        account: None,
+                        base_url: None,
+                        proxy: None,
+                    },
+                    LoginPaths::default(),
+                    Box::new(|_| Box::pin(async {})),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 }

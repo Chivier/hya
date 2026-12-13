@@ -4,7 +4,8 @@
 //! keys a higher layer overrides, and applies key-by-key edits that keep the
 //! files' comments and layout and pass the same validation as startup.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Map, Value as J};
@@ -58,10 +59,11 @@ pub(crate) struct SettingsContext {
     config: PathBuf,
     permissions: PathBuf,
     preset: Option<String>,
+    live: Option<Arc<PermissionsStore>>,
 }
 
 impl SettingsContext {
-    pub(crate) fn capture(store: Option<&PermissionsStore>, flags: &RunFlags) -> Self {
+    pub(crate) fn capture(store: Option<&Arc<PermissionsStore>>, flags: &RunFlags) -> Self {
         let config = active_config_path();
         let report = load_effective_config(&config, &[]).ok();
         let (permissions, preset) = match store {
@@ -85,6 +87,7 @@ impl SettingsContext {
             config,
             permissions,
             preset,
+            live: store.cloned(),
         }
     }
 
@@ -194,7 +197,7 @@ pub(crate) fn update_user_file(
             if raw == before {
                 return Ok(false);
             }
-            validate_candidate(&ctx.config, &raw)?;
+            validate_candidate(ctx, &raw)?;
             super::save_doc(&ctx.config, &raw)?;
             Ok(true)
         }
@@ -211,21 +214,25 @@ pub(crate) fn update_user_file(
                     Ok(doc.to_string() != before)
                 },
                 |candidate| {
-                    let active = ctx.preset.as_deref();
-                    permissions_file::compile_effective_policy(candidate, active, &[], None)?;
-                    // An accepted config edit may have selected a new preset for
-                    // the next start while this process still uses the old one.
-                    if let Ok(next) = super::load_existing_layers(&ctx.config, &[])
-                        && super::permissions_path_from_report(&ctx.config, &next)
-                            == ctx.permissions
-                        && next.settings.permission_preset() != active
-                    {
-                        permissions_file::compile_effective_policy(
-                            candidate,
-                            next.settings.permission_preset(),
-                            &[],
-                            None,
-                        )?;
+                    permissions_file::compile_effective_policy(
+                        candidate,
+                        ctx.preset.as_deref(),
+                        &[],
+                        None,
+                    )?;
+                    // A broken config on disk must not prevent editing the live policy.
+                    if let Ok(base) = super::read_table(&ctx.config) {
+                        if let Ok(next) =
+                            super::load_layers_from_base(&ctx.config, &[], None, base.clone())
+                        {
+                            permissions_file::compile_effective_policy(
+                                candidate,
+                                next.settings.permission_preset(),
+                                &[],
+                                None,
+                            )?;
+                        }
+                        validate_project_presets(ctx, base.as_ref(), candidate)?;
                     }
                     Ok(())
                 },
@@ -234,10 +241,70 @@ pub(crate) fn update_user_file(
     }
 }
 
-fn validate_candidate(path: &Path, raw: &str) -> anyhow::Result<()> {
-    let base = super::parse_toml_err(raw, "config.toml")?;
-    let report = super::load_layers_from_base(path, &[], None, Some(base))?;
-    report.validate_with_permissions(path, super::permissions_path_from_report(path, &report))?;
+// Projects select profiles independently but share the daemon's permission store.
+// Use the same layer ordering (including CLI and environment) as a Project bind.
+fn validate_project_presets(
+    ctx: &SettingsContext,
+    base: Option<&toml::Table>,
+    permissions: &super::PermissionsFile,
+) -> anyhow::Result<()> {
+    if super::profile_override(None).is_some() {
+        return Ok(());
+    }
+    let roots: Vec<_> = permissions.projects.keys().map(PathBuf::from).collect();
+    for root in permissions_file::runtime_roots_trust(permissions, &roots).trusted_all_roots {
+        // A root can reference roles defined by a sibling. Only the selected
+        // profile and its ancestors can override the user's base preset.
+        let Ok(layers) = super::project_layers(&ctx.config, &[root]) else {
+            continue;
+        };
+        let Some(profile) = layers
+            .iter()
+            .rev()
+            .find_map(|(layer, _)| layer.get("profile")?.as_str())
+        else {
+            continue;
+        };
+        let Ok(chain) = super::profile_chain(&ctx.config, profile, true) else {
+            continue;
+        };
+        let preset = chain
+            .iter()
+            .rev()
+            .find_map(|(_, layer)| layer.get("permission_preset")?.as_str());
+        if let Some(name) = preset {
+            super::validate_project_preset(permissions, name, profile)?;
+        }
+        let effective = preset.or_else(|| base?.get("permission_preset")?.as_str());
+        permissions_file::compile_effective_policy(permissions, effective, &[], None)?;
+    }
+    Ok(())
+}
+
+fn validate_candidate(ctx: &SettingsContext, raw: &str) -> anyhow::Result<()> {
+    let path = &ctx.config;
+    let base: toml::Table = super::parse_toml_err(raw, "config.toml")?;
+    let report = super::load_layers_from_base(path, &[], None, Some(base.clone()))?;
+    report
+        .settings
+        .agents(&report.settings.categories()?, |_| true)?;
+    let pending = super::permissions_path_from_report(path, &report);
+    if pending != ctx.permissions {
+        // A malformed old file leaves the daemon on its last valid snapshot.
+        let live = match PermissionsStore::open(ctx.permissions.clone()) {
+            Ok(store) => store.snapshot(),
+            Err(e) => ctx.live.as_ref().ok_or(e)?.snapshot(),
+        };
+        permissions_file::compile_effective_policy(
+            &live,
+            report.settings.permission_preset(),
+            &[],
+            None,
+        )?;
+        validate_project_presets(ctx, Some(&base), &live)?;
+    }
+    let next = report.validate_with_permissions(path, pending)?;
+    validate_project_presets(ctx, Some(&base), &next)?;
     super::provider::load_models_at(&super::models_path_from_report(path, &report))?;
     Ok(())
 }
@@ -413,12 +480,12 @@ fn json_value(v: &J) -> anyhow::Result<Value> {
 /// JSON (and protobuf `Value`) numbers are doubles; hya's numeric keys are
 /// integers, so a whole number is written as one.
 fn number(n: &serde_json::Number) -> anyhow::Result<Value> {
-    if let Some(i) = n.as_i64() {
-        return Ok(i.into());
-    }
     let f = n.as_f64().context("number out of range")?;
-    // 2^63: the first double past i64::MAX.
-    if f.fract() == 0.0 && f.abs() < 9.223_372_036_854_776e18 {
+    if f.fract() == 0.0 {
+        ensure!(
+            f.abs() < 2_f64.powi(53),
+            "integer outside exact protobuf range"
+        );
         #[allow(clippy::cast_possible_truncation)]
         return Ok((f as i64).into());
     }

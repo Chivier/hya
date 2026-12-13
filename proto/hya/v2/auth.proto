@@ -55,7 +55,8 @@ service Auth {
   // hya.http: POST /v2/auth/logins/{login_id}/answer
   rpc AnswerProviderLogin(AnswerProviderLoginRequest) returns (ProviderLogin);
 
-  // Stop a sign-in that has not finished; nothing is saved.
+  // Stop a sign-in before it starts saving. Once saving begins, return the
+  // current state and let the sign-in finish. CANCELLED means nothing was saved.
   //
   // hya.http: POST /v2/auth/logins/{login_id}/cancel
   rpc CancelProviderLogin(CancelProviderLoginRequest) returns (ProviderLogin);
@@ -164,6 +165,8 @@ message ProviderType {
   // `anyin233/agy`; empty for hya's built-in protocol and presets. A type
   // appears when its bundle is enabled and leaves when it is removed.
   string bundle_id = 10;
+  // Only offer this flow to clients with a browser on the server's machine.
+  bool requires_loopback = 11;
 }
 
 // What a form field holds.
@@ -208,7 +211,7 @@ message StartProviderLoginRequest {
   string oauth_type = 2;
   // The client runs on the server's machine, so a browser it opens can
   // reach the server's loopback listener. When false, a flow that offers a
-  // pasted code uses it instead.
+  // pasted code uses it instead. A flow with requires_loopback is rejected.
   bool local = 3;
   // Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits).
   string label = 4;

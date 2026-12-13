@@ -157,6 +157,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         }
         fields.push(proxy_field());
         out.push(pb::ProviderType {
+            bundle_id: String::new(),
             id: format!("preset:{id}"),
             label: (*label).into(),
             description: (*description).into(),
@@ -169,8 +170,8 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             suggested_provider_id: (*id).into(),
             oauth_type: String::new(),
             supports_loopback: false,
+            requires_loopback: false,
             fields,
-            bundle_id: String::new(),
         });
     }
     for label in kinds.labels() {
@@ -200,6 +201,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             suggested_provider_id: String::new(),
             oauth_type: String::new(),
             supports_loopback: false,
+            requires_loopback: false,
             fields: vec![
                 id_field(""),
                 field(
@@ -242,6 +244,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             suggested_provider_id: suggested.into(),
             oauth_type: oauth_type.into(),
             supports_loopback: kind.flow.supports_loopback(),
+            requires_loopback: kind.flow.requires_loopback(),
             fields: vec![
                 id_field(suggested),
                 field(
@@ -289,6 +292,7 @@ fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::Provide
         suggested_provider_id: kind.into(),
         oauth_type: String::new(),
         supports_loopback: false,
+        requires_loopback: false,
         fields: vec![
             id_field(kind),
             field(
@@ -342,7 +346,7 @@ fn to_pb(st: &ServerState, s: LoginSnapshot) -> pb::ProviderLogin {
         ..Default::default()
     };
     out.state = match s.phase {
-        LoginPhase::Working => S::Working,
+        LoginPhase::Working | LoginPhase::Saving => S::Working,
         LoginPhase::Waiting(LoginStep {
             url,
             verification_code,
@@ -398,6 +402,7 @@ pub(super) async fn start_provider_login(
     Json(req): Json<pb::StartProviderLoginRequest>,
 ) -> V2Res<pb::ProviderLogin> {
     let m = manager(&st)?;
+    let notify = st.clone();
     let snap = m
         .logins()
         .start(
@@ -415,6 +420,7 @@ pub(super) async fn start_provider_login(
                     .filter(|p| !p.trim().is_empty())
                     .map(crate::provider::SecretString::new),
             },
+            move || notify.notify_catalog_updated(),
         )
         .map_err(api_error)?;
     Ok(Json(to_pb(&st, snap)))
@@ -443,7 +449,6 @@ pub(super) async fn answer_provider_login(
     let snap = manager(&st)?
         .logins()
         .answer(&id, req.values.into_iter().collect())
-        .await
         .map_err(api_error)?;
     Ok(Json(to_pb(&st, snap)))
 }

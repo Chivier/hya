@@ -248,9 +248,6 @@ pub(crate) fn to_pb_value(v: J) -> PbValue {
     };
     PbValue { kind: Some(kind) }
 }
-pub(crate) fn from_pb_value(v: &PbValue) -> J {
-    serde_json::to_value(v).unwrap_or(J::Null)
-}
 pub(crate) fn from_struct(v: &PbStruct) -> J {
     serde_json::to_value(v).unwrap_or_else(|_| J::Object(Default::default()))
 }

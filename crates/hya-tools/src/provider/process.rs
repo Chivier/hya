@@ -499,6 +499,10 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
         self.info.supports_loopback
     }
 
+    fn requires_loopback(&self) -> bool {
+        self.info.supports_loopback && !self.info.supports_manual_code
+    }
+
     fn supports_revoke(&self) -> bool {
         self.info.supports_revoke
     }

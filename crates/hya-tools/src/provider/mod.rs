@@ -1512,23 +1512,17 @@ pub mod catalog_discovery {
                 })
         };
         let plain = url.starts_with("http://");
-        let tls = |plain: bool| {
-            if plain {
-                plain_tls()
-            } else {
-                crate::provider::http::shared_tls().cloned().map_err(|_| ())
-            }
-        };
+        let tls = || crate::provider::http::shared_tls().cloned().map_err(|_| ());
         if proxy.is_some() {
-            // A proxied client is not shared: the proxy belongs to one provider.
-            return tls(plain)
+            // The proxy itself may require TLS even for an HTTP endpoint.
+            return tls()
                 .and_then(|t| build(t, proxy))
                 .map_err(|()| CatalogFailure::Transport);
         }
         let slot = if plain {
             HTTP.get_or_init(|| build(plain_tls()?, None))
         } else {
-            HTTPS.get_or_init(|| build(tls(false)?, None))
+            HTTPS.get_or_init(|| build(tls()?, None))
         };
         slot.clone().map_err(|()| CatalogFailure::Transport)
     }
@@ -1907,6 +1901,10 @@ pub mod oauth {
         fn default_base_url(&self) -> &str;
         fn default_model(&self) -> &str;
         fn supports_loopback(&self) -> bool {
+            false
+        }
+        /// Whether sign-in requires a browser on the server's machine.
+        fn requires_loopback(&self) -> bool {
             false
         }
         fn supports_revoke(&self) -> bool {
