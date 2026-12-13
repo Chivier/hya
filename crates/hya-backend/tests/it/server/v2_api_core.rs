@@ -1351,6 +1351,19 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
         &next,
         "schema_version = 1\n[presets.future]\n[presets.other]\n",
     )?;
+    std::fs::create_dir(scratch.0.join(".hya"))?;
+    std::fs::write(scratch.0.join(".hya/config.toml"), "profile = 'project'\n")?;
+    let project = scratch.0.join("profiles/project.toml");
+    std::fs::write(&project, "permission_preset = 'other'\n")?;
+    patch(
+        "PERMISSIONS",
+        json!([{"path":["projects",scratch.0,"trust"],"value":"all"}]),
+    )
+    .await?
+    .error_for_status()?;
+    let response = patch("PERMISSIONS", json!([{"path":["presets","other"]}])).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    std::fs::write(&project, "")?;
     // The active profile masks the base preset, but another Project may inherit it.
     std::fs::write(
         scratch.0.join("profiles/work.toml"),
@@ -1376,6 +1389,56 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
     )?;
     let response = patch("PERMISSIONS", json!([{"path":["presets","other"]}])).await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_respect_an_explicit_profiles_own_permissions_file() -> crate::common::TestResult {
+    use crate::common::{ForegroundServer, Scratch};
+    let scratch = Scratch::new("hya-profile-settings")?;
+    let cfg = scratch.0.join("config.toml");
+    std::fs::write(&cfg, "schema_version = 3\npermission_preset = 'base'\n")?;
+    std::fs::write(
+        scratch.0.join("permissions.toml"),
+        "schema_version = 1\n[presets.base]\n",
+    )?;
+    let profiles = scratch.0.join("profiles");
+    std::fs::create_dir(&profiles)?;
+    std::fs::write(
+        profiles.join("work.toml"),
+        "permissions_file = 'policy.toml'\npermission_preset = 'work'\n",
+    )?;
+    let policy = profiles.join("policy.toml");
+    std::fs::write(&policy, "schema_version = 1\n[presets.work]\n")?;
+    let mut cmd = scratch.hya();
+    cmd.env("HYA_CONFIG", &cfg).args([
+        "--profile",
+        "work",
+        "--bare",
+        "--model",
+        "hya/offline",
+        "server",
+        "run",
+        "--ephemeral",
+        "--bind",
+        "127.0.0.1:0",
+    ]);
+    let server = ForegroundServer::start(cmd, "hya server listening on ", None)?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    for (file, path, value) in [
+        (
+            "CONFIG",
+            json!(["context", "compact_max_context"]),
+            json!(42000),
+        ),
+        ("PERMISSIONS", json!(["default_mode"]), json!("plan")),
+    ] {
+        client.patch(format!("{}/v2/settings", server.url))
+            .json(&json!({"file": format!("SETTINGS_FILE_{file}"), "edits":[{"path":path, "value":value}]}))
+            .send().await?.error_for_status()?;
+    }
+    assert!(std::fs::read_to_string(cfg)?.contains("42000"));
+    assert!(std::fs::read_to_string(policy)?.contains("plan"));
     Ok(())
 }
 

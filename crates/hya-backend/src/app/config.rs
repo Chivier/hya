@@ -1247,14 +1247,20 @@ impl EffectiveConfigReport {
     }
     pub(crate) fn validate(&self, cfg: &Path) -> anyhow::Result<()> {
         self.validate_with_permissions(cfg, permissions_file::path_for_config(cfg)?)
+            .map(drop)
     }
-    fn validate_with_permissions(&self, cfg: &Path, path: PathBuf) -> anyhow::Result<()> {
-        (|| -> anyhow::Result<()> {
+    fn validate_with_permissions(
+        &self,
+        cfg: &Path,
+        path: PathBuf,
+    ) -> anyhow::Result<Arc<PermissionsFile>> {
+        (|| -> anyhow::Result<_> {
             let s =
                 PermissionsStore::with_preset(path, self.settings.file.permission_preset.clone())?;
-            self.validate_project_permission_preset(&s.snapshot())?;
+            let permissions = s.snapshot();
+            self.validate_project_permission_preset(&permissions)?;
             resolve_mcp(&self.settings.file)?;
-            Ok(())
+            Ok(permissions)
         })()
         .with_context(|| format!("validate effective config for {}", cfg.display()))
     }

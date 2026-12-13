@@ -211,16 +211,25 @@ pub(crate) fn update_user_file(
                     Ok(doc.to_string() != before)
                 },
                 |candidate| {
-                    let base = super::read_table(&ctx.config)?;
-                    let inherited = base.as_ref().and_then(base_preset);
-                    let next = super::load_layers_from_base(&ctx.config, &[], None, base)?;
-                    // A Project can select a profile that inherits the base preset.
-                    for preset in [
+                    permissions_file::compile_effective_policy(
+                        candidate,
                         ctx.preset.as_deref(),
-                        next.settings.permission_preset(),
-                        inherited.as_deref(),
-                    ] {
-                        permissions_file::compile_effective_policy(candidate, preset, &[], None)?;
+                        &[],
+                        None,
+                    )?;
+                    // A broken config on disk must not prevent editing the live policy.
+                    if let Ok(base) = super::read_table(&ctx.config) {
+                        if let Ok(next) =
+                            super::load_layers_from_base(&ctx.config, &[], None, base.clone())
+                        {
+                            permissions_file::compile_effective_policy(
+                                candidate,
+                                next.settings.permission_preset(),
+                                &[],
+                                None,
+                            )?;
+                        }
+                        validate_project_presets(ctx, base.as_ref(), candidate)?;
                     }
                     Ok(())
                 },
@@ -229,30 +238,48 @@ pub(crate) fn update_user_file(
     }
 }
 
-fn base_preset(base: &toml::Table) -> Option<String> {
-    base.get("permission_preset")?.as_str().map(str::to_owned)
+// Projects select profiles independently but share the daemon's permission store.
+// Use the same layer ordering (including CLI and environment) as a Project bind.
+fn validate_project_presets(
+    ctx: &SettingsContext,
+    base: Option<&toml::Table>,
+    permissions: &super::PermissionsFile,
+) -> anyhow::Result<()> {
+    let roots: Vec<_> = permissions.projects.keys().map(PathBuf::from).collect();
+    for root in permissions_file::runtime_roots_trust(permissions, &roots).trusted_all_roots {
+        // A Project with invalid files of its own cannot select a usable profile.
+        let Ok(project) = super::load_layers_from_base(&ctx.config, &[root], None, base.cloned())
+        else {
+            continue;
+        };
+        project.validate_project_permission_preset(permissions)?;
+        permissions_file::compile_effective_policy(
+            permissions,
+            project.settings.permission_preset(),
+            &[],
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_candidate(ctx: &SettingsContext, raw: &str) -> anyhow::Result<()> {
     let path = &ctx.config;
-    let base = super::parse_toml_err(raw, "config.toml")?;
-    let inherited = base_preset(&base);
-    let report = super::load_layers_from_base(path, &[], None, Some(base))?;
+    let base: toml::Table = super::parse_toml_err(raw, "config.toml")?;
+    let report = super::load_layers_from_base(path, &[], None, Some(base.clone()))?;
     report
         .settings
         .agents(&report.settings.categories()?, |_| true)?;
     let pending = super::permissions_path_from_report(path, &report);
-    let effective = report.settings.permission_preset();
-    if pending != ctx.permissions && effective.is_some() {
-        PermissionsStore::with_preset(ctx.permissions.clone(), effective.map(str::to_owned))?;
+    if pending != ctx.permissions {
+        let live = PermissionsStore::with_preset(
+            ctx.permissions.clone(),
+            report.settings.file.permission_preset.clone(),
+        )?;
+        validate_project_presets(ctx, Some(&base), &live.snapshot())?;
     }
-    if inherited.is_some() && inherited.as_deref() != effective {
-        PermissionsStore::with_preset(pending.clone(), inherited.clone())?;
-        if pending != ctx.permissions {
-            PermissionsStore::with_preset(ctx.permissions.clone(), inherited)?;
-        }
-    }
-    report.validate_with_permissions(path, pending)?;
+    let next = report.validate_with_permissions(path, pending)?;
+    validate_project_presets(ctx, Some(&base), &next)?;
     super::provider::load_models_at(&super::models_path_from_report(path, &report))?;
     Ok(())
 }
