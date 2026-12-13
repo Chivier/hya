@@ -3057,7 +3057,10 @@ pub(super) async fn revert_session(
     drop(run);
     Ok(Json(pb::RevertSessionResponse {
         session: Some(projection_info(&st, s).await?),
-        files: files.iter().map(convert::reverted_file).collect(),
+        files: files
+            .iter()
+            .map(|f| convert::reverted_file(f, req.undo))
+            .collect(),
     }))
 }
 

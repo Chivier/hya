@@ -409,12 +409,13 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
     let other = root.join("file-\u{fffd}");
     std::fs::write(&file, "x").unwrap();
     std::fs::write(&other, "y").unwrap();
+    let script = ["earlier", "y"]
+        .map(|value| tool_turn("write", json!({"path":"link","content":value})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("ordinary file").await;
+    std::fs::remove_file(root.join("link")).unwrap();
     std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
-    let fx = revert_fixture(
-        &root,
-        tool_turn("write", json!({"path":"link","content":"y"})),
-    )
-    .await;
     fx.prompt("write").await;
     assert_eq!(read_opt(&file).as_deref(), Some("y"));
     let undo = fx
@@ -423,7 +424,9 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
         .await
         .unwrap();
     assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
-    assert_eq!(read_opt(&file).as_deref(), Some("x"));
+    assert_eq!(read_opt(&file).as_deref(), Some("x"), "{:?}", undo.files);
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("y"), "{redo:?}");
 }
 
 #[tokio::test]
@@ -693,11 +696,20 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let file = dir.path().join("shared.txt");
     std::fs::write(&file, "first").unwrap();
     let local = dir.path().join("local.txt");
+    let redirected = dir.path().join("redirected.txt");
+    std::fs::write(&redirected, "original").unwrap();
     let large = dir.path().join("large.txt");
     std::fs::write(&large, "small").unwrap();
     let refuse = dir.path().join("refuse");
     std::fs::write(&local, "original").unwrap();
     let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"redirected.txt","content":"edited"}),
+        },
+    );
     script[0].insert(
         0,
         FakeStep::ToolCall {
@@ -762,7 +774,7 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
         Err(RevertError::Workspace(_))
     ));
     let undo = undo().await.unwrap();
-    assert_eq!(undo.files.len(), 3);
+    assert_eq!(undo.files.len(), 4);
     assert_eq!(read_opt(&large).as_deref(), Some("small"));
     let oversized = undo
         .files
@@ -780,8 +792,19 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
         undo.files
     );
     assert_eq!(std::fs::read_to_string(&local).unwrap(), "original");
+    // A matching destination after the driver returned may be a different file.
+    let moved = dir.path().join("moved.txt");
+    std::fs::rename(&redirected, &moved).unwrap();
+    std::fs::write(dir.path().join("other.txt"), "edited").unwrap();
+    std::os::unix::fs::symlink("other.txt", &redirected).unwrap();
     let redo = engine.unrevert_session(session).await.unwrap();
-    assert!(redo.iter().all(|f| f.error.is_none()), "{redo:?}");
+    assert!(
+        redo.iter()
+            .any(|f| f.path.ends_with("/redirected.txt") && f.error.is_some()),
+        "{redo:?}"
+    );
+    assert_eq!(redo.iter().filter(|f| f.error.is_some()).count(), 1);
+    assert_eq!(read_opt(&moved).as_deref(), Some("original"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     assert_eq!(std::fs::read_to_string(&local).unwrap(), "manual");
     assert_eq!(std::fs::read(&large).unwrap(), vec![b'x'; LARGE]);

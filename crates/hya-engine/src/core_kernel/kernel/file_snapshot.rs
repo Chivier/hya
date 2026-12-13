@@ -377,24 +377,6 @@ async fn read_prior(p: &Path, limit: u64) -> Prior {
         .await
         .map_or_else(|_| omitted("unreadable"), Prior::Content)
 }
-// Old events may name the link itself. Only resolved destinations must stay put.
-pub(crate) async fn pinned_destination(
-    store: &SessionStore,
-    session: SessionId,
-    path: &Path,
-) -> Result<bool, CoreError> {
-    Ok(store
-        .with_projection(session, |pr| {
-            pr.session
-                .messages
-                .iter()
-                .chain(pr.session.revert.iter().flat_map(|r| &r.hidden))
-                .flat_map(|m| &m.file_changes)
-                .any(|f| f.pinned && Path::new(&f.path) == path)
-        })
-        .await?)
-}
-
 pub(crate) async fn verify_restore_snapshot(path: &Path, saved: &FileState) -> Result<(), String> {
     let unchanged = match saved {
         FileState::Absent => matches!(
@@ -454,14 +436,6 @@ impl BatchBlobBudget {
         session: SessionId,
         path: &Path,
     ) -> Result<FileState, CoreError> {
-        if resolve_path(path).is_ok_and(|now| now != path)
-            && pinned_destination(store, session, path).await?
-        {
-            return Ok(FileState::Omitted {
-                size: 0,
-                reason: "file destination changed".into(),
-            });
-        }
         let mut blobs = vec![];
         let prior = read_prior(path, MAX_FILE_BYTES).await;
         let st = self.keep_prior(store, session, prior, &mut blobs).await?;
