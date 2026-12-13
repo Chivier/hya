@@ -1941,6 +1941,9 @@ pub(crate) async fn cmd_provider(
                     config::validate_base_url(&u).map_err(anyhow::Error::msg)?;
                     u.trim_end_matches('/').to_owned()
                 }
+                None if given.as_deref().is_some_and(|k| kinds.endpoint_optional(k)) => {
+                    String::new()
+                }
                 None => ask_until(
                     "Base URL (e.g. https://api.openai.com/v1): ",
                     "--base-url",
@@ -1984,10 +1987,17 @@ pub(crate) async fn cmd_provider(
                     })?
                 }
             };
+            let self_auth = kinds.endpoint_optional(&protocol)
+                && kinds
+                    .process_provider(&protocol)
+                    .is_some_and(|p| p.info().supports_subscription_auth);
+            let keep_key = self_auth && !args.api_key_stdin && args.api_key.is_none();
             let raw_key = if args.api_key_stdin {
                 read_stdin_key(false)?
             } else if let Some(k) = args.api_key {
                 k
+            } else if self_auth {
+                String::new()
             } else {
                 ask_req(
                     "API key (input hidden; empty for none): ",
@@ -2012,7 +2022,11 @@ pub(crate) async fn cmd_provider(
                 Some(p) => Some(p.clone()),
                 None => config::configured_proxy(&active_config_path(), &id)?,
             };
-            eprintln!("Fetching models from {base_url}/models …");
+            if base_url.is_empty() {
+                eprintln!("Fetching models from {protocol} …");
+            } else {
+                eprintln!("Fetching models from {base_url}/models …");
+            }
             let disc = config::probe_provider(
                 &id,
                 &protocol,
@@ -2056,9 +2070,13 @@ pub(crate) async fn cmd_provider(
                     "provider not saved: {reason}"
                 );
             }
-            let key_op = api_key
-                .as_deref()
-                .map_or(SavedProviderKey::Remove, SavedProviderKey::Set);
+            let key_op = if keep_key {
+                SavedProviderKey::Keep
+            } else {
+                api_key
+                    .as_deref()
+                    .map_or(SavedProviderKey::Remove, SavedProviderKey::Set)
+            };
             persist_provider_upsert(
                 &active_config_path(),
                 &id,
@@ -2070,8 +2088,13 @@ pub(crate) async fn cmd_provider(
                 &kinds,
             )
             .await?;
+            let endpoint = if base_url.is_empty() {
+                String::new()
+            } else {
+                format!(", {base_url}")
+            };
             println!(
-                "Saved provider `{id}` ({protocol}, {base_url}) to {}",
+                "Saved provider `{id}` ({protocol}{endpoint}) to {}",
                 config::active_models_path()?.display()
             );
             if api_key.is_some()

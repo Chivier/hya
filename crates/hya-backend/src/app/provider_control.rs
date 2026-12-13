@@ -110,11 +110,7 @@ pub(crate) async fn persist_provider_upsert(
     if kinds.protocol(kind).is_none() {
         return Err(CE::Invalid(config::unknown_kind(kind, kinds)));
     }
-    if url.is_empty() {
-        config::require_endpoint(kinds, id, kind, url).map_err(CE::Invalid)?;
-    } else {
-        config::validate_base_url(url).map_err(CE::Invalid)?;
-    }
+    config::require_endpoint(kinds, id, kind, url).map_err(CE::Invalid)?;
     // Checked here for a message that names the provider; models.toml
     // validation would reject it too, but only after the entry is built.
     config::validated_proxy(id, proxy).map_err(|e| CE::Invalid(format!("{e:#}")))?;

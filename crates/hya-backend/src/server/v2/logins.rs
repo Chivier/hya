@@ -190,15 +190,8 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         // A process provider that reaches its service on its own gets a
         // form without an endpoint; one that calls an HTTP API is a custom
         // endpoint like any other protocol.
-        if let Some(pk) = kinds.process_provider(label)
-            && kinds.endpoint_optional(label)
-        {
-            out.push(process_type(
-                label,
-                protocol.description(),
-                pk.info().supports_subscription_auth,
-                bundle_id,
-            ));
+        if kinds.endpoint_optional(label) {
+            out.push(process_type(label, protocol.description(), bundle_id));
             continue;
         }
         let prefix = if kinds.process_provider(label).is_some() {
@@ -291,15 +284,8 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
 ///
 /// * `kind` - the process provider's kind.
 /// * `description` - what the bundle says it is.
-/// * `signs_in_itself` - whether the provider authenticates on its own
-///   (`supports_subscription_auth`); otherwise it may take an API key.
 /// * `bundle_id` - the bundle that registered it.
-fn process_type(
-    kind: &str,
-    description: &str,
-    signs_in_itself: bool,
-    bundle_id: String,
-) -> pb::ProviderType {
+fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::ProviderType {
     use pb::FormFieldKind as K;
     let mut suggested: String = kind
         .chars()
@@ -315,18 +301,19 @@ fn process_type(
     if suggested == "hya" {
         suggested.push_str("-provider");
     }
-    let mut fields = vec![id_field(&suggested)];
-    if !signs_in_itself {
-        fields.push(field(
+    // Subscription support does not exclude API key authentication.
+    let fields = vec![
+        id_field(&suggested),
+        field(
             "api_key",
             "API key",
-            "Only if the bundle's documentation asks for one.",
+            "Optional when the provider signs in itself.",
             K::Secret,
             false,
             "",
-        ));
-    }
-    fields.push(proxy_field());
+        ),
+        proxy_field(),
+    ];
     pb::ProviderType {
         id: format!("bundle:{kind}"),
         label: kind.into(),
@@ -497,15 +484,15 @@ mod tests {
 
     #[test]
     fn an_endpointless_process_provider_asks_for_no_url() {
-        let t = process_type("agy", "Gemini through agy", true, "anyin233/agy".into());
+        let t = process_type("agy", "Gemini through agy", "anyin233/agy".into());
         assert_eq!(
             (t.id.as_str(), t.label.as_str(), t.bundle_id.as_str()),
             ("bundle:agy", "agy", "anyin233/agy")
         );
         assert_eq!(t.suggested_provider_id, "agy");
         let keys: Vec<&str> = t.fields.iter().map(|f| f.key.as_str()).collect();
-        // It signs in by itself: no endpoint, no key.
-        assert_eq!(keys, ["provider_id", "proxy"]);
+        assert_eq!(keys, ["provider_id", "api_key", "proxy"]);
+        assert!(!t.fields[1].required);
         // Required fields start filled, so the form can be sent as is.
         assert!(
             t.fields
@@ -515,15 +502,13 @@ mod tests {
             "{t:?}"
         );
         for kind in ["community.cli", "hya", &"a".repeat(256)] {
-            let t = process_type(kind, "", false, "test/bundle".into());
+            let t = process_type(kind, "", "test/bundle".into());
             assert_eq!(t.kind, kind);
             assert_eq!(t.fields[0].default_value, t.suggested_provider_id);
             assert_ne!(t.suggested_provider_id, "hya");
             assert!(crate::provider::valid_provider_id(&t.suggested_provider_id));
         }
-        let keyed = process_type("x", "", false, "acme/x".into());
-        let keys: Vec<&str> = keyed.fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["provider_id", "api_key", "proxy"]);
+        let keyed = process_type("x", "", "acme/x".into());
         assert!(keyed.description.contains("acme/x"), "{keyed:?}");
     }
 }

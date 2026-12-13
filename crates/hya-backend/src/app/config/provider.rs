@@ -480,7 +480,10 @@ pub(crate) fn require_endpoint(
     kind: &str,
     url: &str,
 ) -> Result<(), String> {
-    if url.is_empty() && !kinds.endpoint_optional(kind) {
+    if !url.is_empty() {
+        return validate_base_url(url);
+    }
+    if !kinds.endpoint_optional(kind) {
         return Err(format!("provider {id} requires base_url"));
     }
     Ok(())
@@ -1338,7 +1341,8 @@ fn build_route(
     ms: &[ModelEntry],
     sh: bool,
 ) -> anyhow::Result<PlannedRoute> {
-    p.require_endpoint(kinds).map_err(anyhow::Error::msg)?;
+    // A model can override the provider's default protocol.
+    require_endpoint(kinds, &p.id, pr.kind(), &p.base_url).map_err(anyhow::Error::msg)?;
     let (pc, ids) = (
         p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache()),
         ms.iter().map(|m| m.id.clone()),
@@ -1770,11 +1774,7 @@ pub(crate) async fn probe_provider(
         .protocol(kind)
         .cloned()
         .ok_or_else(|| ConfigEditError::Invalid(unknown_kind(kind, kinds)))?;
-    if url.is_empty() {
-        require_endpoint(kinds, id, kind, url).map_err(ConfigEditError::Invalid)?;
-    } else {
-        validate_base_url(url).map_err(ConfigEditError::Invalid)?;
-    }
+    require_endpoint(kinds, id, kind, url).map_err(ConfigEditError::Invalid)?;
     let p = ParsedProvider {
         id: id.into(),
         kind: kind.into(),
@@ -2669,6 +2669,21 @@ assets:
             require_endpoint(&kinds, "web", "http-proc", "https://x.example"),
             Ok(())
         );
+
+        // A per-model HTTP codec still needs an endpoint.
+        let file = parse_models(
+            "schema_version = 1\n[providers.agy]\nkind = 'cli-proc'\nmodels = [{ id = 'web', kind = 'openai' }]\n",
+        ).unwrap();
+        let parsed = resolve_providers_filtered(&file, None, None, false).unwrap();
+        let plan = plan_one(
+            &parsed[0],
+            &ProviderCred::default(),
+            kinds.protocol("cli-proc").unwrap(),
+            &[],
+            None,
+            &kinds,
+        );
+        assert!(matches!(plan, Err(e) if e.to_string().contains("requires base_url")));
 
         // A present base_url is still checked while parsing.
         let bad = parse_models(
