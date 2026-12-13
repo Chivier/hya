@@ -762,17 +762,7 @@ impl BundleManager {
         let spec = spec.trim();
         spec.parse::<BundleSpec>()
             .map_err(|e| invalid(format!("invalid bundle `{spec}`: {e:#}")))?;
-        if let Some(name) = registry {
-            // A name the list lacks would otherwise fail deep in the install
-            // with a bare "unknown registry".
-            let known = self.registries().await?;
-            if !known.iter().any(|r| r.name == name) {
-                return Err(err(
-                    BUNDLE_NOT_FOUND,
-                    format!("unknown bundle registry `{name}`"),
-                ));
-            }
-        }
+        self.check_registry_known(registry).await?;
         let pol = if overwrite {
             NamespaceInstallPolicy::OverwriteConflicts
         } else {
@@ -781,6 +771,65 @@ impl BundleManager {
         crate::bundle_tooling::cli::install::install_from_registry(spec, registry, pol, &self.db)
             .await
             .map_err(registry_install_error)
+    }
+
+    /// Updates installed bundles from the bundle registries in one batch:
+    /// every release installs, or none does.
+    ///
+    /// * `specs` - releases as `publisher/name@version` (or `publisher/name`
+    ///   for the newest), at most one per bundle.
+    /// * `registry` - registry name; `None` tries every registry in order.
+    ///
+    /// Returns the bundles' ids in `specs` order.
+    pub(crate) async fn update_from_registry(
+        &self,
+        specs: &[String],
+        registry: Option<&str>,
+    ) -> Result<Vec<String>, BundleControlError> {
+        if specs.is_empty() {
+            return Err(invalid("an update needs at least one bundle"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut trimmed = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let spec = spec.trim();
+            let parsed = spec
+                .parse::<BundleSpec>()
+                .map_err(|e| invalid(format!("invalid bundle `{spec}`: {e:#}")))?;
+            if !seen.insert(parsed.id.clone()) {
+                return Err(invalid(format!("bundle {} is listed twice", parsed.id)));
+            }
+            trimmed.push(spec);
+        }
+        self.check_registry_known(registry).await?;
+        // `hya bundle upgrade`'s policy: namespace conflicts are refused,
+        // and a native bundle may move to ABI v3 at the same version.
+        crate::bundle_tooling::cli::install::install_many_from_registry(
+            &trimmed,
+            registry,
+            NamespaceInstallPolicy::UpgradeNativeAbi,
+            &self.db,
+        )
+        .await
+        .map_err(registry_install_error)
+    }
+
+    /// Fails with `BUNDLE_NOT_FOUND` when `registry` names no configured
+    /// registry, which the install would otherwise report deep inside as a
+    /// bare "unknown registry".
+    ///
+    /// * `registry` - registry name, or `None` for every registry.
+    async fn check_registry_known(&self, registry: Option<&str>) -> Result<(), BundleControlError> {
+        if let Some(name) = registry {
+            let known = self.registries().await?;
+            if !known.iter().any(|r| r.name == name) {
+                return Err(err(
+                    BUNDLE_NOT_FOUND,
+                    format!("unknown bundle registry `{name}`"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Returns the bundle registries in the order installs try them.

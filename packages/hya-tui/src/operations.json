@@ -28,6 +28,7 @@
   {"method":"POST","path":"/v2/bundles:refresh","operationId":"Catalog.RefreshBundles","streaming":false},
   {"method":"POST","path":"/v2/bundles:set-enabled","operationId":"Catalog.SetBundleEnabled","streaming":false},
   {"method":"POST","path":"/v2/bundles:uninstall","operationId":"Catalog.UninstallBundle","streaming":false},
+  {"method":"POST","path":"/v2/bundles:update","operationId":"Catalog.UpdateBundles","streaming":false},
   {"method":"GET","path":"/v2/commands","operationId":"Catalog.ListCommands","streaming":false},
   {"method":"GET","path":"/v2/config","operationId":"Process.GetConfig","streaming":false},
   {"method":"PATCH","path":"/v2/config","operationId":"Process.UpdateConfig","streaming":false},

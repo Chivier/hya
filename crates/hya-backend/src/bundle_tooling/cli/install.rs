@@ -1625,12 +1625,39 @@ pub(crate) async fn install_from_registry(
     policy: NamespaceInstallPolicy,
     db: &str,
 ) -> anyhow::Result<String> {
-    let parsed: BundleSpec = spec.parse()?;
+    let mut ids = install_many_from_registry(&[spec], registry, policy, db).await?;
+    ids.pop()
+        .with_context(|| format!("installing {spec} returned no bundle id"))
+}
+
+/// Installs several bundles from the bundle registries into the user
+/// registry for a server request, as `hya bundle install [--registry NAME]
+/// SPEC... -y` does: the targets and their prerequisites are resolved
+/// together and written in one registry transaction, so either all of them
+/// install or none does. The activation check is left to the calling
+/// server, which refreshes itself and the other profiles once afterwards.
+///
+/// * `specs` - `publisher/name`, each optionally `@version`.
+/// * `registry` - registry name to install from; `None` tries every one.
+/// * `policy` - how namespace conflicts with installed bundles are handled.
+/// * `db` - the calling server's database.
+///
+/// Returns the installed bundles' ids in `specs` order.
+pub(crate) async fn install_many_from_registry(
+    specs: &[&str],
+    registry: Option<&str>,
+    policy: NamespaceInstallPolicy,
+    db: &str,
+) -> anyhow::Result<Vec<String>> {
+    let ids = specs
+        .iter()
+        .map(|spec| spec.parse::<BundleSpec>().map(|p| p.id))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     // No backend is found, so nothing refreshes from inside the install: the
     // server refreshes its own scope once the request has installed.
     let no_backend: &FindBackend = &|_| Box::pin(async { None });
     install_targets(
-        vec![PathBuf::from(spec)],
+        specs.iter().map(PathBuf::from).collect(),
         TargetOpts {
             claude: None,
             profile: None,
@@ -1645,8 +1672,8 @@ pub(crate) async fn install_from_registry(
             policy,
             scope: WriteScope::User,
             require_official: false,
-            // The request is the confirmation; a client shows the bundle,
-            // its registry and trust tier before it sends one.
+            // The request is the confirmation; a client shows the bundles,
+            // their registries and trust tiers before it sends one.
             yes: true,
             profile_setup: Some(false),
             db,
@@ -1654,7 +1681,7 @@ pub(crate) async fn install_from_registry(
         },
     )
     .await?;
-    Ok(parsed.id)
+    Ok(ids)
 }
 
 pub(super) async fn install_targets(

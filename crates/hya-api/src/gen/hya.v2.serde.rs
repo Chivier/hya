@@ -422,6 +422,23 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    UpdateBundlesRequest,
+    fields: [
+        (directory, "directory", plain),
+        (bundles, "bundles", plain),
+        (registry, "registry", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BundlesUpdate,
+    fields: [
+        (bundle_ids, "bundleIds" | "bundle_ids", plain),
+        (refresh, "refresh", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     ListBundleRegistriesRequest,
     fields: [
     ]

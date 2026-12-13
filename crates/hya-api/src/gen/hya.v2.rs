@@ -1239,6 +1239,35 @@ pub struct InstallRegistryBundleRequest {
     pub overwrite: bool,
 }
 #[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateBundlesRequest {
+    /// Directory scope of the refresh that follows.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
+    pub directory: ::prost::alloc::string::String,
+    /// Releases to install, each `publisher/name@1.2.3` (or `publisher/name`
+    /// for the newest), one per bundle; a client sends the releases it showed.
+    #[prost(string, repeated, tag = "2")]
+    #[serde(rename = "bundles", skip_serializing_if = "Vec::is_empty")]
+    pub bundles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Registry name to install from; empty tries every registry in order.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+}
+/// The bundles an update installed and the one refresh that followed.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BundlesUpdate {
+    /// Ids of the requested bundles, in request order.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "bundleIds", skip_serializing_if = "Vec::is_empty")]
+    pub bundle_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "refresh", skip_serializing_if = "Option::is_none")]
+    pub refresh: ::core::option::Option<RefreshBundlesResponse>,
+}
+#[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ListBundleRegistriesRequest {}
 #[derive(serde::Serialize)]
@@ -2394,6 +2423,35 @@ pub mod catalog_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Catalog", "InstallRegistryBundle"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Update several installed bundles from the bundle registries at once
+        /// (what `hya bundle upgrade` does for the listed releases): resolve them
+        /// and their prerequisites together, download and verify every archive,
+        /// install them in one registry transaction, then refresh the scope once,
+        /// so sessions see one new bundle generation instead of one per bundle.
+        /// If any release cannot be installed, none is.
+        ///
+        /// hya.http: POST /v2/bundles:update
+        pub async fn update_bundles(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateBundlesRequest>,
+        ) -> std::result::Result<tonic::Response<super::BundlesUpdate>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/UpdateBundles",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "UpdateBundles"));
             self.inner.unary(req, path, codec).await
         }
         /// The bundle registries installs read from, in the order they are tried

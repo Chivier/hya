@@ -289,6 +289,26 @@ pub(super) async fn bundle_verb(
             shared_change = true;
             (id, req.directory)
         }
+        "update" => {
+            let req: pb::UpdateBundlesRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+            let mgr = bundles_mgr(&st)?;
+            let bundle_ids = mgr
+                .update_from_registry(&req.bundles, registry)
+                .await
+                .map_err(bundle_err)?;
+            // One refresh for the whole batch: sessions move to a single new
+            // bundle generation.
+            mgr.refresh_other_profiles();
+            st.engine.invalidate_catalog_inputs();
+            let refresh = refresh_scope(&st, &req.directory, None).await?;
+            return Ok(Json(pb::BundlesUpdate {
+                bundle_ids,
+                refresh: Some(refresh),
+            })
+            .into_response());
+        }
         "set-enabled" => {
             let req: pb::SetBundleEnabledRequest = parse(body)?;
             catalog_scope(&st, &req.directory).await?;
