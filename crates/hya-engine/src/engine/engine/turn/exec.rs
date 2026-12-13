@@ -2025,16 +2025,8 @@ pub(crate) async fn prepare_capture(
     queried: Option<&ToolCallEffects>,
 ) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
-    // Use the same combined selector and query targets as the scheduler.
-    // A virtual write can also declare real local files for undo.
-    let mut cap = if queried.is_some_and(|e| {
-        let mut targets = e.read_set.iter().chain(&e.write_set).peekable();
-        targets.peek().is_some() && targets.all(|t| matches!(t, ResourceKey::Uri(_)))
-    }) {
-        FileCapture::default()
-    } else {
-        FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await
-    };
+    let mut cap =
+        FileCapture::before_with_effects(resolved.tool.name(), input, &ctx.workdir, queried).await;
     if let Some(effects) = queried {
         capture_reported_writes(&mut cap, ctx, effects).await;
     }

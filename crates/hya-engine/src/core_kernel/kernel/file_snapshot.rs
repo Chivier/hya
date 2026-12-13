@@ -1,4 +1,5 @@
 use super::ToolFileCheckpoint;
+use crate::tool::effects::{ResourceKey, ToolCallEffects};
 use crate::{
     core_kernel::error::CoreError,
     store::{FileBlob, SessionStore},
@@ -35,8 +36,23 @@ enum Capture {
 pub struct FileCapture(Capture);
 impl FileCapture {
     pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
+        Self::before_with_effects(tool, input, wd, None).await
+    }
+
+    pub(crate) async fn before_with_effects(
+        tool: &str,
+        input: &Value,
+        wd: &Path,
+        effects: Option<&ToolCallEffects>,
+    ) -> Self {
+        let virtual_targets = effects.is_some_and(|e| {
+            e.read_set
+                .iter()
+                .chain(&e.write_set)
+                .any(|t| matches!(t, ResourceKey::Uri(_)))
+        });
         match tool {
-            "read" | "lsp" | "grep" => {
+            "read" | "lsp" | "grep" if !virtual_targets => {
                 let raw = txt(input, "path")
                     .filter(|p| !p.is_empty())
                     .or_else(|| txt(input, "filePath"));
@@ -45,19 +61,34 @@ impl FileCapture {
             }
             "write" | "edit" | "apply_patch" | "patch" => {
                 let paths: Vec<_> = if matches!(tool, "write" | "edit") {
-                    let raw = txt(input, "path").or_else(|| txt(input, "file_path"));
-                    raw.filter(|p| !p.contains("://"))
-                        .map(|p| resolve(wd, p))
+                    txt(input, "path")
+                        .or_else(|| txt(input, "file_path"))
                         .into_iter()
                         .collect()
                 } else {
-                    crate::tool::path::patch_input_paths(input)
-                        .map(|p| resolve(wd, p))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
+                    crate::tool::path::patch_input_paths(input).collect()
                 };
-                let mut cap = Self(Capture::Paths(Vec::with_capacity(paths.len())));
+                let paths = paths
+                    .into_iter()
+                    .filter_map(|p| {
+                        let Some(e) = effects else {
+                            return (!p.contains("://")).then(|| resolve(wd, p));
+                        };
+                        let target = ResourceKey::for_path(wd, p)?;
+                        // A virtual document can name an unrelated local file. Only
+                        // include paths covered by a concrete file or directory write.
+                        if virtual_targets
+                            && !e.write_set.iter().any(|key| key.covers_file(&target))
+                        {
+                            return None;
+                        }
+                        let ResourceKey::Path(resource) = target else {
+                            return None;
+                        };
+                        Some(resource.path().to_owned())
+                    })
+                    .collect::<BTreeSet<_>>();
+                let mut cap = Self::default();
                 cap.add_paths(paths).await;
                 cap
             }
@@ -414,6 +445,27 @@ impl BatchBlobBudget {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn mixed_effects_do_not_capture_an_unrelated_local_namesake() {
+        use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let dir = tempfile::tempdir().unwrap();
+        let effects = ReportedEffects {
+            class: EffectClass::WorkspaceWrite,
+            exclusivity: Exclusivity::Concurrent,
+            reads: vec![],
+            writes: vec!["virt://doc.txt".into(), "cache.txt".into()],
+        }
+        .resolve(dir.path());
+        let cap = FileCapture::before_with_effects(
+            "write",
+            &json!({"path":"doc.txt", "cache":"cache.txt"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        assert!(matches!(cap.0, Capture::None));
+    }
 
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {
