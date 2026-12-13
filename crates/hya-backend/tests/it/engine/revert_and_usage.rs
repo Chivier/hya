@@ -169,162 +169,6 @@ fn git_cmd(dir: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
-async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
-    use futures::future::BoxFuture;
-    use hya_backend::engine::{RuntimeSource, RuntimeSourceId, RuntimeSourceOwner};
-    use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
-
-    #[derive(Default)]
-    struct Driver(Mutex<Option<serde_json::Value>>);
-    impl NativeDriver for Driver {
-        fn name(&self) -> &str {
-            "hya.workspace.v1"
-        }
-        fn run<'a>(
-            &'a self,
-            request: DriverRequest,
-            _: CancellationToken,
-        ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
-            Box::pin(async move {
-                let file = request.workdir.join("shared.txt");
-                let current = std::fs::read_to_string(&file).unwrap();
-                let args = request.args;
-                let report = |stdout: String| {
-                    Ok(DriverReport {
-                        stdout,
-                        ..Default::default()
-                    })
-                };
-                if args["action"] == "state" {
-                    return report(current);
-                }
-                if request.workdir.join("refuse").exists() {
-                    return Ok(DriverReport {
-                        exit_code: 1,
-                        stderr: "restore declined".into(),
-                        ..Default::default()
-                    });
-                }
-                let target = args["target"].as_str().unwrap();
-                let mut last = self.0.lock().unwrap();
-                if last.as_ref() == Some(&args) && args["operation_id"].is_string() {
-                    assert_eq!(current, target);
-                    return report(current);
-                }
-                if args["expected"] != current {
-                    return Ok(DriverReport {
-                        exit_code: 1,
-                        stderr: "revision mismatch".into(),
-                        ..Default::default()
-                    });
-                }
-                std::fs::write(&file, target).unwrap();
-                if last.is_none() {
-                    *last = Some(args);
-                    return Err(HostError::Cancelled);
-                }
-                assert_ne!(last.as_ref().unwrap()["operation_id"], args["operation_id"]);
-                report(target.into())
-            })
-        }
-    }
-    struct Owner(Vec<Arc<dyn NativeDriver>>);
-    impl RuntimeSourceOwner for Owner {
-        fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
-            &self.0
-        }
-    }
-
-    let runtime = support::builtin_test_runtime();
-    runtime
-        .refresh(|r| {
-            r.upsert_sources(vec![RuntimeSource::new(
-                RuntimeSourceId::bundle("acme/files"),
-                [1; 32],
-                Arc::new(Owner(vec![Arc::new(Driver::default())])),
-                vec![],
-            )])
-        })
-        .unwrap();
-    let dir = support::TestDir::new("workspace-retry");
-    let file = dir.path().join("shared.txt");
-    std::fs::write(&file, "first").unwrap();
-    let local = dir.path().join("local.txt");
-    let refuse = dir.path().join("refuse");
-    std::fs::write(&local, "original").unwrap();
-    let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
-    script[0].insert(
-        0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"local.txt", "content":"tool"}),
-        },
-    );
-    let mut first = tool_turn("write", json!({"path":"shared.txt","content":"before"}));
-    first.extend(script);
-    let provider = FakeProvider::scripted_turns(first);
-    let engine = support::engine_with_router_and_runtime(
-        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        runtime,
-        crate::common::bypass(),
-    )
-    .await;
-    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    let agent = support::agent_spec("hya-main", "fake", dir.path());
-    let earlier = engine
-        .admit_user_prompt(session, "first".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
-    let user = engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
-    let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
-    // A refused attempt must not freeze the redo preimages of a later attempt.
-    std::fs::write(&refuse, "").unwrap();
-    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
-    std::fs::remove_file(&refuse).unwrap();
-    std::fs::write(&local, "manual").unwrap();
-    // The next attempt commits remotely but loses the reply.
-    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
-    let projection = engine.store().read_projection(session).await.unwrap();
-    assert!(projection.session.messages.iter().any(|m| m.id == user));
-    // A refusal on a different target must not invalidate the pending retry.
-    assert!(matches!(
-        engine
-            .revert_session(session, RevertTarget::Message(earlier))
-            .await,
-        Err(RevertError::Workspace(_))
-    ));
-    let undo = undo().await.unwrap();
-    assert_eq!(undo.files.len(), 2);
-    assert!(
-        undo.files
-            .iter()
-            .all(|f| f.can_redo() && f.saved != f.restored),
-        "{:?}",
-        undo.files
-    );
-    assert_eq!(std::fs::read_to_string(&local).unwrap(), "original");
-    let redo = engine.unrevert_session(session).await.unwrap();
-    assert!(redo.iter().all(|f| f.error.is_none()), "{redo:?}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
-    assert_eq!(std::fs::read_to_string(&local).unwrap(), "manual");
-}
-
-#[tokio::test]
 async fn reported_uri_preserves_the_declared_local_write_for_undo() {
     undo_mixed_write(false).await;
 }
@@ -521,6 +365,162 @@ async fn write_revert_redo_and_prompt_commit() {
         fx.engine.unrevert_session(fx.session).await,
         Err(RevertError::NoRevertPending)
     ));
+}
+
+#[tokio::test]
+async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
+    use futures::future::BoxFuture;
+    use hya_backend::engine::{RuntimeSource, RuntimeSourceId, RuntimeSourceOwner};
+    use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+
+    #[derive(Default)]
+    struct Driver(Mutex<Option<serde_json::Value>>);
+    impl NativeDriver for Driver {
+        fn name(&self) -> &str {
+            "hya.workspace.v1"
+        }
+        fn run<'a>(
+            &'a self,
+            request: DriverRequest,
+            _: CancellationToken,
+        ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+            Box::pin(async move {
+                let file = request.workdir.join("shared.txt");
+                let current = std::fs::read_to_string(&file).unwrap();
+                let args = request.args;
+                let report = |stdout: String| {
+                    Ok(DriverReport {
+                        stdout,
+                        ..Default::default()
+                    })
+                };
+                if args["action"] == "state" {
+                    return report(current);
+                }
+                if request.workdir.join("refuse").exists() {
+                    return Ok(DriverReport {
+                        exit_code: 1,
+                        stderr: "restore declined".into(),
+                        ..Default::default()
+                    });
+                }
+                let target = args["target"].as_str().unwrap();
+                let mut last = self.0.lock().unwrap();
+                if last.as_ref() == Some(&args) && args["operation_id"].is_string() {
+                    assert_eq!(current, target);
+                    return report(current);
+                }
+                if args["expected"] != current {
+                    return Ok(DriverReport {
+                        exit_code: 1,
+                        stderr: "revision mismatch".into(),
+                        ..Default::default()
+                    });
+                }
+                std::fs::write(&file, target).unwrap();
+                if last.is_none() {
+                    *last = Some(args);
+                    return Err(HostError::Cancelled);
+                }
+                assert_ne!(last.as_ref().unwrap()["operation_id"], args["operation_id"]);
+                report(target.into())
+            })
+        }
+    }
+    struct Owner(Vec<Arc<dyn NativeDriver>>);
+    impl RuntimeSourceOwner for Owner {
+        fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+            &self.0
+        }
+    }
+
+    let runtime = support::builtin_test_runtime();
+    runtime
+        .refresh(|r| {
+            r.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::bundle("acme/files"),
+                [1; 32],
+                Arc::new(Owner(vec![Arc::new(Driver::default())])),
+                vec![],
+            )])
+        })
+        .unwrap();
+    let dir = support::TestDir::new("workspace-retry");
+    let file = dir.path().join("shared.txt");
+    std::fs::write(&file, "first").unwrap();
+    let local = dir.path().join("local.txt");
+    let refuse = dir.path().join("refuse");
+    std::fs::write(&local, "original").unwrap();
+    let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"local.txt", "content":"tool"}),
+        },
+    );
+    let mut first = tool_turn("write", json!({"path":"shared.txt","content":"before"}));
+    first.extend(script);
+    let provider = FakeProvider::scripted_turns(first);
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        runtime,
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+    let earlier = engine
+        .admit_user_prompt(session, "first".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    let user = engine
+        .admit_user_prompt(session, "write".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
+    // A refused attempt must not freeze the redo preimages of a later attempt.
+    std::fs::write(&refuse, "").unwrap();
+    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    std::fs::remove_file(&refuse).unwrap();
+    std::fs::write(&local, "manual").unwrap();
+    // The next attempt commits remotely but loses the reply.
+    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    let projection = engine.store().read_projection(session).await.unwrap();
+    assert!(projection.session.messages.iter().any(|m| m.id == user));
+    // A refusal on a different target must not invalidate the pending retry.
+    assert!(matches!(
+        engine
+            .revert_session(session, RevertTarget::Message(earlier))
+            .await,
+        Err(RevertError::Workspace(_))
+    ));
+    let undo = undo().await.unwrap();
+    assert_eq!(undo.files.len(), 2);
+    assert!(
+        undo.files
+            .iter()
+            .all(|f| f.can_redo() && f.saved != f.restored),
+        "{:?}",
+        undo.files
+    );
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "original");
+    let redo = engine.unrevert_session(session).await.unwrap();
+    assert!(redo.iter().all(|f| f.error.is_none()), "{redo:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "manual");
 }
 
 #[cfg(unix)]
