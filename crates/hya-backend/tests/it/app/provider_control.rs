@@ -708,7 +708,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
 async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let _lock = env_lock().await;
     let (base_url, endpoint) = fake_provider().await;
-    let _env = env(
+    let files = env(
         "deferred-notice",
         Some(&format!(
             "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n\n[providers.retired]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
@@ -737,6 +737,8 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let mut notices = runtime.app_state().subscribe_catalog_updates();
     assert!(endpoint.seen.lock().unwrap().model_list_auth.is_empty());
 
+    // The live permissions snapshot stays usable during a malformed disk edit.
+    std::fs::write(files.config.with_file_name("permissions.toml"), "bad = [").unwrap();
     runtime.spawn_provider_catalog_refresh(|error| panic!("deferred discovery: {error:#}"));
     let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
         .await
