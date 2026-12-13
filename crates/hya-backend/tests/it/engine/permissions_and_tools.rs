@@ -866,7 +866,7 @@ impl Tool for Nester {
                     ctx.nested.call("edit", input["edit"].clone()),
                     ctx.nested.call("bash", shell.clone()),
                 );
-                assert!(edit.is_err());
+                assert_eq!(edit.is_ok(), input["expect_success"].as_bool().unwrap());
                 return bash;
             }
             let listed: Vec<_> = ctx
@@ -1208,21 +1208,42 @@ async fn nested_workspace_state_is_sessions_file_revision() {
     }
 }
 
+enum EditCase {
+    Missing,
+    Normalized,
+    Secondary(fn() -> Result<Value, ToolError>),
+}
+
 #[tokio::test]
 async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
-    check_parallel_edit(None, false).await;
-    check_parallel_edit(Some(|| Err(ToolError::Input("invalid edit".into()))), false).await;
+    check_parallel_edit(EditCase::Missing, false).await;
     check_parallel_edit(
-        Some(|| Err(ToolError::Other("edit unavailable".into()))),
+        EditCase::Secondary(|| Err(ToolError::Input("invalid edit".into()))),
         false,
     )
     .await;
-    check_parallel_edit(None, true).await;
+    check_parallel_edit(
+        EditCase::Secondary(|| Err(ToolError::Other("edit unavailable".into()))),
+        false,
+    )
+    .await;
+    check_parallel_edit(EditCase::Missing, true).await;
 }
 
 #[tokio::test]
 async fn successful_noop_edit_does_not_claim_parallel_shell_write() {
-    check_parallel_edit(Some(|| Ok(json!({"output":"already current"}))), false).await;
+    check_parallel_edit(
+        EditCase::Secondary(|| Ok(json!({"output":"already current"}))),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn normalized_edit_does_not_claim_parallel_shell_write() {
+    for nested in [false, true] {
+        check_parallel_edit(EditCase::Normalized, nested).await;
+    }
 }
 
 #[tokio::test]
@@ -1298,7 +1319,7 @@ async fn code_mode_preserves_partial_edit_without_a_shell() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
 }
 
-async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, nested: bool) {
+async fn check_parallel_edit(case: EditCase, nested: bool) {
     struct HostEdit {
         outcome: fn() -> Result<Value, ToolError>,
         writer: Arc<dyn Tool>,
@@ -1370,12 +1391,14 @@ async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, n
     let dir = support::TestDir::new("failed-edit");
     let file = dir.path().join("a.txt");
     std::fs::write(&file, "original").unwrap();
-    let edit = json!({"path":"a.txt", "old":"missing", "new":"replacement"});
+    let normalize = matches!(case, EditCase::Normalized);
+    let old = if normalize { "original" } else { "missing" };
+    let edit = json!({"path":"a.txt", "old":old, "new":"replacement"});
     let bash = json!({"command":"for i in {1..500}; do if test -f rejected; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"});
     let mut steps = if nested {
         vec![FakeStep::ToolCall {
             name: "nester".into(),
-            input: json!({"edit":edit,"bash":bash}),
+            input: json!({"edit":edit,"bash":bash,"expect_success":normalize}),
         }]
     } else {
         vec![
@@ -1393,7 +1416,7 @@ async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, n
     let provider =
         FakeProvider::scripted_turns(vec![steps, vec![FakeStep::Finish(FinishReason::Stop)]]);
     let tools = nested_tools();
-    if let Some(outcome) = custom {
+    if let EditCase::Secondary(outcome) = case {
         let mut edit = tools.resolve("edit").unwrap();
         edit.tool = Arc::new(HostEdit {
             outcome,
@@ -1409,6 +1432,45 @@ async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, n
     )
     .await
     .with_hook_list(vec![Arc::new(WaitForShell(dir.path().to_owned()))]);
+    if normalize {
+        use hya_backend::tool::{PostWriteNormalizer, PostWriteOutcome};
+        struct RestoreOriginal;
+        impl PostWriteNormalizer for RestoreOriginal {
+            fn normalize<'a>(
+                &'a self,
+                _: &'a Path,
+                file: &'a Path,
+            ) -> BoxFuture<'a, PostWriteOutcome> {
+                Box::pin(async move {
+                    assert_eq!(std::fs::read_to_string(file).unwrap(), "replacement");
+                    std::fs::write(file, "original").unwrap();
+                    PostWriteOutcome {
+                        modified: true,
+                        warnings: vec![],
+                    }
+                })
+            }
+        }
+        engine
+            .runtime_registry()
+            .refresh(|r| {
+                r.upsert_sources(vec![
+                    RuntimeSource::new(
+                        RuntimeSourceId::bundle("test/normalizer"),
+                        [0; 32],
+                        Arc::new(()),
+                        vec![],
+                    )
+                    .with_native_integrations(
+                        vec![],
+                        vec![],
+                        vec![Arc::new(RestoreOriginal)],
+                        vec![],
+                    ),
+                ])
+            })
+            .unwrap();
+    }
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "edit and run shell".into())
@@ -1424,7 +1486,8 @@ async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, n
         .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "shell");
     let secondary = dir.path().join("secondary.txt");
-    if custom.is_some() {
+    let wrote_secondary = matches!(case, EditCase::Secondary(_));
+    if wrote_secondary {
         assert_eq!(std::fs::read_to_string(&secondary).unwrap(), "partial");
     }
     let undo = engine
@@ -1440,7 +1503,7 @@ async fn check_parallel_edit(custom: Option<fn() -> Result<Value, ToolError>>, n
     assert!(!secondary.exists(), "{:?}", undo.files);
     assert_eq!(
         undo.files.len(),
-        usize::from(custom.is_some()),
+        usize::from(wrote_secondary),
         "{:?}",
         undo.files
     );
