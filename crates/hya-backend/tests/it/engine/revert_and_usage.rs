@@ -354,6 +354,8 @@ async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
     assert_eq!(read_opt(&b).as_deref(), Some("x"));
 }
 
+// APFS requires valid UTF-8 file names.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
     use std::os::unix::ffi::OsStrExt;
