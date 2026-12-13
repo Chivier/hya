@@ -236,6 +236,14 @@ impl FileCapture {
                         if let Some(s) = stamp(&p).await {
                             stamps.push(s);
                         }
+                        // The file opened by the tool may not be the one we saved.
+                        if p != target && !resolve_path(&p).is_ok_and(|now| now == target) {
+                            ch.push((
+                                p,
+                                Prior::Omitted(0, None, "link target changed during write"),
+                            ));
+                            continue;
+                        }
                         if alias && let Some(s) = stamp(&target).await {
                             stamps.push(s);
                         }
@@ -552,6 +560,45 @@ mod tests {
             .unwrap();
         assert_eq!(stamps.len(), 1);
         assert!(stamps[0].path.ends_with("src.txt"));
+    }
+
+    #[tokio::test]
+    async fn a_link_retargeted_during_a_write_has_no_reliable_preimage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("link");
+        std::fs::write(root.join("a"), "old").unwrap();
+        std::fs::write(root.join("b"), "other").unwrap();
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        let cap = FileCapture::before("write", &json!({"path":"link"}), &root).await;
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("b", &link).unwrap();
+        std::fs::write(&link, "new").unwrap();
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let (_, event, stamps) = cap
+            .finish(
+                &store,
+                SessionId::new(),
+                MessageId::new(),
+                ToolCallId::new(),
+                Some(&json!({})),
+                (&watches, &root),
+            )
+            .await
+            .unwrap();
+        let Some(Event::FilesChanged { files, .. }) = event else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        assert!(
+            matches!(&files[0].before, FileState::Omitted { reason, .. }
+            if reason == "link target changed during write"),
+            "{files:?}"
+        );
+        assert_eq!(files[0].path, link.to_string_lossy());
+        assert!(!stamps.iter().any(|s| s.path.ends_with("/a")));
     }
 
     #[tokio::test]
