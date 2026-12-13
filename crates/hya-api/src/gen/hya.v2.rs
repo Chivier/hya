@@ -1229,7 +1229,7 @@ pub struct InstallRegistryBundleRequest {
     #[prost(string, tag = "2")]
     #[serde(rename = "bundle", skip_serializing_if = "String::is_empty")]
     pub bundle: ::prost::alloc::string::String,
-    /// Registry name to install from; empty tries every registry in order.
+    /// When omitted, use the first registry offering each requested id and version.
     #[prost(string, tag = "3")]
     #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
     pub registry: ::prost::alloc::string::String,
@@ -1250,7 +1250,7 @@ pub struct UpdateBundlesRequest {
     #[prost(string, repeated, tag = "2")]
     #[serde(rename = "bundles", skip_serializing_if = "Vec::is_empty")]
     pub bundles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Registry name to install from; empty tries every registry in order.
+    /// When omitted, use the first registry offering each requested id and version.
     #[prost(string, tag = "3")]
     #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
     pub registry: ::prost::alloc::string::String,
@@ -2425,12 +2425,10 @@ pub mod catalog_client {
                 .insert(GrpcMethod::new("hya.v2.Catalog", "InstallRegistryBundle"));
             self.inner.unary(req, path, codec).await
         }
-        /// Update several installed bundles from the bundle registries at once
-        /// (what `hya bundle upgrade` does for the listed releases): resolve them
-        /// and their prerequisites together, download and verify every archive,
-        /// install them in one registry transaction, then refresh the scope once,
-        /// so sessions see one new bundle generation instead of one per bundle.
-        /// If any release cannot be installed, none is.
+        /// Install or update a batch of bundles from the registries. Resolve
+        /// their prerequisites together, download and verify every archive,
+        /// commit the whole batch in one transaction, then refresh the scope once.
+        /// If any release cannot be installed, none is. Profile files are unchanged.
         ///
         /// hya.http: POST /v2/bundles:update
         pub async fn update_bundles(

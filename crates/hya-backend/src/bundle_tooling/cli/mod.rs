@@ -624,8 +624,7 @@ async fn run_inner(
                     require_official,
                     yes,
                     profile_setup: Some(profile_setup),
-                    db: &db,
-                    fb,
+                    cli_activation: Some((&db, fb)),
                 },
             )
             .await
@@ -646,8 +645,7 @@ async fn run_inner(
                     require_official: false,
                     yes,
                     profile_setup: None,
-                    db: &db,
-                    fb,
+                    cli_activation: Some((&db, fb)),
                 },
             )
             .await

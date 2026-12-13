@@ -980,12 +980,13 @@ impl ResolveState<'_> {
                 .collect();
             if !to_fetch.is_empty() {
                 let clients = self.clients;
+                let pins = &self.pins;
                 let fetched: Vec<(
                     String,
                     anyhow::Result<(RegistryClient, RegistryBundleManifest)>,
                 )> = stream::iter(to_fetch)
                     .map(|id| async move {
-                        let res = find_bundle(clients, &id).await;
+                        let res = find_bundle_version(clients, &id, pins.get(&id)).await;
                         (id, res)
                     })
                     .buffer_unordered(MANIFEST_CONCURRENCY)
@@ -1083,8 +1084,10 @@ impl ResolveState<'_> {
             if let Some(err) = self.prefetch_errors.remove(id) {
                 return Err(err);
             }
-            self.manifests
-                .insert(id.into(), find_bundle(self.clients, id).await?);
+            self.manifests.insert(
+                id.into(),
+                find_bundle_version(self.clients, id, self.pins.get(id)).await?,
+            );
         }
         let (reg, man) = self.manifests[id].clone();
         let (ver, art) =
@@ -1556,10 +1559,29 @@ pub(crate) async fn find_bundle(
     cs: &[RegistryClient],
     id: &str,
 ) -> anyhow::Result<(RegistryClient, RegistryBundleManifest)> {
+    find_bundle_version(cs, id, None).await
+}
+
+async fn find_bundle_version(
+    cs: &[RegistryClient],
+    id: &str,
+    pin: Option<&Version>,
+) -> anyhow::Result<(RegistryClient, RegistryBundleManifest)> {
     let mut unavailable = None;
     for c in cs {
         match c.bundle(id).await {
-            Ok(Some(m)) => return Ok((c.clone(), m)),
+            Ok(Some(m)) => {
+                if let Some(v) = pin {
+                    let mut found = false;
+                    for release in &m.versions {
+                        found |= release.version.parse::<Version>()? == *v;
+                    }
+                    if !found {
+                        continue;
+                    }
+                }
+                return Ok((c.clone(), m));
+            }
             Ok(None) => {}
             // Keep the registry order and surface malformed manifests immediately.
             Err(e)
@@ -1575,7 +1597,10 @@ pub(crate) async fn find_bundle(
             Err(e) => return Err(e),
         }
     }
-    Err(unavailable.unwrap_or_else(|| RegistryError::BundleNotFound(id.into()).into()))
+    Err(unavailable.unwrap_or_else(|| {
+        let spec = pin.map_or_else(|| id.to_owned(), |v| format!("{id}@{v}"));
+        RegistryError::BundleNotFound(spec).into()
+    }))
 }
 pub(crate) async fn find_profile(
     cs: &[RegistryClient],
@@ -1705,6 +1730,11 @@ async fn converge(
             };
             return Ok((resolved, st.pins, result));
         }
+        // A changed pin can move the request to a different registry.
+        st.manifests
+            .retain(|id, _| st.pins.get(id) == st.observed.get(id));
+        st.prefetch_errors
+            .retain(|id, _| st.pins.get(id) == st.observed.get(id));
         std::mem::swap(&mut st.pins, &mut st.observed);
     }
 }

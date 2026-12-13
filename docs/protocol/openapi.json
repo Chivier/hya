@@ -321,7 +321,7 @@
     "/v2/bundles:update": {
       "post": {
         "operationId": "Catalog.UpdateBundles",
-        "summary": "Update several installed bundles from the bundle registries at once",
+        "summary": "Install or update a batch of bundles from the registries. Resolve",
         "tags": [
           "Catalog"
         ],

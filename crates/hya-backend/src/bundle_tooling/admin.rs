@@ -768,12 +768,12 @@ impl BundleManager {
         } else {
             NamespaceInstallPolicy::DenyConflicts
         };
-        crate::bundle_tooling::cli::install::install_from_registry(spec, registry, pol, &self.db)
+        crate::bundle_tooling::cli::install::install_from_registry(spec, registry, pol)
             .await
             .map_err(registry_install_error)
     }
 
-    /// Updates installed bundles from the bundle registries in one batch:
+    /// Installs or updates bundles from the registries in one batch.
     /// every release installs, or none does.
     ///
     /// * `specs` - releases as `publisher/name@version` (or `publisher/name`
@@ -808,7 +808,6 @@ impl BundleManager {
             &trimmed,
             registry,
             NamespaceInstallPolicy::UpgradeNativeAbi,
-            &self.db,
         )
         .await
         .map_err(registry_install_error)

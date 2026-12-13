@@ -315,12 +315,10 @@ version of an installed bundle replaces it, so this also upgrades.
 
 ### `Catalog.UpdateBundles`
 
-Update several installed bundles from the bundle registries at once
-(what `hya bundle upgrade` does for the listed releases): resolve them
-and their prerequisites together, download and verify every archive,
-install them in one registry transaction, then refresh the scope once,
-so sessions see one new bundle generation instead of one per bundle.
-If any release cannot be installed, none is.
+Install or update a batch of bundles from the registries. Resolve
+their prerequisites together, download and verify every archive,
+commit the whole batch in one transaction, then refresh the scope once.
+If any release cannot be installed, none is. Profile files are unchanged.
 
 
 ### `Catalog.ListBundleRegistries`
@@ -1704,7 +1702,7 @@ The bundle a management call changed and the refresh that followed.
 |---|---|---|
 | `directory` (1) | `string` | Directory scope of the refresh that follows. |
 | `bundle` (2) | `string` | Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`. |
-| `registry` (3) | `string` | Registry name to install from; empty tries every registry in order. |
+| `registry` (3) | `string` | When omitted, use the first registry offering each requested id and version. |
 | `overwrite` (4) | `bool` | Replace installed bundles that claim the same namespace. |
 
 ### `UpdateBundlesRequest`
@@ -1714,7 +1712,7 @@ The bundle a management call changed and the refresh that followed.
 |---|---|---|
 | `directory` (1) | `string` | Directory scope of the refresh that follows. |
 | `bundles` (2) | `repeated string` | Releases to install, each `publisher/name@1.2.3` (or `publisher/name` for the newest), one per bundle; a client sends the releases it showed. |
-| `registry` (3) | `string` | Registry name to install from; empty tries every registry in order. |
+| `registry` (3) | `string` | When omitted, use the first registry offering each requested id and version. |
 
 ### `BundlesUpdate`
 

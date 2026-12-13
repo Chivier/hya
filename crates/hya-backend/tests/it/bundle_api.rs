@@ -538,9 +538,12 @@ fn versioned_registry(
     for (name, versions) in bundles {
         let mut rows = Vec::new();
         for version in *versions {
-            let manifest = format!(
+            let mut manifest = format!(
                 "schema_version: 2\nkind: Bundle\nidentity: {{ id: local/{name}, version: {version}, publisher: local }}\n"
             );
+            if *name == "alpha" && *version == "1.0.0" {
+                manifest.push_str("profile: { name: legacy }\n");
+            }
             let bytes = hya_backend::bundle_tooling::write_public_package(
                 &hya_backend::bundle::BundleSource::new(
                     *name,
@@ -636,6 +639,11 @@ async fn bundles_update_together_or_not_at_all() -> TestResult {
     assert_eq!(st, 200, "{body}");
     assert_eq!(body["bundleIds"], json!(["local/alpha", "local/beta"]));
     let before = generation(&body).ok_or("generation")?;
+    // The API manages the registry. The CLI owns the user's profile files.
+    let profiles = root.join("config/hya/profiles");
+    std::fs::create_dir_all(&profiles)?;
+    let old_profile = profiles.join("legacy.toml");
+    std::fs::write(&old_profile, "")?;
 
     // One release that cannot install keeps the other from installing.
     let (st, body) = api
@@ -668,6 +676,31 @@ async fn bundles_update_together_or_not_at_all() -> TestResult {
             Some(json!("1.1.0"))
         );
     }
+
+    // The first registry has alpha, but only the second has the requested release.
+    let extra = versioned_registry(&root.join("extra"), &[("alpha", &["1.2.0"])])?;
+    let (st, body) = api
+        .send(
+            Method::PUT,
+            "/v2/bundle-registries/extra",
+            Some(json!({"url": extra})),
+        )
+        .await?;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = api
+        .post(
+            "/v2/bundles:update",
+            json!({"bundles": ["local/beta@1.1.0", "local/alpha@1.2.0"]}),
+        )
+        .await?;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["bundleIds"], json!(["local/beta", "local/alpha"]));
+    assert_eq!(
+        version(api.row("", "local/alpha", "user").await?),
+        Some(json!("1.2.0"))
+    );
+
+    assert!(old_profile.exists());
 
     for req in [
         json!({"bundles": []}),

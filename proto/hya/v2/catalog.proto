@@ -101,12 +101,10 @@ service Catalog {
   // hya.http: POST /v2/bundles:install-from-registry
   rpc InstallRegistryBundle(InstallRegistryBundleRequest) returns (BundleChange);
 
-  // Update several installed bundles from the bundle registries at once
-  // (what `hya bundle upgrade` does for the listed releases): resolve them
-  // and their prerequisites together, download and verify every archive,
-  // install them in one registry transaction, then refresh the scope once,
-  // so sessions see one new bundle generation instead of one per bundle.
-  // If any release cannot be installed, none is.
+  // Install or update a batch of bundles from the registries. Resolve
+  // their prerequisites together, download and verify every archive,
+  // commit the whole batch in one transaction, then refresh the scope once.
+  // If any release cannot be installed, none is. Profile files are unchanged.
   //
   // hya.http: POST /v2/bundles:update
   rpc UpdateBundles(UpdateBundlesRequest) returns (BundlesUpdate);
@@ -536,7 +534,7 @@ message InstallRegistryBundleRequest {
   string directory = 1;
   // Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`.
   string bundle = 2;
-  // Registry name to install from; empty tries every registry in order.
+  // When omitted, use the first registry offering each requested id and version.
   string registry = 3;
   // Replace installed bundles that claim the same namespace.
   bool overwrite = 4;
@@ -548,7 +546,7 @@ message UpdateBundlesRequest {
   // Releases to install, each `publisher/name@1.2.3` (or `publisher/name`
   // for the newest), one per bundle; a client sends the releases it showed.
   repeated string bundles = 2;
-  // Registry name to install from; empty tries every registry in order.
+  // When omitted, use the first registry offering each requested id and version.
   string registry = 3;
 }
 
