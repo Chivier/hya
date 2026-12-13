@@ -27,7 +27,8 @@ enum Prior {
     Absent,
     NotFile,
     Content(Vec<u8>),
-    NormalizedDuringJob(Vec<u8>),
+    // Keep bytes for comparison only when the change cannot be attributed to this tool.
+    Observed(Vec<u8>, &'static str),
     Omitted(u64, Option<SystemTime>, &'static str),
 }
 #[derive(Clone, Debug, Default)]
@@ -74,7 +75,10 @@ impl FileCapture {
                     // A normalizer reports that it wrote, but not which bytes it left
                     // behind. Keep the preimage only for comparison if a job overlapped.
                     FileWrite::NormalizedDuringJob => {
-                        *prior = Prior::NormalizedDuringJob(std::mem::take(bytes));
+                        *prior = Prior::Observed(
+                            std::mem::take(bytes),
+                            "normalized while a background job was running",
+                        );
                     }
                 }
             }
@@ -238,7 +242,7 @@ impl FileCapture {
                     }
                     changed.push((
                         name,
-                        Prior::Omitted(0, None, "link target changed during write"),
+                        Prior::Observed(Vec::new(), "link target changed during write"),
                         false,
                     ));
                 }
@@ -307,11 +311,12 @@ impl FileCapture {
         }
         let (mut blobs, mut files) = (vec![], Vec::with_capacity(changed.len()));
         for (p, prior, pinned) in changed {
+            let observed = matches!(prior, Prior::Observed(..));
             let before = budget.keep_prior(store, session, prior, &mut blobs).await?;
             files.push(FileChange {
                 path: p.to_string_lossy().into_owned(),
                 before,
-                observed: false,
+                observed,
                 pinned,
             });
         }
@@ -428,8 +433,8 @@ async fn changed_since(p: &Path, prior: &Prior) -> bool {
         (Prior::Absent, None) => false,
         (Prior::Absent, Some(m)) => m.is_file(),
         (Prior::NotFile, m) => m.is_some_and(|m| m.is_file()),
-        (Prior::Content(_) | Prior::NormalizedDuringJob(_) | Prior::Omitted(..), None) => true,
-        (Prior::Content(b) | Prior::NormalizedDuringJob(b), Some(m)) => {
+        (Prior::Content(_) | Prior::Observed(..) | Prior::Omitted(..), None) => true,
+        (Prior::Content(b) | Prior::Observed(b, _), Some(m)) => {
             !m.is_file()
                 || m.len() != b.len() as u64
                 || tokio::fs::read(p).await.map_or(true, |c| c != *b)
@@ -486,12 +491,7 @@ impl BatchBlobBudget {
         let bytes = match prior {
             Prior::Absent | Prior::NotFile => return Ok(FileState::Absent),
             Prior::Content(b) => b,
-            Prior::NormalizedDuringJob(b) => {
-                return omitted(
-                    b.len() as u64,
-                    "normalized while a background job was running",
-                );
-            }
+            Prior::Observed(b, r) => return omitted(b.len() as u64, r),
             Prior::Omitted(size, _, r) => return omitted(size, r),
         };
         let size = bytes.len() as u64;
@@ -643,6 +643,7 @@ mod tests {
             "{files:?}"
         );
         assert_eq!(files[0].path, link.to_string_lossy());
+        assert!(files[0].observed);
         assert!(!stamps.iter().any(|s| s.path.ends_with("/a")));
     }
 

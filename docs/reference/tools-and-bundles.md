@@ -46,8 +46,9 @@ from one Code Mode program or native tool call follow the same dependency rules.
 A background job can continue after its shell call returns. If a post-write
 normalizer rewrites an existing file while a job is running in that session,
 Hya cannot tell which writer produced the final contents. In this case
-`/undo` reports the file as skipped and leaves it unchanged. Wait for the job
-to finish before editing to avoid that ambiguity.
+`/undo` reports the file as skipped and leaves it unchanged, even if the
+same undo also covers an earlier edit to that file. Wait for the job to
+finish before editing to avoid that ambiguity.
 
 `/undo` records structured file edits. Files changed only by foreground or background
 shell commands stay as they are when you undo a turn. Workspace watches can report

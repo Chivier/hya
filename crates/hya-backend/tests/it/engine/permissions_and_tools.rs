@@ -1213,6 +1213,7 @@ enum EditCase {
     Normalized,
     BackgroundMissing,
     BackgroundNormalized,
+    BackgroundAfterEdit,
     BackgroundOverwrite,
     BackgroundIdentical,
     Secondary(fn() -> Result<Value, ToolError>),
@@ -1258,6 +1259,11 @@ async fn failed_edit_with_a_normalizer_does_not_claim_a_background_write() {
 #[tokio::test]
 async fn normalized_edit_does_not_claim_a_background_write_during_normalization() {
     check_parallel_edit(EditCase::BackgroundNormalized, false).await;
+}
+
+#[tokio::test]
+async fn earlier_edit_does_not_override_a_skipped_background_write() {
+    check_parallel_edit(EditCase::BackgroundAfterEdit, false).await;
 }
 
 #[tokio::test]
@@ -1422,12 +1428,16 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     std::fs::write(&file, "original").unwrap();
     let normalized_in_job = matches!(
         case,
-        EditCase::BackgroundNormalized | EditCase::BackgroundOverwrite
+        EditCase::BackgroundNormalized
+            | EditCase::BackgroundOverwrite
+            | EditCase::BackgroundAfterEdit
     );
     let normalize = matches!(case, EditCase::Normalized) || normalized_in_job;
     let identical = matches!(case, EditCase::BackgroundIdentical);
     let background = matches!(case, EditCase::BackgroundMissing) || normalized_in_job || identical;
-    let old = if normalize { "original" } else { "missing" };
+    let earlier_edit = matches!(case, EditCase::BackgroundAfterEdit);
+    let prior = if earlier_edit { "first" } else { "original" };
+    let old = if normalize { prior } else { "missing" };
     let (name, edit) = if matches!(case, EditCase::BackgroundOverwrite) || identical {
         let content = if identical { "original" } else { "replacement" };
         ("write", json!({"path":"a.txt", "content":content}))
@@ -1463,6 +1473,15 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     if background {
         steps.swap(0, 1);
     }
+    if earlier_edit {
+        steps.insert(
+            1,
+            FakeStep::ToolCall {
+                name: "edit".into(),
+                input: json!({"path":"a.txt","old":"original","new":"first"}),
+            },
+        );
+    }
     steps.push(FakeStep::Finish(FinishReason::ToolCalls));
     let provider =
         FakeProvider::scripted_turns(vec![steps, vec![FakeStep::Finish(FinishReason::Stop)]]);
@@ -1481,15 +1500,21 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
         Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
         crate::common::bypass(),
     )
-    .await
-    .with_hook_list(vec![Arc::new(WaitForShell {
-        root: dir.path().to_owned(),
-        normalize,
-    })]);
+    .await;
+    let engine = if normalized_in_job {
+        // Only the final normalization releases the waiting shell.
+        engine
+    } else {
+        engine.with_hook_list(vec![Arc::new(WaitForShell {
+            root: dir.path().to_owned(),
+            normalize,
+        })])
+    };
     if normalize || matches!(case, EditCase::BackgroundMissing) {
         use hya_backend::tool::{PostWriteNormalizer, PostWriteOutcome};
         struct RestoreOriginal {
             background: bool,
+            prior: &'static str,
         }
         impl PostWriteNormalizer for RestoreOriginal {
             fn normalize<'a>(
@@ -1498,8 +1523,15 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
                 file: &'a Path,
             ) -> BoxFuture<'a, PostWriteOutcome> {
                 Box::pin(async move {
-                    assert_eq!(std::fs::read_to_string(file).unwrap(), "replacement");
-                    std::fs::write(file, "original").unwrap();
+                    let contents = std::fs::read_to_string(file).unwrap();
+                    if contents == "first" {
+                        return PostWriteOutcome {
+                            modified: false,
+                            warnings: vec![],
+                        };
+                    }
+                    assert_eq!(contents, "replacement");
+                    std::fs::write(file, self.prior).unwrap();
                     // A normalizer may do more work after its final write.
                     if self.background {
                         let root = file.parent().unwrap();
@@ -1534,7 +1566,7 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
                     .with_native_integrations(
                         vec![],
                         vec![],
-                        vec![Arc::new(RestoreOriginal { background })],
+                        vec![Arc::new(RestoreOriginal { background, prior })],
                         vec![],
                     ),
                 ])
@@ -1573,6 +1605,7 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     assert!(!secondary.exists(), "{:?}", undo.files);
     if normalized_in_job {
         assert_eq!(undo.files.len(), 1);
+        assert!(undo.files[0].observed);
         assert!(matches!(&undo.files[0].restored,
             hya_native_v3_wire::domain::FileState::Omitted { reason, .. }
             if reason == "normalized while a background job was running"));

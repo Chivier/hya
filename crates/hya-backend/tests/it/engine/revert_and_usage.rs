@@ -366,6 +366,60 @@ async fn undo_does_not_follow_a_replaced_destination() {
 }
 
 #[tokio::test]
+async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
+    let dir = support::TestDir::new("undo-observed");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("a.txt");
+    let script = [
+        tool_turn("write", json!({"path":"a.txt","content":"first"})),
+        text_turn("observed"),
+    ]
+    .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("create").await;
+    let second = fx.prompt("observe").await;
+    std::fs::write(&file, "shell").unwrap();
+    fx.engine
+        .store()
+        .append_event(
+            fx.session,
+            &Event::FilesChanged {
+                session: fx.session,
+                message: *fx.visible().await.last().unwrap(),
+                call: None,
+                files: vec![hya_native_v3_wire::domain::FileChange {
+                    path: file.to_str().unwrap().into(),
+                    before: FileState::Omitted {
+                        size: 5,
+                        reason: "concurrent write".into(),
+                    },
+                    observed: true,
+                    pinned: true,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    for message in [second, first] {
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::Message(message))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_opt(&file).as_deref(),
+            Some("shell"),
+            "{:?}",
+            undo.files
+        );
+        assert_eq!(undo.files.len(), 1);
+        assert!(undo.files[0].observed && !undo.files[0].restored.restorable());
+    }
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("shell"));
+}
+
+#[tokio::test]
 async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
     let dir = support::TestDir::new("revert-skipped-link");
     let root = dir.path().canonicalize().unwrap();
