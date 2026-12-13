@@ -1416,22 +1416,18 @@ impl SessionEngine {
             .clone()
             .ok_or(RevertError::NoRevertPending)?;
         let mut files = Vec::with_capacity(revert.files.len());
-        let pinned: HashSet<_> = selected_changes(revert.hidden.iter())
-            .filter(|r| r.pinned)
-            .map(|r| r.path.as_str())
-            .collect();
-        let target = |name: String| RestorePath {
-            pinned: pinned.contains(name.as_str()),
-            name,
+        let target = |file: &FileRestore| RestorePath {
+            pinned: file.pinned,
+            name: file.path.clone(),
         };
         for f in revert.files {
             files.push(if f.can_redo() {
-                self.restore_file(session, target(f.path), f.saved, f.restored, f.observed)
+                self.restore_file(session, target(&f), f.saved, f.restored, f.observed)
                     .await
             } else {
                 let error = if f.error.is_none() && !f.restored.restorable() && f.saved.restorable()
                 {
-                    target(f.path.clone()).verify(&f.saved).await.err()
+                    target(&f).verify(&f.saved).await.err()
                 } else {
                     f.error
                 };
@@ -1475,6 +1471,7 @@ impl SessionEngine {
         };
         FileRestore {
             path: target.name,
+            pinned: target.pinned,
             restored,
             saved,
             observed,

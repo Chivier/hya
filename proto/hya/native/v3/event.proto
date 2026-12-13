@@ -87,6 +87,8 @@ message FileRestore {
   FileState saved = 3;
   bool observed = 4;
   optional string error = 5;
+  // Preserve the selected destination semantics across chained undos.
+  bool pinned = 6;
 }
 
 // Sequence zero identifies a transient event. Durable sequences are positive.

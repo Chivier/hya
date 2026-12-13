@@ -478,6 +478,7 @@ export type FileRestore = {
   readonly saved: FileState
   readonly observed?: boolean
   readonly error?: string | null
+  readonly pinned?: boolean
 }
 
 export type FileStamp = {
@@ -1260,7 +1261,7 @@ export function isFileChange(value: unknown): value is FileChange {
 }
 
 export function isFileRestore(value: unknown): value is FileRestore {
-  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("restored" in value && isFileState(value["restored"])) && ("saved" in value && isFileState(value["saved"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean") && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string"))
+  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("restored" in value && isFileState(value["restored"])) && ("saved" in value && isFileState(value["saved"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean") && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string")) && (value["pinned"] === undefined || typeof value["pinned"] === "boolean")
 }
 
 export function isFileStamp(value: unknown): value is FileStamp {

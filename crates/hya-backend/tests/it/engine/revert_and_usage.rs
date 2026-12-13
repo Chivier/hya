@@ -403,30 +403,74 @@ async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
 #[tokio::test]
 async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
     use std::os::unix::ffi::OsStrExt;
-    let dir = support::TestDir::new("revert-raw-link");
+    for undo_earlier in [false, true] {
+        let dir = support::TestDir::new("revert-raw-link");
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
+        let other = root.join("file-\u{fffd}");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::write(&other, "y").unwrap();
+        let script = ["earlier", "y"]
+            .map(|value| tool_turn("write", json!({"path":"link","content":value})))
+            .concat();
+        let fx = revert_fixture(&root, script).await;
+        fx.prompt("ordinary file").await;
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+        fx.prompt("write").await;
+        assert_eq!(read_opt(&file).as_deref(), Some("y"));
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
+        assert_eq!(read_opt(&file).as_deref(), Some("x"), "{:?}", undo.files);
+        if undo_earlier {
+            let earlier = fx
+                .engine
+                .revert_session(fx.session, RevertTarget::LastUserMessage)
+                .await
+                .unwrap();
+            assert!(earlier.files[0].error.is_some());
+            assert_eq!(read_opt(&file).as_deref(), Some("x"));
+        }
+        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        assert_eq!(read_opt(&file).as_deref(), Some("y"), "{redo:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redo_keeps_the_pinned_destination_when_an_earlier_undo_followed_a_link() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = support::TestDir::new("revert-pinned-redo");
     let root = dir.path().canonicalize().unwrap();
     let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
-    let other = root.join("file-\u{fffd}");
-    std::fs::write(&file, "x").unwrap();
-    std::fs::write(&other, "y").unwrap();
-    let script = ["earlier", "y"]
+    let link = root.join("link");
+    std::fs::write(&file, "base").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let script = ["x", "y"]
         .map(|value| tool_turn("write", json!({"path":"link","content":value})))
         .concat();
     let fx = revert_fixture(&root, script).await;
+    fx.prompt("link").await;
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "x").unwrap();
     fx.prompt("ordinary file").await;
-    std::fs::remove_file(root.join("link")).unwrap();
-    std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
-    fx.prompt("write").await;
-    assert_eq!(read_opt(&file).as_deref(), Some("y"));
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
-    assert_eq!(read_opt(&file).as_deref(), Some("x"), "{:?}", undo.files);
+    let undo = || {
+        fx.engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+    };
+    undo().await.unwrap();
+    assert_eq!(read_opt(&link).as_deref(), Some("x"));
+    std::fs::rename(&link, root.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    undo().await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("base"));
     let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
-    assert_eq!(read_opt(&file).as_deref(), Some("y"), "{redo:?}");
+    assert_eq!(read_opt(&file).as_deref(), Some("base"), "{redo:?}");
+    assert!(redo[0].error.is_some());
 }
 
 #[tokio::test]

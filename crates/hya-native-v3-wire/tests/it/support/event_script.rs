@@ -310,6 +310,7 @@ impl Script {
                         restored: self.file_state(),
                         saved: self.file_state(),
                         observed: false,
+                        pinned: false,
                         error: self.rng.chance(10).then(|| "denied".to_string()),
                     }],
                 },
