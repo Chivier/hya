@@ -2666,13 +2666,13 @@
           "summary": {
             "type": "string"
           },
-          "latest_version": {
+          "latestVersion": {
             "type": "string"
           },
-          "runtime_kind": {
+          "runtimeKind": {
             "type": "string"
           },
-          "trust_tier": {
+          "trustTier": {
             "type": "string"
           },
           "capabilities": {
@@ -2687,7 +2687,7 @@
               "type": "string"
             }
           },
-          "supported_targets": {
+          "supportedTargets": {
             "type": "array",
             "items": {
               "type": "string"
@@ -2696,7 +2696,7 @@
           "registry": {
             "type": "string"
           },
-          "installed_version": {
+          "installedVersion": {
             "type": "string"
           }
         }
