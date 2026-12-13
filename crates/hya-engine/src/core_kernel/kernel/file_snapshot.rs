@@ -223,12 +223,19 @@ impl FileCapture {
             }
             Capture::Paths(paths) => {
                 let mut ch = Vec::new();
-                for (p, prior) in paths.into_values() {
+                for (target, (p, prior)) in paths {
                     let diff = changed_since(&p, &prior).await;
-                    if (diff || output.is_some())
-                        && let Some(s) = stamp(&p).await
-                    {
-                        stamps.push(s);
+                    if diff || output.is_some() {
+                        // Native watches report the target, while reads and
+                        // polling may already track the link by its own name.
+                        if let Some(s) = stamp(&p).await {
+                            stamps.push(s);
+                        }
+                        if target != p
+                            && let Some(s) = stamp(&target).await
+                        {
+                            stamps.push(s);
+                        }
                     }
                     if diff {
                         ch.push((p, prior));

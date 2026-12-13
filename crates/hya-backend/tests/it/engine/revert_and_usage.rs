@@ -242,7 +242,14 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
             "edit",
             json!({"path":input_path,"old":"after","new":"middle"}),
         ));
-        script.extend(write);
+        if directory {
+            script.extend(tool_turn(
+                "write",
+                json!({"path":"out/local.txt","content":"after"}),
+            ));
+        } else {
+            script.extend(write);
+        }
     }
     let provider = FakeProvider::scripted_turns(script);
     let engine = support::engine_with_router_and_runtime(
@@ -266,6 +273,7 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     };
     prompt("write").await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    let first = engine.replay(session).await.unwrap();
     let undo = engine
         .revert_session(session, RevertTarget::LastUserMessage)
         .await
@@ -276,8 +284,8 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     engine.unrevert_session(session).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     if existing {
-        // A plain edit and a queried write through the same link form one
-        // undo target, even when the second turn restores the initial bytes.
+        // Undo the first edit once whether the second write names the
+        // same link or its target and restores the initial bytes.
         let edit = prompt("edit").await;
         assert_eq!(read_opt(&file).as_deref(), Some("middle"));
         prompt("write").await;
@@ -294,6 +302,22 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
         );
         assert_eq!(undo.files.len(), 1);
         assert!(undo.files[0].error.is_none(), "{:?}", undo.files);
+    }
+    // The file watch reports the target name even if the tool used a link.
+    for entry in first {
+        if let Event::FilesObserved {
+            external: true,
+            files,
+            ..
+        } = entry.event
+        {
+            assert!(
+                !files
+                    .iter()
+                    .any(|f| f.path.ends_with("/out/local.txt") && f.size == Some(5)),
+                "own write reported as external: {files:?}"
+            );
+        }
     }
 }
 
