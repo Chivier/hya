@@ -246,14 +246,16 @@ fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
                     output: output.into(),
                     streaming,
                 });
-            } else if let Some(name) = block_name(line, "message ") {
+            } else if let Some(name) = block_name(line.trim_end_matches('}'), "message ") {
                 c.messages.push(Named {
                     name,
                     doc: std::mem::take(&mut doc),
                     items: Vec::new(),
                 });
-                stack.push((depth, Scope::Msg(c.messages.len() - 1)));
-                depth += 1;
+                if !line.ends_with('}') {
+                    stack.push((depth, Scope::Msg(c.messages.len() - 1)));
+                    depth += 1;
+                }
             } else if let Some(name) = block_name(line, "enum ") {
                 c.enums.push(Named {
                     name,
@@ -564,7 +566,7 @@ mod tests {
         let proto = dir.path().join("field.proto");
         fs::write(
             &proto,
-            "syntax = \"proto3\";\npackage hya.v2;\nmessage Fields {\n  map<string, string> form_values = 1;\n}\n",
+            "syntax = \"proto3\";\npackage hya.v2;\nmessage Marker {}\nmessage Fields {\n  map<string, string> form_values = 1;\n  Marker marker = 2;\n}\n",
         )?;
         let out = dir.path().join("openapi.json");
         write_openapi_and_tui_ops(
@@ -573,6 +575,7 @@ mod tests {
             &parse_contract(&[proto])?,
         )?;
         let doc: Value = serde_json::from_slice(&fs::read(out)?)?;
+        assert_eq!(doc["components"]["schemas"]["Marker"]["type"], "object");
         let field = &doc["components"]["schemas"]["Fields"]["properties"]["formValues"];
         assert_eq!(field["additionalProperties"]["type"], "string");
         Ok(())
