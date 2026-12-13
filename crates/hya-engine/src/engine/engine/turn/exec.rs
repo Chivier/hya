@@ -2028,11 +2028,8 @@ pub(crate) async fn prepare_capture(
     // Use the same combined selector and query targets as the scheduler.
     // A virtual write can also declare real local files for undo.
     let mut cap = if queried.is_some_and(|e| {
-        e.read_set
-            .iter()
-            .chain(&e.write_set)
-            .any(|t| matches!(t, ResourceKey::Uri(_)))
-            && !e.read_set.iter().any(|t| matches!(t, ResourceKey::Path(_)))
+        let mut targets = e.read_set.iter().chain(&e.write_set).peekable();
+        targets.peek().is_some() && targets.all(|t| matches!(t, ResourceKey::Uri(_)))
     }) {
         FileCapture::default()
     } else {
