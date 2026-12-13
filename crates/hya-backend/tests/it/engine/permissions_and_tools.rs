@@ -1133,6 +1133,13 @@ fn nested_workspace_runtime(
                 {
                     started.notify_one();
                     cancel.cancelled().await;
+                    if *call == 1 {
+                        return Ok(DriverReport {
+                            exit_code: 130,
+                            stderr: "cancelled".into(),
+                            ..Default::default()
+                        });
+                    }
                     return Err(HostError::Cancelled);
                 }
                 Ok(DriverReport {

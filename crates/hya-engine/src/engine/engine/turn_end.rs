@@ -308,12 +308,12 @@ impl SessionEngine {
         tokens: Option<TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<FinishReason, CoreError> {
-        // Never reopen a cancelled driver call while forcing a turn to close.
-        // Keep the message lock free so drain can finish a stalled turn.
+        // A cancelled turn with a driver still needs a cancelled finish. Workspace::run
+        // checks the token before dispatch. Leave the message lock free during the call.
         let workspace = lock(&self.turn_gate.state)
             .active
             .get(&s)
-            .filter(|t| t.message == Some(m) && !t.cancel.is_cancelled())
+            .filter(|t| t.message == Some(m))
             .and_then(|t| Some((t.binding.clone()?, t.cancel.clone())));
         let mut interrupted = false;
         let after = if let Some((binding, cancel)) = workspace {

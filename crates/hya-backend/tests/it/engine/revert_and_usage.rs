@@ -248,7 +248,7 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
         .unwrap();
     let dir = support::TestDir::new("workspace-retry");
     let file = dir.path().join("shared.txt");
-    std::fs::write(&file, "before").unwrap();
+    std::fs::write(&file, "first").unwrap();
     let local = dir.path().join("local.txt");
     let refuse = dir.path().join("refuse");
     std::fs::write(&local, "original").unwrap();
@@ -260,7 +260,9 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
             input: json!({"path":"local.txt", "content":"tool"}),
         },
     );
-    let provider = FakeProvider::scripted_turns(script);
+    let mut first = tool_turn("write", json!({"path":"shared.txt","content":"before"}));
+    first.extend(script);
+    let provider = FakeProvider::scripted_turns(first);
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         runtime,
@@ -269,6 +271,15 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
+    let earlier = engine
+        .admit_user_prompt(session, "first".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
     let user = engine
         .admit_user_prompt(session, "write".into())
         .await
@@ -290,6 +301,13 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
     let projection = engine.store().read_projection(session).await.unwrap();
     assert!(projection.session.messages.iter().any(|m| m.id == user));
+    // A refusal on a different target must not invalidate the pending retry.
+    assert!(matches!(
+        engine
+            .revert_session(session, RevertTarget::Message(earlier))
+            .await,
+        Err(RevertError::Workspace(_))
+    ));
     let undo = undo().await.unwrap();
     assert_eq!(undo.files.len(), 2);
     assert!(

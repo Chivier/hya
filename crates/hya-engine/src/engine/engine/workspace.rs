@@ -74,7 +74,11 @@ impl<'a> Workspace<'a> {
         session: SessionId,
         cancel: &CancellationToken,
     ) -> Result<String, CoreError> {
-        self.revision(self.run(session, json!({"action":"state"}), cancel).await?)
+        let report = self.run(session, json!({"action":"state"}), cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        self.revision(report)
     }
 
     fn revision(&self, report: DriverReport) -> Result<String, CoreError> {
@@ -223,8 +227,18 @@ impl SessionEngine {
                 CoreError::Invalid(format!("restore requires workspace driver {}", r.owner))
             })?;
         // A lost reply must retry the same CAS, even if the driver already advanced.
-        let history = events.iter().filter(|e| e["kind"] != "restoring").count();
-        let operation = format!("{session}:{history}:{}:{redo}", messages[0].id);
+        let history = events
+            .iter()
+            .filter(|e| !matches!(e["kind"].as_str(), Some("restoring" | "restore_refused")))
+            .count();
+        let key = format!("{session}:{history}:{}:{redo}", messages[0].id);
+        let mut operation = key.clone();
+        // A refusal only closes its own attempt. Other targets can still be pending.
+        for (i, event) in events.iter().enumerate() {
+            if event["kind"] == "restore_refused" && event["payload"]["operation_id"] == operation {
+                operation = format!("{key}:{i}");
+            }
+        }
         if let Some(saved) = snapshots.filter(|s| !s.is_empty()) {
             // A driver may also restore local paths. Keep the original redo preimages.
             if let Some(pending) = events
