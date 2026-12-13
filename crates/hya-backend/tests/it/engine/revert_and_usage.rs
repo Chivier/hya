@@ -279,10 +279,19 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
 
 #[tokio::test]
 async fn reported_uri_preserves_the_declared_local_write_for_undo() {
+    undo_mixed_write(false).await;
+}
+
+#[tokio::test]
+async fn reported_uri_and_local_directory_preserve_the_child_write_for_undo() {
+    undo_mixed_write(true).await;
+}
+
+async fn undo_mixed_write(directory: bool) {
     use hya_backend::tool::effects::{
         Candidate, EffectClass, EffectQuery, EffectSelector, Exclusivity, ReportedEffects,
     };
-    struct Query;
+    struct Query(bool);
     impl EffectQuery for Query {
         fn query<'a>(
             &'a self,
@@ -298,7 +307,11 @@ async fn reported_uri_preserves_the_declared_local_write_for_undo() {
                     class: EffectClass::WorkspaceWrite,
                     exclusivity: Exclusivity::Concurrent,
                     reads: vec![],
-                    writes: vec!["virt://entry".into()],
+                    writes: if self.0 {
+                        vec!["out".into(), "virt://entry".into()]
+                    } else {
+                        vec!["virt://entry".into()]
+                    },
                 }])
             })
         }
@@ -311,17 +324,22 @@ async fn reported_uri_preserves_the_declared_local_write_for_undo() {
             effect_class: EffectClass::WorkspaceWrite,
             exclusivity: Some(Exclusivity::Concurrent),
             read_set: vec![],
-            write_set: vec!["/path".into()],
+            write_set: if directory {
+                vec![]
+            } else {
+                vec!["/path".into()]
+            },
         }));
-    write.effect_query = Some(Arc::new(Query));
+    write.effect_query = Some(Arc::new(Query(directory)));
     tools.remove("write");
     tools.register_resolved(write, &[], None).unwrap();
     let dir = support::TestDir::new("revert-uri");
-    let file = dir.path().join("local.txt");
+    std::fs::create_dir(dir.path().join("out")).unwrap();
+    let file = dir.path().join("out/local.txt");
     std::fs::write(&file, "before").unwrap();
     let provider = FakeProvider::scripted_turns(tool_turn(
         "write",
-        json!({"path":"local.txt","content":"after"}),
+        json!({"path":"out/local.txt","content":"after"}),
     ));
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
