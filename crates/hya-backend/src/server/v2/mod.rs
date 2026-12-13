@@ -5,6 +5,7 @@ pub(crate) mod convert;
 pub(crate) mod core;
 pub(crate) mod extra;
 mod grpc;
+mod settings;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -144,6 +145,7 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/system/update:apply" => post(core::apply_update);
         "/v2/system/update:rollback" => post(core::rollback_update);
         "/v2/config" => get(core::get_config).patch(core::update_config);
+        "/v2/settings" => get(settings::get_settings).patch(settings::update_settings);
         "/v2/bootstrap" => get(core::bootstrap);
         "/v2/tui-hydrate" => post(core::hydrate_tui);
         "/v2/logs" => post(core::ingest_log);

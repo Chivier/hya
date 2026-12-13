@@ -2645,6 +2645,60 @@ crate::protojson::impl_de_msg!(
         (status, "status", opt_plain),
     ]
 );
+crate::protojson::impl_enum!(SettingsFile, ["SETTINGS_FILE_UNSPECIFIED", "SETTINGS_FILE_CONFIG", "SETTINGS_FILE_PERMISSIONS"]);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    GetSettingsRequest,
+    fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsFileState,
+    fields: [
+        (file, "file", enum(crate::v2::SettingsFile)),
+        (path, "path", plain),
+        (exists, "exists", plain),
+        (values, "values", opt_plain),
+        (error, "error", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsOverride,
+    fields: [
+        (path, "path", plain),
+        (source, "source", plain),
+        (value, "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsState,
+    fields: [
+        (config, "config", opt_plain),
+        (permissions, "permissions", opt_plain),
+        (overrides, "overrides", plain),
+        (profile, "profile", plain),
+        (restart_required, "restartRequired" | "restart_required", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsEdit,
+    fields: [
+        (path, "path", plain),
+        (value, "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    UpdateSettingsRequest,
+    fields: [
+        (file, "file", enum(crate::v2::SettingsFile)),
+        (edits, "edits", plain),
+    ]
+);
 crate::protojson::impl_enum!(TurnState, ["TURN_STATE_UNSPECIFIED", "TURN_STATE_ADMITTED", "TURN_STATE_RUNNING", "TURN_STATE_FINISHED", "TURN_STATE_FAILED", "TURN_STATE_CANCELLED"]);
 crate::protojson::impl_de_msg!(
     deny_unknown: true,

@@ -102,6 +102,8 @@
   {"method":"GET","path":"/v2/sessions/{session}/turns/{turn}","operationId":"Turn.GetTurn","streaming":false},
   {"method":"POST","path":"/v2/sessions/{session}/turns/{turn}/cancel","operationId":"Turn.CancelTurn","streaming":false},
   {"method":"POST","path":"/v2/sessions/{session}/turns/{turn}/wait","operationId":"Turn.WaitTurn","streaming":false},
+  {"method":"GET","path":"/v2/settings","operationId":"Settings.GetSettings","streaming":false},
+  {"method":"PATCH","path":"/v2/settings","operationId":"Settings.UpdateSettings","streaming":false},
   {"method":"GET","path":"/v2/skills","operationId":"Catalog.ListSkills","streaming":false},
   {"method":"GET","path":"/v2/system/update/check","operationId":"Process.CheckUpdate","streaming":false},
   {"method":"POST","path":"/v2/system/update:apply","operationId":"Process.ApplyUpdate","streaming":false},

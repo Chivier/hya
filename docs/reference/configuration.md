@@ -35,7 +35,7 @@ All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/h
 6. Environment variables (`$HYA_MODEL`, `$HYA_BUILTIN_BUNDLES`, `$HYA_TOKEN_ACCOUNTING`, etc.)
 7. CLI flags (`--model`, `--bare`, `--bundles`, `--yolo`, `--profile`)
 
-Tables merge recursively; scalars and arrays replace values from lower layers. Inspect the merged result and per-key provenance anytime with `hya config show --effective`.
+Tables merge recursively; scalars and arrays replace values from lower layers. Inspect the merged result and per-key provenance anytime with `hya config show --effective`. Settings UIs edit the user's `config.toml` and `permissions.toml` through the `Settings` endpoints (`/v2/settings`; see [Protocol & SDK](../developers/protocol-and-sdk.md#settings-endpoints-settings)).
 
 ---
 

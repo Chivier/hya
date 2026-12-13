@@ -97,6 +97,8 @@ routes! {
     "/hya.v2.Session/RefreshSessionContext" POST "/v2/sessions/{session}/refresh-context" RefreshSessionContextRequest RefreshSessionContextResponse;
     "/hya.v2.Session/RevertSession" POST "/v2/sessions/{session}/revert" RevertSessionRequest RevertSessionResponse;
     "/hya.v2.Session/ReloadSession" POST "/v2/sessions/{session}/reload" ReloadSessionRequest ReloadSessionResponse;
+    "/hya.v2.Settings/GetSettings" GET "/v2/settings" GetSettingsRequest SettingsState;
+    "/hya.v2.Settings/UpdateSettings" PATCH "/v2/settings" UpdateSettingsRequest SettingsState;
     "/hya.v2.Turn/CreateTurn" POST "/v2/sessions/{session}/turns" CreateTurnRequest CreateTurnResponse;
     "/hya.v2.Turn/GetTurn" GET "/v2/sessions/{session}/turns/{turn}" GetTurnRequest TurnInfo;
     "/hya.v2.Turn/CancelTurn" POST "/v2/sessions/{session}/turns/{turn}/cancel" CancelTurnRequest TurnInfo;

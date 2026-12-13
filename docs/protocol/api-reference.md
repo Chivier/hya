@@ -27,6 +27,7 @@ path segment.
 - [Pty service](#service-pty)
 - [RelayControl service](#service-relaycontrol)
 - [Session service](#service-session)
+- [Settings service](#service-settings)
 - [Turn service](#service-turn)
 - [Messages](#messages)
 - [Enums](#enums)
@@ -891,6 +892,28 @@ draining). Fails with `session_busy` while a turn runs unless
 `force_cancel` is true.
 
 
+## Service `Settings`
+
+User configuration files: read them, and edit them key by key.
+
+| RPC | HTTP | gRPC | Request | Response |
+|---|---|---|---|---|
+| `GetSettings` | `GET /v2/settings` | `hya.v2.Settings.GetSettings` | `GetSettingsRequest` | `SettingsState` |
+| `UpdateSettings` | `PATCH /v2/settings` | `hya.v2.Settings.UpdateSettings` | `UpdateSettingsRequest` | `SettingsState` |
+
+### `Settings.GetSettings`
+
+The user's `config.toml` and `permissions.toml`, with the keys a higher
+layer (profile, environment, command line) overrides.
+
+
+### `Settings.UpdateSettings`
+
+Set or remove keys in one user file and return the new state. All edits
+apply together or not at all: an edit that leaves the file invalid
+fails the call and changes nothing.
+
+
 ## Service `Turn`
 
 Turn admission and control surface.
@@ -955,6 +978,12 @@ One agent's saved runtime effort choice (empty when cleared).
 | `model_id` (2) | `string` |  |
 | `effort` (3) | `string` |  |
 | `updated_at` (4) | `int64` |  |
+
+### `ListModelEffortPreferencesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `ListModelEffortPreferencesResponse`
 
@@ -1037,6 +1066,12 @@ Effective model state for one catalog agent.
 | `session` (2) | `string` | Bind against this session's runtime when non-empty. |
 | `agent_id` (3) | `string` | Stable catalog agent id whose configured model is being written. |
 | `model` (4) | `optional AgentModelSelection` | New configured model; absent/null removes the agent's `model` leaf. |
+
+### `ListProviderAuthRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `ListProviderAuthResponse`
 
@@ -1128,7 +1163,7 @@ One endpoint a published bundle registers.
 | `bundle` (2) | `string` | Bundle identity id; contains `/`, so HTTP carries it percent-encoded as one path segment. |
 | `method` (3) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` (HTTP: the request method). |
 | `path` (4) | `string` | Request path below the bundle mount with a leading `/` (for example `/items/42`); segments may be percent-encoded. |
-| `string> query` (5) | `map<string,` | Query parameters passed to the process verbatim (HTTP: the query string). |
+| `query` (5) | `map<string, string>` | Query parameters passed to the process verbatim (HTTP: the query string). |
 | `body` (6) | `google.protobuf.Value` | JSON request body; absent for none (HTTP: the request body, at most 512 KiB). |
 | `body_json` (7) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
@@ -1140,7 +1175,7 @@ One endpoint a published bundle registers.
 | `bundle` (1) | `string` | Bundle identity id (HTTP: one percent-encoded path segment). |
 | `method` (2) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
 | `path` (3) | `string` | Request path below the bundle mount with a leading `/`. |
-| `string> query` (4) | `map<string,` | Query parameters passed to the process verbatim. |
+| `query` (4) | `map<string, string>` | Query parameters passed to the process verbatim. |
 | `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
 | `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
@@ -1800,6 +1835,12 @@ One curated projected event or live-only notification.
 | `session_generation_changed` (33) | `oneof `payload`: SessionGenerationChanged` | A session's runtime generation or pending-reload state changed. Live-only (`seq` 0, `session` names the root session). |
 | `update_progress` (34) | `oneof `payload`: UpdateProgress` | Live progress update emitted while an in-app `ApplyUpdate` or `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`). |
 
+### `SessionCostChanged`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `JobUpdated`
 
 A background job changed. A start carries every field of the job; an end
@@ -1868,9 +1909,15 @@ A session's pinned generation or reload-pending state changed.
 | `latest_generation` (2) | `uint64` | Latest runtime generation available for the session's scope. |
 | `reload_pending` (3) | `bool` | True when a newer generation is waiting for `/reload` or interrupt+restart. |
 
-### `ServerStopping`
+### `ProjectsUpdated`
 
 The Project list changed; carries no fields.
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ServerStopping`
+
 Why the server is going away.
 
 | Field | Type | Description |
@@ -1930,10 +1977,16 @@ Session metadata changed.
 | `archived` (6) | `optional bool` | New archived flag of a root session when changed: `true` when it was archived, `false` when it was unarchived (explicitly or by a new turn). |
 | `busy` (7) | `optional bool` | New busy state of a root session (`SessionInfo.busy`). It is `true` while a server run, engine turn, or native service holds the session busy, and `false` when all such work has finished. Live-only (`seq` 0), set alone, and only on the global stream (also with `interactions_only`); never on session streams and never replayed. |
 
-### `MessageStarted`
+### `SessionDeleted`
 
 A session was deleted: its log is gone. Live-only (`seq` 0), for root
 sessions only, on the global stream (also with `interactions_only`).
+
+| Field | Type | Description |
+|---|---|---|
+
+### `MessageStarted`
+
 A message started.
 
 | Field | Type | Description |
@@ -2233,6 +2286,12 @@ A persisted permission rule. Deleting it revokes it live.
 | `directory` (1) | `string` | Accepted for symmetry and ignored: a rule id is unique across every Project and the global scope. |
 | `rule` (2) | `string` | Rule identifier to delete. |
 
+### `DeleteSavedRuleResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `PermissionGroupMember`
 
 A single permission check awaiting approval.
@@ -2339,6 +2398,12 @@ session grants can be restored from the event log with their last durable budget
 | `message` (3) | `string` | Entry message text. |
 | `extra` (4) | `google.protobuf.Struct` | Structured extras as a JSON object. |
 
+### `IngestLogResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `McpServerStatus`
 
 Status of one MCP server.
@@ -2373,7 +2438,7 @@ stdio transport: launch a local command.
 |---|---|---|
 | `command` (1) | `string` | Executable to launch. |
 | `args` (2) | `repeated string` | Arguments passed to the executable. |
-| `string> env` (3) | `map<string,` | Extra environment variables for the child process. |
+| `env` (3) | `map<string, string>` | Extra environment variables for the child process. |
 
 ### `UrlTransport`
 
@@ -2441,6 +2506,12 @@ HTTP/SSE transport: connect to a URL.
 |---|---|---|
 | `directory` (1) | `string` | Ignored: this rpc does not depend on a directory. |
 | `name` (2) | `string` | Server name whose credentials should be removed. |
+
+### `RemoveMcpAuthResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `SessionMcpPeer`
 
@@ -2630,6 +2701,12 @@ Recorded failure of the turn behind an assistant message.
 | `message` (2) | `string` | Message identifier. |
 | `part` (3) | `string` | Part identifier within the message. |
 
+### `DeleteMessagePartResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `TodoItem`
 
 One todo item of a session's plan.
@@ -2686,6 +2763,12 @@ headless execution.
 | `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
 | `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 | `service` (13) | `bool` | Whether the job was started with `service: true`. |
+
+### `GetHealthRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `GetHealthResponse`
 
@@ -3006,6 +3089,12 @@ One Project.
 |---|---|---|
 | `project` (1) | `string` | Project identifier. |
 
+### `DeleteProjectResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListProjectDirectoriesRequest`
 
 
@@ -3139,6 +3228,12 @@ State snapshot of one PTY session.
 | `rows` (4) | `uint32` | Current terminal height in rows. |
 | `cwd` (5) | `string` | Working directory the session started in. |
 
+### `ListShellsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListShellsResponse`
 
 
@@ -3156,7 +3251,7 @@ State snapshot of one PTY session.
 | `cols` (3) | `uint32` | Initial terminal width in columns. |
 | `rows` (4) | `uint32` | Initial terminal height in rows. |
 | `cwd` (5) | `string` | Absolute working directory for the shell; defaults to the scope directory. |
-| `string> env` (6) | `map<string,` | Extra environment variables for the shell process. |
+| `env` (6) | `map<string, string>` | Extra environment variables for the shell process. |
 
 ### `GetPtyRequest`
 
@@ -3180,6 +3275,12 @@ State snapshot of one PTY session.
 | Field | Type | Description |
 |---|---|---|
 | `id` (1) | `string` | PTY session identifier. |
+
+### `DeletePtyResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `CreateConnectTokenRequest`
 
@@ -3284,6 +3385,30 @@ Server-to-client terminal frame.
 |---|---|---|
 | `status` (1) | `RelayStatus` | The connector's state right after starting. |
 | `link` (2) | `string` | The full relay link (secret). |
+
+### `DisconnectRelayRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `GetRelayStatusRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `GetRelayLinkRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `RotateRelayKeyRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `RelayStatus`
 
@@ -3498,6 +3623,12 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 
+### `DeleteSessionResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ForkSessionRequest`
 
 
@@ -3582,6 +3713,64 @@ clears the existing roots. The same validation as for creation applies.
 | `new_generation` (3) | `uint64` | Runtime generation the session is now bound to. |
 | `handoff_required` (4) | `bool` | True when the session was unpinned from a draining server process and the client must reconnect to `target_url` for the new server generation. |
 | `target_url` (5) | `string` | Replacement server URL to reconnect to when `handoff_required` is true. |
+
+### `GetSettingsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `SettingsFileState`
+
+One user configuration file as stored.
+
+| Field | Type | Description |
+|---|---|---|
+| `file` (1) | `SettingsFile` | Which file this is. |
+| `path` (2) | `string` | Absolute path of the file on the backend machine. |
+| `exists` (3) | `bool` | Whether the file exists. A missing file reads as its defaults. |
+| `values` (4) | `google.protobuf.Struct` | The file's own keys as a JSON object (no defaults, no other layers). Secret values (API keys, tokens, passwords, environment and header values) read as `"<redacted>"`; `{env:VAR}` references are shown. |
+| `error` (5) | `string` | Why the file cannot be read or is invalid; `values` is then empty. |
+
+### `SettingsOverride`
+
+A `config.toml` key whose effective value comes from a layer above the
+user's base file, so editing the base file does not change it.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `repeated string` | Key path, e.g. `["context", "compact_max_context"]`. |
+| `source` (2) | `string` | The layer that sets it: `profile:<name>`, `env:<VAR>` or `cli:<flag>`. |
+| `value` (3) | `google.protobuf.Value` | The effective value from that layer (secrets redacted as in `values`). |
+
+### `SettingsState`
+
+The user configuration files and how they apply to this process.
+
+| Field | Type | Description |
+|---|---|---|
+| `config` (1) | `SettingsFileState` | `config.toml`. |
+| `permissions` (2) | `SettingsFileState` | `permissions.toml`. |
+| `overrides` (3) | `repeated SettingsOverride` | `config.toml` keys a profile, environment variable or command-line flag overrides for this process. |
+| `profile` (4) | `string` | The active configuration profile. |
+| `restart_required` (5) | `bool` | A config edit since startup may require a restart for full effect. The daemon can reload default_agent, reasoning, context.compact_max_context and bundles.session_idle_secs directly. Permissions edits apply live. |
+
+### `SettingsEdit`
+
+One key to set or remove.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `repeated string` | Key path from the file's root, e.g. `["context", "token_accounting"]` or `["mcp", "docs"]`. Must not be empty or name `schema_version`. |
+| `value` (2) | `google.protobuf.Value` | New value. A JSON object becomes a TOML table; numbers without a fraction become integers. Absent or `null` removes the key. A value must not contain `"<redacted>"`. |
+
+### `UpdateSettingsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `file` (1) | `SettingsFile` | The file to edit. |
+| `edits` (2) | `repeated SettingsEdit` | Edits, applied in order. |
 
 ### `PromptTurn`
 
@@ -3925,6 +4114,16 @@ Kind of a session (ADR-0024).
 | `SESSION_KIND_UNSPECIFIED` | 0 | Unset. On `CreateSessionRequest` it means `SESSION_KIND_PROJECT`; the server never reports it. |
 | `SESSION_KIND_PROJECT` | 1 | A session of a Project: its workdir lies inside the Project's roots (sessions created before Projects existed have no Project). |
 | `SESSION_KIND_TEMPORARY` | 2 | A session of no Project, working in its own fresh scratch directory `$XDG_CACHE_HOME/hya/scratch/<session id>` (fallback `$HOME/.cache/hya/scratch/<session id>`), which hya never deletes. |
+
+### `SettingsFile`
+
+One of the user configuration files.
+
+| Value | Number | Description |
+|---|---|---|
+| `SETTINGS_FILE_UNSPECIFIED` | 0 | Unset sentinel; rejected by `UpdateSettings`. |
+| `SETTINGS_FILE_CONFIG` | 1 | `config.toml`: core backend configuration. |
+| `SETTINGS_FILE_PERMISSIONS` | 2 | `permissions.toml`: permission rules, presets and Project trust. |
 
 ### `TurnState`
 

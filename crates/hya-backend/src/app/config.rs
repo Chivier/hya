@@ -29,6 +29,7 @@ use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
 pub(crate) mod permissions_file;
 mod provider;
+pub(crate) mod user_settings;
 
 pub use permissions_file::*;
 pub(crate) use provider::{
@@ -939,6 +940,14 @@ pub fn load_effective_config(
             CS::Env(env.into()),
         );
     };
+    for (key, env) in [
+        ("permissions_file", "HYA_PERMISSIONS_CONFIG"),
+        ("models_file", "HYA_MODELS_CONFIG"),
+    ] {
+        if let Some(path) = env_path(env) {
+            set(&[key], path.to_string_lossy().into_owned().into(), env);
+        }
+    }
     if let Ok(m) = std::env::var("HYA_MODEL") {
         set(&["default_model"], m.into(), "HYA_MODEL");
     }
@@ -1013,14 +1022,10 @@ fn load_layers_for_profile(
     profile: Option<&str>,
 ) -> anyhow::Result<EffectiveConfigReport> {
     let base = read_table(cfg).context("parse hya config.toml")?;
-    if let Some(b) = &base {
-        ensure!(
-            b.get("schema_version").and_then(TV::as_integer)
-                == Some(i64::from(CONFIG_SCHEMA_VERSION)),
-            "{} requires schema_version = 3",
-            cfg.display()
-        );
-    }
+    load_layers_from_base(cfg, roots, profile, base)
+}
+
+fn project_layers(cfg: &Path, roots: &[PathBuf]) -> anyhow::Result<Vec<(toml::Table, CS)>> {
     let mut proj_layers = Vec::new();
     for (file, local) in [("config.toml", false), ("config.local.toml", true)] {
         for root in roots.iter().rev() {
@@ -1045,6 +1050,38 @@ fn load_layers_for_profile(
             }
         }
     }
+    Ok(proj_layers)
+}
+
+fn profile_override(profile: Option<&str>) -> Option<(String, CS)> {
+    profile
+        .map(str::to_owned)
+        .or_else(cli_profile)
+        .map(|n| (n, CS::Cli("--profile".into())))
+        .or_else(|| {
+            std::env::var("HYA_PROFILE")
+                .ok()
+                .filter(|n| !n.is_empty())
+                .map(|n| (n, CS::Env("HYA_PROFILE".into())))
+        })
+}
+
+// A pending edit must resolve relative paths and profiles against the real config path.
+fn load_layers_from_base(
+    cfg: &Path,
+    roots: &[PathBuf],
+    profile: Option<&str>,
+    base: Option<toml::Table>,
+) -> anyhow::Result<EffectiveConfigReport> {
+    if let Some(b) = &base {
+        ensure!(
+            b.get("schema_version").and_then(TV::as_integer)
+                == Some(i64::from(CONFIG_SCHEMA_VERSION)),
+            "{} requires schema_version = 3",
+            cfg.display()
+        );
+    }
+    let proj_layers = project_layers(cfg, roots)?;
     let (base_src, mut active) = (
         CS::BaseConfig(cfg.into()),
         ("default".to_owned(), CS::Default),
@@ -1062,17 +1099,7 @@ fn load_layers_for_profile(
             active = (n.into(), s.clone());
         }
     }
-    let (name, src) = profile
-        .map(str::to_owned)
-        .or_else(cli_profile)
-        .map(|n| (n, CS::Cli("--profile".into())))
-        .or_else(|| {
-            std::env::var("HYA_PROFILE")
-                .ok()
-                .filter(|n| !n.is_empty())
-                .map(|n| (n, CS::Env("HYA_PROFILE".into())))
-        })
-        .unwrap_or(active);
+    let (name, src) = profile_override(profile).unwrap_or(active);
     let (mut table, mut prov) = (toml::Table::new(), LayerProvenance::new());
     if let Some(b) = base {
         merge_layer(&mut table, b, &mut prov, &base_src);
@@ -1195,6 +1222,19 @@ fn add_external_bundles(cfg: &Path, r: &mut EffectiveConfigReport) -> anyhow::Re
     Ok(())
 }
 
+fn validate_project_preset(f: &PermissionsFile, name: &str, profile: &str) -> anyhow::Result<()> {
+    let p = f
+        .presets
+        .get(name)
+        .with_context(|| format!("unknown permission preset {name:?}"))?;
+    ensure!(
+        p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
+        "project configuration cannot select profile {:?} with a bypass permission preset",
+        profile
+    );
+    Ok(())
+}
+
 impl EffectiveConfigReport {
     /// The permission preset, when it comes from a profile that a Project file selected.
     fn project_selected_preset(&self) -> Option<&str> {
@@ -1211,27 +1251,26 @@ impl EffectiveConfigReport {
         f: &PermissionsFile,
     ) -> anyhow::Result<()> {
         if let Some(name) = self.project_selected_preset() {
-            let p = f
-                .presets
-                .get(name)
-                .with_context(|| format!("unknown permission preset {name:?}"))?;
-            ensure!(
-                p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
-                "project configuration cannot select profile {:?} with a bypass permission preset",
-                self.settings.active_profile()
-            );
+            validate_project_preset(f, name, self.settings.active_profile())?;
         }
         Ok(())
     }
     pub(crate) fn validate(&self, cfg: &Path) -> anyhow::Result<()> {
-        (|| -> anyhow::Result<()> {
-            let s = PermissionsStore::with_preset(
-                permissions_file::path_for_config(cfg)?,
-                self.settings.file.permission_preset.clone(),
-            )?;
-            self.validate_project_permission_preset(&s.snapshot())?;
+        self.validate_with_permissions(cfg, permissions_file::path_for_config(cfg)?)
+            .map(drop)
+    }
+    fn validate_with_permissions(
+        &self,
+        cfg: &Path,
+        path: PathBuf,
+    ) -> anyhow::Result<Arc<PermissionsFile>> {
+        (|| -> anyhow::Result<_> {
+            let s =
+                PermissionsStore::with_preset(path, self.settings.file.permission_preset.clone())?;
+            let permissions = s.snapshot();
+            self.validate_project_permission_preset(&permissions)?;
             resolve_mcp(&self.settings.file)?;
-            Ok(())
+            Ok(permissions)
         })()
         .with_context(|| format!("validate effective config for {}", cfg.display()))
     }

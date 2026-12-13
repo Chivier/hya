@@ -10673,6 +10673,300 @@ pub mod relay_control_client {
         }
     }
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetSettingsRequest {}
+/// One user configuration file as stored.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsFileState {
+    /// Which file this is.
+    #[prost(enumeration = "SettingsFile", tag = "1")]
+    #[serde(
+        rename = "file",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SettingsFile>::ser"
+    )]
+    pub file: i32,
+    /// Absolute path of the file on the backend machine.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "path", skip_serializing_if = "String::is_empty")]
+    pub path: ::prost::alloc::string::String,
+    /// Whether the file exists. A missing file reads as its defaults.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "exists", skip_serializing_if = "crate::protojson::is_default")]
+    pub exists: bool,
+    /// The file's own keys as a JSON object (no defaults, no other layers).
+    /// Secret values (API keys, tokens, passwords, environment and header
+    /// values) read as `"<redacted>"`; `{env:VAR}` references are shown.
+    #[prost(message, optional, tag = "4")]
+    #[serde(rename = "values", skip_serializing_if = "Option::is_none")]
+    pub values: ::core::option::Option<crate::protobuf::Struct>,
+    /// Why the file cannot be read or is invalid; `values` is then empty.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
+    pub error: ::prost::alloc::string::String,
+}
+/// A `config.toml` key whose effective value comes from a layer above the
+/// user's base file, so editing the base file does not change it.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsOverride {
+    /// Key path, e.g. `\["context", "compact_max_context"\]`.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "path", skip_serializing_if = "Vec::is_empty")]
+    pub path: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The layer that sets it: `profile:<name>`, `env:<VAR>` or `cli:<flag>`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "source", skip_serializing_if = "String::is_empty")]
+    pub source: ::prost::alloc::string::String,
+    /// The effective value from that layer (secrets redacted as in `values`).
+    #[prost(message, optional, tag = "3")]
+    #[serde(rename = "value", skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<crate::protobuf::Value>,
+}
+/// The user configuration files and how they apply to this process.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsState {
+    /// `config.toml`.
+    #[prost(message, optional, tag = "1")]
+    #[serde(rename = "config", skip_serializing_if = "Option::is_none")]
+    pub config: ::core::option::Option<SettingsFileState>,
+    /// `permissions.toml`.
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "permissions", skip_serializing_if = "Option::is_none")]
+    pub permissions: ::core::option::Option<SettingsFileState>,
+    /// `config.toml` keys a profile, environment variable or command-line flag
+    /// overrides for this process.
+    #[prost(message, repeated, tag = "3")]
+    #[serde(rename = "overrides", skip_serializing_if = "Vec::is_empty")]
+    pub overrides: ::prost::alloc::vec::Vec<SettingsOverride>,
+    /// The active configuration profile.
+    #[prost(string, tag = "4")]
+    #[serde(rename = "profile", skip_serializing_if = "String::is_empty")]
+    pub profile: ::prost::alloc::string::String,
+    /// A config edit since startup may require a restart for full effect.
+    /// The daemon can reload default_agent, reasoning, context.compact_max_context
+    /// and bundles.session_idle_secs directly. Permissions edits apply live.
+    #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "restartRequired",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub restart_required: bool,
+}
+/// One key to set or remove.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsEdit {
+    /// Key path from the file's root, e.g. `\["context", "token_accounting"\]`
+    /// or `\["mcp", "docs"\]`. Must not be empty or name `schema_version`.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "path", skip_serializing_if = "Vec::is_empty")]
+    pub path: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// New value. A JSON object becomes a TOML table; numbers without a
+    /// fraction become integers. Absent or `null` removes the key. A value
+    /// must not contain `"<redacted>"`.
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "value", skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<crate::protobuf::Value>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateSettingsRequest {
+    /// The file to edit.
+    #[prost(enumeration = "SettingsFile", tag = "1")]
+    #[serde(
+        rename = "file",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SettingsFile>::ser"
+    )]
+    pub file: i32,
+    /// Edits, applied in order.
+    #[prost(message, repeated, tag = "2")]
+    #[serde(rename = "edits", skip_serializing_if = "Vec::is_empty")]
+    pub edits: ::prost::alloc::vec::Vec<SettingsEdit>,
+}
+/// One of the user configuration files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SettingsFile {
+    /// Unset sentinel; rejected by `UpdateSettings`.
+    Unspecified = 0,
+    /// `config.toml`: core backend configuration.
+    Config = 1,
+    /// `permissions.toml`: permission rules, presets and Project trust.
+    Permissions = 2,
+}
+impl SettingsFile {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SETTINGS_FILE_UNSPECIFIED",
+            Self::Config => "SETTINGS_FILE_CONFIG",
+            Self::Permissions => "SETTINGS_FILE_PERMISSIONS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SETTINGS_FILE_UNSPECIFIED" => Some(Self::Unspecified),
+            "SETTINGS_FILE_CONFIG" => Some(Self::Config),
+            "SETTINGS_FILE_PERMISSIONS" => Some(Self::Permissions),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+#[cfg(feature = "client")]
+pub mod settings_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// User configuration files: read them, and edit them key by key.
+    #[derive(Debug, Clone)]
+    pub struct SettingsClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl SettingsClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> SettingsClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> SettingsClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            SettingsClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// The user's `config.toml` and `permissions.toml`, with the keys a higher
+        /// layer (profile, environment, command line) overrides.
+        ///
+        /// hya.http: GET /v2/settings
+        pub async fn get_settings(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetSettingsRequest>,
+        ) -> std::result::Result<tonic::Response<super::SettingsState>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Settings/GetSettings",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Settings", "GetSettings"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Set or remove keys in one user file and return the new state. All edits
+        /// apply together or not at all: an edit that leaves the file invalid
+        /// fails the call and changes nothing.
+        ///
+        /// hya.http: PATCH /v2/settings
+        pub async fn update_settings(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateSettingsRequest>,
+        ) -> std::result::Result<tonic::Response<super::SettingsState>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Settings/UpdateSettings",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Settings", "UpdateSettings"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
 /// A plain user prompt turn.
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
