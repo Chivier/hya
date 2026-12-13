@@ -1,20 +1,36 @@
-//! Local undo and redo use the first change for each path in the selected turns.
+//! Select local undo targets and restore them atomically.
 use super::{
     FileState, MessageProjection, Path, PathBuf, SessionId, SessionStore, verify_restore_snapshot,
 };
 use crate::tool::project_scope::resolve_path;
 use hya_native_v3_wire::domain::FileChangeRecord;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
-use std::{collections::HashSet, io, os::fd::OwnedFd};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    io,
+    os::fd::OwnedFd,
+};
 use tokio::io::AsyncWriteExt;
 
 pub(super) fn selected_changes<'a>(
     messages: impl Iterator<Item = &'a MessageProjection>,
 ) -> impl Iterator<Item = &'a FileChangeRecord> {
-    let mut seen = HashSet::new();
-    messages
-        .flat_map(|m| &m.file_changes)
-        .filter(move |f| seen.insert(f.path.as_str()))
+    let mut positions = HashMap::new();
+    let mut selected = Vec::new();
+    for change in messages.flat_map(|m| &m.file_changes) {
+        match positions.entry(change.path.as_str()) {
+            Entry::Vacant(slot) => {
+                slot.insert(selected.len());
+                selected.push(change);
+            }
+            // An unattributed change must not be undone by an earlier tool snapshot.
+            Entry::Occupied(slot) if change.observed && !change.before.restorable() => {
+                selected[*slot.get()] = change;
+            }
+            _ => {}
+        }
+    }
+    selected.into_iter()
 }
 
 pub(super) struct RestorePath {
