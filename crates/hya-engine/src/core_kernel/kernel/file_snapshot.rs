@@ -30,20 +30,12 @@ enum Prior {
     Omitted(u64, Option<SystemTime>, &'static str),
 }
 #[derive(Clone, Debug, Default)]
-enum Capture {
-    #[default]
-    None,
-    Read {
-        path: Option<PathBuf>,
-        grep_wd: Option<PathBuf>,
-        local_reads: Option<BTreeSet<ResourceKey>>,
-    },
-    // Deduplicate reservations by target while retaining the original
-    // observation path used by reads and already-persisted file changes.
-    Paths(BTreeMap<PathBuf, (PathBuf, Prior)>),
+pub struct FileCapture {
+    reads: BTreeSet<PathBuf>,
+    grep: Option<(PathBuf, Option<BTreeSet<ResourceKey>>)>,
+    // Key reservations by destination while retaining the name used by the tool.
+    writes: BTreeMap<PathBuf, (PathBuf, Prior)>,
 }
-#[derive(Clone, Debug, Default)]
-pub struct FileCapture(Capture);
 
 fn local_target(wd: &Path, raw: &str, keys: Option<&BTreeSet<ResourceKey>>) -> Option<PathBuf> {
     if raw.contains("://") {
@@ -88,19 +80,16 @@ impl FileCapture {
                     .filter(|p| !p.is_empty())
                     .or_else(|| txt(input, "filePath"));
                 let path = raw.and_then(|p| local_target(wd, p, mixed.map(|e| &e.read_set)));
-                let grep_wd = (tool == "grep"
+                let grep = (tool == "grep"
                     && mixed.is_none_or(|e| {
                         e.read_set.iter().any(|k| matches!(k, ResourceKey::Path(_)))
                     }))
-                .then(|| wd.to_path_buf());
-                if path.is_none() && grep_wd.is_none() {
-                    return Self::default();
+                .then(|| (wd.to_path_buf(), mixed.map(|e| e.read_set.clone())));
+                Self {
+                    reads: path.into_iter().collect(),
+                    grep,
+                    ..Self::default()
                 }
-                Self(Capture::Read {
-                    path,
-                    grep_wd,
-                    local_reads: mixed.map(|e| e.read_set.clone()),
-                })
             }
             "write" | "edit" | "apply_patch" | "patch" => {
                 let paths: BTreeSet<_> = if matches!(tool, "write" | "edit") {
@@ -122,11 +111,6 @@ impl FileCapture {
         }
     }
     pub async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let mut extra = BTreeMap::new();
-        let captured = match &mut self.0 {
-            Capture::Paths(paths) => paths,
-            Capture::None | Capture::Read { .. } => &mut extra,
-        };
         for path in paths {
             // FileChange stores UTF-8 names. A lossy spelling may name another file.
             if path.to_str().is_none() {
@@ -135,24 +119,15 @@ impl FileCapture {
             // An unreadable target has no aliases we can prove. Keep the
             // named entry so read_prior can report it as omitted.
             let target = resolve_path(&path).unwrap_or_else(|_| path.clone());
-            if let std::collections::btree_map::Entry::Vacant(entry) = captured.entry(target) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.writes.entry(target) {
                 let prior = read_prior(&path, MAX_FILE_BYTES).await;
                 entry.insert((path, prior));
             }
         }
-        if !extra.is_empty() {
-            self.0 = Capture::Paths(extra);
-        }
     }
     pub fn merge_writes(&mut self, late: Self) {
-        let Capture::Paths(late) = late.0 else { return };
-        match &mut self.0 {
-            Capture::Paths(prior) => {
-                for (target, capture) in late {
-                    prior.entry(target).or_insert(capture);
-                }
-            }
-            Capture::None | Capture::Read { .. } => self.0 = Capture::Paths(late),
+        for (target, capture) in late.writes {
+            self.writes.entry(target).or_insert(capture);
         }
     }
     pub async fn finish(
@@ -189,90 +164,85 @@ impl FileCapture {
         budget: &mut BatchBlobBudget,
         checkpoint: &mut Option<ToolFileCheckpoint>,
     ) -> Result<CapturedFiles, CoreError> {
-        if matches!(self.0, Capture::None) {
+        let Self {
+            mut reads,
+            grep,
+            writes,
+        } = self;
+        if reads.is_empty() && grep.is_none() && writes.is_empty() {
             return Ok((vec![], None, vec![]));
         }
         let ((watches, wd), mut stamps) = (ws, Vec::new());
         if checkpoint.is_none() {
             *checkpoint = Some(watches.tool_cut(wd, session).await);
         }
-        let changed = match self.0 {
-            Capture::None => unreachable!("empty capture returned above"),
-            Capture::Read {
-                path,
-                grep_wd,
-                local_reads,
-            } => {
-                if let Some(out) = output {
-                    let mut ps: BTreeSet<PathBuf> = path.into_iter().collect();
-                    let gs = out
-                        .pointer("/metadata/display/groups")
-                        .and_then(Value::as_array);
-                    if let (Some(wd), Some(gs)) = (grep_wd, gs) {
-                        ps.extend(
-                            gs.iter()
-                                .filter_map(|g| txt(g, "path"))
-                                .filter_map(|p| local_target(&wd, p, local_reads.as_ref())),
-                        );
-                    }
-                    for p in ps {
-                        if let Some(s) = stamp(&p).await
-                            && s.size.is_some()
-                        {
-                            stamps.push(s);
-                        }
-                    }
+        if let Some((wd, local_reads)) = grep
+            && let Some(groups) = output
+                .and_then(|out| out.pointer("/metadata/display/groups"))
+                .and_then(Value::as_array)
+        {
+            reads.extend(
+                groups
+                    .iter()
+                    .filter_map(|g| txt(g, "path"))
+                    .filter_map(|p| local_target(&wd, p, local_reads.as_ref())),
+            );
+        }
+        let mut changed = Vec::new();
+        for (target, (p, prior)) in writes {
+            reads.remove(&p);
+            reads.remove(&target);
+            let diff = changed_since(&p, &prior).await;
+            let alias = target != p && target.to_str().is_some();
+            if diff || output.is_some() {
+                // Native watches report the target, while reads and
+                // polling may already track the link by its own name.
+                if let Some(s) = stamp(&p).await {
+                    stamps.push(s);
                 }
-                vec![]
-            }
-            Capture::Paths(paths) => {
-                let mut ch = Vec::new();
-                for (target, (p, prior)) in paths {
-                    let diff = changed_since(&p, &prior).await;
-                    let alias = target != p && target.to_str().is_some();
-                    if diff || output.is_some() {
-                        // Native watches report the target, while reads and
-                        // polling may already track the link by its own name.
-                        if let Some(s) = stamp(&p).await {
-                            stamps.push(s);
-                        }
-                        // The file opened by the tool may not be the one we saved.
-                        if p != target && !resolve_path(&p).is_ok_and(|now| now == target) {
-                            ch.push((
-                                p,
-                                Prior::Omitted(0, None, "link target changed during write"),
-                            ));
-                            continue;
-                        }
-                        if alias && let Some(s) = stamp(&target).await {
-                            stamps.push(s);
-                        }
-                    }
-                    if diff {
-                        // Pin the destination now, before a link can be repointed.
-                        // Continue an existing undo chain under its recorded name.
-                        let path = if alias
-                            && !store
-                                .with_projection(session, |pr| {
-                                    pr.session
-                                        .messages
-                                        .iter()
-                                        .rev()
-                                        .flat_map(|m| &m.file_changes)
-                                        .any(|f| Path::new(&f.path) == p)
-                                })
-                                .await?
-                        {
-                            target
-                        } else {
-                            p
-                        };
-                        ch.push((path, prior));
-                    }
+                // The file opened by the tool may not be the one we saved.
+                if p != target && !resolve_path(&p).is_ok_and(|now| now == target) {
+                    changed.push((
+                        p,
+                        Prior::Omitted(0, None, "link target changed during write"),
+                    ));
+                    continue;
                 }
-                ch
+                if alias && let Some(s) = stamp(&target).await {
+                    stamps.push(s);
+                }
             }
-        };
+            if diff {
+                // Pin the destination now, before a link can be repointed.
+                // Continue an existing undo chain under its recorded name.
+                let path = if alias
+                    && !store
+                        .with_projection(session, |pr| {
+                            pr.session
+                                .messages
+                                .iter()
+                                .rev()
+                                .flat_map(|m| &m.file_changes)
+                                .any(|f| Path::new(&f.path) == p)
+                        })
+                        .await?
+                {
+                    target
+                } else {
+                    p
+                };
+                changed.push((path, prior));
+            }
+        }
+        if output.is_some() {
+            for p in reads {
+                if let Some(s) = stamp(&p).await
+                    && s.size.is_some()
+                {
+                    stamps.push(s);
+                }
+            }
+        }
         if let Some(cp) = checkpoint {
             cp.observe(&stamps);
         }
@@ -514,7 +484,7 @@ mod tests {
             Some(&effects),
         )
         .await;
-        assert!(matches!(cap.0, Capture::None));
+        assert!(cap.writes.is_empty());
         let read = FileCapture::before_with_effects(
             "read",
             &json!({"path":"config.txt"}),
@@ -522,7 +492,7 @@ mod tests {
             Some(&effects),
         )
         .await;
-        assert!(matches!(read.0, Capture::Read {path:Some(p), ..} if p.ends_with("config.txt")));
+        assert!(read.reads.contains(&dir.path().join("config.txt")));
     }
 
     #[tokio::test]
@@ -533,21 +503,24 @@ mod tests {
             class: EffectClass::ReadOnly,
             exclusivity: Exclusivity::Concurrent,
             reads: vec!["src.txt".into(), "virt://index".into()],
-            writes: vec![],
+            writes: vec!["cache".into()],
         }
         .resolve(dir.path());
         std::fs::write(dir.path().join("src.txt"), "needle").unwrap();
         std::fs::write(dir.path().join("index"), "unrelated").unwrap();
-        let cap = FileCapture::before_with_effects(
+        let mut cap = FileCapture::before_with_effects(
             "grep",
             &json!({"pattern":"needle"}),
             dir.path(),
             Some(&effects),
         )
         .await;
+        // A static write selector can add a cache alongside queried read targets.
+        cap.add_paths([dir.path().join("cache")]).await;
+        std::fs::write(dir.path().join("cache"), "result").unwrap();
         let store = SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
-        let (_, _, stamps) = cap
+        let (_, event, stamps) = cap
             .finish(
                 &store,
                 SessionId::new(),
@@ -558,8 +531,17 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(stamps.len(), 1);
-        assert!(stamps[0].path.ends_with("src.txt"));
+        assert!(
+            stamps.iter().any(|s| s.path.ends_with("src.txt")),
+            "{stamps:?}"
+        );
+        assert!(stamps.iter().any(|s| s.path.ends_with("cache")));
+        assert_eq!(stamps.len(), 2);
+        let Some(Event::FilesChanged { files, .. }) = event else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.ends_with("cache"));
     }
 
     #[tokio::test]
