@@ -979,6 +979,12 @@ One agent's saved runtime effort choice (empty when cleared).
 | `effort` (3) | `string` |  |
 | `updated_at` (4) | `int64` |  |
 
+### `ListModelEffortPreferencesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListModelEffortPreferencesResponse`
 
 
@@ -1060,6 +1066,12 @@ Effective model state for one catalog agent.
 | `session` (2) | `string` | Bind against this session's runtime when non-empty. |
 | `agent_id` (3) | `string` | Stable catalog agent id whose configured model is being written. |
 | `model` (4) | `optional AgentModelSelection` | New configured model; absent/null removes the agent's `model` leaf. |
+
+### `ListProviderAuthRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `ListProviderAuthResponse`
 
@@ -1823,6 +1835,12 @@ One curated projected event or live-only notification.
 | `session_generation_changed` (33) | `oneof `payload`: SessionGenerationChanged` | A session's runtime generation or pending-reload state changed. Live-only (`seq` 0, `session` names the root session). |
 | `update_progress` (34) | `oneof `payload`: UpdateProgress` | Live progress update emitted while an in-app `ApplyUpdate` or `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`). |
 
+### `SessionCostChanged`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `JobUpdated`
 
 A background job changed. A start carries every field of the job; an end
@@ -1891,9 +1909,15 @@ A session's pinned generation or reload-pending state changed.
 | `latest_generation` (2) | `uint64` | Latest runtime generation available for the session's scope. |
 | `reload_pending` (3) | `bool` | True when a newer generation is waiting for `/reload` or interrupt+restart. |
 
-### `ServerStopping`
+### `ProjectsUpdated`
 
 The Project list changed; carries no fields.
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ServerStopping`
+
 Why the server is going away.
 
 | Field | Type | Description |
@@ -1953,10 +1977,16 @@ Session metadata changed.
 | `archived` (6) | `optional bool` | New archived flag of a root session when changed: `true` when it was archived, `false` when it was unarchived (explicitly or by a new turn). |
 | `busy` (7) | `optional bool` | New busy state of a root session (`SessionInfo.busy`). It is `true` while a server run, engine turn, or native service holds the session busy, and `false` when all such work has finished. Live-only (`seq` 0), set alone, and only on the global stream (also with `interactions_only`); never on session streams and never replayed. |
 
-### `MessageStarted`
+### `SessionDeleted`
 
 A session was deleted: its log is gone. Live-only (`seq` 0), for root
 sessions only, on the global stream (also with `interactions_only`).
+
+| Field | Type | Description |
+|---|---|---|
+
+### `MessageStarted`
+
 A message started.
 
 | Field | Type | Description |
@@ -2256,6 +2286,12 @@ A persisted permission rule. Deleting it revokes it live.
 | `directory` (1) | `string` | Accepted for symmetry and ignored: a rule id is unique across every Project and the global scope. |
 | `rule` (2) | `string` | Rule identifier to delete. |
 
+### `DeleteSavedRuleResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `PermissionGroupMember`
 
 A single permission check awaiting approval.
@@ -2362,6 +2398,12 @@ session grants can be restored from the event log with their last durable budget
 | `message` (3) | `string` | Entry message text. |
 | `extra` (4) | `google.protobuf.Struct` | Structured extras as a JSON object. |
 
+### `IngestLogResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `McpServerStatus`
 
 Status of one MCP server.
@@ -2464,6 +2506,12 @@ HTTP/SSE transport: connect to a URL.
 |---|---|---|
 | `directory` (1) | `string` | Ignored: this rpc does not depend on a directory. |
 | `name` (2) | `string` | Server name whose credentials should be removed. |
+
+### `RemoveMcpAuthResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `SessionMcpPeer`
 
@@ -2653,6 +2701,12 @@ Recorded failure of the turn behind an assistant message.
 | `message` (2) | `string` | Message identifier. |
 | `part` (3) | `string` | Part identifier within the message. |
 
+### `DeleteMessagePartResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `TodoItem`
 
 One todo item of a session's plan.
@@ -2709,6 +2763,12 @@ headless execution.
 | `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
 | `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 | `service` (13) | `bool` | Whether the job was started with `service: true`. |
+
+### `GetHealthRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `GetHealthResponse`
 
@@ -3029,6 +3089,12 @@ One Project.
 |---|---|---|
 | `project` (1) | `string` | Project identifier. |
 
+### `DeleteProjectResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListProjectDirectoriesRequest`
 
 
@@ -3162,6 +3228,12 @@ State snapshot of one PTY session.
 | `rows` (4) | `uint32` | Current terminal height in rows. |
 | `cwd` (5) | `string` | Working directory the session started in. |
 
+### `ListShellsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListShellsResponse`
 
 
@@ -3203,6 +3275,12 @@ State snapshot of one PTY session.
 | Field | Type | Description |
 |---|---|---|
 | `id` (1) | `string` | PTY session identifier. |
+
+### `DeletePtyResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `CreateConnectTokenRequest`
 
@@ -3307,6 +3385,30 @@ Server-to-client terminal frame.
 |---|---|---|
 | `status` (1) | `RelayStatus` | The connector's state right after starting. |
 | `link` (2) | `string` | The full relay link (secret). |
+
+### `DisconnectRelayRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `GetRelayStatusRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `GetRelayLinkRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `RotateRelayKeyRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `RelayStatus`
 
@@ -3521,6 +3623,12 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 
+### `DeleteSessionResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ForkSessionRequest`
 
 
@@ -3605,6 +3713,12 @@ clears the existing roots. The same validation as for creation applies.
 | `new_generation` (3) | `uint64` | Runtime generation the session is now bound to. |
 | `handoff_required` (4) | `bool` | True when the session was unpinned from a draining server process and the client must reconnect to `target_url` for the new server generation. |
 | `target_url` (5) | `string` | Replacement server URL to reconnect to when `handoff_required` is true. |
+
+### `GetSettingsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `SettingsFileState`
 
