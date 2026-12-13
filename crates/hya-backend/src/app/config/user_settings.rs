@@ -183,6 +183,7 @@ pub(crate) fn update_user_file(
     ctx: &SettingsContext,
     file: UserFile,
     edits: &[Edit],
+    projects: &[Vec<PathBuf>],
 ) -> anyhow::Result<bool> {
     validate_edits(edits)?;
     // Serialize related edits so a concurrent preset selection and removal
@@ -197,7 +198,7 @@ pub(crate) fn update_user_file(
             if raw == before {
                 return Ok(false);
             }
-            validate_candidate(ctx, &raw)?;
+            validate_candidate(ctx, &raw, projects)?;
             super::save_doc(&ctx.config, &raw)?;
             Ok(true)
         }
@@ -232,7 +233,7 @@ pub(crate) fn update_user_file(
                                 None,
                             )?;
                         }
-                        validate_project_presets(ctx, base.as_ref(), candidate)?;
+                        validate_project_presets(ctx, projects, base.as_ref(), candidate)?;
                     }
                     Ok(())
                 },
@@ -245,17 +246,30 @@ pub(crate) fn update_user_file(
 // Use the same layer ordering (including CLI and environment) as a Project bind.
 fn validate_project_presets(
     ctx: &SettingsContext,
+    projects: &[Vec<PathBuf>],
     base: Option<&toml::Table>,
     permissions: &super::PermissionsFile,
 ) -> anyhow::Result<()> {
     if super::profile_override(None).is_some() {
         return Ok(());
     }
-    let roots: Vec<_> = permissions.projects.keys().map(PathBuf::from).collect();
-    for root in permissions_file::runtime_roots_trust(permissions, &roots).trusted_all_roots {
-        // A root can reference roles defined by a sibling. Only the selected
-        // profile and its ancestors can override the user's base preset.
-        let Ok(layers) = super::project_layers(&ctx.config, &[root]) else {
+    // Preserve each Project's root order. A trusted directory not yet attached
+    // to a Project can still be selected as a standalone workspace.
+    let mut standalone: std::collections::BTreeSet<_> =
+        permissions.projects.keys().map(PathBuf::from).collect();
+    for root in projects.iter().flatten() {
+        standalone.remove(root);
+    }
+    for roots in projects
+        .iter()
+        .map(Vec::as_slice)
+        .chain(standalone.iter().map(std::slice::from_ref))
+    {
+        let trust = permissions_file::runtime_roots_trust(permissions, roots);
+        if trust.has_blocked || trust.trusted_all_roots.is_empty() {
+            continue;
+        }
+        let Ok(layers) = super::project_layers(&ctx.config, &trust.trusted_all_roots) else {
             continue;
         };
         let Some(profile) = layers
@@ -281,7 +295,11 @@ fn validate_project_presets(
     Ok(())
 }
 
-fn validate_candidate(ctx: &SettingsContext, raw: &str) -> anyhow::Result<()> {
+fn validate_candidate(
+    ctx: &SettingsContext,
+    raw: &str,
+    projects: &[Vec<PathBuf>],
+) -> anyhow::Result<()> {
     let path = &ctx.config;
     let base: toml::Table = super::parse_toml_err(raw, "config.toml")?;
     let report = super::load_layers_from_base(path, &[], None, Some(base.clone()))?;
@@ -301,10 +319,10 @@ fn validate_candidate(ctx: &SettingsContext, raw: &str) -> anyhow::Result<()> {
             &[],
             None,
         )?;
-        validate_project_presets(ctx, Some(&base), &live)?;
+        validate_project_presets(ctx, projects, Some(&base), &live)?;
     }
     let next = report.validate_with_permissions(path, pending)?;
-    validate_project_presets(ctx, Some(&base), &next)?;
+    validate_project_presets(ctx, projects, Some(&base), &next)?;
     super::provider::load_models_at(&super::models_path_from_report(path, &report))?;
     Ok(())
 }
