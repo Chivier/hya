@@ -1399,6 +1399,11 @@
           }
         }
       },
+      "ListModelEffortPreferencesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ListModelEffortPreferencesResponse": {
         "type": "object",
         "description": "",
@@ -1549,6 +1554,11 @@
           }
         }
       },
+      "ListProviderAuthRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ListProviderAuthResponse": {
         "type": "object",
         "description": "",
@@ -1630,6 +1640,11 @@
             "$ref": "#/components/schemas/ProviderInfo"
           }
         }
+      },
+      "ListProviderTypesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "ListProviderTypesResponse": {
         "type": "object",
@@ -2566,6 +2581,11 @@
           }
         }
       },
+      "ListBundleRegistriesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ListBundleRegistriesResponse": {
         "type": "object",
         "description": "",
@@ -3427,6 +3447,11 @@
           }
         }
       },
+      "SessionCostChanged": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "JobUpdated": {
         "type": "object",
         "description": "A background job changed. A start carries every field of the job; an end carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice carries `id` and `notified`. Fields left unset did not change.",
@@ -3537,9 +3562,14 @@
           }
         }
       },
+      "ProjectsUpdated": {
+        "type": "object",
+        "description": "The Project list changed; carries no fields.",
+        "properties": {}
+      },
       "ServerStopping": {
         "type": "object",
-        "description": "The Project list changed; carries no fields. Why the server is going away.",
+        "description": "Why the server is going away.",
         "properties": {
           "reason": {
             "type": "string"
@@ -3636,9 +3666,14 @@
           }
         }
       },
+      "SessionDeleted": {
+        "type": "object",
+        "description": "A session was deleted: its log is gone. Live-only (`seq` 0), for root sessions only, on the global stream (also with `interactions_only`).",
+        "properties": {}
+      },
       "MessageStarted": {
         "type": "object",
-        "description": "A session was deleted: its log is gone. Live-only (`seq` 0), for root sessions only, on the global stream (also with `interactions_only`). A message started.",
+        "description": "A message started.",
         "properties": {
           "message": {
             "type": "string"
@@ -4121,6 +4156,11 @@
           }
         }
       },
+      "DeleteSavedRuleResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "PermissionGroupMember": {
         "type": "object",
         "description": "A single permission check awaiting approval.",
@@ -4313,6 +4353,11 @@
           }
         }
       },
+      "IngestLogResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "McpServerStatus": {
         "type": "object",
         "description": "Status of one MCP server.",
@@ -4481,6 +4526,11 @@
             "type": "string"
           }
         }
+      },
+      "RemoveMcpAuthResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "SessionMcpPeer": {
         "type": "object",
@@ -4823,6 +4873,11 @@
           }
         }
       },
+      "DeleteMessagePartResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "TodoItem": {
         "type": "object",
         "description": "One todo item of a session's plan.",
@@ -4922,6 +4977,11 @@
             "type": "boolean"
           }
         }
+      },
+      "GetHealthRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "GetHealthResponse": {
         "type": "object",
@@ -5578,6 +5638,11 @@
           }
         }
       },
+      "DeleteProjectResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ListProjectDirectoriesRequest": {
         "type": "object",
         "description": "",
@@ -5793,6 +5858,11 @@
           }
         }
       },
+      "ListShellsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ListShellsResponse": {
         "type": "object",
         "description": "",
@@ -5869,6 +5939,11 @@
             "type": "string"
           }
         }
+      },
+      "DeletePtyResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "CreateConnectTokenRequest": {
         "type": "object",
@@ -6034,6 +6109,26 @@
             "type": "string"
           }
         }
+      },
+      "DisconnectRelayRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "GetRelayStatusRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "GetRelayLinkRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "RotateRelayKeyRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "RelayStatus": {
         "type": "object",
@@ -6428,6 +6523,11 @@
           }
         }
       },
+      "DeleteSessionResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ForkSessionRequest": {
         "type": "object",
         "description": "",
@@ -6571,6 +6671,11 @@
             "type": "string"
           }
         }
+      },
+      "GetSettingsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "SettingsFileState": {
         "type": "object",

@@ -1386,9 +1386,17 @@ async fn settings_follow_running_server_until_restart() -> crate::common::TestRe
     )
     .await?
     .error_for_status()?;
+    #[cfg(unix)]
+    let project_root = {
+        let alias = scratch.0.join("sibling-link");
+        std::os::unix::fs::symlink(&sibling, &alias)?;
+        alias
+    };
+    #[cfg(not(unix))]
+    let project_root = &sibling;
     client
         .post(format!("{}/v2/projects", server.url))
-        .json(&json!({"name":"multi","roots":[scratch.0, sibling]}))
+        .json(&json!({"name":"multi","roots":[scratch.0, project_root]}))
         .send()
         .await?
         .error_for_status()?;

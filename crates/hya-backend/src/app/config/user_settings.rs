@@ -255,10 +255,16 @@ fn validate_project_presets(
     }
     // Preserve each Project's root order. A trusted directory not yet attached
     // to a Project can still be selected as a standalone workspace.
-    let mut standalone: std::collections::BTreeSet<_> =
-        permissions.projects.keys().map(PathBuf::from).collect();
+    // Projects retain the path supplied by the user. Trust follows symlinks.
+    let mut standalone: std::collections::BTreeSet<_> = permissions
+        .projects
+        .keys()
+        .filter_map(|root| permissions_file::canonical_path(root.as_ref()).ok())
+        .collect();
     for root in projects.iter().flatten() {
-        standalone.remove(root);
+        if let Ok(canonical) = permissions_file::canonical_path(root) {
+            standalone.remove(&canonical);
+        }
     }
     for roots in projects
         .iter()
