@@ -885,7 +885,7 @@ wire_fields! {
         p::TodoItem => TodoItem { id, content, status },
         p::revert::FileChange => FileChange { path, before, observed, pinned },
         p::event::FileStamp => FileStamp { path, mtime_ns, size },
-        p::revert::FileRestore => FileRestore { path, restored, saved, observed, error },
+        p::revert::FileRestore => FileRestore { path, restored, saved, observed, error, pinned },
     ];
 }
 

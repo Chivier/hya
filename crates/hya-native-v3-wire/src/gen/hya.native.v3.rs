@@ -1154,6 +1154,10 @@ pub struct FileRestore {
     #[prost(string, optional, tag = "5")]
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
     pub error: ::core::option::Option<::prost::alloc::string::String>,
+    /// Preserve the selected destination semantics across chained undos.
+    #[prost(bool, tag = "6")]
+    #[serde(rename = "pinned", skip_serializing_if = "crate::protojson::is_default")]
+    pub pinned: bool,
 }
 /// Sequence zero identifies a transient event. Durable sequences are positive.
 #[derive(serde::Serialize)]

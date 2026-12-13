@@ -1681,6 +1681,7 @@ mod tests {
                 size: 5,
             },
             observed: false,
+            pinned: false,
             error: None,
         };
         let frame = stream_event(&Envelope {

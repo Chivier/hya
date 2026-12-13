@@ -212,7 +212,9 @@ Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#
 A structured write through several names for one file records one `FileChange` and
 updates observations for each name. In a `FilesChanged` event, `FileChange.pinned`
 (field 4, boolean) is true when the host recorded a resolved destination.
-Local undo and redo refuse to follow a new link at that path. Missing or false
+`FileRestore.pinned` (field 6, boolean) carries that decision with the snapshot
+retained across successive undo operations. Local undo and redo refuse to follow
+a new link at a pinned path. Missing or false
 keeps the recorded name semantics of older sessions.
 
 ### 2. Projection Reducers (`bundle.Reducer`)

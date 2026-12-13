@@ -1403,6 +1403,7 @@ impl SessionEngine {
                 {
                     FileRestore {
                         path: path.name,
+                        pinned: path.pinned,
                         restored,
                         saved,
                         observed,
@@ -1438,20 +1439,16 @@ impl SessionEngine {
             .await
             .map_err(RevertError::Workspace)?;
         let mut files = Vec::with_capacity(revert.files.len());
-        let pinned: HashSet<_> = selected_changes(revert.hidden.iter())
-            .filter(|r| r.pinned)
-            .map(|r| r.path.as_str())
-            .collect();
-        let target = |name: String| RestorePath {
-            pinned: pinned.contains(name.as_str()),
-            name,
+        let target = |file: &FileRestore| RestorePath {
+            pinned: file.pinned,
+            name: file.path.clone(),
         };
         for f in revert.files {
             if f.error.is_none()
                 && f.restored.restorable()
                 && (revision.is_some() || !f.saved.restorable())
             {
-                let path = target(f.path.clone());
+                let path = target(&f);
                 let result = match &f.saved {
                     FileState::Omitted { size, .. } => match path.destination() {
                         Err(reason) => Err(reason),
@@ -1479,12 +1476,12 @@ impl SessionEngine {
                 }
             }
             files.push(if f.can_redo() {
-                self.restore_file(session, target(f.path), f.saved, f.restored, f.observed)
+                self.restore_file(session, target(&f), f.saved, f.restored, f.observed)
                     .await
             } else {
                 let error = if f.error.is_none() && !f.restored.restorable() && f.saved.restorable()
                 {
-                    target(f.path.clone()).verify(&f.saved).await.err()
+                    target(&f).verify(&f.saved).await.err()
                 } else {
                     f.error
                 };
@@ -1526,6 +1523,7 @@ impl SessionEngine {
         };
         FileRestore {
             path: target.name,
+            pinned: target.pinned,
             restored,
             saved,
             observed,

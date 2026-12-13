@@ -138,6 +138,7 @@ fn revert_unrevert_and_commit_lifecycle() {
         restored: FileState::Absent,
         saved: stored("h1"),
         observed: false,
+        pinned: false,
         error: None,
     }];
     seq += 1;
@@ -205,6 +206,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                 restored: stored("before-two"),
                 saved: stored("head"),
                 observed: false,
+                pinned: false,
                 error: None,
             }],
         },
@@ -221,6 +223,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                     restored: FileState::Absent,
                     saved: stored("before-two"),
                     observed: false,
+                    pinned: false,
                     error: None,
                 },
                 FileRestore {
@@ -228,6 +231,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                     restored: FileState::Absent,
                     saved: stored("b"),
                     observed: false,
+                    pinned: false,
                     error: None,
                 },
             ],
@@ -280,6 +284,7 @@ fn fork_cut_point_and_revert_event_serde() {
             },
             saved: FileState::Absent,
             observed: false,
+            pinned: true,
             error: Some("denied".into()),
         }],
     };
