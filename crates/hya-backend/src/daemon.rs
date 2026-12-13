@@ -1117,7 +1117,7 @@ pub(crate) async fn cmd_serve(
         };
         let sel = cfg.settings.builtin_bundles().clone();
         let settings = crate::app::config::user_settings::SettingsContext::capture(
-            cfg.settings.permissions_store.as_deref(),
+            cfg.settings.permissions_store.as_ref(),
             &flags,
         );
         let exclude_recovery: HashSet<SessionId> = adopted
