@@ -19,10 +19,11 @@ pub use grep::with_grep_policy;
 pub use hya_native_v3_wire::domain::context::TODO_TOOL as TODO;
 
 use crate::core_kernel::output_cap::cap_tool_output_with_policy;
-use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects};
+use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};
 use crate::tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use crate::tool::path::{absolutize, display_path, normalize, resolve_file};
 use crate::tool::tool::obj_schema;
+use crate::tool::tool_host::FileWrite;
 use crate::tool::{
     Action, AliasVisibility, ProjectScope, ResolvedTool, Resource, SkillCatalogOrigin, Tool,
     ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
@@ -63,6 +64,22 @@ enum StdTool {
 }
 
 impl Tool for StdTool {
+    fn write_tracking(&self, effects: &ToolCallEffects) -> WriteTracking {
+        use crate::tool::effects::ResourceKey;
+        match self {
+            Self::Write
+                if effects
+                    .write_set
+                    .iter()
+                    .any(|key| matches!(key, ResourceKey::Path(path) if path.exists())) =>
+            {
+                WriteTracking::Opened
+            }
+            Self::Edit | Self::Write => WriteTracking::Changed,
+            _ => WriteTracking::Untracked,
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::Read => "read",
@@ -357,19 +374,25 @@ async fn post_write_norm(
     is_handle: bool,
     out: &mut String,
     meta: &mut Value,
-) -> Result<Option<Vec<u8>>, ToolError> {
+) -> Result<(Option<Vec<u8>>, bool), ToolError> {
     let Some(p) = (!is_handle)
         .then_some(ctx.post_write.as_ref())
         .flatten()
         .filter(|p| !p.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, false));
     };
+    let job_running = ctx
+        .session
+        .is_some_and(|s| crate::tool::jobs::hub().running(s) > 0);
     let res = crate::tool::tool_host::with_post_write_cancel(
         &ctx.cancel,
         p.normalize(&ctx.workdir, file),
     )
     .await;
+    if job_running && res.modified {
+        write_recorder()(file.to_owned(), FileWrite::NormalizedDuringJob);
+    }
     check_cancel(ctx)?;
     meta["postWriteNormalized"] = json!(true);
     if !res.warnings.is_empty() {
@@ -378,7 +401,7 @@ async fn post_write_norm(
         }
         meta["warnings"] = json!(res.warnings);
     }
-    Ok(tokio::fs::read(file).await.ok())
+    Ok((tokio::fs::read(file).await.ok(), res.modified))
 }
 
 #[derive(Deserialize)]
@@ -386,6 +409,21 @@ async fn post_write_norm(
 struct WriteArgs {
     path: String,
     content: String,
+}
+
+// Truncation already changes a file, even when a later write fails.
+fn write_recorder() -> impl FnOnce(PathBuf, FileWrite) {
+    let written = crate::tool::tool_host::CONTEXT
+        .try_with(|m| m.written.clone())
+        .ok();
+    move |path, state| {
+        if let Some(files) = written {
+            files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path, state);
+        }
+    }
 }
 
 async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -423,10 +461,15 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         );
     }
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
+    let job_running = ctx
+        .session
+        .is_some_and(|s| crate::tool::jobs::hub().running(s) > 0);
     let (ef, text) = (file.clone(), content);
+    let record_write = write_recorder();
     let (existed, content) = blocking_mutation::spawn(move || {
         match OpenOptions::new().write(true).truncate(true).open(&ef) {
             Ok(mut f) => {
+                record_write(ef, FileWrite::Opened);
                 f.write_all(text.as_bytes())?;
                 Ok((true, text))
             }
@@ -434,7 +477,9 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
                 if let Some(p) = ef.parent() {
                     fs::create_dir_all(p)?;
                 }
-                fs::write(ef, &text)?;
+                let mut f = fs::File::create(&ef)?;
+                record_write(ef, FileWrite::Opened);
+                f.write_all(text.as_bytes())?;
                 Ok((false, text))
             }
             Err(e) => Err(ToolError::Io(e)),
@@ -452,7 +497,7 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         meta["handle"] = json!(title);
     }
     let mut warn_out = String::new();
-    let raw = post_write_norm(ctx, &file, is_handle, &mut warn_out, &mut meta).await?;
+    let (raw, modified) = post_write_norm(ctx, &file, is_handle, &mut warn_out, &mut meta).await?;
     let bytes = raw.as_ref().map_or(content.len(), Vec::len);
     meta["bytes"] = json!(bytes);
     let mut out = format!("Wrote {bytes} bytes to {title}.");
@@ -463,6 +508,9 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         out.push_str(&format!(
             "\n\nThe file on disk differs from the content you sent:\n<content>\n{t}\n</content>"
         ));
+    }
+    if job_running && existed && !modified {
+        write_recorder()(file, FileWrite::Overwritten(content));
     }
     out.push_str(&warn_out);
     cap(
@@ -489,6 +537,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     ensure!(!old.is_empty(), "`old` must be non-empty");
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
     let (ef, ep, cancel) = (file.clone(), path.clone(), ctx.cancel.clone());
+    let record_write = write_recorder();
     let (mut bytes, start, old, new) = blocking_mutation::spawn(move || {
         let mut text = fs::read_to_string(&ef)?;
         let ch = old
@@ -516,7 +565,9 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        fs::write(ef, &text)?;
+        let mut f = fs::File::create(&ef)?;
+        record_write(ef, FileWrite::Opened);
+        f.write_all(text.as_bytes())?;
         Ok((text.len(), start, old, new))
     })
     .await
@@ -543,7 +594,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     if is_handle {
         meta["handle"] = json!(title);
     }
-    if let Some(b) = post_write_norm(ctx, &file, is_handle, &mut out, &mut meta).await? {
+    if let (Some(b), _) = post_write_norm(ctx, &file, is_handle, &mut out, &mut meta).await? {
         bytes = b.len();
         meta["bytes"] = json!(bytes);
     }
@@ -742,6 +793,25 @@ mod tests {
             apply_todo(json!({"ops":[{"op":"edit","id":"1"}]}), &items, 1),
             Err(ToolError::Input(_))
         ));
+    }
+
+    #[test]
+    fn shell_can_overlap_file_creation_but_not_an_ambiguous_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let tools = standard_registry();
+        let command = crate::tool::effects::bash_effects(&json!({"command":"true"}), wd);
+        let write = tools.resolve("write").unwrap();
+        let input = json!({"path":"a.txt", "content":"original"});
+        for exists in [false, true] {
+            if exists {
+                fs::write(wd.join("a.txt"), "original").unwrap();
+            }
+            let effect = write.call_effects(&input, wd);
+            for (a, b) in [(&command, &effect), (&effect, &command)] {
+                assert_eq!(ToolCallEffects::waits_for_earlier(Some(a), Some(b)), exists);
+            }
+        }
     }
 
     #[tokio::test]

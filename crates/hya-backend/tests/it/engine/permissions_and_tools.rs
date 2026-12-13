@@ -19,6 +19,7 @@ use hya_backend::bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
     ResourceView, SourceFile,
 };
+use hya_backend::code_mode::{self, CodeModeConfig, CodeModeTool};
 use hya_backend::engine::hooks::NativePermissionApproveInput;
 use hya_backend::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
@@ -860,6 +861,14 @@ impl Tool for Nester {
         input: Value,
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
+            if let Some(shell) = input.get("bash") {
+                let (edit, bash) = tokio::join!(
+                    ctx.nested.call("edit", input["edit"].clone()),
+                    ctx.nested.call("bash", shell.clone()),
+                );
+                assert_eq!(edit.is_ok(), input["expect_success"].as_bool().unwrap());
+                return bash;
+            }
             let listed: Vec<_> = ctx
                 .nested
                 .list()
@@ -981,6 +990,9 @@ fn nested_catalog() -> Arc<AgentCatalog> {
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
+                    "harness:tool/code-mode__run".into(),
+                    "harness:tool/bash".into(),
+                    "harness:tool/edit".into(),
                     "harness:tool/probe".into(),
                     "harness:tool/stater".into(),
                     "harness:tool/write".into(),
@@ -1019,7 +1031,12 @@ fn nested_catalog() -> Arc<AgentCatalog> {
 }
 
 fn nested_tools() -> ToolRegistry {
+    nested_tools_with_code_mode(CodeModeConfig::default())
+}
+
+fn nested_tools_with_code_mode(config: CodeModeConfig) -> ToolRegistry {
     let tools = support::stand_in_registry();
+    code_mode::register(&tools, Arc::new(CodeModeTool::new(config))).unwrap();
     tools.register(Arc::new(Nester)).unwrap();
     tools.register(Arc::new(Probe)).unwrap();
     tools.register(Arc::new(Stater)).unwrap();
@@ -1325,8 +1342,417 @@ async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
     }
 }
 
-/// Prefixes a header to every file a `write` call wrote, as a formatter hook
-/// would rewrite it.
+enum EditCase {
+    Missing,
+    Normalized,
+    BackgroundMissing,
+    BackgroundNormalized,
+    BackgroundAfterEdit,
+    BackgroundOverwrite,
+    BackgroundIdentical,
+    Secondary(fn() -> Result<Value, ToolError>),
+}
+
+#[tokio::test]
+async fn rejected_edit_does_not_claim_parallel_shell_write_for_undo() {
+    check_parallel_edit(EditCase::Missing, false).await;
+    check_parallel_edit(
+        EditCase::Secondary(|| Err(ToolError::Input("invalid edit".into()))),
+        false,
+    )
+    .await;
+    check_parallel_edit(
+        EditCase::Secondary(|| Err(ToolError::Other("edit unavailable".into()))),
+        false,
+    )
+    .await;
+    check_parallel_edit(EditCase::Missing, true).await;
+}
+
+#[tokio::test]
+async fn successful_noop_edit_does_not_claim_parallel_shell_write() {
+    check_parallel_edit(
+        EditCase::Secondary(|| Ok(json!({"output":"already current"}))),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn normalized_edit_finishes_before_shell_and_leaves_its_write_out_of_undo() {
+    for nested in [false, true] {
+        check_parallel_edit(EditCase::Normalized, nested).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_edit_with_a_normalizer_does_not_claim_a_background_write() {
+    check_parallel_edit(EditCase::BackgroundMissing, false).await;
+}
+
+#[tokio::test]
+async fn normalized_edit_does_not_claim_a_background_write_during_normalization() {
+    check_parallel_edit(EditCase::BackgroundNormalized, false).await;
+}
+
+#[tokio::test]
+async fn earlier_edit_does_not_override_a_skipped_background_write() {
+    check_parallel_edit(EditCase::BackgroundAfterEdit, false).await;
+}
+
+#[tokio::test]
+async fn normalized_overwrite_does_not_claim_a_background_write() {
+    check_parallel_edit(EditCase::BackgroundOverwrite, false).await;
+}
+
+#[tokio::test]
+async fn identical_overwrite_does_not_claim_a_background_write() {
+    check_parallel_edit(EditCase::BackgroundIdentical, false).await;
+}
+
+#[tokio::test]
+async fn code_mode_preserves_partial_edit_without_a_shell() {
+    struct PartialEdit;
+    impl Tool for PartialEdit {
+        fn name(&self) -> &str {
+            "edit"
+        }
+        fn schema(&self) -> ToolSchema {
+            YieldingEdit::default().schema()
+        }
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let file = ctx.workdir.join(input["path"].as_str().unwrap());
+                let _reserved = hya_backend::tool::tool_host::CONTEXT
+                    .with(|m| (m.reserve)(&file))
+                    .unwrap();
+                std::fs::write(file, "partial")?;
+                Err(ToolError::Other("could not finish".into()))
+            })
+        }
+    }
+    let dir = support::TestDir::new("code-mode-partial");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "original").unwrap();
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "code-mode__run".into(),
+                input: json!({"script":"await tools.edit({path:'a.txt'})"}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]);
+    let tools = nested_tools_with_code_mode(CodeModeConfig {
+        config_dir: dir.path().into(),
+        ..Default::default()
+    });
+    let mut edit = tools.resolve("edit").unwrap();
+    edit.tool = Arc::new(PartialEdit);
+    tools.remove("edit");
+    tools.register_resolved(edit, &[], None).unwrap();
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "run".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(
+            session,
+            &support::agent_spec("nesting-agent", "fake", dir.path()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial");
+    engine
+        .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+async fn check_parallel_edit(case: EditCase, nested: bool) {
+    struct HostEdit {
+        outcome: fn() -> Result<Value, ToolError>,
+        writer: Arc<dyn Tool>,
+    }
+    impl Tool for HostEdit {
+        fn write_tracking(
+            &self,
+            _: &hya_backend::tool::effects::ToolCallEffects,
+        ) -> hya_backend::tool::effects::WriteTracking {
+            hya_backend::tool::effects::WriteTracking::Changed
+        }
+        fn name(&self) -> &str {
+            "edit"
+        }
+        fn schema(&self) -> ToolSchema {
+            YieldingEdit::default().schema()
+        }
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let path = ctx.workdir.join(input["path"].as_str().unwrap());
+                let _reserved = hya_backend::tool::tool_host::CONTEXT
+                    .with(|m| (m.reserve)(&path))
+                    .unwrap();
+                // Only the secondary target changes, regardless of the result.
+                let extend = hya_backend::tool::tool_host::CONTEXT.with(|m| m.extend.clone());
+                extend(vec!["secondary.txt".to_owned()], true).await?;
+                self.writer
+                    .execute(ctx, json!({"path":"secondary.txt","content":"partial"}))
+                    .await?;
+                (self.outcome)()
+            })
+        }
+    }
+    struct WaitForShell {
+        root: std::path::PathBuf,
+        normalize: bool,
+    }
+    impl NativeHook for WaitForShell {
+        fn id(&self) -> &str {
+            "test.wait-for-shell"
+        }
+        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+            &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
+        }
+        fn tool_execute_after<'a>(
+            &'a self,
+            input: NativeToolAfterInput,
+        ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+        {
+            Box::pin(async move {
+                if matches!(input.tool.as_str(), "edit" | "write") {
+                    std::fs::write(self.root.join("finished"), "").unwrap();
+                    if !self.normalize {
+                        tokio::time::timeout(Duration::from_secs(8), async {
+                            while !self.root.join("done").exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .expect("parallel shell did not write while edit was finishing");
+                    }
+                }
+                Ok(NativeToolAfterOutcome::Continue {
+                    result: input.result,
+                })
+            })
+        }
+    }
+
+    let dir = support::TestDir::new("failed-edit");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "original").unwrap();
+    let normalized_in_job = matches!(
+        case,
+        EditCase::BackgroundNormalized
+            | EditCase::BackgroundOverwrite
+            | EditCase::BackgroundAfterEdit
+    );
+    let normalize = matches!(case, EditCase::Normalized) || normalized_in_job;
+    let identical = matches!(case, EditCase::BackgroundIdentical);
+    let background = matches!(case, EditCase::BackgroundMissing) || normalized_in_job || identical;
+    let earlier_edit = matches!(case, EditCase::BackgroundAfterEdit);
+    let prior = if earlier_edit { "first" } else { "original" };
+    let old = if normalize { prior } else { "missing" };
+    let (name, edit) = if matches!(case, EditCase::BackgroundOverwrite) || identical {
+        let content = if identical { "original" } else { "replacement" };
+        ("write", json!({"path":"a.txt", "content":content}))
+    } else {
+        (
+            "edit",
+            json!({"path":"a.txt", "old":old, "new":"replacement"}),
+        )
+    };
+    let command = if normalize && !background {
+        "test -f finished && printf shell > a.txt"
+    } else {
+        "for i in {1..500}; do if test -f finished; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"
+    };
+    let bash = json!({"command": command, "background": background});
+    let mut steps = if nested {
+        vec![FakeStep::ToolCall {
+            name: "nester".into(),
+            input: json!({"edit":edit,"bash":bash,"expect_success":normalize}),
+        }]
+    } else {
+        vec![
+            FakeStep::ToolCall {
+                name: name.into(),
+                input: edit,
+            },
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: bash,
+            },
+        ]
+    };
+    if background {
+        steps.swap(0, 1);
+    }
+    if earlier_edit {
+        steps.insert(
+            1,
+            FakeStep::ToolCall {
+                name: "edit".into(),
+                input: json!({"path":"a.txt","old":"original","new":"first"}),
+            },
+        );
+    }
+    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+    let provider =
+        FakeProvider::scripted_turns(vec![steps, vec![FakeStep::Finish(FinishReason::Stop)]]);
+    let tools = nested_tools();
+    if let EditCase::Secondary(outcome) = case {
+        let mut edit = tools.resolve("edit").unwrap();
+        edit.tool = Arc::new(HostEdit {
+            outcome,
+            writer: tools.resolve("write").unwrap().tool,
+        });
+        tools.remove("edit");
+        tools.register_resolved(edit, &[], None).unwrap();
+    }
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
+        crate::common::bypass(),
+    )
+    .await;
+    let engine = if normalized_in_job {
+        // Only the final normalization releases the waiting shell.
+        engine
+    } else {
+        engine.with_hook_list(vec![Arc::new(WaitForShell {
+            root: dir.path().to_owned(),
+            normalize,
+        })])
+    };
+    if normalize || matches!(case, EditCase::BackgroundMissing) {
+        use hya_backend::tool::{PostWriteNormalizer, PostWriteOutcome};
+        struct RestoreOriginal {
+            background: bool,
+            prior: &'static str,
+        }
+        impl PostWriteNormalizer for RestoreOriginal {
+            fn normalize<'a>(
+                &'a self,
+                _: &'a Path,
+                file: &'a Path,
+            ) -> BoxFuture<'a, PostWriteOutcome> {
+                Box::pin(async move {
+                    let contents = std::fs::read_to_string(file).unwrap();
+                    if contents == "first" {
+                        return PostWriteOutcome {
+                            modified: false,
+                            warnings: vec![],
+                        };
+                    }
+                    assert_eq!(contents, "replacement");
+                    std::fs::write(file, self.prior).unwrap();
+                    // A normalizer may do more work after its final write.
+                    if self.background {
+                        let root = file.parent().unwrap();
+                        std::fs::write(root.join("finished"), "").unwrap();
+                        tokio::time::timeout(Duration::from_secs(6), async {
+                            while !root.join("done").exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .expect("background write during normalization");
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    PostWriteOutcome {
+                        modified: true,
+                        warnings: vec![],
+                    }
+                })
+            }
+        }
+        engine
+            .runtime_registry()
+            .refresh(|r| {
+                r.upsert_sources(vec![
+                    RuntimeSource::new(
+                        RuntimeSourceId::bundle("test/normalizer"),
+                        [0; 32],
+                        Arc::new(()),
+                        vec![],
+                    )
+                    .with_native_integrations(
+                        vec![],
+                        vec![],
+                        vec![Arc::new(RestoreOriginal { background, prior })],
+                        vec![],
+                    ),
+                ])
+            })
+            .unwrap();
+    }
+    let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "edit and run shell".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(
+            session,
+            &support::agent_spec("nesting-agent", "fake", dir.path()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "shell");
+    let secondary = dir.path().join("secondary.txt");
+    let wrote_secondary = matches!(case, EditCase::Secondary(_));
+    if wrote_secondary {
+        assert_eq!(std::fs::read_to_string(&secondary).unwrap(), "partial");
+    }
+    let undo = engine
+        .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "shell",
+        "{:?}",
+        undo.files
+    );
+    assert!(!secondary.exists(), "{:?}", undo.files);
+    if normalized_in_job {
+        assert_eq!(undo.files.len(), 1);
+        assert!(undo.files[0].observed);
+        assert!(matches!(&undo.files[0].restored,
+            hya_native_v3_wire::domain::FileState::Omitted { reason, .. }
+            if reason == "normalized while a background job was running"));
+    } else {
+        assert_eq!(
+            undo.files.len(),
+            usize::from(wrote_secondary),
+            "{:?}",
+            undo.files
+        );
+    }
+}
+
 const FORMATTED_HEADER: &str = "// formatted\n";
 
 struct FormatAfterWrite {

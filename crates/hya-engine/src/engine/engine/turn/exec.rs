@@ -42,7 +42,8 @@ use crate::engine::hooks::{
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 use crate::tool::effects::{
-    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey, ToolCallEffects,
+    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey,
+    ToolCallEffects, WriteTracking,
 };
 use crate::tool::permission_batch::{
     ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
@@ -1680,7 +1681,7 @@ impl TurnToolGate<'_> {
             Err(e) if !ctx.cancel.is_cancelled() => Err(e),
             _ => result,
         };
-        execution.take_secondary(&mut fcap).await;
+        execution.finish_capture(&mut fcap, effects.as_ref()).await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating {
@@ -2076,11 +2077,20 @@ fn call_effects(
             if r.permission == crate::tool::ToolPermission::Task {
                 (eff.barrier, eff.exclusivity) = (true, Exclusivity::Exclusive);
             }
+            eff.write_tracking = r.tool.write_tracking(&eff);
             eff
         }
     };
     if r.tool.ends_turn() {
         (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
+    }
+    // A normalizer can restore the original bytes before a concurrent process
+    // writes. Reading the file afterward cannot identify which call changed it.
+    if ef.write_tracking == WriteTracking::Changed
+        && r.tool.name() == "edit"
+        && !b.post_write().is_empty()
+    {
+        ef.write_tracking = WriteTracking::Opened;
     }
     ef
 }
@@ -2090,11 +2100,19 @@ pub(crate) struct ExecutionContext {
     raw_input: Option<Arc<str>>,
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
+    written: Arc<std::sync::Mutex<th::WrittenFiles>>,
 }
 
 impl ExecutionContext {
-    pub(crate) async fn take_secondary(&self, cap: &mut FileCapture) {
+    pub(crate) async fn finish_capture(
+        &self,
+        cap: &mut FileCapture,
+        effects: Option<&ToolCallEffects>,
+    ) {
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
+        if effects.is_some_and(|ef| ef.write_tracking != WriteTracking::Untracked) {
+            cap.retain_writes(std::mem::take(&mut *lock(&self.written)));
+        }
     }
 }
 
@@ -2169,6 +2187,7 @@ pub(crate) async fn execute_body(
     let meta = th::Metadata {
         raw_input: exec.raw_input.clone(),
         notices: exec.notices.clone(),
+        written: exec.written.clone(),
         bundle_slot: std::sync::Mutex::new(slot),
         extend,
         message: tc.message,

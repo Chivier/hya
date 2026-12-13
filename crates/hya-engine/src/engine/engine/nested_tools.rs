@@ -347,7 +347,7 @@ impl TurnNestedTools {
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
             ef = nested_call.admit(&self.base.cancel).await?;
         };
-        exec.take_secondary(&mut capture).await;
+        exec.finish_capture(&mut capture, Some(&ef)).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }

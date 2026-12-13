@@ -59,6 +59,33 @@ fn local_target(wd: &Path, raw: &str, keys: Option<&BTreeSet<ResourceKey>>) -> O
 }
 
 impl FileCapture {
+    pub(crate) fn retain_writes(&mut self, written: crate::tool::tool_host::WrittenFiles) {
+        use crate::tool::tool_host::FileWrite;
+        self.writes.retain(|target, (names, prior)| {
+            let record = std::iter::once(target)
+                .chain(names.iter())
+                .find_map(|name| written.get(name));
+            let Some(record) = record else { return false };
+            if let Prior::Content(bytes) = prior {
+                match record {
+                    FileWrite::Opened => {}
+                    FileWrite::Overwritten(content) => {
+                        return content.as_bytes() != bytes.as_slice();
+                    }
+                    // A normalizer reports that it wrote, but not which bytes it left
+                    // behind. Keep the preimage only for comparison if a job overlapped.
+                    FileWrite::NormalizedDuringJob => {
+                        *prior = Prior::Observed(
+                            std::mem::take(bytes),
+                            "normalized while a background job was running",
+                        );
+                    }
+                }
+            }
+            true
+        });
+    }
+
     pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
         Self::before_with_effects(tool, input, wd, None).await
     }
@@ -140,6 +167,7 @@ impl FileCapture {
             existing.extend(names);
         }
     }
+
     pub async fn finish(
         self,
         store: &SessionStore,

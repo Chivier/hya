@@ -1253,6 +1253,31 @@ async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     assert!(std::fs::read_to_string(&file).unwrap() == edit);
 }
 
+#[tokio::test]
+async fn undo_keeps_shell_changes_after_an_identical_write() {
+    let dir = support::TestDir::new("same-write");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "original").unwrap();
+    let mut steps = tool_turn("write", json!({"path":"a.txt", "content":"original"}));
+    steps[0].insert(
+        1,
+        FakeStep::ToolCall {
+            name: "bash".into(),
+            input: json!({"command":"printf shell > a.txt"}),
+        },
+    );
+    let f = revert_fixture(dir.path(), steps).await;
+    f.prompt("write then run shell").await;
+    assert_eq!(read_opt(&file).as_deref(), Some("shell"));
+    let undo = f
+        .engine
+        .revert_session(f.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(undo.files.is_empty(), "{:?}", undo.files);
+    assert_eq!(read_opt(&file).as_deref(), Some("shell"));
+}
+
 async fn undo_restores_structured_edits_and_leaves_shell_changes() {
     let dir = support::TestDir::new("revert-structured");
     let root = dir.path().canonicalize().unwrap();
