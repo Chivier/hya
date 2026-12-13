@@ -128,6 +128,10 @@ impl FileCapture {
             Capture::None | Capture::Read { .. } => &mut extra,
         };
         for path in paths {
+            // FileChange stores UTF-8 names. A lossy spelling may name another file.
+            if path.to_str().is_none() {
+                continue;
+            }
             // An unreadable target has no aliases we can prove. Keep the
             // named entry so read_prior can report it as omitted.
             let target = resolve_path(&path).unwrap_or_else(|_| path.clone());
@@ -225,20 +229,37 @@ impl FileCapture {
                 let mut ch = Vec::new();
                 for (target, (p, prior)) in paths {
                     let diff = changed_since(&p, &prior).await;
+                    let alias = target != p && target.to_str().is_some();
                     if diff || output.is_some() {
                         // Native watches report the target, while reads and
                         // polling may already track the link by its own name.
                         if let Some(s) = stamp(&p).await {
                             stamps.push(s);
                         }
-                        if target != p
-                            && let Some(s) = stamp(&target).await
-                        {
+                        if alias && let Some(s) = stamp(&target).await {
                             stamps.push(s);
                         }
                     }
                     if diff {
-                        ch.push((p, prior));
+                        // Pin the destination now, before a link can be repointed.
+                        // Continue an existing undo chain under its recorded name.
+                        let path = if alias
+                            && !store
+                                .with_projection(session, |pr| {
+                                    pr.session
+                                        .messages
+                                        .iter()
+                                        .rev()
+                                        .flat_map(|m| &m.file_changes)
+                                        .any(|f| Path::new(&f.path) == p)
+                                })
+                                .await?
+                        {
+                            target
+                        } else {
+                            p
+                        };
+                        ch.push((path, prior));
                     }
                 }
                 ch
@@ -552,8 +573,7 @@ mod tests {
         .resolve(dir.path());
         for effects in [None, Some(&mixed)] {
             std::fs::write(&file, "a").unwrap();
-            // Older sessions keep the path from the tool input for both
-            // FilesObserved and FilesChanged, including the link name.
+            // A previous read observed the link by its original spelling.
             let old = stamp(&link).await.unwrap();
             let mut known = BTreeMap::from([(old.path.clone(), old)]);
             let mut cap = FileCapture::before_with_effects(
@@ -584,7 +604,9 @@ mod tests {
                 panic!()
             };
             assert_eq!(files.len(), 1);
-            assert_eq!(files[0].path, link.to_string_lossy());
+            let target = file.canonicalize().unwrap();
+            assert!(known.contains_key(target.to_str().unwrap()));
+            assert_eq!(files[0].path, target.to_string_lossy());
         }
     }
 

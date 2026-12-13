@@ -321,6 +321,107 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     }
 }
 
+#[tokio::test]
+async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
+    let dir = support::TestDir::new("revert-retarget");
+    let root = dir.path().canonicalize().unwrap();
+    let (link, a, b) = (root.join("link"), root.join("a"), root.join("b"));
+    std::fs::write(&a, "x").unwrap();
+    std::fs::write(&b, "y").unwrap();
+    std::os::unix::fs::symlink("a", &link).unwrap();
+    let script = [
+        tool_turn("write", json!({"path":"link","content":"new"})),
+        tool_turn("write", json!({"path":"b","content":"x"})),
+    ]
+    .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("write link").await;
+    fx.prompt("write b").await;
+    assert_eq!(read_opt(&a).as_deref(), Some("new"));
+    assert_eq!(read_opt(&b).as_deref(), Some("x"));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("b", &link).unwrap();
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&b).as_deref(), Some("y"), "{:?}", undo.files);
+    assert_eq!(read_opt(&a).as_deref(), Some("x"));
+    assert_eq!(undo.files.len(), 2);
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&a).as_deref(), Some("new"));
+    assert_eq!(read_opt(&b).as_deref(), Some("x"));
+}
+
+#[tokio::test]
+async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = support::TestDir::new("revert-raw-link");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
+    let other = root.join("file-\u{fffd}");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::write(&other, "y").unwrap();
+    std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+    let fx = revert_fixture(
+        &root,
+        tool_turn("write", json!({"path":"link","content":"y"})),
+    )
+    .await;
+    fx.prompt("write").await;
+    assert_eq!(read_opt(&file).as_deref(), Some("y"));
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
+    assert_eq!(read_opt(&file).as_deref(), Some("x"));
+}
+
+#[tokio::test]
+async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
+    for upgrade_before_write in [true, false] {
+        let dir = support::TestDir::new("revert-existing-link");
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("link");
+        std::fs::write(&link, "a").unwrap();
+        let script = ["b", "c"]
+            .map(|v| tool_turn("write", json!({"path":"link","content":v})))
+            .concat();
+        let fx = revert_fixture(&root, script).await;
+        // Seed a recorded lexical path, as persisted by earlier versions.
+        let first = fx.prompt("first").await;
+        let make_link = || {
+            std::fs::rename(&link, root.join("target")).unwrap();
+            std::os::unix::fs::symlink("target", &link).unwrap();
+        };
+        if upgrade_before_write {
+            make_link();
+        }
+        fx.prompt("second").await;
+        fx.engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert_eq!(read_opt(&link).as_deref(), Some("b"));
+        if !upgrade_before_write {
+            make_link();
+        }
+        std::fs::write(&link, "external").unwrap();
+        fx.engine
+            .revert_session(fx.session, RevertTarget::Message(first))
+            .await
+            .unwrap();
+        assert_eq!(read_opt(&link).as_deref(), Some("a"));
+        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        assert_eq!(redo.len(), 1, "{redo:?}");
+        assert!(redo[0].error.is_none());
+        assert_eq!(read_opt(&link).as_deref(), Some("external"));
+    }
+}
+
 async fn write_revert_redo_and_prompt_commit() {
     let dir = support::TestDir::new("revert-write");
     let canon = dir.path().canonicalize().unwrap();
