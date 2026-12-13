@@ -2125,6 +2125,88 @@ impl Tool for YieldingEdit {
 }
 
 #[tokio::test]
+async fn queried_write_snapshots_the_link_destination_after_approval() {
+    use hya_backend::tool::effects::{
+        Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects,
+    };
+    use hya_backend::tool::{NamedTool, ResolvedTool, ToolPermission};
+
+    struct Query;
+    impl EffectQuery for Query {
+        fn query<'a>(
+            &'a self,
+            _: &'a Path,
+            calls: &'a [Candidate<'a>],
+        ) -> BoxFuture<'a, Result<Vec<ReportedEffects>, ToolError>> {
+            Box::pin(async move {
+                Ok(vec![ReportedEffects {
+                    class: EffectClass::WorkspaceWrite,
+                    exclusivity: Exclusivity::Concurrent,
+                    reads: vec![],
+                    writes: vec![calls[0].input["path"].as_str().unwrap().into()],
+                }])
+            })
+        }
+    }
+    for nested in [false, true] {
+        let dir = support::TestDir::new("approved-link");
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let link = dir.path().join("alias.txt");
+        std::fs::write(&first, "old").unwrap();
+        std::fs::write(&second, "other old").unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let tools = support::stand_in_registry();
+        let mut tool = ResolvedTool::new(
+            Arc::new(NamedTool::new("mutate", Arc::new(YieldingEdit))),
+            ToolPermission::Tool,
+        );
+        tool.effect_query = Some(Arc::new(Query));
+        tools.register_resolved(tool, &[], None).unwrap();
+        tools.register(Arc::new(Nester)).unwrap();
+        let input = json!({"path":"alias.txt","old":"old","new":"new"});
+        let (name, input) = if nested {
+            ("nester", json!({"name":"mutate","input":input}))
+        } else {
+            ("mutate", input)
+        };
+        let provider = FakeProvider::scripted_turns(vec![
+            vec![
+                FakeStep::ToolCall {
+                    name: name.into(),
+                    input,
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![FakeStep::Finish(FinishReason::Stop)],
+        ]);
+        let (permission, mut asks) =
+            PermissionPlane::new(crate::common::policy(&["Tool(nester)", "Edit"], &[]));
+        let engine = Arc::new(SessionEngine::new(
+            SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+            support::test_runtime(Arc::new(tools)),
+            permission,
+            EventBus::default(),
+        ));
+        let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        let turn = spawn_mode_turn(&engine, session, dir.path());
+        let ask = next_ask(&mut asks).await;
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        ask.reply.send(Decision::AllowOnce).unwrap();
+        assert_eq!(join_turn(turn).await, FinishReason::Stop);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "other new");
+        engine
+            .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "other old");
+    }
+}
+
+#[tokio::test]
 async fn queued_effects_refresh_after_tools_that_can_retarget_paths() {
     use hya_backend::tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
     use hya_backend::tool::{ResolvedTool, ToolPermission};
