@@ -536,6 +536,8 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     use hya_backend::engine::{RuntimeSource, RuntimeSourceId, RuntimeSourceOwner};
     use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
 
+    const LARGE: usize = 2 * 1024 * 1024 + 1;
+
     #[derive(Default)]
     struct Driver(Mutex<Option<serde_json::Value>>);
     impl NativeDriver for Driver {
@@ -581,6 +583,12 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
                     });
                 }
                 std::fs::write(&file, target).unwrap();
+                let large = request.workdir.join("large.txt");
+                if target == "after" {
+                    std::fs::write(large, vec![b'x'; LARGE]).unwrap();
+                } else {
+                    std::fs::write(large, "small").unwrap();
+                }
                 if last.is_none() {
                     *last = Some(args);
                     return Err(HostError::Cancelled);
@@ -612,9 +620,18 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let file = dir.path().join("shared.txt");
     std::fs::write(&file, "first").unwrap();
     let local = dir.path().join("local.txt");
+    let large = dir.path().join("large.txt");
+    std::fs::write(&large, "small").unwrap();
     let refuse = dir.path().join("refuse");
     std::fs::write(&local, "original").unwrap();
     let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"large.txt", "content":"x".repeat(LARGE)}),
+        },
+    );
     script[0].insert(
         0,
         FakeStep::ToolCall {
@@ -651,6 +668,7 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert_eq!(std::fs::metadata(&large).unwrap().len(), LARGE as u64);
     let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
     // A refused attempt must not freeze the redo preimages of a later attempt.
     std::fs::write(&refuse, "").unwrap();
@@ -671,10 +689,19 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
         Err(RevertError::Workspace(_))
     ));
     let undo = undo().await.unwrap();
-    assert_eq!(undo.files.len(), 2);
+    assert_eq!(undo.files.len(), 3);
+    assert_eq!(read_opt(&large).as_deref(), Some("small"));
+    let oversized = undo
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("/large.txt"))
+        .unwrap();
+    assert!(!oversized.saved.restorable());
+    assert!(oversized.error.is_none(), "{oversized:?}");
     assert!(
         undo.files
             .iter()
+            .filter(|f| f.path != oversized.path)
             .all(|f| f.can_redo() && f.saved != f.restored),
         "{:?}",
         undo.files
@@ -684,6 +711,7 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     assert!(redo.iter().all(|f| f.error.is_none()), "{redo:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     assert_eq!(std::fs::read_to_string(&local).unwrap(), "manual");
+    assert_eq!(std::fs::read(&large).unwrap(), vec![b'x'; LARGE]);
 }
 
 #[cfg(unix)]

@@ -42,7 +42,10 @@ shell changes before the next model round.
 An enabled native bundle exporting the [workspace driver](../developers/native-abi.md#workspace-revisions-and-restore)
 extends `/undo` and `/redo` to its workspace, including any shell changes the
 driver captured. No command changes are needed. Local edits still use the built-in
-file snapshots. The response's file list covers local paths only. Keep the same
+file snapshots. The response's file list covers local paths only. When the
+driver has already restored a file to its saved state, Hya reports success even
+if the local redo snapshot exceeded the size limit. In that case redo relies
+on the driver. Keep the same
 bundle and backing store available for the turns you want to restore. If the
 driver refuses a restore, the transcript remains in place. Earlier turns without
 driver checkpoints keep their original local restore behavior.

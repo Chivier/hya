@@ -1458,13 +1458,6 @@ impl SessionEngine {
         workspace_restored: bool,
     ) -> FileRestore {
         let error = match (&saved, restored.restorable()) {
-            // A revert would lose content that redo could not bring back.
-            (FileState::Omitted { reason, .. }, true) => Some(format!(
-                "current content could not be saved ({reason}); file left unchanged"
-            )),
-            (_, true) if restored == saved => verify_restore_snapshot(Path::new(&path), &saved)
-                .await
-                .err(),
             (_, true)
                 if workspace_restored
                     && verify_restore_snapshot(Path::new(&path), &restored)
@@ -1473,6 +1466,13 @@ impl SessionEngine {
             {
                 None
             }
+            // A revert would lose content that redo could not bring back.
+            (FileState::Omitted { reason, .. }, true) => Some(format!(
+                "current content could not be saved ({reason}); file left unchanged"
+            )),
+            (_, true) if restored == saved => verify_restore_snapshot(Path::new(&path), &saved)
+                .await
+                .err(),
             (_, true) => self
                 .write_state(session, Path::new(&path), &restored, &saved)
                 .await
