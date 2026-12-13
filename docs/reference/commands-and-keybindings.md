@@ -105,7 +105,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/diff` | Open side-by-side Git working tree diff (`n`/`p` next/prev file, `r` reload). |
 | `/todos` | Open the active session's todo checklist in the main view. |
 | `/jobs` | Open the active session's background jobs (status, runtime, command, and output file) in the main view. See [Background jobs](tools-and-bundles.md#background-jobs). |
-| `/status` | Show daemon URL/PID/DB/uptime, WebUI URL, Project, agent, model, effort, permission mode, and known session cost in USD (including subagents). |
+| `/status` | Show daemon URL/PID/DB/uptime, runtime generation and server instance (including draining/update status), WebUI URL, Project, agent, model, effort, permission mode, and known session cost in USD (including subagents). |
 | `/copy` / `/paste` | Copy the last assistant reply to the clipboard / paste text or image from the clipboard. |
 | `/editor` | Edit the current composer draft in `$VISUAL` or `$EDITOR`. |
 | `/vim [on\|off]` | Toggle Vim modal editing in the composer. |
@@ -117,7 +117,8 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/set preset <name>` / `/set <part> on\|off` | Switch layout preset or toggle `startup`, `statusline`, `todos`, `subagents`, or `sidebar` for this session. |
 | `/sidebar [on\|off]` / `/projects-sidebar [on\|off]` | Show or hide the right session sidebar or left Projects sidebar. |
 | `/layout ...` | Control tiled panes in `workspace` preset (`split`, `focus`, `close`, `reset`, `show`). |
-| `/reload` (`/reload-<target>`) | Hot-reload all resources, or target `-config`, `-keybindings`, `-theme`, `-bundles`, `-extensions`, `-mcp`, `-commands`, `-skills`, `-context`, `-layout`, or `-tui`. |
+| `/reload [--force] [target]` (`/reload-<target>`) | Hot-reload all resources and rebind the open session to the latest bundle/config/server generation (`--force` cancels an active turn first; re-execs the TUI and upgrades the launcher supervisor in-place when TUI or WebUI assets changed on disk). Or target `-config`, `-keybindings`, `-theme`, `-bundles`, `-extensions`, `-mcp`, `-commands`, `-skills`, `-context`, `-layout`, `-server` (`--binary` triggers a zero-interruption binary handoff), or `-tui`. |
+| `/update [check\|apply\|rollback] [--version <v>] [--bundles=profile\|compat\|all\|none] [--force]` | Check for a newer verified Hya release (`/update` or `/update check`), showing zero-downtime hot-reload eligibility and coordinated bundle updates; install it with live progress (`/update apply`, supporting `--version`, `--bundles`, `--no-bundles`, and `--force`); or restore the `previous` release (`/update rollback`). |
 | `/refresh` | Re-sync sessions, transcript, models, skills, and commands from the daemon. |
 | `/reconnect` | Reconnect to (or restart) the local daemon after `hya server stop`. |
 | `/connect-remote [<link>]` / `/disconnect-remote` | Switch this UI to a remote `hya://` relay link, or return to the local daemon. |

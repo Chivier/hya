@@ -1567,7 +1567,8 @@ async fn project_mutations_and_provider_updates_emit_catalog_updated() {
     );
     assert_eq!(
         serde_json::to_value(pb::CatalogUpdated {
-            project_id: "p".into()
+            project_id: "p".into(),
+            ..Default::default()
         })
         .unwrap(),
         json!({"projectId": "p"})

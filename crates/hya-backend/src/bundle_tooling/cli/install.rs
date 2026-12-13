@@ -579,12 +579,8 @@ async fn prove_activation_here(
         .then_some(item.id.as_str())
     });
     if missing.is_none() {
-        let idle = body.session_idle_secs.map_or_else(
-            || "the configured idle period".into(),
-            |s| format!("{s}s idle"),
-        );
         println!(
-            "activation: published in the backend (pid {}). Stateless bundles take effect in new sessions now and in existing sessions after /reload or {idle}",
+            "activation: published in the backend (pid {}). New sessions use the updated generation immediately; existing sessions stay pinned until interrupted and restarted or /reload",
             found.pid
         );
         return Ok(());

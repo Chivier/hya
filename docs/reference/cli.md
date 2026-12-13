@@ -11,7 +11,7 @@
 | **Interactive UI** | `hya`, `hya -c` (`--continue`), `hya -r [<ID>]` (`--resume`), `hya --web-port <PORT>`, `hya attach [<URL>\|<LINK>\|-]` |
 | **Editor integration** | `hya acp [--temp] [--login <PROVIDER> [--api-key-stdin]]` |
 | **Headless & autopilot** | `hya exec <PROMPT\|->`, `hya -p <PROMPT>` (`--print`), `hya goal <GOAL>`, `hya loop --target <TARGET>`, `hya workflow ...` |
-| **Background daemon** | `hya server run\|start\|status\|list\|stop\|restart\|logs` |
+| **Background daemon** | `hya server run\|start\|status\|list\|stop\|restart\|reload\|upgrade\|logs` |
 | **Remote relay** | `hya relay proxy\|bridge\|doctor\|connect\|disconnect\|status\|link\|rotate` |
 | **Config & profiles** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show\|create`, `hya migrate` |
 | **Trust & permissions** | `hya trust set\|show\|list`, `hya permissions show\|list\|add\|revoke` |
@@ -67,7 +67,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
 | `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
-| `config validate\|paths`, `permissions *`, `server stop\|status\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
+| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 ### Built-in bundle selection (`--bundles`)
@@ -206,6 +206,8 @@ Operates on `--db`, which defaults to the active profile's database, so `hya --p
 | `hya server list [--json]` | List the running default-database daemon of `default` and every `profiles/*.toml` under the active config directory (`--config` / `HYA_CONFIG` / default): profile, PID, URL, version, and database. Reads each profile's discovery file and health-checks the server it names; starts nothing. Daemons on a custom `--db` or profiles only under another `--config` are outside this set. |
 | `hya server stop [--force] [--timeout <SECS>]` | Drain active turns and stop the daemon (default timeout `45`s; `--force` sends `SIGKILL` after timeout). |
 | `hya server restart [--force] [--timeout <SECS>] [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Stop and start a fresh daemon, preserving `--allow-host` and relay settings and restoring interrupted sessions. |
+| `hya server reload [--json]` | Hot-reload `config.toml`, providers, MCP declarations, and bundles in-process (Tier 1) without restarting the daemon or interrupting active sessions. |
+| `hya server upgrade [--exe <PATH>] [--json]` | Spawn the updated `hya` binary and hand off listening sockets and SQLite write ownership online (Tier 2) so active sessions and their subagents finish uninterrupted on the old process while new sessions run natively on the new binary. |
 | `hya server logs [-n, --lines <N>] [-f, --follow]` | Print or follow `<db>.server.log` (default last `100` lines). |
 
 **`RELAY_FLAGS` on `server run|start|restart`:** `--relay <URL>`, `--relay-transport <auto|grpc|ws>`, `--relay-ca <PEM>`, `--relay-ephemeral`, `--relay-heartbeat <SECONDS>`.
@@ -341,9 +343,9 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). Inactive bundles and their reasons appear in the bundle check without failing it. |
 | `hya abi info [--json]` | Report host `hya_version`, `target`, `abi_semver`, `abi_major` (`3`), and Native ABI v3 interface IDs, revisions, and lifecycle status. |
 | `hya completions <bash\|zsh\|fish\|powershell>` | Print shell completions generated dynamically from core and enabled bundle commands. |
-| `hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Verify and install a host release update, pre-staging compatible native bundle replacements and restarting running daemons atomically while preserving each daemon's launch profile/config precedence. Without `--db`, restarts the running default-database daemon of every profile under the active config directory; pass `--db <PATH>` to target a custom database. |
+| `hya update [--check] [--json] [--version <VERSION>] [--prefix <DIR>] [--bundles <profile\|compat\|all\|none>] [--no-bundles] [--rollback] [--force] [--drain-timeout <SECS>] [--json-progress] [--allow-restart-in-session] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Check (`--check [--json]`), verify, and install a host release into an immutable `<prefix>/lib/hya/releases/<ver>-<digest>/` directory, reuse shared runtimes (`runtimes/`), pre-stage compatible bundle upgrades (`--bundles=profile` default, `compat`, `all`, or `none`/`--no-bundles`), and perform staged canary Tier 2 `server upgrade` handoffs across running daemons before atomically flipping `current` and `previous` symlinks. `--rollback` reverts `current` to `previous` with a reverse Tier 2 handoff. `--drain-timeout <SECS>` bounds waiting for active sessions when a schema or codec migration requires draining. `--json-progress` streams structured NDJSON progress lines (used by `/update`). Active sessions keep their old release via kernel `.lease` locks until `/reload` or turn completion; unreferenced releases are garbage-collected after draining daemons exit. Without `--db`, upgrades the running default-database daemon of every profile under the active config directory; pass `--db <PATH>` to target a custom database. |
 
-Official updates require a `cosign sign-blob` message signature on `SHA256SUMS`. A bare update refuses versions older than the running Hya version. Use `--version <VERSION>` to select an older signed release. See [Update Hya](../getting-started/installation.md#update-hya).
+Official updates require a `cosign sign-blob` message signature on `SHA256SUMS` (and `release-manifest.json` when present). A bare update refuses versions older than the running Hya version. Use `--version <VERSION>` to select an older signed release, or `--rollback` to restore the `previous` release. When invoked inside an active session (`HYA_TOOL_OWNER`), upgrades that cannot use online Tier 2 handoff refuse to self-terminate the session unless `--allow-restart-in-session` is passed. See [Update Hya](../getting-started/installation.md#update-hya).
 
 ---
 

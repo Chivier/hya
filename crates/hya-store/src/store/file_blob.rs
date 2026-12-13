@@ -58,6 +58,16 @@ impl SessionStore {
         hash: &str,
         content: &[u8],
     ) -> Result<(), StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            let _ = transport
+                .append_events(
+                    vec![(session, hash.to_string(), content.to_vec())],
+                    Vec::new(),
+                    false,
+                )
+                .await?;
+            return Ok(());
+        }
         if let Some(queue) = &self.write_queue {
             queue.check_payload_bytes(content.len().saturating_add(hash.len()))?;
             return queue
@@ -106,11 +116,16 @@ impl SessionStore {
 
     /// Append across sessions, including any content-addressed blobs in the batch.
     /// Like ordinary appends, a storage stall can acknowledge the batch before commit.
-    pub(crate) async fn append_batch_with_blobs(
+    pub async fn append_batch_with_blobs(
         &self,
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            let envelopes = transport.append_events(blobs, events, false).await?;
+            self.publish_delegated_envelopes(&envelopes).await;
+            return Ok(envelopes);
+        }
         if let Some(queue) = &self.write_queue {
             queue.check_payload_bytes(
                 blobs

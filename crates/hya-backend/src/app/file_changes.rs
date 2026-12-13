@@ -49,7 +49,10 @@ impl FileIdentity {
 }
 
 pub(crate) struct FileChanges {
+    #[cfg(test)]
+    pub(crate) path_updates: AtomicU64,
     generation: Arc<AtomicU64>,
+    notify: Arc<tokio::sync::Notify>,
     unreliable: Arc<AtomicBool>,
     polling: AtomicBool,
     targets: Arc<RwLock<Targets>>,
@@ -64,13 +67,15 @@ struct WatchState {
 
 impl FileChanges {
     pub fn new() -> Self {
-        let (generation, unreliable, targets) = (
+        let (generation, notify, unreliable, targets) = (
             Arc::new(AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(RwLock::new(Targets::new())),
         );
-        let (g, u, t) = (
+        let (g, n, u, t) = (
             Arc::clone(&generation),
+            Arc::clone(&notify),
             Arc::clone(&unreliable),
             Arc::clone(&targets),
         );
@@ -81,6 +86,7 @@ impl FileChanges {
                         let Ok(ev) = res else {
                             u.store(true, Ordering::Release);
                             g.fetch_add(1, Ordering::Release);
+                            n.notify_waiters();
                             return;
                         };
                         let hit = ev.need_rescan()
@@ -107,6 +113,7 @@ impl FileChanges {
                                     }));
                         if hit {
                             g.fetch_add(1, Ordering::Release);
+                            n.notify_waiters();
                         }
                     },
                     Config::default().with_follow_symlinks(false),
@@ -116,7 +123,10 @@ impl FileChanges {
             .flatten();
         let polling = AtomicBool::new(native.is_none());
         Self {
+            #[cfg(test)]
+            path_updates: AtomicU64::new(0),
             generation,
+            notify,
             unreliable,
             polling,
             targets,
@@ -138,9 +148,15 @@ impl FileChanges {
     }
     pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+    pub(crate) fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
     }
 
     pub(crate) fn set_paths(&self, paths: impl IntoIterator<Item = (PathBuf, WatchPath)>) {
+        #[cfg(test)]
+        self.path_updates.fetch_add(1, Ordering::Relaxed);
         let Ok(cwd) = std::env::current_dir() else {
             self.unreliable.store(true, Ordering::Release);
             return;
@@ -222,7 +238,12 @@ impl FileChanges {
             poller.watch(targets);
             return;
         }
-        st.polling = FingerprintPoller::new(Arc::clone(&self.generation), targets).ok();
+        st.polling = FingerprintPoller::new(
+            Arc::clone(&self.generation),
+            Arc::clone(&self.notify),
+            targets,
+        )
+        .ok();
         self.unreliable
             .store(st.polling.is_none(), Ordering::Release);
     }
@@ -373,19 +394,25 @@ fn fingerprint(paths: &Targets) -> BTreeMap<PathBuf, Stamp> {
 
 struct FingerprintPoller {
     generation: Arc<AtomicU64>,
+    notify: Arc<tokio::sync::Notify>,
     work: Arc<Mutex<(Targets, BTreeMap<PathBuf, Stamp>)>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FingerprintPoller {
-    fn new(generation: Arc<AtomicU64>, paths: Targets) -> std::io::Result<Self> {
+    fn new(
+        generation: Arc<AtomicU64>,
+        notify: Arc<tokio::sync::Notify>,
+        paths: Targets,
+    ) -> std::io::Result<Self> {
         let work = Arc::new(Mutex::new((paths.clone(), fingerprint(&paths))));
         let stop = Arc::new(AtomicBool::new(false));
-        let (w, s, g) = (
+        let (w, s, g, n) = (
             Arc::clone(&work),
             Arc::clone(&stop),
             Arc::clone(&generation),
+            Arc::clone(&notify),
         );
         let thread = std::thread::Builder::new()
             .name("hya-file-watch".into())
@@ -400,11 +427,13 @@ impl FingerprintPoller {
                     if fresh != job.1 {
                         job.1 = fresh;
                         g.fetch_add(1, Ordering::Release);
+                        n.notify_waiters();
                     }
                 }
             })?;
         Ok(Self {
             generation,
+            notify,
             work,
             stop,
             thread: Some(thread),
@@ -416,6 +445,7 @@ impl FingerprintPoller {
             let next = fingerprint(&paths);
             if fingerprint(&job.0) != job.1 {
                 self.generation.fetch_add(1, Ordering::Release);
+                self.notify.notify_waiters();
             }
             *job = (paths, next);
         }
@@ -429,5 +459,50 @@ impl Drop for FingerprintPoller {
             t.thread().unpark();
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subscribe_notify_wakes_on_invalidate_and_watched_file_write() {
+        let changes = FileChanges::new();
+        let notify = changes.subscribe_notify();
+
+        let waiter = tokio::spawn({
+            let notify = Arc::clone(&notify);
+            async move {
+                notify.notified().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        changes.invalidate();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("bundles.db");
+        std::fs::write(&target, b"v1").unwrap();
+        changes.set_paths([(target.clone(), WatchPath::File)]);
+        let before = changes.generation();
+
+        let file_waiter = tokio::spawn({
+            let notify = Arc::clone(&notify);
+            async move {
+                notify.notified().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        std::fs::write(&target, b"v2").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), file_waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(changes.generation(), before);
     }
 }

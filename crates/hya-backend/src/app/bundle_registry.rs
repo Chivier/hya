@@ -37,6 +37,16 @@ const PROFILE_ENABLED_TABLE: &str = "CREATE TABLE IF NOT EXISTS bundle_profile_e
     bundle_id TEXT NOT NULL,
     PRIMARY KEY (profile, bundle_id)
 ) WITHOUT ROWID";
+const REGISTRY_IDENTITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS bundle_registry_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    registry_id TEXT NOT NULL,
+    commit_id TEXT NOT NULL DEFAULT ''
+)";
+const REGISTRY_COMMIT_HISTORY_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS bundle_registry_commit_history (
+    generation INTEGER PRIMARY KEY,
+    commit_id TEXT NOT NULL
+)";
 const MIGRATION_STATE: &str = "SELECT (SELECT user_version FROM pragma_user_version), \
      EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_disabled'), \
      EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_enabled')";
@@ -254,6 +264,75 @@ pub(crate) struct NativeAbiRollback {
     generation: u64,
     previous: Vec<(BundleRegistryRecord, Bundle)>,
     _archive_lock: Option<File>,
+}
+
+/// Serializable snapshot of one previously installed bundle registry row for CAS rollback.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedRegistryRecord {
+    pub(crate) bundle_id: String,
+    pub(crate) version: String,
+    pub(crate) publisher: String,
+    pub(crate) source_digest_hex: String,
+    pub(crate) trust_tier: String,
+    pub(crate) archive_sha256_hex: Option<String>,
+    pub(crate) sigstore_bundle_json: Option<String>,
+    pub(crate) signed_archive_b64: Option<String>,
+    pub(crate) prepared_digest: String,
+    pub(crate) prepared_bytes_b64: String,
+    pub(crate) installed_at: i64,
+}
+
+/// Serializable CAS rollback snapshot emitted by `update-preflight --commit`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UpdateRegistryRollback {
+    pub(crate) committed_generation: u64,
+    pub(crate) previous: Vec<SavedRegistryRecord>,
+    #[serde(default)]
+    pub(crate) inserted_ids: Vec<String>,
+    /// Persistent unique identity of the `registry.sqlite3` database that created this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) registry_id: Option<String>,
+    /// Per-commit unique token recorded transactionally when this snapshot's state was committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commit_id: Option<String>,
+    /// Commit token observed immediately before this transaction rotated `commit_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_commit_id: Option<String>,
+    /// Relative `current` symlink target (`releases/<id>`) that owns this rollback snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_release_target: Option<String>,
+    /// Relative `previous` symlink target (`releases/<id>`) that this snapshot restores to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_release_target: Option<String>,
+}
+
+/// Outcome of applying an [`UpdateRegistryRollback`] with strict CAS generation & identity checks.
+#[derive(Clone, Debug)]
+pub(crate) enum RollbackApplyOutcome {
+    /// Snapshot matched the live registry identity, commit token, and generation and was restored,
+    /// yielding its inverse.
+    Restored(UpdateRegistryRollback),
+    /// Snapshot belongs to a different `registry.sqlite3` database; no changes were applied.
+    RegistryIdentityMismatch { expected: String, actual: String },
+    /// Registry had the same `registry_id` but a divergent commit history (e.g. a copied data
+    /// directory that independently mutated or predated this commit); no changes were applied.
+    CommitIdentityMismatch {
+        expected: String,
+        actual: String,
+        expected_generation: u64,
+        actual_generation: u64,
+        history_commit: Option<String>,
+    },
+    /// Registry generation advanced past `expected` due to an independent edit on the same
+    /// registry; no changes were applied.
+    GenerationMismatch { expected: u64, actual: u64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RegistryIdentitySnapshot {
+    pub(crate) generation: u64,
+    pub(crate) identity: Option<(String, String)>,
+    pub(crate) history_commit: Option<String>,
 }
 
 struct ValidatedInstallItem {
@@ -491,6 +570,10 @@ impl BundleInstallProvenance {
 
     pub(crate) fn trust_tier(&self) -> TrustTier {
         self.trust_tier
+    }
+
+    pub(crate) fn sigstore_bundle_json(&self) -> &str {
+        &self.sigstore_bundle_json
     }
 }
 
@@ -1628,6 +1711,438 @@ impl BundleRegistry {
         })
     }
 
+    /// Commits planned bundle replacements (ABI v3 native replacements and optional official
+    /// profile/bundle co-upgrades) in a single short `BEGIN IMMEDIATE` transaction with CAS on
+    /// `exp_gen`. Returns a serializable rollback snapshot for `update-preflight --rollback`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn commit_update_replacements(
+        &self,
+        exp_gen: u64,
+        resv: &[&str],
+        reps: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
+        allow_non_native: bool,
+        defer_archive_gc: bool,
+    ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
+        match self
+            .commit_update_replacements_with_hook(
+                exp_gen,
+                resv,
+                reps,
+                allow_non_native,
+                defer_archive_gc,
+                |_| Ok::<(), std::convert::Infallible>(()),
+                || {},
+            )
+            .await?
+        {
+            Ok(rb) => Ok(rb),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Variant of [`Self::commit_update_replacements`] that runs `before_commit` with the
+    /// complete [`UpdateRegistryRollback`] snapshot while the `BEGIN IMMEDIATE` SQLite
+    /// transaction is still open. If `before_commit` returns `Err(e)`, the transaction is rolled
+    /// back without advancing generation and `Ok(Err(e))` is returned. If `tx.commit()` fails
+    /// after `before_commit` succeeded, `on_commit_failed` is invoked before returning the error.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_update_replacements_with_hook<E>(
+        &self,
+        exp_gen: u64,
+        resv: &[&str],
+        reps: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
+        allow_non_native: bool,
+        defer_archive_gc: bool,
+        before_commit: impl FnOnce(&UpdateRegistryRollback) -> Result<(), E>,
+        on_commit_failed: impl FnOnce(),
+    ) -> Result<Result<UpdateRegistryRollback, E>, BundleRegistryError> {
+        use base64::Engine as _;
+
+        let _archive_lock = self.lock_archives(false).await?;
+        let mut tx = begin_immediate(&self.pool).await?;
+        let snap = Self::snapshot_from_transaction(&mut tx).await?;
+        if snap.generation != exp_gen {
+            return refuse(
+                tx,
+                data_err("installed bundles changed during update; retry hya update"),
+            )
+            .await;
+        }
+        let mut cat: BTreeMap<_, _> = snap
+            .bundles
+            .iter()
+            .map(|l| (l.record.bundle_id.clone(), l.prepared.bundles()[0].clone()))
+            .collect();
+        let mut recs: BTreeMap<_, _> = snap
+            .bundles
+            .into_iter()
+            .map(|l| (l.record.bundle_id.clone(), l.record))
+            .collect();
+        let (mut staged, mut previous, mut inserted_ids) = (Vec::new(), Vec::new(), Vec::new());
+        for (cand, prov) in reps {
+            validate_provenance(&cand, prov.as_ref())?;
+            let inc = decode_candidate(resv, &cand)?;
+            let id = inc.identity();
+            if let Some(old) = cat.get(&id.id).cloned() {
+                let kind_ok = if allow_non_native {
+                    true
+                } else {
+                    inc.runtime().is_some_and(|rt| {
+                        matches!(
+                            rt.kind,
+                            PreparedRuntimeKind::Native | PreparedRuntimeKind::Js
+                        )
+                    }) && is_native(&old)
+                };
+                let publisher_ok = old.identity().publisher == id.publisher
+                    && !is_downgrade(&id.version, &old.identity().version);
+                let rec = recs.remove(&id.id).filter(|r| {
+                    r.trust_tier != TrustTier::Official
+                        || prov
+                            .as_ref()
+                            .is_some_and(|p| p.trust_tier() == TrustTier::Official)
+                });
+                let Some(rec) = rec.filter(|_| kind_ok && publisher_ok) else {
+                    return refuse(
+                        tx,
+                        data_err(format!("invalid bundle update replacement for {}", id.id)),
+                    )
+                    .await;
+                };
+                previous.push(SavedRegistryRecord {
+                    bundle_id: rec.bundle_id,
+                    version: rec.version,
+                    publisher: rec.publisher,
+                    source_digest_hex: hex::encode(rec.source_digest),
+                    trust_tier: trust_tier_label(rec.trust_tier).to_owned(),
+                    archive_sha256_hex: rec.archive_sha256.map(hex::encode),
+                    sigstore_bundle_json: rec.sigstore_bundle_json,
+                    signed_archive_b64: rec
+                        .signed_archive
+                        .as_ref()
+                        .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                    prepared_digest: rec.prepared_digest,
+                    prepared_bytes_b64: base64::engine::general_purpose::STANDARD
+                        .encode(&rec.prepared_bytes),
+                    installed_at: rec.installed_at,
+                });
+            } else if allow_non_native {
+                inserted_ids.push(id.id.clone());
+            } else {
+                return refuse(
+                    tx,
+                    data_err(format!("invalid native ABI replacement for {}", id.id)),
+                )
+                .await;
+            }
+            cat.insert(id.id.clone(), inc.clone());
+            staged.push((inc, cand, prov));
+        }
+        validate_install_catalog(cat.values(), None, &[], None)?;
+        for (inc, cand, prov) in staged {
+            let _ = extract_native_library(&self.native_cache_dir, &inc);
+            let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier) = match prov {
+                Some(p) => {
+                    let sha = p.archive_sha256;
+                    let sig = p.sigstore_bundle_json.clone();
+                    let tier = p.trust_tier;
+                    let inline = match p.into_archive_for_storage(self.archive_cache_dir()) {
+                        Ok(inline) => inline,
+                        Err(e) => return refuse(tx, data_err(e)).await,
+                    };
+                    (Some(sha), Some(sig), inline, tier)
+                }
+                None => (None, None, None, TrustTier::Local),
+            };
+            let id = inc.identity();
+            let record = BundleRegistryRecord {
+                bundle_id: id.id.clone(),
+                version: id.version.clone(),
+                publisher: id.publisher.clone(),
+                source_digest: cand.source_digest,
+                prepared_digest: cand.prepared_digest,
+                prepared_bytes: cand.prepared_bytes,
+                installed_at: cand.installed_at,
+                trust_tier,
+                archive_sha256,
+                sigstore_bundle_json,
+                signed_archive,
+            };
+            write_registry_record(&mut tx, record, &inc).await?;
+        }
+        let previous_commit_id = read_registry_identity_in(&mut tx)
+            .await?
+            .map(|(_, c)| c)
+            .filter(|c| !c.is_empty());
+        let (committed_generation, registry_id, commit_id) =
+            advance_generation_with_identity(&mut tx, snap.generation).await?;
+        let rollback = UpdateRegistryRollback {
+            committed_generation,
+            previous,
+            inserted_ids,
+            registry_id: Some(registry_id),
+            commit_id: Some(commit_id),
+            previous_commit_id,
+            active_release_target: None,
+            previous_release_target: None,
+        };
+        if let Err(err) = before_commit(&rollback) {
+            let _ = tx.rollback().await;
+            return Ok(Err(err));
+        }
+        if let Err(err) = tx.commit().await {
+            on_commit_failed();
+            return Err(err.into());
+        }
+        checkpoint_wal_truncate(&self.pool).await;
+        drop(_archive_lock);
+        if !defer_archive_gc {
+            self.reclaim_after_commit().await;
+        }
+        Ok(Ok(rollback))
+    }
+
+    /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction
+    /// and returns the inverse snapshot needed to compensate if a subsequent step fails.
+    pub(crate) async fn rollback_update_plan(
+        &self,
+        rollback: &UpdateRegistryRollback,
+    ) -> Result<UpdateRegistryRollback, BundleRegistryError> {
+        match self.rollback_update_plan_checked(rollback).await? {
+            RollbackApplyOutcome::Restored(inv) => Ok(inv),
+            RollbackApplyOutcome::RegistryIdentityMismatch { expected, actual } => {
+                Err(data_err(format!(
+                    "rollback snapshot belongs to bundle registry {expected}, not active registry {actual}"
+                )))
+            }
+            RollbackApplyOutcome::CommitIdentityMismatch {
+                expected,
+                actual,
+                expected_generation,
+                actual_generation,
+                history_commit,
+            } => {
+                if actual_generation > expected_generation {
+                    Err(data_err(format!(
+                        "rollback snapshot commit {expected} (gen {expected_generation}) is not an ancestor of active registry commit {actual} (gen {actual_generation}); history at gen {expected_generation}: {}",
+                        history_commit.as_deref().unwrap_or("none")
+                    )))
+                } else {
+                    Err(data_err(format!(
+                        "rollback snapshot commit {expected} (gen {expected_generation}) does not match active registry commit {actual} (gen {actual_generation})"
+                    )))
+                }
+            }
+            RollbackApplyOutcome::GenerationMismatch { .. } => Err(data_err(
+                "installed bundles changed after update commit; refusing to overwrite concurrent changes",
+            )),
+        }
+    }
+
+    /// Restores a serializable [`UpdateRegistryRollback`] snapshot using a short CAS transaction,
+    /// explicitly distinguishing a CAS generation mismatch from decode/SQLite/I/O errors.
+    pub(crate) async fn rollback_update_plan_checked(
+        &self,
+        rollback: &UpdateRegistryRollback,
+    ) -> Result<RollbackApplyOutcome, BundleRegistryError> {
+        use base64::Engine as _;
+
+        let mut decoded = Vec::with_capacity(rollback.previous.len());
+        for saved in &rollback.previous {
+            let source_vec = hex::decode(&saved.source_digest_hex)
+                .map_err(|e| data_err(format!("invalid source_digest in rollback: {e}")))?;
+            let source_digest: [u8; 32] = source_vec
+                .try_into()
+                .map_err(|_| data_err("invalid source_digest length in rollback"))?;
+            let archive_sha256 = match &saved.archive_sha256_hex {
+                Some(h) => {
+                    let v = hex::decode(h).map_err(|e| {
+                        data_err(format!("invalid archive_sha256 in rollback: {e}"))
+                    })?;
+                    Some(
+                        v.try_into()
+                            .map_err(|_| data_err("invalid archive_sha256 length in rollback"))?,
+                    )
+                }
+                None => None,
+            };
+            let signed_archive = match &saved.signed_archive_b64 {
+                Some(b64) => Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| {
+                            data_err(format!("invalid signed_archive in rollback: {e}"))
+                        })?,
+                ),
+                None => None,
+            };
+            let prepared_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&saved.prepared_bytes_b64)
+                .map_err(|e| data_err(format!("invalid prepared_bytes in rollback: {e}")))?;
+            let trust_tier = match saved.trust_tier.as_str() {
+                "official" => TrustTier::Official,
+                "verified" => TrustTier::Verified,
+                _ => TrustTier::Local,
+            };
+            let prepared = PreparedCatalog::decode(&prepared_bytes, &saved.prepared_digest)
+                .map_err(|e| {
+                    data_err(format!("decode rollback bundle {}: {e}", saved.bundle_id))
+                })?;
+            let [bundle] = prepared.bundles() else {
+                return Err(data_err(format!(
+                    "rollback bundle {} did not contain one bundle",
+                    saved.bundle_id
+                )));
+            };
+            let bundle = bundle.clone();
+            let rec = BundleRegistryRecord {
+                bundle_id: saved.bundle_id.clone(),
+                version: saved.version.clone(),
+                publisher: saved.publisher.clone(),
+                source_digest,
+                trust_tier,
+                archive_sha256,
+                sigstore_bundle_json: saved.sigstore_bundle_json.clone(),
+                signed_archive,
+                prepared_digest: saved.prepared_digest.clone(),
+                prepared_bytes,
+                installed_at: saved.installed_at,
+            };
+            decoded.push((rec, bundle));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tx = loop {
+            match begin_immediate(&self.pool).await {
+                Err(BundleRegistryError::BundleRegistryBusy) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                res => break res?,
+            }
+        };
+        let actual_identity = read_registry_identity_in(&mut tx).await?;
+        if let Some(expected_id) = rollback.registry_id.as_deref() {
+            let actual_id = actual_identity
+                .as_ref()
+                .map(|(id, _)| id.as_str())
+                .unwrap_or("uninitialized");
+            if actual_id != expected_id {
+                let _ = tx.rollback().await;
+                return Ok(RollbackApplyOutcome::RegistryIdentityMismatch {
+                    expected: expected_id.to_owned(),
+                    actual: actual_id.to_owned(),
+                });
+            }
+        }
+        let actual_generation = Self::generation_in(&mut tx).await?;
+        if let Some(expected_commit) = rollback.commit_id.as_deref() {
+            let actual_commit = actual_identity
+                .as_ref()
+                .map(|(_, c)| c.as_str())
+                .unwrap_or("");
+            if actual_generation > rollback.committed_generation {
+                let hist_commit =
+                    commit_id_at_generation_conn(&mut tx, rollback.committed_generation).await?;
+                let _ = tx.rollback().await;
+                if hist_commit.as_deref() == Some(expected_commit) {
+                    return Ok(RollbackApplyOutcome::GenerationMismatch {
+                        expected: rollback.committed_generation,
+                        actual: actual_generation,
+                    });
+                }
+                return Ok(RollbackApplyOutcome::CommitIdentityMismatch {
+                    expected: expected_commit.to_owned(),
+                    actual: if actual_commit.is_empty() {
+                        "uninitialized".to_owned()
+                    } else {
+                        actual_commit.to_owned()
+                    },
+                    expected_generation: rollback.committed_generation,
+                    actual_generation,
+                    history_commit: hist_commit.filter(|c| !c.is_empty()),
+                });
+            }
+            if actual_generation < rollback.committed_generation || actual_commit != expected_commit
+            {
+                let _ = tx.rollback().await;
+                return Ok(RollbackApplyOutcome::CommitIdentityMismatch {
+                    expected: expected_commit.to_owned(),
+                    actual: if actual_commit.is_empty() {
+                        "uninitialized".to_owned()
+                    } else {
+                        actual_commit.to_owned()
+                    },
+                    expected_generation: rollback.committed_generation,
+                    actual_generation,
+                    history_commit: None,
+                });
+            }
+        } else if actual_generation != rollback.committed_generation {
+            let _ = tx.rollback().await;
+            return Ok(RollbackApplyOutcome::GenerationMismatch {
+                expected: rollback.committed_generation,
+                actual: actual_generation,
+            });
+        }
+        let cur_snap = Self::snapshot_from_transaction(&mut tx).await?;
+        let mut cur_recs: BTreeMap<_, _> = cur_snap
+            .bundles
+            .into_iter()
+            .map(|l| (l.record.bundle_id.clone(), l.record))
+            .collect();
+        let save_record = |rec: BundleRegistryRecord| SavedRegistryRecord {
+            bundle_id: rec.bundle_id,
+            version: rec.version,
+            publisher: rec.publisher,
+            source_digest_hex: hex::encode(rec.source_digest),
+            trust_tier: trust_tier_label(rec.trust_tier).to_owned(),
+            archive_sha256_hex: rec.archive_sha256.map(hex::encode),
+            sigstore_bundle_json: rec.sigstore_bundle_json,
+            signed_archive_b64: rec
+                .signed_archive
+                .as_ref()
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+            prepared_digest: rec.prepared_digest,
+            prepared_bytes_b64: base64::engine::general_purpose::STANDARD
+                .encode(&rec.prepared_bytes),
+            installed_at: rec.installed_at,
+        };
+        let mut inverse_previous = Vec::new();
+        let mut inverse_inserted_ids = Vec::new();
+        for id in &rollback.inserted_ids {
+            if let Some(rec) = cur_recs.remove(id) {
+                inverse_previous.push(save_record(rec));
+            }
+            let _ = delete_bundle_rows(&mut tx, id).await?;
+        }
+        for (rec, bundle) in decoded {
+            if let Some(existing) = cur_recs.remove(&rec.bundle_id) {
+                inverse_previous.push(save_record(existing));
+            } else {
+                inverse_inserted_ids.push(rec.bundle_id.clone());
+            }
+            write_registry_record(&mut tx, rec, &bundle).await?;
+        }
+        let previous_commit_id = actual_identity
+            .as_ref()
+            .map(|(_, c)| c.clone())
+            .filter(|c| !c.is_empty());
+        let (committed_generation, actual_registry_id, commit_id) =
+            advance_generation_with_identity(&mut tx, rollback.committed_generation).await?;
+        tx.commit().await?;
+        checkpoint_wal_truncate(&self.pool).await;
+        Ok(RollbackApplyOutcome::Restored(UpdateRegistryRollback {
+            committed_generation,
+            previous: inverse_previous,
+            inserted_ids: inverse_inserted_ids,
+            registry_id: Some(actual_registry_id),
+            commit_id: Some(commit_id),
+            previous_commit_id,
+            active_release_target: None,
+            previous_release_target: None,
+        }))
+    }
+
     pub async fn plan_install(
         &self,
         resv: &[&str],
@@ -1717,6 +2232,30 @@ impl BundleRegistry {
     }
 
     pub(crate) async fn reclaim_unreferenced_archives(&self) -> Result<(), BundleRegistryError> {
+        let active_prefix = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .ok()
+            .and_then(|exe| crate::install_layout::resolve_install_prefix(&exe).ok());
+        self.reclaim_unreferenced_archives_for_prefix(active_prefix.as_deref())
+            .await
+    }
+
+    /// Reclaims unreferenced `<sha256>.hyabundle` cache files unless another release under
+    /// `prefix` currently holds an active `.lease` (so draining `$G_old` daemons never lose
+    /// signed archive verification files).
+    pub(crate) async fn reclaim_unreferenced_archives_for_prefix(
+        &self,
+        prefix: Option<&Path>,
+    ) -> Result<(), BundleRegistryError> {
+        if let Some(p) = prefix
+            && crate::install_layout::has_other_active_release_leases(p)
+        {
+            tracing::debug!(
+                prefix = %p.display(),
+                "deferring unreferenced bundle archive GC while another release lease is active"
+            );
+            return Ok(());
+        }
         let Some(dir) = self.archive_cache_dir().map(Path::to_path_buf) else {
             return Ok(());
         };
@@ -1959,6 +2498,27 @@ impl BundleRegistry {
             generation,
             bundles,
             unreadable,
+        })
+    }
+
+    /// Atomically reads `(generation, identity, optional history_commit at history_generation)` in
+    /// a single read-only SQLite transaction without performing any schema or data writes.
+    pub(crate) async fn identity_snapshot(
+        &self,
+        history_generation: Option<u64>,
+    ) -> Result<RegistryIdentitySnapshot, BundleRegistryError> {
+        let mut tx = self.pool.begin().await?;
+        let generation = Self::generation_in(&mut tx).await?;
+        let identity = read_registry_identity_in(&mut tx).await?;
+        let history_commit = match history_generation {
+            Some(hist_gen) => commit_id_at_generation_conn(&mut tx, hist_gen).await?,
+            None => None,
+        };
+        tx.commit().await?;
+        Ok(RegistryIdentitySnapshot {
+            generation,
+            identity,
+            history_commit,
         })
     }
 
@@ -3087,15 +3647,127 @@ fn cached_listing(
     PreparedCatalog::from_verified_manifest_bundle(bundle, prepared_digest, TrustTier::Local).ok()
 }
 
-async fn advance_generation(
+async fn read_registry_identity_conn(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Option<(String, String)>, BundleRegistryError> {
+    let has_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_registry_identity')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_table {
+        return Ok(None);
+    }
+    let has_commit_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('bundle_registry_identity') WHERE name = 'commit_id')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_commit_col {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT registry_id, commit_id FROM bundle_registry_identity WHERE singleton = 1",
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(Into::into)
+    } else {
+        let id = sqlx::query_scalar::<_, String>(
+            "SELECT registry_id FROM bundle_registry_identity WHERE singleton = 1",
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(id.map(|reg_id| (reg_id, String::new())))
+    }
+}
+
+async fn commit_id_at_generation_conn(
+    conn: &mut sqlx::SqliteConnection,
+    generation: u64,
+) -> Result<Option<String>, BundleRegistryError> {
+    let Ok(gen_i64) = i64::try_from(generation) else {
+        return Ok(None);
+    };
+    let has_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_registry_commit_history')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_table {
+        return Ok(None);
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT commit_id FROM bundle_registry_commit_history WHERE generation = ?",
+    )
+    .bind(gen_i64)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(Into::into)
+}
+
+async fn read_registry_identity_in(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Option<(String, String)>, BundleRegistryError> {
+    read_registry_identity_conn(tx).await
+}
+
+async fn rotate_commit_identity_in(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<(String, String), BundleRegistryError> {
+    sqlx::query(REGISTRY_IDENTITY_TABLE)
+        .execute(&mut **tx)
+        .await?;
+    let has_commit_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('bundle_registry_identity') WHERE name = 'commit_id')",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !has_commit_col {
+        sqlx::query(
+            "ALTER TABLE bundle_registry_identity ADD COLUMN commit_id TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    let commit_id = uuid::Uuid::now_v7().to_string();
+    if let Some(existing) = sqlx::query_scalar::<_, String>(
+        "SELECT registry_id FROM bundle_registry_identity WHERE singleton = 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        sqlx::query("UPDATE bundle_registry_identity SET commit_id = ? WHERE singleton = 1")
+            .bind(&commit_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok((existing, commit_id))
+    } else {
+        let registry_id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO bundle_registry_identity (singleton, registry_id, commit_id) VALUES (1, ?, ?)",
+        )
+        .bind(&registry_id)
+        .bind(&commit_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok((registry_id, commit_id))
+    }
+}
+
+async fn advance_generation_with_identity(
     tx: &mut Transaction<'_, Sqlite>,
     current: u64,
-) -> Result<u64, BundleRegistryError> {
+) -> Result<(u64, String, String), BundleRegistryError> {
     let next = current
         .checked_add(1)
         .ok_or_else(|| data_err("bundle registry generation overflow"))?;
+    let stored_current = i64::try_from(current)
+        .map_err(|_| data_err("bundle registry generation exceeds SQLite range"))?;
     let stored = i64::try_from(next)
         .map_err(|_| data_err("bundle registry generation exceeds SQLite range"))?;
+    let prior_commit_id = read_registry_identity_in(tx)
+        .await?
+        .map(|(_, c)| c)
+        .filter(|c| !c.is_empty());
     if sqlx::query("UPDATE bundle_registry_generation SET generation = ? WHERE singleton = 1")
         .bind(stored)
         .execute(&mut **tx)
@@ -3105,6 +3777,34 @@ async fn advance_generation(
     {
         return Err(data_err("bundle registry generation row is missing"));
     }
+    let (registry_id, commit_id) = rotate_commit_identity_in(tx).await?;
+    sqlx::query(REGISTRY_COMMIT_HISTORY_TABLE)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(prev_c) = prior_commit_id {
+        sqlx::query(
+            "INSERT OR IGNORE INTO bundle_registry_commit_history (generation, commit_id) VALUES (?, ?)",
+        )
+        .bind(stored_current)
+        .bind(&prev_c)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT OR REPLACE INTO bundle_registry_commit_history (generation, commit_id) VALUES (?, ?)",
+    )
+    .bind(stored)
+    .bind(&commit_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok((next, registry_id, commit_id))
+}
+
+async fn advance_generation(
+    tx: &mut Transaction<'_, Sqlite>,
+    current: u64,
+) -> Result<u64, BundleRegistryError> {
+    let (next, _, _) = advance_generation_with_identity(tx, current).await?;
     Ok(next)
 }
 
@@ -4916,6 +5616,178 @@ mod tests {
                 .await?,
             BundleInstallOutcome::Unchanged { generation: 2 },
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reclaim_unreferenced_archives_defers_while_other_release_lease_active()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let archive_dir = reg.archive_cache_dir().unwrap().to_path_buf();
+        std::fs::create_dir_all(&archive_dir)?;
+        let orphan = archive_dir.join(format!("{}.hyabundle", "a".repeat(64)));
+        std::fs::write(&orphan, b"orphan-archive")?;
+
+        let prefix_tmp = tempfile::tempdir()?;
+        let prefix = prefix_tmp.path().canonicalize()?;
+        let rel_old = crate::install_layout::releases_dir(&prefix).join("0.63.0-old");
+        let rel_cur = crate::install_layout::releases_dir(&prefix).join("0.64.0-cur");
+        for rel in [&rel_old, &rel_cur] {
+            std::fs::create_dir_all(rel.join("bin"))?;
+            std::fs::write(rel.join("bin/hya"), "#!/bin/sh\n")?;
+            std::fs::File::create(rel.join(crate::install_layout::LEASE_FILE))?;
+            std::fs::write(rel.join(crate::install_layout::COMPLETE_MARKER), "ok\n")?;
+        }
+        crate::install_layout::atomic_symlink_swap(
+            &crate::install_layout::current_link(&prefix),
+            Path::new("releases/0.64.0-cur"),
+        )?;
+
+        // While rel_old holds a lease, unreferenced archive reclamation must defer.
+        let leases = crate::install_layout::acquire_release_leases(&rel_old);
+        assert!(!leases.is_empty());
+        reg.reclaim_unreferenced_archives_for_prefix(Some(&prefix))
+            .await?;
+        assert!(orphan.is_file(), "orphan archive deleted while lease held");
+
+        // Once the lease drops, reclamation removes the orphan archive.
+        drop(leases);
+        reg.reclaim_unreferenced_archives_for_prefix(Some(&prefix))
+            .await?;
+        assert!(
+            !orphan.exists(),
+            "orphan archive not reclaimed after lease drop"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_and_rollback_update_plan_uses_short_cas_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let v1 = agent_candidate("test/agent", "1.0.0", "agent", "agent", None, [1; 32]);
+        let v2 = agent_candidate("test/agent", "2.0.0", "agent", "agent", None, [2; 32]);
+        let v3 = agent_candidate("test/agent", "3.0.0", "agent", "agent", None, [3; 32]);
+        reg.install_with_provenance(&[], NamespaceInstallPolicy::DenyConflicts, v1, None)
+            .await?;
+
+        let snap1 = reg.snapshot().await?;
+        assert_eq!(snap1.bundles[0].version, "1.0.0");
+
+        // Stale generation CAS mismatch is rejected.
+        assert!(
+            reg.commit_update_replacements(
+                snap1.generation + 99,
+                &[],
+                vec![(v2.clone(), None)],
+                true,
+                true,
+            )
+            .await
+            .is_err()
+        );
+
+        // Matching generation commits cleanly and emits rollback snapshot.
+        let rb = reg
+            .commit_update_replacements(snap1.generation, &[], vec![(v2, None)], true, true)
+            .await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "2.0.0");
+        assert_eq!(rb.previous.len(), 1);
+        assert_eq!(rb.previous[0].version, "1.0.0");
+
+        // Rollback restores 1.0.0 cleanly.
+        let _ = reg.rollback_update_plan(&rb).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
+
+        // Rollback refuses to overwrite concurrent changes (CAS check) and returns inverse snapshot.
+        let snap_after = reg.snapshot().await?;
+        let rb2 = reg
+            .commit_update_replacements(snap_after.generation, &[], vec![(v3, None)], true, true)
+            .await?;
+        assert!(reg.rollback_update_plan(&rb).await.is_err());
+        let inv = reg.rollback_update_plan(&rb2).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
+        // Applying the inverse snapshot compensates back to 3.0.0 and produces a fresh rollback.
+        let fresh_rb = reg.rollback_update_plan(&inv).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "3.0.0");
+        let _ = reg.rollback_update_plan(&fresh_rb).await?;
+        assert_eq!(reg.snapshot().await?.bundles[0].version, "1.0.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identity_snapshot_never_tears_generation_and_commit_id_under_concurrent_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir
+            .path()
+            .join("registry.sqlite3")
+            .to_string_lossy()
+            .into_owned();
+        let writer_reg = std::sync::Arc::new(BundleRegistry::connect(&db_path).await?);
+        let reader_reg = BundleRegistry::connect(&db_path).await?;
+        let v1 = agent_candidate("test/agent", "1.0.0", "agent", "agent", None, [1; 32]);
+        let v2 = agent_candidate("test/agent", "2.0.0", "agent", "agent", None, [2; 32]);
+        writer_reg
+            .install_with_provenance(
+                &[],
+                NamespaceInstallPolicy::OverwriteConflicts,
+                v1.clone(),
+                None,
+            )
+            .await?;
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = done.clone();
+        let writer_handle = tokio::spawn({
+            let reg = writer_reg.clone();
+            async move {
+                for i in 0..30u32 {
+                    let cand = if i % 2 == 0 { v2.clone() } else { v1.clone() };
+                    reg.install_with_provenance(
+                        &[],
+                        NamespaceInstallPolicy::OverwriteConflicts,
+                        cand,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+                writer_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+
+        let mut observed = Vec::new();
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let snap = reader_reg.identity_snapshot(Some(1)).await?;
+            let (_, commit_id) = snap.identity.expect("initialized identity");
+            observed.push((snap.generation, commit_id, snap.history_commit));
+            tokio::task::yield_now().await;
+        }
+        writer_handle.await?;
+        assert!(!observed.is_empty());
+
+        let mut history = std::collections::BTreeMap::new();
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT generation, commit_id FROM bundle_registry_commit_history")
+                .fetch_all(&reader_reg.pool)
+                .await?;
+        for (row_gen, cid) in rows {
+            history.insert(u64::try_from(row_gen).unwrap(), cid);
+        }
+        let gen1_commit = history.get(&1).cloned();
+        for (obs_gen, commit_id, hist_gen1) in observed {
+            assert_eq!(
+                history.get(&obs_gen).map(String::as_str),
+                Some(commit_id.as_str()),
+                "identity_snapshot tore generation {obs_gen} from commit_id {commit_id}"
+            );
+            assert_eq!(hist_gen1, gen1_commit);
+        }
         Ok(())
     }
 }

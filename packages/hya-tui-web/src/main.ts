@@ -43,7 +43,7 @@ const devPage: HTMLBundle | undefined = usePrebuiltWeb ? undefined : (createRequ
 
 export const maxUploadsPerConnection = 32
 export const maxFrameBytes = Math.ceil((maxUploadBytes * 4) / 3) + 64 * 1024
-export const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--shift-enter-lf] -- <command> [args...]\n"
+export const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--static-dir DIR] [--shift-enter-lf] -- <command> [args...]\n"
 export const sanitizeUploadName = (name: string): string => {
   const s = (name.split(/[\\/]/).at(-1) ?? "").normalize("NFC").replace(/[^\p{L}\p{N} ._+@-]/gu, "_").replace(/^[.\s]+/, "").trim()
   return (s.length > 120 ? s.slice(-120) : s) || "upload"
@@ -93,7 +93,7 @@ export type HostOptions = {
   wsBackpressureBytes?: number
   maxFlushSliceBytes?: number
 }
-export type Host = { url: string; stop(): Promise<void> }
+export type Host = { url: string; reloadStaticAssets(): boolean; stop(): Promise<void> }
 export interface OutputSocket {
   readonly readyState: number
   getBufferedAmount(): number
@@ -271,7 +271,19 @@ export class PtyOutputQueue {
 export function startHost(options: HostOptions): Host {
   const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
-  const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
+  const staticSourceDir = options.staticDir ?? (usePrebuiltWeb ? defaultDistWeb : undefined)
+  let staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
+  const reloadStaticAssets = (): boolean => {
+    if (!staticSourceDir) return false
+    try {
+      const next = loadStaticWeb(staticSourceDir)
+      if (!next.size) return false
+      staticAssets = next
+      return true
+    } catch {
+      return false
+    }
+  }
   const { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes } =
     outputLimits(options.maxPendingOutputBytes, options.maxFlushSliceBytes, options.wsBackpressureBytes)
   const stopGraceMs = options.stopGraceMs ?? 3000
@@ -354,6 +366,7 @@ export function startHost(options: HostOptions): Host {
 
   return {
     url: server.url.toString(),
+    reloadStaticAssets,
     async stop() {
       for (const ws of conns) close(ws)
       const running = [...procs], exited = Promise.all(running.map((p) => p.exited))
@@ -371,7 +384,7 @@ export function startHost(options: HostOptions): Host {
 
 export function parseArgs(argv: string[]): HostOptions | null {
   const split = argv.indexOf("--"), flags = split === -1 ? argv : argv.slice(0, split), command = split === -1 ? [] : argv.slice(split + 1)
-  let hostname = "127.0.0.1", port = 7681, cwd = process.cwd(), shiftEnterLf = false
+  let hostname = "127.0.0.1", port = 7681, cwd = process.cwd(), shiftEnterLf = false, staticDir: string | undefined
   for (let i = 0; i < flags.length; i++) {
     const f = flags[i], v = flags[i + 1]
     if (f === "--help" || f === "-h") return null
@@ -379,11 +392,12 @@ export function parseArgs(argv: string[]): HostOptions | null {
     if (f === "--host" && v) hostname = v
     else if (f === "--port" && v && /^\d+$/.test(v)) port = Number(v)
     else if (f === "--cwd" && v) cwd = resolve(v)
+    else if (f === "--static-dir" && v) staticDir = resolve(v)
     else throw new Error(`Unknown or incomplete option: ${f}`)
     i++
   }
   if (!command.length) throw new Error("Missing command after --")
-  return { hostname, port, cwd, shiftEnterLf, command }
+  return { hostname, port, cwd, shiftEnterLf, ...(staticDir ? { staticDir } : {}), command }
 }
 
 if (import.meta.main) {
@@ -393,7 +407,10 @@ if (import.meta.main) {
     else {
       const host = startHost(opts)
       let stopping = false; const stop = () => { if (!stopping) { stopping = true; void host.stop().finally(() => process.exit(0)) } }
-      for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, stop)
+      for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, stop)
+      process.on("SIGHUP", () => {
+        if (host.reloadStaticAssets()) process.stdout.write("hya-tui-web reloaded static assets\n")
+      })
       process.stdout.write(`hya-tui-web listening on ${host.url}\n`)
     }
   } catch (e) { process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n${usage}`); process.exit(2) }

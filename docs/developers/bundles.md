@@ -227,7 +227,7 @@ Hya resolves bundles in order from highest to lowest priority:
 1. **Project `.hya/bundles/<dir>/`** — Loaded only when the repository's checkout trust is `all` in `permissions.toml` (see [Projects, Permissions & Trust](../guide/projects-and-permissions.md)). Always confined to `tool_plane: internal_public`, and shadows user-installed bundles with the same ID or namespace.
 2. **User registry (`~/.local/share/hya/bundles/`)** — Installed from registries or local `.hyabundle` archives (`hya bundle enable` / `disable` / `upgrade` / `remove`).
 
-Run `hya bundle refresh` (or `/reload-bundles` in the TUI) to hot-reload edited project bundles and TOML configs without restarting the daemon. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & Code Mode](../advanced/profiles-and-bundles.md)).
+Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runtime generation into the running daemon automatically (and editing project bundles or TOML configs on disk can be picked up immediately via `hya bundle refresh`, `hya server reload`, or `/reload` in the TUI). Active sessions and subagents they spawn stay pinned to their old generation — including native ABI v3 `cdylib` instances, `ProjectionReducer`s, tools, commands, skills, and TUI extensions — while newly created sessions, interrupted-and-restarted sessions, and explicitly `/reload`ed sessions pick up the new generation cleanly. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & Code Mode](../advanced/profiles-and-bundles.md)).
 
 ## Publishing to a Static Registry v2 Catalog
 

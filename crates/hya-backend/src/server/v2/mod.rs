@@ -139,6 +139,10 @@ pub(crate) fn router() -> Router<ServerState> {
     routes! {
         "/v2/health" => get(core::health);
         "/v2/location" => get(core::location);
+        "/v2/server:reload" => post(core::reload_server);
+        "/v2/system/update/check" => get(core::check_update);
+        "/v2/system/update:apply" => post(core::apply_update);
+        "/v2/system/update:rollback" => post(core::rollback_update);
         "/v2/config" => get(core::get_config).patch(core::update_config);
         "/v2/bootstrap" => get(core::bootstrap);
         "/v2/tui-hydrate" => post(core::hydrate_tui);
@@ -158,6 +162,7 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/sessions/{id}" => get(core::get_session).patch(core::update_session).delete(core::delete_session);
         "/v2/sessions/{id}/fork" => post(core::fork_session);
         "/v2/sessions/{id}/compact" => post(core::compact_session);
+        "/v2/sessions/{id}/reload" => post(core::reload_session);
         "/v2/sessions/{id}/refresh-context" => post(core::refresh_session_context);
         "/v2/sessions/{id}/revert" => post(core::revert_session);
         "/v2/sessions/{id}/turns" => post(core::create_turn).layer(DefaultBodyLimit::max(crate::server::MAX_TURN_REQUEST_BYTES));
@@ -351,6 +356,12 @@ impl ApiError {
     }
     pub(crate) fn invalid_argument(m: impl Into<String>) -> Self {
         Self::new(Code::InvalidArgument, m)
+    }
+    pub(crate) fn failed_precondition(m: impl Into<String>) -> Self {
+        Self::new(Code::FailedPrecondition, m)
+    }
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
     pub(crate) fn session_not_found(s: &str) -> Self {
         Self::new(Code::SessionNotFound, format!("session not found: {s}"))

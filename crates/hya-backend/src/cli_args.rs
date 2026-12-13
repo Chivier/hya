@@ -23,18 +23,27 @@ impl FlagCaps {
     pub(crate) const PURE: u8 = 8;
     pub(crate) const DB: u8 = 16;
     pub(crate) const TRUST: u8 = 32;
+    pub(crate) const BARE: u8 = 64;
     pub(crate) const NONE: Self = Self(0);
-    pub(crate) const DB_ONLY: Self = Self(16);
-    pub(crate) const BUNDLES_ONLY: Self = Self(12);
-    pub(crate) const BUNDLES_AND_DB: Self = Self(28);
-    pub(crate) const FULL_RUNTIME: Self = Self(31);
-    pub(crate) const HEADLESS_RUNTIME: Self = Self(63);
-    pub(crate) const DRIVER_RUNTIME: Self = Self(47);
-    pub(crate) const ACP: Self = Self(29);
-    pub(crate) const ATTACH: Self = Self(1);
-    pub(crate) const CONFIG_SHOW: Self = Self(23);
+    pub(crate) const DB_ONLY: Self = Self(Self::DB);
+    pub(crate) const UPDATE: Self = Self(Self::DB | Self::BUNDLES);
+    pub(crate) const BUNDLES_ONLY: Self = Self(Self::BUNDLES | Self::BARE | Self::PURE);
+    pub(crate) const BUNDLES_AND_DB: Self =
+        Self(Self::BUNDLES | Self::BARE | Self::PURE | Self::DB);
+    pub(crate) const FULL_RUNTIME: Self =
+        Self(Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::PURE | Self::DB);
+    pub(crate) const HEADLESS_RUNTIME: Self = Self(
+        Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::PURE | Self::DB | Self::TRUST,
+    );
+    pub(crate) const DRIVER_RUNTIME: Self =
+        Self(Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::PURE | Self::TRUST);
+    pub(crate) const ACP: Self =
+        Self(Self::MODEL | Self::BUNDLES | Self::BARE | Self::PURE | Self::DB);
+    pub(crate) const ATTACH: Self = Self(Self::MODEL);
+    pub(crate) const CONFIG_SHOW: Self =
+        Self(Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::DB);
     pub(crate) fn with_trust(self, on: bool) -> Self {
-        Self(self.0 | if on { 32 } else { 0 })
+        Self(self.0 | if on { Self::TRUST } else { 0 })
     }
 }
 
@@ -61,7 +70,10 @@ macro_rules! cli_enums {
 
 macro_rules! caps_table {
     ($cmd:expr; $($pat:pat => $lbl:literal : $cap:ident),* $(,)?) => {
-        match $cmd { $($pat => Some(($lbl, FlagCaps::$cap)),)* Command::UpdatePreflight { .. } => None }
+        match $cmd {
+            $($pat => Some(($lbl, FlagCaps::$cap)),)*
+            Command::UpdatePreflight(_) | Command::DetachedRestart(_) => None,
+        }
     };
 }
 
@@ -143,11 +155,44 @@ cli_structs! {
         #[arg(long, value_name = "KEY", conflicts_with = "api_key_stdin")] api_key: Option<String>,
         #[arg(long = "api-key-stdin", conflicts_with = "api_key")] api_key_stdin: bool, #[arg(short = 'y', long)] yes: bool,
     }
-    ReleaseInstallArgs [Args, Debug, Default] {
-        #[arg(long, value_name = "VERSION")] version: Option<String>, #[arg(long)] force: bool,
-        #[arg(long, value_name = "DIR")] prefix: Option<PathBuf>, #[arg(long, value_name = "NAME_OR_URL")] registry: Option<String>,
-        #[arg(long)] from_source: bool, #[arg(long, requires = "from_source")] auto_toolchain: bool,
+    ReleaseInstallArgs [Args, Clone, Debug, Default] {
+        #[arg(long, value_name = "VERSION")] version: Option<String>,
+        #[arg(long)] force: bool,
+        #[arg(long, value_name = "DIR")] prefix: Option<PathBuf>,
+        #[arg(long, value_name = "NAME_OR_URL")] registry: Option<String>,
+        #[arg(long)] from_source: bool,
+        #[arg(long, requires = "from_source")] auto_toolchain: bool,
         #[arg(short = 'y', long, requires = "from_source")] yes: bool,
+        #[arg(long, help = "Roll back to the previous installed release with zero-downtime handoff")] rollback: bool,
+        #[arg(long, help = "Check for an available release and online-handoff eligibility without installing")] check: bool,
+        #[arg(long, help = "Emit machine-readable JSON output (with --check)")] json: bool,
+        #[arg(long = "json-progress", help = "Emit NDJSON structured progress events on stdout")] json_progress: bool,
+        #[arg(long = "no-bundles", help = "Alias for --bundles=none (skip bundle upgrades; block on ABI-incompatible native bundles)")] no_bundles: bool,
+        #[arg(long = "drain-timeout", default_value_t = 30, value_name = "SECONDS", help = "Seconds to wait for active sessions to drain when a release requires drain-then-cutover")] drain_timeout: u64,
+        #[arg(long = "allow-restart-in-session", help = "Allow spawning a detached cold-restart helper if a fallback restart is required while running inside an active hya session")] allow_restart_in_session: bool,
+    }
+    UpdatePreflightArgs [Args, Clone, Debug, Default] {
+        #[arg(value_name = "SOCKET")] socket: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")] plan: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")] commit: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")] rollback: Option<PathBuf>,
+        #[arg(long = "rollback-out", value_name = "FILE")] rollback_out: Option<PathBuf>,
+        #[arg(long = "staging-dir", value_name = "DIR")] staging_dir: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")] manifest: Option<PathBuf>,
+        #[arg(long = "defer-archive-gc")] defer_archive_gc: bool,
+        #[arg(long = "no-bundles")] no_bundles: bool,
+        #[arg(long, value_name = "NAME_OR_URL")] registry: Option<String>,
+        #[arg(long)] from_source: bool,
+        #[arg(long, requires = "from_source")] auto_toolchain: bool,
+        #[arg(short = 'y', long)] yes: bool,
+    }
+    DetachedRestartArgs [Args, Clone, Debug] {
+        #[arg(long, value_name = "PATH")] exe: PathBuf,
+        #[arg(long = "target-db", value_name = "DB")] target_db: String,
+        #[arg(long = "config-file", value_name = "PATH")] config_file: Option<PathBuf>,
+        #[arg(long = "profile-name", value_name = "NAME")] profile_name: Option<String>,
+        #[arg(long = "profile-via-env")] profile_via_env: bool,
+        #[arg(long = "delay-ms", default_value_t = 500)] delay_ms: u64,
     }
     MigrateArgs [Args, Clone, Debug, Default, PartialEq, Eq] {
         #[arg(long, value_enum, value_name = "SOURCE", value_delimiter = ',')] from: Vec<MigrateSource>,
@@ -161,10 +206,12 @@ cli_structs! {
 
 cli_enums! {
     ServerCommand [Subcommand, Clone, Debug, PartialEq, Eq] {
-        Run { #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")] bind: String, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[arg(long)] ephemeral: bool, #[command(flatten)] relay: RelayFlags },
+        Run { #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")] bind: String, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[arg(long)] ephemeral: bool, #[arg(long = "upgrade-from", hide = true, value_name = "SOCK")] upgrade_from: Option<PathBuf>, #[command(flatten)] relay: RelayFlags },
         Start { #[arg(long)] json: bool, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
         Stop { #[arg(long)] force: bool, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64 },
         Restart { #[arg(long)] json: bool, #[arg(long)] force: bool, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
+        Reload { #[arg(long)] json: bool, #[arg(long)] binary: bool, #[arg(long, value_name = "DIR")] directory: Option<PathBuf> },
+        Upgrade { #[arg(long)] json: bool, #[arg(long, value_name = "PATH")] exe: Option<PathBuf>, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
         Status(JsonFlag),
         List(JsonFlag),
         Logs { #[arg(short = 'f', long)] follow: bool, #[arg(short = 'n', long, default_value_t = 100, value_name = "N")] lines: usize },
@@ -204,8 +251,11 @@ cli_enums! {
         Agent { #[command(subcommand)] command: AgentCommand }, Bundle { #[command(subcommand)] command: BundleCommand },
         Abi { #[command(subcommand)] command: AbiCommand },
         Migrate(MigrateArgs),
-        Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag), Update(ReleaseInstallArgs),
-        #[command(hide = true)] UpdatePreflight { socket: PathBuf, #[command(flatten)] args: ReleaseInstallArgs },
+        Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag),
+        #[command(after_help = "Bundle co-upgrade policy: pass --bundles <profile|compat|all|none> (default: profile) or --no-bundles.")]
+        Update(ReleaseInstallArgs),
+        #[command(hide = true)] UpdatePreflight(UpdatePreflightArgs),
+        #[command(name = "__detached-restart", hide = true)] DetachedRestart(DetachedRestartArgs),
         Completions { #[arg(value_enum)] shell: CompletionShell },
     }
     AttachTarget [Clone, Debug, PartialEq, Eq] { Http(String), Relay { source: crate::relay::LinkSource, ca: Option<PathBuf>, transport: Option<crate::relay_net::link::Transport> } }
@@ -241,7 +291,8 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Config { command: C::Schema { .. } } => "hya config": NONE, Command::Config { command: C::Show { .. } } => "hya config": CONFIG_SHOW, Command::Config { .. } => "hya config": DB_ONLY,
         Command::Attach(_) => "hya attach": ATTACH, Command::Exec(_) => "hya exec": HEADLESS_RUNTIME, Command::Acp(_) => "hya acp": ACP,
         Command::Server { action: S::Run { .. } } => "hya server run": FULL_RUNTIME, Command::Server { action: S::Start { .. } } => "hya server start": FULL_RUNTIME,
-        Command::Server { action: S::Restart { .. } } => "hya server restart": FULL_RUNTIME, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
+        Command::Server { action: S::Restart { .. } } => "hya server restart": FULL_RUNTIME, Command::Server { action: S::Upgrade { .. } } => "hya server upgrade": FULL_RUNTIME,
+        Command::Server { action: S::Reload { .. } } => "hya server reload": DB_ONLY, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
         Command::Server { action: S::Status(_) } => "hya server status": DB_ONLY, Command::Server { action: S::Logs { .. } } => "hya server logs": DB_ONLY,
         Command::Server { action: S::List(_) } => "hya server list": NONE,
         Command::Relay { command: R::Proxy(_) } => "hya relay proxy": NONE, Command::Relay { command: R::Bridge(_) } => "hya relay bridge": NONE,
@@ -259,7 +310,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Bundle { command: B::Registry(_) } => "hya bundle registry": NONE, Command::Bundle { command: B::Mirror { .. } } => "hya bundle mirror": NONE,
         Command::Bundle { command: B::Info { .. } } => "hya bundle info": NONE, Command::Bundle { command: B::Schema { .. } } => "hya bundle schema": NONE,
         Command::Bundle { command: B::Pack { .. } } => "hya bundle pack": NONE, Command::Bundle { command: B::Verify { .. } } => "hya bundle verify": NONE,
-        Command::Doctor(_) => "hya doctor": BUNDLES_AND_DB, Command::Update(_) => "hya update": DB_ONLY,
+        Command::Doctor(_) => "hya doctor": BUNDLES_AND_DB, Command::Update(_) => "hya update": UPDATE,
         Command::Migrate(_) => "hya migrate": NONE,
         Command::Completions { .. } => "hya completions": BUNDLES_ONLY,
     }
@@ -270,7 +321,7 @@ pub(crate) fn validate_flag_caps(cli: &Cli, label: &str, caps: FlagCaps) -> anyh
         (FlagCaps::MODEL, cli.model.is_some(), "--model"),
         (FlagCaps::MODEL, cli.effort.is_some(), "--effort"),
         (FlagCaps::YOLO, cli.yolo, "--yolo"),
-        (FlagCaps::BUNDLES, cli.bare, "--bare"),
+        (FlagCaps::BARE, cli.bare, "--bare"),
         (FlagCaps::BUNDLES, cli.bundles.is_some(), "--bundles"),
         (FlagCaps::PURE, cli.pure, "--pure"),
         (FlagCaps::DB, cli.db.is_some(), "--db"),
@@ -405,6 +456,53 @@ pub(crate) fn merge_model_effort(
     Ok(Some(format!("{m}#{e}")))
 }
 
+/// Bundle co-upgrade policy for `hya update --bundles <profile|compat|all|none>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UpdateBundlesMode {
+    /// Upgrade ABI-incompatible native bundles plus official profile/first-party bundles.
+    #[default]
+    Profile,
+    /// Only replace ABI/host-incompatible native bundles.
+    Compat,
+    /// Upgrade all installed bundles alongside the core release.
+    All,
+    /// Do not upgrade any bundles; block if ABI-incompatible native bundles are installed.
+    None,
+}
+
+impl UpdateBundlesMode {
+    pub(crate) fn resolve(cli_bundles: Option<&str>, no_bundles: bool) -> anyhow::Result<Self> {
+        if no_bundles {
+            anyhow::ensure!(
+                cli_bundles.is_none(),
+                "--no-bundles cannot be combined with --bundles"
+            );
+            return Ok(Self::None);
+        }
+        let Some(raw) = cli_bundles else {
+            return Ok(Self::Profile);
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "profile" => Ok(Self::Profile),
+            "compat" => Ok(Self::Compat),
+            "all" => Ok(Self::All),
+            "none" => Ok(Self::None),
+            other => anyhow::bail!(
+                "invalid --bundles mode `{other}` for `hya update`; expected one of: profile, compat, all, none"
+            ),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Compat => "compat",
+            Self::All => "all",
+            Self::None => "none",
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -537,5 +635,65 @@ mod tests {
         };
         assert_eq!(provider, "anthropic");
         assert_eq!(account, "work");
+
+        // Verify Clap command tree has no conflicting long/short flags.
+        Cli::command().debug_assert();
+
+        // Update flags + bundles mode resolution.
+        let upd_cli = p(
+            "hya update --bundles=compat --json-progress --drain-timeout 45 --allow-restart-in-session",
+        );
+        assert!(validate_flag_caps(&upd_cli, "hya update", FlagCaps::UPDATE).is_ok());
+        assert_eq!(
+            UpdateBundlesMode::resolve(upd_cli.bundles.as_deref(), false).unwrap(),
+            UpdateBundlesMode::Compat
+        );
+        let Command::Update(upd) = upd_cli.command.unwrap() else {
+            panic!()
+        };
+        assert!(upd.json_progress);
+        assert_eq!(upd.drain_timeout, 45);
+        assert!(upd.allow_restart_in_session);
+        assert!(
+            validate_flag_caps(&p("hya update --bare"), "hya update", FlagCaps::UPDATE).is_err()
+        );
+
+        let rb_cli = p("hya update --rollback");
+        let Command::Update(rb) = rb_cli.command.unwrap() else {
+            panic!()
+        };
+        assert!(rb.rollback);
+
+        // UpdatePreflight legacy positional socket & new --plan/--commit/--rollback modes.
+        let Command::UpdatePreflight(pf_legacy) =
+            p("hya update-preflight /tmp/update.sock --from-source --yes")
+                .command
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(pf_legacy.socket, Some(PathBuf::from("/tmp/update.sock")));
+        assert!(pf_legacy.from_source && pf_legacy.yes);
+
+        let Command::UpdatePreflight(pf_plan) = p(
+            "hya update-preflight --plan /tmp/plan.json --staging-dir /tmp/stage --bundles=profile",
+        )
+        .command
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(pf_plan.plan, Some(PathBuf::from("/tmp/plan.json")));
+        assert_eq!(pf_plan.staging_dir, Some(PathBuf::from("/tmp/stage")));
+
+        let Command::DetachedRestart(dr) =
+            p("hya __detached-restart --exe /opt/hya/bin/hya --target-db /tmp/s.db --delay-ms 250")
+                .command
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(dr.exe, PathBuf::from("/opt/hya/bin/hya"));
+        assert_eq!(dr.target_db, "/tmp/s.db");
+        assert_eq!(dr.delay_ms, 250);
     }
 }

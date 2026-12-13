@@ -74,20 +74,29 @@ Hya runs inside **Windows Subsystem for Linux (WSL 2)** on Ubuntu or Debian, whi
 
 ## Update Hya
 
-Upgrade to the latest verified release—with automatic rollback if anything fails—by running:
+Upgrade to the latest verified release—with **zero daemon downtime**, immutable versioned release directories (`<prefix>/lib/hya/releases/<version>-<digest>/`), lease-gated cleanup, and instant rollback—by running:
 
 ```sh
 hya update
 ```
 
-Need to pin a specific release or reinstall cleanly? Pass `--version <VERSION>` or `--force`:
+You can also check, apply, or roll back releases directly from an open TUI session using `/update` (`/update check`, `/update apply`, `/update rollback`).
+
+Need to pin a specific release, control coordinated bundle upgrades, roll back to the previous release, or reinstall cleanly?
 
 ```sh
-hya update --version v1.0.0
-hya update --force
+hya update --version v1.0.0                 # Pin or intentionally downgrade to a signed release
+hya update --bundles=profile                # Default: upgrade ABI-incompatible native & official profile bundles
+hya update --bundles=compat                 # Only replace ABI-incompatible native bundles
+hya update --bundles=all                    # Combine host update + `hya bundle upgrade --all` in one transaction
+hya update --no-bundles                     # Core binary + TUI/WebUI only (aborts if native bundles are incompatible)
+hya update --rollback                       # Flip back to `previous` with reverse Tier 2 hot handoff
+hya update --force                          # Reinstall even if the target version matches the running release
 ```
 
-For official releases, `hya update` verifies `SHA256SUMS` before downloading an archive. It requires the keyless Sigstore `messageSignature` (`SHA256SUMS.sigstore.json`) that hya's release workflow produces with `cosign sign-blob`. It rejects DSSE provenance attestations and releases published without the signature. To install an unsigned release, use the one-line installer with `--version`.
+Each release lives in its own immutable directory under `<prefix>/lib/hya/releases/`, with `<prefix>/lib/hya/current` and `<prefix>/lib/hya/previous` symlinks and shared content-addressed runtimes under `<prefix>/lib/hya/runtimes/`. Running daemons and active sessions stay pinned to their old release directory (protected by OS `flock` leases) while new sessions launch immediately on the new release; once draining processes finish and exit, old unreferenced releases are garbage-collected automatically.
+
+For official releases, `hya update` verifies `SHA256SUMS` (and `release-manifest.json` when published) before downloading an archive. It requires the keyless Sigstore `messageSignature` (`SHA256SUMS.sigstore.json` / `release-manifest.json.sigstore.json`) that hya's release workflow produces with `cosign sign-blob`. It rejects DSSE provenance attestations and releases published without the signature. To install an unsigned release, use the one-line installer with `--version`.
 
 With no version specified, `hya update` compares the verified release tag with the running Hya version using semantic version precedence. It refuses older releases and selects only an archive for the verified tag. To downgrade intentionally to a signed release, pass `--version <VERSION>`. Mirrors set through `HYA_RELEASES_URL` or `HYA_REPO` use their own `SHA256SUMS` and are checksum-only.
 

@@ -78,9 +78,27 @@ const grpcStatus: Record<number, number> = { [grpc.status.INVALID_ARGUMENT]: 400
 const wireStatus: Record<string, number> = { invalid_argument: 400, bundle_api_bad_request: 400, permission_denied: 403, not_found: 404, session_not_found: 404, bundle_api_not_found: 404, bundle_api_method_not_allowed: 405, session_busy: 409, failed_precondition: 409, conflict: 409, overloaded: 429, internal: 500, bundle_api_failed: 502, unavailable: 503 }
 
 export class GrpcHyaClient extends HyaClient {
-  private readonly wire: GrpcWire; private direct = true
-  constructor(endpoint: string, directory: string, wire?: GrpcWire) { super(`grpc://${endpoint}`, directory); this.wire = wire ?? new NativeGrpcWire(endpoint) }
-  override setBaseUrl(baseUrl: string, token?: string) { this.direct = baseUrl.startsWith("grpc://"); super.setBaseUrl(baseUrl, token) }
+  private wire: GrpcWire; private endpoint: string; private readonly customWire: boolean; private readonly wireFactory: (endpoint: string) => GrpcWire; private direct = true
+  constructor(endpoint: string, directory: string, wire?: GrpcWire | ((endpoint: string) => GrpcWire)) {
+    super(`grpc://${endpoint}`, directory)
+    this.endpoint = endpoint
+    if (typeof wire === "function") { this.customWire = false; this.wireFactory = wire; this.wire = wire(endpoint) }
+    else if (wire) { this.customWire = true; this.wireFactory = () => wire; this.wire = wire }
+    else { this.customWire = false; this.wireFactory = (ep) => new NativeGrpcWire(ep); this.wire = this.wireFactory(endpoint) }
+  }
+  override setBaseUrl(baseUrl: string, token?: string, opts?: { forceReconnect?: boolean }) {
+    const nextDirect = baseUrl.startsWith("grpc://")
+    if (nextDirect) {
+      const nextEndpoint = baseUrl.slice("grpc://".length).replace(/\/+$/, "")
+      if (!this.customWire && (opts?.forceReconnect || nextEndpoint !== this.endpoint || !this.direct)) {
+        this.wire.close()
+        this.wire = this.wireFactory(nextEndpoint)
+        this.endpoint = nextEndpoint
+      }
+    }
+    this.direct = nextDirect
+    super.setBaseUrl(baseUrl, token, opts)
+  }
   override async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     if (!this.direct) return super.request(method, path, body, signal)
     const op = resolveGrpcOperation(method, path, body, this.directory); if (op.streaming) throw new Error("This endpoint streams events; open a session to view its live updates")

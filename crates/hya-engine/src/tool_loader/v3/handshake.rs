@@ -24,10 +24,38 @@ use super::rpc::{HostRpc, Reply, lock, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
 use crate::tool_loader::library;
 
+/// Refcounted handle to a `dlopen`'d native ABI v3 shared library.
+///
+/// Libraries are loaded with `RTLD_NODELETE` by default because Rust/C++
+/// `cdylib`s can register TLS destructors or background threads that make
+/// `dlclose` unsound. Keeping an `Arc<NativeLibraryHandle>` inside each
+/// `LoadedV3`'s `Lifecycle` guarantees that the library handle outlives every
+/// generation's `Anchor`, `finish()` call, and slab/handle reclamation.
+#[derive(Debug)]
+pub(super) struct NativeLibraryHandle {
+    handle: usize,
+    _digest: [u8; 32],
+    /// Optional staged temp path kept alive if a platform requires it.
+    _staged: Option<tempfile::TempPath>,
+}
+
+impl PartialEq for NativeLibraryHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+}
+impl Eq for NativeLibraryHandle {}
+
+impl NativeLibraryHandle {
+    pub(super) fn raw(&self) -> usize {
+        self.handle
+    }
+}
+
 type LibraryInitLocks = HashMap<[u8; 32], Arc<Mutex<()>>>;
 
 static LIBRARY_INIT_LOCKS: OnceLock<Mutex<LibraryInitLocks>> = OnceLock::new();
-static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
+static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], Arc<NativeLibraryHandle>>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 use hya_abi_v3_conformance::negotiate::ENCODINGS;
 
@@ -44,25 +72,27 @@ pub(super) fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32], V3Failure> {
     Ok(out)
 }
 
-pub(super) fn cached_handle(digest: [u8; 32]) -> Option<usize> {
+pub(super) fn cached_handle(digest: [u8; 32]) -> Option<Arc<NativeLibraryHandle>> {
     lock(LIBRARIES_V3.get_or_init(Mutex::default))
         .get(&digest)
-        .copied()
+        .cloned()
 }
 
 pub(super) fn load_from_handle(
-    handle: usize,
+    library_handle: Arc<NativeLibraryHandle>,
     bundle_id: &str,
     version: &str,
     providers: bool,
     rpc: HostRpc,
     meta: Option<&crate::bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
-    let sym = library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
+    let sym =
+        library::symbol(library_handle.raw(), b"hya_v3_entry\0").map_err(V3Failure::Library)?;
     // SAFETY: v3 libraries export hya_v3_entry with the EntryFn signature.
     let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(sym) };
-    load_entry(
+    load_entry_with_library(
         entry,
+        Some(library_handle),
         bundle_id,
         version,
         providers,
@@ -148,7 +178,7 @@ pub(super) fn load(
 }
 
 #[cfg(test)]
-fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> {
+fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<Arc<NativeLibraryHandle>, V3Failure> {
     pinned_library_with_hex(payload, digest, &hex::encode(digest))
 }
 
@@ -156,7 +186,7 @@ fn pinned_library_with_hex(
     payload: &[u8],
     digest: [u8; 32],
     hex: &str,
-) -> Result<usize, V3Failure> {
+) -> Result<Arc<NativeLibraryHandle>, V3Failure> {
     get_or_load_library(digest, || {
         let stage_error = |e| V3Failure::Library(format!("stage native library {hex}: {e}"));
         let fallback;
@@ -181,7 +211,7 @@ fn pinned_library_with_hex(
 fn get_or_load_library(
     digest: [u8; 32],
     cold_load: impl FnOnce() -> Result<usize, V3Failure>,
-) -> Result<usize, V3Failure> {
+) -> Result<Arc<NativeLibraryHandle>, V3Failure> {
     if let Some(handle) = cached_handle(digest) {
         return Ok(handle);
     }
@@ -191,8 +221,14 @@ fn get_or_load_library(
         let _guard = lock(&init);
         match cached_handle(digest) {
             Some(handle) => Ok(handle),
-            None => cold_load().inspect(|&handle| {
-                lock(LIBRARIES_V3.get_or_init(Mutex::default)).insert(digest, handle);
+            None => cold_load().map(|raw| {
+                let handle = Arc::new(NativeLibraryHandle {
+                    handle: raw,
+                    _digest: digest,
+                    _staged: None,
+                });
+                lock(LIBRARIES_V3.get_or_init(Mutex::default)).insert(digest, Arc::clone(&handle));
+                handle
             }),
         }
     };
@@ -238,8 +274,25 @@ fn dlopen(staged: &Path) -> Result<usize, V3Failure> {
     Ok(handle as usize)
 }
 
+#[allow(dead_code)]
 fn load_entry(
     entry: ffi::EntryFn,
+    bundle_id: &str,
+    version: &str,
+    providers: bool,
+    rpc: HostRpc,
+    timeout: Duration,
+    meta: Option<&crate::bundle::NativeV3Metadata>,
+) -> Result<LoadedV3, V3Failure> {
+    load_entry_with_library(
+        entry, None, bundle_id, version, providers, rpc, timeout, meta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_entry_with_library(
+    entry: ffi::EntryFn,
+    library_handle: Option<Arc<NativeLibraryHandle>>,
     bundle_id: &str,
     version: &str,
     providers: bool,
@@ -285,6 +338,7 @@ fn load_entry(
         gen_id,
         &neg.registrations,
         &neg.request,
+        library_handle,
     );
     inbound.attach_peer(lifecycle.reverse_peer(&neg.registrations));
     let controls = Arc::clone(&inbound.controls);

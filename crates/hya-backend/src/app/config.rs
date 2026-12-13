@@ -292,6 +292,9 @@ impl EngineSettings {
     pub fn set_builtin_bundles(&mut self, s: BuiltinBundleSelection) {
         self.file.bundles.builtin = s;
     }
+    pub(crate) fn mcp_servers(&self) -> BTreeMap<String, McpServerConfig> {
+        self.file.mcp.clone()
+    }
     pub(crate) fn categories(&self) -> anyhow::Result<CategoryRegistry> {
         resolve_categories(&self.file)
     }

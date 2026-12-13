@@ -78,7 +78,7 @@ pub struct InstalledBundleRefresh {
     preloaded: Mutex<Option<PreloadedRegistry>>,
     applied_generation: Mutex<u64>,
     config_file: PathBuf,
-    watched_configs: Mutex<Vec<(BundleConfigLocation, Option<[u8; 32]>)>>,
+    watched_configs: Mutex<WatchedConfigs>,
     initialized: AtomicBool,
     #[cfg(unix)]
     starting_services: AtomicBool,
@@ -86,7 +86,7 @@ pub struct InstalledBundleRefresh {
     defer_cached_services: AtomicBool,
     #[cfg(unix)]
     pending_deferred_services:
-        std::sync::Mutex<Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)>>,
+        std::sync::Mutex<Vec<(Weak<NativeGeneration>, tokio::sync::watch::Sender<bool>)>>,
     #[cfg(all(unix, test))]
     stop_services_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     sources: Arc<SourceCache>,
@@ -684,6 +684,46 @@ impl Composition {
     }
 }
 
+#[derive(Default)]
+struct WatchedConfigs {
+    locations: Vec<(BundleConfigLocation, Option<[u8; 32]>)>,
+    checked: Option<[u8; 32]>,
+}
+
+impl WatchedConfigs {
+    // Catalog reads also inspect failed slots. Avoid parsing the full settings file
+    // once per slot on every bind, but never cache a read error or a racing edit.
+    fn digest(&self, base: &std::path::Path) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for path in std::iter::once(base).chain(self.locations.iter().map(|(loc, _)| loc.file())) {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    hash.update([1]);
+                    hash.update(Sha256::digest(bytes));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+                Err(_) => return None,
+            }
+        }
+        Some(hash.finalize().into())
+    }
+    fn dirty(&mut self, base: &std::path::Path) -> bool {
+        if self.locations.is_empty() {
+            return false;
+        }
+        let digest = self.digest(base);
+        if digest.is_some() && digest == self.checked {
+            return false;
+        }
+        if self.locations.iter().any(|(l, d)| l.content_digest() != *d) {
+            return true;
+        }
+        self.checked = digest.filter(|_| self.digest(base) == digest);
+        false
+    }
+}
+
 impl InstalledBundleRefresh {
     #[must_use]
     pub fn new(registry_path: PathBuf) -> Self {
@@ -694,7 +734,7 @@ impl InstalledBundleRefresh {
             preloaded: Mutex::new(None),
             applied_generation: Mutex::new(0),
             config_file: crate::app::config::active_config_path(),
-            watched_configs: Mutex::new(Vec::new()),
+            watched_configs: Mutex::default(),
             initialized: AtomicBool::new(false),
             #[cfg(unix)]
             starting_services: AtomicBool::new(false),
@@ -755,6 +795,9 @@ impl InstalledBundleRefresh {
         &self,
     ) -> Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)> {
         std::mem::take(&mut *lock_unpoison(&self.pending_deferred_services))
+            .into_iter()
+            .filter_map(|(native, ready)| Some((native.upgrade()?, ready)))
+            .collect()
     }
     #[cfg(all(unix, test))]
     pub(crate) fn with_stop_services_gate(
@@ -876,10 +919,7 @@ impl InstalledBundleRefresh {
             (None, Some((_, r))) => Some(r.generation().await.map_err(CoreError::bundle)?),
             (None, None) => None,
         };
-        let cfg_dirty = inspect_configs
-            && watched_configs
-                .iter()
-                .any(|(l, d)| l.content_digest() != *d);
+        let cfg_dirty = inspect_configs && watched_configs.dirty(&self.config_file);
         if self.initialized.load(Ordering::Acquire)
             && reg_gen.unwrap_or(0) == *applied_gen
             && !cfg_dirty
@@ -1076,7 +1116,8 @@ impl InstalledBundleRefresh {
                             if n.loaded.get_if_loaded().is_none() {
                                 let (tx, rx) = tokio::sync::watch::channel(false);
                                 n.loaded.set_services_ready_rx(rx);
-                                deferred_services.push((n, tx));
+                                // Only the published source (or a pin) should own the generation.
+                                deferred_services.push((Arc::downgrade(&n), tx));
                             } else {
                                 eager.push(n);
                             }
@@ -1227,10 +1268,9 @@ impl InstalledBundleRefresh {
                         let changed = reducers.len() != old_r.len()
                             || reducers.iter().zip(old_r).any(|(a, b)| !Arc::ptr_eq(a, b));
                         if changed {
-                            engine
-                                .store()
-                                .set_stateful_reducers(reducers)
+                            let reg = crate::store::ReducerRegistry::new(reducers)
                                 .map_err(|e| pub_err(&e))?;
+                            engine.store().set_reducer_registry(&reg);
                         }
                         for g in retired_native.iter().filter_map(|n| n.governor.as_ref()) {
                             g.retire();
@@ -1270,7 +1310,10 @@ impl InstalledBundleRefresh {
         if !deferred_services.is_empty() {
             lock_unpoison(&self.pending_deferred_services).extend(deferred_services);
         }
-        *watched_configs = composition.watched;
+        *watched_configs = WatchedConfigs {
+            locations: composition.watched,
+            checked: None,
+        };
         {
             let mut base = lock_unpoison(&self.base);
             *base = Arc::new(BaseCatalogs {
@@ -1287,7 +1330,9 @@ impl InstalledBundleRefresh {
         {
             drop((_owner_transfer, applied_gen, reg_guard, watched_configs));
             // Detached: the retired generations already left the base, so a dropped request
-            // future must not skip stopping them.
+            // future must not skip stopping their daemon-level services. Their LoadedV3,
+            // tools, hooks, and reducers stay alive via Arc<RuntimeGeneration> until the
+            // last pinned session unpins or closes.
             #[cfg(test)]
             let stop_gate = self.stop_services_gate.clone();
             let stops = tokio::spawn(async move {

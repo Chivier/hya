@@ -9,6 +9,7 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use crate::store::{BundleClaim, SessionStore, StoreError};
 
 /// Request to acquire one claim in a guarded append.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ClaimRequest {
     /// Owning bundle identifier.
     pub bundle: String,
@@ -23,7 +24,7 @@ pub struct ClaimRequest {
 }
 
 /// Atomic event append with optional claim and sequence guards.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct GuardedAppend {
     /// Claim that must still be active when the batch runs.
     pub fence: Option<BundleClaim>,
@@ -193,6 +194,11 @@ impl SessionStore {
         &self,
         batch: GuardedAppend,
     ) -> Result<(Vec<Envelope>, Vec<BundleClaim>), StoreError> {
+        if let Some(transport) = self.handoff.delegated_or_wait().await {
+            let (envelopes, claims) = transport.append_guarded(batch).await?;
+            self.publish_delegated_envelopes(&envelopes).await;
+            return Ok((envelopes, claims));
+        }
         let GuardedAppend {
             fence,
             expect,

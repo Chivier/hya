@@ -102,6 +102,88 @@ installed_version() { "$1" --version 2>/dev/null | awk 'NR == 1 { print $NF }'; 
 installed_frontend_version() { awk -F '"' '/frontendVersion =/ { print $2; exit }' "$1"; }
 bun_version_of() { "$1" --version 2>/dev/null | awk 'NR == 1 { gsub(/\r$/, ""); print $1 }'; }
 
+atomic_symlink_swap() {
+  link_path=$1; target_path=$2
+  link_dir=$(dirname "$link_path")
+  link_base=$(basename "$link_path")
+  mkdir -p "$link_dir" || return 1
+  tmp_link=$link_dir/.${link_base}.tmp.$$
+  rm -f "$tmp_link"
+  ln -s "$target_path" "$tmp_link" || return 1
+  if mv -Tf "$tmp_link" "$link_path" 2>/dev/null; then
+    return 0
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_link" "$link_path" || { rm -f "$tmp_link"; return 1; }
+  else
+    ln -sfn "$target_path" "$link_path" || { rm -f "$tmp_link"; return 1; }
+    rm -f "$tmp_link"
+  fi
+}
+
+sanitize_component() {
+  printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-'
+}
+
+copy_into_legacy_release() {
+  src_entry=$1; dst_entry=$2
+  if [ -L "$src_entry" ]; then
+    cp -P "$src_entry" "$dst_entry"
+  elif [ -d "$src_entry" ]; then
+    cp -R -p "$src_entry" "$dst_entry"
+  else
+    ln "$src_entry" "$dst_entry" 2>/dev/null || cp -p "$src_entry" "$dst_entry"
+  fi
+}
+
+migrate_legacy_prefix_if_needed() {
+  [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ] || return 0
+  [ ! -L "$prefix/lib/hya/current" ] || return 0
+  [ -f "$prefix/bin/hya" ] && [ ! -L "$prefix/bin/hya" ] || return 0
+  [ -d "$prefix/lib/hya" ] || return 0
+
+  old_ver=""
+  if [ -f "$prefix/lib/hya/tui/frontend-version.ts" ]; then
+    old_ver=$(installed_frontend_version "$prefix/lib/hya/tui/frontend-version.ts" || true)
+  fi
+  if [ -z "$old_ver" ]; then
+    old_ver=$(installed_version "$prefix/bin/hya" || true)
+  fi
+  old_ver=$(sanitize_component "${old_ver:-unknown}")
+  legacy_id="${old_ver}-legacy"
+  if [ -e "$prefix/lib/hya/releases/$legacy_id" ]; then
+    legacy_idx=1
+    while [ -e "$prefix/lib/hya/releases/${legacy_id}-${legacy_idx}" ]; do
+      legacy_idx=$((legacy_idx + 1))
+    done
+    legacy_id="${legacy_id}-${legacy_idx}"
+  fi
+  legacy_stage="$prefix/lib/hya/releases/.staging.migrate.$$"
+  rm -rf "$legacy_stage"
+  mkdir -p "$legacy_stage/bin" "$legacy_stage/lib/hya"
+  migrated_bins=""
+  for bin_name in hya hya-migration; do
+    if [ -f "$prefix/bin/$bin_name" ] && [ ! -L "$prefix/bin/$bin_name" ]; then
+      ln "$prefix/bin/$bin_name" "$legacy_stage/bin/$bin_name" 2>/dev/null || cp -p "$prefix/bin/$bin_name" "$legacy_stage/bin/$bin_name"
+      migrated_bins="$migrated_bins $bin_name"
+    fi
+  done
+  for entry in "$prefix/lib/hya"/*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    entry_name=$(basename "$entry")
+    case $entry_name in
+      releases | runtimes | current | previous) continue ;;
+    esac
+    copy_into_legacy_release "$entry" "$legacy_stage/lib/hya/$entry_name"
+  done
+  : >"$legacy_stage/.lease"
+  printf '%s\n' "$old_ver" >"$legacy_stage/.complete"
+  mv "$legacy_stage" "$prefix/lib/hya/releases/$legacy_id"
+  atomic_symlink_swap "$prefix/lib/hya/current" "releases/$legacy_id"
+  for bin_name in $migrated_bins; do
+    atomic_symlink_swap "$prefix/bin/$bin_name" "../lib/hya/current/bin/$bin_name"
+  done
+}
+
 extract_archive() {
   case $archive_ext in
     tar.xz)
@@ -190,25 +272,53 @@ extract_bun_from_zip() {
   fi
 }
 
+link_or_copy_bun() {
+  src_bun=$1
+  mkdir -p "$package_dir/lib/hya/bin"
+  if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
+    bun_hash=$(sha256_of "$src_bun" | cut -c1-16)
+    rt_id="${bun_version}-${bun_hash}"
+    rt_dir="$prefix/lib/hya/runtimes/bun/$rt_id"
+    if [ ! -x "$rt_dir/bin/bun" ]; then
+      mkdir -p "$rt_dir/bin"
+      cp "$src_bun" "$rt_dir/bin/bun.tmp.$$"
+      chmod 0755 "$rt_dir/bin/bun.tmp.$$"
+      mv -f "$rt_dir/bin/bun.tmp.$$" "$rt_dir/bin/bun"
+    fi
+    : >>"$rt_dir/.lease"
+    rm -f "$package_dir/lib/hya/bin/bun"
+    ln -s "../../../../../runtimes/bun/$rt_id/bin/bun" "$package_dir/lib/hya/bin/bun"
+  else
+    cp "$src_bun" "$package_dir/lib/hya/bin/bun"
+    chmod 0755 "$package_dir/lib/hya/bin/bun"
+  fi
+}
+
 provision_bun() {
   bun_dest=$package_dir/lib/hya/bin/bun
   mkdir -p "$package_dir/lib/hya/bin"
-  if [ -x "$prefix/lib/hya/bin/bun" ] && [ "$(bun_version_of "$prefix/lib/hya/bin/bun" || true)" = "$bun_version" ]; then
-    cp "$prefix/lib/hya/bin/bun" "$bun_dest"
-    chmod 0755 "$bun_dest"
+  if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
+    for cand in "$prefix/lib/hya/runtimes/bun/${bun_version}-"*/bin/bun \
+      "$prefix/lib/hya/current/lib/hya/bin/bun" \
+      "$prefix/lib/hya/bin/bun"; do
+      if [ -x "$cand" ] && [ "$(bun_version_of "$cand" || true)" = "$bun_version" ]; then
+        link_or_copy_bun "$cand"
+        return
+      fi
+    done
+  elif [ -x "$prefix/lib/hya/bin/bun" ] && [ "$(bun_version_of "$prefix/lib/hya/bin/bun" || true)" = "$bun_version" ]; then
+    link_or_copy_bun "$prefix/lib/hya/bin/bun"
     return
   fi
   if [ -n "${HYA_BUN_PATH:-}" ]; then
     [ -x "$HYA_BUN_PATH" ] || die "HYA_BUN_PATH ($HYA_BUN_PATH) is not executable"
     got_bun=$(bun_version_of "$HYA_BUN_PATH" || true)
     [ "$got_bun" = "$bun_version" ] || die "HYA_BUN_PATH ($HYA_BUN_PATH) reports Bun version '${got_bun:-none}', expected $bun_version"
-    cp "$HYA_BUN_PATH" "$bun_dest"
-    chmod 0755 "$bun_dest"
+    link_or_copy_bun "$HYA_BUN_PATH"
     return
   fi
   if [ -n "${HYA_REUSE_BUN_PATH:-}" ] && [ -x "$HYA_REUSE_BUN_PATH" ] && [ "$(bun_version_of "$HYA_REUSE_BUN_PATH" || true)" = "$bun_version" ]; then
-    cp "$HYA_REUSE_BUN_PATH" "$bun_dest"
-    chmod 0755 "$bun_dest"
+    link_or_copy_bun "$HYA_REUSE_BUN_PATH"
     return
   fi
   bun_asset_for_target "$target"
@@ -221,10 +331,11 @@ provision_bun() {
   download "$bun_releases/$bun_zip" "$tmp/$bun_zip" || die "could not download $bun_releases/$bun_zip"
   bun_actual=$(sha256_of "$tmp/$bun_zip")
   [ "$bun_actual" = "$bun_expected" ] || die "checksum mismatch for $bun_zip: expected $bun_expected, got $bun_actual"
-  extract_bun_from_zip "$tmp/$bun_zip" "$bun_dest" "$bun_entry"
-  chmod 0755 "$bun_dest"
-  got_bun=$(bun_version_of "$bun_dest" || true)
+  extract_bun_from_zip "$tmp/$bun_zip" "$tmp/bun-extracted" "$bun_entry"
+  chmod 0755 "$tmp/bun-extracted"
+  got_bun=$(bun_version_of "$tmp/bun-extracted" || true)
   [ "$got_bun" = "$bun_version" ] || die "extracted $bun_zip reports Bun version '${got_bun:-none}', expected $bun_version"
+  link_or_copy_bun "$tmp/bun-extracted"
 }
 
 json_version_of() {
@@ -246,6 +357,30 @@ copy_opentui_from() {
   fi
 }
 
+link_or_copy_opentui() {
+  src_lib=$1
+  if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
+    ot_hash=$(sha256_of "$src_lib" | cut -c1-16)
+    rt_id="${opentui_version}-${opentui_pkg}-${ot_hash}"
+    rt_dir="$prefix/lib/hya/runtimes/opentui/$rt_id"
+    if [ ! -f "$rt_dir/$opentui_lib" ]; then
+      ot_tmp="$prefix/lib/hya/runtimes/opentui/.tmp.${rt_id}.$$"
+      rm -rf "$ot_tmp"
+      copy_opentui_from "$src_lib" "$ot_tmp"
+      : >"$ot_tmp/.lease"
+      if ! mv "$ot_tmp" "$rt_dir" 2>/dev/null; then
+        rm -rf "$ot_tmp"
+      fi
+    fi
+    : >>"$rt_dir/.lease"
+    mkdir -p "$(dirname "$opentui_dest_dir")"
+    rm -rf "$opentui_dest_dir"
+    ln -s "../../../../../../../runtimes/opentui/$rt_id" "$opentui_dest_dir"
+  else
+    copy_opentui_from "$src_lib" "$opentui_dest_dir"
+  fi
+}
+
 provision_opentui() {
   opentui_asset_for_target "$target"
   opentui_rel=lib/hya/tui/node_modules/@opentui/$opentui_pkg
@@ -254,19 +389,28 @@ provision_opentui() {
   if [ -f "$opentui_dest" ]; then
     return
   fi
-  if [ -f "$prefix/$opentui_rel/$opentui_lib" ] &&
+  if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
+    for cand in "$prefix/lib/hya/runtimes/opentui/${opentui_version}-${opentui_pkg}-"*/"$opentui_lib" \
+      "$prefix/lib/hya/current/$opentui_rel/$opentui_lib" \
+      "$prefix/$opentui_rel/$opentui_lib"; do
+      if [ -f "$cand" ] && [ "$(json_version_of "$(dirname "$cand")/package.json" || true)" = "$opentui_version" ]; then
+        link_or_copy_opentui "$cand"
+        return
+      fi
+    done
+  elif [ -f "$prefix/$opentui_rel/$opentui_lib" ] &&
     [ "$(json_version_of "$prefix/$opentui_rel/package.json" || true)" = "$opentui_version" ]; then
-    copy_opentui_from "$prefix/$opentui_rel/$opentui_lib" "$opentui_dest_dir"
+    link_or_copy_opentui "$prefix/$opentui_rel/$opentui_lib"
     return
   fi
   if [ -n "${HYA_OPENTUI_PATH:-}" ]; then
     [ -f "$HYA_OPENTUI_PATH" ] && [ -r "$HYA_OPENTUI_PATH" ] || die "HYA_OPENTUI_PATH ($HYA_OPENTUI_PATH) is not a readable file"
-    copy_opentui_from "$HYA_OPENTUI_PATH" "$opentui_dest_dir"
+    link_or_copy_opentui "$HYA_OPENTUI_PATH"
     return
   fi
   if [ -n "${HYA_REUSE_OPENTUI_PATH:-}" ] && [ -f "$HYA_REUSE_OPENTUI_PATH" ] && [ -r "$HYA_REUSE_OPENTUI_PATH" ] &&
     [ "$(json_version_of "$(dirname "$HYA_REUSE_OPENTUI_PATH")/package.json" || true)" = "$opentui_version" ]; then
-    copy_opentui_from "$HYA_REUSE_OPENTUI_PATH" "$opentui_dest_dir"
+    link_or_copy_opentui "$HYA_REUSE_OPENTUI_PATH"
     return
   fi
   opentui_download_url=${HYA_OPENTUI_TARBALL_URL:-$opentui_url}
@@ -285,12 +429,7 @@ provision_opentui() {
   [ -f "$tmp/opentui-extract/package/$opentui_lib" ] || die "$opentui_tgz has no package/$opentui_lib"
   got_opentui=$(json_version_of "$tmp/opentui-extract/package/package.json" || true)
   [ "$got_opentui" = "$opentui_version" ] || die "$opentui_tgz reports @opentui/$opentui_pkg version '${got_opentui:-none}', expected $opentui_version"
-  mkdir -p "$opentui_dest_dir"
-  cp "$tmp/opentui-extract/package/$opentui_lib" "$opentui_dest_dir/$opentui_lib"
-  for meta in "$tmp/opentui-extract/package"/package.json "$tmp/opentui-extract/package"/LICENSE* "$tmp/opentui-extract/package"/AUTHORS* "$tmp/opentui-extract/package"/PATENTS*; do
-    [ -f "$meta" ] || continue
-    cp "$meta" "$opentui_dest_dir/"
-  done
+  link_or_copy_opentui "$tmp/opentui-extract/package/$opentui_lib"
 }
 
 target=$(detect_target)
@@ -364,7 +503,10 @@ fi
 release=${archive#hya-}; release=${release%-"$target.$archive_ext"}
 
 installed_prefix=${HYA_INSTALL_CURRENT_PREFIX:-$prefix}
-installed_version_file=$installed_prefix/lib/hya/tui/frontend-version.ts
+installed_version_file=$installed_prefix/lib/hya/current/lib/hya/tui/frontend-version.ts
+if [ ! -f "$installed_version_file" ]; then
+  installed_version_file=$installed_prefix/lib/hya/tui/frontend-version.ts
+fi
 if [ "$force" -eq 0 ] && [ -x "$installed_prefix/bin/hya" ] &&
   [ "$(installed_version "$installed_prefix/bin/hya" || true)" = "$release" ] &&
   { [ ! -f "$installed_version_file" ] || [ "$(installed_frontend_version "$installed_version_file" || true)" = "$release" ]; }; then
@@ -378,58 +520,319 @@ actual=$(sha256_of "$tmp/$archive")
 [ "$actual" = "$expected" ] || die "checksum mismatch for $archive: expected $expected, got $actual"
 
 mkdir -p "$prefix/bin" "$prefix/lib/hya"
-stage=$prefix/.hya-install.$$
-mkdir -p "$stage/new" "$stage/old/bin" "$stage/old/lib" "$stage/old/bundles"
-extract_archive "$tmp/$archive" "$stage/new"
-package_dir=$stage/new/hya-$release-$target
-[ -f "$package_dir/bin/hya" ] || die "$archive has no hya-$release-$target/bin/hya"
-# The release's own runtime pins win: hya update runs the installer of the release it replaces.
-[ ! -f "$package_dir/lib/hya/runtime-pins.sh" ] || . "$package_dir/lib/hya/runtime-pins.sh"
-for name in bun-adapter tui tui-web; do
-  [ -e "$package_dir/lib/hya/$name" ] || die "$archive has no hya-$release-$target/lib/hya/$name"
-done
-if [ ! -x "$package_dir/lib/hya/bin/bun" ]; then
-  provision_bun
-fi
-[ -x "$package_dir/lib/hya/bin/bun" ] || die "$archive has no hya-$release-$target/lib/hya/bin/bun"
-provision_opentui
-[ -f "$opentui_dest" ] || die "$archive has no hya-$release-$target/$opentui_rel/$opentui_lib"
-(cd "$package_dir/bin" && for name in *; do [ -e "$name" ] && printf '%s\n' "$name" || true; done) >"$stage/bin.list"
-(cd "$package_dir/lib/hya" && for name in *; do [ -e "$name" ] && printf '%s\n' "$name" || true; done) >"$stage/lib.list"
-if [ "$bare" -eq 0 ] && [ -d "$package_dir/bundles" ]; then
-  (cd "$package_dir/bundles" && for name in hya-*.hyabundle; do [ -e "$name" ] && printf '%s\n' "$name" || true; done)
-fi >"$stage/bundles.list"
-[ ! -s "$stage/bundles.list" ] || mkdir -p "$prefix/bundles"
+if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
+  mkdir -p "$prefix/lib/hya/releases" "$prefix/lib/hya/runtimes/bun" "$prefix/lib/hya/runtimes/opentui"
+  rm -rf "$tmp/extract"
+  mkdir -p "$tmp/extract"
+  extract_archive "$tmp/$archive" "$tmp/extract"
+  [ -d "$tmp/extract/hya-$release-$target" ] || die "$archive has no hya-$release-$target"
+  stage=$prefix/lib/hya/releases/.staging.$$
+  rm -rf "$stage"
+  mv "$tmp/extract/hya-$release-$target" "$stage"
+  package_dir=$stage
+  [ -f "$package_dir/bin/hya" ] || die "$archive has no hya-$release-$target/bin/hya"
+  # The release's own runtime pins win: hya update runs the installer of the release it replaces.
+  [ ! -f "$package_dir/lib/hya/runtime-pins.sh" ] || . "$package_dir/lib/hya/runtime-pins.sh"
+  for name in bun-adapter tui tui-web; do
+    [ -e "$package_dir/lib/hya/$name" ] || die "$archive has no hya-$release-$target/lib/hya/$name"
+  done
+  if [ ! -x "$package_dir/lib/hya/bin/bun" ]; then
+    provision_bun
+  fi
+  [ -x "$package_dir/lib/hya/bin/bun" ] || die "$archive has no hya-$release-$target/lib/hya/bin/bun"
+  provision_opentui
+  [ -f "$opentui_dest" ] || die "$archive has no hya-$release-$target/$opentui_rel/$opentui_lib"
 
-swapping=1
-while IFS= read -r name; do
-  [ ! -e "$prefix/bin/$name" ] || mv -f "$prefix/bin/$name" "$stage/old/bin/$name"
-  mv -f "$package_dir/bin/$name" "$prefix/bin/$name"
-done <"$stage/bin.list"
-while IFS= read -r name; do
-  [ ! -e "$prefix/lib/hya/$name" ] || mv "$prefix/lib/hya/$name" "$stage/old/lib/$name"
-  mv "$package_dir/lib/hya/$name" "$prefix/lib/hya/$name"
-done <"$stage/lib.list"
-for bundle in "$prefix"/bundles/hya-*.hyabundle; do
-  [ -e "$bundle" ] || continue
-  mv -f "$bundle" "$stage/old/bundles/"
-done
-while IFS= read -r name; do
-  mv -f "$package_dir/bundles/$name" "$prefix/bundles/$name"
-done <"$stage/bundles.list"
+  # Verify binary and frontend versions inside staging before touching any live symlink.
+  placed=$(installed_version "$package_dir/bin/hya" || true)
+  [ "$placed" = "$release" ] || die "the installed hya reports version '${placed:-none}', expected $release"
+  if [ -e "$package_dir/bin/hya-migration" ]; then
+    placed_migration=$(installed_version "$package_dir/bin/hya-migration" || true)
+    [ "$placed_migration" = "$release" ] || die "the installed hya-migration reports version '${placed_migration:-none}', expected $release"
+  fi
+  version_file=$package_dir/lib/hya/tui/frontend-version.ts
+  if [ -f "$version_file" ]; then
+    placed_frontend=$(installed_frontend_version "$version_file" || true)
+    [ "$placed_frontend" = "$release" ] || die "the installed frontend reports version '${placed_frontend:-none}', expected $release"
+  fi
 
-placed=$(installed_version "$prefix/bin/hya" || true)
-[ "$placed" = "$release" ] || die "the installed hya reports version '${placed:-none}', expected $release"
-if grep -Fx hya-migration "$stage/bin.list" >/dev/null 2>&1; then
-  placed_migration=$(installed_version "$prefix/bin/hya-migration" || true)
-  [ "$placed_migration" = "$release" ] || die "the installed hya-migration reports version '${placed_migration:-none}', expected $release"
+  migrate_legacy_prefix_if_needed
+
+  release_sha=$(printf '%s' "$actual" | cut -c1-8)
+  release_id="${release}-${release_sha}"
+  if [ -e "$prefix/lib/hya/releases/$release_id" ]; then
+    release_id="${release_id}-r$$"
+    rel_idx=1
+    while [ -e "$prefix/lib/hya/releases/$release_id" ]; do
+      release_id="${release}-${release_sha}-r$$-${rel_idx}"
+      rel_idx=$((rel_idx + 1))
+    done
+  fi
+  release_dir=$prefix/lib/hya/releases/$release_id
+  : >"$package_dir/.lease"
+  printf '%s\n' "$release" >"$package_dir/.complete"
+  mv "$package_dir" "$release_dir"
+  rm -rf "$stage"
+  stage=""
+
+  # Preflight entry-point and bundle destination conflicts before publishing `current`/`previous`.
+  for bin_path in "$release_dir/bin"/*; do
+    [ -e "$bin_path" ] || continue
+    bin_name=$(basename "$bin_path")
+    if [ -d "$prefix/bin/$bin_name" ] && [ ! -L "$prefix/bin/$bin_name" ]; then
+      rm -rf "$release_dir"
+      die "cannot replace directory $prefix/bin/$bin_name with symlink to ../lib/hya/current/bin/$bin_name"
+    fi
+  done
+  if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
+    if [ -e "$prefix/bundles" ] && [ ! -d "$prefix/bundles" ]; then
+      rm -rf "$release_dir"
+      die "cannot install shipped bundles: $prefix/bundles is not a directory"
+    fi
+    for new_b in "$release_dir"/bundles/hya-*.hyabundle; do
+      [ -e "$new_b" ] || continue
+      b_name=$(basename "$new_b")
+      if [ -d "$prefix/bundles/$b_name" ] && [ ! -L "$prefix/bundles/$b_name" ]; then
+        rm -rf "$release_dir"
+        die "cannot replace directory $prefix/bundles/$b_name with shipped bundle"
+      fi
+    done
+  fi
+  if [ -d "$prefix/bundles" ]; then
+    for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+      [ -e "$old_b" ] || continue
+      if [ -d "$old_b" ] && [ ! -L "$old_b" ]; then
+        rm -rf "$release_dir"
+        die "cannot replace directory $old_b with shipped bundle"
+      fi
+    done
+  fi
+  rb_snap="$prefix/lib/hya/.last-registry-rollback.json"
+  if [ -e "$rb_snap" ] || [ -L "$rb_snap" ]; then
+    if [ -d "$rb_snap" ] && [ ! -L "$rb_snap" ]; then
+      rm -rf "$release_dir"
+      die "cannot invalidate rollback snapshot $rb_snap: Is a directory"
+    elif [ ! -f "$rb_snap" ] && [ ! -L "$rb_snap" ]; then
+      rm -rf "$release_dir"
+      die "cannot invalidate rollback snapshot $rb_snap: unsupported file type"
+    fi
+  fi
+
+  # Snapshot prior links and stage bundle copies before mutating any live path.
+  has_old_current=0; old_current=""
+  if [ -L "$prefix/lib/hya/current" ]; then
+    has_old_current=1
+    old_current=$(readlink "$prefix/lib/hya/current")
+  fi
+  has_old_previous=0; old_previous=""
+  if [ -L "$prefix/lib/hya/previous" ]; then
+    has_old_previous=1
+    old_previous=$(readlink "$prefix/lib/hya/previous")
+  fi
+
+  pub_bak="$prefix/lib/hya/.hya-pub-bak.$$"
+  rm -rf "$pub_bak"
+  mkdir -p "$pub_bak/bin" "$pub_bak/bundles"
+  staged_bundles_dir="$prefix/bundles/.hya-bundle-stage.$$"
+  rm -rf "$staged_bundles_dir"
+  links_modified=0
+  bundles_modified=0
+  rb_snap_removed=0
+  rb_snap_kind=""
+  rb_snap_target=""
+
+  restore_immutable_pub() {
+    if [ "$rb_snap_removed" -eq 1 ]; then
+      case $rb_snap_kind in
+        file) mv -f "$pub_bak/last-registry-rollback.json" "$rb_snap" 2>/dev/null || true ;;
+        symlink) atomic_symlink_swap "$rb_snap" "$rb_snap_target" 2>/dev/null || true ;;
+      esac
+    fi
+    if [ "$links_modified" -eq 1 ]; then
+      if [ "$has_old_current" -eq 1 ]; then
+        atomic_symlink_swap "$prefix/lib/hya/current" "$old_current" 2>/dev/null || true
+      else
+        rm -f "$prefix/lib/hya/current" 2>/dev/null || true
+      fi
+      if [ "$has_old_previous" -eq 1 ]; then
+        atomic_symlink_swap "$prefix/lib/hya/previous" "$old_previous" 2>/dev/null || true
+      else
+        rm -f "$prefix/lib/hya/previous" 2>/dev/null || true
+      fi
+    fi
+    for b_meta in "$pub_bak/bin"/*.state; do
+      [ -e "$b_meta" ] || continue
+      b_name=$(basename "$b_meta" .state)
+      b_kind=$(sed -n '1p' "$b_meta")
+      case $b_kind in
+        absent) rm -f "$prefix/bin/$b_name" 2>/dev/null || true ;;
+        symlink)
+          b_target=$(sed -n '2p' "$b_meta")
+          atomic_symlink_swap "$prefix/bin/$b_name" "$b_target" 2>/dev/null || true
+          ;;
+        file)
+          mv -f "$pub_bak/bin/$b_name.file" "$prefix/bin/$b_name" 2>/dev/null || true
+          ;;
+      esac
+    done
+    if [ "$bundles_modified" -eq 1 ] && [ -d "$prefix/bundles" ]; then
+      for cur_b in "$prefix"/bundles/hya-*.hyabundle; do
+        [ -e "$cur_b" ] || continue
+        rm -f "$cur_b" 2>/dev/null || true
+      done
+      for bak_b in "$pub_bak/bundles"/hya-*.hyabundle; do
+        [ -e "$bak_b" ] || continue
+        mv -f "$bak_b" "$prefix/bundles/$(basename "$bak_b")" 2>/dev/null || true
+      done
+    fi
+    rm -rf "$staged_bundles_dir" "$pub_bak" "$release_dir" 2>/dev/null || true
+  }
+
+  pub_ok=1
+  if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
+    mkdir -p "$prefix/bundles" "$staged_bundles_dir" || pub_ok=0
+    if [ "$pub_ok" -eq 1 ]; then
+      for new_b in "$release_dir"/bundles/hya-*.hyabundle; do
+        [ -e "$new_b" ] || continue
+        cp -f "$new_b" "$staged_bundles_dir/$(basename "$new_b")" || { pub_ok=0; break; }
+      done
+    fi
+  fi
+  if [ "$pub_ok" -eq 1 ] && [ -d "$prefix/bundles" ]; then
+    for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+      [ -e "$old_b" ] || continue
+      cp -p "$old_b" "$pub_bak/bundles/$(basename "$old_b")" || { pub_ok=0; break; }
+    done
+  fi
+  if [ "$pub_ok" -eq 1 ]; then
+    if [ -L "$rb_snap" ]; then
+      rb_snap_kind=symlink
+      rb_snap_target=$(readlink "$rb_snap") || pub_ok=0
+    elif [ -f "$rb_snap" ]; then
+      rb_snap_kind=file
+      cp -p "$rb_snap" "$pub_bak/last-registry-rollback.json" || pub_ok=0
+    fi
+  fi
+
+  if [ "$pub_ok" -eq 1 ]; then
+    for bin_path in "$release_dir/bin"/*; do
+      [ -e "$bin_path" ] || continue
+      bin_name=$(basename "$bin_path")
+      dst_bin="$prefix/bin/$bin_name"
+      exp_target="../lib/hya/current/bin/$bin_name"
+      if [ -L "$dst_bin" ]; then
+        cur_target=$(readlink "$dst_bin")
+        if [ "$cur_target" = "$exp_target" ]; then
+          continue
+        fi
+        printf 'symlink\n%s\n' "$cur_target" >"$pub_bak/bin/$bin_name.state" || { pub_ok=0; break; }
+      elif [ -e "$dst_bin" ]; then
+        cp -p "$dst_bin" "$pub_bak/bin/$bin_name.file" && printf 'file\n' >"$pub_bak/bin/$bin_name.state" || { pub_ok=0; break; }
+      else
+        printf 'absent\n' >"$pub_bak/bin/$bin_name.state" || { pub_ok=0; break; }
+      fi
+      atomic_symlink_swap "$dst_bin" "$exp_target" || { pub_ok=0; break; }
+    done
+  fi
+
+  if [ "$pub_ok" -eq 1 ]; then
+    links_modified=1
+    if [ "$has_old_current" -eq 1 ] && [ "$old_current" != "releases/$release_id" ]; then
+      atomic_symlink_swap "$prefix/lib/hya/previous" "$old_current" || pub_ok=0
+    fi
+  fi
+  if [ "$pub_ok" -eq 1 ]; then
+    atomic_symlink_swap "$prefix/lib/hya/current" "releases/$release_id" || pub_ok=0
+  fi
+
+  if [ "$pub_ok" -eq 1 ]; then
+    if [ "$bare" -eq 0 ] && [ -d "$release_dir/bundles" ]; then
+      bundles_modified=1
+      for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+        [ -e "$old_b" ] || continue
+        rm -f "$old_b" || { pub_ok=0; break; }
+      done
+      if [ "$pub_ok" -eq 1 ]; then
+        for staged_b in "$staged_bundles_dir"/hya-*.hyabundle; do
+          [ -e "$staged_b" ] || continue
+          mv -f "$staged_b" "$prefix/bundles/$(basename "$staged_b")" || { pub_ok=0; break; }
+        done
+      fi
+    elif [ -d "$prefix/bundles" ]; then
+      bundles_modified=1
+      for old_b in "$prefix"/bundles/hya-*.hyabundle; do
+        [ -e "$old_b" ] || continue
+        rm -f "$old_b" || { pub_ok=0; break; }
+      done
+    fi
+  fi
+
+  if [ "$pub_ok" -eq 1 ] && { [ -e "$rb_snap" ] || [ -L "$rb_snap" ]; }; then
+    rm -f "$rb_snap" && rb_snap_removed=1 || pub_ok=0
+  fi
+
+  if [ "$pub_ok" -ne 1 ]; then
+    restore_immutable_pub
+    die "failed to publish release $release_id into $prefix"
+  fi
+  rm -rf "$staged_bundles_dir" "$pub_bak"
+else
+  stage=$prefix/.hya-install.$$
+  mkdir -p "$stage/new" "$stage/old/bin" "$stage/old/lib" "$stage/old/bundles"
+  extract_archive "$tmp/$archive" "$stage/new"
+  package_dir=$stage/new/hya-$release-$target
+  [ -f "$package_dir/bin/hya" ] || die "$archive has no hya-$release-$target/bin/hya"
+  # The release's own runtime pins win: hya update runs the installer of the release it replaces.
+  [ ! -f "$package_dir/lib/hya/runtime-pins.sh" ] || . "$package_dir/lib/hya/runtime-pins.sh"
+  for name in bun-adapter tui tui-web; do
+    [ -e "$package_dir/lib/hya/$name" ] || die "$archive has no hya-$release-$target/lib/hya/$name"
+  done
+  if [ ! -x "$package_dir/lib/hya/bin/bun" ]; then
+    provision_bun
+  fi
+  [ -x "$package_dir/lib/hya/bin/bun" ] || die "$archive has no hya-$release-$target/lib/hya/bin/bun"
+  provision_opentui
+  [ -f "$opentui_dest" ] || die "$archive has no hya-$release-$target/$opentui_rel/$opentui_lib"
+  (cd "$package_dir/bin" && for name in *; do [ -e "$name" ] && printf '%s\n' "$name" || true; done) >"$stage/bin.list"
+  (cd "$package_dir/lib/hya" && for name in *; do [ -e "$name" ] && printf '%s\n' "$name" || true; done) >"$stage/lib.list"
+  if [ "$bare" -eq 0 ] && [ -d "$package_dir/bundles" ]; then
+    (cd "$package_dir/bundles" && for name in hya-*.hyabundle; do [ -e "$name" ] && printf '%s\n' "$name" || true; done)
+  fi >"$stage/bundles.list"
+  [ ! -s "$stage/bundles.list" ] || mkdir -p "$prefix/bundles"
+
+  swapping=1
+  while IFS= read -r name; do
+    [ ! -e "$prefix/bin/$name" ] || mv -f "$prefix/bin/$name" "$stage/old/bin/$name"
+    mv -f "$package_dir/bin/$name" "$prefix/bin/$name"
+  done <"$stage/bin.list"
+  while IFS= read -r name; do
+    [ ! -e "$prefix/lib/hya/$name" ] || mv "$prefix/lib/hya/$name" "$stage/old/lib/$name"
+    mv "$package_dir/lib/hya/$name" "$prefix/lib/hya/$name"
+  done <"$stage/lib.list"
+  if [ -f "$package_dir/release-manifest.json" ]; then
+    mv -f "$package_dir/release-manifest.json" "$prefix/release-manifest.json"
+  fi
+  for bundle in "$prefix"/bundles/hya-*.hyabundle; do
+    [ -e "$bundle" ] || continue
+    mv -f "$bundle" "$stage/old/bundles/"
+  done
+  while IFS= read -r name; do
+    mv -f "$package_dir/bundles/$name" "$prefix/bundles/$name"
+  done <"$stage/bundles.list"
+
+  placed=$(installed_version "$prefix/bin/hya" || true)
+  [ "$placed" = "$release" ] || die "the installed hya reports version '${placed:-none}', expected $release"
+  if grep -Fx hya-migration "$stage/bin.list" >/dev/null 2>&1; then
+    placed_migration=$(installed_version "$prefix/bin/hya-migration" || true)
+    [ "$placed_migration" = "$release" ] || die "the installed hya-migration reports version '${placed_migration:-none}', expected $release"
+  fi
+  version_file=$prefix/lib/hya/tui/frontend-version.ts
+  if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ] || [ -f "$version_file" ]; then
+    placed_frontend=$(installed_frontend_version "$version_file" || true)
+    [ "$placed_frontend" = "$release" ] || die "the installed frontend reports version '${placed_frontend:-none}', expected $release"
+  fi
+  swapping=0
 fi
-version_file=$prefix/lib/hya/tui/frontend-version.ts
-if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ] || [ -f "$version_file" ]; then
-  placed_frontend=$(installed_frontend_version "$version_file" || true)
-  [ "$placed_frontend" = "$release" ] || die "the installed frontend reports version '${placed_frontend:-none}', expected $release"
-fi
-swapping=0
 
 if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   say "Staged hya $release for $installed_prefix"

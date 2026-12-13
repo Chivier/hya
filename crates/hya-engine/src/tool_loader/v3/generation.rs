@@ -466,11 +466,13 @@ pub(super) struct Lifecycle {
     result: watch::Sender<Option<ShutdownReport>>,
     exports: Vec<u64>,
     encoding: wire::Encoding,
+    _library: Option<Arc<super::platform::NativeLibraryHandle>>,
     #[cfg(test)]
     teardown_deadline: Mutex<Duration>,
 }
 
 impl Lifecycle {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         anchor: AnchorLease,
         inbound: Arc<Inbound>,
@@ -479,6 +481,7 @@ impl Lifecycle {
         generation: u64,
         regs: &[(u32, u64)],
         neg: &wire::handshake::NegotiateRequest,
+        library: Option<Arc<super::platform::NativeLibraryHandle>>,
     ) -> Arc<Self> {
         let mut exports: Vec<u64> = regs.iter().map(|&(_, h)| h).collect();
         exports.sort_unstable();
@@ -504,6 +507,7 @@ impl Lifecycle {
             result: watch::channel(None).0,
             exports,
             encoding: neg.encoding(),
+            _library: library,
             #[cfg(test)]
             teardown_deadline: Mutex::new(TEARDOWN_DEADLINE),
         })
