@@ -711,7 +711,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let _env = env(
         "deferred-notice",
         Some(&format!(
-            "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
+            "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n\n[providers.retired]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
         )),
     );
     let store = SessionStore::connect_memory().await.unwrap();
@@ -723,8 +723,18 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
         .unwrap()
         .assemble(|state| state)
         .unwrap();
-    let mut notices = runtime.app_state().subscribe_catalog_updates();
     let router = hya_backend::server::router(runtime.app_state().clone());
+    // Both entries are pending. A startup job must not revive a deleted provider.
+    let (status, body) = send(
+        &router,
+        Method::DELETE,
+        "/v2/providers/retired",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    let mut notices = runtime.app_state().subscribe_catalog_updates();
     assert!(endpoint.seen.lock().unwrap().model_list_auth.is_empty());
 
     runtime.spawn_provider_catalog_refresh(|error| panic!("deferred discovery: {error:#}"));
@@ -739,6 +749,9 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let (status, body) = send(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(model(&body, "alpha").is_some(), "{body}");
+    let (status, body) = send(&router, Method::GET, "/v2/providers/retired", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(endpoint.seen.lock().unwrap().model_list_auth.len(), 1);
     assert!(matches!(
         notices.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)

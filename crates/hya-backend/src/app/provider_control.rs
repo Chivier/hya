@@ -194,6 +194,13 @@ impl ProviderManager {
             return Ok(false);
         }
         let _g = self.lock.lock().await;
+        let Some(mut parsed) = config::parse()? else {
+            return Ok(false);
+        };
+        parsed.update_pending(&mut pending)?;
+        if pending.is_empty() {
+            return Ok(false);
+        }
         let kinds = self.kinds.load_full();
         for e in &mut pending {
             e.kinds = Arc::clone(&kinds);

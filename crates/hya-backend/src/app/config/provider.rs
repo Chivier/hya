@@ -2111,6 +2111,42 @@ pub async fn resolve(
     })
 }
 
+impl ParsedConfig {
+    // Startup discovery can be queued while clients replace or delete a provider.
+    // Resolve the queued IDs under the same lock as live catalog changes.
+    pub(crate) fn update_pending(
+        &mut self,
+        pending: &mut Vec<PendingCatalogDiscovery>,
+    ) -> anyhow::Result<()> {
+        let ids = pending.iter().map(|e| e.provider_id.clone()).collect();
+        let (local, implicit) = prep_local(&mut self.models);
+        let mut current: BTreeMap<_, _> = resolve_providers_filtered(
+            &self.models,
+            self.file.provider_retry.as_ref(),
+            Some(&ids),
+            true,
+        )?
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+        pending.retain_mut(|entry| {
+            let Some(mut provider) = current.remove(&entry.provider_id) else {
+                return false;
+            };
+            if !local && is_local(&provider.id) {
+                return false;
+            }
+            entry.implicit = implicit.contains(&provider.id);
+            provider.registry = entry.provider.registry.take();
+            provider.litellm = entry.provider.litellm.take();
+            entry.base_url.clone_from(&provider.base_url);
+            entry.provider = provider;
+            true
+        });
+        Ok(())
+    }
+}
+
 pub(crate) async fn refresh_pending_catalogs(
     pending: Vec<PendingCatalogDiscovery>,
     cur: &Snap,
