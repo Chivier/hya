@@ -51,43 +51,45 @@ impl FileCapture {
                 .chain(&e.write_set)
                 .any(|t| matches!(t, ResourceKey::Uri(_)))
         });
+        let local = |p: &str, write: bool| {
+            let Some(e) = effects else {
+                return (!p.contains("://")).then(|| resolve(wd, p));
+            };
+            let target = ResourceKey::for_path(wd, p)?;
+            let keys = if write { &e.write_set } else { &e.read_set };
+            // A virtual document can name an unrelated local file. Only
+            // capture names covered by a local file or directory target.
+            if virtual_targets && !keys.iter().any(|k| k.covers_file(&target)) {
+                return None;
+            }
+            let ResourceKey::Path(resource) = target else {
+                return None;
+            };
+            Some(resource.path().to_owned())
+        };
         match tool {
-            "read" | "lsp" | "grep" if !virtual_targets => {
+            "read" | "lsp" | "grep" => {
                 let raw = txt(input, "path")
                     .filter(|p| !p.is_empty())
                     .or_else(|| txt(input, "filePath"));
-                let p = raw.filter(|p| !p.contains("://")).map(|p| resolve(wd, p));
+                let p = raw.and_then(|p| local(p, false));
+                if virtual_targets && p.is_none() {
+                    return Self::default();
+                }
                 Self(Capture::Read(p, (tool == "grep").then(|| wd.to_path_buf())))
             }
             "write" | "edit" | "apply_patch" | "patch" => {
-                let paths: Vec<_> = if matches!(tool, "write" | "edit") {
+                let paths: BTreeSet<_> = if matches!(tool, "write" | "edit") {
                     txt(input, "path")
                         .or_else(|| txt(input, "file_path"))
+                        .and_then(|p| local(p, true))
                         .into_iter()
                         .collect()
                 } else {
-                    crate::tool::path::patch_input_paths(input).collect()
+                    crate::tool::path::patch_input_paths(input)
+                        .filter_map(|p| local(p, true))
+                        .collect()
                 };
-                let paths = paths
-                    .into_iter()
-                    .filter_map(|p| {
-                        let Some(e) = effects else {
-                            return (!p.contains("://")).then(|| resolve(wd, p));
-                        };
-                        let target = ResourceKey::for_path(wd, p)?;
-                        // A virtual document can name an unrelated local file. Only
-                        // include paths covered by a concrete file or directory write.
-                        if virtual_targets
-                            && !e.write_set.iter().any(|key| key.covers_file(&target))
-                        {
-                            return None;
-                        }
-                        let ResourceKey::Path(resource) = target else {
-                            return None;
-                        };
-                        Some(resource.path().to_owned())
-                    })
-                    .collect::<BTreeSet<_>>();
                 let mut cap = Self::default();
                 cap.add_paths(paths).await;
                 cap
@@ -453,7 +455,7 @@ mod tests {
         let effects = ReportedEffects {
             class: EffectClass::WorkspaceWrite,
             exclusivity: Exclusivity::Concurrent,
-            reads: vec![],
+            reads: vec!["config.txt".into()],
             writes: vec!["virt://doc.txt".into(), "cache.txt".into()],
         }
         .resolve(dir.path());
@@ -465,6 +467,14 @@ mod tests {
         )
         .await;
         assert!(matches!(cap.0, Capture::None));
+        let read = FileCapture::before_with_effects(
+            "read",
+            &json!({"path":"config.txt"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        assert!(matches!(read.0, Capture::Read(Some(p), _) if p.ends_with("config.txt")));
     }
 
     #[tokio::test]
