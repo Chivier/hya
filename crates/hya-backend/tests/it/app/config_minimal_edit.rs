@@ -192,3 +192,19 @@ fn upsert_provider_writes_keeps_and_removes_proxy() -> anyhow::Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn an_empty_base_url_leaves_the_entry_without_one() -> anyhow::Result<()> {
+    let path = config_path()?;
+    std::fs::write(&path, "schema_version = 3\n")?;
+    let models_path = path.with_file_name("models.toml");
+    std::fs::write(
+        &models_path,
+        "schema_version = 1\n\n[providers.agy]\nkind = \"agy\"\nbase_url = \"http://agy.invalid\"\nmodels = []\n",
+    )?;
+    upsert_provider_entry(&path, "agy", "agy", "", None)?;
+    let models = std::fs::read_to_string(&models_path)?;
+    assert!(!models.contains("base_url"), "{models}");
+    assert!(models.contains("kind = \"agy\""), "{models}");
+    Ok(())
+}

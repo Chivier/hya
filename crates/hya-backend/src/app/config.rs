@@ -35,9 +35,9 @@ pub use permissions_file::*;
 pub(crate) use provider::{
     DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, is_local as is_local_provider,
     merged_provider_accounts, preset as provider_preset, probe_provider, rebuild_providers,
-    refresh_pending_catalogs, resolve_probe_target, resolve_secret, store_discovery,
-    unavailable_bundles as unavailable_provider_bundles, unknown_kind, validate_base_url,
-    validated_proxy,
+    refresh_pending_catalogs, require_endpoint, resolve_probe_target, resolve_secret,
+    store_discovery, unavailable_bundles as unavailable_provider_bundles, unknown_kind,
+    validate_base_url, validated_proxy,
 };
 pub use provider::{
     ParsedConfig, PendingCatalogDiscovery, models_path_from_report, parse, resolve,
@@ -1550,6 +1550,8 @@ pub(super) fn with_oauth_provider<R>(
 
 /// Creates or updates `[providers.<id>]` with its kind and base URL.
 ///
+/// * `url` - the base URL; empty removes `base_url`, for a kind that needs
+///   none.
 /// * `proxy` - `Some(url)` writes `proxy`, `Some("")` removes it, `None`
 ///   leaves it as it is.
 pub fn upsert_provider_entry(
@@ -1564,7 +1566,11 @@ pub fn upsert_provider_entry(
         let created = !ps.contains_key(id);
         let p = table_at(ps, id)?;
         set_value(p, "kind", kind);
-        set_value(p, "base_url", url);
+        if url.is_empty() {
+            p.remove("base_url");
+        } else {
+            set_value(p, "base_url", url);
+        }
         match proxy.map(str::trim) {
             Some("") => {
                 p.remove("proxy");

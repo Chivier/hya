@@ -186,8 +186,18 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             .filter(|src| *src != "core")
             .unwrap_or_default()
             .to_owned();
-        if kinds.process_provider(label).is_some() {
-            out.push(process_type(label, protocol.description(), bundle_id));
+        // A process provider that reaches its service on its own gets a
+        // form without an endpoint; one that calls an HTTP API is a custom
+        // endpoint like any other protocol.
+        if let Some(pk) = kinds.process_provider(label)
+            && kinds.endpoint_optional(label)
+        {
+            out.push(process_type(
+                label,
+                protocol.description(),
+                pk.info().supports_subscription_auth,
+                bundle_id,
+            ));
             continue;
         }
         out.push(pb::ProviderType {
@@ -267,15 +277,34 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
     out
 }
 
-/// The type of a provider a bundle runs itself. hya still needs an
-/// `http(s)` base URL in the entry, which such a provider may ignore, so the
-/// form starts with a placeholder the person can replace.
+/// The type of a provider a bundle runs itself without an endpoint, such
+/// as one driving a local CLI: its process declared `endpoint: none`, so the
+/// form asks for no URL and hya writes the entry without `base_url`.
 ///
 /// * `kind` - the process provider's kind.
 /// * `description` - what the bundle says it is.
+/// * `signs_in_itself` - whether the provider authenticates on its own
+///   (`supports_subscription_auth`); otherwise it may take an API key.
 /// * `bundle_id` - the bundle that registered it.
-fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::ProviderType {
+fn process_type(
+    kind: &str,
+    description: &str,
+    signs_in_itself: bool,
+    bundle_id: String,
+) -> pb::ProviderType {
     use pb::FormFieldKind as K;
+    let mut fields = vec![id_field(kind)];
+    if !signs_in_itself {
+        fields.push(field(
+            "api_key",
+            "API key",
+            "Only if the bundle's documentation asks for one.",
+            K::Secret,
+            false,
+            "",
+        ));
+    }
+    fields.push(proxy_field());
     pb::ProviderType {
         id: format!("bundle:{kind}"),
         label: kind.into(),
@@ -289,26 +318,7 @@ fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::Provide
         suggested_provider_id: kind.into(),
         oauth_type: String::new(),
         supports_loopback: false,
-        fields: vec![
-            id_field(kind),
-            field(
-                "base_url",
-                "Base URL",
-                "Passed to the bundle's provider; keep the default unless its documentation asks for an endpoint.",
-                K::Url,
-                true,
-                &format!("http://{kind}.invalid"),
-            ),
-            field(
-                "api_key",
-                "API key",
-                "Only if the bundle's documentation asks for one; most sign in on their own.",
-                K::Secret,
-                false,
-                "",
-            ),
-            proxy_field(),
-        ],
+        fields,
         bundle_id,
     }
 }
@@ -462,15 +472,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_process_provider_is_a_bundle_type_with_a_ready_form() {
-        let t = process_type("agy", "Gemini through agy", "anyin233/agy".into());
+    fn an_endpointless_process_provider_asks_for_no_url() {
+        let t = process_type("agy", "Gemini through agy", true, "anyin233/agy".into());
         assert_eq!(
             (t.id.as_str(), t.label.as_str(), t.bundle_id.as_str()),
             ("bundle:agy", "agy", "anyin233/agy")
         );
         assert_eq!(t.suggested_provider_id, "agy");
         let keys: Vec<&str> = t.fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["provider_id", "base_url", "api_key", "proxy"]);
+        // It signs in by itself: no endpoint, no key.
+        assert_eq!(keys, ["provider_id", "proxy"]);
         // Required fields start filled, so the form can be sent as is.
         assert!(
             t.fields
@@ -479,7 +490,9 @@ mod tests {
                 .all(|f| !f.default_value.is_empty()),
             "{t:?}"
         );
-        let unnamed = process_type("x", "", "acme/x".into());
-        assert!(unnamed.description.contains("acme/x"), "{unnamed:?}");
+        let keyed = process_type("x", "", false, "acme/x".into());
+        let keys: Vec<&str> = keyed.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["provider_id", "api_key", "proxy"]);
+        assert!(keyed.description.contains("acme/x"), "{keyed:?}");
     }
 }

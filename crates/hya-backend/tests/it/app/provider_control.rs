@@ -662,6 +662,8 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
         json!({"kind": "openai", "baseUrl": "ftp://x.example"}),
         json!({"kind": "openai", "baseUrl": "https://user:pw@x.example"}),
         json!({"kind": "openai", "baseUrl": "not a url"}),
+        // Only a process provider that declared `endpoint: none` may omit it.
+        json!({"kind": "openai", "baseUrl": ""}),
     ] {
         let (status, body) = send(&app, Method::PUT, "/v2/providers/other", payload.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
