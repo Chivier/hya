@@ -14,7 +14,7 @@ use hya_native_v3_wire::domain::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,8 +33,8 @@ enum Prior {
 pub struct FileCapture {
     reads: BTreeSet<PathBuf>,
     grep: Option<(PathBuf, Option<BTreeSet<ResourceKey>>)>,
-    // Key reservations by destination while retaining the name used by the tool.
-    writes: BTreeMap<PathBuf, (PathBuf, Prior)>,
+    // One preimage per destination, one observation per name used by the tool.
+    writes: BTreeMap<PathBuf, (BTreeSet<PathBuf>, Prior)>,
 }
 
 fn local_target(wd: &Path, raw: &str, keys: Option<&BTreeSet<ResourceKey>>) -> Option<PathBuf> {
@@ -119,20 +119,28 @@ impl FileCapture {
             // An unreadable target has no aliases we can prove. Keep the
             // named entry so read_prior can report it as omitted.
             let target = resolve_path(&path).unwrap_or_else(|_| path.clone());
-            if let std::collections::btree_map::Entry::Vacant(entry) = self.writes.entry(target) {
-                let prior = read_prior(&path, MAX_FILE_BYTES).await;
-                entry.insert((path, prior));
-            }
+            let (names, _) = match self.writes.entry(target) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let prior = read_prior(&path, MAX_FILE_BYTES).await;
+                    entry.insert((BTreeSet::new(), prior))
+                }
+            };
+            names.insert(path);
         }
     }
     pub fn merge_writes(&mut self, late: Self) {
-        for (target, capture) in late.writes {
-            self.writes.entry(target).or_insert(capture);
+        for (target, (names, prior)) in late.writes {
+            let (existing, _) = self
+                .writes
+                .entry(target)
+                .or_insert_with(|| (BTreeSet::new(), prior));
+            existing.extend(names);
         }
     }
     pub(crate) fn retain_writes(&mut self, written: &BTreeSet<PathBuf>) {
         self.writes
-            .retain(|target, (named, _)| written.contains(target) || written.contains(named));
+            .retain(|target, (names, _)| written.contains(target) || !names.is_disjoint(written));
     }
 
     pub async fn finish(
@@ -194,49 +202,71 @@ impl FileCapture {
             );
         }
         let mut changed = Vec::new();
-        for (target, (p, prior)) in writes {
-            reads.remove(&p);
+        for (target, (mut names, prior)) in writes {
             reads.remove(&target);
-            let diff = changed_since(&p, &prior).await;
-            let alias = target != p && target.to_str().is_some();
-            if diff || output.is_some() {
-                // Native watches report the target, while reads and
-                // polling may already track the link by its own name.
-                if let Some(s) = stamp(&p).await {
-                    stamps.push(s);
-                }
-                // The file opened by the tool may not be the one we saved.
-                if p != target && !resolve_path(&p).is_ok_and(|now| now == target) {
+            for name in &names {
+                reads.remove(name);
+            }
+            // A moved link may have written a different file. Its preimage is unknown.
+            for name in names.extract_if(.., |p| {
+                p != &target && !resolve_path(p).is_ok_and(|now| now == target)
+            }) {
+                if output.is_some() || changed_since(&name, &prior).await {
+                    if let Some(s) = stamp(&name).await {
+                        stamps.push(s);
+                    }
                     changed.push((
-                        p,
+                        name,
                         Prior::Omitted(0, None, "link target changed during write"),
+                        false,
                     ));
-                    continue;
                 }
-                if alias && let Some(s) = stamp(&target).await {
+            }
+            let Some(first) = names.first() else { continue };
+            let diff = changed_since(&target, &prior).await;
+            let alias = names.len() > 1 || *first != target;
+            if diff || output.is_some() {
+                for name in &names {
+                    if let Some(s) = stamp(name).await {
+                        stamps.push(s);
+                    }
+                }
+                if !names.contains(&target)
+                    && target.to_str().is_some()
+                    && let Some(s) = stamp(&target).await
+                {
                     stamps.push(s);
                 }
             }
             if diff {
-                // Pin the destination now, before a link can be repointed.
-                // Continue an existing undo chain under its recorded name.
-                let path = if alias
-                    && !store
+                // Older sessions may already have an undo chain under a link name.
+                let legacy = if alias && target.to_str().is_some() {
+                    store
                         .with_projection(session, |pr| {
                             pr.session
                                 .messages
                                 .iter()
                                 .rev()
                                 .flat_map(|m| &m.file_changes)
-                                .any(|f| Path::new(&f.path) == p)
+                                .find(|f| {
+                                    !f.pinned
+                                        && Path::new(&f.path) != target
+                                        && names.contains(Path::new(&f.path))
+                                })
+                                .map(|f| PathBuf::from(&f.path))
                         })
                         .await?
-                {
-                    target
                 } else {
-                    p
+                    None
                 };
-                changed.push((path, prior));
+                if target.to_str().is_none() {
+                    changed.push((first.clone(), prior, false));
+                } else if let Some(path) = legacy {
+                    changed.push((path, prior, false));
+                } else {
+                    // Reported and secondary writes can already be resolved here.
+                    changed.push((target, prior, true));
+                }
             }
         }
         if output.is_some() {
@@ -255,12 +285,13 @@ impl FileCapture {
             return Ok((vec![], None, stamps));
         }
         let (mut blobs, mut files) = (vec![], Vec::with_capacity(changed.len()));
-        for (p, prior) in changed {
+        for (p, prior, pinned) in changed {
             let before = budget.keep_prior(store, session, prior, &mut blobs).await?;
             files.push(FileChange {
                 path: p.to_string_lossy().into_owned(),
                 before,
                 observed: false,
+                pinned,
             });
         }
         let ev = Event::FilesChanged {
@@ -351,6 +382,24 @@ async fn read_prior(p: &Path, limit: u64) -> Prior {
         .await
         .map_or_else(|_| omitted("unreadable"), Prior::Content)
 }
+// Old events may name the link itself. Only resolved destinations must stay put.
+pub(crate) async fn pinned_destination(
+    store: &SessionStore,
+    session: SessionId,
+    path: &Path,
+) -> Result<bool, CoreError> {
+    Ok(store
+        .with_projection(session, |pr| {
+            pr.session
+                .messages
+                .iter()
+                .chain(pr.session.revert.iter().flat_map(|r| &r.hidden))
+                .flat_map(|m| &m.file_changes)
+                .any(|f| f.pinned && Path::new(&f.path) == path)
+        })
+        .await?)
+}
+
 pub(crate) async fn verify_restore_snapshot(path: &Path, saved: &FileState) -> Result<(), String> {
     let unchanged = match saved {
         FileState::Absent => matches!(
@@ -410,6 +459,14 @@ impl BatchBlobBudget {
         session: SessionId,
         path: &Path,
     ) -> Result<FileState, CoreError> {
+        if resolve_path(path).is_ok_and(|now| now != path)
+            && pinned_destination(store, session, path).await?
+        {
+            return Ok(FileState::Omitted {
+                size: 0,
+                reason: "file destination changed".into(),
+            });
+        }
         let mut blobs = vec![];
         let prior = read_prior(path, MAX_FILE_BYTES).await;
         let st = self.keep_prior(store, session, prior, &mut blobs).await?;
@@ -586,6 +643,47 @@ mod tests {
         );
         assert_eq!(files[0].path, link.to_string_lossy());
         assert!(!stamps.iter().any(|s| s.path.ends_with("/a")));
+    }
+
+    #[tokio::test]
+    async fn patch_updates_every_alias_but_saves_one_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("target");
+        std::fs::write(&target, "old").unwrap();
+        for name in ["a", "z"] {
+            std::os::unix::fs::symlink("target", root.join(name)).unwrap();
+        }
+        let old = stamp(&root.join("z")).await.unwrap();
+        let mut known = BTreeMap::from([(old.path.clone(), old)]);
+        let cap = FileCapture::before(
+            "apply_patch",
+            &json!({"patchText":"*** Begin Patch\n*** Update File: a\n@@\n-old\n+new\n*** Update File: z\n@@\n-new\n+changed\n*** End Patch"}),
+            &root,
+        )
+        .await;
+        std::fs::write(root.join("a"), "changed").unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let (_, event, stamps) = cap
+            .finish(
+                &store,
+                SessionId::new(),
+                MessageId::new(),
+                ToolCallId::new(),
+                Some(&json!({})),
+                (&watches, &root),
+            )
+            .await
+            .unwrap();
+        known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
+        assert_eq!(external_changes(&known).await, vec![]);
+        let Some(Event::FilesChanged { files, .. }) = event else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, target.to_string_lossy());
+        assert!(files[0].pinned);
     }
 
     #[tokio::test]

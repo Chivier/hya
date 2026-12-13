@@ -322,6 +322,50 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
 }
 
 #[tokio::test]
+async fn undo_does_not_follow_a_replaced_destination() {
+    for redo in [false, true] {
+        let dir = support::TestDir::new("revert-replaced-destination");
+        let root = dir.path().canonicalize().unwrap();
+        let (link, a, b) = (root.join("link"), root.join("a"), root.join("b"));
+        std::fs::write(&a, "original").unwrap();
+        std::fs::write(&b, "unrelated").unwrap();
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        let fx = revert_fixture(
+            &root,
+            tool_turn("write", json!({"path":"link","content":"tool"})),
+        )
+        .await;
+        fx.prompt("write").await;
+        assert_eq!(read_opt(&a).as_deref(), Some("tool"));
+        let undo = || {
+            fx.engine
+                .revert_session(fx.session, RevertTarget::LastUserMessage)
+        };
+        if redo {
+            assert!(undo().await.unwrap().files[0].error.is_none());
+            // A matching snapshot alone must not let redo follow a different link.
+            std::fs::write(&b, "original").unwrap();
+        }
+        std::fs::rename(&a, root.join("c")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("c", &link).unwrap();
+        std::os::unix::fs::symlink("b", &a).unwrap();
+        let files = if redo {
+            fx.engine.unrevert_session(fx.session).await.unwrap()
+        } else {
+            undo().await.unwrap().files
+        };
+        let untouched = if redo { "original" } else { "unrelated" };
+        assert_eq!(read_opt(&b).as_deref(), Some(untouched), "{files:?}");
+        assert_eq!(
+            read_opt(&link).as_deref(),
+            Some(if redo { "original" } else { "tool" })
+        );
+        assert!(files[0].error.is_some(), "{files:?}");
+    }
+}
+
+#[tokio::test]
 async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
     let dir = support::TestDir::new("revert-retarget");
     let root = dir.path().canonicalize().unwrap();
@@ -389,20 +433,49 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
         let root = dir.path().canonicalize().unwrap();
         let link = root.join("link");
         std::fs::write(&link, "a").unwrap();
-        let script = ["b", "c"]
-            .map(|v| tool_turn("write", json!({"path":"link","content":v})))
-            .concat();
-        let fx = revert_fixture(&root, script).await;
-        // Seed a recorded lexical path, as persisted by earlier versions.
-        let first = fx.prompt("first").await;
+        let second = if upgrade_before_write {
+            tool_turn("write", json!({"path":"link","content":"c"}))
+        } else {
+            text_turn("c")
+        };
+        let fx = revert_fixture(&root, [text_turn("b"), second].concat()).await;
+        // Replay the original event shape, before resolved destinations were recorded.
+        let legacy_write = async |content: &str| {
+            use hya_backend::core_kernel::kernel::file_snapshot::BatchBlobBudget;
+            let store = fx.engine.store();
+            let before = BatchBlobBudget::default()
+                .snapshot_path(store, fx.session, &link)
+                .await
+                .unwrap();
+            let user = fx.prompt(content).await;
+            std::fs::write(&link, content).unwrap();
+            store
+                .append_event(
+                    fx.session,
+                    &Event::FilesChanged {
+                        session: fx.session,
+                        message: *fx.visible().await.last().unwrap(),
+                        call: None,
+                        files: vec![
+                            serde_json::from_value(json!({"path":link,"before":before})).unwrap(),
+                        ],
+                    },
+                )
+                .await
+                .unwrap();
+            user
+        };
+        let first = legacy_write("b").await;
         let make_link = || {
             std::fs::rename(&link, root.join("target")).unwrap();
             std::os::unix::fs::symlink("target", &link).unwrap();
         };
         if upgrade_before_write {
             make_link();
+            fx.prompt("second").await;
+        } else {
+            legacy_write("c").await;
         }
-        fx.prompt("second").await;
         fx.engine
             .revert_session(fx.session, RevertTarget::LastUserMessage)
             .await

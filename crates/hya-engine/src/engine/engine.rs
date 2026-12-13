@@ -30,7 +30,7 @@ mod turn_gate;
 use crate::core_kernel::{
     CoreError,
     kernel::{
-        file_snapshot::{BatchBlobBudget, verify_restore_snapshot},
+        file_snapshot::{BatchBlobBudget, pinned_destination, verify_restore_snapshot},
         request::{is_marker, usage_in_current_context},
         round::CompleteText,
     },
@@ -1471,6 +1471,15 @@ impl SessionEngine {
         state: &FileState,
         expected: &FileState,
     ) -> Result<(), String> {
+        let destination = crate::tool::project_scope::resolve_path(path)
+            .map_err(|_| "could not resolve file destination")?;
+        if destination != path
+            && pinned_destination(&self.store, s, path)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            return Err("file destination changed; file left unchanged".into());
+        }
         match state {
             FileState::Absent => {
                 verify_restore_snapshot(path, expected).await?;
@@ -1485,15 +1494,10 @@ impl SessionEngine {
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("snapshot content {hash} is missing"))?;
-                let (destination, permissions) = match tokio::fs::metadata(path).await {
-                    Ok(meta) if meta.is_file() => (
-                        tokio::fs::canonicalize(path)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                        Some(meta.permissions()),
-                    ),
+                let permissions = match tokio::fs::metadata(path).await {
+                    Ok(meta) if meta.is_file() => Some(meta.permissions()),
                     Ok(_) => return Err("not a regular file".into()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path.to_owned(), None),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(e.to_string()),
                 };
                 let parent = destination.parent().ok_or("file path has no parent")?;

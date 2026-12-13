@@ -209,6 +209,14 @@ Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#
 - **Partial writes.** An error in a later effect leaves earlier host writes eligible for undo. Declare all local write targets, including files a tool may write directly. Hya orders native tools that declare local writes against processes with no declared targets (including Bash), since file snapshots alone cannot identify which call changed a file. Processes with declared targets can still run alongside tools with independent targets.
 - **Immediate extension events:** To append an event during a tool call, use `SessionStore.AppendExtensionEvent` with the active call's `context_token`. Supply the same session, your own bundle ID and the original `ToolCallContext.fence` when present. The host checks the actor claim atomically at append, including when a different bundle owns the session lease. This event commits independently of the tool result.
 
+#### Recorded file destinations
+
+A structured write through several names for one file records one `FileChange` and
+updates observations for each name. In a `FilesChanged` event, `FileChange.pinned`
+(field 4, boolean) is true when the host recorded a resolved destination.
+Local undo and redo refuse to follow a new link at that path. Missing or false
+keeps the recorded name semantics of older sessions.
+
 ### 2. Projection Reducers (`bundle.Reducer`)
 
 State in Hya is event-sourced. Instead of maintaining a side database that can drift on `/undo` or fork, register a `ReducerRegistration` (`owner_bundle`, `schema_version`, and optional `observed_bundles`) wrapped in `hya_bundle_sdk::reducer::Reducers<R>`:

@@ -469,6 +469,7 @@ export type FileChange = {
   readonly path: string
   readonly before: FileState
   readonly observed?: boolean
+  readonly pinned?: boolean
 }
 
 export type FileRestore = {
@@ -1255,7 +1256,7 @@ export function isEventSeq(value: unknown): value is EventSeq {
 }
 
 export function isFileChange(value: unknown): value is FileChange {
-  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("before" in value && isFileState(value["before"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean")
+  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("before" in value && isFileState(value["before"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean") && (value["pinned"] === undefined || typeof value["pinned"] === "boolean")
 }
 
 export function isFileRestore(value: unknown): value is FileRestore {

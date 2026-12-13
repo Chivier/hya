@@ -63,7 +63,7 @@ fn stored(hash: &str) -> FileState {
 fn files_changed_observed_compat_and_file_revision() {
     let old: FileChange =
         serde_json::from_str(r#"{"path":"/w/a.txt","before":{"kind":"absent"}}"#).expect("old");
-    assert!(!old.observed);
+    assert!(!old.observed && !old.pinned);
 
     let session = SessionId::new();
     let mut seq = 0;
@@ -101,6 +101,7 @@ fn files_changed_observed_compat_and_file_revision() {
                 path: "/w/a.txt".into(),
                 before: FileState::Absent,
                 observed: false,
+                pinned: true,
             }],
         },
     ));
@@ -116,6 +117,7 @@ fn files_changed_observed_compat_and_file_revision() {
     assert_eq!(p.session.file_revision, 3);
     let fc = &p.session.messages.last().expect("assistant").file_changes;
     assert_eq!(fc.len(), 1);
+    assert!(fc[0].pinned);
     assert_eq!(
         (fc[0].call, fc[0].path.as_str(), &fc[0].before),
         (Some(call), "/w/a.txt", &FileState::Absent)

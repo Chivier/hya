@@ -1127,6 +1127,10 @@ pub struct FileChange {
     #[prost(bool, tag = "3")]
     #[serde(rename = "observed", skip_serializing_if = "crate::protojson::is_default")]
     pub observed: bool,
+    /// True when the path is a resolved destination and must not be redirected.
+    #[prost(bool, tag = "4")]
+    #[serde(rename = "pinned", skip_serializing_if = "crate::protojson::is_default")]
+    pub pinned: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
