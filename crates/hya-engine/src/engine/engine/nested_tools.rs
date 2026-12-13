@@ -311,7 +311,8 @@ impl TurnNestedTools {
         let exec = ExecutionContext::default();
         let (result, mut capture) = loop {
             let (slot, cap, queried) =
-                prepare_capture(&resolved, &input, &ctx, reported.as_deref()).await?;
+                prepare_capture(&self.binding, &resolved, &input, &ctx, reported.as_deref())
+                    .await?;
             self.validate().await.map_err(core_err)?;
             let run_in = (*input).clone();
             if let Some(r) = perm
