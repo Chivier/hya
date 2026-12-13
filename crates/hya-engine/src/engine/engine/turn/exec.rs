@@ -137,7 +137,7 @@ impl TurnContext {
         input: &Value,
         rep: Option<&ReportedEffects>,
     ) -> ToolCallEffects {
-        call_effects(&self.binding, r, input, rep)
+        call_effects(self.wd(), r, input, rep)
     }
 }
 
@@ -1267,7 +1267,12 @@ impl TurnToolGate<'_> {
                     Some(r) = poll_running(&subs, &mut running) => ready.push(r),
                     Some((idx, consent)) = parked.next(), if !cancel.is_cancelled() && !self.state.done => {
                         let slot = slots[idx].as_mut().unwrap_or_else(|| unreachable!("parked call"));
-                        if let Ok(p) = &mut slot.prepared { p.approval = None; }
+                        if let Ok(p) = &mut slot.prepared {
+                            p.approval = None;
+                            if let Ok((r, _)) = &p.tool {
+                                p.effects = Some(ctx.effects(r, &p.input, p.reported.as_deref()));
+                            }
+                        }
                         slot.consent = Some(consent);
                         continue;
                     }
@@ -1583,11 +1588,11 @@ impl TurnToolGate<'_> {
                                 }
                             }
                         }
-                        let (slot, cap) = match prepare_capture(
+                        let (slot, cap, queried) = match prepare_capture(
                             resolved,
                             &call.input,
                             &tctx,
-                            reported.as_ref().and(effects.as_ref()),
+                            reported.as_deref(),
                         )
                         .await
                         {
@@ -1633,7 +1638,7 @@ impl TurnToolGate<'_> {
                                         resolved,
                                         &tctx,
                                         run_in,
-                                        effects.as_ref(),
+                                        queried.as_ref().or(effects.as_ref()),
                                         jobs,
                                         &execution,
                                         slot,
@@ -2022,28 +2027,43 @@ pub(crate) async fn prepare_capture(
     resolved: &ResolvedTool,
     input: &Value,
     ctx: &ToolCtx,
-    queried: Option<&ToolCallEffects>,
-) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
+    reported: Option<&ReportedEffects>,
+) -> Result<
+    (
+        Option<OwnedSemaphorePermit>,
+        FileCapture,
+        Option<ToolCallEffects>,
+    ),
+    ToolError,
+> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
-    let mut cap =
-        FileCapture::before_with_effects(resolved.tool.name(), input, &ctx.workdir, queried).await;
-    if let Some(effects) = queried {
+    // A link may have moved while the call waited for approval or a bundle slot.
+    // Use the same current targets for the snapshot and the tool's reservations.
+    let queried = reported.map(|rep| call_effects(&ctx.workdir, resolved, input, Some(rep)));
+    let mut cap = FileCapture::before_with_effects(
+        resolved.tool.name(),
+        input,
+        &ctx.workdir,
+        queried.as_ref(),
+    )
+    .await;
+    if let Some(effects) = &queried {
         capture_reported_writes(&mut cap, ctx, effects).await;
     }
-    Ok((slot, cap))
+    Ok((slot, cap, queried))
 }
 
-pub(crate) fn call_effects(
-    b: &TurnBinding,
+fn call_effects(
+    wd: &Path,
     r: &ResolvedTool,
     input: &Value,
     reported: Option<&ReportedEffects>,
 ) -> ToolCallEffects {
-    let dec = r.call_effects(input, b.workdir());
+    let dec = r.call_effects(input, wd);
     let mut ef = match reported {
         None => dec,
         Some(rep) => {
-            let mut eff = rep.resolve(b.workdir());
+            let mut eff = rep.resolve(wd);
             if r.has_declared_effects() {
                 eff.read_set.extend(dec.read_set);
                 eff.write_set.extend(dec.write_set);
