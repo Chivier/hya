@@ -20,6 +20,7 @@ use crate::app::{
         cached_auth_file, merge_account_headers,
     },
     model_cache::{self as mc, CachedModel, CatalogScope, LiteLlmPrices},
+    provider_control::SavedProviderKey,
     provider_kinds::ProviderKinds,
 };
 use crate::provider::{
@@ -1781,7 +1782,7 @@ pub(crate) async fn probe_provider(
     id: &str,
     kind: &str,
     url: &str,
-    key: Option<&str>,
+    key: SavedProviderKey<'_>,
     proxy: Option<&str>,
     kinds: &ProviderKinds,
 ) -> Result<DiscoveryResult, ConfigEditError> {
@@ -1790,7 +1791,7 @@ pub(crate) async fn probe_provider(
         .cloned()
         .ok_or_else(|| ConfigEditError::Invalid(unknown_kind(kind, kinds)))?;
     require_endpoint(kinds, id, kind, url).map_err(ConfigEditError::Invalid)?;
-    let p = ParsedProvider {
+    let mut p = ParsedProvider {
         id: id.into(),
         kind: kind.into(),
         base_url: url.into(),
@@ -1798,12 +1799,30 @@ pub(crate) async fn probe_provider(
             .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?,
         ..Default::default()
     };
-    let cred = ProviderCred {
-        token: key
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned),
-        ..Default::default()
+    let cred = match key {
+        SavedProviderKey::Keep => {
+            // Use the same account, headers and endpoint as live discovery
+            // when previewing the current provider with its saved credentials.
+            let models = load_models_at(&super::active_models_path()?)?;
+            if let Some(existing) = models.providers.get(id).filter(|e| e.enabled)
+                && let (known_kind, known_url) = existing.endpoint(id)?
+                && known_url.trim_end_matches('/') == url
+                && kinds
+                    .protocol(known_kind)
+                    .is_some_and(|k| k.kind() == pr.kind())
+            {
+                p.api_key = existing.api_key.clone();
+                p.headers = expand_hdrs(&existing.headers, true)?;
+                resolve_cred(&p)?
+            } else {
+                ProviderCred::default()
+            }
+        }
+        SavedProviderKey::Set(token) => ProviderCred {
+            token: Some(token.to_owned()),
+            ..Default::default()
+        },
+        SavedProviderKey::Remove => ProviderCred::default(),
     };
     Ok(discover(kinds, &p, &cred, pr).await)
 }
@@ -2710,7 +2729,7 @@ assets:
 
     #[tokio::test]
     async fn removing_the_endpoint_preserves_models_that_override_the_protocol() {
-        use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
+        use crate::app::provider_control::persist_provider_upsert;
         let kinds = endpoint_kinds().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.toml");

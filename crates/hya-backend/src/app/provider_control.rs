@@ -58,6 +58,7 @@ pub struct ProviderManager {
     logins: Arc<crate::app::provider_login::ProviderLogins>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SavedProviderKey<'a> {
     Keep,
     Set(&'a str),

@@ -1883,11 +1883,11 @@ pub(crate) async fn cmd_provider(
     db: String,
     flags: &crate::app::RuntimeFlags,
 ) -> Result<()> {
-    let confirm_rep = |id: &str, yes: bool| -> Result<Option<config::ProviderDeclaration>> {
-        let current = config::provider_declarations()?
+    let confirm_rep = |id: &str, yes: bool| -> Result<()> {
+        if let Some(ex) = config::provider_declarations()?
             .into_iter()
-            .find(|p| p.id == id);
-        if let Some(ex) = &current {
+            .find(|p| p.id == id)
+        {
             ensure!(
                 yes || confirm(&format!(
                     "Provider `{id}` exists ({}, {}). Replace it?",
@@ -1896,14 +1896,15 @@ pub(crate) async fn cmd_provider(
                 "provider `{id}` left unchanged"
             );
         }
-        Ok(current)
+        Ok(())
     };
     match cmd {
         ProviderCommand::Add(args) => {
             let named = match &args.name {
                 Some(n) => {
                     check_provider_id(n).map_err(anyhow::Error::msg)?;
-                    Some((n.clone(), confirm_rep(n, args.yes)?))
+                    confirm_rep(n, args.yes)?;
+                    Some(n.clone())
                 }
                 None => None,
             };
@@ -2005,31 +2006,17 @@ pub(crate) async fn cmd_provider(
                 )?
             };
             let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
-            let (id, current) = match named {
-                Some(pair) => pair,
+            let id = match named {
+                Some(id) => id,
                 None => {
                     let sug = suggested_id(&base_url);
                     let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
                         let id = if a.is_empty() { sug.clone() } else { a };
                         check_provider_id(&id).map(|()| id)
                     })?;
-                    let current = confirm_rep(&id, args.yes)?;
-                    (id, current)
+                    confirm_rep(&id, args.yes)?;
+                    id
                 }
-            };
-            // Probe a retained key only for the same provider and endpoint.
-            let retained_key = if keep_key
-                && current.is_some_and(|p| {
-                    p.base_url.trim_end_matches('/') == base_url
-                        && kinds
-                            .protocol(&p.kind)
-                            .is_some_and(|pr| pr.kind() == protocol)
-                })
-                && let Some(auth::AuthCredential::Api { token }) = auth::load_credential(&id)?
-            {
-                Some(token)
-            } else {
-                None
             };
             let probe_proxy = match &proxy {
                 Some(p) => Some(p.clone()),
@@ -2040,11 +2027,18 @@ pub(crate) async fn cmd_provider(
             } else {
                 eprintln!("Fetching models from {base_url}/models …");
             }
+            let key_op = if keep_key {
+                SavedProviderKey::Keep
+            } else {
+                api_key
+                    .as_deref()
+                    .map_or(SavedProviderKey::Remove, SavedProviderKey::Set)
+            };
             let disc = config::probe_provider(
                 &id,
                 &protocol,
                 &base_url,
-                retained_key.as_deref().or(api_key.as_deref()),
+                key_op,
                 probe_proxy.as_deref(),
                 &kinds,
             )
@@ -2083,13 +2077,6 @@ pub(crate) async fn cmd_provider(
                     "provider not saved: {reason}"
                 );
             }
-            let key_op = if keep_key {
-                SavedProviderKey::Keep
-            } else {
-                api_key
-                    .as_deref()
-                    .map_or(SavedProviderKey::Remove, SavedProviderKey::Set)
-            };
             persist_provider_upsert(
                 &active_config_path(),
                 &id,
