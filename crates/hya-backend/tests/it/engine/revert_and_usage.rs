@@ -366,6 +366,63 @@ async fn undo_does_not_follow_a_replaced_destination() {
 }
 
 #[tokio::test]
+async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
+    let dir = support::TestDir::new("revert-skipped-link");
+    let root = dir.path().canonicalize().unwrap();
+    let link = root.join("link");
+    let target = root.join("target");
+    let other = root.join("other");
+    std::fs::write(&target, "before").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let script = [
+        text_turn("moved"),
+        tool_turn("write", json!({"path":"link","content":"edited"})),
+    ]
+    .concat();
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("link moved during write").await;
+    let message = *fx.visible().await.last().unwrap();
+    // Two tool calls can record changes under the same assistant message.
+    for before in [
+        FileState::Absent,
+        FileState::Omitted {
+            size: 0,
+            reason: "link target changed during write".into(),
+        },
+    ] {
+        fx.engine
+            .store()
+            .append_event(
+                fx.session,
+                &Event::FilesChanged {
+                    session: fx.session,
+                    message,
+                    call: None,
+                    files: vec![hya_native_v3_wire::domain::FileChange {
+                        path: link.to_str().unwrap().into(),
+                        before,
+                        observed: false,
+                        pinned: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    fx.prompt("stable write").await;
+    assert_eq!(read_opt(&target).as_deref(), Some("edited"));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    fx.engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&other).as_deref(), Some("other"));
+    assert_eq!(read_opt(&target).as_deref(), Some("before"));
+}
+
+#[tokio::test]
 async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
     let dir = support::TestDir::new("revert-retarget");
     let root = dir.path().canonicalize().unwrap();
