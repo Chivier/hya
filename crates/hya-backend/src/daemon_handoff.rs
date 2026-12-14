@@ -2085,7 +2085,9 @@ mod tests {
             send_json_with_fds(&mut s, &resp, &[tcp_lis.as_raw_fd()])
                 .await
                 .unwrap();
-            drop(tcp_lis);
+            // As in HandoffCommit, retain the sender's listener until the receiver
+            // owns its copy. Closing it in transit can cause early EOF on macOS.
+            tcp_lis
         });
 
         let mut client = UnixStream::connect(&sock_path).await.unwrap();
@@ -2096,10 +2098,10 @@ mod tests {
             recv_json_with_fds(&mut client, 4).await.unwrap();
         assert!(matches!(resp, ControlResponse::Committed));
         assert_eq!(fds.len(), 1);
-        server_task.await.unwrap();
 
-        // Adopt the transferred TCP listener FD and accept a fresh TCP connection on the exact port.
+        // Drop the original after adoption, before any client connects.
         let adopted = owned_fd_to_tcp_listener(fds.pop().unwrap()).unwrap();
+        drop(server_task.await.unwrap());
         assert_eq!(adopted.local_addr().unwrap(), addr);
 
         let connect_task = tokio::spawn(async move {
