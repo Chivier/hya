@@ -236,6 +236,12 @@ Device enrollment, storage, bridge and attach commands run on the client.
 | `update ID --revision N [--allow-shell BOOL] [--allow-bash BOOL] [--expires TTL \| --no-expiry]` | Change a visitor grant and interrupt its current connections. The revision must match. |
 | `revoke-grant ID`, `revoke DEVICE_ID`, `revoke-all --confirm` | Remove one grant, all grants for a device, or all paired grants and open invitations. |
 
+In a local TUI, run `/connect-remote --name studio` and paste the pairing
+URL into the hidden field. Run `/disconnect-remote` to return to the local
+daemon. Reconnect with `/connect-remote @studio`. If you omit `--name`, the
+TUI generates a name and shows it when connected. `hya remote list` also
+lists these saved targets.
+
 Both invitation commands accept `--qr`, `--require-confirmation`,
 `--invite-ttl SECONDS` (default 120, maximum 600), and `--expires TTL`.
 A grant has no expiry by default. TTL takes positive seconds or an integer

@@ -36,12 +36,12 @@ export function parseArguments(argv: string[], cwd = process.cwd()): Options | n
 }
 
 export const relayLinkEnv = "HYA_RELAY_LINK"
-export type BridgeFlags = { transport?: "auto" | "grpc" | "ws"; relayCa?: string }
-export type BridgeReady = { url: string; room: string; proxy: string; label: string; token?: string }
+export type BridgeFlags = { name?: string; transport?: "auto" | "grpc" | "ws"; relayCa?: string }
+export type BridgeReady = { savedTarget?: string; url: string; room: string; proxy: string; label: string; token?: string }
 export type BridgeProcess = { pid?: number; write(text: string): void; end(): void; stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>; exited: Promise<number>; kill(signal?: "SIGTERM" | "SIGKILL"): void }
 export type Bridge = BridgeReady & { exited: Promise<number>; readonly stopping: boolean; lastLine(): string | undefined; stop(graceMs?: number): Promise<void> }
 export class BridgeError extends Error { constructor(message: string) { super(message); this.name = "BridgeError" } }
-const linkPattern = /\bhya(?:\+insecure)?:\/\/[^\s#]*#\S*/gi, bridgePrefix = /^(?:error:\s*)?(?:hya bridge:\s*)?/i, transports = ["auto", "grpc", "ws"] as const
+const linkPattern = /hya(?:-pair|\+insecure)?:\/\/[^\s#]*#\S*/gi, bridgePrefix = /^(?:error:\s*)?(?:hya bridge:\s*)?/i, transports = ["auto", "grpc", "ws"] as const
 export const containsRelayLink = (text: string) => { linkPattern.lastIndex = 0; return linkPattern.test(text) }
 export const redactRelayLinks = (text: string) => text.replace(linkPattern, (l) => `${l.slice(0, l.indexOf("#"))}#…`)
 export function shellQuote(value: string): string {
@@ -80,16 +80,18 @@ export function formatStandaloneResumeHint(options: StandaloneResumeOptions, ses
   return cmd ? `Resume this session with:\n${cmd}\n` : undefined
 }
 export const historyEntry = (text: string) => containsRelayLink(text) ? text.replace(linkPattern, "").replace(/[ \t]+/g, " ").trim() : text
-export const looksLikeRelayLink = (link: string) => /^hya(?:\+insecure)?:\/\/[^\s#]+#\S+$/i.test(link.trim())
+const isPairingLink = (value: string) => /^hya-pair:\/\/v2\/#[A-Za-z0-9_-]+$/.test(value)
+export const looksLikeRelayLink = (link: string) => isPairingLink(link.trim()) || /^hya(?:\+insecure)?:\/\/[^\s#]+#\S+$/i.test(link.trim())
 export const bridgeArgv = (bin: string, flags: BridgeFlags = {}) => [bin, "relay", "bridge", "-", "--json", "--exit-with-stdin", ...(flags.transport ? ["--transport", flags.transport] : []), ...(flags.relayCa ? ["--ca", flags.relayCa] : [])]
 export function parseConnectRemote(args: readonly string[]): { link?: string; flags: BridgeFlags } {
   const flags: BridgeFlags = {}; let link: string | undefined
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!; if (!a) continue
     if (a === "--transport") { const v = args[++i]; if (!v || !(transports as readonly string[]).includes(v)) throw new Error("--transport takes auto, grpc, or ws"); flags.transport = v as BridgeFlags["transport"] }
-    else if (a === "--relay-ca") { const v = args[++i]; if (!v) throw new Error("--relay-ca needs a PEM file"); flags.relayCa = v }
-    else if (a.startsWith("--") && !containsRelayLink(a)) throw new Error(`Unknown option ${a} · usage: /connect-remote [<link>] [--transport auto|grpc|ws] [--relay-ca <pem>]`)
-    else if (link !== undefined) throw new Error("Usage: /connect-remote [<link>] [--transport auto|grpc|ws] [--relay-ca <pem>] (one link)")
+    else if (a === "--name") { const v = args[++i]; if (!v || v.startsWith("--") || containsRelayLink(v)) throw new Error("--name needs a workstation name"); flags.name = v }
+    else if (a === "--relay-ca") { const v = args[++i]; if (!v || containsRelayLink(v)) throw new Error("--relay-ca needs a PEM file"); flags.relayCa = v }
+    else if (a.startsWith("--") && !containsRelayLink(a)) throw new Error(`Unknown option ${a} · usage: /connect-remote [<link>|@name] [--name NAME] [--transport auto|grpc|ws] [--relay-ca <pem>]`)
+    else if (link !== undefined) throw new Error("Usage: /connect-remote [<link>|@name] [--name NAME] [--transport auto|grpc|ws] [--relay-ca <pem>] (one link)")
     else link = a
   }
   return link === undefined ? { flags } : { link, flags }
@@ -108,18 +110,33 @@ async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: stri
   if (buf.trim()) onLine(buf.trim())
 }
 export const spawnBridge = (argv: string[]): BridgeProcess => { const c = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: bridgeEnv() }); return { pid: c.pid, stdout: c.stdout, stderr: c.stderr, exited: c.exited, write: (t) => { c.stdin.write(t); void c.stdin.flush() }, end: () => { try { void c.stdin.end() } catch {} }, kill: (s = "SIGTERM") => { try { c.kill(s) } catch {} } } }
-export async function startBridge({ bin, link, flags = {}, spawn = spawnBridge, timeoutMs = 20_000, onLine }: { bin: string; link: string; flags?: BridgeFlags; spawn?: (argv: string[]) => BridgeProcess; timeoutMs?: number; onLine?: (line: string) => void }): Promise<Bridge> {
-  if (!looksLikeRelayLink(link)) throw new BridgeError("that is not a relay link (hya://…#… or hya+insecure://…#…)")
-  let child: BridgeProcess; try { child = spawn(bridgeArgv(bin, flags)) } catch (e) { throw new BridgeError(`could not run ${bin} bridge: ${e instanceof Error ? e.message : String(e)}`) }
+export async function startBridge({ bin, link, flags = {}, spawn = spawnBridge, timeoutMs = isPairingLink(link.trim()) ? 660_000 : 20_000, onLine, signal }: { bin: string; link: string; flags?: BridgeFlags; spawn?: (argv: string[]) => BridgeProcess; timeoutMs?: number; onLine?: (line: string) => void; signal?: AbortSignal }): Promise<Bridge> {
+  if (signal?.aborted) throw new BridgeError("Connection cancelled")
+  link = link.trim()
+  const enrolling = isPairingLink(link), saved = link.startsWith("@")
+  if (!saved && !looksLikeRelayLink(link)) throw new BridgeError("that is not a relay link (use hya-pair://v2/#…, a relay link, or @name)")
+  if ((enrolling || saved) && (flags.transport || flags.relayCa)) throw new BridgeError("Paired connections use the transport and certificate from the invitation")
+  if (!enrolling && flags.name) throw new BridgeError("--name only applies to a new pairing URL")
+  const name = enrolling ? flags.name ?? `paired-${crypto.randomUUID().slice(0, 8)}` : saved ? link.slice(1) : undefined
+  if (name !== undefined && (!name.trim() || /[\x00-\x1f\x7f]/.test(name) || containsRelayLink(name))) throw new BridgeError("Invalid workstation name")
+  // A new device proves possession once. Keep its original bridge alive on
+  // the private stdin pipe, including while the host compares the code.
+  const argv = enrolling ? [bin, "remote", "join", "-", "--json", "--bridge", "--label", "Hya TUI", `--name=${name}`]
+    : saved ? [bin, "remote", "bridge", "--json", "--exit-with-stdin", "--", name!]
+    : bridgeArgv(bin, flags)
+  let child: BridgeProcess; try { child = spawn(argv) } catch (e) { throw new BridgeError(`could not run ${bin} bridge: ${e instanceof Error ? e.message : String(e)}`) }
   let last: string | undefined, stopping = false, resolveReady!: (r: BridgeReady | string) => void, timer: ReturnType<typeof setTimeout> | undefined
   const stderrDone = readLines(child.stderr, (raw) => { const l = redactRelayLinks(stripTerminalControls(raw)); if (l.trim()) { last = l; onLine?.(l) } })
   const ready = new Promise<BridgeReady | string>((r) => (resolveReady = r))
   void readLines(child.stdout, (l) => resolveReady(parseBridgeReady(l) ?? "hya bridge printed an unexpected readiness line (is --hya an older hya?)"))
-  child.write(`${link}\n`)
+  if (!saved) child.write(`${link}\n`)
   const stop = async (graceMs = 2_000) => { stopping = true; child.end(); const t1 = setTimeout(() => child.kill("SIGTERM"), graceMs), t2 = setTimeout(() => child.kill("SIGKILL"), graceMs + 3_000); await child.exited.catch(() => undefined); clearTimeout(t1); clearTimeout(t2) }
+  const cancel = () => resolveReady("Connection cancelled")
+  signal?.addEventListener("abort", cancel, { once: true })
   const out = await Promise.race([ready, child.exited.then(async (code) => { await Promise.race([stderrDone, Bun.sleep(500)]); return last ? last.replace(bridgePrefix, "") : `hya bridge exited with code ${code}` }), new Promise<string>((r) => { timer = setTimeout(() => r(`no answer from the relay within ${Math.round(timeoutMs / 1000)} s${last ? ` (${last.replace(bridgePrefix, "")})` : ""}`), timeoutMs) })])
+  signal?.removeEventListener("abort", cancel)
   if (timer) clearTimeout(timer); if (typeof out === "string") { await stop(0); throw new BridgeError(out) }
-  return { ...out, exited: child.exited, get stopping() { return stopping }, lastLine: () => last, stop }
+  return { ...out, ...(name ? { savedTarget: name } : {}), exited: child.exited, get stopping() { return stopping }, lastLine: () => last, stop }
 }
 
 export class BackendError extends Error { constructor(message: string, readonly detail = "", readonly exitCode?: number) { super(message); this.name = "BackendError" } }

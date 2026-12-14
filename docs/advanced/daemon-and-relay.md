@@ -115,6 +115,16 @@ hya remote --on studio me
 hya remote attach studio
 ```
 
+You can also pair without leaving the local TUI. Type
+`/connect-remote --name studio`, press Enter, and paste the invitation into
+the hidden **Relay link** field. The TUI shows the confirmation code while
+it waits for approval. Cancel a pending connection with `/disconnect-remote`.
+A session invitation opens that conversation directly.
+Use `/disconnect-remote` to switch back to the local daemon, then
+`/connect-remote @studio` to reconnect using the saved device. Omitting
+`--name` generates a unique name, visible in `hya remote list`. The
+`--transport` and `--relay-ca` flags apply only to legacy links.
+
 With `--require-confirmation` the client displays a six-digit code and waits.
 In a second terminal on the host, run `hya remote pairing INVITATION_ID`.
 If the client disconnects before approval, the pending code is discarded.

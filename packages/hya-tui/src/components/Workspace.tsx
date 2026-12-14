@@ -1,8 +1,8 @@
 import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
-import { notConnectedStatus, readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
-import { historyEntry } from "../cli"
+import { notConnectedStatus, readOnlyStatus, relayLinkRefusedStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
+import { containsRelayLink, historyEntry } from "../cli"
 import { commandSuggestionLimit, suggestCommandInput, type CommandSuggestion } from "../commands"
 import { chipRows, createQuitGuard, escapeAction, foldsPaste, imageMentionPaths, initialVimState, InputHistory, insertMention, isShellInput, maxAttachmentRows, mentionAt, pastedPaths, quitWindowMs, sanitizePaste, spacedImageMentions, vimKey, type AttachmentPreview, type ChipRow, type MentionToken, type VimResult } from "../composer/input"
 import { ExtensionPane, ExtensionPanel } from "../extensions/Host"
@@ -149,14 +149,18 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     store.setPaneLayout({ ...store.state.paneLayout, active: p.id }); store.setProjectsFocus(true); store.set("status", "Projects sidebar shown, focused")
   }
   const insertAtCursor = (t: string) => { if (!editor || editor.isDestroyed || !t) return; const after = editor.plainText.slice(editor.cursorOffset, editor.cursorOffset + 1); editor.insertText(/^\s/.test(after) && t.endsWith(" ") ? t.slice(0, -1) : t) }
+  // Check before folding long pastes into chips. Neither the draft nor
+  // the prompt history should ever acquire an invitation by accident.
+  const refuseRelayPaste = () => { store.addTranscriptNotice(relayLinkRefusedStatus); store.followTranscript() }
   function pasteText(cleaned: string) {
+    if (containsRelayLink(cleaned)) { refuseRelayPaste(); return }
     if (!editor) return; const paths = pastedPaths(cleaned)
     if (paths) { const work = controller.pastePaths(paths).then((r) => { insertAtCursor(r.insert); setPasteNotice(r.notices.length ? r.notices.join(" · ") : undefined) }).catch((e: unknown) => { if (editor && !editor.isDestroyed) editor.insertText(cleaned); setPasteNotice(`Paste failed: ${e instanceof Error ? e.message : String(e)}`) }).finally(() => { if (pendingPaste === work) pendingPaste = undefined }); pendingPaste = work; return }
     if (foldsPaste(cleaned, store.state.structure.composer.paste)) insertAtCursor(`${controller.chips.addPaste(cleaned).token} `); else editor.insertText(cleaned)
   }
   async function pasteClipboard(raw: boolean): Promise<boolean> {
     if (!editor) return false
-    const work = (async () => { const r = await controller.clipboard(); if (r.kind === "none") { setPasteNotice(r.reason); return }; if (r.kind === "image" && !raw) { insertAtCursor(`${(await controller.clipboardImage(r.bytes)).token} `); return }; const text = r.kind === "text" ? r.text : ""; if (raw) editor?.insertText(text.replace(/\r\n?/g, "\n")); else if (sanitizePaste(text)) pasteText(sanitizePaste(text)) })().finally(() => { if (pendingPaste === work) pendingPaste = undefined })
+    const work = (async () => { const r = await controller.clipboard(); if (r.kind === "none") { setPasteNotice(r.reason); return }; if (r.kind === "image" && !raw) { insertAtCursor(`${(await controller.clipboardImage(r.bytes)).token} `); return }; const text = r.kind === "text" ? r.text : ""; if (raw && containsRelayLink(text)) refuseRelayPaste(); else if (raw) editor?.insertText(text.replace(/\r\n?/g, "\n")); else if (sanitizePaste(text)) pasteText(sanitizePaste(text)) })().finally(() => { if (pendingPaste === work) pendingPaste = undefined })
     pendingPaste = work; await work; return true
   }
   const expandChip = (id: number) => { const c = controller.chips.get(id); if (!editor || !c || c.kind === "image" || c.text === undefined) return false; const t = editor.plainText, at = t.indexOf(c.token); if (at < 0) return false; editor.replaceText(t.slice(0, at) + c.text + t.slice(at + c.token.length)); editor.cursorOffset = at + c.text.length; return true }
@@ -232,7 +236,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     }
     handlers[action]?.()
   }
-  const onWorkspacePaste = (ev: PasteEvent) => { ev.preventDefault(); ev.stopPropagation(); const text = new TextDecoder().decode(ev.bytes); if (store.state.secretEntry) { controller.secretPaste(text); return }; if (store.state.picker) return; if (overlayOpen()) { if (store.state.activeView) controller.viewPaste(text); return }; const cleaned = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r\n?/g, "\n"); if (ui.command?.active()) { ui.command.paste(cleaned); return }; const pane = focusedPane(store.state); if (pane) ui.paneInputs?.get(pane.id)?.onPaste?.(ev) }
+  const onWorkspacePaste = (ev: PasteEvent) => { ev.preventDefault(); ev.stopPropagation(); const text = new TextDecoder().decode(ev.bytes); if (store.state.secretEntry) { controller.secretPaste(text); return }; if (store.state.picker) return; if (overlayOpen()) { if (store.state.activeView) controller.viewPaste(text); return }; const cleaned = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r\n?/g, "\n"); if (ui.command?.active()) { if (containsRelayLink(cleaned)) refuseRelayPaste(); else ui.command.paste(cleaned); return }; const pane = focusedPane(store.state); if (pane) ui.paneInputs?.get(pane.id)?.onPaste?.(ev) }
   const onEditorPaste = (ev: PasteEvent) => { const cleaned = sanitizePaste(new TextDecoder().decode(ev.bytes)); if (editor) { if (!cleaned) void pasteClipboard(false); else pasteText(cleaned) } }
 
   ui.pasteClipboard = pasteClipboard; ui.expandChip = (i) => { const exp = controller.chips.present(editor?.plainText ?? "").filter((c) => c.kind !== "image"), c = i === undefined ? exp[0] : exp[i - 1]; return c ? expandChip(c.id) : false }
@@ -264,7 +268,7 @@ export function Composer(props: ComposerLayoutProps) {
 export function MessagePane(props: ComposerProps) {
   const { store } = useApp()
   const [composerHeight, setComposerHeight] = createSignal<() => number>()
-  const updateBanner = () => sessionUpdateBanner(store.state)
+  const updateBanner = () => store.state.remoteProgress ?? sessionUpdateBanner(store.state)
   const promptVisible = () => {
     // The dock is bottom-aligned above the composer and footer. Its last row is the hint.
     const measure = composerHeight()

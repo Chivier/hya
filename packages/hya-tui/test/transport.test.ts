@@ -178,6 +178,18 @@ describe("Relay bridge helpers", () => {
     expect(historyEntry(`/connect-remote ${link} --transport ws`)).toBe("/connect-remote --transport ws")
   })
 
+  test("paired links are secrets, including malformed and embedded invitations", () => {
+    const offer = "hya-pair://v2/#Secret_Qf-42"
+    expect(looksLikeRelayLink(offer)).toBe(true)
+    expect(looksLikeRelayLink(offer + "?")).toBe(false)
+    expect(containsRelayLink(`retry (${offer}?)`)).toBe(true)
+    expect(redactRelayLinks(`url ${offer}`)).toBe("url hya-pair://v2/#…")
+    expect(historyEntry(`/connect-remote ${offer} --name desk`)).toBe("/connect-remote --name desk")
+    expect(parseConnectRemote(["--name", "desk"])).toEqual({ flags: { name: "desk" } })
+    expect(() => parseConnectRemote(["--name", offer])).toThrow()
+    expect(() => parseConnectRemote(["--relay-ca", offer])).toThrow()
+  })
+
   test("parseConnectRemote parses optional link and transport/CA flags", () => {
     expect(parseConnectRemote(["hya://r/1#k", "--transport", "ws", "--relay-ca", "/ca.pem"])).toEqual({
       link: "hya://r/1#k",
@@ -203,6 +215,49 @@ describe("Relay bridge helpers", () => {
     expect(takeServerToken(env)).toBe("sec")
     expect(env.HYA_SERVER_TOKEN).toBeUndefined()
     expect(env.HYA_RELAY_LINK).toBeUndefined()
+  })
+
+  test("paired bridges read the URL only through stdin and reconnect by saved target", async () => {
+    const offer = "hya-pair://v2/#Secret_Qf-42"
+    const args: string[][] = [], writes: string[] = []
+    const spawn = (argv: string[]): BridgeProcess => {
+      args.push(argv)
+      let exit!: (code: number) => void
+      const exited = new Promise<number>((resolve) => { exit = resolve })
+      return {
+        write: (s) => writes.push(s), end: () => exit(0), kill: () => exit(1), exited,
+        stdout: new Response('{"url":"http://127.0.0.1:8000","token":"private"}\n').body!,
+        stderr: new Response("").body!,
+      }
+    }
+    const open = (link: string, flags = {}) => startBridge({ bin: "hya", link, flags, spawn })
+    const first = await open(offer, { name: "desk" })
+    expect(first.savedTarget).toBe("desk")
+    await first.stop()
+    const again = await open("@desk")
+    expect(again.savedTarget).toBe("desk")
+    await again.stop()
+    await expect(open(offer, { transport: "ws" })).rejects.toThrow("Paired connections")
+    await expect(open("@" + offer)).rejects.toThrow("Invalid workstation name")
+    await expect(open("@desk", { name: "other" })).rejects.toThrow("--name")
+    expect(args).toEqual([
+      ["hya", "remote", "join", "-", "--json", "--bridge", "--label", "Hya TUI", "--name=desk"],
+      ["hya", "remote", "bridge", "--json", "--exit-with-stdin", "--", "desk"],
+    ])
+    expect(writes).toEqual([offer + "\n"])
+  })
+
+  test("cancelling a pending confirmation closes the private pipe", async () => {
+    const controller = new AbortController()
+    let exit!: (code: number) => void, closed = false
+    const exited = new Promise<number>((resolve) => { exit = resolve })
+    const pending = startBridge({ bin: "hya", link: "hya-pair://v2/#pending", signal: controller.signal, spawn: () => ({
+      write: () => {}, end: () => { closed = true; exit(0) }, kill: () => exit(1), exited,
+      stdout: new ReadableStream(), stderr: new Response("").body!,
+    }) })
+    controller.abort()
+    await expect(pending).rejects.toThrow("Connection cancelled")
+    expect(closed).toBe(true)
   })
 
   test("startBridge delivers link on stdin, resolves ready payload, and stops cleanly", async () => {
@@ -616,7 +671,7 @@ describe("Lifecycle controllers and single-RPC startup", () => {
         if (u.pathname === "/v2/sessions/s1/fork") return Response.json({ session: fork })
         if (u.pathname === "/v2/sessions") return Response.json({ sessions: [session, fork] })
         if (u.pathname === "/v2/sessions/s2") return Response.json(fork)
-        if (visitor && ["/v2/providers", "/v2/commands", "/v2/projects/trust"].includes(u.pathname)) {
+        if (visitor && ["/v2/providers", "/v2/commands", "/v2/skills", "/v2/projects/trust"].includes(u.pathname)) {
           blocked.push(u.pathname)
           return new Response("", { status: 403 })
         }
@@ -634,6 +689,7 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     try {
       await ctrl.start()
       for (let i = 0; i < 100 && !streams.length; i++) await Bun.sleep(10)
+      ctrl.refreshSessionCatalog()
       expect(store.state.remoteVisitor).toBe(visitor)
       expect(store.state.selected?.id).toBe(session.id)
       expect(streams[0]?.searchParams.get("includeDescendants")).toBe(visitor ? null : "true")
