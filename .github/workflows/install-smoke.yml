@@ -55,11 +55,15 @@ jobs:
           curl -fsSL "$INSTALL_URL" | sh -s -- --version "$version" --prefix "$prefix"
 
           test "$("$prefix/bin/hya" --version)" = "hya $version"
-          test "$("$prefix/lib/hya/bin/bun" --version)" = "1.4.2"
+          runtime="$prefix/lib/hya"
+          if [[ -d "$runtime/current/lib/hya" ]]; then
+            runtime="$runtime/current/lib/hya"
+          fi
+          test "$("$runtime/bin/bun" --version)" = "1.4.2"
           for name in bun-adapter claude-adapter tui tui-sdk tui-web; do
-            test -e "$prefix/lib/hya/$name"
+            test -e "$runtime/$name"
           done
-          grep -F "\"$version\"" "$prefix/lib/hya/tui/frontend-version.ts"
+          grep -F "\"$version\"" "$runtime/tui/frontend-version.ts"
           # Release archives ship no bundles; the installer adds the default
           # profile to the user bundle registry.
           test ! -d "$prefix/bundles"

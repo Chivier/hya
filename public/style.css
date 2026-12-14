@@ -345,8 +345,6 @@ button {
 
 .install-tabs {
   display: inline-flex;
-  flex-wrap: wrap;
-  justify-content: center;
   background-color: var(--bg-tabs);
   padding: 3px;
   border-radius: 6px;
@@ -362,6 +360,13 @@ button {
   border-radius: 4px;
   color: var(--muted-tab);
   transition: background-color 150ms ease, color 150ms ease;
+}
+
+@media (max-width: 450px) {
+  .install-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
 }
 
 .install-tab.active {
