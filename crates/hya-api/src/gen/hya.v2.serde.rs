@@ -2596,6 +2596,7 @@ crate::protojson::impl_de_msg!(
         (tui_extensions, "tuiExtensions" | "tui_extensions", plain),
         (bundles, "bundles", plain),
         (catalog_generation, "catalogGeneration" | "catalog_generation", num),
+        (remote_visitor, "remoteVisitor" | "remote_visitor", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

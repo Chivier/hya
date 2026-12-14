@@ -192,6 +192,8 @@ impl Scope {
             ..Default::default()
         };
         let mut out = pb::HydrateTuiResponse {
+            remote_visitor: true,
+            trusted: true,
             location: Some(loc),
             active_project: projects.first().cloned(),
             projects,

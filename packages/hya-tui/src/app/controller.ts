@@ -250,7 +250,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       else if (!remote && h.trust?.length && allowProjectDecisions) await allowProjectDecisions(h.trust, false, [directory, ...(h.activeProject?.roots ?? [])])
       const bootstrap = h.bootstrap ?? { location: h.location }; let missing = h.initialSessionMissing ? ` · ${h.initialSessionMissing}` : ""
       batch(() => {
-        store.applyBootstrap(bootstrap); store.set("remote", remote)
+        store.applyBootstrap(bootstrap); store.set("remote", remote); store.set("remoteVisitor", remote && h.remoteVisitor === true)
         store.applyCatalog({ sessions: h.sessions ?? [], interactions: bootstrap.interactions ?? [], models: bootstrap.models ?? [], agents: bootstrap.agents ?? [], providers: bootstrap.providers ?? [], commands: bootstrap.commands ?? [], ...(h.permissionModes ? { permissionModes: h.permissionModes } : {}), ...(h.projects ? { projects: h.projects } : {}) })
         store.set("commandDiagnostics", h.commandDiagnostics ?? []); store.setSkills({ skills: bootstrap.skills ?? [], diagnostics: h.skillDiagnostics ?? [] })
         if (h.bundles) store.set("bundles", h.bundles); projectOpeningBlocked = false; if (h.activeProject) activateProject(h.activeProject, { skipScopeRefresh: true })
@@ -265,10 +265,16 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       else if (startup.resume && !startup.resume.id) await resume(undefined, () => void newSession().catch(() => undefined))
       else if (startup.continue && !missing) missing += remote ? " · --continue needs a project" : " · no earlier session in this project"
       if (remote && !store.state.selected) missing += ` · ${noProjectStatus}`
-      if (remote && !store.state.activeProjectId && !startup.resume) openProjectOverlay()
+      if (remote && !store.state.remoteVisitor && !store.state.activeProjectId && !startup.resume) openProjectOverlay()
       if (!(!missing && store.state.status.startsWith("Resumed "))) status(webNotice(store.state.web) ?? `Connected to hya ${bootstrap.location?.version ?? h.location?.version ?? ""} · ? or /help for keys and commands${missing}`)
-      startGlobalStream({ skipInitialSync: true }); void refreshVcs(); void loadStartupResources(h.bundles !== undefined)
-      if (h.tuiExtensions !== undefined) loadPreloadedExtensions?.(h.tuiExtensions)
+      startGlobalStream({ skipInitialSync: true })
+      if (store.state.remoteVisitor) {
+        store.set("startupReady", true)
+        loadPreloadedExtensions?.([])
+      } else {
+        void refreshVcs(); void loadStartupResources(h.bundles !== undefined)
+        if (h.tuiExtensions !== undefined) loadPreloadedExtensions?.(h.tuiExtensions)
+      }
     } catch (e) { status(`Connection failed: ${String(e)} · ${connectionHint}`); store.set("view", "chat"); store.set("ready", true) }
   }
   async function switchServer(next: ServerSwitch): Promise<boolean> {
@@ -608,7 +614,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     }
     void (async () => {
       while (!closing && !ac.signal.aborted) {
-        try { await client.streamSession(sid, store.fold.lastSeq, onSessionFrame, ac.signal, async () => { await gapFill(sid); await refreshInteractions().catch(() => undefined); store.set("connected", true); if (conns++ > 0) refreshLater.schedule(); ready() }, true) }
+        try { await client.streamSession(sid, store.fold.lastSeq, onSessionFrame, ac.signal, async () => { await gapFill(sid); await refreshInteractions().catch(() => undefined); store.set("connected", true); if (conns++ > 0) refreshLater.schedule(); ready() }, !store.state.remoteVisitor) }
         catch (e) { if (!ac.signal.aborted && !backend.reconnectBusy()) store.set("connected", false); if (!ac.signal.aborted && !backend.reconnectBusy() && !backend.reconnectStopped() && !backend.bridgeDown) status(`Stream reconnecting: ${String(e)}`) }
         ready(); if (!ac.signal.aborted && !closing) { if (store.state.selected?.id === sid) store.markLiveLost(); backend.serverLost() }
         if (!ac.signal.aborted) await Bun.sleep(800)
@@ -1046,6 +1052,7 @@ export function createController({ client, store, directory, remote: startedRemo
   async function readCommands(sid = store.state.selected?.id): Promise<CommandSummary[]> { const l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(sid), diagnostics: [] }; if (store.state.selected?.id === sid) { store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics) }; return l.commands }
   async function readSkills(sid = store.state.selected?.id): Promise<SkillListing> { const [l] = await Promise.all([client.listSkills(sid), readCommands(sid)]); if (store.state.selected?.id === sid) store.setSkills(l); return l }
   async function refreshPinnedCatalog(sid = store.state.selected?.id) {
+    if (store.state.remoteVisitor) return
     const [agents, permissionModes] = await Promise.all([
       client.listAgents(sid).catch(() => undefined),
       client.listPermissionModes(sid).catch(() => undefined),
@@ -1056,15 +1063,24 @@ export function createController({ client, store, directory, remote: startedRemo
   }
   async function refresh() {
     const sid = store.state.selected?.id, interactionSnapshot = store.beginInteractionSnapshot()
+    if (store.state.remoteVisitor) {
+      // The workstation has already selected the catalog for this grant.
+      // A normal refresh requests private provider and command settings.
+      const [sessions, interactions, projects] = await Promise.all([client.listSessions(), client.listInteractions(), client.listProjects()])
+      store.applyCatalog({ sessions, interactions, projects, models: store.state.models, providers: [], commands: [] }, interactionSnapshot)
+      return
+    }
     const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(sid), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { if (store.state.selected?.id === sid) store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(sid), client.listPermissionModes(sid).catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
     const same = store.state.selected?.id === sid
     store.applyCatalog({ sessions, interactions, models, agents: same ? agents : store.state.agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes && same ? { permissionModes } : {}), ...(projects ? { projects } : {}) }, interactionSnapshot); if (skills && same) store.setSkills(skills)
   }
   async function refreshProjects() { try { store.setProjects(await client.listProjects()) } catch (e) { store.set("projectsError", errorLine(e)); throw e } }
   const refreshTodos = async () => { if (store.state.selected) store.set("todos", await client.getSessionTodo(store.state.selected.id).catch(() => store.state.todos)) }
-  async function refreshVcs() { store.setVcs(await client.getVcsStatus().catch(() => undefined)) }
+  async function refreshVcs() { if (!store.state.remoteVisitor) store.setVcs(await client.getVcsStatus().catch(() => undefined)) }
   function activateProject(project: ProjectInfo, o?: { skipScopeRefresh?: boolean }) { const nextScope = projectScope(project, directory, backend.remote), ch = store.state.activeProjectId !== project.id || client.directory !== nextScope; if (!store.state.projects.some((r) => r.id === project.id)) store.setProjects([project, ...store.state.projects]); store.set("activeProjectId", project.id); client.setDirectory(nextScope); if (ch && !o?.skipScopeRefresh) void onScopeChanged?.() }
-  const allowInteractiveProject = async (paths: readonly string[]) => (await trust.allow([...new Set(paths.filter(Boolean))], false)) ? true : (backend.remote && !store.state.activeProjectId && void openProjectOverlay(), false)
+  // Visitor project roots are chosen by the host. Never ask a visitor to
+  // change the workstation's trust decisions when opening an allowed session.
+  const allowInteractiveProject = async (paths: readonly string[]) => (backend.remote && store.state.remoteVisitor) || (await trust.allow([...new Set(paths.filter(Boolean))], false)) ? true : (backend.remote && !store.state.activeProjectId && void openProjectOverlay(), false)
   async function openSession(sid: string, beforeOpen?: (s: SessionInfo) => Promise<SessionInfo>, o?: { prefetched?: SessionInfo; skipMessages?: boolean }): Promise<boolean> {
     if (trust.exiting || backend.projectOpeningBlocked) return false
     const listed = o?.prefetched ?? store.state.sessions.find((r) => r.id === sid), session = o?.prefetched ?? await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sid)}`).catch((e: unknown) => { if (listed) return listed; throw e })

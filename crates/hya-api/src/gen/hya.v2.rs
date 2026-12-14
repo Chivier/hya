@@ -10223,6 +10223,14 @@ pub struct HydrateTuiResponse {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub catalog_generation: u64,
+    /// A paired visitor must subscribe without descendants, and receives no
+    /// executable workstation extensions. Authorization is enforced on each RPC.
+    #[prost(bool, tag = "24")]
+    #[serde(
+        rename = "remoteVisitor",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub remote_visitor: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

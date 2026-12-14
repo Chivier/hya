@@ -223,7 +223,7 @@ class Suite:
         guest.request("sessions", {"projectId": project["id"]}, status=403)
         assert [s["id"] for s in guest.request("sessions?page.limit=1")["sessions"]] == [sid]
         hydrate = guest.request("tui-hydrate", {"remote": True})
-        assert hydrate["initialSession"]["id"] == sid
+        assert hydrate["remoteVisitor"] and hydrate["initialSession"]["id"] == sid
         assert "PRIVATE-" not in json.dumps(hydrate) and "config" not in hydrate["bootstrap"]
         with guest.request("events/stream", stream=True) as stream:
             local.request("sessions/" + hidden, {"title": "PRIVATE-UPDATE"}, method="PATCH")

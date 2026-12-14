@@ -600,6 +600,53 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     }
   })
 
+  for (const visitor of [true, false]) test(`paired ${visitor ? "visitor" : "owner"} uses the permitted session stream`, async () => {
+    const session = { id: "s1", agent: "build", workdir: "/work", title: "Shared" }
+    const streams: URL[] = []
+    const blocked: string[] = []
+    const fork = { ...session, id: "s2", title: "Private fork" }
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url)
+        if (u.pathname === "/v2/tui-hydrate") return Response.json({
+          location: { version: tuiVersion }, remoteVisitor: visitor,
+          sessions: [session], initialSession: session, initialSessionResumed: true,
+        })
+        if (u.pathname === "/v2/sessions/s1/fork") return Response.json({ session: fork })
+        if (u.pathname === "/v2/sessions") return Response.json({ sessions: [session, fork] })
+        if (u.pathname === "/v2/sessions/s2") return Response.json(fork)
+        if (visitor && ["/v2/providers", "/v2/commands", "/v2/projects/trust"].includes(u.pathname)) {
+          blocked.push(u.pathname)
+          return new Response("", { status: 403 })
+        }
+        if (u.pathname.endsWith("/events/stream")) {
+          if (u.pathname === "/v2/sessions/s1/events/stream") streams.push(u)
+          return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(": ok\n\n")) } }), { headers: { "Content-Type": "text/event-stream" } })
+        }
+        return Response.json({})
+      },
+    })
+    servers.push(server)
+    const store = createAppStore()
+    const client = new HyaClient(server.url.toString(), "")
+    const ctrl = createController({ client, store, directory: "", remote: true, startup: { continue: false }, preferencesPath: join(tempDir(), "tui.json") })
+    try {
+      await ctrl.start()
+      for (let i = 0; i < 100 && !streams.length; i++) await Bun.sleep(10)
+      expect(store.state.remoteVisitor).toBe(visitor)
+      expect(store.state.selected?.id).toBe(session.id)
+      expect(streams[0]?.searchParams.get("includeDescendants")).toBe(visitor ? null : "true")
+      if (visitor) {
+        await ctrl.submit("/fork")
+        ctrl.pickerKey({ name: "return", ctrl: false, meta: false, shift: false, sequence: "\r" })
+        for (let i = 0; i < 100 && store.state.selected?.id !== fork.id; i++) await Bun.sleep(10)
+        expect(blocked).toEqual([])
+        expect(store.state.selected?.id).toBe(fork.id)
+      }
+    } finally { ctrl.dispose() }
+  })
+
   test("startup hydrates via single POST /v2/tui-hydrate and paginates older messages on demand", async () => {
     const reqs: string[] = []
     const server = Bun.serve({

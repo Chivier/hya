@@ -5541,6 +5541,9 @@
           "catalogGeneration": {
             "type": "integer",
             "format": "int64"
+          },
+          "remoteVisitor": {
+            "type": "boolean"
           }
         }
       },

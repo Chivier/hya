@@ -3352,6 +3352,7 @@ One-round-trip TUI startup hydration snapshot.
 | `tui_extensions` (21) | `repeated TuiExtensionDescriptor` | Verified TUI extension descriptors for the active scope. |
 | `bundles` (22) | `repeated BundleSummary` | Bundle inventory for the active scope. |
 | `catalog_generation` (23) | `uint64` | Runtime generation of the returned catalogs and TUI extensions. |
+| `remote_visitor` (24) | `bool` | A paired visitor must subscribe without descendants, and receives no executable workstation extensions. Authorization is enforced on each RPC. |
 
 ### `ReloadServerRequest`
 

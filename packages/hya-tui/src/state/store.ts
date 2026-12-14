@@ -796,7 +796,7 @@ const initialState = () => ({
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
   modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
   backend: undefined as BackendInfo | undefined, web: undefined as WebInfo | undefined, projects: [] as ProjectInfo[], projectsError: undefined as string | undefined,
-  activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, projectsFocus: false,
+  activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, remoteVisitor: false, projectsFocus: false,
   extensionOverlay: undefined as string | undefined, sessionsPickerAllProjects: false, webTab: false,
 })
 type StateFields = ReturnType<typeof initialState>

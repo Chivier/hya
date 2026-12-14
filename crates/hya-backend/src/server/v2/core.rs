@@ -1439,6 +1439,7 @@ pub(super) async fn hydrate_tui(
         tui_extensions,
         bundles: bundles.unwrap_or_default(),
         catalog_generation: st.server_generation(),
+        remote_visitor: false,
     }))
 }
 

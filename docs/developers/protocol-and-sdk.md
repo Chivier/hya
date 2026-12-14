@@ -230,6 +230,10 @@ before HTTP or gRPC dispatch. A caller cannot supply it as a request field.
   per window. Use the normal session, message, event, and turn methods.
   A visitor PTY request names a permitted session. Use the returned PTY's
   connect token for its stream. Requesting an unrelated resource fails.
+- `HydrateTuiResponse.remoteVisitor` is true for paired visitors. Subscribe
+  to the selected session without `includeDescendants`, skip workstation
+  extensions and use the scoped catalog in the response. The host enforces
+  the grant independently of the UI.
 - Call `unlock_remote()` only after a user confirms remote management.
   The returned SDK has a short-lived capability for the same authenticated
   device session. Use `lock_remote()` to invalidate it early. Keep that
