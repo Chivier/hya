@@ -176,12 +176,16 @@ workspace to restrict access. This profile cannot resume a session or
 be combined with `--pure`. Other invocations keep the usual tool set.
 
 In this profile the model sees compact JSON when a successful foreground
-command returns a single complete JSON object or array. Only whitespace
-outside strings is removed. Number spelling, string escapes, key order and
-the exit marker are preserved. Nonzero exits, timeouts, truncated output
-and mixed text stay intact. The original tool events and `--json` output
-retain the captured text. Omit `--actions` if the task requires the model
-to reproduce the exact whitespace of a JSON document.
+command returns a single complete JSON object or array. It removes whitespace
+outside strings. Large arrays of flat records with identical ordered keys can
+also be shown as `$columns` and `$rows` with a legend. This view is limited to
+top-level arrays and arrays directly inside an envelope. It requires an exact
+JSON round trip after whitespace removal, no conflicting field names and at
+least 25% fewer bytes including the legend. Every value and row stays in order.
+Number spelling, string escapes, key order and the exit marker are preserved.
+Nonzero exits, timeouts, truncated output and mixed text stay intact. The
+original tool events and `--json` output retain the captured text. Omit
+`--actions` for tasks requiring the original document layout or syntax.
 
 #### Feedback after tool calls
 

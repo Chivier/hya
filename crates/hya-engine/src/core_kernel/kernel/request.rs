@@ -515,9 +515,12 @@ fn compact_shell_json(output: &mut Value) {
     let Some(raw) = text.strip_suffix(END) else {
         return;
     };
-    if !raw.trim_start().starts_with(['{', '[']) || serde_json::from_str::<Value>(raw).is_err() {
+    if !raw.trim_start().starts_with(['{', '[']) {
         return;
     }
+    let Ok(document) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
     text.truncate(raw.len());
     let (mut quoted, mut escaped) = (false, false);
     text.retain(|c| {
@@ -532,7 +535,71 @@ fn compact_shell_json(output: &mut Value) {
         }
         true
     });
+    if let Some(view) = table_view(text, document) {
+        *text = view;
+    }
     text.push_str(END);
+}
+
+const TABLE_VIEW: &str = "[Hya data view: objects with $columns and $rows encode arrays of records. Pair each row with its column names in order.]\n";
+
+/// Only pack repeated fields at the root or one level inside an envelope.
+/// Requiring an exact canonical round trip rules out duplicate keys, changed
+/// escapes and changes in numeric precision or spelling, including in metadata.
+fn table_view(source: &str, mut doc: Value) -> Option<String> {
+    if source.len() < 2048
+        || source.contains("\"$columns\"")
+        || source.contains("\"$rows\"")
+        || serde_json::to_string(&doc).ok()? != source
+    {
+        return None;
+    }
+    let mut changed = false;
+    if let Some(envelope) = doc.as_object_mut() {
+        for field in envelope.values_mut() {
+            changed |= pack_rows(field);
+        }
+    } else {
+        changed = pack_rows(&mut doc);
+    }
+    if !changed {
+        return None;
+    }
+    let packed = serde_json::to_string(&doc).ok()?;
+    // Include the legend in the savings threshold. Byte savings are a
+    // cheap guard against small or sparse tables, not a tokenizer estimate.
+    (packed.len() + TABLE_VIEW.len() <= source.len() * 3 / 4)
+        .then(|| format!("{TABLE_VIEW}{packed}"))
+}
+
+fn pack_rows(field: &mut Value) -> bool {
+    let Some(records) = field.as_array_mut() else {
+        return false;
+    };
+    let Some(first) = records.first().and_then(Value::as_object) else {
+        return false;
+    };
+    if records.len() < 8
+        || first.len() < 2
+        || !records.iter().all(|row| {
+            row.as_object().is_some_and(|obj| {
+                obj.keys().eq(first.keys()) && obj.values().all(|v| !v.is_array() && !v.is_object())
+            })
+        })
+    {
+        return false;
+    }
+    let columns = first.keys().cloned().map(Value::String).collect();
+    for row in records.iter_mut() {
+        if let Value::Object(object) = row {
+            *row = Value::Array(std::mem::take(object).into_iter().map(|(_, v)| v).collect());
+        }
+    }
+    let mut encoded = serde_json::Map::new();
+    encoded.insert("$columns".into(), Value::Array(columns));
+    encoded.insert("$rows".into(), Value::Array(std::mem::take(records)));
+    *field = Value::Object(encoded);
+    true
 }
 #[derive(Default)]
 pub struct RequestTokenEstimate {
@@ -630,6 +697,116 @@ mod tests {
 
     fn capture(text: &str) -> Value {
         json!({"exit_code":0,"metadata":{"truncated":false},"output":format!("{text}\n[exit code: 0]")})
+    }
+
+    fn long_table() -> Value {
+        Value::Array(
+            (0..60)
+                .map(|i| {
+                    json!({
+                        "external_reference_code": format!("文  件 \\{i}"),
+                        "active_membership": i % 2 == 0,
+                        "adjustment_in_minor_units": 9_007_199_254_740_993_u64 + i,
+                        "optional_counter": null
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn action_table_round_trips_root_and_envelope_in_order() {
+        let original = long_table();
+        for envelope in [false, true] {
+            let doc = if envelope {
+                json!({"before":"ref","data":original,"other":[1,2]})
+            } else {
+                original.clone()
+            };
+            let raw = doc.to_string();
+            let mut value = capture(&serde_json::to_string_pretty(&doc).unwrap());
+            compact_shell_json(&mut value);
+            let view = value["output"]
+                .as_str()
+                .unwrap()
+                .strip_suffix("\n[exit code: 0]")
+                .unwrap();
+            assert!(view.len() < raw.len() * 3 / 4);
+            let mut decoded: Value =
+                serde_json::from_str(view.strip_prefix(TABLE_VIEW).unwrap()).unwrap();
+            let packed = if envelope {
+                &mut decoded["data"]
+            } else {
+                &mut decoded
+            };
+            let keys = packed["$columns"].as_array().unwrap();
+            let rows = packed["$rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let values = row.as_array().unwrap();
+                    assert_eq!(values.len(), keys.len());
+                    Value::Object(
+                        keys.iter()
+                            .zip(values)
+                            .map(|(k, v)| (k.as_str().unwrap().to_owned(), v.clone()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            *packed = Value::Array(rows);
+            assert_eq!(decoded.to_string(), raw);
+            let frozen = value.clone();
+            compact_shell_json(&mut value);
+            assert_eq!(value, frozen);
+        }
+    }
+
+    #[test]
+    fn action_table_skips_ragged_nested_reordered_and_ambiguous_records() {
+        let mut doc = long_table();
+        let mut reordered = doc[0].clone();
+        let pair = reordered
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("external_reference_code")
+            .unwrap();
+        reordered["external_reference_code"] = pair;
+        for other in [json!(false), json!({"short":1}), reordered, {
+            let mut nested = doc[0].clone();
+            nested["optional_counter"] = json!([1, 2]);
+            nested
+        }] {
+            doc[47] = other;
+            assert!(table_view(&doc.to_string(), doc.clone()).is_none());
+        }
+        for extra in [
+            r#""$columns":1"#,
+            r#""$rows":null"#,
+            r#""a":0,"a":1"#,
+            r#""a":1.20"#,
+            r#""a":"\u0061""#,
+        ] {
+            let source = format!("{{{extra},\"table\":{}}}", long_table());
+            let mut value = capture(&source);
+            compact_shell_json(&mut value);
+            assert_eq!(value, capture(&source));
+        }
+    }
+
+    #[test]
+    fn action_table_skips_short_or_low_gain_arrays_and_partial_outputs() {
+        for n in [1, 7, 50] {
+            let rows = vec![json!({"k": "x".repeat(450),"v": 1}); n];
+            let s = serde_json::to_string(&rows).unwrap();
+            assert!(table_view(&s, Value::Array(rows)).is_none());
+        }
+        let mut value = capture(&long_table().to_string());
+        value["metadata"]["truncated"] = json!(true);
+        let before = value.clone();
+        compact_shell_json(&mut value);
+        assert_eq!(value, before);
     }
 
     #[test]
