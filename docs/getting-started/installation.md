@@ -7,7 +7,7 @@ Install Hya with a single command on **Linux** (`x86_64` and `ARM64` glibc) and 
 Open a terminal and run:
 
 ```sh
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh
+curl -fsSL https://get.hyagent.ai/install.sh | sh
 ```
 
 The installer verifies release checksums, places `hya` under `~/.local` (`~/.local/bin/hya`), and installs the official `default` bundle profile with Sigstore verification. It never asks for `sudo` or edits your shell config files automatically.
@@ -32,10 +32,10 @@ By default, the installer sets up the **21 bundles** of the `default` profile (m
 
 ```sh
 # Lightweight coding setup (TUI presets, model providers, and file tools)
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --profile minimal
+curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --profile minimal
 
 # Minimal 8-tool core runtime only (install bundles later with `hya bundle install`)
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
+curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 ```
 
 | Profile | What gets installed |
@@ -64,7 +64,7 @@ Hya runs inside **Windows Subsystem for Linux (WSL 2)** on Ubuntu or Debian, whi
 
    ```sh
    sudo apt update && sudo apt install -y curl tar xz-utils unzip ca-certificates
-   curl -fsSL https://hya.ed-aisys.com/install.sh | sh
+   curl -fsSL https://get.hyagent.ai/install.sh | sh
    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
    source ~/.bashrc
    hya --version

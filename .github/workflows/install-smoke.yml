@@ -37,7 +37,7 @@ jobs:
             runner: macos-26
     env:
       TAG: ${{ inputs.version }}
-      INSTALL_URL: https://hya.ed-aisys.com/install.sh
+      INSTALL_URL: https://get.hyagent.ai/install.sh
     steps:
       - name: Install with the one-line installer
         shell: bash
