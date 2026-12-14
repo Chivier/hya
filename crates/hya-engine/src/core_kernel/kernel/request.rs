@@ -17,6 +17,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy)]
+pub(crate) enum ActionView {
+    Json,
+    Tables,
+}
+
 pub type AttachmentData = HashMap<String, String>;
 pub fn request(
     v: &View<'_>,
@@ -432,7 +438,7 @@ impl RenderedTranscriptCache {
         att: &AttachmentData,
         ch: Option<&[TranscriptChange]>,
     ) -> &[Message] {
-        self.update_profile(a, p, m, att, ch, false)
+        self.update_profile(a, p, m, att, ch, None)
     }
     pub(crate) fn update_profile(
         &mut self,
@@ -441,10 +447,10 @@ impl RenderedTranscriptCache {
         m: &ModelRef,
         att: &AttachmentData,
         ch: Option<&[TranscriptChange]>,
-        actions: bool,
+        actions: Option<ActionView>,
     ) -> &[Message] {
         let mut next = projection_to_messages(a, p, m, att);
-        if actions {
+        if let Some(mode) = actions {
             // Change only the model-facing copy, before prefix comparison, hooks
             // and token estimation. Projection, tool events and JSONL stay exact.
             for message in &mut next {
@@ -457,7 +463,7 @@ impl RenderedTranscriptCache {
                         } = part
                             && name.as_str() == super::tools::BASH
                         {
-                            compact_shell_json(output);
+                            compact_shell_json(output, mode);
                         }
                     }
                 }
@@ -498,7 +504,7 @@ impl RenderedTranscriptCache {
 /// Compact a complete JSON document, never a diagnostic, partial capture,
 /// shell transcript or scalar. Re-encoding a Value could reorder keys, fold
 /// duplicate keys or round a number. Keep the original lexical tokens.
-fn compact_shell_json(output: &mut Value) {
+fn compact_shell_json(output: &mut Value, mode: ActionView) {
     const END: &str = "\n[exit code: 0]";
     if output.get("exit_code").and_then(Value::as_i64) != Some(0)
         || output
@@ -535,7 +541,9 @@ fn compact_shell_json(output: &mut Value) {
         }
         true
     });
-    if let Some(view) = table_view(text, document) {
+    if matches!(mode, ActionView::Tables)
+        && let Some(view) = table_view(text, document)
+    {
         *text = view;
     }
     text.push_str(END);
@@ -715,6 +723,14 @@ mod tests {
     }
 
     #[test]
+    fn action_table_is_not_enabled_by_plain_actions() {
+        let doc = long_table();
+        let mut value = capture(&serde_json::to_string_pretty(&doc).unwrap());
+        compact_shell_json(&mut value, ActionView::Json);
+        assert_eq!(value, capture(&doc.to_string()));
+    }
+
+    #[test]
     fn action_table_round_trips_root_and_envelope_in_order() {
         let original = long_table();
         for envelope in [false, true] {
@@ -725,7 +741,7 @@ mod tests {
             };
             let raw = doc.to_string();
             let mut value = capture(&serde_json::to_string_pretty(&doc).unwrap());
-            compact_shell_json(&mut value);
+            compact_shell_json(&mut value, ActionView::Tables);
             let view = value["output"]
                 .as_str()
                 .unwrap()
@@ -758,7 +774,7 @@ mod tests {
             *packed = Value::Array(rows);
             assert_eq!(decoded.to_string(), raw);
             let frozen = value.clone();
-            compact_shell_json(&mut value);
+            compact_shell_json(&mut value, ActionView::Tables);
             assert_eq!(value, frozen);
         }
     }
@@ -790,7 +806,7 @@ mod tests {
         ] {
             let source = format!("{{{extra},\"table\":{}}}", long_table());
             let mut value = capture(&source);
-            compact_shell_json(&mut value);
+            compact_shell_json(&mut value, ActionView::Tables);
             assert_eq!(value, capture(&source));
         }
     }
@@ -805,7 +821,7 @@ mod tests {
         let mut value = capture(&long_table().to_string());
         value["metadata"]["truncated"] = json!(true);
         let before = value.clone();
-        compact_shell_json(&mut value);
+        compact_shell_json(&mut value, ActionView::Tables);
         assert_eq!(value, before);
     }
 
@@ -815,12 +831,12 @@ mod tests {
             "z": "quote \" end \\ and \u0020 and \t" } "#;
         let expected = r#"{"z":"a  b  中文","a":[1.20,-0,3.22e+5,9007199254740993],"z":"quote \" end \\ and \u0020 and \t"}"#;
         let mut value = capture(source);
-        compact_shell_json(&mut value);
+        compact_shell_json(&mut value, ActionView::Tables);
         assert_eq!(value, capture(expected));
-        compact_shell_json(&mut value);
+        compact_shell_json(&mut value, ActionView::Tables);
         assert_eq!(value, capture(expected));
         let mut list = capture("[\n  {\"id\" : 1 }, false, null ]");
-        compact_shell_json(&mut list);
+        compact_shell_json(&mut list, ActionView::Json);
         assert_eq!(list, capture(r#"[{"id":1},false,null]"#));
     }
 
@@ -855,7 +871,7 @@ mod tests {
         cases.push(timeout);
         for mut value in cases {
             let unchanged = value.clone();
-            compact_shell_json(&mut value);
+            compact_shell_json(&mut value, ActionView::Tables);
             assert_eq!(value, unchanged);
         }
     }
@@ -905,7 +921,7 @@ mod tests {
         let (a, m, att) = ("build".into(), "test/model".into(), AttachmentData::new());
         let original = projection_to_messages(&a, &p, &m, &att);
         let mut cache = RenderedTranscriptCache::default();
-        let messages = cache.update_profile(&a, &p, &m, &att, None, true);
+        let messages = cache.update_profile(&a, &p, &m, &att, None, Some(ActionView::Json));
         let [Message::Assistant { parts, .. }] = messages else {
             unreachable!()
         };
@@ -921,7 +937,7 @@ mod tests {
             assert_eq!(input["command"], "a  b");
             assert_eq!(output, &capture(expected));
         }
-        cache.update_profile(&a, &p, &m, &att, Some(&[]), true);
+        cache.update_profile(&a, &p, &m, &att, Some(&[]), Some(ActionView::Json));
         assert_eq!(cache.unchanged_prefix(), 1);
         assert_eq!(cache.update(&a, &p, &m, &att, Some(&[])), original);
         assert_eq!(cache.unchanged_prefix(), 0);

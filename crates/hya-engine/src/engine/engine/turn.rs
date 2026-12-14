@@ -2123,7 +2123,7 @@ impl SessionEngine {
                         let mut text = render_environment_and_context(&env, &files);
                         // The actions profile cannot call the skill tool. Keep the
                         // environment and project files, omit the unusable catalog.
-                        if !self.action_mode
+                        if self.action_mode.is_none()
                             && let Some(sk) = tc.resources.directory_skills_prompt_section()
                         {
                             text.push('\n');
@@ -2167,7 +2167,7 @@ impl SessionEngine {
                     prompt_context.initial.as_deref(),
                     &tools,
                     tc.binding.tools(),
-                    self.action_mode,
+                    self.action_mode.is_some(),
                 );
                 let prompt = RoundPrompt::new(
                     tc.binding.generation(),
@@ -2364,7 +2364,7 @@ impl SessionEngine {
         let vis = self.tool_visibility_outcome(s, agent, res, d).await;
         let gen_ = self.generation_for_session(Some(s));
         let code_tool = gen_.code_tool.as_ref();
-        if self.action_mode {
+        if self.action_mode.is_some() {
             // This per-run subset must never enter the normal shared cache.
             return kernel::tools::action_schemas(messages::filtered_tool_schemas(
                 res, &vis, code_tool, m,
@@ -3062,7 +3062,7 @@ impl EngineHarness<'_> {
             init,
             &tools,
             self.tc.binding.tools(),
-            self.tc.engine.action_mode,
+            self.tc.engine.action_mode.is_some(),
         );
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(

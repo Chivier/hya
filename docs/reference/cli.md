@@ -160,6 +160,7 @@ hya -p <PROMPT | ->
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
 | `--actions` | Limit the model to foreground `bash(command)` and `write(path, content)`. Requires `exec --ephemeral --bare` with project instructions enabled. |
+| `--actions=tables` | Experimentally pack repeated field names in large JSON record sets. Same tool and permission limits as `--actions`. |
 
 #### Bounded workflows
 
@@ -177,8 +178,12 @@ be combined with `--pure`. Other invocations keep the usual tool set.
 
 In this profile the model sees compact JSON when a successful foreground
 command returns a single complete JSON object or array. It removes whitespace
-outside strings. Large arrays of flat records with identical ordered keys can
-also be shown as `$columns` and `$rows` with a legend. This view is limited to
+outside strings. Plain `--actions` preserves record structure.
+
+Only with `--actions=tables`, large arrays of flat records with identical
+ordered keys can be shown as `$columns` and `$rows` with a legend. The
+positional format can lead to misread fields and extra model turns. Prefer
+plain `--actions` for approval and accounting work. This view is limited to
 top-level arrays and arrays directly inside an envelope. It requires an exact
 JSON round trip after whitespace removal, no conflicting field names and at
 least 25% fewer bytes including the legend. Every value and row stays in order.
