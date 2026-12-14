@@ -1,7 +1,7 @@
 import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
-import { notConnectedStatus, readOnlyStatus, relayLinkRefusedStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
+import { forkPendingStatus, notConnectedStatus, readOnlyStatus, relayLinkRefusedStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
 import { containsRelayLink, historyEntry } from "../cli"
 import { commandSuggestionLimit, suggestCommandInput, type CommandSuggestion } from "../commands"
 import { chipRows, createQuitGuard, escapeAction, foldsPaste, imageMentionPaths, initialVimState, InputHistory, insertMention, isShellInput, maxAttachmentRows, mentionAt, pastedPaths, quitWindowMs, sanitizePaste, spacedImageMentions, vimKey, type AttachmentPreview, type ChipRow, type MentionToken, type VimResult } from "../composer/input"
@@ -133,6 +133,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
   function submit() {
     if (!editor || overlayOpen()) return; if (pendingPaste) { void pendingPaste.then(submit); return }
     const text = editor.plainText, blocked = controller.promptSubmissionBlocked; if (!text.trim() || blocked === "switching") return
+    if (blocked === "forking") { store.addTranscriptNotice(forkPendingStatus); store.followTranscript(); return }
     if (blocked) { store.set("status", notConnectedStatus); return }
     if (readOnly()) { store.set("status", readOnlyStatus); return }
     history.push(historyEntry(text)); closeMenu(); replace("")

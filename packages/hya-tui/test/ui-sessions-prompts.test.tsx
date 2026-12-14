@@ -555,6 +555,55 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitFor(() => app!.store.state.status.toLowerCase().includes("trust"), "trust status")
   })
 
+  test("fork keeps a quick follow-up in the composer until the new session opens", async () => {
+    app = await renderApp({ seed: { sessions: [promptSession] } })
+    const { client, backend, controller } = app
+    const gate = Promise.withResolvers<void>(), fork = client.forkSession
+    const pending = spyOn(client, "forkSession").mockImplementationOnce(async (...args) => {
+      await gate.promise
+      return fork(...args)
+    })
+    try {
+      await runCmd(app, "/fork")
+      await app.waitForText("Fork at the latest message")
+      await app.press("RETURN")
+      await app.waitFor(() => pending.mock.calls.length === 1, "fork started")
+      await app.type("branch draft")
+      await app.press("RETURN")
+      expect(controller.ui.composerInput?.text).toBe("branch draft")
+      await app.waitForText("Not sent · opening the fork")
+      await controller.submit("!echo never-run", "message")
+      expect(backend.calls.filter(c => c.path.endsWith("/turns"))).toHaveLength(0)
+      gate.resolve()
+      await app.waitForText("Forked at the latest message")
+      const child = app.store.state.selected!
+      expect(child.forkedFrom?.session).toBe("s1")
+      expect(controller.ui.composerInput?.text).toBe("branch draft")
+      await app.press("RETURN")
+      await app.waitFor(() => backend.calls.some(c => c.path.endsWith("/turns")), "sent to fork")
+      expect(backend.calls.filter(c => c.path.endsWith("/turns")).map(c => c.path)).toEqual([`/v2/sessions/${child.id}/turns`])
+    } finally { gate.resolve(); pending.mockRestore() }
+  })
+
+  test("a failed fork releases the composer without sending the draft", async () => {
+    app = await renderApp({ seed: { sessions: [promptSession] } })
+    const gate = Promise.withResolvers<never>()
+    const pending = spyOn(app.client, "forkSession").mockImplementationOnce(() => gate.promise)
+    try {
+      await runCmd(app, "/fork")
+      await app.waitForText("Fork at the latest message")
+      await app.press("RETURN")
+      await app.waitFor(() => pending.mock.calls.length === 1, "fork started")
+      await app.type("keep this")
+      await app.press("RETURN")
+      gate.reject(new Error("unavailable"))
+      await app.waitForText("Fork failed")
+      expect(app.controller.promptSubmissionBlocked).toBeUndefined()
+      expect(app.controller.ui.composerInput?.text).toBe("keep this")
+      expect(app.backend.calls.filter(c => c.path.endsWith("/turns"))).toHaveLength(0)
+    } finally { gate.reject(new Error("disposed")); pending.mockRestore() }
+  })
+
   test("/undo reverts the last message into composer, /redo restores, and /fork opens fork picker", async () => {
     app = await renderApp({
       seed: {
