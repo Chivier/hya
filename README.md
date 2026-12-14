@@ -260,4 +260,4 @@ See **[Architecture & Contributing](docs/developers/contributing.md)** and **[AG
 
 ## Status
 
-`hya` is under active development (unified version `0.64.2`, minimum compatible backend `0.56.0` for remote/daemon connections).
+`hya` is under active development (unified version `0.64.3`, minimum compatible backend `0.56.0` for remote/daemon connections).
