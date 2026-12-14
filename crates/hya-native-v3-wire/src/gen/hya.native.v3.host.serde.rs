@@ -168,6 +168,7 @@ crate::protojson::impl_de_msg!(
         (error, "error", opt_plain),
         (message_body, "messageBody" | "message_body", opt_plain),
         (cost, "cost", opt_plain),
+        (step_starts, "stepStarts" | "step_starts", vec_num),
     ]
 );
 crate::protojson::impl_de_msg!(

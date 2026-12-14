@@ -532,6 +532,31 @@ fn codec_event_and_message_round_trips() {
     let wmsg = encode_message(&mut pkt, &big_msg).unwrap();
     assert!(!pkt.attachments.is_empty());
     assert_eq!(decode_message(&pkt, &wmsg).unwrap(), big_msg);
+
+    use hya_native_v3_wire::conversion::decode_projection;
+    use hya_native_v3_wire::wire::{Encoding, host};
+    let project = |step_starts| {
+        let view = host::ProjectionView {
+            messages: vec![host::ProjectedMessage {
+                message: Some(wmsg.clone()),
+                step_starts,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        decode_projection(&pkt, view, Encoding::Protobuf)
+    };
+    assert!(
+        project(vec![]).unwrap().session.messages[0]
+            .step_starts
+            .is_empty()
+    );
+    assert_eq!(
+        project(vec![0, 0, 1]).unwrap().session.messages[0].step_starts,
+        [0, 0, 1]
+    );
+    assert!(project(vec![1, 0]).is_err());
+    assert!(project(vec![0, 3]).is_err());
 }
 
 #[cfg(feature = "bundle-runtime")]

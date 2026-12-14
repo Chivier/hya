@@ -162,6 +162,7 @@ pub(super) fn message_bytes(message: &MessageProjection) -> usize {
             .as_ref()
             .map_or(0, |error| error.code.capacity() + error.message.capacity())
         + vec_bytes(&message.parts, part_bytes)
+        + vec_storage(&message.step_starts)
         + vec_bytes(&message.files, json_bytes)
         + vec_bytes(&message.agents, json_bytes)
         + vec_bytes(&message.file_changes, |file| {

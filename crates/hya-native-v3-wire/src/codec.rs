@@ -794,6 +794,14 @@ mod views {
                 WirePart::Media(..) => {}
             }
         }
+        let step_starts: Vec<_> = row
+            .step_starts
+            .into_iter()
+            .map(|i| usize::try_from(i).map_err(|_| invalid("invalid step offset")))
+            .collect::<Result<_>>()?;
+        if !step_starts.is_sorted() || step_starts.last().is_some_and(|&i| i > parts.len()) {
+            return Err(invalid("invalid projected step boundaries"));
+        }
         Ok(p::MessageProjection {
             id: h.id,
             role: h.role,
@@ -801,6 +809,7 @@ mod views {
             model: h.model,
             finish: h.finish,
             tokens: h.tokens,
+            step_starts,
             last_step_start: h.last_step_start,
             time_created: row.created_millis,
             time_updated: row.updated_millis,

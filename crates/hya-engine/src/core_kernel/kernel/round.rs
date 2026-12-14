@@ -92,6 +92,7 @@ pub trait CompleteText: Send + Sync {
 }
 #[derive(Default)]
 struct State {
+    waiting: Option<(u32, std::time::Instant)>,
     calls: Vec<ToolCall>,
     text: Vec<(PartId, String)>,
     reasoning: Vec<(PartId, String)>,
@@ -107,6 +108,28 @@ struct State {
     cut: Option<DeadlineCut>,
 }
 impl State {
+    // Observe the first useful provider output, including open latency. Do not
+    // cancel or replay a slow request: it may follow a successful mutation.
+    fn first_output(&mut self, session: SessionId, event: &E) {
+        let Some((step, started)) = self.waiting else {
+            return;
+        };
+        let kind = match event {
+            E::TextDelta { delta, .. } if !delta.is_empty() => "text",
+            E::ReasoningDelta { delta, .. } if !delta.is_empty() => "reasoning",
+            E::ToolInputStart { .. } | E::ToolCallRequested { .. } => "tool",
+            E::ToolInputDelta { delta, .. } if !delta.is_empty() => "tool",
+            _ => return,
+        };
+        self.waiting = None;
+        let elapsed = started.elapsed();
+        let first_output_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if elapsed >= Duration::from_secs(10) {
+            tracing::warn!(name: "slow_first_output", %session, step, kind, first_output_ms, "slow first model output");
+        } else {
+            tracing::debug!(name: "first_output", %session, step, kind, first_output_ms, "first model output");
+        }
+    }
     fn cut_deadline(&mut self, stage: Stage) {
         let parts = self
             .reasoned
@@ -205,7 +228,16 @@ pub async fn collect_batches(
     cancel: &CancellationToken,
 ) -> Result<Round, Failure> {
     collect_priced_batches(
-        emit, complete, session, message, step, model, stream, cancel, None,
+        emit,
+        complete,
+        session,
+        message,
+        step,
+        model,
+        stream,
+        cancel,
+        None,
+        std::time::Instant::now(),
     )
     .await
 }
@@ -221,8 +253,12 @@ pub(super) async fn collect_priced_batches(
     stream: BatchEventStream,
     cancel: &CancellationToken,
     price: Option<crate::provider::ModelCost>,
+    started: std::time::Instant,
 ) -> Result<Round, Failure> {
-    let mut b = State::default();
+    let mut b = State {
+        waiting: Some((step, started)),
+        ..Default::default()
+    };
     let mut res = drain(emit, complete, (session, message), stream, &mut b, cancel).await;
     if let Some(tokens) = b.tokens.filter(|u| !u.is_zero()) {
         let ev = E::UsageRecorded {
@@ -412,6 +448,7 @@ async fn drain(
                 b.finish = Some(FinishReason::Cancelled);
                 break 'reads;
             }
+            b.first_output(s, &event);
             match event {
                 E::MessageFinished { finish, tokens, .. } => {
                     b.finish = Some(finish);
@@ -606,6 +643,36 @@ pub fn system_message_events(session: SessionId, message: MessageId, text: Strin
 mod tests {
     use super::{E as Event, *};
     use std::sync::Mutex;
+
+    #[test]
+    fn output_clock_skips_empty_frames_and_only_records_once() {
+        let (session, message, part) = (SessionId::new(), MessageId::new(), PartId::new());
+        let mut state = State {
+            waiting: Some((1, std::time::Instant::now() - Duration::from_secs(11))),
+            ..Default::default()
+        };
+        let text = |s: &str| Event::TextDelta {
+            session,
+            message,
+            part,
+            delta: s.into(),
+        };
+        state.first_output(
+            session,
+            &Event::TextStart {
+                session,
+                message,
+                part,
+            },
+        );
+        state.first_output(session, &text(""));
+        assert!(state.waiting.is_some());
+        state.first_output(session, &text("abc"));
+        assert!(state.waiting.is_none());
+        state.first_output(session, &text("def"));
+        assert!(state.waiting.is_none());
+        assert!(state.finish.is_none());
+    }
 
     #[derive(Default)]
     struct Sink {

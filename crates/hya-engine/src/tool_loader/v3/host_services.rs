@@ -650,7 +650,14 @@ wire_conv! {
     projected_msg<M>(pkt: &mut Request<M>, row: &p::MessageProjection, sel: &HashSet<&str>) -> Result<h::ProjectedMessage> => {
         use {p::PartProjection::*, w::message_part::Content as C};
         let mut parts = Vec::new();
-        for part in &row.parts {
+        // A selector may exclude reasoning or text. Offsets refer to the filtered view.
+        let mut step_starts = Vec::with_capacity(row.step_starts.len());
+        let mut folded_parts = 0;
+        let mut last_step_start = row.last_step_start.map(|_| 0);
+        for (index, part) in row.parts.iter().enumerate() {
+            while row.step_starts.get(step_starts.len()) == Some(&index) {
+                step_starts.push(parts.len() as u64);
+            }
             let content = match part {
                 Text { text: v, .. } if sel.contains("messages") || sel.contains("messages.text") => { let (i, b) = text(pkt, v)?; b.map_or(C::Text(i), C::TextBody) }
                 Reasoning { text: v, reason, provider_data, .. } if sel.contains("messages.reasoning") => { let (text, text_body) = text(pkt, v)?; C::Reasoning(w::ReasoningPart { text, text_body, reason: reason.clone(), provider_data: provider_data.as_ref().map(|v| json(pkt, v)).transpose()? }) }
@@ -658,11 +665,18 @@ wire_conv! {
                 _ => continue,
             };
             parts.push(w::MessagePart { part_id: part.id().to_string(), content: Some(content) });
+            if index < row.folded_parts {
+                folded_parts += 1;
+            }
+            if row.last_step_start.is_some_and(|i| index < i) {
+                last_step_start = Some(parts.len() as u64);
+            }
         }
+        step_starts.resize(row.step_starts.len(), parts.len() as u64);
         Ok(h::ProjectedMessage {
-            message: Some(w::Message { message_id: row.id.to_string(), role: role(row.role), parts, agent: row.agent.as_ref().map(|a| a.0.clone()), model: row.model.as_ref().map(model), last_step_start: row.last_step_start.map(|o| o as u64), finish: row.finish.map_or(0, finish), tokens: row.tokens.map(usage), ..Default::default() }),
+            message: Some(w::Message { message_id: row.id.to_string(), role: role(row.role), parts, agent: row.agent.as_ref().map(|a| a.0.clone()), model: row.model.as_ref().map(model), last_step_start, finish: row.finish.map_or(0, finish), tokens: row.tokens.map(usage), ..Default::default() }),
             created_millis: row.time_created, updated_millis: row.time_updated, config_generation: row.config_generation.map(|g| g.get()),
-            finish_cause: row.cause.map_or(0, cause), folded_parts: row.folded_parts as u64,
+            finish_cause: row.cause.map_or(0, cause), folded_parts, step_starts,
             cost: (!row.cost.is_empty()).then_some(h::RecordedCost { amount: row.cost.amount, partial: row.cost.partial }), ..Default::default()
         })
     };

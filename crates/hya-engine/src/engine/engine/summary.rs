@@ -5,7 +5,7 @@ use crate::provider::COMPACT_CONTEXT_MARKER;
 use crate::tool::rewrite::RewriteCtx;
 use hya_native_v3_wire::domain::{
     AgentName, Message, MessageId, MessageProjection, ModelRef, PartProjection, Projection, Role,
-    SessionId,
+    SessionId, context::TOOL_RECOVERY_NOTICE_PREFIX,
 };
 
 impl SessionEngine {
@@ -130,6 +130,10 @@ pub(crate) fn summary_messages(proj: &Projection) -> Result<Vec<Message>, CoreEr
         .unwrap_or_else(|| ModelRef::new("unknown"));
     Ok(window_messages(proj)
         .iter()
+        .filter(|m| {
+            m.role != Role::System
+                || !collect_text(&m.parts).starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
+        })
         .map(|m| match m.role {
             Role::User => Message::User {
                 id: m.id,

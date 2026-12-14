@@ -1152,6 +1152,7 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
                 time_created: None,
                 time_updated: None,
                 config_generation: None,
+                step_starts: vec![],
                 last_step_start: None,
                 folded_parts: 0,
                 finish: Some(FinishReason::Stop),

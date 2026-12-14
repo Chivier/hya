@@ -160,6 +160,38 @@ hya -p <PROMPT | ->
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
 
+#### Feedback after tool calls
+
+Hya keeps the original tool groups when sending history to the model. It can
+offer a one-request reminder after every call in a step has returned. Run
+`hya exec --ephemeral --json '<prompt>'` to inspect the `step_started`,
+`tool_call_requested`, `tool_result` and `tool_error` events. A
+`step_finished` event can precede the tool results. The reminder appears as
+a system event with text beginning `[hya] Tool feedback:` and reaches the
+model at user priority.
+
+- On the first, third and sixth consecutive steps with the same recognized
+  argument error, Hya points back to the interface. When available, it lists
+  the offered tool's field names and marks optional fields with `?`. For a
+  matching shell command, it can quote the current short user request (at
+  most 4,096 UTF-8 bytes) in that model request only. It does not copy that
+  quote into the event log or conversation summary.
+- A batch with several identical failures counts once. Mixed outcomes, a
+  permission denial, an incomplete attempt or a normal business response
+  break the streak. Shell feedback requires a simple foreground command
+  and a small, complete JSON object. Shell output never supplies instruction
+  text for a reminder.
+- A reported commitment prompts the model to retain the receipt and finish
+  the requested delivery. An uncertain outcome with an operation identifier
+  prompts a status check. The service remains responsible for idempotency
+  and authorization. Feedback cannot grant permission, execute a retry,
+  force an exit or verify the outcome.
+
+Tracing records `first_output_ms` from the start of a provider attempt to
+the first nonempty text or reasoning delta, or tool input. The event is
+`slow_first_output` at ten seconds or more. It is emitted on arrival and
+leaves the timeout and retry policy unchanged.
+
 ### `hya goal` (`[from: hya/goal]`)
 
 ```sh

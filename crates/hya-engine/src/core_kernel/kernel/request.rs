@@ -8,7 +8,9 @@ use crate::{
 use hya_native_v3_wire::domain::{
     AgentName, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part as P, PartId,
     PartProjection as PP, Projection, Role, ToolPartState as TS, ToolSchema,
-    context::{REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy},
+    context::{
+        REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy, TOOL_RECOVERY_NOTICE_PREFIX,
+    },
     context_tokens::TokenAccounting,
 };
 use serde_json::Value;
@@ -60,6 +62,27 @@ pub fn projection_to_messages(
     model: &ModelRef,
     att: &AttachmentData,
 ) -> Vec<Message> {
+    render_projection(agent, proj, model, att, true)
+}
+
+/// Rewriters page by message id and spill parts by (message id, part id).
+/// Keep each id addressable as one row even when a model sees multiple batches.
+pub(crate) fn projection_to_transcript(
+    agent: &AgentName,
+    proj: &Projection,
+    model: &ModelRef,
+    att: &AttachmentData,
+) -> Vec<Message> {
+    render_projection(agent, proj, model, att, false)
+}
+
+fn render_projection(
+    agent: &AgentName,
+    proj: &Projection,
+    model: &ModelRef,
+    att: &AttachmentData,
+    split_batches: bool,
+) -> Vec<Message> {
     let msgs = compacted_messages(proj);
     let is_a = |r: &&MessageProjection| r.role == Role::Assistant;
     let latest_a = proj.session.messages.iter().rfind(is_a);
@@ -81,28 +104,66 @@ pub fn projection_to_messages(
     }
     let refused = refused_turns(proj);
     let mut out = Vec::with_capacity(msgs.len());
+    let mut user_text = None;
     for r in msgs.iter().filter(|r| !refused.contains(&r.id)) {
         let msg = match r.role {
-            Role::User => Message::User {
-                id: r.id,
-                parts: user_parts(r, att),
-            },
+            Role::User => {
+                user_text = match r.parts.as_slice() {
+                    [PP::Text { text, .. }] => Some(text.as_str()),
+                    _ => None,
+                };
+                Message::User {
+                    id: r.id,
+                    parts: user_parts(r, att),
+                }
+            }
             Role::Assistant => {
-                let sp = sent_parts(r);
-                if sp.is_empty() {
+                if sent_parts(r).is_empty() {
                     continue;
+                }
+                // One transcript id may span many model requests. Emit the tool
+                // batches in their original order, without inventing text between
+                // them. Only the tail carries the aggregate usage and image cursor.
+                let model = r.served_model().unwrap_or(model);
+                let mut start = r.folded_parts;
+                let mut scanned = start;
+                let boundaries = if split_batches {
+                    r.step_starts.as_slice()
+                } else {
+                    &[]
+                };
+                for &end in boundaries {
+                    if end <= scanned || end >= r.parts.len() {
+                        continue;
+                    }
+                    let new_parts = &r.parts[scanned..end];
+                    scanned = end;
+                    if !new_parts.iter().any(|p| matches!(p, PP::Tool { .. })) {
+                        continue;
+                    }
+                    out.push(Message::Assistant {
+                        id: r.id,
+                        agent: agent.clone(),
+                        model: model.clone(),
+                        parts: map_parts(&r.parts[start..end]),
+                        finish: Some(FinishReason::ToolCalls),
+                        tokens: None,
+                        last_round: None,
+                        last_step_start: None,
+                    });
+                    start = end;
                 }
                 let last_step_start = r
                     .last_step_start
                     .filter(|_| vis_a == Some(r.id))
-                    .map(|s| s.saturating_sub(r.folded_parts));
+                    .map(|s| s.saturating_sub(start));
                 let current_usage = usage_in_current_context(r, marker);
                 let usage = r.usage.as_ref().filter(|_| current_usage);
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
-                    model: r.served_model().unwrap_or(model).clone(),
-                    parts: map_parts(sp),
+                    model: model.clone(),
+                    parts: map_parts(&r.parts[start..]),
                     finish: r.finish,
                     // A turn can span many requests before MessageFinished. A partial
                     // fold keeps the last round but invalidates the whole-turn total.
@@ -124,10 +185,11 @@ pub fn projection_to_messages(
                     continue;
                 }
                 if dl || kn {
-                    Message::User {
-                        id: r.id,
-                        parts: map_parts(&r.parts),
+                    let mut parts = map_parts(&r.parts);
+                    if split_batches && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+                        super::recovery::recall(&mut parts, user_text);
                     }
+                    Message::User { id: r.id, parts }
                 } else {
                     Message::System {
                         id: r.id,
@@ -150,6 +212,7 @@ fn is_bare_transient(t: &str) -> bool {
 }
 fn is_kernel_notice(t: &str) -> bool {
     super::is_empty_turn_notice(t)
+        || t.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
         || t.starts_with("[hya] Reasoning replay notice:")
         || t.starts_with(REASONING_DEADLINE_NOTICE_PREFIX)
 }
@@ -429,6 +492,163 @@ mod tests {
             ts_millis: 1,
             event,
         });
+    }
+
+    #[test]
+    fn serial_steps_keep_real_batches_after_retry_and_folding() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut p = Projection::default();
+        apply_ev(
+            &mut p,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        let mut ids = vec![];
+        for (step, count) in [1, 1, 3, 1].into_iter().enumerate() {
+            apply_ev(
+                &mut p,
+                Event::StepStarted {
+                    session,
+                    message,
+                    step: step as u32,
+                    view: None,
+                },
+            );
+            for _ in 0..count {
+                let part = PartId::new();
+                let call = ToolCallId::new();
+                apply_ev(
+                    &mut p,
+                    Event::ToolCallRequested {
+                        session,
+                        message,
+                        part,
+                        call,
+                        name: "read".into(),
+                        input: json!({}),
+                        provider_data: None,
+                    },
+                );
+                if step == 1 {
+                    apply_ev(
+                        &mut p,
+                        Event::PartDeleted {
+                            session,
+                            message,
+                            part,
+                        },
+                    );
+                } else {
+                    ids.push(call);
+                    apply_ev(
+                        &mut p,
+                        Event::ToolResult {
+                            session,
+                            message,
+                            part,
+                            call,
+                            output: json!({"output":"ok"}),
+                            time_ms: 1,
+                            authorization: None,
+                        },
+                    );
+                }
+            }
+        }
+        let render = |p: &Projection| {
+            projection_to_messages(
+                &"build".into(),
+                p,
+                &"test/model".into(),
+                &AttachmentData::new(),
+            )
+        };
+        let groups = |p: &Projection| {
+            render(p)
+                .into_iter()
+                .map(|msg| {
+                    let Message::Assistant { parts, .. } = msg else {
+                        unreachable!()
+                    };
+                    parts
+                        .into_iter()
+                        .map(|part| {
+                            let P::Tool { call_id, .. } = part else {
+                                unreachable!()
+                            };
+                            call_id
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let usage = TokenUsage {
+            input: 12,
+            ..Default::default()
+        };
+        let check_transcript = |p: &Projection, folded: usize| {
+            let transcript = projection_to_transcript(
+                &"build".into(),
+                p,
+                &"test/model".into(),
+                &AttachmentData::new(),
+            );
+            let [
+                Message::Assistant {
+                    id,
+                    parts,
+                    last_step_start,
+                    tokens,
+                    ..
+                },
+            ] = transcript.as_slice()
+            else {
+                panic!("rewrite transcript must have a single addressable row");
+            };
+            assert_eq!(*id, message);
+            assert_eq!(*last_step_start, Some(4 - folded));
+            assert_eq!(*tokens, (folded == 0).then_some(usage));
+            // A spill of the last tool must resolve within that same row.
+            assert_eq!(*parts, map_parts(&p.session.messages[0].parts[folded..]));
+        };
+        p.session.messages[0].tokens = Some(usage);
+        check_transcript(&p, 0);
+        assert_eq!(p.session.messages[0].step_starts, [0, 1, 1, 4]);
+        assert_eq!(
+            groups(&p),
+            [ids[..1].to_vec(), ids[1..4].to_vec(), ids[4..].to_vec()]
+        );
+        let msgs = render(&p);
+        assert!(matches!(
+            msgs[0],
+            Message::Assistant {
+                tokens: None,
+                last_step_start: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(msgs[2], Message::Assistant { tokens: Some(t), last_step_start: Some(0), .. } if t == usage)
+        );
+        p.session.messages[0].folded_parts = 1;
+        check_transcript(&p, 1);
+        assert_eq!(groups(&p), [ids[1..4].to_vec(), ids[4..].to_vec()]);
+        assert!(matches!(
+            render(&p).last(),
+            Some(Message::Assistant {
+                tokens: None,
+                last_step_start: Some(0),
+                ..
+            })
+        ));
+        p.session.messages[0].step_starts.clear();
+        assert_eq!(groups(&p), [ids[1..].to_vec()]);
     }
 
     #[test]

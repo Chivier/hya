@@ -489,7 +489,7 @@ pub(super) mod rewrite_host {
     use super::super::tool_completion::lock;
     use super::super::{AgentSpec, SessionEngine};
     use super::messages::AttachmentData;
-    use crate::core_kernel::{CoreError, kernel::request::projection_to_messages};
+    use crate::core_kernel::{CoreError, kernel::request::projection_to_transcript};
     use crate::engine::bus::CompactionProgress;
     use crate::engine::hooks::{
         NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
@@ -777,7 +777,7 @@ pub(super) mod rewrite_host {
             p: &'a Projection,
         ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
             Box::pin(async move {
-                Ok(projection_to_messages(
+                Ok(projection_to_transcript(
                     &self.agent.name,
                     p,
                     self.model,
@@ -3283,6 +3283,10 @@ impl ToolGate for EngineHarness<'_> {
 }
 
 impl Harness for EngineHarness<'_> {
+    fn offered_tools(&self) -> &[ToolSchema] {
+        self.prompt.tools.as_deref().unwrap_or(&self.s.offered)
+    }
+
     fn before_round<'a>(
         &'a mut self,
         proj: &'a Projection,

@@ -17,7 +17,7 @@ use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{CostTotal, MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 25;
+pub const PROJECTION_REDUCER_VERSION: u32 = 26;
 
 /// Host-managed bundle lineage, populated by `InteractionStarterRecorded`.
 pub const INTERACTION_STARTERS_KEY: &str = "hya.interaction_starters";
@@ -186,6 +186,8 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] agents: Vec<Value>,
         parts: Vec<PartProjection>,
+        /// Part offsets at StepStarted. Repeated offsets are empty attempts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] step_starts: Vec<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")] last_step_start: Option<usize>,
         #[serde(default, skip_serializing_if = "is_zero_usize")] folded_parts: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] file_changes: Vec<FileChangeRecord>,
@@ -690,6 +692,7 @@ impl Projection {
                         files: Vec::new(),
                         agents: Vec::new(),
                         parts: Vec::new(),
+                        step_starts: Vec::new(),
                         last_step_start: None,
                         folded_parts: 0,
                         file_changes: Vec::new(),
@@ -699,7 +702,11 @@ impl Projection {
             }
             E::StepStarted { message, .. } => {
                 self.expire_step_permissions();
-                self.with_msg(*message, |m| m.last_step_start = Some(m.parts.len()));
+                self.with_msg(*message, |m| {
+                    let start = m.parts.len();
+                    m.step_starts.push(start);
+                    m.last_step_start = Some(start);
+                });
             }
             E::StepFinished { .. } => self.expire_step_permissions(),
             E::TurnBindingRecorded {
@@ -780,6 +787,9 @@ impl Projection {
             E::PartDeleted { message, part, .. } => self.with_msg(*message, |m| {
                 if let Some(at) = m.parts.iter().position(|p| p.id() == *part) {
                     m.parts.remove(at);
+                    for offset in m.step_starts.iter_mut().rev().take_while(|s| **s > at) {
+                        *offset -= 1;
+                    }
                     if let Some(s) = &mut m.last_step_start
                         && at < *s
                     {
