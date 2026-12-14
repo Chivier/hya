@@ -125,6 +125,9 @@ enum Action {
         name: String,
         #[arg(long, default_value = "Hya CLI")]
         label: String,
+        /// After pairing, serve the authenticated bridge until stdin closes.
+        #[arg(long)]
+        bridge: bool,
     },
     List,
     Forget {
@@ -232,7 +235,18 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
     let vault = Vault::new(crate::active_state_dir()?.join("remote-devices.v2"));
     let mut devices: Devices = vault.load()?.unwrap_or_default();
     let action = match args.command {
-        Action::Join { name, label, .. } => {
+        Action::Join {
+            name,
+            label,
+            bridge,
+            ..
+        } => {
+            // This global flag may appear before or after the join subcommand.
+            ensure!(!bridge || args.json, "--bridge requires --json");
+            ensure!(
+                !bridge || (!std::io::stdin().is_terminal() && !std::io::stdout().is_terminal()),
+                "use private pipes for the invitation and bridge credentials"
+            );
             ensure!(
                 !devices.targets.contains_key(&name),
                 "target already exists, choose a different --name"
@@ -247,9 +261,14 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
                 vault.save(&devices)?;
             }
             let d = devices.device.as_ref().context("missing identity")?;
-            let grant = d
-                .claim(&url, |code| eprintln!("Pairing code: {code}"))
-                .await?;
+            // The private pipe owns the pairing attempt as well as the
+            // resulting bridge. A closed TUI must not leave a pending claim.
+            let stdin_closed = relay::watch_bridge_stdin(bridge);
+            let grant = tokio::select! {
+                biased;
+                () = stdin_closed.cancelled() => bail!("pairing cancelled"),
+                result = d.claim(&url, |code| eprintln!("Pairing code: {code}")) => result?,
+            };
             devices.targets.insert(
                 name.clone(),
                 Target {
@@ -259,7 +278,10 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
                 },
             );
             vault.save(&devices)?;
-            let _active = devices.bridge(&name).await?;
+            let active = devices.bridge(&name).await?;
+            if bridge {
+                return relay::serve_bridge(active, args.json, stdin_closed).await;
+            }
             show(
                 json!({"name":name,"hostId":grant.host_id,"grantId":grant.id}),
                 args.json,
@@ -290,8 +312,12 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
             name,
             exit_with_stdin,
         } => {
-            return relay::serve_bridge(devices.bridge(&name).await?, args.json, exit_with_stdin)
-                .await;
+            return relay::serve_bridge(
+                devices.bridge(&name).await?,
+                args.json,
+                relay::watch_bridge_stdin(exit_with_stdin),
+            )
+            .await;
         }
         Action::Attach { name, web_port } => {
             ensure!(

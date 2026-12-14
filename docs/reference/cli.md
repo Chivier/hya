@@ -228,7 +228,7 @@ Device enrollment, storage, bridge and attach commands run on the client.
 | `pair [--role owner]` | Issue a full-access invitation. |
 | `share (--session ID \| --project ID) [--allow-shell] [--allow-bash]` | Issue a scoped visitor invitation. Both execution switches default to off. |
 | `pairing ID`, `approve ID REQUEST_ID`, `cancel ID` | Inspect a pending claim, accept the verified request or revoke the invitation. |
-| `join [-] [--name NAME] [--label LABEL]` | Read a private pairing URL from the hidden prompt or stdin. Defaults to target `workstation` and label `Hya CLI`. |
+| `join [-] [--name NAME] [--label LABEL] [--json --bridge]` | Read a private pairing URL from the hidden prompt or stdin. Defaults to target `workstation` and label `Hya CLI`. With `--json --bridge`, use private pipes for stdin and stdout. The command returns bridge credentials and serves the connection until stdin closes. |
 | `list`, `forget NAME`, `--on NAME me` | List saved targets, remove one locally or check the effective grant. |
 | `attach NAME [--web-port PORT]` | Start the TUI through a paired bridge. |
 | `bridge NAME [--exit-with-stdin]` | Bind an authenticated loopback endpoint. With `--json`, use a private pipe to receive credentials. |

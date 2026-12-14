@@ -539,9 +539,26 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
         },
     };
     let br = Bridge::start(link, opts, log.clone()).await?;
-    serve_bridge(br, args.json, args.exit_with_stdin).await
+    serve_bridge(br, args.json, watch_bridge_stdin(args.exit_with_stdin)).await
 }
-pub(crate) async fn serve_bridge(br: Bridge, json: bool, exit_with_stdin: bool) -> Result<()> {
+pub(crate) fn watch_bridge_stdin(exit_with_stdin: bool) -> CancellationToken {
+    let stdin_closed = CancellationToken::new();
+    if exit_with_stdin {
+        let c = stdin_closed.clone();
+        std::thread::spawn(move || {
+            let mut s = [0u8; 256];
+            while matches!(std::io::Read::read(&mut std::io::stdin(), &mut s), Ok(n) if n > 0) {}
+            c.cancel();
+        });
+    }
+    stdin_closed
+}
+
+pub(crate) async fn serve_bridge(
+    br: Bridge,
+    json: bool,
+    stdin_closed: CancellationToken,
+) -> Result<()> {
     let mut signals = crate::headless::HangupSignals::install()?;
     if json {
         println!(
@@ -560,15 +577,6 @@ pub(crate) async fn serve_bridge(br: Bridge, json: bool, exit_with_stdin: bool) 
         ));
     }
     let _ = std::io::stdout().flush();
-    let stdin_closed = CancellationToken::new();
-    if exit_with_stdin {
-        let c = stdin_closed.clone();
-        std::thread::spawn(move || {
-            let mut s = [0u8; 256];
-            while matches!(std::io::Read::read(&mut std::io::stdin(), &mut s), Ok(n) if n > 0) {}
-            c.cancel();
-        });
-    }
     tokio::select! {
         sig = signals.recv_sig() => stderr_log()(&format!("signal {sig}; stopping")),
         () = stdin_closed.cancelled() => stderr_log()("stdin closed; stopping"),

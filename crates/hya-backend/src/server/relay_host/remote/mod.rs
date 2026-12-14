@@ -193,7 +193,7 @@ impl Endpoint {
         })
         .await??;
         if self.invitation {
-            let ready = manager.claim(&self.id, proof).await?;
+            let ready = manager.claim(&self.id, proof, &mut secured).await?;
             device::send(&mut secured, &ready).await?;
             // Relay streams may reset buffered writes on drop. Keep the stream
             // alive until the peer has received the provisioning response.
@@ -570,7 +570,12 @@ impl Manager {
     pub async fn cancel(&self, id: &str) {
         self.live.lock().await.remove_invite(id)
     }
-    async fn claim(self: &Arc<Self>, id: &str, proof: Verified) -> Result<Ready> {
+    async fn claim(
+        self: &Arc<Self>,
+        id: &str,
+        proof: Verified,
+        peer: &mut secure::PairedStream,
+    ) -> Result<Ready> {
         let mut l = self.live.lock().await;
         let inv = l.invites.get_mut(id).context("invalid invitation")?;
         let expires = inv.status.expires_at;
@@ -601,12 +606,27 @@ impl Manager {
             inv.status.state = "pending".into();
             let wait = inv.approved.clone();
             drop(l);
-            tokio::time::timeout(
-                Duration::from_secs(expires.saturating_sub(now())),
-                wait.cancelled(),
-            )
-            .await?;
+            // The next frame must come from us. An EOF or premature input
+            // before approval withdraws this request. Keep the original
+            // deadline and require a new proof, code and request id on retry.
+            let disconnected = tokio::select! {
+                () = wait.cancelled() => false,
+                _ = tokio::io::AsyncReadExt::read_u8(peer) => true,
+                () = tokio::time::sleep(Duration::from_secs(expires.saturating_sub(now()))) =>
+                    anyhow::bail!("invitation expired"),
+            };
             l = self.live.lock().await;
+            if disconnected
+                && let Some(inv) = l.invites.get_mut(id)
+                && inv.status.state == "pending"
+            {
+                inv.subject = None;
+                inv.status.state = "issued".into();
+                inv.status.request_id.clear();
+                inv.status.device_label.clear();
+                inv.status.confirmation_code.clear();
+                anyhow::bail!("pairing request withdrawn");
+            }
             ensure!(
                 l.invites
                     .get(id)

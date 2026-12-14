@@ -137,7 +137,8 @@ class Suite:
                     if line == b"\r\n":
                         break
                 mask = os.urandom(4)
-                data = b"printf 'PTY-OK\\n'\n"
+                # Split the marker so echoed input cannot satisfy the output check.
+                data = b"printf 'PTY-%s\\n' OK\n"
                 sock.sendall(bytes([130, 128 + len(data)]) + mask +
                              bytes(c ^ mask[i % 4] for i, c in enumerate(data)))
                 result = b""
@@ -332,16 +333,33 @@ class Suite:
         assert self.host("diagnose")["enabled"]
         assert not self.host("devices").get("grants")
         invite = self.host("pair", "--require-confirmation")
-        join = self.start("owner", "remote", "join", "-", "--json")
-        join.stdin.write(invite["offer"] + "\n")
-        join.stdin.flush()
-        for _ in range(150):
-            pending = self.host("pairing", invite["id"])
-            if pending.get("state") == "pending":
-                break
-            time.sleep(0.1)
-        assert pending["state"] == "pending"
-        assert "offer" not in pending and pending["confirmationCode"]
+
+        def await_state(state):
+            for _ in range(200):
+                current = self.host("pairing", invite["id"])
+                if current["state"] == state:
+                    return current
+                time.sleep(0.1)
+            raise AssertionError((current["state"], state))
+
+        def request_approval(*args):
+            join = self.start("owner", "remote", "--json", "join", "-", *args)
+            join.stdin.write(invite["offer"] + "\n")
+            join.stdin.flush()
+            pending = await_state("pending")
+            assert "offer" not in pending and pending["confirmationCode"]
+            return join, pending
+
+        cancelled, old = request_approval("--bridge")
+        cancelled.stdin.close()
+        assert cancelled.wait(timeout=8) != 0
+        reset = await_state("issued")
+        assert not any(reset.get(k) for k in ("requestId", "confirmationCode", "deviceLabel"))
+        assert reset["expiresAt"] == invite["expiresAt"] and not self.host("devices").get("grants")
+        join, pending = request_approval()
+        assert pending["requestId"] != old["requestId"]
+        self.host("approve", invite["id"], old["requestId"], fail=True)
+        print("pending disconnect cleared and stale approval refused", flush=True)
         self.host("approve", invite["id"], "wrong", fail=True)
         self.host("approve", invite["id"], pending["requestId"])
         out, err = join.communicate(timeout=35)

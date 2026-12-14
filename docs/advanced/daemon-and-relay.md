@@ -117,7 +117,9 @@ hya remote attach studio
 
 With `--require-confirmation` the client displays a six-digit code and waits.
 In a second terminal on the host, run `hya remote pairing INVITATION_ID`.
-Check both codes and the device label. Only if they match, run
+If the client disconnects before approval, the pending code is discarded.
+The invitation can be retried until its original expiry. Recheck the new
+request ID, both codes and the device label. Only if they match, run
 `hya remote approve INVITATION_ID REQUEST_ID`. Otherwise cancel with
 `hya remote cancel INVITATION_ID`. Without confirmation the first device
 that proves possession can enroll. An invitation expires in two minutes by
