@@ -704,21 +704,24 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
         // Authorization, tools and SSE use the original cancellation token.
         // Only the transport delivering a self-revocation receipt gets a
         // bounded flush. The guard follows upgrades and dies with the I/O.
-        let (streams,watcher)=if let Some(p)=ext.get::<remote::Principal>(){
-            let receipt=p.finish_reply.clone();
-            let transport=CancellationToken::new();
-            let kill=transport.clone();
-            let task=tokio::spawn(async move {
+        let finish_reply = ext.get::<remote::Principal>().map(|p| p.finish_reply.clone());
+        let (streams, watcher) = if let Some(receipt) = finish_reply.clone() {
+            let transport = CancellationToken::new();
+            let kill = transport.clone();
+            let task = tokio::spawn(async move {
                 streams.cancelled().await;
-                if receipt.load(Ordering::Acquire){
+                if receipt.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 kill.cancel();
             });
-            (transport,Some(tokio_util::task::AbortOnDropHandle::new(task)))
-        }else{(streams,None)};
+            (transport, Some(tokio_util::task::AbortOnDropHandle::new(task)))
+        } else {
+            (streams, None)
+        };
         let io = Killable {
-            _watcher:watcher,
+            finish_reply,
+            _watcher: watcher,
             inner: tunnel,
             rc: Box::pin(streams.clone().cancelled_owned()),
             wc: Box::pin(streams.clone().cancelled_owned()),
@@ -739,6 +742,7 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
 trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelIo for T {}
 struct Killable<T> {
+    finish_reply: Option<Arc<AtomicBool>>,
     _watcher: Option<tokio_util::task::AbortOnDropHandle<()>>,
     inner: T,
     rc: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -771,7 +775,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Killable<T> {
         kpoll!(self, rc, cx, Pin::new(&mut self.inner).poll_read(cx, buf))
     }
 }
-impl<T: AsyncWrite + Unpin> AsyncWrite for Killable<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Killable<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -783,7 +787,29 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Killable<T> {
         kpoll!(self, wc, cx, Pin::new(&mut self.inner).poll_flush(cx))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        kpoll!(self, wc, cx, Pin::new(&mut self.inner).poll_shutdown(cx))
+        std::task::ready!(kpoll!(
+            self,
+            wc,
+            cx,
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        ))?;
+        if self
+            .finish_reply
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            // A relay flush can just enqueue frames. Keep the tracked room alive
+            // through the peer's half-close, bounded by the transport watcher.
+            // Discard pipelined bytes without dispatching another request.
+            let mut bytes = [0; 1024];
+            let mut buf = ReadBuf::new(&mut bytes);
+            std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut buf))?;
+            if !buf.filled().is_empty() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -959,6 +985,69 @@ impl RelayIdentity {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    fn test_stream(
+        receipt: bool,
+        cancel: CancellationToken,
+    ) -> (Killable<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let (host, peer) = tokio::io::duplex(64);
+        let io = Killable {
+            finish_reply: Some(Arc::new(AtomicBool::new(receipt))),
+            _watcher: None,
+            inner: host,
+            rc: Box::pin(cancel.clone().cancelled_owned()),
+            wc: Box::pin(cancel.cancelled_owned()),
+            active: Arc::new(AtomicUsize::new(1)),
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        (io, peer)
+    }
+
+    #[tokio::test]
+    async fn self_revocation_keeps_room_alive_until_peer_finishes() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut io, mut peer) = test_stream(true, CancellationToken::new());
+        let active = io.active.clone();
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        io.write_all(reply).await.unwrap();
+        io.flush().await.unwrap();
+        let shutdown = async move { io.shutdown().await };
+        tokio::pin!(shutdown);
+        // The write fits in the queue. No peer has read it yet.
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, reply);
+        peer.write_all(b"pipelined").await.unwrap();
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        peer.shutdown().await.unwrap();
+        assert!(matches!(futures::poll!(&mut shutdown), Poll::Ready(Ok(()))));
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn only_receipts_wait_for_the_peer_and_transport_cancellation_ends_the_wait() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let cancel = CancellationToken::new();
+        let (mut other, _peer) = test_stream(false, cancel.clone());
+        assert!(matches!(
+            futures::poll!(std::pin::pin!(other.shutdown())),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (mut receipt, _silent_peer) = test_stream(true, cancel.clone());
+        let shutdown = receipt.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        cancel.cancel();
+        assert_eq!(
+            shutdown.await.unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+    }
 
     #[test]
     fn relay_url_redaction_and_identity_file_permissions() {
