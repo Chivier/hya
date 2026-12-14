@@ -38,7 +38,8 @@ use crate::relay_net::proto::{
 };
 use crate::relay_net::transport::{
     BoxedTransport, ChanTransport, ChunkTransport, FinalError, HostControlTransport,
-    IncomingStream, NOT_FOUND_BODY, TransportError, load_pem_certs, ring_provider, ws_close_to_err,
+    IncomingStream, NOT_FOUND_BODY, TransportError, load_pem_certs, transport_tls_provider,
+    ws_close_to_err,
 };
 use ClientError as CE;
 use ProbeFailureKind as K;
@@ -509,7 +510,7 @@ impl Tls {
             }
         }
         let mk = |alpn: &[&[u8]]| -> Result<Arc<rustls::ClientConfig>, ClientError> {
-            let mut c = rustls::ClientConfig::builder_with_provider(ring_provider())
+            let mut c = rustls::ClientConfig::builder_with_provider(transport_tls_provider())
                 .with_safe_default_protocol_versions()
                 .map_err(|e| CE::Config(e.to_string()))?
                 .with_root_certificates(roots.clone())

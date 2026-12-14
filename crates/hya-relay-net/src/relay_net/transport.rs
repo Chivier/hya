@@ -75,8 +75,8 @@ pub(crate) fn load_pem_certs(p: &Path, kind: &str) -> Result<Vec<CertificateDer<
     }
     Ok(certs)
 }
-pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+pub(crate) fn transport_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 pub(crate) fn ws_error_close(code: RelayErrorCode, msg: &str) -> (u16, &str) {
     let c = if code == RelayErrorCode::Unspecified {

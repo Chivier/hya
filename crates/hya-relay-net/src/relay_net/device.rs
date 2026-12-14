@@ -124,7 +124,7 @@ impl Ticket {
     }
 }
 
-#[derive(Message)]
+#[derive(Clone, Message)]
 struct Challenge {
     #[prost(bytes = "vec", tag = "1")]
     nonce: Vec<u8>,
