@@ -19,6 +19,7 @@ use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 pub(crate) mod install;
+pub(crate) mod retirement;
 pub(crate) use install::confirm;
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -91,6 +92,8 @@ pub(crate) enum BundleCommand {
     },
     #[command(subcommand)]
     Registry(RegistryCommand),
+    /// Upgrade one installed bundle or all installed bundles with --all.
+    #[command(visible_alias = "update")]
     Upgrade {
         #[arg(
             value_name = "BUNDLE_ID",
@@ -98,6 +101,8 @@ pub(crate) enum BundleCommand {
             conflicts_with = "all"
         )]
         name: Option<String>,
+        #[arg(long, hide = true)]
+        retired_only: bool,
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -634,11 +639,17 @@ async fn run_inner(
             name,
             registry,
             yes,
+            retired_only,
             ..
         } => {
+            let retired = retirement::check(name.as_deref(), registry.as_deref(), &db, fb).await;
+            if retired_only || name.as_ref().is_some_and(|id| retired.contains(id)) {
+                return Ok(());
+            }
             install::reg_upgrade(
                 name.as_deref(),
                 registry.as_deref(),
+                &retired,
                 &install::RegOpts {
                     policy: NamespaceInstallPolicy::UpgradeNativeAbi,
                     scope: WriteScope::User,

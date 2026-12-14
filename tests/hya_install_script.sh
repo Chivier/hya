@@ -12,6 +12,7 @@ target=x86_64-unknown-linux-gnu
 releases="$scratch/releases"
 prefix="$scratch/prefix"
 export profile_log="$scratch/profile.log"
+export retirement_log="$scratch/retirement.log"
 unset HYA_PROFILE HYA_BARE HYA_REGISTRY_URL HYA_INSTALL_SKIP_PROFILE \
   HYA_BUN_PATH HYA_REUSE_BUN_PATH HYA_BUN_RELEASES_URL HYA_BUN_SHA256 \
   HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256 HYA_SHA256SUMS_FILE
@@ -42,6 +43,10 @@ make_release() {
 case "\${1:-}" in
   --version) printf '%s %s\\n' "\$(basename "\$0")" '$reported' ;;
   bundle)
+    if [ "\$2" = update ]; then
+      printf '%s\\n' "\$*" >>"\$retirement_log"
+      exit 0
+    fi
     printf '%s\\n' "\$0" "\$@" >"\$profile_log"
     exit "\${PROFILE_STATUS:-0}"
     ;;
@@ -127,6 +132,7 @@ printf keep >"$prefix/lib/hya/claude-adapter/marker"
 printf mine >"$prefix/bundles/my-own.hyabundle"
 out="$(install_into "$prefix" 2>&1)" || fail "unified install failed: $out"
 assert_profile "$prefix" default
+[[ ! -s "$retirement_log" ]] || fail 'fresh install ran retirement check'
 [[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.1' ]] || fail 'version mismatch'
 [[ "$(readlink "$prefix/bin/hya")" == '../lib/hya/current/bin/hya' ]] || fail 'bin/hya is not symlinked to current'
 [[ -L "$prefix/lib/hya/current" ]] || fail 'missing lib/hya/current symlink'
@@ -153,12 +159,15 @@ out="$(install_into "$prefix" 2>&1)" || fail "repeat install failed: $out"
 grep -q 'hya 9.9.1 is already installed' <<<"$out" || fail "no-op was not reported: $out"
 [[ -e "$active_lib/bun-adapter/untouched" ]] || fail 'no-op replaced files'
 [[ ! -s "$profile_log" ]] || fail 'no-op ran profile installation'
+[[ $(cat "$retirement_log") == 'bundle update --all --retired-only' ]] || fail 'no-op skipped retirement check'
+: >"$retirement_log"
 out="$(install_into "$prefix" --force 2>&1)" || fail "force install failed: $out"
 second_release="$(readlink "$prefix/lib/hya/current")"
 [[ "$second_release" != "$first_release" ]] || fail 'force did not create a new immutable release'
 [[ "$(readlink "$prefix/lib/hya/previous")" == "$first_release" ]] || fail 'force did not record previous release'
 [[ ! -e "$(active_lib_of "$prefix")/bun-adapter/untouched" ]] || fail 'force did not replace active files'
 assert_profile "$prefix" default
+[[ $(cat "$retirement_log") == 'bundle update --all --retired-only' ]] || fail 'reinstall skipped retirement check'
 
 # Checksum failure must not touch the installed release.
 make_release 9.9.2 9.9.2 1

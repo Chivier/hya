@@ -2000,6 +2000,7 @@ fn install_resolution_error(e: anyhow::Error) -> anyhow::Error {
 pub(super) async fn reg_upgrade(
     id: Option<&str>,
     reg: Option<&str>,
+    retired: &BTreeSet<String>,
     o: &RegOpts<'_>,
 ) -> anyhow::Result<()> {
     let (existing_reg, installed) = open_existing_user_state().await?;
@@ -2015,7 +2016,7 @@ pub(super) async fn reg_upgrade(
     );
     let candidates: Vec<&InstalledBundleSummary> = installed
         .values()
-        .filter(|s| id.is_none_or(|i| i == s.bundle_id))
+        .filter(|s| id.is_none_or(|i| i == s.bundle_id) && !retired.contains(&s.bundle_id))
         .collect();
     let clients_ref = &clients;
     let mut fetched: Vec<_> = stream::iter(candidates.into_iter().enumerate())
