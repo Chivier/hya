@@ -2987,7 +2987,6 @@ async fn run_upgrade(
         crate::bundle_tooling::cli::retirement::check(
             None,
             args.registry.as_deref(),
-            !args.yes && !args.json_progress,
             &crate::resolve_default_db(db)?,
             &crate::daemon::find_backend,
         )

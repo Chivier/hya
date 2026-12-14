@@ -867,7 +867,7 @@ impl BundleRegistry {
         generation: u64,
         profiles: &BTreeSet<String>,
         retired: &BTreeMap<String, bool>,
-    ) -> Result<(u64, Vec<String>), BundleRegistryError> {
+    ) -> Result<Vec<String>, BundleRegistryError> {
         let mut tx = begin_immediate(&self.pool).await?;
         if Self::generation_in(&mut tx).await? != generation {
             return Err(data_err(
@@ -916,13 +916,11 @@ impl BundleRegistry {
                 changed.push(id.clone());
             }
         }
-        let generation = if changed.is_empty() {
-            generation
-        } else {
-            advance_generation(&mut tx, generation).await?
-        };
+        if !changed.is_empty() {
+            advance_generation(&mut tx, generation).await?;
+        }
         tx.commit().await?;
-        Ok((generation, changed))
+        Ok(changed)
     }
 
     pub(crate) async fn installed_summaries(
@@ -2230,22 +2228,11 @@ impl BundleRegistry {
     }
 
     pub async fn uninstall(&self, id: &str) -> Result<BundleUninstallOutcome, BundleRegistryError> {
-        self.uninstall_checked(id, None).await
-    }
-
-    pub(crate) async fn uninstall_checked(
-        &self,
-        id: &str,
-        expected: Option<u64>,
-    ) -> Result<BundleUninstallOutcome, BundleRegistryError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let state = match Self::load_plan_state_in_tx(&mut tx).await {
             Ok(s) => s,
             Err(e) => return refuse(tx, e).await,
         };
-        if expected.is_some_and(|g| g != state.generation) {
-            return Err(data_err("installed bundles changed before removal"));
-        }
         if !state.bundles.contains_key(id) && !state.unreadable.contains_key(id) {
             return refuse(
                 tx,

@@ -512,12 +512,7 @@ check_retired_bundles() {
   [ "$reinstall" -eq 1 ] || return 0
   set -- bundle update --all --retired-only
   if [ -n "$registry_url" ]; then set -- "$@" --registry "$registry_url"; fi
-  # With curl | sh, stdin is the script, never an answer to a removal prompt.
-  if [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
-    "$prefix/bin/hya" "$@" </dev/tty
-  else
-    "$prefix/bin/hya" "$@" </dev/null
-  fi || say 'Warning: unable to check for retired official bundles'
+  "$prefix/bin/hya" "$@" </dev/null || say 'Warning: unable to check for retired official bundles'
 }
 installed_version_file=$installed_prefix/lib/hya/current/lib/hya/tui/frontend-version.ts
 if [ ! -f "$installed_version_file" ]; then

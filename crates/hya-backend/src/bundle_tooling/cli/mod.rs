@@ -642,8 +642,7 @@ async fn run_inner(
             retired_only,
             ..
         } => {
-            let retired =
-                retirement::check(name.as_deref(), registry.as_deref(), !yes, &db, fb).await;
+            let retired = retirement::check(name.as_deref(), registry.as_deref(), &db, fb).await;
             if retired_only || name.as_ref().is_some_and(|id| retired.contains(id)) {
                 return Ok(());
             }

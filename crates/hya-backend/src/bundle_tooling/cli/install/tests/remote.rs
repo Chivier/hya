@@ -496,6 +496,14 @@ async fn remote_registry_cli_lifecycle() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert_eq!(
+            stderr.matches("acme/signed bundle is retired").count(),
+            2,
+            "{stderr}"
+        );
+        assert!(stderr.contains("hya bundle enable acme/signed"));
+        assert!(stderr.contains("hya bundle remove acme/signed"));
+        assert!(!stderr.contains("Do you want to remove"));
         assert!(
             stdout.contains("acme/top 1.0.0 static local yes test"),
             "{stdout}"

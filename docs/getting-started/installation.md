@@ -104,14 +104,14 @@ With no version specified, `hya update` compares the verified release tag with t
 
 Re-running the release installer, `hya update`, and `hya bundle upgrade --all` (alias: `hya bundle update --all`) check installed, verified official bundles even when Hya is already up to date. Pass a bundle ID instead of `--all` to check and upgrade only that bundle. A bundle is retired only if both its entry in the official index and its manifest are gone. A failed lookup or removal from a profile doesn't count. `--bare`, `--no-bundles`, update checks and rollbacks skip this step.
 
-Hya disables a newly retired bundle in existing profiles and asks before removing it from the shared installation. Press Enter to keep it disabled. Non-interactive updates and `-y` never approve removal. To change your mind:
+Hya disables a newly retired bundle in existing profiles and prints a notice. The retirement check never waits for input or removes a bundle. You can act on the notice later:
 
 ```sh
 hya bundle enable <BUNDLE_ID>   # Keep using it in this profile, including after future updates
 hya bundle remove <BUNDLE_ID>   # Remove it for all profiles
 ```
 
-Hya remembers retirement locally per profile. If the bundle returns, Hya clears that marker without changing your enable/disable choice. A later retirement will prompt again.
+Hya remembers retirement locally per profile. If the bundle returns, Hya clears that marker without changing your enable/disable choice. A later retirement will trigger a new notice.
 
 ## Uninstall
 
