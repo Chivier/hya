@@ -8,14 +8,27 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hya_backend::store::{DatabasePaths, database_paths};
 use serde_json::{Value, json};
 
 use crate::common::{Daemons, Scratch, TestResult, assert_success, run_bounded, wait_until};
 
 fn serve(scratch: &Scratch, db: &Path, args: &[&str]) -> Command {
     let mut cmd = scratch.hya();
+    // Scratch clears the environment. Keep the daemon and the test using
+    // the same runtime root when a long DB path relocates the socket.
+    for key in ["XDG_RUNTIME_DIR", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd.arg("server").args(args).arg("--db").arg(db);
     cmd
+}
+
+fn daemon_paths(db: &Path) -> Result<DatabasePaths, Box<dyn std::error::Error>> {
+    let db = db.to_str().ok_or("non-UTF-8 database path")?;
+    database_paths(db)?.ok_or_else(|| "expected a file-backed database".into())
 }
 
 fn run(scratch: &Scratch, db: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
@@ -423,10 +436,13 @@ fn tier2_online_binary_upgrade_transfers_fd_keeps_same_url_and_exits_idle_predec
     wait_until("idle predecessor exits", Duration::from_secs(10), || {
         !alive(pid1)
     })?;
-    assert!(PathBuf::from(format!("{}.server.json", db.display())).exists());
-    let db_paths =
-        hya_backend::store::database_paths(db.to_str().ok_or("utf8 db")?)?.ok_or("db paths")?;
-    assert!(db_paths.control_socket.exists());
+    let paths = daemon_paths(&db)?;
+    assert!(paths.discovery.exists());
+    assert!(
+        paths.control_socket.exists(),
+        "missing {}",
+        paths.control_socket.display()
+    );
 
     // Successor serves existing session S1 and creates brand-new session S2 natively.
     let (st, s2) = http_json(
@@ -447,6 +463,43 @@ fn tier2_online_binary_upgrade_transfers_fd_keeps_same_url_and_exits_idle_predec
     assert!(body_str.contains(&s1_id) && body_str.contains(&s2_id));
 
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn tier2_upgrade_with_long_database_and_temporary_paths() -> TestResult {
+    let scratch = Scratch::new("hya-hr-long-tmp")?;
+    let mut daemons = Daemons(Vec::new());
+    // Neither the database directory nor TMPDIR can fit in a Unix socket address.
+    let tmp = scratch.0.join("long-tmp-path-".repeat(10));
+    std::fs::create_dir_all(&tmp)?;
+    let db = tmp.join("sessions.db");
+    let invoke = |args: &[&str]| {
+        let mut cmd = serve(&scratch, &db, args);
+        cmd.env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &tmp);
+        run_bounded(&mut cmd, Duration::from_secs(60))
+    };
+
+    let started = invoke(&["start", "--json"])?;
+    assert_success("server start", &started);
+    let before = json_out(&started)?;
+    let old_pid = pid_of(&before)?;
+    daemons.0.push(old_pid);
+    let url = before["url"].as_str().ok_or("missing server URL")?;
+
+    let upgraded = invoke(&["upgrade", "--json"])?;
+    assert_success("server upgrade", &upgraded);
+    let after = json_out(&upgraded)?;
+    let new_pid = pid_of(&after)?;
+    daemons.0.push(new_pid);
+    assert_eq!(after["upgraded"], true, "{after}");
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(after["url"], url);
+    let (status, health) = http_json(url, "GET", "/v2/health", None)?;
+    assert_eq!(status, 200, "{health}");
+    assert!(parse_u64_field(&health, "generation") >= 2);
+
+    assert_success("server stop", &invoke(&["stop"])?);
     Ok(())
 }
 
@@ -1386,23 +1439,6 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     Ok(())
 }
 
-fn ctl_socket_path(scratch: &Scratch, db: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let direct = PathBuf::from(format!("{}.server.ctl.sock", db.display()));
-    if direct.exists() {
-        return Ok(direct);
-    }
-    let runtime_dir = scratch.0.join("run");
-    if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("sock") {
-                return Ok(p);
-            }
-        }
-    }
-    Err(format!("control socket not found near {}", db.display()).into())
-}
-
 fn write_ctl_frame(
     stream: &mut std::os::unix::net::UnixStream,
     req: &Value,
@@ -1426,7 +1462,8 @@ fn read_ctl_frame(
 }
 
 fn send_ctl_json(sock: &Path, req: &Value) -> Result<Value, Box<dyn std::error::Error>> {
-    let mut stream = std::os::unix::net::UnixStream::connect(sock)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(sock)
+        .map_err(|e| format!("connect to control socket {}: {e}", sock.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     write_ctl_frame(&mut stream, req)?;
     read_ctl_frame(&mut stream)
@@ -1436,7 +1473,11 @@ fn send_ctl_json(sock: &Path, req: &Value) -> Result<Value, Box<dyn std::error::
 fn update_freeze_suppresses_fsnotify_and_self_heals_on_thaw_and_ttl() -> TestResult {
     let scratch = Scratch::new("hya-hr-freeze")?;
     let mut daemons = Daemons(Vec::new());
-    let db = scratch.db();
+    // Exercise relocation even on hosts with a short temporary directory.
+    let db = scratch
+        .0
+        .join("long-db-path-".repeat(10))
+        .join("sessions.db");
     let cfg_dir = scratch.0.join("config/hya");
     std::fs::create_dir_all(&cfg_dir)?;
 
@@ -1445,7 +1486,8 @@ fn update_freeze_suppresses_fsnotify_and_self_heals_on_thaw_and_ttl() -> TestRes
     let info = json_out(&started)?;
     daemons.0.push(pid_of(&info)?);
     let url = info["url"].as_str().ok_or("no url")?.to_owned();
-    let ctl = ctl_socket_path(&scratch, &db)?;
+    let ctl = daemon_paths(&db)?.control_socket;
+    assert_ne!(ctl.parent(), db.parent());
 
     let generation = || -> Result<u64, Box<dyn std::error::Error>> {
         Ok(parse_u64_field(
@@ -1559,7 +1601,7 @@ fn handoff_prepare_gates_breaking_migration_and_codec_downgrade_and_tolerates_le
     let pid = pid_of(&info)?;
     daemons.0.push(pid);
     let url = info["url"].as_str().ok_or("no url")?.to_owned();
-    let ctl = ctl_socket_path(&scratch, &db)?;
+    let ctl = daemon_paths(&db)?.control_socket;
 
     // Start a mid-turn session so pinned_sessions is non-empty.
     let (st, sess) = http_json(

@@ -26,6 +26,8 @@ hya server stop                 # Drain active turns (up to 45s) and stop (--for
 
 ### Online hot-reload and zero-interruption upgrades
 
+On Unix, the daemon normally places its control socket beside the database. If that path is too long, Hya uses a per-user directory under a short, absolute `XDG_RUNTIME_DIR` or the system temporary directory. If the resulting socket path is still too long, Hya uses `/tmp/hya-ctl-<uid>/`. Keep `XDG_RUNTIME_DIR` and `TMPDIR` consistent between server and upgrade commands so they locate the same socket.
+
 Hya supports two-tier online hot-reload with strict **session generation isolation**:
 
 - **Tier 1 (`hya server reload`, live bundle changes, or `/reload server`)** publishes a new immutable runtime generation (`config.toml`, providers, MCP, hooks, and stateful/stateless `.hyabundle` runtimes including native ABI v3 `cdylib`s) in-process without dropping connections.
