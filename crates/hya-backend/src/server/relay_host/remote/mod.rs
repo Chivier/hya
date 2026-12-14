@@ -59,6 +59,14 @@ fn default_identity_provider() -> String {
     device::LocalDevice.id().into()
 }
 impl Store {
+    // Expiry is checked on read, even between the deadline and the next
+    // persistent write, or when loading a profile after a long shutdown.
+    fn active_grants(&self) -> impl Iterator<Item = &pb::RemoteGrant> {
+        self.grants
+            .values()
+            .map(|a| &a.grant)
+            .filter(|g| valid_until(g.expires_at))
+    }
     fn new(provider: &str) -> Result<Self> {
         Ok(Self {
             host_id: identifier(),
@@ -137,9 +145,8 @@ impl Live {
             revision: self.store.revision,
             devices: self
                 .store
-                .grants
-                .values()
-                .map(|a| &a.grant.device_id)
+                .active_grants()
+                .map(|g| &g.device_id)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len() as u32,
             connected_rooms: self
@@ -293,7 +300,16 @@ impl Manager {
     }
     fn commit(&self, live: &mut Live, mut store: Store) -> Result<()> {
         ensure!(!live.stopped, "host is shutting down");
-        store.grants.retain(|_, a| valid_until(a.grant.expires_at));
+        // A write can prune a grant before its timer runs. Cancel its
+        // connections here as well, so the timer cannot miss the room.
+        store.grants.retain(|id, a| {
+            if valid_until(a.grant.expires_at) {
+                true
+            } else {
+                live.retire(id);
+                false
+            }
+        });
         store.revision += 1;
         if let Some(v) = &self.vault {
             v.save(&store)?;
@@ -418,7 +434,7 @@ impl Manager {
             let same_target =
                 addr.base_url() == next.endpoint && worker == next.worker_key.is_some();
             ensure!(
-                same_target || next.grants.is_empty(),
+                same_target || next.active_grants().next().is_none(),
                 "revoke active grants before changing provider"
             );
             next.worker_key = if worker {
@@ -600,13 +616,7 @@ impl Manager {
         }
         ensure!(valid_until(expires), "invitation expired");
         ensure!(
-            l.pending.len()
-                + l.store
-                    .grants
-                    .values()
-                    .filter(|a| valid_until(a.grant.expires_at))
-                    .count()
-                < 128,
+            l.pending.len() + l.store.active_grants().count() < 128,
             "too many paired devices"
         );
         let gid = identifier();
@@ -661,7 +671,9 @@ impl Manager {
         );
         if let Some(p) = l.pending.get(id) {
             ensure!(
-                valid_until(p.expires) && p.authorization.grant.device_id == proof.subject,
+                valid_until(p.expires)
+                    && valid_until(p.authorization.grant.expires_at)
+                    && p.authorization.grant.device_id == proof.subject,
                 "invalid activation"
             );
             let invite = p.invite.clone();
@@ -711,12 +723,7 @@ impl Manager {
     }
     pub async fn devices(&self) -> Vec<pb::RemoteGrant> {
         let l = self.live.lock().await;
-        l.store
-            .grants
-            .values()
-            .filter(|a| valid_until(a.grant.expires_at))
-            .map(|a| a.grant.clone())
-            .collect()
+        l.store.active_grants().cloned().collect()
     }
     pub async fn revoke(
         &self,

@@ -168,8 +168,9 @@ tool outputs, attachments and workspace paths as shared information.
 `hya remote list` shows saved targets. `forget NAME` removes the local
 entry only. `revoke DEVICE_ID` withdraws all grants for that device.
 `revoke-all --confirm` cancels all invitations and grants. `disable` stops
-registrations without forgetting grants. To move relays, revoke all grants
-first, then enable the new URL and pair again. A connection lost during
+registrations without forgetting grants. Expired grants do not count as
+devices or prevent a relay change. To move relays, revoke any active
+grants first, then enable the new URL and pair again. A connection lost during
 revocation may look like an offline workstation. Access cannot retract
 data already delivered to a client.
 

@@ -275,6 +275,49 @@ class Suite:
             self.capability_matrix(sid)
         self.host("revoke-all", "--confirm")
 
+    def grant_lifecycle(self, endpoint):
+        # Exercise independent concurrent client profiles, not multiple
+        # requests from the same device. Exactly one can finish enrollment.
+        invite = self.host("pair")
+        clients = [self.start(f"race{i}", "remote", "--json", "join", "-") for i in range(3)]
+        for proc in clients:
+            proc.stdin.write(invite["offer"] + "\n")
+            proc.stdin.flush()
+        for proc in clients:
+            proc.communicate(timeout=45)
+        assert sum(proc.returncode == 0 for proc in clients) == 1
+        grants = self.host("devices")["grants"]
+        assert len(grants) == 1 and self.host("status")["devices"] == 1
+        self.host("revoke", grants[0]["deviceId"])
+
+        # Use a second local endpoint to exercise the provider change guard.
+        sid = self.local.request("sessions", {"title": "Expiry", "workdir": str(self.work)})["session"]["id"]
+        offer = self.host("share", "--session", sid)
+        self.cli("temporary", "join", secret=offer["offer"])
+        grant = self.cli("temporary", "--on", "workstation", "me")
+        other = address()
+        self.start("alternate", "relay", "proxy", "--bind", other)
+        change = ("enable", "--url", "http://" + other)
+        self.host(*change, fail=True)
+        updated = self.host("update", grant["id"], "--revision", grant["revision"], "--expires", "3")
+        deadline = int(updated["expiresAt"]) + 5
+        state = self.host("status")
+        while (state.get("connectedRooms") or state.get("devices")) and time.time() < deadline:
+            time.sleep(0.1)
+            state = self.host("status")
+        assert not self.host("devices").get("grants")
+        assert not state.get("devices") and not state.get("connectedRooms")
+        self.cli("temporary", "--on", "workstation", "me", fail=True)
+        assert self.host(*change)["endpoint"] == "http://" + other
+        assert self.enable(endpoint)["enabled"]
+        print("one concurrent claim, active provider guard, expiry cleanup and provider change verified", flush=True)
+
+    def enable(self, endpoint):
+        if self.args.worker:
+            return self.host("enable", "--provider", "cloudflare", "--url", endpoint,
+                             "--key-stdin", secret=self.args.key_file.read_text())
+        return self.host("enable", "--url", endpoint)
+
     def run(self):
         if self.args.worker:
             endpoint = self.args.worker
@@ -283,11 +326,7 @@ class Suite:
             self.start("proxy", "relay", "proxy", "--bind", bind)
             endpoint = "http://" + bind
         self.daemon()
-        if self.args.worker:
-            enabled = self.host("enable", "--provider", "cloudflare", "--url", endpoint,
-                                "--key-stdin", secret=self.args.key_file.read_text())
-        else:
-            enabled = self.host("enable", "--url", endpoint)
+        enabled = self.enable(endpoint)
         assert enabled["enabled"]
         print("enabled", enabled["relayProvider"], enabled["securityProfile"], flush=True)
         assert self.host("diagnose")["enabled"]
@@ -337,6 +376,7 @@ class Suite:
         self.cli("owner", "--on", "workstation", "me", fail=True)
         assert not self.host("devices").get("grants")
         self.visitor()
+        self.grant_lifecycle(endpoint)
         ticket = self.host("pair")
         self.cli("last", "join", secret=ticket["offer"])
         result = self.cli("last", "--on", "workstation", "--unlock", "disable")
