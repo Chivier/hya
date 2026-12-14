@@ -92,6 +92,8 @@ enum Action {
         id: String,
     },
     Revoke {
+        // Base64url device fingerprints can begin with a hyphen.
+        #[arg(allow_hyphen_values = true)]
         device_id: String,
     },
     /// Adjust a visitor grant. Use the revision returned by devices.
@@ -471,4 +473,41 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
         show(result, args.json)
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_args::Command;
+    use clap::Parser as _;
+
+    #[test]
+    fn revoke_accepts_base64url_device_ids_without_losing_flags() {
+        // The local identity provider returns an unpadded SHA-256 digest.
+        // Include short option prefixes and a double hyphen.
+        for prefix in ["-G", "-h", "-m", "--", "_a", "aB"] {
+            let value = format!("{prefix}{}", "A".repeat(41));
+            for argv in [
+                ["hya", "remote", "--json", "revoke", &value],
+                ["hya", "remote", "revoke", &value, "--json"],
+            ] {
+                let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}"));
+                let Some(Command::Remote(Args {
+                    json: true,
+                    command: Action::Revoke { device_id },
+                    ..
+                })) = cli.command
+                else {
+                    panic!("missing revoke command or --json");
+                };
+                assert_eq!(device_id, value);
+            }
+        }
+        for help in ["-h", "--help"] {
+            assert!(matches!(
+                Cli::try_parse_from(["hya", "remote", "revoke", help]),
+                Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp
+            ));
+        }
+    }
 }
