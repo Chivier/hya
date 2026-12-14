@@ -221,6 +221,7 @@ export function createReconnector({ url, generation, probe, reconnect, find, swi
 }
 
 const retryHint = "/reconnect to try again"
+export const forkPendingStatus = "Not sent · opening the fork · check the active session before sending again"
 export const notConnectedStatus = `Not sent · the backend is not connected · ${retryHint}`
 export const bridgeExitedStatus = (local: boolean) => `/connect-remote <link> connects again${local ? " · /disconnect-remote goes back to the local backend" : ""}`
 const requireCompatible = (v: string | undefined) => { const err = backendVersionError(v ?? ""); if (err) throw new Error(err) }
@@ -929,14 +930,41 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
 export const readOnlyStatus = "Read-only: this is a subagent's session · send mail to steer this subagent · Esc returns to the parent", revertReadOnlyStatus = readOnlyStatus
 const busyText = "a turn is running · wait for it to finish or press Esc to cancel it"
 export function createRevertController({ store, client, composer, openSession, refresh, openPicker }: { store: AppStore; client: Pick<HyaClient, "revertSession" | "forkSession" | "listMessages">; composer(): ComposerAccess | undefined; openSession(id: string): Promise<boolean>; refresh(): Promise<void>; openPicker(spec: PickerSpec): void }) {
-  let prefilled: string | undefined
+  let prefilled: string | undefined, forking = false
   const status = (t: string) => store.set("status", t), reload = async (sid: string) => { store.setMessages(sid, await client.listMessages(sid)); store.followTranscript() }
   const prefill = (text: string | undefined): "filled" | "kept" | "none" => { const inp = composer(); if (!text || !inp) return "none"; const cur = inp.text(); if (cur.trim() && cur !== prefilled) return "kept"; inp.setText(text); prefilled = text; return "filled" }
   const target = (verb: string) => { const sel = store.state.selected; if (!sel) { status(`Nothing to ${verb}: no session is open`); return undefined }; if (sel.parent) { status(readOnlyStatus); return undefined }; return sel }
   return {
     async undo() { const sel = target("undo"); if (!sel) return; try { const res = await client.revertSession(sel.id, {}); store.applyRevert(res.session); await reload(sel.id); const o = prefill(res.session.revert?.text); status(`${revertSummary(res.files, { undone: false, workdir: sel.workdir })}${o === "filled" ? " · the prompt is back in the input" : o === "kept" ? " · the input kept your text" : ""}`) } catch (e) { status(isSessionBusy(e) ? `Undo refused: ${busyText}` : e instanceof HttpError && e.status === 400 ? `Nothing to undo: ${e.detail}` : `Undo failed: ${e instanceof HttpError ? e.detail : String(e)}`) } },
     async redo() { const sel = target("redo"); if (!sel) return; if (!sel.revert) { status("Nothing to redo · /redo works after /undo, until the next prompt"); return }; const pending = sel.revert; try { const res = await client.revertSession(sel.id, { undo: true }); store.applyRevert(res.session); await reload(sel.id); const inp = composer(); if (inp && pending.text && inp.text() === pending.text) inp.setText(""); prefilled = undefined; status(revertSummary(res.files, { undone: true, workdir: sel.workdir })) } catch (e) { if (isSessionBusy(e)) status(`Redo refused: ${busyText}`); else if (e instanceof HttpError && e.status === 400) { store.clearRevert(sel); status(`Nothing to redo: ${e.detail}`) } else status(`Redo failed: ${e instanceof HttpError ? e.detail : String(e)}`) } },
-    fork() { const sel = store.state.selected; if (!sel) { status("Nothing to fork: no session is open"); return }; openPicker({ title: "Fork · the new session ends before the picked prompt", rows: forkRows(transcriptViews(store.state)), hint: "Enter forks and switches to the new session · Esc closes · type to filter", onSelect: async (row) => { const mid = row.id === forkHeadId ? undefined : row.id; try { const res = await client.forkSession(sel.id, mid); await refresh(); await openSession(res.session.id); const o = mid ? prefill(res.promptText) : "none"; status(`${mid ? `Forked before “${truncate(row.label, 40)}”` : "Forked at the latest message"}${o === "filled" ? " · the prompt is in the input" : o === "kept" ? " · the input kept your text" : ""}`) } catch (e) { status(`Fork failed: ${e instanceof HttpError ? e.detail : String(e)}`) } } }) },
+    get forking() { return forking },
+    fork() {
+      if (forking) return
+      const sel = store.state.selected
+      if (!sel) { status("Nothing to fork: no session is open"); return }
+      openPicker({
+        title: "Fork · the new session ends before the picked prompt", rows: forkRows(transcriptViews(store.state)),
+        hint: "Enter forks and switches to the new session · Esc closes · type to filter",
+        onSelect: async (row) => {
+          if (forking || store.state.selected?.id !== sel.id) return
+          const mid = row.id === forkHeadId ? undefined : row.id
+          // The picker closes synchronously. Until the fork is open, sending
+          // a follow-up would put it in the original (possibly shared) chat.
+          forking = true
+          try {
+            const res = await client.forkSession(sel.id, mid)
+            if (store.state.selected?.id !== sel.id) return
+            await refresh()
+            if (store.state.selected?.id !== sel.id) return
+            if (!await openSession(res.session.id)) { status("Fork created but not opened · check the active session"); return }
+            if (store.state.selected?.id !== res.session.id) return
+            const o = mid ? prefill(res.promptText) : "none"
+            status(`${mid ? `Forked before “${truncate(row.label, 40)}”` : "Forked at the latest message"}${o === "filled" ? " · the prompt is in the input" : o === "kept" ? " · the input kept your text" : ""}`)
+          } catch (e) { status(`Fork failed: ${e instanceof HttpError ? e.detail : String(e)}`) }
+          finally { forking = false }
+        },
+      })
+    },
   }
 }
 export function createResumer({ store, client, openSession, openPicker, refresh }: { store: AppStore; client: { listSessions(o: { includeArchived?: boolean; projectId?: string }): Promise<SessionInfo[]>; setArchived(id: string, archived: boolean): Promise<SessionInfo> }; openSession(id: string, beforeOpen: (s: SessionInfo) => Promise<SessionInfo>): Promise<boolean>; openPicker(spec: PickerSpec): void; refresh?: () => Promise<void> }) {
@@ -1284,6 +1312,7 @@ export function createController({ client, store, directory, remote: startedRemo
         return
       }
       if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await reported(() => extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text)); return }; await reported(() => registry.dispatch(text, { store, client, actions })); return }
+      if (revert.forking) { store.addTranscriptNotice(forkPendingStatus); store.followTranscript(); return }
       if (!store.state.selected) await backend.starting
       if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) { status(readOnlyStatus); return }
@@ -1324,7 +1353,7 @@ export function createController({ client, store, directory, remote: startedRemo
     openSessionContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("session", id, pt), openProjectContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("project", id, pt),
     attachComposer: (a: ComposerAccess) => { composer = a; return () => { if (composer === a) composer = undefined } },
     /** Why a prompt cannot be sent now: a backend switch is under way, or the last one failed and left the composer disconnected. */
-    get promptSubmissionBlocked(): "switching" | "disconnected" | undefined { return backend.starting ? undefined : backend.reconnectSwitching() ? "switching" : backend.projectOpeningBlocked ? "disconnected" : undefined },
+    get promptSubmissionBlocked(): "forking" | "switching" | "disconnected" | undefined { return revert.forking ? "forking" : backend.starting ? undefined : backend.reconnectSwitching() ? "switching" : backend.projectOpeningBlocked ? "disconnected" : undefined },
     returnToParent: () => void (async () => { const p = store.state.selected?.parent; if (p && await openSession(p)) status("Back to the parent session") })().catch((e: unknown) => status(`Open failed: ${String(e)}`)),
     reviewPending: () => void reviewPending().catch((e: unknown) => status(`Review failed: ${String(e)}`)),
     cancelTurn: () => void turns.cancel().catch((e: unknown) => status(`Cancel failed: ${String(e)}`)),
