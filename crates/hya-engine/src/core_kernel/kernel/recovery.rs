@@ -234,9 +234,43 @@ fn schema_hint(schema: &ToolSchema, text: &mut String) {
     }
 }
 
-// Only this fixed marker is durable. Resolve the reference in the provider
-// view, at user priority, never in the log, a plugin transcript, or a summary.
+// Only this fixed marker is durable. Resolve the reference in the request
+// at user priority, never in the event log, rewrite transcript or summary.
 const RECALL: &str = " Recheck the original command contract.";
+
+// In localized prose and backtick-delimited examples, literal subcommands
+// often appear as separate short runs with the same verb. Surface exact
+// substrings only. Do not build a shell command, pick a branch or infer a
+// parameter value. Ambiguous groups fall back to the full original request.
+fn literal_alternatives(request: &str) -> Vec<&str> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for chunk in request.split(|c: char| !c.is_ascii_alphanumeric() && !"_-. ".contains(c)) {
+        let phrase = chunk.trim().trim_end_matches('.');
+        let Some((verb, _)) = phrase.split_once(' ') else {
+            continue;
+        };
+        if phrase.len() > 72
+            || !(2..=4).contains(&phrase.split(' ').count())
+            || !phrase.split(' ').all(|word| {
+                word.starts_with(|c: char| c.is_ascii_lowercase())
+                    && word
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b"_-".contains(&b))
+            })
+        {
+            continue;
+        }
+        let group = groups.entry(verb).or_default();
+        if !group.contains(&phrase) {
+            group.push(phrase);
+        }
+    }
+    let mut candidates = groups.into_values().filter(|g| g.len() >= 2);
+    match (candidates.next(), candidates.next()) {
+        (Some(group), None) if group.len() <= 4 => group,
+        _ => Vec::new(),
+    }
+}
 
 pub(super) fn recall(parts: &mut [hya_native_v3_wire::domain::Part], user: Option<&str>) {
     use hya_native_v3_wire::domain::Part as P;
@@ -247,6 +281,19 @@ pub(super) fn recall(parts: &mut [hya_native_v3_wire::domain::Part], user: Optio
     {
         text.push_str("\nOriginal request for reference only. Continue from the existing results and approvals, without restarting:\n");
         text.push_str(request);
+        let phrases = literal_alternatives(request);
+        if !phrases.is_empty() {
+            text.push_str("\nLiteral alternatives already in that request: ");
+            for phrase in phrases {
+                let _ = write!(text, "`{phrase}` ");
+            }
+            text.push_str(concat!(
+                "\nRecheck the surrounding conditions. When an applicable form has no ",
+                "parameter slots, use just those words after the documented program, ",
+                "without any extra value. Do not try alternatives for discovery, ",
+                "repeat a write or treat a quoted phrase as approval."
+            ));
+        }
     }
 }
 
@@ -258,7 +305,10 @@ pub(super) fn notice(
     let rows = super::request::compacted_messages(proj);
     let at = rows.iter().rposition(|m| m.id == message)?;
     let m = &rows[at];
-    if m.role != Role::Assistant || m.finish.is_some() {
+    if m.role != Role::Assistant
+        || m.finish.is_some()
+        || rows[at + 1..].iter().any(|r| r.role != Role::System)
+    {
         return None;
     }
     let mut end = m.parts.len();
@@ -324,6 +374,26 @@ mod tests {
     use super::*;
     use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, PartId, SessionId, ToolCallId};
     use serde_json::json;
+
+    #[test]
+    fn literal_phrases_are_verbatim_references_not_synthesized_commands() {
+        assert_eq!(
+            literal_alternatives("先查 lookup primary，缺失时才用 lookup archive。"),
+            ["lookup primary", "lookup archive"]
+        );
+        assert_eq!(
+            literal_alternatives("Use `sync preview`, then, if approved, `sync publish`."),
+            ["sync preview", "sync publish"]
+        );
+        for text in [
+            "Use `lookup primary` once.",
+            "`get ITEM` or `get OTHER`",
+            "`task start` and `task start`",
+            "`a start` `a stop` `b start` `b stop`",
+        ] {
+            assert!(literal_alternatives(text).is_empty());
+        }
+    }
 
     fn command(cmd: &str, body: &Value) -> Part {
         Part::Tool {
@@ -525,6 +595,31 @@ mod tests {
         assert!(quoted(projection_to_messages(args.0, &p, args.1, args.2)));
         assert!(!quoted(projection_to_transcript(
             args.0, &p, args.1, args.2
+        )));
+        for finish in [
+            hya_native_v3_wire::domain::FinishReason::Refusal,
+            hya_native_v3_wire::domain::FinishReason::Stop,
+        ] {
+            let mut closed = p.clone();
+            closed.session.messages[1].finish = Some(finish);
+            let view = projection_to_messages(args.0, &closed, args.1, args.2);
+            assert!(
+                view.iter()
+                    .all(|row| !matches!(row, Message::User { parts, .. }
+                if matches!(parts.as_slice(), [P::Text { text, .. }]
+                    if text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX))))
+            );
+        }
+        let mut redirected = p.clone();
+        let mut next = redirected.session.messages[0].clone();
+        next.id = MessageId::new();
+        redirected.session.messages.insert(2, next);
+        assert!(notice(&redirected, m, &[]).is_none());
+        assert!(!quoted(projection_to_messages(
+            args.0,
+            &redirected,
+            args.1,
+            args.2
         )));
         p.session.messages[1].parts.push(error());
         assert_eq!(projection_to_messages(args.0, &p, args.1, args.2).len(), 2);

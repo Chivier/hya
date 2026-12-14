@@ -162,8 +162,37 @@ fn encrypted_reasoning_counts_the_measured_total_once_and_keeps_metadata() {
             last_step_start: Some(1),
             finish: None,
         };
-        TokenAccounting::new(mode)
-            .estimate_with_reasoning_policy(&[msg], ReasoningReplayPolicy::ProviderData)
+        let account = TokenAccounting::new(mode);
+        let policy = ReasoningReplayPolicy::ProviderData;
+        let combined = account.estimate_with_reasoning_policy(std::slice::from_ref(&msg), policy);
+        let mut first = msg.clone();
+        let mut last = msg;
+        if let Message::Assistant {
+            parts,
+            tokens,
+            last_step_start,
+            ..
+        } = &mut first
+        {
+            parts.truncate(1);
+            *tokens = None;
+            *last_step_start = None;
+        }
+        if let Message::Assistant {
+            parts,
+            last_step_start,
+            ..
+        } = &mut last
+        {
+            parts.remove(0);
+            *last_step_start = Some(0);
+        }
+        assert_eq!(
+            account.estimate_with_reasoning_policy(&[first, last], policy),
+            combined,
+            "replaying batches of one assistant message must not charge ciphertext twice",
+        );
+        combined
     };
     let usage = |reasoning, reasoning_unknown| {
         Some(TokenUsage {

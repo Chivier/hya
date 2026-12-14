@@ -210,38 +210,56 @@ impl TokenAccounting {
             ToolImageReplay::new(msgs, self.sends_tool_images),
         );
         let slice = msgs.get(r.clone()).unwrap_or_default();
+        // Tool batches of a single assistant message share one measured
+        // reasoning total, stored on the tail. Visit it first and consume
+        // that total once across adjacent rows, keeping original indexes.
+        let mut assistant = None;
+        let mut reasoning = None;
         slice
             .iter()
             .zip(r)
-            .map(|(m, idx)| match m {
-                Message::System { content, .. } => self.ct(content),
-                Message::User { parts, .. } | Message::Assistant { parts, .. } => {
-                    let mut reasoning = match m {
-                        Message::Assistant {
-                            tokens: Some(t), ..
-                        } if self.mode != TokenAccountingMode::Estimate
-                            && !t.reasoning_unknown
-                            && t.reasoning > 0 =>
-                        {
-                            usize::try_from(t.reasoning).ok()
+            .rev()
+            .map(|(m, idx)| {
+                let parts = match m {
+                    Message::System { content, .. } => {
+                        assistant = None;
+                        return self.ct(content);
+                    }
+                    Message::User { parts, .. } => {
+                        assistant = None;
+                        reasoning = None;
+                        parts
+                    }
+                    Message::Assistant {
+                        id, parts, tokens, ..
+                    } => {
+                        if assistant != Some(*id) {
+                            assistant = Some(*id);
+                            reasoning = tokens
+                                .filter(|t| {
+                                    self.mode != TokenAccountingMode::Estimate
+                                        && !t.reasoning_unknown
+                                        && t.reasoning > 0
+                                })
+                                .and_then(|t| usize::try_from(t.reasoning).ok());
                         }
-                        _ => None,
-                    };
-                    parts
-                        .iter()
-                        .map(|p| match (p, pol) {
-                            (Part::Reasoning { .. }, Some(pl)) if !pl.replays(turn, idx, p) => 0,
-                            (
-                                Part::Reasoning {
-                                    provider_data: Some(data),
-                                    ..
-                                },
-                                Some(Policy::ProviderData),
-                            ) => self.provider_data_tokens(data, &mut reasoning),
-                            _ => self.est_part(p, &img),
-                        })
-                        .sum()
-                }
+                        parts
+                    }
+                };
+                parts
+                    .iter()
+                    .map(|p| match (p, pol) {
+                        (Part::Reasoning { .. }, Some(pl)) if !pl.replays(turn, idx, p) => 0,
+                        (
+                            Part::Reasoning {
+                                provider_data: Some(data),
+                                ..
+                            },
+                            Some(Policy::ProviderData),
+                        ) => self.provider_data_tokens(data, &mut reasoning),
+                        _ => self.est_part(p, &img),
+                    })
+                    .sum()
             })
             .sum()
     }

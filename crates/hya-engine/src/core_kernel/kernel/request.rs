@@ -103,6 +103,13 @@ fn render_projection(
         }
     }
     let refused = refused_turns(proj);
+    // Check the actual last turn before excluding refusals. Otherwise a
+    // trailing recovery notice could recall a different, earlier request.
+    let recovery_active = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role != Role::System)
+        .is_some_and(|m| m.role == Role::Assistant && m.finish.is_none());
     let mut out = Vec::with_capacity(msgs.len());
     let mut user_text = None;
     for r in msgs.iter().filter(|r| !refused.contains(&r.id)) {
@@ -177,6 +184,9 @@ fn render_projection(
             }
             Role::System => {
                 let text = collect_text(&r.parts);
+                if !recovery_active && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+                    continue;
+                }
                 let (dl, kn) = (bare && is_bare_transient(&text), is_kernel_notice(&text));
                 let transient = text.starts_with(CRITERIA_CHECKPOINT) || dl || kn;
                 let after_a = marker.is_none_or(|m| m.id < r.id)
@@ -459,6 +469,60 @@ pub struct RequestTokenEstimate {
     overhead: Option<usize>,
     cached: Vec<(ReasoningReplayPolicy, bool, usize)>,
 }
+
+/// Adapt only a kernel-authored advisory, before hooks see the request.
+/// A real user message with the same prefix must never be shortened.
+pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, w: ModelWindow) {
+    let Some(Message::User { id, parts }) = req.messages.last_mut() else {
+        return;
+    };
+    let [P::Text { text, .. }] = parts.as_mut_slice() else {
+        return;
+    };
+    if !text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+        return;
+    }
+    let Some(row) = proj.session.messages.iter().rev().find(|m| m.id == *id) else {
+        return;
+    };
+    let [PP::Text { text: original, .. }] = row.parts.as_slice() else {
+        return;
+    };
+    if row.role != Role::System || !text.starts_with(original) {
+        return;
+    }
+    // Older signed-reasoning bundles only know the original transient
+    // prefixes. Do not let an advisory open a new user turn on that route.
+    let mut keep = original.len();
+    if w.reasoning_replay == ReasoningReplayPolicy::SignedCurrentTurn {
+        let prefix = "[hya] Reasoning replay notice: ";
+        text.insert_str(0, prefix);
+        keep += prefix.len();
+    }
+    if w.max_context == 0 {
+        return;
+    }
+    let fits = |r: &CompletionRequest| {
+        RequestTokenEstimate::default()
+            .estimate(r, w)
+            .saturating_add(r.max_output_tokens.unwrap_or(0) as usize)
+            <= w.max_context as usize
+    };
+    if fits(req) {
+        return;
+    }
+    if let Some(Message::User { parts, .. }) = req.messages.last_mut()
+        && let [P::Text { text, .. }] = parts.as_mut_slice()
+        && text.len() > keep
+    {
+        text.truncate(keep);
+        if fits(req) {
+            return;
+        }
+    }
+    req.messages.pop();
+}
+
 impl RequestTokenEstimate {
     pub fn estimate(&mut self, req: &CompletionRequest, w: ModelWindow) -> usize {
         let (p, img) = (w.reasoning_replay, w.sends_tool_images);
@@ -492,6 +556,59 @@ mod tests {
             ts_millis: 1,
             event,
         });
+    }
+
+    #[test]
+    fn optional_advice_preserves_window_signed_turns_and_real_user_messages() {
+        let session = SessionId::new();
+        let id = MessageId::new();
+        let mut p = Projection::default();
+        let notice = format!("{TOOL_RECOVERY_NOTICE_PREFIX} Check the interface.");
+        for event in super::super::round::system_message_events(session, id, notice.clone()) {
+            apply_ev(&mut p, event);
+        }
+        let mut w = ModelWindow {
+            max_context: 0,
+            usage_reporting: false,
+            reasoning_replay: ReasoningReplayPolicy::SignedCurrentTurn,
+            sends_tool_images: false,
+        };
+        let mut req = request_with_messages(
+            "system",
+            vec![],
+            &"test".into(),
+            vec![Message::User {
+                id,
+                parts: map_parts(&p.session.messages[0].parts),
+            }],
+            None,
+        );
+        let extra = "Ab42".repeat(900);
+        let mut signed = req.clone();
+        fit_tool_feedback(&mut signed, &p, w);
+        assert!(
+            matches!(signed.messages.last(), Some(Message::User { parts, .. })
+            if matches!(parts.as_slice(), [P::Text {text, ..}]
+                if text.starts_with("[hya] Reasoning replay notice: ") && text.ends_with(&notice)))
+        );
+        w.reasoning_replay = ReasoningReplayPolicy::None;
+        w.max_context = RequestTokenEstimate::default().estimate(&req, w) as u32;
+        let original = req.messages.clone();
+        if let Message::User { parts, .. } = &mut req.messages[0]
+            && let [P::Text { text, .. }] = parts.as_mut_slice()
+        {
+            text.push_str(&extra);
+        }
+        let with_quote = req.messages.clone();
+        fit_tool_feedback(&mut req, &p, w);
+        assert_eq!(req.messages, original);
+        req.max_output_tokens = Some(1);
+        fit_tool_feedback(&mut req, &p, w);
+        assert!(req.messages.is_empty());
+        p.session.messages[0].role = Role::User;
+        req.messages.clone_from(&with_quote);
+        fit_tool_feedback(&mut req, &p, w);
+        assert_eq!(req.messages, with_quote);
     }
 
     #[test]

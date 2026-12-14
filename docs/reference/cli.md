@@ -174,8 +174,13 @@ model at user priority.
   argument error, Hya points back to the interface. When available, it lists
   the offered tool's field names and marks optional fields with `?`. For a
   matching shell command, it can quote the current short user request (at
-  most 4,096 UTF-8 bytes) in that model request only. It does not copy that
-  quote into the event log or conversation summary.
+  most 4,096 UTF-8 bytes) at user priority. If the request contains one
+  group of two to four short literal alternatives with the same verb,
+  it can highlight the original phrases. Their conditions still apply.
+  Request hooks may see this text. Hya does not copy the quote into the
+  event log or conversation summary. If the initial route's context window
+  would overflow, Hya drops the quote first, then the optional reminder.
+  A refusal, a completed turn or a new user instruction ends the reminder.
 - A batch with several identical failures counts once. Mixed outcomes, a
   permission denial, an incomplete attempt or a normal business response
   break the streak. Shell feedback requires a simple foreground command

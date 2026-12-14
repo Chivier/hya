@@ -90,14 +90,17 @@ impl SessionEngine {
         if !changed.map_err(|e| errors.into_error(e))? {
             return Err(CoreError::Invalid("nothing to summarize".into()));
         }
+        // The reducer moves a compaction marker before the retained messages.
+        // Tool feedback and other system notices can follow it in transcript
+        // order. Only ContextCompacted gives a new system row a context seq.
         self.store
             .read_projection_shared(session)
             .await?
             .session
             .messages
             .iter()
-            .rev()
-            .find(|m| m.role == Role::System)
+            .filter(|m| m.role == Role::System && m.context_seq > proj.last_seq)
+            .max_by_key(|m| m.context_seq)
             .map(|m| m.id)
             .ok_or_else(|| CoreError::Invalid("summary marker missing".into()))
     }

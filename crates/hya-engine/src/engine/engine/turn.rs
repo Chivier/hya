@@ -3457,6 +3457,13 @@ impl Harness for EngineHarness<'_> {
                 self.s.transcript.take_messages(),
                 effort,
             );
+            if let Some(route) = self.routes.resolve(&self.model) {
+                kernel::request::fit_tool_feedback(
+                    &mut req,
+                    view.projection,
+                    rewrite_host::resolved_window(&route, 0),
+                );
+            }
             if let Some(hooks) = self
                 .engine
                 .active_hook_dispatcher(self.session)
