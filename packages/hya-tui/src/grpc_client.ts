@@ -101,6 +101,7 @@ export class GrpcHyaClient extends HyaClient {
   }
   override async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     if (!this.direct) return super.request(method, path, body, signal)
+    const revision = this.backendRevision
     const op = resolveGrpcOperation(method, path, body, this.directory); if (op.streaming) throw new Error("This endpoint streams events; open a session to view its live updates")
     let res: unknown
     try { res = await this.wire.unary(op.service, op.method, op.request, signal) } catch (e) {
@@ -109,6 +110,7 @@ export class GrpcHyaClient extends HyaClient {
       const status = (wc ? wireStatus[wc] : undefined) ?? grpcStatus[se.code] ?? 500, detail = String(se.details ?? e)
       throw new HttpError(status, method, path, wc ? `${wc}: ${detail}` : status === 404 && op.service === "BundleApi" && op.method === "InvokeGlobalBundleApi" ? `bundle_api_not_found: ${detail}` : detail)
     }
+    this.checkBackend(revision)
     if (op.service !== "BundleApi" || !op.method.startsWith("Invoke")) return res as T
     const reply = res as { status: number; body?: ProtoValue }, val = reply.body ? decodeJson(reply.body) : undefined
     if (reply.status >= 200 && reply.status < 300) return val as T

@@ -103,12 +103,18 @@ const maxEtagEntries = 64
 export class HyaClient {
   private base: string; private scope: string; private bridgeToken: string | undefined; private workspaceFilesMissing = false
   private drainBase: string | undefined; private drainSessionPrefix: string | undefined
+  // A different grant can reuse the same loopback address. Retire old reads
+  // before they can populate the new catalog or its conditional request cache.
+  protected backendRevision = 0
+  protected checkBackend(revision: number) {
+    if (revision !== this.backendRevision) throw new DOMException("Backend changed", "AbortError")
+  }
   private readonly etags = new Map<string, { etag: string; value: unknown }>()
   constructor(baseUrl: string, directory: string, private readonly fetcher: FetchLike = fetch, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.scope = directory; this.bridgeToken = token || undefined }
   get directory() { return this.scope }; setDirectory(d: string) { this.scope = d }
   get baseUrl() { return this.base }; get token() { return this.bridgeToken }
   get drainUrl() { return this.drainBase }
-  setBaseUrl(baseUrl: string, token?: string, _opts?: { forceReconnect?: boolean }) { this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.drainBase = undefined; this.drainSessionPrefix = undefined; this.workspaceFilesMissing = false; this.etags.clear() }
+  setBaseUrl(baseUrl: string, token?: string, _opts?: { forceReconnect?: boolean }) { this.backendRevision++; this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.drainBase = undefined; this.drainSessionPrefix = undefined; this.workspaceFilesMissing = false; this.etags.clear() }
   setDrainTarget(sessionId: string | undefined, drainUrl: string | undefined) {
     if (!sessionId || !drainUrl) { this.drainBase = undefined; this.drainSessionPrefix = undefined; return }
     this.drainBase = drainUrl.replace(/\/+$/, "")
@@ -135,12 +141,14 @@ export class HyaClient {
 
   async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, opts?: { drain?: boolean }): Promise<T> {
     if (!path.startsWith("/v2/") || path.startsWith("//")) throw new Error("API path must start with /v2/")
-    const targetBase = this.resolveBase(path, opts?.drain)
+    const revision = this.backendRevision, targetBase = this.resolveBase(path, opts?.drain)
     const isGet = method === "GET", cacheKey = targetBase === this.base ? path : `${targetBase}\0${path}`, cached = isGet ? this.etags.get(cacheKey) : undefined
     const res = await this.fetcher(`${targetBase}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(cached ? { "if-none-match": cached.etag } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
+    this.checkBackend(revision)
     if (isGet && res.status === 304 && cached) { this.etags.delete(cacheKey); this.etags.set(cacheKey, cached); return cached.value as T }
     if (res.headers.get("content-type")?.includes("text/event-stream")) { await res.body?.cancel(); throw new Error("This endpoint streams events; open a session to view its live updates") }
     const text = await res.text(); let payload: unknown = null
+    this.checkBackend(revision)
     if (text) { try { payload = JSON.parse(text) } catch { if (res.ok) throw new Error(`${method} ${path}: invalid JSON response`) } }
     if (!res.ok) { const err = payload && typeof payload === "object" ? (payload as { error?: { code?: string; message?: string } }).error : undefined; throw new HttpError(res.status, method, path, err?.code ? `${err.code}: ${err.message ?? res.statusText}` : `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`) }
     if (isGet) {

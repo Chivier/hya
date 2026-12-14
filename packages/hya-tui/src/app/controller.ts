@@ -305,8 +305,8 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     stopGlobalStream(); client.setBaseUrl(url, token); client.setDirectory("")
     replacementScope = undefined; projectOpeningBlocked = true; catalogStale = false
     batch(() => {
-      store.set("serverUrl", url); store.set("activeProjectId", undefined); store.set("remoteVisitor", false)
-      store.set("mcpServers", []); store.set("bundles", []); store.setVcs(undefined)
+      store.resetBackend()
+      store.set("serverUrl", url)
     })
     if (paired) {
       applyHydration(paired)

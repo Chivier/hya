@@ -185,6 +185,23 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(store.completionContext().panes?.length).toBeGreaterThan(0)
   })
 
+  test("switching grants drops pending prompts, previous results and stale interaction snapshots", () => {
+    const store = createAppStore()
+    const ask = { id: "i1", session: "s1", title: "Owner action", type: "INTERACTION_TYPE_PERMISSION" }
+    store.applyAsk({ permissionRequested: { interaction: ask } })
+    store.set("apiOutput", "owner-only settings")
+    store.set("pendingAgent", "owner-agent")
+    const revision = store.beginInteractionSnapshot()
+    expect(store.state.interactions).toHaveLength(1)
+    store.resetBackend()
+    store.setInteractions([ask], revision)
+    expect(store.state.interactions).toEqual([])
+    expect(store.state.apiOutput).not.toContain("owner-only settings")
+    expect(store.state.pendingAgent).toBeUndefined()
+    store.setInteractions([{ ...ask, title: "New action" }])
+    expect(store.state.interactions.map(row => row.title)).toEqual(["New action"])
+  })
+
   test("setMessages preserves unchanged message/part references and patchSessionRows coalesces updates", () => {
     const store = createAppStore()
     store.openSession({ id: "s1", agent: "a", workdir: "/w" })

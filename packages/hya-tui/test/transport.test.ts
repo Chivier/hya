@@ -22,6 +22,29 @@ afterEach(() => {
 const tempDir = () => { const d = mkdtempSync(join(tmpdir(), "hya-tui-transport-")); dirs.push(d); return d }
 
 describe("HyaClient, SSE, and API parsing", () => {
+  test("a previous backend cannot repopulate the new grant's catalog or ETags", async () => {
+    const seen: (string | null)[] = []
+    const url = "http://127.0.0.1:4096"
+    const client = new HyaClient(url, "", async (_input, init) => {
+      const headers = new Headers(init?.headers)
+      seen.push(headers.get("if-none-match"))
+      const id = headers.get("x-hya-bridge-token")
+      return Response.json({ sessions: [{ id }] }, { headers: { etag: "v1" } })
+    }, "owner")
+    const stale = client.listSessions()
+    client.setBaseUrl(url, "visitor")
+    await expect(stale).rejects.toThrow("Backend changed")
+    expect((await client.listSessions()).map(s => s.id)).toEqual(["visitor"])
+    expect(seen).toEqual([null, null])
+
+    const local = new GrpcHyaClient("127.0.0.1:50051", "", {
+      async unary() { return { sessions: [{ id: "local" }] } }, async stream() {}, close() {},
+    })
+    const previous = local.listSessions()
+    local.setBaseUrl(url, "visitor")
+    await expect(previous).rejects.toThrow("Backend changed")
+  })
+
   test("HyaClient serializes requests, headers, auth token, and parses HttpError details", async () => {
     const seen: { url: string; method: string; headers: Headers }[] = []
     const client = new HyaClient("http://127.0.0.1:4096/", "/work", async (input, init) => {
