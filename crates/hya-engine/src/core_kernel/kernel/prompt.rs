@@ -40,10 +40,13 @@ pub(crate) fn actions(cwd: &Path) -> String {
     format!(
         "Execute the workflow using the requested interface. Start with ALL independent \
          reads as separate calls in ONE response. Repeat for each new set of reads. \
-         Never join shell commands. Serialize changes. Check dependencies, approval, \
-         current version and receipts before acting.\n\
+         Never join shell commands. Serialize changes. Before requesting approval or \
+         acting, compare all feasible choices, recheck constraints and totals, and \
+         match each argument to its source entity, unit and current version. \
+         Do not confuse an entity ID with a transaction ID. Never submit to test a guess.\n\
          {}\n{}\n{}\n{}\n\
-         Use write for artifacts. Avoid narration. End briefly once done.\n<cwd>\n{}\n</cwd>",
+         Reconcile requested fields against final receipts. Use write for artifacts. \
+         Avoid narration. End briefly once done.\n<cwd>\n{}\n</cwd>",
         RULES[0],
         RULES[3],
         RULES[4],

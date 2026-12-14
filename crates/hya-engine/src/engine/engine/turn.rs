@@ -2999,12 +2999,13 @@ impl EngineHarness<'_> {
             .transcript
             .seq()
             .and_then(|seq| self.transcript_changes.take(seq, proj.last_seq));
-        self.s.transcript.update(
+        self.s.transcript.update_profile(
             &self.tc.agent.name,
             proj,
             &self.model,
             &self.s.attachments,
             changes.as_deref(),
+            self.tc.engine.action_mode,
         );
         self.s
             .request_bodies

@@ -175,6 +175,14 @@ any command your policy permits. Use a dedicated permissions file and
 workspace to restrict access. This profile cannot resume a session or
 be combined with `--pure`. Other invocations keep the usual tool set.
 
+In this profile the model sees compact JSON when a successful foreground
+command returns a single complete JSON object or array. Only whitespace
+outside strings is removed. Number spelling, string escapes, key order and
+the exit marker are preserved. Nonzero exits, timeouts, truncated output
+and mixed text stay intact. The original tool events and `--json` output
+retain the captured text. Omit `--actions` if the task requires the model
+to reproduce the exact whitespace of a JSON document.
+
 #### Feedback after tool calls
 
 Hya keeps the original tool groups when sending history to the model. It can

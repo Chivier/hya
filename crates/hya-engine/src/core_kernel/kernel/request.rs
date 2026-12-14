@@ -432,7 +432,37 @@ impl RenderedTranscriptCache {
         att: &AttachmentData,
         ch: Option<&[TranscriptChange]>,
     ) -> &[Message] {
-        let next = projection_to_messages(a, p, m, att);
+        self.update_profile(a, p, m, att, ch, false)
+    }
+    pub(crate) fn update_profile(
+        &mut self,
+        a: &AgentName,
+        p: &Projection,
+        m: &ModelRef,
+        att: &AttachmentData,
+        ch: Option<&[TranscriptChange]>,
+        actions: bool,
+    ) -> &[Message] {
+        let mut next = projection_to_messages(a, p, m, att);
+        if actions {
+            // Change only the model-facing copy, before prefix comparison, hooks
+            // and token estimation. Projection, tool events and JSONL stay exact.
+            for message in &mut next {
+                if let Message::Assistant { parts, .. } = message {
+                    for part in parts {
+                        if let P::Tool {
+                            name,
+                            state: TS::Completed { output, .. },
+                            ..
+                        } = part
+                            && name.as_str() == super::tools::BASH
+                        {
+                            compact_shell_json(output);
+                        }
+                    }
+                }
+            }
+        }
         self.unchanged_prefix = ch.map_or(0, |_| {
             self.messages
                 .iter()
@@ -463,6 +493,46 @@ impl RenderedTranscriptCache {
             cached: Vec::new(),
         }
     }
+}
+
+/// Compact a complete JSON document, never a diagnostic, partial capture,
+/// shell transcript or scalar. Re-encoding a Value could reorder keys, fold
+/// duplicate keys or round a number. Keep the original lexical tokens.
+fn compact_shell_json(output: &mut Value) {
+    const END: &str = "\n[exit code: 0]";
+    if output.get("exit_code").and_then(Value::as_i64) != Some(0)
+        || output
+            .pointer("/metadata/truncated")
+            .and_then(Value::as_bool)
+            != Some(false)
+        || output.get("timed_out").is_some()
+    {
+        return;
+    }
+    let Some(Value::String(text)) = output.get_mut("output") else {
+        return;
+    };
+    let Some(raw) = text.strip_suffix(END) else {
+        return;
+    };
+    if !raw.trim_start().starts_with(['{', '[']) || serde_json::from_str::<Value>(raw).is_err() {
+        return;
+    }
+    text.truncate(raw.len());
+    let (mut quoted, mut escaped) = (false, false);
+    text.retain(|c| {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            return !matches!(c, ' ' | '\t' | '\r' | '\n');
+        } else if c == '\\' {
+            escaped = true;
+        }
+        true
+    });
+    text.push_str(END);
 }
 #[derive(Default)]
 pub struct RequestTokenEstimate {
@@ -556,6 +626,128 @@ mod tests {
             ts_millis: 1,
             event,
         });
+    }
+
+    fn capture(text: &str) -> Value {
+        json!({"exit_code":0,"metadata":{"truncated":false},"output":format!("{text}\n[exit code: 0]")})
+    }
+
+    #[test]
+    fn action_json_keeps_strings_lexical_numbers_escapes_and_order() {
+        let source = r#" { "z": "a  b  中文", "a": [ 1.20, -0, 3.22e+5, 9007199254740993 ],
+            "z": "quote \" end \\ and \u0020 and \t" } "#;
+        let expected = r#"{"z":"a  b  中文","a":[1.20,-0,3.22e+5,9007199254740993],"z":"quote \" end \\ and \u0020 and \t"}"#;
+        let mut value = capture(source);
+        compact_shell_json(&mut value);
+        assert_eq!(value, capture(expected));
+        compact_shell_json(&mut value);
+        assert_eq!(value, capture(expected));
+        let mut list = capture("[\n  {\"id\" : 1 }, false, null ]");
+        compact_shell_json(&mut list);
+        assert_eq!(list, capture(r#"[{"id":1},false,null]"#));
+    }
+
+    #[test]
+    fn action_json_skips_incomplete_or_non_document_captures() {
+        let mut cases = vec![
+            capture(r#""just a string""#),
+            capture("one two"),
+            capture("{ missing }"),
+            capture("{ \"v\": 1 }\n{ \"v\": 2 }"),
+            capture("{ \"v\": 1 }\nwarning"),
+            json!("evicted"),
+            json!({}),
+        ];
+        for (pointer, change) in [
+            ("/exit_code", json!(1)),
+            ("/exit_code", Value::Null),
+            ("/metadata/truncated", json!(true)),
+            ("/metadata", Value::Null),
+            ("/output", json!("{ \"v\": 1 }")),
+            (
+                "/output",
+                json!("{ \"v\": 1 }\n[exit code: 0]\n[extra note]"),
+            ),
+        ] {
+            let mut v = capture("{ \"v\": 1 }");
+            *v.pointer_mut(pointer).unwrap() = change;
+            cases.push(v);
+        }
+        let mut timeout = capture("[ 1, 2 ]");
+        timeout["timed_out"] = json!("deadline");
+        cases.push(timeout);
+        for mut value in cases {
+            let unchanged = value.clone();
+            compact_shell_json(&mut value);
+            assert_eq!(value, unchanged);
+        }
+    }
+
+    #[test]
+    fn action_json_is_scoped_to_rendered_bash_output_and_prefix() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut p = Projection::default();
+        apply_ev(
+            &mut p,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        for name in ["bash", "write"] {
+            let (part, call) = (PartId::new(), ToolCallId::new());
+            apply_ev(
+                &mut p,
+                Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: name.into(),
+                    input: json!({"command":"a  b"}),
+                    provider_data: None,
+                },
+            );
+            apply_ev(
+                &mut p,
+                Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: capture("[ 1, 2 ]"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+            );
+        }
+        let (a, m, att) = ("build".into(), "test/model".into(), AttachmentData::new());
+        let original = projection_to_messages(&a, &p, &m, &att);
+        let mut cache = RenderedTranscriptCache::default();
+        let messages = cache.update_profile(&a, &p, &m, &att, None, true);
+        let [Message::Assistant { parts, .. }] = messages else {
+            unreachable!()
+        };
+        assert_eq!(parts.len(), 2);
+        for (part, expected) in parts.iter().zip(["[1,2]", "[ 1, 2 ]"]) {
+            let P::Tool {
+                state: TS::Completed { input, output, .. },
+                ..
+            } = part
+            else {
+                unreachable!()
+            };
+            assert_eq!(input["command"], "a  b");
+            assert_eq!(output, &capture(expected));
+        }
+        cache.update_profile(&a, &p, &m, &att, Some(&[]), true);
+        assert_eq!(cache.unchanged_prefix(), 1);
+        assert_eq!(cache.update(&a, &p, &m, &att, Some(&[])), original);
+        assert_eq!(cache.unchanged_prefix(), 0);
     }
 
     #[test]
