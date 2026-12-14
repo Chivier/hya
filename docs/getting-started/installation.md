@@ -10,6 +10,12 @@ Open a terminal and run:
 curl -fsSL https://get.hyagent.ai/install.sh | sh
 ```
 
+If you cannot reach `get.hyagent.ai`, run the same installer from GitHub Pages instead:
+
+```sh
+curl -fsSL https://chrono-foundry.github.io/hya/install.sh | sh
+```
+
 The installer verifies release checksums, places `hya` under `~/.local` (`~/.local/bin/hya`), and installs the official `default` bundle profile with Sigstore verification. It never asks for `sudo` or edits your shell config files automatically.
 
 If `~/.local/bin` is not on your `PATH` yet, add it to `~/.zshrc` (macOS) or `~/.bashrc` (Linux):

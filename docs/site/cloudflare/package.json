@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "devDependencies": {
+    "cf": "^1.1.0",
+    "wrangler": "^4.173.1"
+  },
+  "type": "module",
+  "name": "@hya/site-worker"
+}

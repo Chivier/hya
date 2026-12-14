@@ -345,6 +345,8 @@ button {
 
 .install-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
   background-color: var(--bg-tabs);
   padding: 3px;
   border-radius: 6px;

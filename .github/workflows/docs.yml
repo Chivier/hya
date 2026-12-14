@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - 'public/**'
+      - 'scripts/hya-install.sh'
       - 'docs/**'
       - 'proto/hya/v1/**'
       - '.github/scripts/check_web.py'

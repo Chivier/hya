@@ -1,5 +1,5 @@
 {
   "extends": "astro/tsconfigs/strict",
   "include": [".astro/types.d.ts", "**/*"],
-  "exclude": [".astro/cache", "dist", "dist-pages", "node_modules"]
+  "exclude": [".astro/cache", "dist", "dist-pages", "node_modules", "cloudflare"]
 }
