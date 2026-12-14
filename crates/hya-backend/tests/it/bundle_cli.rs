@@ -1064,3 +1064,188 @@ fn bundle_profile_remove_reports_only_existing_files() -> TestResult {
     assert!(!stdout.contains("profile: kept"), "{stdout}");
     Ok(())
 }
+
+#[test]
+fn guided_login_starts_the_installed_bundles_oauth_flow() -> TestResult {
+    let scratch = Scratch::new("hya-login-bundle")?;
+    // Stop at oauth_start so this test can never launch a real browser.
+    let script = br#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    reply = {"jsonrpc": "2.0", "id": req.get("id"), "result": {}}
+    if method == "initialize":
+        reply["result"] = {
+            "protocol_version": 1, "hooks": [], "tools": [],
+            "plugin": {"id": "demo", "version": "0.1.0", "kind": "bun"},
+            "providers": [{"kind": "demo-proc", "description": "Demo", "oauth": {
+                "oauth_type": "demo-plan", "default_base_url": "https://example.invalid/v1",
+                "default_model": "demo", "supports_loopback": True,
+                "authorize_origins": ["https://example.invalid"]}}]}
+    elif method == "provider/oauth_start":
+        assert req["params"]["oauth_type"] == "demo-plan" and req["params"]["loopback"]
+        del reply["result"]
+        reply["error"] = {"code": -32000, "message": "demo sign-in started"}
+    print(json.dumps(reply), flush=True)
+    if method == "shutdown":
+        break
+"#;
+    let manifest = br#"kind: Bundle
+schema_version: 2
+identity: { id: acme/demo, version: 0.1.0, publisher: acme }
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: main.py }
+"#;
+    let pkg = write_pkg(
+        &scratch.0,
+        "demo",
+        vec![("bundle.yaml", manifest), ("main.py", script)],
+    )?;
+    let installed = scratch
+        .hya()
+        .args(["bundle", "install", "-y"])
+        .arg(pkg)
+        .output()?;
+    assert_success("install OAuth provider", &installed);
+    let out = guided_login(&scratch, "demo-plan\n")?;
+    let text = crate::common::combined_text(&out);
+    assert!(
+        !out.status.success() && text.contains("demo sign-in started"),
+        "{text}"
+    );
+    assert!(
+        text.contains("demo-plan") && text.contains("Custom API"),
+        "{text}"
+    );
+    assert!(!text.contains("Protocol:") && !text.contains("API key (masked)"));
+    Ok(())
+}
+
+fn guided_login(scratch: &Scratch, input: &str) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut child = scratch
+        .hya()
+        .args(["auth", "login"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(input.as_bytes())?;
+    Ok(child.wait_with_output()?)
+}
+
+#[test]
+fn guided_login_separates_external_sign_ins_from_http_protocols() -> TestResult {
+    let scratch = Scratch::new("hya-login-external")?;
+    // An older CLI integration omits endpoint. Explicit HTTP providers
+    // can support subscriptions and still need a URL.
+    let script = br#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    result = {}
+    if method == "initialize":
+        base = {"description": "Test", "supports_subscription_auth": True}
+        result = {
+            "protocol_version": 1, "hooks": [], "tools": [],
+            "plugin": {"id": "local-tools", "version": "0.2.0", "kind": "bun"},
+            "providers": [dict(base, kind="bridge"), dict(base, kind="web", endpoint="required"),
+                          dict(base, kind="cli", aliases=["alt"], endpoint="none"),
+                          dict(kind="fixed", description="Fixed endpoint", endpoint="none")]}
+    elif method == "provider/models":
+        assert not req["params"].get("base_url") and not req["params"].get("credential")
+        auth = "unauthenticated" if req["params"]["kind"] == "cli" else "credentialed"
+        result = {"auth": auth, "models": [{"id": "demo-model"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": result}), flush=True)
+    if method == "shutdown":
+        break
+"#;
+    let manifest = br#"kind: Bundle
+schema_version: 2
+identity: { id: acme/local-tools, version: 0.2.0, publisher: acme }
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: main.py }
+"#;
+    let pkg = write_pkg(
+        &scratch.0,
+        "external",
+        vec![("bundle.yaml", manifest), ("main.py", script)],
+    )?;
+    assert_success(
+        "install external provider",
+        &scratch
+            .hya()
+            .args(["bundle", "install", "-y"])
+            .arg(pkg)
+            .output()?,
+    );
+    let menus = crate::common::combined_text(&guided_login(&scratch, "Custom API\n")?);
+    let (first, protocols) = menus.split_once("Protocol:").ok_or_else(|| menus.clone())?;
+    assert!(
+        first.contains(") bridge ") && first.contains(") cli ") && !first.contains(") alt "),
+        "{menus}"
+    );
+    assert!(!first.contains(") web ") && protocols.contains(") web "));
+    assert!(!protocols.contains(") bridge ") && !protocols.contains(") cli "));
+    assert!(first.contains(") fixed ") && !protocols.contains(") fixed "));
+    let models = scratch.0.join("config/hya/models.toml");
+    let rejected = guided_login(&scratch, "Custom API\nbridge\n")?;
+    let error = crate::common::combined_text(&rejected);
+    assert!(
+        !rejected.status.success() && !error.contains("Base URL") && !models.exists(),
+        "{error}"
+    );
+    let public = guided_login(&scratch, "cli\n")?;
+    let message = crate::common::combined_text(&public);
+    assert!(
+        !public.status.success() && message.contains("not signed in") && !models.exists(),
+        "{message}"
+    );
+    for _ in 0..2 {
+        let out = guided_login(&scratch, "bridge\n")?;
+        assert_success("connect external provider", &out);
+        let text = crate::common::combined_text(&out);
+        assert!(
+            !text.contains("Protocol:")
+                && !text.contains("Base URL")
+                && !text.contains("API key (masked)")
+        );
+        let config = fs::read_to_string(&models)?;
+        assert!(config.contains("[providers.bridge]") && !config.contains("base_url"));
+        assert!(!config.contains("bridge-2") && !scratch.0.join("data/hya/auth.json").exists());
+    }
+    // Only the configured alias is signed in. Probe the same route as the runtime.
+    let config = format!(
+        "{}\n[providers.account]\nkind = \"alt\"\nmodels = []\n",
+        fs::read_to_string(&models)?
+    );
+    fs::write(&models, &config)?;
+    let out = guided_login(&scratch, "cli\n")?;
+    assert_success("connect existing alias", &out);
+    assert!(crate::common::combined_text(&out).contains("Connected `account`"));
+    assert_eq!(fs::read_to_string(&models)?, config);
+
+    let fixed = guided_login(&scratch, "fixed\nsk-fixed\n")?;
+    assert_success("fixed endpoint with a key", &fixed);
+    let text = crate::common::combined_text(&fixed);
+    assert!(text.contains("API key (masked") && !text.contains("Base URL"));
+    assert!(!text.contains("sk-fixed") && !text.contains("Protocol:"));
+    let config = fs::read_to_string(&models)?;
+    assert!(config.contains("[providers.fixed]") && !config.contains("base_url"));
+    assert!(!config.contains("sk-fixed"));
+    assert!(fs::read_to_string(scratch.0.join("data/hya/auth.json"))?.contains("sk-fixed"));
+    Ok(())
+}

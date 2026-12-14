@@ -236,9 +236,7 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         let Some(kind) = kinds.oauth_kind(oauth_type) else {
             continue;
         };
-        // Flow ids read `<vendor>-<plan>`; the vendor part is a fair
-        // default provider id, and the person can change it.
-        let suggested = oauth_type.split('-').next().unwrap_or(oauth_type);
+        let suggested = crate::app::provider_kinds::suggested_oauth_id(oauth_type);
         out.push(pb::ProviderType {
             bundle_id: kinds.flow_source(oauth_type).unwrap_or_default().to_owned(),
             id: format!("sign-in:{oauth_type}"),
@@ -249,12 +247,12 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
             ),
             auth: pb::ProviderTypeAuth::SignIn as i32,
             kind: kind.protocol.kind().into(),
-            suggested_provider_id: suggested.into(),
+            suggested_provider_id: suggested.clone(),
             oauth_type: oauth_type.into(),
             supports_loopback: kind.flow.supports_loopback(),
             requires_loopback: kind.flow.requires_loopback(),
             fields: vec![
-                id_field(suggested),
+                id_field(&suggested),
                 field(
                     "label",
                     "Account label",
@@ -279,28 +277,15 @@ pub(crate) fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
 }
 
 /// The type of a provider a bundle runs itself without an endpoint, such
-/// as one driving a local CLI: its process declared `endpoint: none`, so the
-/// form asks for no URL and hya writes the entry without `base_url`.
+/// as one driving a local CLI. The form asks for no URL and hya writes the
+/// entry without `base_url`.
 ///
 /// * `kind` - the process provider's kind.
 /// * `description` - what the bundle says it is.
 /// * `bundle_id` - the bundle that registered it.
 fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::ProviderType {
     use pb::FormFieldKind as K;
-    let mut suggested: String = kind
-        .chars()
-        .take(64)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if suggested == "hya" {
-        suggested.push_str("-provider");
-    }
+    let suggested = crate::app::provider_kinds::suggested_provider_id(kind);
     // Subscription support does not exclude API key authentication.
     let fields = vec![
         id_field(&suggested),

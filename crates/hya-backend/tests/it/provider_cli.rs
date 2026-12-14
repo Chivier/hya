@@ -82,8 +82,15 @@ fn hya(s: &Scratch) -> std::process::Command {
 }
 
 fn provider(s: &Scratch, args: &[&str], input: &str) -> Result<Output, Box<dyn std::error::Error>> {
-    let mut child = hya(s)
-        .arg("provider")
+    with_input(hya(s).arg("provider"), args, input)
+}
+
+fn with_input(
+    command: &mut std::process::Command,
+    args: &[&str],
+    input: &str,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -510,4 +517,54 @@ async fn refresh_updates_the_running_backend() -> TestResult {
     .await;
     let _ = hya(&s).args(["server", "stop", "--db", db_s]).output();
     result
+}
+
+#[test]
+fn guided_login_validates_each_step_and_keeps_existing_providers() -> TestResult {
+    let s = Scratch::new("hya-guided-login")?;
+    let login = |input| with_input(&mut hya(&s), &["--bare", "--pure", "auth", "login"], input);
+    let cancelled = login("1\nopenai\nhttps://api.example.org/v1\n")?;
+    assert!(!cancelled.status.success());
+    assert!(combined_text(&cancelled).contains("login cancelled"));
+    let auth = s.0.join("data/hya/auth.json");
+    assert!(!auth.exists() && config(&s.0).is_empty());
+
+    let saved = login(
+        "0\nCustom API\ninvalid\n1\nftp://bad\nhttps://api.example.org/v1/\n  \nsk-guided\n",
+    )?;
+    assert_success("guided login", &saved);
+    let text = String::from_utf8(saved.stderr)?;
+    let mut steps = text.as_str();
+    for marker in [
+        "1) Custom API",
+        "Protocol:",
+        "1) openai",
+        "Base URL",
+        "invalid base URL",
+        "API key (masked)",
+        "API key must not be empty",
+    ] {
+        steps = steps
+            .split_once(marker)
+            .ok_or_else(|| format!("missing {marker} in {text}"))?
+            .1;
+    }
+    assert!(!text.contains("sk-guided") && !String::from_utf8(saved.stdout)?.contains("sk-guided"));
+    let models = config(&s.0);
+    assert!(models.contains("[providers.example]"));
+    assert!(models.contains(r#"base_url = "https://api.example.org/v1""#));
+    assert!(models.contains(r#"kind = "openai""#) && !models.contains("sk-guided"));
+    assert!(fs::read_to_string(&auth)?.contains("sk-guided"));
+
+    assert_success(
+        "second login",
+        &login("1\nopenai\nhttps://example.org/v2\nsk-second\n")?,
+    );
+    let models = config(&s.0);
+    assert!(
+        models.contains("[providers.example-2]") && models.contains("https://api.example.org/v1")
+    );
+    let secrets = fs::read_to_string(auth)?;
+    assert!(secrets.contains("sk-guided") && secrets.contains("sk-second"));
+    Ok(())
 }

@@ -26,6 +26,8 @@ use crate::daemon::{self, Writer};
 use crate::jobj;
 use crate::provider::{ProviderCatalogSnapshot, ProviderModel};
 
+mod login_menu;
+
 pub(crate) fn print_json(v: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
@@ -48,7 +50,7 @@ pub(crate) fn write_stdout_ok(bytes: &[u8], ctx: &str) -> Result<()> {
 #[cfg(unix)]
 pub(crate) fn read_secret_prompt(prompt: &str, line: &mut String) -> Result<usize> {
     let mut stdin = std::io::stdin().lock();
-    let echo = hidden_terminal::EchoOff::new().context("disable terminal echo")?;
+    let echo = hidden_terminal::EchoOff::new(false).context("disable terminal echo")?;
     {
         let mut stderr = std::io::stderr().lock();
         write!(stderr, "{prompt}")?;
@@ -138,7 +140,7 @@ mod hidden_terminal {
     pub(super) struct EchoOff;
 
     impl EchoOff {
-        pub(super) fn new() -> io::Result<Self> {
+        pub(super) fn new(character_mode: bool) -> io::Result<Self> {
             with_saved(|slot| {
                 // SAFETY: All termios and sigaction pointers refer to local
                 // storage, and cancel has the ABI of a one-argument handler.
@@ -168,6 +170,11 @@ mod hidden_terminal {
                         *previous = Some(old);
                     }
                     termios.c_lflag &= !libc::ECHO;
+                    if character_mode {
+                        termios.c_lflag &= !(libc::ICANON | libc::ECHONL);
+                        termios.c_cc[libc::VMIN] = 1;
+                        termios.c_cc[libc::VTIME] = 0;
+                    }
                     if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
                         let error = io::Error::last_os_error();
                         saved.restore();
@@ -1539,7 +1546,7 @@ pub(crate) async fn cmd_acp_login(
     }
     cmd_auth(
         AuthCommand::Login {
-            provider,
+            provider: Some(provider),
             oauth_type,
             account: None,
             new_account: false,
@@ -1570,59 +1577,7 @@ pub(crate) async fn cmd_auth(
     };
     match cmd {
         AuthCommand::Login {
-            provider,
-            oauth_type: Some(ot),
-            account,
-            new_account,
-            label,
-            loopback,
-            no_browser,
-            browser,
-            register_model,
-            base_url,
-            ..
-        } => {
-            let kinds = provider_kinds::load_for_selection(
-                flags.bare,
-                flags.bundles.as_deref(),
-                flags.pure,
-            )
-            .await?;
-            let opts = OAuthLoginOptions {
-                provider,
-                oauth_type: ot.trim().into(),
-                account,
-                new_account,
-                label,
-                loopback,
-                browser: (browser || no_browser).then_some(browser),
-                model: register_model,
-                base_url,
-                proxy: None,
-                auth_dir: None,
-                config_path: None,
-                timeout: std::time::Duration::from_secs(600),
-                interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
-            };
-            let r = oauth::login(opts, &kinds)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{}", oauth_login_summary(&r));
-            if r.models_from_catalog {
-                println!(
-                    "  catalog preview: {} models (preferred {}/{})",
-                    r.models.len(),
-                    r.provider,
-                    r.model
-                );
-                r.models.iter().for_each(|id| println!("    - {id}"));
-            } else {
-                println!("  models: discovered on next startup; no guessed model was written");
-            }
-            sync_running_backend(db, &r.provider, true).await;
-        }
-        AuthCommand::Login {
-            provider,
+            provider: Some(provider),
             oauth_type: None,
             new_account,
             label,
@@ -1672,6 +1627,89 @@ pub(crate) async fn cmd_auth(
                 ),
             }
             sync_if(provider).await?;
+        }
+        AuthCommand::Login {
+            provider,
+            oauth_type,
+            account,
+            new_account,
+            label,
+            loopback,
+            no_browser,
+            browser,
+            register_model,
+            base_url,
+            ..
+        } => {
+            let kinds = provider_kinds::load_for_selection(
+                flags.bare,
+                flags.bundles.as_deref(),
+                flags.pure,
+            )
+            .await?;
+            let (provider, ot, loopback, browser) = if let Some(id) = provider {
+                (
+                    id,
+                    oauth_type.context("missing OAuth type")?,
+                    loopback,
+                    (browser || no_browser).then_some(browser),
+                )
+            } else {
+                use login_menu::LoginMethod;
+                let oauth = match login_menu::choose_provider(&kinds)? {
+                    LoginMethod::OAuth(oauth) => oauth,
+                    LoginMethod::External(kind) => {
+                        return login_menu::external(&kinds, db, kind).await;
+                    }
+                    LoginMethod::ApiKey { fixed_kind } => {
+                        return login_menu::api_key(&kinds, db, fixed_kind).await;
+                    }
+                };
+                let flow = &oauth.flow;
+                let id = config::available_provider_id(
+                    &kinds,
+                    provider_kinds::suggested_oauth_id(flow.oauth_type()),
+                    Some(oauth.protocol.kind()),
+                )?;
+                (
+                    id,
+                    flow.oauth_type().to_owned(),
+                    flow.supports_loopback(),
+                    Some(true),
+                )
+            };
+            let opts = OAuthLoginOptions {
+                provider,
+                oauth_type: ot.trim().into(),
+                account,
+                new_account,
+                label,
+                loopback,
+                browser,
+                model: register_model,
+                base_url,
+                proxy: None,
+                auth_dir: None,
+                config_path: None,
+                timeout: std::time::Duration::from_secs(600),
+                interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
+            };
+            let r = oauth::login(opts, &kinds)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", oauth_login_summary(&r));
+            if r.models_from_catalog {
+                println!(
+                    "  catalog preview: {} models (preferred {}/{})",
+                    r.models.len(),
+                    r.provider,
+                    r.model
+                );
+                r.models.iter().for_each(|id| println!("    - {id}"));
+            } else {
+                println!("  models: discovered on next startup; no guessed model was written");
+            }
+            sync_running_backend(db, &r.provider, true).await;
         }
         AuthCommand::Logout {
             provider,
@@ -1791,7 +1829,7 @@ pub(crate) async fn cmd_auth(
             }
             if rows.is_empty() {
                 println!(
-                    "No providers configured and no credentials saved.\nLog in with `hya auth login <provider> [--oauth <type>]`."
+                    "No providers configured and no credentials saved.\nLog in with `hya auth login`."
                 );
                 return Ok(());
             }
@@ -1800,7 +1838,7 @@ pub(crate) async fn cmd_auth(
                 let tail = match (accs.is_empty(), d) {
                     (false, _) => "",
                     (true, Some(d)) if d.inline_api_key => "  config api_key",
-                    (true, _) => "  not logged in",
+                    (true, _) => "  no credentials saved in Hya",
                 };
                 println!("{id}  {kind}{tail}");
                 for s in accs {

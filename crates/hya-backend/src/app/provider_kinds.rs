@@ -75,6 +75,32 @@ fn conflict(src: &str, name: &str, existing: &str) -> KindConflict {
     }
 }
 
+/// Flow ids conventionally read `<vendor>-<plan>`. Suggest the same provider
+/// name in the terminal and in the server's sign-in form.
+pub(crate) fn suggested_oauth_id(oauth_type: &str) -> String {
+    let vendor = oauth_type.split('-').next().filter(|s| !s.is_empty());
+    suggested_provider_id(vendor.unwrap_or(oauth_type))
+}
+
+/// Bundle kind and OAuth names allow more characters than provider ids.
+pub(crate) fn suggested_provider_id(label: &str) -> String {
+    let mut suggested: String = label
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if suggested == "hya" {
+        suggested.push_str("-provider");
+    }
+    suggested
+}
+
 impl ProviderKinds {
     #[must_use]
     pub fn core() -> Self {
@@ -159,13 +185,19 @@ impl ProviderKinds {
         self.process_kinds.get(self.canon(l))
     }
 
-    /// Returns whether a provider of kind `l` may omit `base_url`: a process
-    /// provider that declared `endpoint: none` because it reaches its service
-    /// on its own (such as one driving a local CLI).
+    /// Whether the process reaches its own service without a base URL.
     pub(crate) fn endpoint_optional(&self, l: &str) -> bool {
-        self.process_provider(l).is_some_and(|p| {
-            p.info().endpoint == crate::plugin::messages::ProviderEndpointWire::None
-        })
+        self.process_provider(l)
+            .is_some_and(|p| !p.info().effective_endpoint().is_required())
+    }
+
+    /// Process providers that need their own menu entry instead of an
+    /// HTTP form. A registered OAuth flow already has a sign-in entry.
+    pub(crate) fn endpointless_providers(&self) -> impl Iterator<Item = &ProcessProviderKind> {
+        self.process_kinds
+            .values()
+            .map(Arc::as_ref)
+            .filter(|p| p.info().oauth.is_none() && !p.info().effective_endpoint().is_required())
     }
 
     pub(crate) fn supports_oauth(&self, l: &str) -> bool {
