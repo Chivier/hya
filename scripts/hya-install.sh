@@ -503,6 +503,22 @@ fi
 release=${archive#hya-}; release=${release%-"$target.$archive_ext"}
 
 installed_prefix=${HYA_INSTALL_CURRENT_PREFIX:-$prefix}
+reinstall=0
+if [ -x "$prefix/bin/hya" ] && [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ] &&
+  [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
+  reinstall=1
+fi
+check_retired_bundles() {
+  [ "$reinstall" -eq 1 ] || return 0
+  set -- bundle update --all --retired-only
+  if [ -n "$registry_url" ]; then set -- "$@" --registry "$registry_url"; fi
+  # With curl | sh, stdin is the script, never an answer to a removal prompt.
+  if [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
+    "$prefix/bin/hya" "$@" </dev/tty
+  else
+    "$prefix/bin/hya" "$@" </dev/null
+  fi || say 'Warning: unable to check for retired official bundles'
+}
 installed_version_file=$installed_prefix/lib/hya/current/lib/hya/tui/frontend-version.ts
 if [ ! -f "$installed_version_file" ]; then
   installed_version_file=$installed_prefix/lib/hya/tui/frontend-version.ts
@@ -511,6 +527,7 @@ if [ "$force" -eq 0 ] && [ -x "$installed_prefix/bin/hya" ] &&
   [ "$(installed_version "$installed_prefix/bin/hya" || true)" = "$release" ] &&
   { [ ! -f "$installed_version_file" ] || [ "$(installed_frontend_version "$installed_version_file" || true)" = "$release" ]; }; then
   say "hya $release is already installed in $installed_prefix (pass --force to reinstall)"
+  check_retired_bundles
   exit 0
 fi
 
@@ -839,6 +856,7 @@ if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   exit 0
 fi
 say "Installed hya $release to $prefix/bin/hya"
+check_retired_bundles
 if [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
   say "Installing hya bundle profile '$profile'..."
   if [ -z "$registry_url" ]; then set -- bundle install --profile "$profile" --require-official -y

@@ -428,6 +428,48 @@ async fn check_project_failed_batch(root: &Path, project: &Path, url: &str) {
     assert!(find_project_bundle(project, "acme/project-fail").is_err());
 }
 
+async fn check_retirement(root: &Path, url: &str) {
+    let reg = admin::open_registry().await.unwrap();
+    let generation = reg.generation().await.unwrap();
+    // A missing entry alone isn't enough: the signed manifest is still available.
+    cli(&["registry", "add", "official", url]).await.unwrap();
+    cli(&["update", "--all", "--retired-only"]).await.unwrap();
+    assert_eq!(reg.generation().await.unwrap(), generation);
+    let manifest = root.join("v2/bundles/acme/signed.json");
+    let original = fs::read(&manifest).unwrap();
+    write(&manifest, "invalid");
+    cli(&["update", "--all", "--retired-only"]).await.unwrap();
+    assert_eq!(reg.generation().await.unwrap(), generation);
+    fs::remove_file(&manifest).unwrap();
+    cli(&["update", "--all", "--retired-only", "--registry", "test"])
+        .await
+        .unwrap();
+    assert_eq!(reg.generation().await.unwrap(), generation);
+    cli(&["update", "acme/signed", "-y"]).await.unwrap();
+    assert_eq!(
+        reg.disabled_bundle_ids("default").await.unwrap(),
+        std::collections::BTreeSet::from(["acme/signed".to_owned()])
+    );
+    cli(&["enable", "acme/signed"]).await.unwrap();
+    let enabled = reg.generation().await.unwrap();
+    cli(&["update", "--all", "--retired-only"]).await.unwrap();
+    assert_eq!(reg.generation().await.unwrap(), enabled);
+    assert!(reg.disabled_bundle_ids("default").await.unwrap().is_empty());
+    write(&manifest, &original);
+    cli(&["update", "--all", "--retired-only"]).await.unwrap();
+    fs::remove_file(&manifest).unwrap();
+    cli(&["upgrade", "acme/signed", "-y"]).await.unwrap();
+    assert!(
+        reg.disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .contains("acme/signed")
+    );
+    cli(&["enable", "acme/signed"]).await.unwrap();
+    write(&manifest, original);
+    cli(&["registry", "remove", "official"]).await.unwrap();
+}
+
 #[tokio::test]
 async fn remote_registry_cli_lifecycle() {
     const CHILD: &str = "HYA_TEST_REMOTE_REGISTRY_CHILD";
@@ -773,6 +815,8 @@ async fn remote_registry_cli_lifecycle() {
     cli_with_backend(&signed_install, backend).await.unwrap();
     assert_eq!(refreshes.load(Ordering::Relaxed), 2);
     assert_eq!(reg.snapshot().await.unwrap().generation, generation);
+
+    Box::pin(check_retirement(&root, &url)).await;
 
     let marker = cwd.join("unsigned-takeover.marker");
     let artifact = write_artifact(

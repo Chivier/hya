@@ -2981,9 +2981,19 @@ async fn run_upgrade(
         false,
         None,
     );
-    let Some(mut staged) =
-        stage_immutable_release(&prep.prefix, &requested, args.force, verified.as_ref())?
-    else {
+    let staged = stage_immutable_release(&prep.prefix, &requested, args.force, verified.as_ref())?;
+    // Do this before preflight takes its generation snapshot, including on a no-op update.
+    if args.prefix.is_none() && bundles_mode != UpdateBundlesMode::None {
+        crate::bundle_tooling::cli::retirement::check(
+            None,
+            args.registry.as_deref(),
+            !args.yes && !args.json_progress,
+            &crate::resolve_default_db(db)?,
+            &crate::daemon::find_backend,
+        )
+        .await;
+    }
+    let Some(mut staged) = staged else {
         // Release is already installed; reconcile bundles if requested and not using --prefix.
         if args.prefix.is_none() && bundles_mode != UpdateBundlesMode::None {
             let tmp = tempfile::tempdir()?;

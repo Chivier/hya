@@ -860,6 +860,71 @@ impl BundleRegistry {
         Ok(g)
     }
 
+    /// Record the first retirement and disable atomically. The marker survives
+    /// `bundle enable`: a later update must not override that user's choice.
+    pub(crate) async fn reconcile_retirements(
+        &self,
+        generation: u64,
+        profiles: &BTreeSet<String>,
+        retired: &BTreeMap<String, bool>,
+    ) -> Result<(u64, Vec<String>), BundleRegistryError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        if Self::generation_in(&mut tx).await? != generation {
+            return Err(data_err(
+                "installed bundles changed during retirement check",
+            ));
+        }
+        // Local bookkeeping only, like the profile overrides. No registry
+        // protocol or migration change; uninstall drops the matching flags.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS bundle_profile_retired (
+            profile TEXT NOT NULL,
+            bundle_id TEXT NOT NULL REFERENCES installed_bundle(bundle_id) ON DELETE CASCADE,
+            PRIMARY KEY (profile, bundle_id)
+        ) WITHOUT ROWID",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let mut changed = Vec::new();
+        for (id, missing) in retired {
+            if !missing {
+                sqlx::query("DELETE FROM bundle_profile_retired WHERE bundle_id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
+            let mut first = false;
+            for profile in profiles {
+                if sqlx::query("INSERT OR IGNORE INTO bundle_profile_retired(profile, bundle_id) VALUES (?, ?)")
+                    .bind(profile).bind(id).execute(&mut *tx).await?.rows_affected() == 0 {
+                    continue;
+                }
+                first = true;
+                for sql in [
+                    "DELETE FROM bundle_profile_enabled WHERE profile = ? AND bundle_id = ?",
+                    "INSERT OR IGNORE INTO bundle_profile_disabled(profile, bundle_id) VALUES (?, ?)",
+                ] {
+                    sqlx::query(sql)
+                        .bind(profile)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            if first {
+                changed.push(id.clone());
+            }
+        }
+        let generation = if changed.is_empty() {
+            generation
+        } else {
+            advance_generation(&mut tx, generation).await?
+        };
+        tx.commit().await?;
+        Ok((generation, changed))
+    }
+
     pub(crate) async fn installed_summaries(
         &self,
     ) -> Result<(u64, BTreeMap<String, InstalledBundleSummary>), BundleRegistryError> {
@@ -2165,11 +2230,22 @@ impl BundleRegistry {
     }
 
     pub async fn uninstall(&self, id: &str) -> Result<BundleUninstallOutcome, BundleRegistryError> {
+        self.uninstall_checked(id, None).await
+    }
+
+    pub(crate) async fn uninstall_checked(
+        &self,
+        id: &str,
+        expected: Option<u64>,
+    ) -> Result<BundleUninstallOutcome, BundleRegistryError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let state = match Self::load_plan_state_in_tx(&mut tx).await {
             Ok(s) => s,
             Err(e) => return refuse(tx, e).await,
         };
+        if expected.is_some_and(|g| g != state.generation) {
+            return Err(data_err("installed bundles changed before removal"));
+        }
         if !state.bundles.contains_key(id) && !state.unreadable.contains_key(id) {
             return refuse(
                 tx,
