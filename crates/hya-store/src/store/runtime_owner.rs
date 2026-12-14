@@ -198,8 +198,8 @@ pub fn database_paths(db: &str) -> std::io::Result<Option<DatabasePaths>> {
     }))
 }
 
-/// Choose a Unix control-socket path guaranteed to fit well below POSIX `SUN_LEN`
-/// (104 bytes on macOS, 108 bytes on Linux), including our temporary `.pid.tmp` suffix.
+/// Keep the original cutoff for database-adjacent sockets so newer clients
+/// resolve the same address as an already running daemon.
 fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
     use sha2::{Digest as _, Sha256};
 
@@ -230,9 +230,15 @@ fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
         hasher.update(database.to_string_lossy().as_bytes());
     }
     let digest = hex::encode(hasher.finalize());
-    runtime_root
-        .join(format!("hya-ctl-{uid}"))
-        .join(format!("{}.sock", &digest[..16]))
+    let relative = PathBuf::from(format!("hya-ctl-{uid}")).join(format!("{}.sock", &digest[..16]));
+    let socket = runtime_root.join(&relative);
+    // TMPDIR itself may be too long. Existing hashed addresses can exceed
+    // the conservative cutoff above, so check the platform's actual limit.
+    #[cfg(unix)]
+    if std::os::unix::net::SocketAddr::from_pathname(&socket).is_err() {
+        return Path::new("/tmp").join(relative);
+    }
+    socket
 }
 
 fn resolve_database_path(path: &Path, links_left: &mut usize) -> std::io::Result<PathBuf> {

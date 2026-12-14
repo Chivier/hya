@@ -519,9 +519,12 @@ pub(crate) fn verify_peer_uid(stream: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Bind a mode-`0600` Unix control socket at `path`, removing any stale socket file first.
+/// Bind a mode-`0600` Unix control socket and publish it atomically at `path`.
 pub(crate) fn bind_control_socket(path: &Path) -> Result<UnixListener> {
-    if let Some(parent) = path.parent() {
+    let parent = path
+        .parent()
+        .context("control socket needs a parent directory")?;
+    {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -546,21 +549,19 @@ pub(crate) fn bind_control_socket(path: &Path) -> Result<UnixListener> {
             );
         }
     }
-    // Bind to a pid-unique temp socket, restrict to 0600, then atomically rename into place
-    // so there is never a window where the socket exists with overly broad permissions.
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp_path = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp_path);
-    let listener = UnixListener::bind(&tmp_path)
-        .with_context(|| format!("bind control socket {}", tmp_path.display()))?;
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 0600 {}", tmp_path.display()))?;
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("install control socket {}", path.display()));
-    }
-    Ok(listener)
+    // A valid socket address may have no room for a PID suffix. Stage a
+    // shorter sibling, then publish it only after restricting permissions.
+    let staged = tempfile::Builder::new()
+        .prefix(".ctl-")
+        .rand_bytes(12)
+        .make_in(parent, |tmp| UnixListener::bind(tmp))
+        .with_context(|| format!("bind control socket for {}", path.display()))?;
+    std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", staged.path().display()))?;
+    staged
+        .persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("install control socket {}", path.display()))
 }
 
 /// Send a JSON message with zero or more file descriptors via `SCM_RIGHTS`.
@@ -2047,6 +2048,22 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn control_socket_binds_at_the_unix_address_limit() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        // Exercise the longest legal hashed address on this platform. A
+        // temporary name made by appending a suffix would fail to bind.
+        let path = (1..)
+            .map(|n| dir.path().join("x".repeat(n)).join("0123456789abcdef.sock"))
+            .take_while(|p| std::os::unix::net::SocketAddr::from_pathname(p).is_ok())
+            .last()
+            .unwrap();
+        let _listener = bind_control_socket(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _client = UnixStream::connect(&path).await.unwrap();
     }
 
     #[tokio::test]
