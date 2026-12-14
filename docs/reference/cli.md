@@ -159,6 +159,21 @@ hya -p <PROMPT | ->
 | `-c, --continue` | Continue the latest active session on `--db` (conflicts with `-s` and `--ephemeral`). |
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
+| `--actions` | Limit the model to foreground `bash(command)` and `write(path, content)`. Requires `exec --ephemeral --bare` with project instructions enabled. |
+
+#### Bounded workflows
+
+Use `hya exec --ephemeral --bare --actions --json '<prompt>'` for a single
+workflow with a known shell interface and a file deliverable. This profile
+asks the model to group independent reads in one response, issue each as a
+separate call and serialize state changes. The model decides how to group
+calls. The profile omits the directory skills catalog and the general coding
+tool descriptions. It keeps project instructions, tool visibility and
+permission checks. All parameters are required strings. Extra fields,
+including background execution, are rejected. The shell can still run
+any command your policy permits. Use a dedicated permissions file and
+workspace to restrict access. This profile cannot resume a session or
+be combined with `--pure`. Other invocations keep the usual tool set.
 
 #### Feedback after tool calls
 

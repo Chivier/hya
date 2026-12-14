@@ -293,6 +293,7 @@ pub(super) mod messages {
         init: Option<&str>,
         tools: &[ToolSchema],
         reg: &ToolRegistrySnapshot,
+        actions: bool,
     ) -> String {
         let offered = |n: &str| tools.iter().any(|s| s.name.as_str() == n);
         let lines: Vec<_> = tools
@@ -304,12 +305,16 @@ pub(super) mod messages {
                     .map(|l| (n, l))
             })
             .collect();
-        let kernel = crate::core_kernel::kernel::prompt::compose(
-            wd,
-            offered,
-            &lines,
-            reg.file_operations_rule(offered),
-        );
+        let kernel = if actions {
+            crate::core_kernel::kernel::prompt::actions(wd)
+        } else {
+            crate::core_kernel::kernel::prompt::compose(
+                wd,
+                offered,
+                &lines,
+                reg.file_operations_rule(offered),
+            )
+        };
         [
             Some(kernel.as_str()),
             Some(agent.system_prompt.trim_end()),
@@ -2116,7 +2121,11 @@ impl SessionEngine {
                             discover_context_files_async(workdir.clone()).await
                         };
                         let mut text = render_environment_and_context(&env, &files);
-                        if let Some(sk) = tc.resources.directory_skills_prompt_section() {
+                        // The actions profile cannot call the skill tool. Keep the
+                        // environment and project files, omit the unusable catalog.
+                        if !self.action_mode
+                            && let Some(sk) = tc.resources.directory_skills_prompt_section()
+                        {
                             text.push('\n');
                             text.push_str(&sk);
                         }
@@ -2158,6 +2167,7 @@ impl SessionEngine {
                     prompt_context.initial.as_deref(),
                     &tools,
                     tc.binding.tools(),
+                    self.action_mode,
                 );
                 let prompt = RoundPrompt::new(
                     tc.binding.generation(),
@@ -2354,6 +2364,12 @@ impl SessionEngine {
         let vis = self.tool_visibility_outcome(s, agent, res, d).await;
         let gen_ = self.generation_for_session(Some(s));
         let code_tool = gen_.code_tool.as_ref();
+        if self.action_mode {
+            // This per-run subset must never enter the normal shared cache.
+            return kernel::tools::action_schemas(messages::filtered_tool_schemas(
+                res, &vis, code_tool, m,
+            ));
+        }
         if matches!(vis, ToolVisibilityOutcome::Preserve) {
             let key = (
                 Arc::as_ptr(res) as usize,
@@ -3045,6 +3061,7 @@ impl EngineHarness<'_> {
             init,
             &tools,
             self.tc.binding.tools(),
+            self.tc.engine.action_mode,
         );
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(

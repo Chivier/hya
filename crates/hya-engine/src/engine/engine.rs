@@ -275,6 +275,7 @@ pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
     store: SessionStore,
     pure_context: bool,
+    action_mode: bool,
     // An explicit, closed execution surface on a per-request engine clone.
     // Never install these capabilities in the shared runtime registry.
     visitor: Option<(
@@ -431,6 +432,7 @@ impl SessionEngine {
             generation_seq,
             generation,
             pure_context: false,
+            action_mode: false,
             visitor: None,
             global_reasoning: None,
             code_tool: None,
@@ -461,6 +463,14 @@ impl SessionEngine {
             event_observers: Arc::new(events::EventObserverDispatcher::new()),
             job_sink: Arc::default(),
         }
+    }
+    /// A focused view for one headless run. Share the store, gates, permission
+    /// plane and cancellation state without modifying other engine handles.
+    #[must_use]
+    pub fn for_actions(&self) -> Self {
+        let mut view = self.clone();
+        view.action_mode = true;
+        view
     }
     /// Attach the sink background `bash` jobs use to record their events
     /// and wake idle sessions. The first attachment wins.

@@ -33,6 +33,24 @@ const RULES: [&str; 7] = [
 pub fn system_prompt(cwd: &Path) -> String {
     compose(cwd, |_| true, &[], None)
 }
+
+/// A terminal task can use a narrow tool vocabulary without losing its
+/// workspace or project policy. Never infer this mode from user content.
+pub(crate) fn actions(cwd: &Path) -> String {
+    format!(
+        "Execute the workflow using the requested interface. Start with ALL independent \
+         reads as separate calls in ONE response. Repeat for each new set of reads. \
+         Never join shell commands. Serialize changes. Check dependencies, approval, \
+         current version and receipts before acting.\n\
+         {}\n{}\n{}\n{}\n\
+         Use write for artifacts. Avoid narration. End briefly once done.\n<cwd>\n{}\n</cwd>",
+        RULES[0],
+        RULES[3],
+        RULES[4],
+        RULES[5],
+        cwd.display()
+    )
+}
 #[must_use]
 pub fn compose(
     cwd: &Path,
@@ -82,6 +100,18 @@ pub fn compose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_keep_workspace_receipt_and_verification_rules() {
+        let prompt = actions(Path::new("/bounded"));
+        for i in [0, 3, 4, 5] {
+            assert!(prompt.contains(RULES[i]));
+        }
+        assert!(prompt.contains("<cwd>\n/bounded\n</cwd>"));
+        assert!(prompt.contains("independent reads") && prompt.contains("Serialize changes"));
+        assert!(!prompt.contains("- grep:"));
+        assert!(!system_prompt(Path::new("/bounded")).contains("Serialize changes"));
+    }
 
     #[test]
     fn prompt_composes_tools_file_rules_and_deduplicates_extras() {

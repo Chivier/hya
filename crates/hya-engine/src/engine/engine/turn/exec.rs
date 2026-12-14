@@ -1031,6 +1031,9 @@ impl TurnToolGate<'_> {
         c: &ToolCall,
         input: &Value,
     ) -> Result<(ResolvedTool, Invocation), ToolError> {
+        if self.ctx.engine.action_mode {
+            crate::core_kernel::kernel::tools::check_action(self.ctx.offered, &c.name, input)?;
+        }
         let r = self
             .ctx
             .resources

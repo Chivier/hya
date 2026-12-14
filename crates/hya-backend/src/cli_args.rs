@@ -118,6 +118,7 @@ cli_structs! {
         #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])] continue_session: bool,
         #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")] session: Option<String>,
         #[arg(long)] ephemeral: bool,
+        #[arg(long, requires = "ephemeral", help = "Offer just foreground bash and file writing for a bounded task (requires --bare --ephemeral)")] actions: bool,
     }
     RelayFlags [Args, Clone, Debug, Default, PartialEq, Eq] {
         #[arg(long = "relay", value_name = "URL")] relay: Option<String>,
