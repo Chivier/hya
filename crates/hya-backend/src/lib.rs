@@ -26,7 +26,9 @@ mod daemon;
 mod daemon_handoff;
 mod frontend;
 mod headless;
+mod private_store;
 mod relay;
+mod remote;
 mod update;
 
 use std::io::IsTerminal as _;
@@ -565,6 +567,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             ServerCommand::List(jf) => daemon::cmd_server_list(jf.json).await,
             a => daemon::cmd_server_action(a, db()?, Default::default()).await,
         },
+        Some(Command::Remote(args)) => remote::run(args, &cli, &db()?).await,
         Some(Command::Relay { command }) => match command {
             RelayCommand::Proxy(a) => relay::cmd_proxy(a).await,
             RelayCommand::Bridge(a) => relay::cmd_bridge(a).await,

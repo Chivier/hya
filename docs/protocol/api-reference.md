@@ -26,6 +26,7 @@ path segment.
 - [Project service](#service-project)
 - [Pty service](#service-pty)
 - [RelayControl service](#service-relaycontrol)
+- [RemoteAccess service](#service-remoteaccess)
 - [Session service](#service-session)
 - [Settings service](#service-settings)
 - [Turn service](#service-turn)
@@ -900,6 +901,94 @@ identity file unless the identity is ephemeral. `link` is empty while
 not connected. `failed_precondition` when there is no identity to
 rotate (an in-memory database that never connected).
 
+
+## Service `RemoteAccess`
+
+Management on a local non-browser connection or an authenticated paired channel.
+Secret responses must never be logged. Mutations require an unlocked owner.
+
+| RPC | HTTP | gRPC | Request | Response |
+|---|---|---|---|---|
+| `GetRemotePrincipal` | `GET /v2/remote/me` | `hya.v2.RemoteAccess.GetRemotePrincipal` | `RemoteEmpty` | `RemoteGrant` |
+| `GetRemoteStatus` | `GET /v2/remote/status` | `hya.v2.RemoteAccess.GetRemoteStatus` | `RemoteEmpty` | `RemoteStatus` |
+| `DiagnoseRemote` | `POST /v2/remote/diagnose` | `hya.v2.RemoteAccess.DiagnoseRemote` | `RemoteEmpty` | `RemoteStatus` |
+| `SetRemoteSettings` | `PUT /v2/remote/settings` | `hya.v2.RemoteAccess.SetRemoteSettings` | `RemoteSettings` | `RemoteStatus` |
+| `BeginUnlock` | `POST /v2/remote/unlock/challenge` | `hya.v2.RemoteAccess.BeginUnlock` | `RemoteEmpty` | `RemoteUnlock` |
+| `CompleteUnlock` | `POST /v2/remote/unlock` | `hya.v2.RemoteAccess.CompleteUnlock` | `RemoteUnlock` | `RemoteUnlock` |
+| `LockRemote` | `POST /v2/remote/lock` | `hya.v2.RemoteAccess.LockRemote` | `RemoteEmpty` | `RemoteEmpty` |
+| `CreatePairing` | `POST /v2/remote/pairings` | `hya.v2.RemoteAccess.CreatePairing` | `CreatePairingRequest` | `RemotePairing` |
+| `GetPairing` | `GET /v2/remote/pairings/{id}` | `hya.v2.RemoteAccess.GetPairing` | `RemoteId` | `RemotePairing` |
+| `ApprovePairing` | `POST /v2/remote/pairings/{id}/approve` | `hya.v2.RemoteAccess.ApprovePairing` | `ApprovePairingRequest` | `RemotePairing` |
+| `CancelPairing` | `DELETE /v2/remote/pairings/{id}` | `hya.v2.RemoteAccess.CancelPairing` | `RemoteId` | `RemoteEmpty` |
+| `ListRemoteDevices` | `GET /v2/remote/devices` | `hya.v2.RemoteAccess.ListRemoteDevices` | `ListRemoteDevicesRequest` | `RemoteDevices` |
+| `UpdateGrant` | `PATCH /v2/remote/grants/{id}` | `hya.v2.RemoteAccess.UpdateGrant` | `UpdateGrantRequest` | `RemoteGrant` |
+| `RevokeGrant` | `DELETE /v2/remote/grants/{id}` | `hya.v2.RemoteAccess.RevokeGrant` | `RemoteId` | `RemoteEmpty` |
+| `RevokeDevice` | `DELETE /v2/remote/devices/{id}` | `hya.v2.RemoteAccess.RevokeDevice` | `RemoteId` | `RemoteEmpty` |
+| `RevokeAll` | `POST /v2/remote/revoke-all` | `hya.v2.RemoteAccess.RevokeAll` | `RemoteEmpty` | `RemoteEmpty` |
+
+### `RemoteAccess.GetRemotePrincipal`
+
+The caller's effective grant, never the room credentials.
+
+### `RemoteAccess.GetRemoteStatus`
+
+Inspect provider configuration without secrets.
+
+### `RemoteAccess.DiagnoseRemote`
+
+Register a temporary room and test the end-to-end transport.
+
+### `RemoteAccess.SetRemoteSettings`
+
+Enable or suspend registrations for this profile.
+
+### `RemoteAccess.BeginUnlock`
+
+Start a short-lived owner confirmation on this device.
+
+### `RemoteAccess.CompleteUnlock`
+
+Explicitly confirm the challenge over the same device session.
+
+### `RemoteAccess.LockRemote`
+
+Invalidate the active unlock immediately.
+
+### `RemoteAccess.CreatePairing`
+
+Mint a single-use offer. Only this response includes the URL.
+
+### `RemoteAccess.GetPairing`
+
+Check an offer's state before confirming a device.
+
+### `RemoteAccess.ApprovePairing`
+
+Confirm the exact device request displayed on both endpoints.
+
+### `RemoteAccess.CancelPairing`
+
+Invalidate a pending offer.
+
+### `RemoteAccess.ListRemoteDevices`
+
+List device grants on this profile.
+
+### `RemoteAccess.UpdateGrant`
+
+Adjust execution limits and invalidate existing streams.
+
+### `RemoteAccess.RevokeGrant`
+
+Revoke a single grant.
+
+### `RemoteAccess.RevokeDevice`
+
+Revoke every grant for the device.
+
+### `RemoteAccess.RevokeAll`
+
+Invalidate all issued access and pending offers.
 
 ## Service `Session`
 
@@ -3604,6 +3693,7 @@ State snapshot of one PTY session.
 | `rows` (4) | `uint32` | Initial terminal height in rows. |
 | `cwd` (5) | `string` | Absolute working directory for the shell; defaults to the scope directory. |
 | `env` (6) | `map<string, string>` | Extra environment variables for the shell process. |
+| `session` (7) | `string` | Visitor PTYs require an authorized session. Its workspace is selected by the host. |
 
 ### `GetPtyRequest`
 
@@ -3786,6 +3876,139 @@ Server-to-client terminal frame.
 |---|---|---|
 | `link` (1) | `string` | The full relay link (secret); empty while not connected. |
 | `status` (2) | `RelayStatus` | The connector's state. |
+
+### `RemoteEmpty`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `RemoteId`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+
+### `RemoteScope`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session_id` (1) | `oneof `resource`: string` |  |
+| `project_id` (2) | `oneof `resource`: string` |  |
+
+### `RemoteSettings`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `enabled` (1) | `bool` |  |
+| `relay_provider` (2) | `string` |  |
+| `endpoint` (3) | `string` |  |
+| `identity_provider` (4) | `string` |  |
+| `registration_key` (5) | `string` | Local-only, write-only registration credential for a Worker. |
+| `expected_revision` (6) | `optional uint64` |  |
+
+### `RemoteStatus`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `enabled` (1) | `bool` |  |
+| `relay_provider` (2) | `string` |  |
+| `endpoint` (3) | `string` |  |
+| `identity_provider` (4) | `string` |  |
+| `revision` (5) | `uint64` |  |
+| `devices` (6) | `uint32` |  |
+| `connected_rooms` (7) | `uint32` |  |
+| `security_profile` (8) | `string` |  |
+| `host_id` (9) | `string` |  |
+
+### `RemoteUnlock`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `challenge` (1) | `string` |  |
+| `token` (2) | `string` |  |
+| `expires_at` (3) | `uint64` |  |
+
+### `CreatePairingRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `role` (1) | `RemoteRole` |  |
+| `scope` (2) | `RemoteScope` |  |
+| `allow_shell` (3) | `optional bool` |  |
+| `allow_bash` (4) | `optional bool` |  |
+| `invite_ttl_seconds` (5) | `uint32` |  |
+| `grant_ttl_seconds` (6) | `uint32` |  |
+| `require_confirmation` (7) | `bool` |  |
+
+### `RemotePairing`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+| `offer` (2) | `string` |  |
+| `expires_at` (3) | `uint64` |  |
+| `state` (4) | `string` |  |
+| `request_id` (5) | `string` |  |
+| `device_label` (6) | `string` |  |
+| `confirmation_code` (7) | `string` |  |
+
+### `ApprovePairingRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+| `request_id` (2) | `string` |  |
+
+### `RemoteGrant`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+| `device_id` (2) | `string` |  |
+| `device_label` (3) | `string` |  |
+| `role` (4) | `RemoteRole` |  |
+| `scope` (5) | `RemoteScope` |  |
+| `allow_shell` (6) | `bool` |  |
+| `allow_bash` (7) | `bool` |  |
+| `expires_at` (8) | `uint64` |  |
+| `revision` (9) | `uint64` |  |
+| `created_at` (10) | `uint64` |  |
+
+### `ListRemoteDevicesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `page` (1) | `PageRequest` |  |
+
+### `RemoteDevices`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `grants` (1) | `repeated RemoteGrant` |  |
+| `page` (2) | `PageInfo` |  |
+
+### `UpdateGrantRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+| `expected_revision` (2) | `uint64` |  |
+| `allow_shell` (3) | `optional bool` |  |
+| `allow_bash` (4) | `optional bool` |  |
+| `grant_ttl_seconds` (5) | `optional uint32` |  |
 
 ### `SessionRef`
 
@@ -4489,6 +4712,15 @@ The host connector's state.
 | `RELAY_STATE_CONNECTING` | 2 | Opening the control stream or registering the room. |
 | `RELAY_STATE_CONNECTED` | 3 | The room is registered: clients holding the link can connect. |
 | `RELAY_STATE_BACKOFF` | 4 | The last attempt failed; waiting before the next (`last_error`). |
+
+### `RemoteRole`
+
+
+| Value | Number | Description |
+|---|---|---|
+| `REMOTE_ROLE_UNSPECIFIED` | 0 |  |
+| `REMOTE_ROLE_OWNER` | 1 |  |
+| `REMOTE_ROLE_VISITOR` | 2 |  |
 
 ### `EffortSource`
 

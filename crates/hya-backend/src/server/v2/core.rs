@@ -54,7 +54,7 @@ ep!(get health(st) -> pb::GetHealthResponse {
         draining: st.is_draining(),
     }
 });
-fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::LocationInfo {
+pub(super) fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::LocationInfo {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into buf.
     let hostname = if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
@@ -2674,6 +2674,14 @@ pub(crate) async fn list_sessions_resp(
     st: &ServerState,
     req: pb::ListSessionsRequest,
 ) -> Result<pb::ListSessionsResponse, V2Error> {
+    list_sessions_filtered(st, req, None).await
+}
+
+pub(super) async fn list_sessions_filtered(
+    st: &ServerState,
+    req: pb::ListSessionsRequest,
+    allowed: Option<&HashSet<String>>,
+) -> Result<pb::ListSessionsResponse, V2Error> {
     st.store()
         .with_interactive_reads(async {
             let proj = (!req.project_id.trim().is_empty())
@@ -2696,6 +2704,9 @@ pub(crate) async fn list_sessions_resp(
             let need = off.saturating_add(lim).saturating_add(1);
 
             let mut store_rows = st.store().list_sessions_in(proj).await?;
+            if let Some(ids) = allowed {
+                store_rows.retain(|row| ids.contains(&row.session.to_string()));
+            }
             store_rows.reverse();
             if let Some(pf) = parent_filter {
                 store_rows.retain(|r| match st.frames.fast_parent(st, r.session) {

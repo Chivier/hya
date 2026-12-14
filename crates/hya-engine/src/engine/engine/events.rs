@@ -388,6 +388,13 @@ impl SessionEngine {
         self.bus.publish(env);
     }
     pub(super) fn observer_chains(&self, session: Option<SessionId>, live: bool) -> ObserverChains {
+        if self.visitor.is_some() {
+            return ObserverChains {
+                chains: [None, None, None, None],
+                filtered_live: false,
+                scope_pin: None,
+            };
+        }
         let activation = session.and_then(activation_hook_for);
         let native = activation
             .is_none()

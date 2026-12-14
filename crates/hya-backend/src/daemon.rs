@@ -1340,6 +1340,7 @@ pub(crate) async fn cmd_serve(
             Some(s) => match rh.connect(s).await {
                 Ok(l) => Some(l),
                 Err(e) => {
+                    rh.stop_remote().await;
                     rh.shutdown().await;
                     drop(lock);
                     rt.drain(ShutdownReason::Stop, || {}).await;
@@ -1350,6 +1351,9 @@ pub(crate) async fn cmd_serve(
             None => None,
         }
     };
+    if let Err(e) = rh.resume_remote().await {
+        tracing::error!(error=%e, "remote access unavailable");
+    }
     println!("hya server listening on {url}");
     if let Some(eu) = &extra_url {
         println!("hya grpc listening on {eu}");
@@ -1956,6 +1960,7 @@ pub(crate) async fn cmd_serve(
                         }
                         draining_peers.commit_handoff_drop(suspended);
                         ctl_stop.cancel();
+                        rh.stop_remote().await;
                         rh.disconnect_control_keep_streams().await;
                         // Trigger Hyper graceful_shutdown on inherited listeners' connections
                         // BEFORE confirming commit: this immediately sends FIN on idle HTTP/1.1
@@ -2041,6 +2046,7 @@ pub(crate) async fn cmd_serve(
     for conns in drain_conns {
         conns.shutdown().await;
     }
+    rh.stop_remote().await;
     rh.shutdown().await;
     drop(lock);
     rt.finish_shutdown().await.context("shutdown runtime")

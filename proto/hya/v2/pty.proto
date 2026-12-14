@@ -85,6 +85,8 @@ message CreatePtyRequest {
   string cwd = 5;
   // Extra environment variables for the shell process.
   map<string, string> env = 6;
+  // Visitor PTYs require an authorized session. Its workspace is selected by the host.
+  string session = 7;
 }
 
 message GetPtyRequest {

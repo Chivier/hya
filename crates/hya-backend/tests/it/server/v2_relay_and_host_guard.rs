@@ -1084,3 +1084,155 @@ async fn v2_relay_and_host_guard_suite_2() {
     relay_reregisters_after_proxy_restart_and_shutdown_sends_server_stopping().await;
     relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots().await;
 }
+
+#[tokio::test]
+async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
+    use hya_api::sdk::Sdk;
+    use hya_backend::relay_net::device::Device;
+    use tonic::Code::{NotFound, PermissionDenied};
+
+    let proxy = Relay::start().await;
+    let b = backend(host_config(None)).await;
+    let sdk = Sdk::for_local_daemon(&b.local, "").unwrap();
+    sdk.set_remote_settings(&pb::RemoteSettings {
+        enabled: true,
+        relay_provider: "server".into(),
+        endpoint: proxy.url(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(sdk.diagnose_remote().await.unwrap().enabled);
+    assert!(sdk.remote_devices().await.unwrap().grants.is_empty());
+    let create = || {
+        sdk.create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(b.dir.to_string_lossy().into()),
+            ..Default::default()
+        })
+    };
+    let sid = create().await.unwrap().id;
+    let other = create().await.unwrap().id;
+    let offer = sdk
+        .create_pairing(&pb::CreatePairingRequest {
+            role: pb::RemoteRole::Visitor as i32,
+            scope: Some(pb::RemoteScope {
+                resource: Some(pb::remote_scope::Resource::SessionId(sid.clone())),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let device = Device::new("Test".into()).unwrap();
+    let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
+    let slot = Arc::new(std::sync::Mutex::new(Some(
+        device.open(&grant.ticket).await.unwrap(),
+    )));
+    assert!(
+        Device::new("Other".into())
+            .unwrap()
+            .open(&grant.ticket)
+            .await
+            .is_err()
+    );
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let io = slot.lock().unwrap().take();
+            async move {
+                io.map(TokioIo::new)
+                    .ok_or_else(|| std::io::Error::other("used"))
+            }
+        }))
+        .await
+        .unwrap();
+    let mut remote = pb::remote_access_client::RemoteAccessClient::new(channel.clone());
+    let me = remote
+        .get_remote_principal(pb::RemoteEmpty {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(me.id, grant.id);
+    assert_eq!(
+        remote
+            .get_remote_status(pb::RemoteEmpty {})
+            .await
+            .unwrap_err()
+            .code(),
+        PermissionDenied
+    );
+    let mut sessions = pb::session_client::SessionClient::new(channel.clone());
+    let list = sessions
+        .list_sessions(pb::ListSessionsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].id, sid);
+    assert_eq!(
+        sessions
+            .get_session(pb::GetSessionRequest {
+                session: other.clone()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        NotFound
+    );
+    let mut turns = pb::turn_client::TurnClient::new(channel.clone());
+    assert_eq!(
+        turns
+            .wait_turn(pb::WaitTurnRequest {
+                session: other.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        NotFound
+    );
+    let mut events = pb::events_client::EventsClient::new(channel);
+    assert_eq!(
+        events
+            .list_events(pb::ListEventsRequest {
+                session: sid.clone(),
+                include_raw: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        PermissionDenied
+    );
+    assert_eq!(
+        events
+            .stream_session_events(pb::StreamSessionEventsRequest {
+                session: other,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        NotFound
+    );
+    let mut stream = events
+        .stream_session_events(pb::StreamSessionEventsRequest {
+            session: sid.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    sdk.revoke_remote_grant(&grant.id).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while let Ok(Some(_)) = stream.message().await {}
+    })
+    .await
+    .unwrap();
+    assert!(device.open(&grant.ticket).await.is_err());
+    sdk.set_remote_settings(&pb::RemoteSettings::default())
+        .await
+        .unwrap();
+    b.relay.shutdown().await;
+    proxy.stop().await;
+}

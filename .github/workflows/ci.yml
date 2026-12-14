@@ -82,6 +82,8 @@ jobs:
           filter: blob:none
       - name: No retired native ABI machinery
         run: bash .github/scripts/check-retired-native-abi.sh
+      - name: Worker registration and forwarding conformance
+        run: node --test relay/cloudflare/test/*.test.mjs
       - name: test path classifier
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Repository text (doc paths, pinned actions, package rings, PR commits, release label)
@@ -294,6 +296,9 @@ jobs:
           cargo test --locked \
             --workspace --exclude hya-e2e \
             --features xtask/codegen
+      - name: Paired relay end to end
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
+        run: python3 scripts/test-remote.py "${RUNNER_TEMP}/ci-bins/hya"
       - name: agent process e2e (Track P, including installed bundle fixtures)
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         env:

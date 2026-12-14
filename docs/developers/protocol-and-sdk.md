@@ -212,6 +212,51 @@ HTTP errors return `{"error": {"code": "...", "message": "..."}}`. Because multi
 
 ---
 
+### Paired devices
+
+The `RemoteAccess` service and `/v2/remote/*` have the same typed contract.
+See [the generated reference](../protocol/api-reference.md) for request and
+response messages. JSON encodes uint64 fields as decimal strings. The
+workstation enforces the effective grant from the authenticated connection
+before HTTP or gRPC dispatch. A caller cannot supply it as a request field.
+
+- Start `hya remote bridge NAME --json --exit-with-stdin` as a supervised
+  child. Keep stdin open. Read one private JSON record from stdout, then
+  build `hya_api::sdk::RemoteTarget::new(url, token)?.sdk()`. The SDK
+  accepts a numeric loopback endpoint, disables proxies and redirects, and
+  includes `x-hya-bridge-token` on ordinary and streaming calls. Do not
+  expose the bridge to a browser or proxy its credentials.
+- Read `remote_me()` before showing a workspace. Keep one SDK and bridge
+  per window. Use the normal session, message, event, and turn methods.
+  A visitor PTY request names a permitted session. Use the returned PTY's
+  connect token for its stream. Requesting an unrelated resource fails.
+- Call `unlock_remote()` only after a user confirms remote management.
+  The returned SDK has a short-lived capability for the same authenticated
+  device session. Use `lock_remote()` to invalidate it early. Keep that
+  SDK confined to the management view. The original SDK stays locked.
+- A local device uses an Ed25519 signing key. `RelayHost::set_identity_provider`
+  accepts an implementation of `hya_relay_net::relay_net::device::IdentityProvider`
+  before initialization. Verify the full challenge transcript, including
+  its TLS exporter, and return a stable, distinct device subject. Keep the
+  namespace stable across restarts. A stored provider mismatch fails closed.
+  No account lookup or identity claim received from the relay authorizes a call.
+- Native clients can use `Device::claim` and `Device::open_in` directly.
+  Store the device identity and resulting ticket as secrets. A claim binds
+  a single device to a new room and the first authenticated open activates
+  the grant. A saved ticket alone cannot sign the next handshake. Generate
+  a fresh random session identifier per client window, shared by its streams.
+  In-process clients must verify the successful grant before using its data.
+  Never log a pairing response, bridge record, registration key or unlock token.
+
+Connection establishment uses outer gRPC or WebSocket transport, the existing
+Noise NKpsk0 tunnel, then end-to-end TLS 1.3 with ALPN `hya-remote/2`,
+X25519MLKEM768 and `TLS_AES_256_GCM_SHA384`. The invitation pins the
+certificate digest. TLS resumption and early data are disabled. The signature
+covers the room purpose, grant or invitation identifier, fresh nonce, device
+public key and label, session identifier, and TLS exporter. Endpoints reject
+other key exchange groups or ALPNs. Hybrid key establishment does not
+upgrade the classical signature schemes to post-quantum authentication.
+
 ## Settings Endpoints (`Settings`)
 
 Settings UIs read and edit the user's own `config.toml` and `permissions.toml` (the files `hya config paths` names) through `GET /v2/settings` and `PATCH /v2/settings` (`Sdk::get_settings`, `Sdk::update_settings`).

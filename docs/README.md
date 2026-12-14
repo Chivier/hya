@@ -22,7 +22,7 @@ Hya is an open-source, local-first AI coding runtime that works inside your term
 ## Advanced & Operations
 
 - **[Headless & Automation](advanced/automation.md)** — Scripting and CI runs with `hya exec`, `-p`, judge-verified `hya goal`, and command-verified `hya loop`.
-- **[Background Daemon & Remote Relay](advanced/daemon-and-relay.md)** — Managing `hya server` and attaching across machines over end-to-end encrypted `hya://` links.
+- **[Background Daemon & Remote Relay](advanced/daemon-and-relay.md)** — Managing `hya server` and pairing owner and visitor devices over a self-hosted server or Cloudflare Worker.
 - **[Profiles & Bundles](advanced/profiles-and-bundles.md)** — Composing configuration profiles (`profiles/*.toml`), distribution profiles, and `.hyabundle` packages.
 - **[Offline Mirrors & Source Builds](advanced/offline-and-source.md)** — Air-gapped installations, bundle mirrors, installer environment overrides, and building from source.
 - **[Limits & Tuning](advanced/tuning.md)** — Concurrency caps, storage budgets, diagnostics, and runtime tuning.

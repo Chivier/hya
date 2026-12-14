@@ -211,12 +211,18 @@ impl SessionEngine {
         })
     }
     pub(crate) fn global_hooks(&self) -> HookChain {
+        if self.visitor.is_some() {
+            return HookChain::new(Vec::new());
+        }
         HookChain::concat([
             self.hooks.as_ref(),
             &HookChain::new(self.runtime.global_plugin_hooks()),
         ])
     }
     pub(super) fn session_native_hook_chain(&self, s: SessionId) -> Option<Arc<HookChain>> {
+        if self.visitor.is_some() {
+            return None;
+        }
         self.active_turn_binding(s).map_or_else(
             || {
                 self.pinned_generation(s).map_or_else(
@@ -282,6 +288,9 @@ impl SessionEngine {
         self.swap_session_hooks(s, b, agent).await;
     }
     pub(crate) fn session_hook_dispatcher(&self, s: SessionId) -> Option<Arc<HookChain>> {
+        if self.visitor.is_some() {
+            return None;
+        }
         let (cap, pin) = self
             .captured_session_hooks(s)
             .map_or((None, None), |(c, p)| (Some(c), p));
@@ -293,6 +302,9 @@ impl SessionEngine {
         (!chain.is_empty()).then(|| Arc::new(chain.with_scope_pin(pin)))
     }
     pub(crate) fn active_hook_dispatcher(&self, s: SessionId) -> Option<Arc<HookChain>> {
+        if self.visitor.is_some() {
+            return None;
+        }
         let act = activation_hook_for(s);
         let chain = HookChain::concat(
             [Some(self.hooks.as_ref()), act.as_deref()]

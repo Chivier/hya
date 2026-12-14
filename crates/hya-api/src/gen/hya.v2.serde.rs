@@ -2713,6 +2713,7 @@ crate::protojson::impl_de_msg!(
         (rows, "rows", num),
         (cwd, "cwd", plain),
         (env, "env", plain),
+        (session, "session", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2893,6 +2894,142 @@ crate::protojson::impl_de_msg!(
     fields: [
         (link, "link", plain),
         (status, "status", opt_plain),
+    ]
+);
+crate::protojson::impl_enum!(RemoteRole, ["REMOTE_ROLE_UNSPECIFIED", "REMOTE_ROLE_OWNER", "REMOTE_ROLE_VISITOR"]);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteEmpty,
+    fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteId,
+    fields: [
+        (id, "id", plain),
+    ]
+);
+crate::protojson::impl_oneof_msg!(
+    deny_unknown: true,
+    RemoteScope,
+    fields: [
+    ],
+    oneof: resource => remote_scope::Resource {
+        ("sessionId" | "session_id") => SessionId(plain),
+        ("projectId" | "project_id") => ProjectId(plain),
+    }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteSettings,
+    fields: [
+        (enabled, "enabled", plain),
+        (relay_provider, "relayProvider" | "relay_provider", plain),
+        (endpoint, "endpoint", plain),
+        (identity_provider, "identityProvider" | "identity_provider", plain),
+        (registration_key, "registrationKey" | "registration_key", plain),
+        (expected_revision, "expectedRevision" | "expected_revision", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteStatus,
+    fields: [
+        (enabled, "enabled", plain),
+        (relay_provider, "relayProvider" | "relay_provider", plain),
+        (endpoint, "endpoint", plain),
+        (identity_provider, "identityProvider" | "identity_provider", plain),
+        (revision, "revision", num),
+        (devices, "devices", num),
+        (connected_rooms, "connectedRooms" | "connected_rooms", num),
+        (security_profile, "securityProfile" | "security_profile", plain),
+        (host_id, "hostId" | "host_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteUnlock,
+    fields: [
+        (challenge, "challenge", plain),
+        (token, "token", plain),
+        (expires_at, "expiresAt" | "expires_at", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    CreatePairingRequest,
+    fields: [
+        (role, "role", enum(crate::v2::RemoteRole)),
+        (scope, "scope", opt_plain),
+        (allow_shell, "allowShell" | "allow_shell", opt_plain),
+        (allow_bash, "allowBash" | "allow_bash", opt_plain),
+        (invite_ttl_seconds, "inviteTtlSeconds" | "invite_ttl_seconds", num),
+        (grant_ttl_seconds, "grantTtlSeconds" | "grant_ttl_seconds", num),
+        (require_confirmation, "requireConfirmation" | "require_confirmation", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemotePairing,
+    fields: [
+        (id, "id", plain),
+        (offer, "offer", plain),
+        (expires_at, "expiresAt" | "expires_at", num),
+        (state, "state", plain),
+        (request_id, "requestId" | "request_id", plain),
+        (device_label, "deviceLabel" | "device_label", plain),
+        (confirmation_code, "confirmationCode" | "confirmation_code", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ApprovePairingRequest,
+    fields: [
+        (id, "id", plain),
+        (request_id, "requestId" | "request_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteGrant,
+    fields: [
+        (id, "id", plain),
+        (device_id, "deviceId" | "device_id", plain),
+        (device_label, "deviceLabel" | "device_label", plain),
+        (role, "role", enum(crate::v2::RemoteRole)),
+        (scope, "scope", opt_plain),
+        (allow_shell, "allowShell" | "allow_shell", plain),
+        (allow_bash, "allowBash" | "allow_bash", plain),
+        (expires_at, "expiresAt" | "expires_at", num),
+        (revision, "revision", num),
+        (created_at, "createdAt" | "created_at", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListRemoteDevicesRequest,
+    fields: [
+        (page, "page", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoteDevices,
+    fields: [
+        (grants, "grants", plain),
+        (page, "page", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    UpdateGrantRequest,
+    fields: [
+        (id, "id", plain),
+        (expected_revision, "expectedRevision" | "expected_revision", num),
+        (allow_shell, "allowShell" | "allow_shell", opt_plain),
+        (allow_bash, "allowBash" | "allow_bash", opt_plain),
+        (grant_ttl_seconds, "grantTtlSeconds" | "grant_ttl_seconds", opt_num),
     ]
 );
 crate::protojson::impl_enum!(SettingsFile, ["SETTINGS_FILE_UNSPECIFIED", "SETTINGS_FILE_CONFIG", "SETTINGS_FILE_PERMISSIONS"]);

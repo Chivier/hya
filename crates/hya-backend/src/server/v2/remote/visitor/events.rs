@@ -1,0 +1,100 @@
+use super::{Principal, Scope, ServerState, V2Error, convert, missing, parse_session, pb};
+use axum::response::{
+    IntoResponse, Response, Sse,
+    sse::{Event, KeepAlive},
+};
+use futures::{Stream, StreamExt};
+use pb::{stream_event::Payload as P, stream_frame::Frame};
+
+pub(super) fn sanitize(ev: &mut pb::StreamEvent) -> bool {
+    match ev.payload.as_mut() {
+        Some(P::SessionStarted(s)) => {
+            s.parent.clear();
+            true
+        }
+        Some(
+            P::SessionUpdated(_)
+            | P::MessageStarted(_)
+            | P::MessageFinished(_)
+            | P::PartStarted(_)
+            | P::PartAppended(_)
+            | P::PartCompleted(_)
+            | P::ToolStateChanged(_)
+            | P::QuestionRequested(_)
+            | P::InteractionResolved(_)
+            | P::TodoUpdated(_)
+            | P::TokensRecorded(_)
+            | P::CompactionApplied(_)
+            | P::SessionDeleted(_)
+            | P::PartReplaced(_)
+            | P::PartDeleted(_)
+            | P::ErrorReported(_)
+            | P::SessionReverted(_)
+            | P::JobUpdated(_)
+            | P::CompactionProgress(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Filter the typed frame, before either wire encoding. In particular a
+/// server-wide catalog event must never be projected onto a session stream.
+pub(in crate::server::v2) async fn frames(
+    st: ServerState,
+    p: Principal,
+    session: Option<String>,
+    since: u64,
+    interactions_only: bool,
+) -> Result<impl Stream<Item = pb::StreamFrame> + Send + 'static, V2Error> {
+    let scope = Scope::load(&st, &p).await?;
+    let (route, watch) = if let Some(ref id) = session {
+        scope.check(&st, id).await?;
+        let sid = parse_session(id)?;
+        let watch = st.watchers.try_watch(sid).ok_or_else(missing)?;
+        (
+            convert::StreamScope::Session {
+                session: sid,
+                descendants: false,
+            },
+            Some(watch),
+        )
+    } else {
+        (convert::StreamScope::Global { interactions_only }, None)
+    };
+    let cancel = p.cancel.clone().cancelled_owned();
+    Ok(convert::frame_stream(st.clone(),route,since,watch)
+        .take_until(cancel)
+        .filter_map(move |mut frame|{
+            let (st,p,session)=(st.clone(),p.clone(),session.clone());
+            async move{
+                if !p.valid(){return None;}
+                match frame.frame.as_mut()? {
+                    Frame::Resync(_)=>Some(frame),
+                    Frame::Event(event)=>{
+                        if event.session.is_empty() || !sanitize(event) {return None;}
+                        if session.as_ref().is_some_and(|id| event.session != *id) { return None; }
+                        let scope=Scope::load(&st,&p).await.ok()?;
+                        if !matches!((&scope,&event.payload),
+                            (Scope::Sessions(ids),Some(P::SessionDeleted(_))) if ids.contains(&event.session)) {
+                            scope.check(&st,&event.session).await.ok()?;
+                        }
+                        Some(frame)
+                    }
+                }
+            }
+        }))
+}
+pub(super) async fn sse(
+    st: &ServerState,
+    p: Principal,
+    session: Option<String>,
+    since: u64,
+    interactions_only: bool,
+) -> Result<Response, V2Error> {
+    let stream = frames(st.clone(), p, session, since, interactions_only).await?;
+    Ok(
+        Sse::new(stream.map(|frame| Event::default().json_data(frame)))
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    )
+}

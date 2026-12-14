@@ -197,6 +197,10 @@ pub fn router(state: AppState) -> Router {
     let (handlers, hosts) = (state.handlers.clone(), state.hosts.clone());
     v2::router()
         .with_state(state.server_state())
+        .layer(axum::middleware::from_fn_with_state(
+            state.server_state(),
+            v2::remote::guard,
+        ))
         .layer(axum::Extension(handlers))
         .layer(axum::middleware::from_fn(v2::directory_header_guard))
         .layer(axum::middleware::from_fn(move |req, next| {

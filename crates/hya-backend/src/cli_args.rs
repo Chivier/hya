@@ -270,6 +270,8 @@ cli_enums! {
     Command [Subcommand] {
         Config { #[command(subcommand)] command: ConfigCommand }, Trust { #[command(subcommand)] command: TrustCommand },
         Permissions { #[command(subcommand)] command: PermissionsCommand }, Profile { #[command(subcommand)] command: ProfileCommand },
+        #[command(about="Pair devices and share remote sessions or projects")]
+        Remote(crate::remote::Args),
         Server { #[command(subcommand)] action: ServerCommand }, Relay { #[command(subcommand)] command: RelayCommand },
         Auth { #[command(subcommand)] command: AuthCommand }, Provider { #[command(subcommand)] command: ProviderCommand },
         Model { #[command(subcommand)] command: ModelCommand }, Session { #[command(subcommand)] command: SessionCommand },
@@ -320,6 +322,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Server { action: S::Reload { .. } } => "hya server reload": DB_ONLY, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
         Command::Server { action: S::Status(_) } => "hya server status": DB_ONLY, Command::Server { action: S::Logs { .. } } => "hya server logs": DB_ONLY,
         Command::Server { action: S::List(_) } => "hya server list": NONE,
+        Command::Remote(_) => "hya remote": DB_ONLY,
         Command::Relay { command: R::Proxy(_) } => "hya relay proxy": NONE, Command::Relay { command: R::Bridge(_) } => "hya relay bridge": NONE,
         Command::Relay { command: R::Doctor(_) } => "hya relay doctor": NONE, Command::Relay { .. } => "hya relay": DB_ONLY,
         Command::Auth { command: A::Login { .. } } => "hya auth login": BUNDLES_AND_DB, Command::Auth { command: A::Logout { .. } } => "hya auth logout": BUNDLES_AND_DB,

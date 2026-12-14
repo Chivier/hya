@@ -46,7 +46,12 @@ impl From<ClientError> for SdkError {
     }
 }
 
-struct Tx(String, Http, Option<Duration>);
+struct Tx(
+    String,
+    Http,
+    Option<Duration>,
+    Option<reqwest::header::HeaderValue>,
+);
 
 impl Tx {
     async fn send<R: DeserializeOwned>(
@@ -62,6 +67,11 @@ impl Tx {
             None => format!("{}{p}", self.0),
         };
         let mut r = self.1.request(m, u);
+        if p.starts_with("/v2/remote/")
+            && let Some(v) = &self.3
+        {
+            r = r.header("x-hya-remote-unlock", v);
+        }
         if !unb && let Some(t) = self.2 {
             r = r.timeout(t);
         }
@@ -220,7 +230,7 @@ impl Client {
 
     #[must_use]
     pub fn with_http_client(base: impl Into<String>, http: Http) -> Self {
-        Self(Tx(base.into(), http, None))
+        Self(Tx(base.into(), http, None, None))
     }
 
     fn dq(&self) -> Option<String> {
@@ -276,22 +286,26 @@ impl Client {
     }
 }
 
+mod remote;
+pub use remote::RemoteTarget;
+
 pub struct Sdk(String, Tx);
 
 impl Sdk {
     #[must_use]
     pub fn new(base: impl Into<String>, dir: impl Into<String>) -> Self {
-        Self(dir.into(), Tx(base.into(), Http::new(), None))
+        Self(dir.into(), Tx(base.into(), Http::new(), None, None))
     }
 
     pub fn for_local_daemon(base: impl Into<String>, dir: impl Into<String>) -> SRes<Self> {
         let http = Http::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self(
             dir.into(),
-            Tx(base.into(), http, Some(Duration::from_secs(30))),
+            Tx(base.into(), http, Some(Duration::from_secs(30)), None),
         ))
     }
 
@@ -435,6 +449,19 @@ impl Sdk {
             "{base}/v2/sessions/{}/events/stream?sinceSeq={since}",
             enc(id)
         );
+        self.stream_url(u).await
+    }
+
+    /// Subscribe to the same target (and credential) as unary calls.
+    pub async fn stream_global(&self, interactions_only: bool) -> SRes<FrameStream> {
+        self.stream_url(format!(
+            "{}/v2/events/stream?interactionsOnly={interactions_only}",
+            self.1.0
+        ))
+        .await
+    }
+
+    async fn stream_url(&self, u: String) -> SRes<FrameStream> {
         let resp = self.1.1.get(u).send().await?.error_for_status()?;
         let s = resp
             .bytes_stream()
@@ -452,6 +479,8 @@ impl Sdk {
     }
 
     rest! { 1, SdkError;
+        set_model_effort_preference(r: &pb::SetModelEffortPreferenceRequest) -> pb::ModelEffortPreference : PUT format!("/v2/model-effort-preferences/{}/{}",enc(&r.provider_id),enc(&r.model_id)), b = r;
+        set_agent_effort(r: &pb::SetAgentEffortRequest) -> pb::AgentEffort : PUT format!("/v2/agent-efforts/{}",enc(&r.agent_id)), b = r;
         create_session(r: pb::CreateSessionRequest) -> pb::SessionInfo : POST "/v2/sessions", b = &r => pb::CreateSessionResponse, opt.session;
         get_session(id: &str) -> pb::SessionInfo : GET format!("/v2/sessions/{}", enc(id));
         list_sessions(p: Option<pb::PageRequest>) -> pb::ListSessionsResponse : GET "/v2/sessions", q = p.as_ref().map(pq);

@@ -784,18 +784,37 @@ async fn start_grpc<
     )))
 }
 
+mod worker;
+
 async fn connect_ws(
+    worker: Option<&worker::Route>,
     addr: &RelayAddress,
     tls: Option<&Tls>,
     route: WsRoute,
     cfg: &ClientConfig,
 ) -> Result<WebSocketStream<Box<dyn Io>>, ProbeFailure> {
     let io = connect_io(addr, tls, ALPN_HTTP1, cfg.connect_timeout).await?;
-    let url = addr.ws_url(route);
-    let req = url
+    let mut url = addr.ws_url(route);
+    if let Some(w) = worker {
+        url.push_str("?r=");
+        url.push_str(w.room.as_str());
+    }
+    let mut req = url
         .as_str()
         .into_client_request()
         .map_err(|e| pfail(K::Connect, e.to_string()))?;
+    if let Some(w) = worker {
+        req.headers_mut().insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            http::HeaderValue::from_static(worker::PROTOCOL),
+        );
+        if route == WsRoute::Host
+            && let Some(key) = &w.authorization
+        {
+            req.headers_mut()
+                .insert(http::header::AUTHORIZATION, key.clone());
+        }
+    }
     let lim = WebSocketConfig::default()
         .max_message_size(Some(MAX_CLIENT_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_CLIENT_MESSAGE_SIZE));
@@ -806,6 +825,16 @@ async fn connect_ws(
     .await
     {
         Err(_) => Err(pfail(K::Timeout, format!("WS upgrade timed out: {url}"))),
+        Ok(Ok((_, response)))
+            if worker.is_some()
+                && response
+                    .headers()
+                    .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|v| v.to_str().ok())
+                    != Some(worker::PROTOCOL) =>
+        {
+            Err(pfail(K::Unexpected, "missing Worker subprotocol"))
+        }
         Ok(Ok((sock, _))) => Ok(sock),
         Ok(Err(WsError::Http(r))) => {
             let body = r
@@ -926,6 +955,7 @@ pub struct RelayClient {
     inner: Arc<ClientInner>,
 }
 struct ClientInner {
+    worker: Option<worker::Route>,
     address: RelayAddress,
     link_token: Option<(RoomId, OpenToken)>,
     config: ClientConfig,
@@ -950,6 +980,7 @@ impl RelayClient {
             .transpose()?;
         Ok(Self {
             inner: Arc::new(ClientInner {
+                worker: None,
                 address,
                 link_token: None,
                 config,
@@ -1036,17 +1067,23 @@ impl RelayClient {
             Binding::Grpc => Ok(start_grpc(self.grpc_service().await?, first, call).await),
             Binding::Ws => {
                 let sock = connect_ws(
+                    self.inner.worker.as_ref(),
                     &self.inner.address,
                     self.inner.tls.as_ref(),
                     route,
                     &self.inner.config,
                 )
                 .await?;
-                let mut t: BoxedTransport<Tx, Rx> = Box::pin(WsTransport {
-                    sock,
-                    done: false,
-                    _t: PhantomData,
-                });
+                let mut t: BoxedTransport<Tx, Rx> =
+                    if self.inner.worker.is_some() && route != WsRoute::Host {
+                        worker::data(sock)
+                    } else {
+                        Box::pin(WsTransport {
+                            sock,
+                            done: false,
+                            _t: PhantomData,
+                        })
+                    };
                 if let Some(f) = first
                     && let Err(e) = t.send(f).await
                 {

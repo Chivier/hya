@@ -954,6 +954,178 @@
         "x-server-streaming": false
       }
     },
+    "/v2/remote/devices": {
+      "get": {
+        "operationId": "RemoteAccess.ListRemoteDevices",
+        "summary": "List device grants on this profile.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.ListRemoteDevices",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/devices/{id}": {
+      "delete": {
+        "operationId": "RemoteAccess.RevokeDevice",
+        "summary": "Revoke every grant for the device.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.RevokeDevice",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/diagnose": {
+      "post": {
+        "operationId": "RemoteAccess.DiagnoseRemote",
+        "summary": "Register a temporary room and test the end-to-end transport.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.DiagnoseRemote",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/grants/{id}": {
+      "patch": {
+        "operationId": "RemoteAccess.UpdateGrant",
+        "summary": "Adjust execution limits and invalidate existing streams.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.UpdateGrant",
+        "x-server-streaming": false
+      },
+      "delete": {
+        "operationId": "RemoteAccess.RevokeGrant",
+        "summary": "Revoke a single grant.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.RevokeGrant",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/lock": {
+      "post": {
+        "operationId": "RemoteAccess.LockRemote",
+        "summary": "Invalidate the active unlock immediately.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.LockRemote",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/me": {
+      "get": {
+        "operationId": "RemoteAccess.GetRemotePrincipal",
+        "summary": "The caller's effective grant, never the room credentials.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.GetRemotePrincipal",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/pairings": {
+      "post": {
+        "operationId": "RemoteAccess.CreatePairing",
+        "summary": "Mint a single-use offer. Only this response includes the URL.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.CreatePairing",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/pairings/{id}": {
+      "get": {
+        "operationId": "RemoteAccess.GetPairing",
+        "summary": "Check an offer's state before confirming a device.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.GetPairing",
+        "x-server-streaming": false
+      },
+      "delete": {
+        "operationId": "RemoteAccess.CancelPairing",
+        "summary": "Invalidate a pending offer.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.CancelPairing",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/pairings/{id}/approve": {
+      "post": {
+        "operationId": "RemoteAccess.ApprovePairing",
+        "summary": "Confirm the exact device request displayed on both endpoints.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.ApprovePairing",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/revoke-all": {
+      "post": {
+        "operationId": "RemoteAccess.RevokeAll",
+        "summary": "Invalidate all issued access and pending offers.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.RevokeAll",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/settings": {
+      "put": {
+        "operationId": "RemoteAccess.SetRemoteSettings",
+        "summary": "Enable or suspend registrations for this profile.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.SetRemoteSettings",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/status": {
+      "get": {
+        "operationId": "RemoteAccess.GetRemoteStatus",
+        "summary": "Inspect provider configuration without secrets.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.GetRemoteStatus",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/unlock": {
+      "post": {
+        "operationId": "RemoteAccess.CompleteUnlock",
+        "summary": "Explicitly confirm the challenge over the same device session.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.CompleteUnlock",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/remote/unlock/challenge": {
+      "post": {
+        "operationId": "RemoteAccess.BeginUnlock",
+        "summary": "Start a short-lived owner confirmation on this device.",
+        "tags": [
+          "RemoteAccess"
+        ],
+        "x-grpc-method": "hya.v2.RemoteAccess.BeginUnlock",
+        "x-server-streaming": false
+      }
+    },
     "/v2/server:reload": {
       "post": {
         "operationId": "Process.ReloadServer",
@@ -5946,6 +6118,9 @@
               "type": "string"
             },
             "x-map-key": "string"
+          },
+          "session": {
+            "type": "string"
           }
         }
       },
@@ -6224,6 +6399,264 @@
           },
           "status": {
             "$ref": "#/components/schemas/RelayStatus"
+          }
+        }
+      },
+      "RemoteEmpty": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "RemoteId": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteScope": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteSettings": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "relayProvider": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "identityProvider": {
+            "type": "string"
+          },
+          "registrationKey": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RemoteStatus": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "relayProvider": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "identityProvider": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "devices": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "connectedRooms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "securityProfile": {
+            "type": "string"
+          },
+          "hostId": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteUnlock": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "challenge": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CreatePairingRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/RemoteRole"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/RemoteScope"
+          },
+          "allowShell": {
+            "type": "boolean"
+          },
+          "allowBash": {
+            "type": "boolean"
+          },
+          "inviteTtlSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "grantTtlSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "requireConfirmation": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RemotePairing": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "offer": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "state": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "deviceLabel": {
+            "type": "string"
+          },
+          "confirmationCode": {
+            "type": "string"
+          }
+        }
+      },
+      "ApprovePairingRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteGrant": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceLabel": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RemoteRole"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/RemoteScope"
+          },
+          "allowShell": {
+            "type": "boolean"
+          },
+          "allowBash": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ListRemoteDevicesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "page": {
+            "$ref": "#/components/schemas/PageRequest"
+          }
+        }
+      },
+      "RemoteDevices": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemoteGrant"
+            }
+          },
+          "page": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        }
+      },
+      "UpdateGrantRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "allowShell": {
+            "type": "boolean"
+          },
+          "allowBash": {
+            "type": "boolean"
+          },
+          "grantTtlSeconds": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -7205,6 +7638,15 @@
           "RELAY_STATE_CONNECTING",
           "RELAY_STATE_CONNECTED",
           "RELAY_STATE_BACKOFF"
+        ]
+      },
+      "RemoteRole": {
+        "type": "string",
+        "description": "",
+        "enum": [
+          "REMOTE_ROLE_UNSPECIFIED",
+          "REMOTE_ROLE_OWNER",
+          "REMOTE_ROLE_VISITOR"
         ]
       },
       "EffortSource": {

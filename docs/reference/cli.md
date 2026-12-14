@@ -212,6 +212,36 @@ Operates on `--db`, which defaults to the active profile's database, so `hya --p
 
 **`RELAY_FLAGS` on `server run|start|restart`:** `--relay <URL>`, `--relay-transport <auto|grpc|ws>`, `--relay-ca <PEM>`, `--relay-ephemeral`, `--relay-heartbeat <SECONDS>`.
 
+### `hya remote`
+
+Use [paired remote access](../advanced/daemon-and-relay.md#paired-remote-access)
+for device identity, scoped visitors and mandatory hybrid key exchange.
+The syntax is `hya remote [--json] [--on NAME [--unlock]] COMMAND`.
+By default, management commands target the local daemon. Use `--on` for
+a saved workstation and `--unlock` to confirm a protected owner operation.
+Device enrollment, storage, bridge and attach commands run on the client.
+
+| Command after `hya remote` | Behavior |
+| --- | --- |
+| `enable --url URL [--provider server\|cloudflare] [--key-stdin]` | Start or reuse a daemon. A Worker requires its registration key on first use. |
+| `disable`, `status`, `diagnose` | Suspend registrations, inspect public settings, or perform an encrypted round trip through a temporary room. |
+| `pair [--role owner]` | Issue a full-access invitation. |
+| `share (--session ID \| --project ID) [--allow-shell] [--allow-bash]` | Issue a scoped visitor invitation. Both execution switches default to off. |
+| `pairing ID`, `approve ID REQUEST_ID`, `cancel ID` | Inspect a pending claim, accept the verified request or revoke the invitation. |
+| `join [-] [--name NAME] [--label LABEL]` | Read a private pairing URL from the hidden prompt or stdin. Defaults to target `workstation` and label `Hya CLI`. |
+| `list`, `forget NAME`, `--on NAME me` | List saved targets, remove one locally or check the effective grant. |
+| `attach NAME [--web-port PORT]` | Start the TUI through a paired bridge. |
+| `bridge NAME [--exit-with-stdin]` | Bind an authenticated loopback endpoint. With `--json`, use a private pipe to receive credentials. |
+| `devices` | List current grants, including device and grant identifiers and revisions. |
+| `update ID --revision N [--allow-shell BOOL] [--allow-bash BOOL] [--expires TTL \| --no-expiry]` | Change a visitor grant and interrupt its current connections. The revision must match. |
+| `revoke-grant ID`, `revoke DEVICE_ID`, `revoke-all --confirm` | Remove one grant, all grants for a device, or all paired grants and open invitations. |
+
+Both invitation commands accept `--qr`, `--require-confirmation`,
+`--invite-ttl SECONDS` (default 120, maximum 600), and `--expires TTL`.
+A grant has no expiry by default. TTL takes positive seconds or an integer
+with a single `m`, `h`, or `d` suffix. JSON output from an invitation or
+bridge contains a credential. Keep it out of logs and command histories.
+
 ### `hya relay`
 
 | Command | Description |

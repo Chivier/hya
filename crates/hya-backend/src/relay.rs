@@ -19,11 +19,11 @@ use crate::cli_args::{BridgeArgs, ProxyArgs, RelayCommand, RelayDoctorArgs, Rela
 use crate::daemon::{self, DiscoveredRelay};
 use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
+use crate::relay_net::device::Device;
 use crate::relay_net::link::{RelayAddress, RelayLink, Transport, redact_input};
 use crate::relay_net::proto::RelayErrorCode;
 use crate::relay_net::proxy::{ProxyLimits, STREAM_IDLE_MESSAGE};
 use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
-use crate::relay_net::transport::ChunkTransport;
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
 use crate::server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 
@@ -79,7 +79,7 @@ pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
     RelayLink::parse(text.trim()).map_err(|e| anyhow::anyhow!("{flag}: invalid relay link: {e}"))
 }
 
-fn read_target_line(prompt: &str) -> Result<String> {
+pub(crate) fn read_target_line(prompt: &str) -> Result<String> {
     let (stdin, mut line) = (std::io::stdin(), String::new());
     if stdin.is_terminal() {
         crate::admin::read_secret_prompt(&format!("{prompt} (input hidden): "), &mut line)?;
@@ -180,7 +180,11 @@ impl Default for BridgeOptions {
     }
 }
 
+trait BridgeIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BridgeIo for T {}
 struct Shared {
+    session: [u8; 32],
+    device: Option<(Device, String)>,
     client: RelayClient,
     link: RelayLink,
     log: Log,
@@ -190,7 +194,14 @@ struct Shared {
 }
 
 impl Shared {
-    async fn open(&self) -> Result<NoiseStream<ChunkTransport>, (u8, String)> {
+    async fn open(&self) -> Result<Box<dyn BridgeIo>, (u8, String)> {
+        if let Some((device, ticket)) = &self.device {
+            return device
+                .open_in(ticket, &self.session)
+                .await
+                .map(|t| Box::new(t) as Box<dyn BridgeIo>)
+                .map_err(|e| (3, format!("paired tunnel: {e}")));
+        }
         let leg = match self.client.open(self.link.room_id()).await {
             Ok(l) => l,
             Err(ClientError::RoomOffline(_)) => return Err((2, OFFLINE_MSG.into())),
@@ -212,7 +223,7 @@ impl Shared {
                 3,
                 "the remote backend did not finish the tunnel handshake in time".into(),
             )),
-            Ok(Ok(t)) => Ok(t),
+            Ok(Ok(t)) => Ok(Box::new(t)),
             Ok(Err(TunnelError::Handshake(_))) => Err((
                 4,
                 "the remote backend rejected the relay link (rotated or wrong link)".into(),
@@ -265,6 +276,25 @@ impl Drop for Bridge {
 
 impl Bridge {
     pub(crate) async fn start(link: RelayLink, opts: BridgeOptions, log: Log) -> Result<Self> {
+        Self::start_inner(link, opts, log, None).await
+    }
+
+    pub(crate) async fn paired(device: Device, ticket: String) -> Result<Self> {
+        let link = crate::relay_net::device::Ticket::parse(&ticket, false)?.route()?;
+        Self::start_inner(
+            link,
+            BridgeOptions::default(),
+            stderr_log(),
+            Some((device, ticket)),
+        )
+        .await
+    }
+    async fn start_inner(
+        link: RelayLink,
+        opts: BridgeOptions,
+        log: Log,
+        device: Option<(Device, String)>,
+    ) -> Result<Self> {
         check_loopback(opts.listen)?;
         let lis = TcpListener::bind(opts.listen).await?;
         let addr = lis.local_addr()?;
@@ -289,6 +319,8 @@ impl Bridge {
         );
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let sh = Arc::new(Shared {
+            session: crate::private_store::random()?,
+            device,
             client,
             link,
             log,
@@ -308,6 +340,7 @@ impl Bridge {
                 });
                 sh.report(1, "").await;
             }
+            Err((_, e)) if sh.device.is_some() => bail!("{e}"),
             Err((4, _)) => bail!(
                 "the remote backend rejected the relay link {} (rotated or wrong link); ask for a new one (`hya relay link`)",
                 sh.link.redacted()
@@ -444,6 +477,9 @@ async fn serve_conn(mut tcp: TcpStream, sh: &Shared) {
                 "a response from the remote backend failed its integrity check ({e}); the connection was reset"
             ));
         }
+        if sh.device.is_some() {
+            (sh.log)(&format!("paired stream ended ({:?})", e.kind()));
+        }
         reset_tcp(tcp);
     }
 }
@@ -495,7 +531,6 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
         log(ARGV_WARNING);
     }
     let link = with_transport(read_link(&src, "hya bridge")?, transport);
-    let mut signals = crate::headless::HangupSignals::install()?;
     let opts = BridgeOptions {
         listen,
         client: ClientConfig {
@@ -504,7 +539,11 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
         },
     };
     let br = Bridge::start(link, opts, log.clone()).await?;
-    if args.json {
+    serve_bridge(br, args.json, args.exit_with_stdin).await
+}
+pub(crate) async fn serve_bridge(br: Bridge, json: bool, exit_with_stdin: bool) -> Result<()> {
+    let mut signals = crate::headless::HangupSignals::install()?;
+    if json {
         println!(
             "{}",
             jobj! { "url": br.url(), "room": br.room, "proxy": br.proxy, "label": br.label, "token": br.token }
@@ -515,14 +554,14 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
             br.url(),
             br.token()
         );
-        log(&format!(
+        stderr_log()(&format!(
             "{}; send the token as the {TOKEN_HEADER} header on every request (HYA_SERVER_TOKEN=<token> for the TUI); Ctrl+C stops the bridge",
             br.label()
         ));
     }
     let _ = std::io::stdout().flush();
     let stdin_closed = CancellationToken::new();
-    if args.exit_with_stdin {
+    if exit_with_stdin {
         let c = stdin_closed.clone();
         std::thread::spawn(move || {
             let mut s = [0u8; 256];
@@ -531,8 +570,8 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
         });
     }
     tokio::select! {
-        sig = signals.recv_sig() => log(&format!("signal {sig}; stopping")),
-        () = stdin_closed.cancelled() => log("stdin closed; stopping"),
+        sig = signals.recv_sig() => stderr_log()(&format!("signal {sig}; stopping")),
+        () = stdin_closed.cancelled() => stderr_log()("stdin closed; stopping"),
     }
     br.shutdown().await;
     Ok(())
