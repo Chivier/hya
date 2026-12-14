@@ -37,7 +37,8 @@ jobs:
             runner: macos-26
     env:
       TAG: ${{ inputs.version }}
-      INSTALL_URL: https://hya.ed-aisys.com/install.sh
+      INSTALL_URL: https://get.hyagent.ai/install.sh
+      PAGES_INSTALL_URL: https://chrono-foundry.github.io/hya/install.sh
     steps:
       - name: Install with the one-line installer
         shell: bash
@@ -54,11 +55,15 @@ jobs:
           curl -fsSL "$INSTALL_URL" | sh -s -- --version "$version" --prefix "$prefix"
 
           test "$("$prefix/bin/hya" --version)" = "hya $version"
-          test "$("$prefix/lib/hya/bin/bun" --version)" = "1.4.2"
+          runtime="$prefix/lib/hya"
+          if [[ -d "$runtime/current/lib/hya" ]]; then
+            runtime="$runtime/current/lib/hya"
+          fi
+          test "$("$runtime/bin/bun" --version)" = "1.4.2"
           for name in bun-adapter claude-adapter tui tui-sdk tui-web; do
-            test -e "$prefix/lib/hya/$name"
+            test -e "$runtime/$name"
           done
-          grep -F "\"$version\"" "$prefix/lib/hya/tui/frontend-version.ts"
+          grep -F "\"$version\"" "$runtime/tui/frontend-version.ts"
           # Release archives ship no bundles; the installer adds the default
           # profile to the user bundle registry.
           test ! -d "$prefix/bundles"
@@ -68,7 +73,7 @@ jobs:
             exit 1
           fi
 
-          curl -fsSL "$INSTALL_URL" | sh -s -- --version "$version" --prefix "$prefix" | tee "$scratch/rerun.txt"
+          curl -fsSL "$PAGES_INSTALL_URL" | sh -s -- --version "$version" --prefix "$prefix" | tee "$scratch/rerun.txt"
           grep -F "hya $version is already installed" "$scratch/rerun.txt"
 
           if curl -fsSL "$INSTALL_URL" | sh -s -- --version 0.0.0-missing --prefix "$scratch/missing" 2> "$scratch/missing.txt"; then

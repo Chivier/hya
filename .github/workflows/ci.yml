@@ -497,8 +497,8 @@ jobs:
       run:
         working-directory: docs/site
     env:
-      DOCS_SITE: ${{ vars.DOCS_SITE || format('https://{0}.github.io', github.repository_owner) }}
-      PAGES_BASE: ${{ vars.DOCS_BASE || format('/{0}', github.event.repository.name) }}
+      DOCS_SITE: ${{ vars.DOCS_SITE || 'https://hyagent.ai' }}
+      PAGES_BASE: ${{ vars.DOCS_BASE || '/' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0

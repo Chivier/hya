@@ -29,25 +29,34 @@
       });
       tab.classList.add('active');
       tab.setAttribute('aria-selected', 'true');
+      tab.closest('.install-wrap').classList.toggle('has-choices', tab.hasAttribute('data-choices'));
       if (heroCmd) heroCmd.textContent = tab.getAttribute('data-cmd');
     });
   });
 
   // Copy buttons
   document.querySelectorAll('.copy-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const el = document.getElementById(btn.getAttribute('data-copy-target'));
-      if (!el) return;
+    const el = document.getElementById(btn.getAttribute('data-copy-target'));
+    const label = btn.querySelector('.copy-label');
+    const original = label.innerHTML;
+    let reset;
+    btn.addEventListener('click', async () => {
       const text = el.textContent.trim();
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).catch(() => {});
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Leave the command selected for manual copying if the browser denies access.
+        window.getSelection()?.selectAllChildren(el);
+        return;
       }
-      const label = btn.querySelector('.copy-label');
-      if (!label) return;
-      const original = label.innerHTML;
+      if (el.textContent.trim() !== text) return;
+      clearTimeout(reset);
       label.innerHTML = '<span data-en>Copied</span><span data-zh>已复制</span>';
-      setTimeout(() => { label.innerHTML = original; }, 1800);
+      reset = setTimeout(() => { label.innerHTML = original; }, 1800);
     });
+    if (el === heroCmd) {
+      installTabs.forEach((tab) => tab.addEventListener('click', () => { label.innerHTML = original; }));
+    }
   });
 
   // Terminal / WebUI: the same TUI, only the window chrome changes

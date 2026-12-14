@@ -7,7 +7,7 @@ import { resolveDocsBase } from './src/lib/paths.mjs';
 const base = resolveDocsBase();
 
 export default defineConfig({
-  site: process.env.DOCS_SITE || 'https://chrono-foundry.github.io',
+  site: process.env.DOCS_SITE || 'https://hyagent.ai',
   base,
   cacheDir: './.astro/cache',
   trailingSlash: 'always',

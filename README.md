@@ -9,13 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://chrono-foundry.github.io/hya/docs/"><img src="https://img.shields.io/badge/Docs-chrono--foundry.github.io-1f6feb?style=flat-square" alt="Documentation"></a>
+  <a href="https://hyagent.ai/docs/"><img src="https://img.shields.io/badge/Docs-hyagent.ai-1f6feb?style=flat-square" alt="Documentation"></a>
   <a href="https://github.com/chrono-foundry/hya/releases"><img src="https://img.shields.io/github/v/release/chrono-foundry/hya?style=flat-square&label=release" alt="GitHub Release"></a>
   <a href="https://github.com/chrono-foundry/hya-bundles"><img src="https://img.shields.io/badge/Bundles-hya--bundles-6e40c9?style=flat-square" alt="Official Bundles"></a>
 </p>
 
 <p align="center">
-  <a href="https://chrono-foundry.github.io/hya/docs/">Docs</a> ·
+  <a href="https://hyagent.ai/">Website</a> ·
+  <a href="https://hyagent.ai/docs/">Docs</a> ·
   <a href="docs/getting-started/quickstart.md">Quickstart</a> ·
   <a href="#quick-install">Install</a> ·
   <a href="#ways-to-run-hya">Usage</a> ·
@@ -46,9 +47,15 @@ Bring any model provider you choose — Anthropic, OpenAI (including ChatGPT/Cod
 ### Linux & macOS
 
 ```sh
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh
+curl -fsSL https://get.hyagent.ai/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"   # if ~/.local/bin is not already on PATH
 hya                                    # Terminal TUI + browser WebUI at http://127.0.0.1:3250
+```
+
+If you cannot reach `get.hyagent.ai`, run the same installer from GitHub Pages instead:
+
+```sh
+curl -fsSL https://chrono-foundry.github.io/hya/install.sh | sh
 ```
 
 Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (21 first-party packages from the [Hya registry] / [Hya bundles repository]) with Sigstore verification.
@@ -57,10 +64,10 @@ Choose a smaller profile or the core binary alone:
 
 ```sh
 # Minimal bundle set (TUI, presets, providers, coding extras)
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --profile minimal
+curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --profile minimal
 
 # Core runtime only (add the default profile later with `hya bundle install --profile default -y`)
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
+curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 ```
 
 > **Windows (WSL 2):** Run the Linux one-liner inside Ubuntu/Debian on WSL 2 and open `http://localhost:3250` in your Windows browser. See **[Installation — Windows (WSL 2)](docs/getting-started/installation.md#install-on-windows-wsl-2)** and **[Offline Mirrors & Source Builds](docs/advanced/offline-and-source.md)** for setup tips, offline mirrors (`hya bundle mirror`), version pinning, and source installs.
@@ -213,7 +220,7 @@ See **[Architecture & Contributing](docs/developers/contributing.md)** for the f
 
 ## Documentation
 
-Full documentation is published at **[chrono-foundry.github.io/hya/docs](https://chrono-foundry.github.io/hya/docs/)** and in [`docs/`](docs/README.md):
+Full documentation is published at **[hyagent.ai/docs](https://hyagent.ai/docs/)** and in [`docs/`](docs/README.md):
 
 | Section | What's Covered |
 | --- | --- |

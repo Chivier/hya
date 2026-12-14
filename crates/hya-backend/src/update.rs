@@ -407,7 +407,7 @@ async fn official_sums(version: &OsStr) -> Result<Option<VerifiedRelease>> {
     if res.status() == reqwest::StatusCode::NOT_FOUND {
         bail!(
             "{url} has no Sigstore signature; hya update installs only signed releases. \
-             Install this release with: curl -fsSL https://hya.ed-aisys.com/install.sh | sh{}",
+             Install this release with: curl -fsSL https://get.hyagent.ai/install.sh | sh{}",
             version
                 .map(|v| format!(" -s -- --version {v}"))
                 .unwrap_or_default()

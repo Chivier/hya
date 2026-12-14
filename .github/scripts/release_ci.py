@@ -280,7 +280,11 @@ def render_release_notes(changelog: str, version: str) -> str:
     footer = (
         "\nInstall or update this release with:\n\n"
         "```sh\n"
-        f"curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version {version}\n"
+        f"curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --version {version}\n"
+        "```\n\n"
+        "Alternatively, install this release from GitHub Pages:\n\n"
+        "```sh\n"
+        f"curl -fsSL https://chrono-foundry.github.io/hya/install.sh | sh -s -- --version {version}\n"
         "```\n\n"
         "Without `--version` the installer installs the latest stable release.\n"
     )

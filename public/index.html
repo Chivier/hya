@@ -6,14 +6,16 @@
 <meta name="color-scheme" content="light dark">
 <title>Hya · Agent built for the long horizon</title>
 <meta name="description" content="Agent built for the long horizon — verified at every step, modular by design, work in swarm. 专为长程工程任务设计的开源多智能体编码运行时。">
+<link rel="canonical" href="https://hyagent.ai/">
+<meta property="og:url" content="https://hyagent.ai/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Hya · Agent built for the long horizon">
 <meta property="og:description" content="Verified at every step, modular by design, work in swarm.">
-<meta property="og:image" content="assets/hya-social-preview.png">
+<meta property="og:image" content="https://hyagent.ai/assets/hya-social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="assets/hya-social-preview.png">
+<meta name="twitter:image" content="https://hyagent.ai/assets/hya-social-preview.png">
 <script>
   // language and theme are set before first paint; main.js wires the toggles
   (() => {
@@ -116,16 +118,28 @@
         <span data-zh>开源、本地优先的多智能体编码运行时，运行在终端、浏览器和代码编辑器里。</span>
       </p>
 
-      <div class="install-wrap">
+      <div class="install-wrap has-choices">
         <div class="install-tabs" role="tablist" aria-label="Install method">
-          <button type="button" class="install-tab active" role="tab" aria-selected="true" data-cmd="curl -fsSL https://hya.ed-aisys.com/install.sh | sh">macOS · Linux</button>
+          <button type="button" class="install-tab active" role="tab" aria-selected="true" data-choices data-cmd="curl -fsSL https://get.hyagent.ai/install.sh | sh">macOS · Linux</button>
           <button type="button" class="install-tab" role="tab" aria-selected="false" data-cmd='git clone https://github.com/chrono-foundry/hya &amp;&amp; cd hya &amp;&amp; ./install.sh --prefix "$HOME/.local"'><span data-en>From source</span><span data-zh>源码安装</span></button>
           <button type="button" class="install-tab" role="tab" aria-selected="false" data-cmd="hya update"><span data-en>Update</span><span data-zh>升级</span></button>
         </div>
 
         <div class="copy-box">
-          <span class="copy-cmd" id="heroCmd">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</span>
-          <button type="button" class="copy-btn" data-copy-target="heroCmd">
+          <span class="choice-label" id="choice1"><span data-en>Choice 1</span><span data-zh>方式 1</span> · hyagent.ai</span>
+          <span class="copy-cmd" id="heroCmd">curl -fsSL https://get.hyagent.ai/install.sh | sh</span>
+          <button type="button" class="copy-btn" aria-describedby="heroCmd" data-copy-target="heroCmd">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <span class="copy-label"><span data-en>Copy</span><span data-zh>复制</span></span>
+          </button>
+        </div>
+        <div class="copy-box" id="pagesChoice">
+          <span class="choice-label" id="choice2"><span data-en>Choice 2</span><span data-zh>方式 2</span> · GitHub Pages</span>
+          <span class="copy-cmd" id="pagesCmd">curl -fsSL https://chrono-foundry.github.io/hya/install.sh | sh</span>
+          <button type="button" class="copy-btn" aria-describedby="pagesCmd" data-copy-target="pagesCmd">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -557,7 +571,7 @@
 
       <div class="closing-copy-wrap">
         <div class="copy-box">
-          <span class="copy-cmd" id="closingCmd">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</span>
+          <span class="copy-cmd" id="closingCmd">curl -fsSL https://get.hyagent.ai/install.sh | sh</span>
           <button type="button" class="copy-btn" data-copy-target="closingCmd">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>

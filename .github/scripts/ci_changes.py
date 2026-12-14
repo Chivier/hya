@@ -242,6 +242,8 @@ def classify_paths(paths: list[str]) -> ScopeResult:
         # 3. GitHub Pages site (`public/` landing page + `docs/` Starlight site).
         # `public/schema/` is embedded into `hya-backend` via `include_str!`,
         # so schema edits must trigger both Rust and Docs.
+        if path == "scripts/hya-install.sh":
+            docs = True  # Also run the normal code checks below.
         if path.startswith("public/schema/"):
             rust = True
             docs = True

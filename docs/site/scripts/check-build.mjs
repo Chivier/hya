@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { resolveDocsBase, resolvePagesBase } from '../src/lib/paths.mjs';
+import { repoRoot, resolveDocsBase, resolvePagesBase } from '../src/lib/paths.mjs';
 
 const pagesOutput = path.resolve('dist-pages');
 const docsOutput = path.join(pagesOutput, 'docs');
@@ -9,6 +9,12 @@ const pagesBase = resolvePagesBase();
 const docsBase = resolveDocsBase().replace(/\/$/, '');
 
 assert.ok(existsSync(path.join(pagesOutput, 'index.html')), 'Missing root landing page dist-pages/index.html');
+
+assert.deepEqual(
+  readFileSync(path.join(pagesOutput, 'install.sh')),
+  readFileSync(path.join(repoRoot, 'scripts/hya-install.sh')),
+  'GitHub Pages must publish the release installer unchanged',
+);
 
 // 1. Verify root landing page local asset & docs entry links
 const landingHtml = readFileSync(path.join(pagesOutput, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');

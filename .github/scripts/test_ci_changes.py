@@ -63,6 +63,7 @@ class ClassifyPathsTests(unittest.TestCase):
             (["public/index.html", "public/style.css", "public/assets/hya-logo.png"], ScopeResult(docs=True)),
             (["docs/guide/workflows.md", "docs/site/astro.config.mjs"], ScopeResult(docs=True)),
             (["docs/extend/native-abi-compatibility.md"], ScopeResult(docs=True)),
+            (["scripts/hya-install.sh"], ScopeResult(rust=True, docs=True)),
             (["public/index.html", "docs/README.md"], ScopeResult(docs=True)),
             ([".github/workflows/docs.yml"], ScopeResult(docs=True)),
             ([".github/scripts/check_web.py"], ScopeResult(docs=True)),

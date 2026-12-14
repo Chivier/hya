@@ -395,6 +395,32 @@ button {
   overflow-wrap: anywhere;
 }
 
+.install-wrap:not(.has-choices) :is(.choice-label, #pagesChoice) {
+  display: none;
+}
+
+.has-choices .copy-box {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 12px;
+  padding: 12px 18px;
+}
+
+.choice-label {
+  font: 12px/18px var(--font-mono);
+  color: var(--muted-panel);
+}
+
+.has-choices .copy-cmd {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  font-size: 15px;
+}
+
+#pagesChoice {
+  margin-top: 8px;
+}
+
 .copy-btn {
   display: inline-flex;
   align-items: center;
@@ -1873,7 +1899,8 @@ button {
     width: 100%;
   }
 
-  .copy-cmd {
+  .copy-cmd,
+  .has-choices .copy-cmd {
     font-size: 13px;
   }
 

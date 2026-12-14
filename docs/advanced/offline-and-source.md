@@ -23,7 +23,7 @@ This creates a self-contained static registry directory containing all prebuilt 
 
 ### Step 2: Stage the release and runtime artifacts
 
-Copy `install.sh` (from `https://hya.ed-aisys.com/install.sh`), your `./bundle-mirror` directory, and the core release assets onto your transfer drive or internal mirror:
+Copy `install.sh` (from `https://get.hyagent.ai/install.sh`), your `./bundle-mirror` directory, and the core release assets onto your transfer drive or internal mirror:
 
 1. **Hya release archive + checksums:** Place `hya-<version>-<target>.tar.xz`, `SHA256SUMS`, and (when published) `release-manifest.json` under `<mirror>/releases/download/v<version>/` (matching GitHub's release directory layout). A mirror is verified against its own `SHA256SUMS` only: the Sigstore check of `SHA256SUMS` and `release-manifest.json` that `hya update` runs applies to the official GitHub releases.
 2. **Pinned Bun `1.4.2` and `@opentui/core` `0.5.12`:** Release `.tar.xz` archives keep downloads small by provisioning the TUI's pinned runtimes separately on first install. Supply them in either of two ways:
@@ -59,11 +59,11 @@ By default, `install.sh` installs into `$HOME/.local` (`~/.local/bin/hya` and `~
 
 ```sh
 # Install into a shared or custom directory with a minimal bundle profile
-curl -fsSL https://hya.ed-aisys.com/install.sh | \
+curl -fsSL https://get.hyagent.ai/install.sh | \
   sh -s -- --prefix /opt/hya --profile minimal
 
 # Install core only (8 core tools, zero registry bundles)
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
+curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 
 # Upgrade, pin, or roll back an existing installation to an exact release
 hya update --version v0.60.0
