@@ -1,5 +1,6 @@
 //! Relay host connector: room registration, identity persistence, Noise tunnel, and stream serving.
 
+pub(crate) mod remote;
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::future::Future as _;
@@ -7,6 +8,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -177,6 +179,8 @@ impl Shared {
 }
 
 struct Inner {
+    remote: OnceLock<Result<Arc<remote::Manager>, String>>,
+    endpoint: OnceLock<remote::Endpoint>,
     config: RelayHostConfig,
     service: Mutex<Option<Server>>,
     control: tokio::sync::Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
@@ -229,6 +233,8 @@ impl RelayHost {
         };
         Self {
             inner: Arc::new(Inner {
+                remote: OnceLock::new(),
+                endpoint: OnceLock::new(),
                 config,
                 service: Mutex::new(None),
                 control: tokio::sync::Mutex::new(None),
@@ -281,12 +287,17 @@ impl RelayHost {
             heartbeat: inner.config.heartbeat,
             ..ClientConfig::default()
         };
-        let client = RelayClient::new(addr.clone(), cfg)
-            .map_err(|e| RelayHostError::InvalidArgument(e.to_string()))?;
         let (id, persisted) = match override_id {
             Some(pair) => pair,
             None => self.identity_for(&settings)?,
         };
+        let client =
+            if let Some(key) = inner.endpoint.get().and_then(|ep| ep.worker_key.as_deref()) {
+                RelayClient::cloudflare(addr.clone(), id.room_id(), Some(key))
+            } else {
+                RelayClient::new(addr.clone(), cfg)
+            }
+            .map_err(|e| RelayHostError::InvalidArgument(e.to_string()))?;
         if let Some(prev) = ctrl.take() {
             stop_session(prev).await;
         }
@@ -672,20 +683,48 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
         let Ok(Ok(tunnel)) = tokio::time::timeout(inner.config.handshake_timeout, hs).await else {
             return;
         };
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(Origin::Relay);
+        let tunnel: Pin<Box<dyn TunnelIo>> = if let Some(ep) = inner.endpoint.get() {
+            let accepted = tokio::select! {
+                () = streams.cancelled() => return,
+                r = tokio::time::timeout(Duration::from_secs(620), ep.accept(tunnel, streams.clone())) => r,
+            };
+            let Ok(Ok(Some((secured, principal)))) = accepted else { return; };
+            ext.insert(principal);
+            Box::pin(secured)
+        } else {
+            Box::pin(tunnel)
+        };
         drop(hs_slot);
         let Ok(_permit) = inner.limit.clone().try_acquire_owned() else {
             return;
         };
         inner.active.fetch_add(1, Ordering::SeqCst);
+        // Authorization, tools and SSE use the original cancellation token.
+        // Only the transport delivering a self-revocation receipt gets a
+        // bounded flush. The guard follows upgrades and dies with the I/O.
+        let (streams,watcher)=if let Some(p)=ext.get::<remote::Principal>(){
+            let receipt=p.finish_reply.clone();
+            let transport=CancellationToken::new();
+            let kill=transport.clone();
+            let task=tokio::spawn(async move {
+                streams.cancelled().await;
+                if receipt.load(Ordering::Acquire){
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                kill.cancel();
+            });
+            (transport,Some(tokio_util::task::AbortOnDropHandle::new(task)))
+        }else{(streams,None)};
         let io = Killable {
+            _watcher:watcher,
             inner: tunnel,
             rc: Box::pin(streams.clone().cancelled_owned()),
             wc: Box::pin(streams.clone().cancelled_owned()),
             active: inner.active.clone(),
             _permit,
         };
-        let mut ext = axum::http::Extensions::new();
-        ext.insert(Origin::Relay);
         server
             .serve_io(
                 io,
@@ -697,7 +736,10 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
     });
 }
 
+trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelIo for T {}
 struct Killable<T> {
+    _watcher: Option<tokio_util::task::AbortOnDropHandle<()>>,
     inner: T,
     rc: Pin<Box<WaitForCancellationFutureOwned>>,
     wc: Pin<Box<WaitForCancellationFutureOwned>>,

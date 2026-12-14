@@ -1619,6 +1619,23 @@ impl SessionEngine {
         };
         lease.set_message(message, request.admitted_prompt.is_some());
         let caller_cancel = request.cancel.clone();
+        let _visitor_guard = if let Some((_, revoked)) = &self.visitor {
+            let (revoked, run, done) = (
+                revoked.clone(),
+                caller_cancel.clone(),
+                CancellationToken::new(),
+            );
+            let guard = done.clone().drop_guard();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = revoked.cancelled() => run.cancel(),
+                    () = done.cancelled() => {},
+                }
+            });
+            Some(guard)
+        } else {
+            None
+        };
         request.cancel = lease.bind_cancel(&caller_cancel);
         let (actor_claim, cancel, explicit_route) = (
             request.actor_claim,
@@ -1893,7 +1910,7 @@ impl SessionEngine {
                     .or(proj.session.agent.as_ref())
                     .unwrap_or(&agent.name)
                     .as_str();
-                let h = if is_uc {
+                let h = if is_uc || self.visitor.is_some() {
                     None
                 } else {
                     start_sidecar(
@@ -1909,7 +1926,7 @@ impl SessionEngine {
                 let t = h
                     .as_ref()
                     .map_or_else(|| Arc::from([]), |h| h.tool_bindings());
-                (b, None, t, h, true)
+                (b, None, t, h, self.visitor.is_none())
             }
             TurnActivation::Bound(b) => (b, None, Arc::from([]), None, false),
             TurnActivation::Resolved {
@@ -1940,9 +1957,13 @@ impl SessionEngine {
         let bound_agent = user_ov
             .or_else(|| proj.session.agent.clone())
             .unwrap_or_else(|| agent.name.clone());
-        self.capture_session_bundle_hooks(session, &binding, bound_agent.as_str())
-            .await;
-        let mut bound_hooks = binding.bundle_hooks_for_agent(bound_agent.as_str());
+        let mut bound_hooks = if self.visitor.is_some() {
+            Vec::new()
+        } else {
+            self.capture_session_bundle_hooks(session, &binding, bound_agent.as_str())
+                .await;
+            binding.bundle_hooks_for_agent(bound_agent.as_str())
+        };
         if let Some(h) = &sc_hooks {
             bound_hooks.extend(h.entries().iter().cloned());
         }
@@ -1992,6 +2013,14 @@ impl SessionEngine {
                     }
                 }
             };
+            let (agents, resources) = if let Some((tools, revoked)) = &self.visitor {
+                if revoked.is_cancelled() {
+                    return Ok(FinishReason::Cancelled);
+                }
+                (Arc::from([]), tools.clone())
+            } else {
+                (agents, resources)
+            };
             let mut effort_fb = TurnEffortFallback::default();
             let agents = if is_uc || agents.is_empty() {
                 agents
@@ -2018,8 +2047,11 @@ impl SessionEngine {
                 drop(proj);
                 (Some(bound_agent), Some(m))
             };
-            let before =
-                super::workspace::checkpoint(&binding, session, message, "before", &cancel).await;
+            let before = if self.visitor.is_some() {
+                Ok(None)
+            } else {
+                super::workspace::checkpoint(&binding, session, message, "before", &cancel).await
+            };
             let guard = self.turn_gate.message_guard(session).await;
             if cancel.is_cancelled() {
                 return Ok(FinishReason::Cancelled);

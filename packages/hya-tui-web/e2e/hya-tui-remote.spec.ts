@@ -1,10 +1,11 @@
 // `/connect-remote` and `/disconnect-remote` over real `hya relay proxy`,
 // `hya server run --relay`, and `hya bridge`: concealed paste, turns, remote
 // `@path` image attachments, offline 503 reporting, and clean disconnect.
-import { spawn, type ChildProcess } from "node:child_process"
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { Tui } from "./harness"
 import { basicTuiComponents, installBundleFixture, workspaceFilesFixture } from "./backend"
 import { api, expect, expectStatus, hyaBin, launchTest, pollIntervals, selfLaunch, statusSessionId } from "./hya"
@@ -132,4 +133,116 @@ test("/connect-remote connects through proxy + bridge without leaking secrets, r
   await statusSessionId(term)
   expect(await term.find("remote-project")).toBeNull()
   expect(await term.find(secretOf(remote.link))).toBeNull()
+})
+
+test("paired visitor attaches, follows a turn and continues in a private fork", async ({ tui, workspace, remote }) => {
+  test.setTimeout(60_000)
+  const host = { url: remote.url, dir: remote.root }
+  await api(host, "PUT", "/v2/remote/settings", { enabled: true, relayProvider: "server", endpoint: `http://${remote.relay}` })
+  const project = await api<{ id: string }>(host, "POST", "/v2/projects", { name: "Team", roots: [remote.root] })
+  const create = (title: string) => api<{ session: { id: string } }>(host, "POST", "/v2/sessions", { title, projectId: project.id })
+  const { session } = await create("Shared thread")
+  await create("Private sibling")
+  const { offer } = await api<{ offer: string }>(host, "POST", "/v2/remote/pairings", { role: "REMOTE_ROLE_VISITOR", scope: { sessionId: session.id } })
+  execFileSync(hyaBin, ["remote", "join", "-", "--name", "workstation", "--json"], {
+    cwd: workspace.dir, env: { ...process.env, ...workspace.env }, input: offer + "\n", stdio: "pipe", timeout: 20_000,
+  })
+  const term = await tui([hyaBin, "remote", "attach", "workstation", "--web-port", "0"], {
+    cwd: workspace.dir,
+    env: {
+      ...workspace.env,
+      HYA_TUI_DIR: fileURLToPath(new URL("../../hya-tui", import.meta.url)),
+      HYA_TUI_WEB_DIR: fileURLToPath(new URL("..", import.meta.url)),
+    },
+  })
+  await term.waitForText("Message, !shell, or @file · / commands", 30_000)
+  await prompt(term, "Visitor message")
+  await term.waitForText("No live provider is available", 15_000)
+  expect(await term.find("extension catalog unavailable")).toBeNull()
+  expect(await term.find("Private sibling")).toBeNull()
+  await prompt(term, "/fork")
+  await term.waitForText("Fork at the latest message")
+  await term.press("Enter")
+  await term.waitForText("Forked at the latest message", 10_000)
+  await prompt(term, "Only in the new fork")
+  const { sessions } = await api<{ sessions: { id: string; title: string }[] }>(host, "GET", "/v2/sessions")
+  const fork = sessions.find((s) => s.title === "Shared thread (fork)")
+  expect(fork).toBeDefined()
+  const messages = async (id: string) => JSON.stringify(await api(host, "GET", `/v2/sessions/${id}/messages`))
+  await expect.poll(() => messages(fork!.id), { intervals: pollIntervals }).toContain("Only in the new fork")
+  expect(await messages(session.id)).toContain("Visitor message")
+  expect(await messages(session.id)).not.toContain("Only in the new fork")
+})
+
+test("/connect-remote pairs a visitor with confirmation and reopens the saved target", async ({ tui, workspace, remote }) => {
+  test.setTimeout(75_000)
+  const host = { url: remote.url, dir: remote.root }
+  await api(host, "PUT", "/v2/remote/settings", { enabled: true, relayProvider: "server", endpoint: `http://${remote.relay}` })
+  const project = await api<{ id: string }>(host, "POST", "/v2/projects", { name: "Team", roots: [remote.root] })
+  const create = (title: string) => api<{ session: { id: string } }>(host, "POST", "/v2/sessions", { title, projectId: project.id })
+  const { session } = await create("Shared thread")
+  await create("Private sibling")
+  const { id, offer } = await api<{ id: string; offer: string }>(host, "POST", "/v2/remote/pairings", {
+    role: "REMOTE_ROLE_VISITOR", scope: { sessionId: session.id }, requireConfirmation: true,
+  })
+  const term = await tui(...selfLaunch(workspace))
+  await term.waitForText("Message, !shell, or @file · / commands", 30_000)
+  const local = await statusSessionId(term)
+  await prompt(term, "/connect-remote --name shared")
+  await term.waitForText("Relay link")
+  await term.paste(offer)
+  await term.waitForText(`${"•".repeat(32)}…  ${offer.length} characters`)
+  expect(await term.find(secretOf(offer))).toBeNull()
+  await term.press("Enter")
+  const url = `/v2/remote/pairings/${id}`
+  const pairing = () => api<{ state: string; requestId: string; confirmationCode: string }>(host, "GET", url)
+  await expect.poll(async () => (await pairing()).state, { intervals: pollIntervals, timeout: 15_000 }).toBe("pending")
+  const initial = await pairing()
+  await term.waitForText(`Pairing code: ${initial.confirmationCode}`)
+  await prompt(term, "/disconnect-remote")
+  await term.waitForText("Remote connection cancelled")
+  await expect.poll(async () => (await pairing()).state, { intervals: pollIntervals, timeout: 15_000 }).toBe("issued")
+  expect(await statusSessionId(term)).toBe(local)
+  await prompt(term, "/connect-remote --name shared")
+  await term.waitForText("Relay link")
+  await term.paste(offer)
+  await term.waitForText(`${"•".repeat(32)}…  ${offer.length} characters`)
+  await term.press("Enter")
+  await expect.poll(async () => (await pairing()).state, { intervals: pollIntervals, timeout: 15_000 }).toBe("pending")
+  const { confirmationCode, requestId } = await pairing()
+  expect(requestId).not.toBe(initial.requestId)
+  expect(confirmationCode).toMatch(/^\d{6}$/)
+  await term.waitForText(`Pairing code: ${confirmationCode}`)
+  // The old backend is still usable until approval. Its picker must not follow
+  // us to the new grant, even if opened while the handshake is in progress.
+  await prompt(term, "/sessions")
+  await term.waitForText("Sessions · archived included")
+  await api(host, "POST", `${url}/approve`, { requestId })
+  await term.waitForText("Connected to @shared", 15_000)
+  expect(await term.find("Sessions · archived included")).toBeNull()
+  await prompt(term, "/sessions")
+  await term.waitForText("Sessions · archived included")
+  await term.waitForText("Shared thread")
+  expect(await term.find("Private sibling")).toBeNull()
+  await term.press("Escape")
+  await expect.poll(() => term.find("Sessions · archived included"), { intervals: pollIntervals }).toBeNull()
+  expect(await term.find("Pairing code:")).toBeNull()
+  expect(await term.find("Private sibling")).toBeNull()
+  await prompt(term, "!printf restricted")
+  await term.waitForText("Bash access denied", 10_000)
+  await prompt(term, "From an already running TUI")
+  const messages = async () => JSON.stringify(await api(host, "GET", `/v2/sessions/${session.id}/messages`))
+  await expect.poll(messages, { intervals: pollIntervals }).toContain("From an already running TUI")
+  await prompt(term, "/disconnect-remote")
+  await term.waitForText("Back on the local backend", 15_000)
+  expect(await term.find("Connecting to the relay")).toBeNull()
+  expect(await term.find("From an already running TUI")).toBeNull()
+  expect(await statusSessionId(term)).not.toBe(session.id)
+  await prompt(term, "/connect-remote @shared")
+  await term.waitForText("From an already running TUI", 15_000)
+  await term.waitForText("Connected to @shared")
+  expect(await term.find("Private sibling")).toBeNull()
+  expect(await term.find(secretOf(offer))).toBeNull()
+  await prompt(term, "Reconnected without a new invitation")
+  await expect.poll(messages, { intervals: pollIntervals }).toContain("Reconnected without a new invitation")
 })

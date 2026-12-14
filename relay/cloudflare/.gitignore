@@ -1,0 +1,8 @@
+.cloudflare/
+.wrangler/
+node_modules/
+.env
+.env.*
+.dev.vars*
+*.key
+*.pem

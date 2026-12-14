@@ -1,0 +1,176 @@
+// Device-bound remote access, separate from legacy bearer relay links.
+syntax = "proto3";
+
+package hya.v2;
+
+import "hya/v2/common.proto";
+
+// Management on a local non-browser connection or an authenticated paired channel.
+// Secret responses must never be logged. Mutations require an unlocked owner.
+service RemoteAccess {
+  // The caller's effective grant, never the room credentials.
+  // hya.http: GET /v2/remote/me
+  rpc GetRemotePrincipal(RemoteEmpty) returns (RemoteGrant);
+
+  // Inspect provider configuration without secrets.
+  // hya.http: GET /v2/remote/status
+  rpc GetRemoteStatus(RemoteEmpty) returns (RemoteStatus);
+
+  // Register a temporary room and test the end-to-end transport.
+  // hya.http: POST /v2/remote/diagnose
+  rpc DiagnoseRemote(RemoteEmpty) returns (RemoteStatus);
+
+  // Enable or suspend registrations for this profile.
+  // hya.http: PUT /v2/remote/settings
+  rpc SetRemoteSettings(RemoteSettings) returns (RemoteStatus);
+
+  // Start a short-lived owner confirmation on this device.
+  // hya.http: POST /v2/remote/unlock/challenge
+  rpc BeginUnlock(RemoteEmpty) returns (RemoteUnlock);
+
+  // Explicitly confirm the challenge over the same device session.
+  // hya.http: POST /v2/remote/unlock
+  rpc CompleteUnlock(RemoteUnlock) returns (RemoteUnlock);
+
+  // Invalidate the active unlock immediately.
+  // hya.http: POST /v2/remote/lock
+  rpc LockRemote(RemoteEmpty) returns (RemoteEmpty);
+
+  // Mint a single-use offer. Only this response includes the URL.
+  // hya.http: POST /v2/remote/pairings
+  rpc CreatePairing(CreatePairingRequest) returns (RemotePairing);
+
+  // Check an offer's state before confirming a device.
+  // hya.http: GET /v2/remote/pairings/{id}
+  rpc GetPairing(RemoteId) returns (RemotePairing);
+
+  // Confirm the exact device request displayed on both endpoints.
+  // hya.http: POST /v2/remote/pairings/{id}/approve
+  rpc ApprovePairing(ApprovePairingRequest) returns (RemotePairing);
+
+  // Invalidate a pending offer.
+  // hya.http: DELETE /v2/remote/pairings/{id}
+  rpc CancelPairing(RemoteId) returns (RemoteEmpty);
+
+  // List device grants on this profile.
+  // hya.http: GET /v2/remote/devices
+  rpc ListRemoteDevices(ListRemoteDevicesRequest) returns (RemoteDevices);
+
+  // Adjust execution limits and invalidate existing streams.
+  // hya.http: PATCH /v2/remote/grants/{id}
+  rpc UpdateGrant(UpdateGrantRequest) returns (RemoteGrant);
+
+  // Revoke a single grant.
+  // hya.http: DELETE /v2/remote/grants/{id}
+  rpc RevokeGrant(RemoteId) returns (RemoteEmpty);
+
+  // Revoke every grant for the device.
+  // hya.http: DELETE /v2/remote/devices/{id}
+  rpc RevokeDevice(RemoteId) returns (RemoteEmpty);
+
+  // Invalidate all issued access and pending offers.
+  // hya.http: POST /v2/remote/revoke-all
+  rpc RevokeAll(RemoteEmpty) returns (RemoteEmpty);
+}
+
+message RemoteEmpty {}
+
+message RemoteId {
+  string id = 1;
+}
+
+enum RemoteRole {
+  REMOTE_ROLE_UNSPECIFIED = 0;
+  REMOTE_ROLE_OWNER = 1;
+  REMOTE_ROLE_VISITOR = 2;
+}
+
+message RemoteScope {
+  oneof resource {
+    string session_id = 1;
+    string project_id = 2;
+  }
+}
+
+message RemoteSettings {
+  bool enabled = 1;
+  string relay_provider = 2;
+  string endpoint = 3;
+  string identity_provider = 4;
+  // Local-only, write-only registration credential for a Worker.
+  string registration_key = 5;
+  optional uint64 expected_revision = 6;
+}
+
+message RemoteStatus {
+  bool enabled = 1;
+  string relay_provider = 2;
+  string endpoint = 3;
+  string identity_provider = 4;
+  uint64 revision = 5;
+  uint32 devices = 6;
+  uint32 connected_rooms = 7;
+  string security_profile = 8;
+  string host_id = 9;
+}
+
+message RemoteUnlock {
+  string challenge = 1;
+  string token = 2;
+  uint64 expires_at = 3;
+}
+
+message CreatePairingRequest {
+  RemoteRole role = 1;
+  RemoteScope scope = 2;
+  optional bool allow_shell = 3;
+  optional bool allow_bash = 4;
+  uint32 invite_ttl_seconds = 5;
+  uint32 grant_ttl_seconds = 6;
+  bool require_confirmation = 7;
+}
+
+message RemotePairing {
+  string id = 1;
+  string offer = 2;
+  uint64 expires_at = 3;
+  string state = 4;
+  string request_id = 5;
+  string device_label = 6;
+  string confirmation_code = 7;
+}
+
+message ApprovePairingRequest {
+  string id = 1;
+  string request_id = 2;
+}
+
+message RemoteGrant {
+  string id = 1;
+  string device_id = 2;
+  string device_label = 3;
+  RemoteRole role = 4;
+  RemoteScope scope = 5;
+  bool allow_shell = 6;
+  bool allow_bash = 7;
+  uint64 expires_at = 8;
+  uint64 revision = 9;
+  uint64 created_at = 10;
+}
+
+message ListRemoteDevicesRequest {
+  PageRequest page = 1;
+}
+
+message RemoteDevices {
+  repeated RemoteGrant grants = 1;
+  PageInfo page = 2;
+}
+
+message UpdateGrantRequest {
+  string id = 1;
+  uint64 expected_revision = 2;
+  optional bool allow_shell = 3;
+  optional bool allow_bash = 4;
+  optional uint32 grant_ttl_seconds = 5;
+}

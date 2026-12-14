@@ -619,6 +619,12 @@ fn atomic_json(path: &Path, v: &serde_json::Value) {
 }
 
 pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
+    run_with_bridge(req, None).await
+}
+pub(crate) async fn run_with_bridge(
+    req: LaunchRequest,
+    paired: Option<relay::Bridge>,
+) -> Result<()> {
     crate::app::startup_trace::mark("frontend_launch", None);
     let exec_state = take_frontend_exec_state();
     let bun = check_bun(crate::app::plugins::find_bun()).map_err(anyhow::Error::msg)?;
@@ -644,7 +650,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     )?;
     let cwd = std::env::current_dir().context("read the working directory")?;
 
-    let (ready_link, cold_spec, _bridge, notes) = if let Some(link) = req.connect.clone() {
+    let (ready_link, cold_spec, _bridge, notes) = if paired.is_some() || req.connect.is_some() {
         let opts = relay::BridgeOptions {
             client: crate::relay_net::client::ClientConfig {
                 extra_ca_pem: req.connect_relay_ca.clone(),
@@ -652,7 +658,17 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
             },
             ..Default::default()
         };
-        let br = relay::Bridge::start(link, opts, relay::stderr_log()).await?;
+        let br = match paired {
+            Some(b) => b,
+            None => {
+                relay::Bridge::start(
+                    req.connect.clone().context("missing link")?,
+                    opts,
+                    relay::stderr_log(),
+                )
+                .await?
+            }
+        };
         let bl = BackendLink {
             url: br.url(),
             hya: Some(exe.clone()),

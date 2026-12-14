@@ -2817,6 +2817,20 @@ impl TurnBinding {
 }
 
 impl CompiledResourceView {
+    pub(crate) fn visitor(tools: Vec<ResolvedTool>) -> Self {
+        let tools: BTreeMap<_, _> = tools
+            .into_iter()
+            .map(|r| (r.tool.name().to_owned(), r))
+            .collect();
+        Self {
+            schemas: tools.values().map(|r| r.tool.schema()).collect(),
+            tools,
+            advertise: BTreeSet::new(),
+            undeniable: BTreeSet::new(),
+            skills: Arc::default(),
+            skill_facade_selected: false,
+        }
+    }
     getters!(pub(crate) skills -> &[SkillCatalogEntry] : skills;);
     pub(crate) fn advertises(&self, n: &str) -> bool {
         self.advertise.is_empty() || self.advertise.contains(n) || self.undeniable.contains(n)

@@ -131,6 +131,11 @@ impl SessionEngine {
         if depth == 0 {
             return Ok(());
         }
+        if self.visitor.is_some() {
+            return Err(CoreError::Invalid(
+                "visitor cannot control a child agent".into(),
+            ));
+        }
         let (binding, _) = self.admission_binding(session).await?;
         let native = HookChain::new(binding.native_hooks().cloned().collect());
         let hooks = HookChain::concat([&self.global_hooks(), &native]);
@@ -243,6 +248,9 @@ impl SessionEngine {
         session: SessionId,
         text: String,
     ) -> String {
+        if self.visitor.is_some() {
+            return text;
+        }
         let text = self
             .hooks
             .message_user_before(NativeMessageUserBeforeInput { session, text })

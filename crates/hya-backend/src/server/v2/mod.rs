@@ -6,6 +6,7 @@ pub(crate) mod core;
 pub(crate) mod extra;
 mod grpc;
 mod logins;
+pub(crate) mod remote;
 mod settings;
 
 use std::collections::BTreeMap;
@@ -237,6 +238,20 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/pty/{id}" => get(ex::get_pty).put(ex::update_pty).delete(ex::delete_pty);
         "/v2/pty/{id}/connect-token" => post(ex::pty_connect_token);
         "/v2/pty/{id}/connect" => get(ex::pty_connect_ws);
+        "/v2/remote/me" => get(remote::me);
+        "/v2/remote/status" => get(remote::status);
+        "/v2/remote/diagnose" => post(remote::diagnose);
+        "/v2/remote/settings" => put(remote::configure);
+        "/v2/remote/unlock/challenge" => post(remote::challenge);
+        "/v2/remote/unlock" => post(remote::unlock);
+        "/v2/remote/lock" => post(remote::lock);
+        "/v2/remote/pairings" => post(remote::pair);
+        "/v2/remote/pairings/{id}" => get(remote::pairing).delete(remote::cancel);
+        "/v2/remote/pairings/{id}/approve" => post(remote::approve);
+        "/v2/remote/devices" => get(remote::devices);
+        "/v2/remote/grants/{id}" => axum::routing::patch(remote::update).delete(remote::revoke);
+        "/v2/remote/devices/{id}" => delete(remote::revoke_device);
+        "/v2/remote/revoke-all" => post(remote::revoke_all);
         "/v2/relay/connect" => post(ex::relay_connect);
         "/v2/relay/disconnect" => post(ex::relay_disconnect);
         "/v2/relay/status" => get(ex::relay_status);

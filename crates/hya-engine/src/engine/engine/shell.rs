@@ -35,6 +35,15 @@ impl SessionEngine {
         cmd: String,
     ) -> Result<ClaimedUserTool, CoreError> {
         self.ensure_external_turn_allowed(s).await?;
+        if let Some((tools, revoked)) = &self.visitor {
+            if revoked.is_cancelled() || tools.resolve_tool("bash").is_none() {
+                return Err(CoreError::Invalid("command execution is disabled".into()));
+            }
+            return Ok(ClaimedUserTool {
+                tool: ToolName::new("bash"),
+                input: serde_json::json!({"command":cmd}),
+            });
+        }
         let (b, sid) = self.admission_binding(s).await?;
         let inp = CmdIn {
             session: s,

@@ -796,7 +796,7 @@ const initialState = () => ({
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
   modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
   backend: undefined as BackendInfo | undefined, web: undefined as WebInfo | undefined, projects: [] as ProjectInfo[], projectsError: undefined as string | undefined,
-  activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, projectsFocus: false,
+  activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, remoteVisitor: false, remoteProgress: undefined as string | undefined, projectsFocus: false,
   extensionOverlay: undefined as string | undefined, sessionsPickerAllProjects: false, webTab: false,
 })
 type StateFields = ReturnType<typeof initialState>
@@ -936,6 +936,20 @@ export function createAppStore() {
     })
   }
   return {
+    // Pairing can complete with the old backend's picker or an unanswered
+    // permission prompt still open. Drop callbacks without running them.
+    resetBackend: () => batch(() => {
+      liveAsks.clear(); answered.clear(); responding.clear()
+      setInteractions([])
+      for (const key of [
+        "picker", "activeView", "extensionOverlay", "modeConfirm", "promptMemberPage", "promptSelection", "questionAnswers",
+        "pendingMode", "pendingModel", "pendingAgent", "pendingShell", "shellCommands", "commandDisplay", "apiOutput",
+        "remoteVisitor", "projects", "activeProjectId", "projectsError", "sessions", "mcpServers", "bundles", "savedRules",
+        "agentModelRows", "agents", "models", "providers", "backendCommands", "permissionModes", "contextFiles",
+        "skills", "skillDiagnostics", "commandDiagnostics", "vcs", "gitBranch", "serverGeneration", "serverInstanceId",
+        "pendingServerUpdate", "updateProgress", "updateProgressSeq",
+      ] as const) set(key, initial[key])
+    }),
     state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
     applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.location?.generation) set("serverGeneration", b.location.generation); if (b.location?.instanceId) set("serverInstanceId", b.location.instanceId); set("serverDraining", b.location?.draining === true); if (b.location?.tuiBuildId && !state.tuiBuildId) set("tuiBuildId", b.location.tuiBuildId); if (b.location?.tuiWebBuildId && !state.tuiWebBuildId) set("tuiWebBuildId", b.location.tuiWebBuildId); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),

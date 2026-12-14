@@ -22,6 +22,29 @@ afterEach(() => {
 const tempDir = () => { const d = mkdtempSync(join(tmpdir(), "hya-tui-transport-")); dirs.push(d); return d }
 
 describe("HyaClient, SSE, and API parsing", () => {
+  test("a previous backend cannot repopulate the new grant's catalog or ETags", async () => {
+    const seen: (string | null)[] = []
+    const url = "http://127.0.0.1:4096"
+    const client = new HyaClient(url, "", async (_input, init) => {
+      const headers = new Headers(init?.headers)
+      seen.push(headers.get("if-none-match"))
+      const id = headers.get("x-hya-bridge-token")
+      return Response.json({ sessions: [{ id }] }, { headers: { etag: "v1" } })
+    }, "owner")
+    const stale = client.listSessions()
+    client.setBaseUrl(url, "visitor")
+    await expect(stale).rejects.toThrow("Backend changed")
+    expect((await client.listSessions()).map(s => s.id)).toEqual(["visitor"])
+    expect(seen).toEqual([null, null])
+
+    const local = new GrpcHyaClient("127.0.0.1:50051", "", {
+      async unary() { return { sessions: [{ id: "local" }] } }, async stream() {}, close() {},
+    })
+    const previous = local.listSessions()
+    local.setBaseUrl(url, "visitor")
+    await expect(previous).rejects.toThrow("Backend changed")
+  })
+
   test("HyaClient serializes requests, headers, auth token, and parses HttpError details", async () => {
     const seen: { url: string; method: string; headers: Headers }[] = []
     const client = new HyaClient("http://127.0.0.1:4096/", "/work", async (input, init) => {
@@ -178,6 +201,18 @@ describe("Relay bridge helpers", () => {
     expect(historyEntry(`/connect-remote ${link} --transport ws`)).toBe("/connect-remote --transport ws")
   })
 
+  test("paired links are secrets, including malformed and embedded invitations", () => {
+    const offer = "hya-pair://v2/#Secret_Qf-42"
+    expect(looksLikeRelayLink(offer)).toBe(true)
+    expect(looksLikeRelayLink(offer + "?")).toBe(false)
+    expect(containsRelayLink(`retry (${offer}?)`)).toBe(true)
+    expect(redactRelayLinks(`url ${offer}`)).toBe("url hya-pair://v2/#…")
+    expect(historyEntry(`/connect-remote ${offer} --name desk`)).toBe("/connect-remote --name desk")
+    expect(parseConnectRemote(["--name", "desk"])).toEqual({ flags: { name: "desk" } })
+    expect(() => parseConnectRemote(["--name", offer])).toThrow()
+    expect(() => parseConnectRemote(["--relay-ca", offer])).toThrow()
+  })
+
   test("parseConnectRemote parses optional link and transport/CA flags", () => {
     expect(parseConnectRemote(["hya://r/1#k", "--transport", "ws", "--relay-ca", "/ca.pem"])).toEqual({
       link: "hya://r/1#k",
@@ -203,6 +238,49 @@ describe("Relay bridge helpers", () => {
     expect(takeServerToken(env)).toBe("sec")
     expect(env.HYA_SERVER_TOKEN).toBeUndefined()
     expect(env.HYA_RELAY_LINK).toBeUndefined()
+  })
+
+  test("paired bridges read the URL only through stdin and reconnect by saved target", async () => {
+    const offer = "hya-pair://v2/#Secret_Qf-42"
+    const args: string[][] = [], writes: string[] = []
+    const spawn = (argv: string[]): BridgeProcess => {
+      args.push(argv)
+      let exit!: (code: number) => void
+      const exited = new Promise<number>((resolve) => { exit = resolve })
+      return {
+        write: (s) => writes.push(s), end: () => exit(0), kill: () => exit(1), exited,
+        stdout: new Response('{"url":"http://127.0.0.1:8000","token":"private"}\n').body!,
+        stderr: new Response("").body!,
+      }
+    }
+    const open = (link: string, flags = {}) => startBridge({ bin: "hya", link, flags, spawn })
+    const first = await open(offer, { name: "desk" })
+    expect(first.savedTarget).toBe("desk")
+    await first.stop()
+    const again = await open("@desk")
+    expect(again.savedTarget).toBe("desk")
+    await again.stop()
+    await expect(open(offer, { transport: "ws" })).rejects.toThrow("Paired connections")
+    await expect(open("@" + offer)).rejects.toThrow("Invalid workstation name")
+    await expect(open("@desk", { name: "other" })).rejects.toThrow("--name")
+    expect(args).toEqual([
+      ["hya", "remote", "join", "-", "--json", "--bridge", "--label", "Hya TUI", "--name=desk"],
+      ["hya", "remote", "bridge", "--json", "--exit-with-stdin", "--", "desk"],
+    ])
+    expect(writes).toEqual([offer + "\n"])
+  })
+
+  test("cancelling a pending confirmation closes the private pipe", async () => {
+    const controller = new AbortController()
+    let exit!: (code: number) => void, closed = false
+    const exited = new Promise<number>((resolve) => { exit = resolve })
+    const pending = startBridge({ bin: "hya", link: "hya-pair://v2/#pending", signal: controller.signal, spawn: () => ({
+      write: () => {}, end: () => { closed = true; exit(0) }, kill: () => exit(1), exited,
+      stdout: new ReadableStream(), stderr: new Response("").body!,
+    }) })
+    controller.abort()
+    await expect(pending).rejects.toThrow("Connection cancelled")
+    expect(closed).toBe(true)
   })
 
   test("startBridge delivers link on stdin, resolves ready payload, and stops cleanly", async () => {
@@ -598,6 +676,54 @@ describe("Lifecycle controllers and single-RPC startup", () => {
       if (prevGap === undefined) delete process.env.HYA_TUI_RECONNECT_GAP_MS; else process.env.HYA_TUI_RECONNECT_GAP_MS = prevGap
       if (prevPoll === undefined) delete process.env.HYA_TUI_RECONNECT_POLL_MS; else process.env.HYA_TUI_RECONNECT_POLL_MS = prevPoll
     }
+  })
+
+  for (const visitor of [true, false]) test(`paired ${visitor ? "visitor" : "owner"} uses the permitted session stream`, async () => {
+    const session = { id: "s1", agent: "build", workdir: "/work", title: "Shared" }
+    const streams: URL[] = []
+    const blocked: string[] = []
+    const fork = { ...session, id: "s2", title: "Private fork" }
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url)
+        if (u.pathname === "/v2/tui-hydrate") return Response.json({
+          location: { version: tuiVersion }, remoteVisitor: visitor,
+          sessions: [session], initialSession: session, initialSessionResumed: true,
+        })
+        if (u.pathname === "/v2/sessions/s1/fork") return Response.json({ session: fork })
+        if (u.pathname === "/v2/sessions") return Response.json({ sessions: [session, fork] })
+        if (u.pathname === "/v2/sessions/s2") return Response.json(fork)
+        if (visitor && ["/v2/providers", "/v2/commands", "/v2/skills", "/v2/projects/trust"].includes(u.pathname)) {
+          blocked.push(u.pathname)
+          return new Response("", { status: 403 })
+        }
+        if (u.pathname.endsWith("/events/stream")) {
+          if (u.pathname === "/v2/sessions/s1/events/stream") streams.push(u)
+          return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(": ok\n\n")) } }), { headers: { "Content-Type": "text/event-stream" } })
+        }
+        return Response.json({})
+      },
+    })
+    servers.push(server)
+    const store = createAppStore()
+    const client = new HyaClient(server.url.toString(), "")
+    const ctrl = createController({ client, store, directory: "", remote: true, startup: { continue: false }, preferencesPath: join(tempDir(), "tui.json") })
+    try {
+      await ctrl.start()
+      for (let i = 0; i < 100 && !streams.length; i++) await Bun.sleep(10)
+      ctrl.refreshSessionCatalog()
+      expect(store.state.remoteVisitor).toBe(visitor)
+      expect(store.state.selected?.id).toBe(session.id)
+      expect(streams[0]?.searchParams.get("includeDescendants")).toBe(visitor ? null : "true")
+      if (visitor) {
+        await ctrl.submit("/fork")
+        ctrl.pickerKey({ name: "return", ctrl: false, meta: false, shift: false, sequence: "\r" })
+        for (let i = 0; i < 100 && store.state.selected?.id !== fork.id; i++) await Bun.sleep(10)
+        expect(blocked).toEqual([])
+        expect(store.state.selected?.id).toBe(fork.id)
+      }
+    } finally { ctrl.dispose() }
   })
 
   test("startup hydrates via single POST /v2/tui-hydrate and paginates older messages on demand", async () => {

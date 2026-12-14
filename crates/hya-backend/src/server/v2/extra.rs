@@ -103,80 +103,7 @@ pub(super) async fn respond_interaction(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::RespondInteractionRequest>,
 ) -> V2Res<pb::RespondInteractionResponse> {
-    use pb::respond_interaction_request::Response as R;
-    // Fast-path check for draining predecessor interactions only when local lookup misses.
-    let local_res = st
-        .interactive(async {
-            let nf = || V2Error::not_found(format!("interaction not found: {id}"));
-            let (applied, notify) = match req.response.clone() {
-                Some(R::Permission(p)) => {
-                    let s = st
-                        .permission_requests
-                        .session_for(&id)
-                        .await
-                        .ok_or_else(nf)?;
-                    let r = match (p.allowed, p.persist) {
-                        (true, true) => PermissionReply::Always,
-                        (true, false) => PermissionReply::Once,
-                        (false, true) => PermissionReply::RejectGroup,
-                        (false, false) => PermissionReply::Reject,
-                    };
-                    (
-                        st.permission_requests
-                            .reply(s, &id, r, None, st.permissions_control.as_deref())
-                            .await?,
-                        p.allowed && p.persist,
-                    )
-                }
-                Some(R::PermissionGroup(g)) => {
-                    let persists = g.scope == pb::ApprovalScope::Always as i32;
-                    (
-                        st.permission_requests
-                            .reply_group(&st.engine, &id, g, st.permissions_control.as_deref())
-                            .await?,
-                        persists,
-                    )
-                }
-                Some(R::Question(q)) => {
-                    let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
-                    let ok = if q.rejected {
-                        if !q.answer.is_empty() {
-                            return Err(V2Error::invalid_argument(
-                                "cannot combine `rejected` with `answer`",
-                            ));
-                        }
-                        if q.unsupported_reason.is_empty() {
-                            st.question_requests.reject(s, &id).await?
-                        } else {
-                            st.question_requests
-                                .fail_unsupported(s, &id, q.unsupported_reason)
-                                .await?
-                        }
-                    } else {
-                        if !q.unsupported_reason.is_empty() {
-                            return Err(V2Error::invalid_argument(
-                                "`unsupportedReason` requires `rejected`",
-                            ));
-                        }
-                        st.question_requests
-                            .reply(s, &id, vec![vec![q.answer]])
-                            .await?
-                    };
-                    (ok, false)
-                }
-                Some(R::QuestionBatch(batch)) => {
-                    let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
-                    let answers = batch.answers.into_iter().map(|a| a.labels).collect();
-                    (st.question_requests.reply(s, &id, answers).await?, false)
-                }
-                None => return Err(V2Error::invalid_argument("missing interaction response")),
-            };
-            if applied && notify && st.permissions_control.is_some() {
-                st.notify_catalog_updated();
-            }
-            Ok(Json(pb::RespondInteractionResponse { applied }))
-        })
-        .await;
+    let local_res = respond_local_interaction(&st, id.clone(), &req).await;
     if local_res.is_ok() {
         return local_res;
     }
@@ -199,6 +126,87 @@ pub(super) async fn respond_interaction(
         }
     }
     local_res
+}
+
+// Visitor answers must stay on the server that checked the session.
+// Never forward a disappearing question to a draining predecessor.
+pub(super) async fn respond_local_interaction(
+    st: &ServerState,
+    id: String,
+    req: &pb::RespondInteractionRequest,
+) -> V2Res<pb::RespondInteractionResponse> {
+    use pb::respond_interaction_request::Response as R;
+    st.interactive(async {
+        let nf = || V2Error::not_found(format!("interaction not found: {id}"));
+        let (applied, notify) = match req.response.clone() {
+            Some(R::Permission(p)) => {
+                let s = st
+                    .permission_requests
+                    .session_for(&id)
+                    .await
+                    .ok_or_else(nf)?;
+                let r = match (p.allowed, p.persist) {
+                    (true, true) => PermissionReply::Always,
+                    (true, false) => PermissionReply::Once,
+                    (false, true) => PermissionReply::RejectGroup,
+                    (false, false) => PermissionReply::Reject,
+                };
+                (
+                    st.permission_requests
+                        .reply(s, &id, r, None, st.permissions_control.as_deref())
+                        .await?,
+                    p.allowed && p.persist,
+                )
+            }
+            Some(R::PermissionGroup(g)) => {
+                let persists = g.scope == pb::ApprovalScope::Always as i32;
+                (
+                    st.permission_requests
+                        .reply_group(&st.engine, &id, g, st.permissions_control.as_deref())
+                        .await?,
+                    persists,
+                )
+            }
+            Some(R::Question(q)) => {
+                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let ok = if q.rejected {
+                    if !q.answer.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "cannot combine `rejected` with `answer`",
+                        ));
+                    }
+                    if q.unsupported_reason.is_empty() {
+                        st.question_requests.reject(s, &id).await?
+                    } else {
+                        st.question_requests
+                            .fail_unsupported(s, &id, q.unsupported_reason)
+                            .await?
+                    }
+                } else {
+                    if !q.unsupported_reason.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "`unsupportedReason` requires `rejected`",
+                        ));
+                    }
+                    st.question_requests
+                        .reply(s, &id, vec![vec![q.answer]])
+                        .await?
+                };
+                (ok, false)
+            }
+            Some(R::QuestionBatch(batch)) => {
+                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let answers = batch.answers.into_iter().map(|a| a.labels).collect();
+                (st.question_requests.reply(s, &id, answers).await?, false)
+            }
+            None => return Err(V2Error::invalid_argument("missing interaction response")),
+        };
+        if applied && notify && st.permissions_control.is_some() {
+            st.notify_catalog_updated();
+        }
+        Ok(Json(pb::RespondInteractionResponse { applied }))
+    })
+    .await
 }
 
 impl From<PermissionRequestView> for pb::Interaction {
@@ -1103,7 +1111,15 @@ struct PtyRuntime {
     exited: VecDeque<String>,
     tickets: BTreeMap<String, (String, Instant)>,
 }
+struct VisitorPty {
+    grant: String,
+    revision: u64,
+    session: String,
+    revoked: tokio_util::sync::CancellationToken,
+    sandbox: super::remote::visitor::sandbox::Sandbox,
+}
 struct PtySession {
+    owner: Option<(String, u64, String)>,
     id: String,
     command: String,
     cwd: String,
@@ -1146,6 +1162,31 @@ impl PtySession {
     }
 }
 impl PtyState {
+    pub(super) async fn visitor_session(
+        &self,
+        id: &str,
+        p: &super::remote::Principal,
+        ticket: Option<&str>,
+    ) -> Option<String> {
+        if !p.valid() || !p.grant.allow_shell {
+            return None;
+        }
+        let mut rt = self.0.write().await;
+        let (grant, revision, session) = rt.sessions.get(id)?.owner.as_ref()?;
+        if *grant != p.grant.id || *revision != p.grant.revision {
+            return None;
+        }
+        let out = session.clone();
+        if let Some(token) = ticket
+            && !rt
+                .tickets
+                .remove(token)
+                .is_some_and(|(tid, exp)| tid == id && exp > Instant::now())
+        {
+            return None;
+        }
+        Some(out)
+    }
     pub(super) async fn attach(
         &self,
         id: &str,
@@ -1254,7 +1295,44 @@ pub(super) async fn create_pty(
         req.shell
     };
     std::fs::create_dir_all(&cwd).map_err(|e| V2Error::internal(e.to_string()))?;
-    let mut child = PtyChild(
+    start_pty(st, command, cwd, None).await
+}
+pub(super) async fn visitor_pty(
+    st: ServerState,
+    session: String,
+    cwd: std::path::PathBuf,
+    p: &super::remote::Principal,
+) -> V2Res<pb::PtySession> {
+    let sandbox = super::remote::visitor::sandbox::Sandbox::prepare(cwd.clone())
+        .await
+        .map_err(|_| V2Error::failed_precondition("visitor sandbox unavailable"))?;
+    if !p.valid() || !p.grant.allow_shell {
+        return Err(V2Error::new(Code::PermissionDenied, "remote access denied"));
+    }
+    let owner = VisitorPty {
+        grant: p.grant.id.clone(),
+        revision: p.grant.revision,
+        session,
+        revoked: p.cancel.clone(),
+        sandbox,
+    };
+    start_pty(
+        st,
+        "/bin/bash".into(),
+        cwd.to_string_lossy().into_owned(),
+        Some(owner),
+    )
+    .await
+}
+async fn start_pty(
+    st: ServerState,
+    command: String,
+    cwd: String,
+    mut visitor: Option<VisitorPty>,
+) -> V2Res<pb::PtySession> {
+    let result = if let Some(v) = visitor.as_mut() {
+        v.sandbox.command.spawn()
+    } else {
         Command::new(&command)
             .current_dir(&cwd)
             .env("TERM", "xterm-256color")
@@ -1265,8 +1343,8 @@ pub(super) async fn create_pty(
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| V2Error::internal(e.to_string()))?,
-    );
+    };
+    let mut child = PtyChild(result.map_err(|e| V2Error::internal(e.to_string()))?);
     let (Some(stdin), Some(stdout), Some(stderr)) = (
         child.0.stdin.take(),
         child.0.stdout.take(),
@@ -1279,6 +1357,9 @@ pub(super) async fn create_pty(
     rt.next += 1;
     let id = format!("pty_{:x}", rt.next);
     let sess = PtySession {
+        owner: visitor
+            .as_ref()
+            .map(|v| (v.grant.clone(), v.revision, v.session.clone())),
         id: id.clone(),
         command,
         cwd,
@@ -1299,12 +1380,19 @@ pub(super) async fn create_pty(
     spawn_pty_reader(rt.clone(), id.clone(), stderr);
     let closed = st.streams.closed();
     tokio::spawn(async move {
+        // Keep the private working copy alive until the whole process group exits.
+        let revoked = async {
+            match visitor.as_ref() {
+                Some(v) => v.revoked.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         let wait = async {
             tokio::select! {
                 biased;
                 result = deleted => {
                     // Explicit DELETE is graceful. Dropping the runtime must stop the group.
-                    child.signal_group(if result.is_ok() { libc::SIGTERM } else { libc::SIGKILL });
+                    child.signal_group(if result.is_ok() && visitor.is_none() { libc::SIGTERM } else { libc::SIGKILL });
                 },
                 _ = child.0.wait() => return,
             }
@@ -1316,8 +1404,13 @@ pub(super) async fn create_pty(
                 child.signal_group(libc::SIGKILL);
                 let _ = child.0.wait().await;
             }
+            () = revoked => {
+                child.signal_group(libc::SIGKILL);
+                let _ = child.0.wait().await;
+            }
             () = wait => {}
         }
+        drop(visitor);
         if let Some(dc) = drain_state.drain_client() {
             dc.unpin_pty(id.clone()).await;
         }

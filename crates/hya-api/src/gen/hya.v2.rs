@@ -10223,6 +10223,14 @@ pub struct HydrateTuiResponse {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub catalog_generation: u64,
+    /// A paired visitor must subscribe without descendants, and receives no
+    /// executable workstation extensions. Authorization is enforced on each RPC.
+    #[prost(bool, tag = "24")]
+    #[serde(
+        rename = "remoteVisitor",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub remote_visitor: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -10845,6 +10853,10 @@ pub struct CreatePtyRequest {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// Visitor PTYs require an authorized session. Its workspace is selected by the host.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -11691,6 +11703,773 @@ pub mod relay_control_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.RelayControl", "RotateRelayKey"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RemoteEmpty {}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteId {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteScope {
+    #[prost(oneof = "remote_scope::Resource", tags = "1, 2")]
+    pub resource: ::core::option::Option<remote_scope::Resource>,
+}
+/// Nested message and enum types in `RemoteScope`.
+pub mod remote_scope {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Resource {
+        #[prost(string, tag = "1")]
+        SessionId(::prost::alloc::string::String),
+        #[prost(string, tag = "2")]
+        ProjectId(::prost::alloc::string::String),
+    }
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteSettings {
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "enabled", skip_serializing_if = "crate::protojson::is_default")]
+    pub enabled: bool,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "relayProvider", skip_serializing_if = "String::is_empty")]
+    pub relay_provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "endpoint", skip_serializing_if = "String::is_empty")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    #[serde(rename = "identityProvider", skip_serializing_if = "String::is_empty")]
+    pub identity_provider: ::prost::alloc::string::String,
+    /// Local-only, write-only registration credential for a Worker.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "registrationKey", skip_serializing_if = "String::is_empty")]
+    pub registration_key: ::prost::alloc::string::String,
+    #[prost(uint64, optional, tag = "6")]
+    #[serde(
+        rename = "expectedRevision",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str"
+    )]
+    pub expected_revision: ::core::option::Option<u64>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteStatus {
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "enabled", skip_serializing_if = "crate::protojson::is_default")]
+    pub enabled: bool,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "relayProvider", skip_serializing_if = "String::is_empty")]
+    pub relay_provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "endpoint", skip_serializing_if = "String::is_empty")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    #[serde(rename = "identityProvider", skip_serializing_if = "String::is_empty")]
+    pub identity_provider: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "5")]
+    #[serde(
+        rename = "revision",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub revision: u64,
+    #[prost(uint32, tag = "6")]
+    #[serde(rename = "devices", skip_serializing_if = "crate::protojson::is_default")]
+    pub devices: u32,
+    #[prost(uint32, tag = "7")]
+    #[serde(
+        rename = "connectedRooms",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub connected_rooms: u32,
+    #[prost(string, tag = "8")]
+    #[serde(rename = "securityProfile", skip_serializing_if = "String::is_empty")]
+    pub security_profile: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    #[serde(rename = "hostId", skip_serializing_if = "String::is_empty")]
+    pub host_id: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteUnlock {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "challenge", skip_serializing_if = "String::is_empty")]
+    pub challenge: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "token", skip_serializing_if = "String::is_empty")]
+    pub token: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "expiresAt",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub expires_at: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreatePairingRequest {
+    #[prost(enumeration = "RemoteRole", tag = "1")]
+    #[serde(
+        rename = "role",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::RemoteRole>::ser"
+    )]
+    pub role: i32,
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "scope", skip_serializing_if = "Option::is_none")]
+    pub scope: ::core::option::Option<RemoteScope>,
+    #[prost(bool, optional, tag = "3")]
+    #[serde(rename = "allowShell", skip_serializing_if = "Option::is_none")]
+    pub allow_shell: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "4")]
+    #[serde(rename = "allowBash", skip_serializing_if = "Option::is_none")]
+    pub allow_bash: ::core::option::Option<bool>,
+    #[prost(uint32, tag = "5")]
+    #[serde(
+        rename = "inviteTtlSeconds",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub invite_ttl_seconds: u32,
+    #[prost(uint32, tag = "6")]
+    #[serde(
+        rename = "grantTtlSeconds",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub grant_ttl_seconds: u32,
+    #[prost(bool, tag = "7")]
+    #[serde(
+        rename = "requireConfirmation",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub require_confirmation: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemotePairing {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "offer", skip_serializing_if = "String::is_empty")]
+    pub offer: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "expiresAt",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub expires_at: u64,
+    #[prost(string, tag = "4")]
+    #[serde(rename = "state", skip_serializing_if = "String::is_empty")]
+    pub state: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    #[serde(rename = "requestId", skip_serializing_if = "String::is_empty")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    #[serde(rename = "deviceLabel", skip_serializing_if = "String::is_empty")]
+    pub device_label: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    #[serde(rename = "confirmationCode", skip_serializing_if = "String::is_empty")]
+    pub confirmation_code: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApprovePairingRequest {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "requestId", skip_serializing_if = "String::is_empty")]
+    pub request_id: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteGrant {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "deviceId", skip_serializing_if = "String::is_empty")]
+    pub device_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "deviceLabel", skip_serializing_if = "String::is_empty")]
+    pub device_label: ::prost::alloc::string::String,
+    #[prost(enumeration = "RemoteRole", tag = "4")]
+    #[serde(
+        rename = "role",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::RemoteRole>::ser"
+    )]
+    pub role: i32,
+    #[prost(message, optional, tag = "5")]
+    #[serde(rename = "scope", skip_serializing_if = "Option::is_none")]
+    pub scope: ::core::option::Option<RemoteScope>,
+    #[prost(bool, tag = "6")]
+    #[serde(rename = "allowShell", skip_serializing_if = "crate::protojson::is_default")]
+    pub allow_shell: bool,
+    #[prost(bool, tag = "7")]
+    #[serde(rename = "allowBash", skip_serializing_if = "crate::protojson::is_default")]
+    pub allow_bash: bool,
+    #[prost(uint64, tag = "8")]
+    #[serde(
+        rename = "expiresAt",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub expires_at: u64,
+    #[prost(uint64, tag = "9")]
+    #[serde(
+        rename = "revision",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub revision: u64,
+    #[prost(uint64, tag = "10")]
+    #[serde(
+        rename = "createdAt",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub created_at: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListRemoteDevicesRequest {
+    #[prost(message, optional, tag = "1")]
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: ::core::option::Option<PageRequest>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoteDevices {
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "grants", skip_serializing_if = "Vec::is_empty")]
+    pub grants: ::prost::alloc::vec::Vec<RemoteGrant>,
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: ::core::option::Option<PageInfo>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateGrantRequest {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "expectedRevision",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub expected_revision: u64,
+    #[prost(bool, optional, tag = "3")]
+    #[serde(rename = "allowShell", skip_serializing_if = "Option::is_none")]
+    pub allow_shell: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "4")]
+    #[serde(rename = "allowBash", skip_serializing_if = "Option::is_none")]
+    pub allow_bash: ::core::option::Option<bool>,
+    #[prost(uint32, optional, tag = "5")]
+    #[serde(rename = "grantTtlSeconds", skip_serializing_if = "Option::is_none")]
+    pub grant_ttl_seconds: ::core::option::Option<u32>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RemoteRole {
+    Unspecified = 0,
+    Owner = 1,
+    Visitor = 2,
+}
+impl RemoteRole {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "REMOTE_ROLE_UNSPECIFIED",
+            Self::Owner => "REMOTE_ROLE_OWNER",
+            Self::Visitor => "REMOTE_ROLE_VISITOR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "REMOTE_ROLE_UNSPECIFIED" => Some(Self::Unspecified),
+            "REMOTE_ROLE_OWNER" => Some(Self::Owner),
+            "REMOTE_ROLE_VISITOR" => Some(Self::Visitor),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+#[cfg(feature = "client")]
+pub mod remote_access_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Management on a local non-browser connection or an authenticated paired channel.
+    /// Secret responses must never be logged. Mutations require an unlocked owner.
+    #[derive(Debug, Clone)]
+    pub struct RemoteAccessClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl RemoteAccessClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> RemoteAccessClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> RemoteAccessClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            RemoteAccessClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// The caller's effective grant, never the room credentials.
+        /// hya.http: GET /v2/remote/me
+        pub async fn get_remote_principal(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteEmpty>,
+        ) -> std::result::Result<tonic::Response<super::RemoteGrant>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/GetRemotePrincipal",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "GetRemotePrincipal"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Inspect provider configuration without secrets.
+        /// hya.http: GET /v2/remote/status
+        pub async fn get_remote_status(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteEmpty>,
+        ) -> std::result::Result<tonic::Response<super::RemoteStatus>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/GetRemoteStatus",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "GetRemoteStatus"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Register a temporary room and test the end-to-end transport.
+        /// hya.http: POST /v2/remote/diagnose
+        pub async fn diagnose_remote(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteEmpty>,
+        ) -> std::result::Result<tonic::Response<super::RemoteStatus>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/DiagnoseRemote",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "DiagnoseRemote"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Enable or suspend registrations for this profile.
+        /// hya.http: PUT /v2/remote/settings
+        pub async fn set_remote_settings(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteSettings>,
+        ) -> std::result::Result<tonic::Response<super::RemoteStatus>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/SetRemoteSettings",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "SetRemoteSettings"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Start a short-lived owner confirmation on this device.
+        /// hya.http: POST /v2/remote/unlock/challenge
+        pub async fn begin_unlock(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteEmpty>,
+        ) -> std::result::Result<tonic::Response<super::RemoteUnlock>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/BeginUnlock",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "BeginUnlock"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Explicitly confirm the challenge over the same device session.
+        /// hya.http: POST /v2/remote/unlock
+        pub async fn complete_unlock(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteUnlock>,
+        ) -> std::result::Result<tonic::Response<super::RemoteUnlock>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/CompleteUnlock",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "CompleteUnlock"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Invalidate the active unlock immediately.
+        /// hya.http: POST /v2/remote/lock
+        pub async fn lock_remote(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteEmpty>,
+        ) -> std::result::Result<tonic::Response<super::RemoteEmpty>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/LockRemote",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "LockRemote"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Mint a single-use offer. Only this response includes the URL.
+        /// hya.http: POST /v2/remote/pairings
+        pub async fn create_pairing(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CreatePairingRequest>,
+        ) -> std::result::Result<tonic::Response<super::RemotePairing>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/CreatePairing",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "CreatePairing"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Check an offer's state before confirming a device.
+        /// hya.http: GET /v2/remote/pairings/{id}
+        pub async fn get_pairing(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteId>,
+        ) -> std::result::Result<tonic::Response<super::RemotePairing>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/GetPairing",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "GetPairing"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Confirm the exact device request displayed on both endpoints.
+        /// hya.http: POST /v2/remote/pairings/{id}/approve
+        pub async fn approve_pairing(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ApprovePairingRequest>,
+        ) -> std::result::Result<tonic::Response<super::RemotePairing>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/ApprovePairing",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "ApprovePairing"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Invalidate a pending offer.
+        /// hya.http: DELETE /v2/remote/pairings/{id}
+        pub async fn cancel_pairing(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteId>,
+        ) -> std::result::Result<tonic::Response<super::RemoteEmpty>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/CancelPairing",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "CancelPairing"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// List device grants on this profile.
+        /// hya.http: GET /v2/remote/devices
+        pub async fn list_remote_devices(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListRemoteDevicesRequest>,
+        ) -> std::result::Result<tonic::Response<super::RemoteDevices>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/ListRemoteDevices",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "ListRemoteDevices"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Adjust execution limits and invalidate existing streams.
+        /// hya.http: PATCH /v2/remote/grants/{id}
+        pub async fn update_grant(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateGrantRequest>,
+        ) -> std::result::Result<tonic::Response<super::RemoteGrant>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/UpdateGrant",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "UpdateGrant"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Revoke a single grant.
+        /// hya.http: DELETE /v2/remote/grants/{id}
+        pub async fn revoke_grant(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteId>,
+        ) -> std::result::Result<tonic::Response<super::RemoteEmpty>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/RevokeGrant",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "RevokeGrant"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Revoke every grant for the device.
+        /// hya.http: DELETE /v2/remote/devices/{id}
+        pub async fn revoke_device(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteId>,
+        ) -> std::result::Result<tonic::Response<super::RemoteEmpty>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/RevokeDevice",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "RevokeDevice"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Invalidate all issued access and pending offers.
+        /// hya.http: POST /v2/remote/revoke-all
+        pub async fn revoke_all(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoteEmpty>,
+        ) -> std::result::Result<tonic::Response<super::RemoteEmpty>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RemoteAccess/RevokeAll",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RemoteAccess", "RevokeAll"));
             self.inner.unary(req, path, codec).await
         }
     }

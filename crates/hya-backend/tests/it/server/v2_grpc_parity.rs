@@ -744,6 +744,35 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         json!({"session": sess, "page": p})
     );
 
+    // Device management needs the loopback peer metadata that a listener
+    // normally inserts. Use the same peer on the in-process HTTP request.
+    let local = app
+        .clone()
+        .layer(axum::Extension(axum::extract::ConnectInfo(
+            "127.0.0.1:7000".parse::<std::net::SocketAddr>().unwrap(),
+        )));
+    let devices = grpc_json(
+        pb::remote_access_client::RemoteAccessClient::new(ch.clone())
+            .list_remote_devices(pb::ListRemoteDevicesRequest {
+                page: Some(pb::PageRequest {
+                    limit: 1,
+                    cursor: String::new(),
+                }),
+            })
+            .await,
+    );
+    let (status, http) = crate::server::harness::send_raw(
+        &local,
+        axum::http::Method::GET,
+        "/v2/remote/devices?page.limit=1",
+        &[("host", "127.0.0.1:7000")],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{http}");
+    assert_eq!(devices, http);
+    covered.insert("RemoteAccess.ListRemoteDevices");
+
     // This fixture has no parked calls. The grouped-wire fixture checks
     // successive pages against a live group on both transports.
     let missing = hya_native_v3_wire::domain::PermissionRequestId::new().to_string();

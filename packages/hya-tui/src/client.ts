@@ -67,7 +67,7 @@ export type ReloadServerResponse = { generation?: string; instanceId?: string; v
 export type ReloadSessionResponse = { session?: SessionInfo; previousGeneration?: string; newGeneration?: string; handoffRequired?: boolean; targetUrl?: string }
 export type Bootstrap = { location?: LocationInfo; agents?: AgentSummary[]; models?: ModelSummary[]; providers?: ProviderSummary[]; interactions?: Interaction[]; skills?: SkillSummary[]; commands?: CommandSummary[]; contextFiles?: { path: string; scope?: string; bytes?: string | number }[] }
 export type HydrateTuiRequest = { directory?: string; remote?: boolean; session?: string; resumeSession?: string; resumePicker?: boolean; continueSession?: boolean; tailMessages?: number; knownExtensions?: string[]; ensureProject?: boolean; createEphemeralIfNone?: boolean; unarchiveInitial?: boolean }
-export type HydrateTuiResponse = { location?: LocationInfo; trusted?: boolean; activeProject?: ProjectInfo; projectCreated?: boolean; trust?: ProjectTrustInfo[]; bootstrap?: Bootstrap; projects?: ProjectInfo[]; protocols?: ProviderProtocol[]; permissionModes?: PermissionModeInfo[]; commandDiagnostics?: CatalogDiagnostic[]; skillDiagnostics?: CatalogDiagnostic[]; sessions?: SessionInfo[]; initialSession?: SessionInfo; initialSessionCreated?: boolean; initialSessionResumed?: boolean; initialSessionMissing?: string; initialMessages?: MessageInfo[]; hasOlderMessages?: boolean; olderMessagesCursor?: string; initialTodos?: { items?: TodoItem[] }; tuiExtensions?: unknown[]; bundles?: BundleSummary[]; catalogGeneration?: string }
+export type HydrateTuiResponse = { remoteVisitor?: boolean; location?: LocationInfo; trusted?: boolean; activeProject?: ProjectInfo; projectCreated?: boolean; trust?: ProjectTrustInfo[]; bootstrap?: Bootstrap; projects?: ProjectInfo[]; protocols?: ProviderProtocol[]; permissionModes?: PermissionModeInfo[]; commandDiagnostics?: CatalogDiagnostic[]; skillDiagnostics?: CatalogDiagnostic[]; sessions?: SessionInfo[]; initialSession?: SessionInfo; initialSessionCreated?: boolean; initialSessionResumed?: boolean; initialSessionMissing?: string; initialMessages?: MessageInfo[]; hasOlderMessages?: boolean; olderMessagesCursor?: string; initialTodos?: { items?: TodoItem[] }; tuiExtensions?: unknown[]; bundles?: BundleSummary[]; catalogGeneration?: string }
 export type StreamEvent = { seq?: string; session?: string; messageStarted?: { message: string; role?: string }; messageFinished?: { message: string; finish?: string; cause?: string }; partStarted?: { message: string; part: string; kind?: string; tool?: string; callId?: string }; partAppended?: { message: string; part: string; textDelta?: string }; partDeleted?: { message: string; part: string }; partReplaced?: { message: string; part: string; text?: string }; partCompleted?: { message: string; part: string }; partsAdded?: { message: string; parts: MessagePart[] }; errorReported?: { message?: string; code?: string; errorMessage?: string }; toolStateChanged?: { message: string; part: string } & Partial<ToolCallPart>; extensionEvent?: { sessionId?: string; bundle?: string; kind?: string; payload?: unknown }; permissionRequested?: { interaction?: Interaction }; questionRequested?: { interaction?: Interaction }; interactionResolved?: { request?: string }; sessionGrantChanged?: { grant?: SessionGrant; change?: string }; sessionUpdated?: { title?: string; model?: string; agent?: string; background?: boolean; permissionMode?: string; archived?: boolean; busy?: boolean }; sessionStarted?: { agent?: string; model?: string; workdir?: string }; sessionDeleted?: Record<string, never>; compactionProgress?: { active?: boolean; manual?: boolean }; compactionApplied?: { untilSeq?: string; strategy?: string; message?: string; foldedCount?: number | string; manual?: boolean }; tokensRecorded?: { message?: string; model?: string; usage?: TokenUsage; cost?: number }; sessionCostChanged?: Record<string, never>; todoUpdated?: { items?: TodoItem[] }; jobUpdated?: { job?: BackgroundJob }; sessionReverted?: { messageId?: string; undone?: boolean; files?: RevertedFile[] }; catalogUpdated?: { projectId?: string; generation?: string; bundlesChanged?: boolean }; projectsUpdated?: Record<string, never>; serverStopping?: { reason?: string }; serverGenerationAvailable?: ServerGenerationAvailable; sessionGenerationChanged?: SessionGenerationChanged; updateProgress?: UpdateProgress }
 export type StreamFrame = { event?: StreamEvent; resync?: { lastSeq?: string } }
 export type ReadFileResult = { data: string; size: number; text: boolean; mime?: string }
@@ -103,12 +103,18 @@ const maxEtagEntries = 64
 export class HyaClient {
   private base: string; private scope: string; private bridgeToken: string | undefined; private workspaceFilesMissing = false
   private drainBase: string | undefined; private drainSessionPrefix: string | undefined
+  // A different grant can reuse the same loopback address. Retire old reads
+  // before they can populate the new catalog or its conditional request cache.
+  protected backendRevision = 0
+  protected checkBackend(revision: number) {
+    if (revision !== this.backendRevision) throw new DOMException("Backend changed", "AbortError")
+  }
   private readonly etags = new Map<string, { etag: string; value: unknown }>()
   constructor(baseUrl: string, directory: string, private readonly fetcher: FetchLike = fetch, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.scope = directory; this.bridgeToken = token || undefined }
   get directory() { return this.scope }; setDirectory(d: string) { this.scope = d }
   get baseUrl() { return this.base }; get token() { return this.bridgeToken }
   get drainUrl() { return this.drainBase }
-  setBaseUrl(baseUrl: string, token?: string, _opts?: { forceReconnect?: boolean }) { this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.drainBase = undefined; this.drainSessionPrefix = undefined; this.workspaceFilesMissing = false; this.etags.clear() }
+  setBaseUrl(baseUrl: string, token?: string, _opts?: { forceReconnect?: boolean }) { this.backendRevision++; this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.drainBase = undefined; this.drainSessionPrefix = undefined; this.workspaceFilesMissing = false; this.etags.clear() }
   setDrainTarget(sessionId: string | undefined, drainUrl: string | undefined) {
     if (!sessionId || !drainUrl) { this.drainBase = undefined; this.drainSessionPrefix = undefined; return }
     this.drainBase = drainUrl.replace(/\/+$/, "")
@@ -135,12 +141,14 @@ export class HyaClient {
 
   async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, opts?: { drain?: boolean }): Promise<T> {
     if (!path.startsWith("/v2/") || path.startsWith("//")) throw new Error("API path must start with /v2/")
-    const targetBase = this.resolveBase(path, opts?.drain)
+    const revision = this.backendRevision, targetBase = this.resolveBase(path, opts?.drain)
     const isGet = method === "GET", cacheKey = targetBase === this.base ? path : `${targetBase}\0${path}`, cached = isGet ? this.etags.get(cacheKey) : undefined
     const res = await this.fetcher(`${targetBase}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(cached ? { "if-none-match": cached.etag } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
+    this.checkBackend(revision)
     if (isGet && res.status === 304 && cached) { this.etags.delete(cacheKey); this.etags.set(cacheKey, cached); return cached.value as T }
     if (res.headers.get("content-type")?.includes("text/event-stream")) { await res.body?.cancel(); throw new Error("This endpoint streams events; open a session to view its live updates") }
     const text = await res.text(); let payload: unknown = null
+    this.checkBackend(revision)
     if (text) { try { payload = JSON.parse(text) } catch { if (res.ok) throw new Error(`${method} ${path}: invalid JSON response`) } }
     if (!res.ok) { const err = payload && typeof payload === "object" ? (payload as { error?: { code?: string; message?: string } }).error : undefined; throw new HttpError(res.status, method, path, err?.code ? `${err.code}: ${err.message ?? res.statusText}` : `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`) }
     if (isGet) {
@@ -189,7 +197,7 @@ export class HyaClient {
   updateSession = (s: string, patch: { title?: string; agent?: string; permissionMode?: string; model?: string; archived?: boolean; additionalRoots?: { roots: string[] }; instructions?: SessionInstructionsPatch }) => this.patch<SessionInfo>(`/v2/sessions/${enc(s)}`, patch)
   updateSessionModel = (s: string, model: string) => this.updateSession(s, { model }); setArchived = (s: string, archived: boolean) => this.updateSession(s, { archived }); deleteSession = async (s: string) => { await this.del(`/v2/sessions/${enc(s)}`) }
   createTurn = async (s: string, text: string, attachments?: PromptAttachment[]) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { prompt: { text, ...(attachments?.length ? { attachments } : {}) } })).turn
-  createShellTurn = async (s: string, command: string, agent: string, model?: { providerId?: string; modelId?: string }) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { shell: { command, agent, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } })).turn
+  createShellTurn = async (s: string, command: string, agent?: string, model?: { providerId?: string; modelId?: string }) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { shell: { command, agent, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } })).turn
   createCommandTurn = async (s: string, command: string, argumentsText: string) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { command: { command, arguments: argumentsText } })).turn
   cancelTurn = (s: string, t: string) => this.post(`/v2/sessions/${enc(s)}/turns/${enc(t)}/cancel`); revertSession = (s: string, body: { messageId?: string; undo?: boolean }) => this.post<{ session: SessionInfo; files?: RevertedFile[] }>(`/v2/sessions/${enc(s)}/revert`, body)
   forkSession = (s: string, messageId?: string) => this.post<{ session: SessionInfo; promptText?: string }>(`/v2/sessions/${enc(s)}/fork`, messageId ? { messageId } : {}); compactSession = (s: string) => this.post<{ compactedUntilSeq?: string; strategy?: string }>(`/v2/sessions/${enc(s)}/compact`)

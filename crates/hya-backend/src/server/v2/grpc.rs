@@ -109,11 +109,39 @@ impl Binding {
         B::Error: Into<axum::BoxError> + Send,
     {
         let path = req.uri().path();
+        if let Some(p) = req.extensions().get::<super::remote::Principal>()
+            && !p.valid()
+        {
+            return Status::permission_denied("remote scope denied").into_http();
+        }
         let limit = path
             .starts_with("/hya.v2.Turn/")
             .then_some(crate::server::MAX_TURN_GRPC_MESSAGE_BYTES);
         fn mk<C: Codec>(codec: C, lim: Option<usize>) -> Grpc<C> {
             Grpc::new(codec).apply_max_message_size_config(lim, None)
+        }
+        // The visitor unary path intentionally skips the local fast paths:
+        // re-use the typed HTTP scope checks and response projection.
+        if req
+            .extensions()
+            .get::<super::remote::Principal>()
+            .is_some_and(|p| !p.owner())
+            && !matches!(
+                path,
+                "/hya.v2.Events/StreamSessionEvents"
+                    | "/hya.v2.Events/StreamGlobalEvents"
+                    | "/hya.v2.Pty/StreamPty"
+                    | "/hya.v2.Turn/WaitTurn"
+            )
+        {
+            return match ROUTES.iter().find(|r| r.grpc == path) {
+                Some(r) => {
+                    mk(RawCodec, limit)
+                        .unary(rpc(&self, move |b, req| b.unary(r, req)), req)
+                        .await
+                }
+                None => Status::permission_denied("remote access denied").into_http(),
+            };
         }
         macro_rules! dispatch {
             ($($p:literal => $m:ident $h:ident;)*) => { match path {
@@ -237,6 +265,15 @@ impl Binding {
         req: GrpcRequest<pb::WaitTurnRequest>,
     ) -> Result<GrpcResponse<pb::TurnInfo>, Status> {
         self.admit_call(&Call::of(&req))?;
+        if let Some(p) = req
+            .extensions()
+            .get::<super::remote::Principal>()
+            .filter(|p| !p.owner())
+        {
+            super::remote::visitor::authorize_session(&self.state, p, &req.get_ref().session)
+                .await
+                .map_err(|e| e.grpc_status())?;
+        }
         super::core::wait_turn_info(&self.state, req.into_inner())
             .await
             .map(GrpcResponse::new)
@@ -378,7 +415,27 @@ impl Binding {
         self: Arc<Self>,
         req: GrpcRequest<pb::StreamSessionEventsRequest>,
     ) -> Result<GrpcResponse<BoxStream<pb::StreamFrame>>, Status> {
+        let visitor = req
+            .extensions()
+            .get::<super::remote::Principal>()
+            .filter(|p| !p.owner())
+            .cloned();
         let r = req.into_inner();
+        if let Some(p) = visitor {
+            if r.include_descendants {
+                return Err(Status::permission_denied("remote access denied"));
+            }
+            let stream = super::remote::visitor::frames(
+                self.state.clone(),
+                p,
+                Some(r.session),
+                r.since_seq,
+                false,
+            )
+            .await
+            .map_err(|e| e.grpc_status())?;
+            return Ok(GrpcResponse::new(Box::pin(stream.map(Ok))));
+        }
         let session = r
             .session
             .parse::<SessionId>()
@@ -405,7 +462,24 @@ impl Binding {
         self: Arc<Self>,
         req: GrpcRequest<pb::StreamGlobalEventsRequest>,
     ) -> Result<GrpcResponse<BoxStream<pb::StreamFrame>>, Status> {
+        let visitor = req
+            .extensions()
+            .get::<super::remote::Principal>()
+            .filter(|p| !p.owner())
+            .cloned();
         let r = req.into_inner();
+        if let Some(p) = visitor {
+            let stream = super::remote::visitor::frames(
+                self.state.clone(),
+                p,
+                None,
+                r.since_seq,
+                r.interactions_only,
+            )
+            .await
+            .map_err(|e| e.grpc_status())?;
+            return Ok(GrpcResponse::new(Box::pin(stream.map(Ok))));
+        }
         Ok(self.boxed_frames(
             StreamScope::Global {
                 interactions_only: r.interactions_only,
@@ -419,6 +493,11 @@ impl Binding {
         req: GrpcRequest<tonic::Streaming<pb::PtyClientFrame>>,
     ) -> Result<GrpcResponse<BoxStream<pb::PtyServerFrame>>, Status> {
         use {pb::pty_client_frame::Frame as F, pb::pty_server_frame::Frame as Out};
+        let visitor = req
+            .extensions()
+            .get::<super::remote::Principal>()
+            .filter(|p| !p.owner())
+            .cloned();
         let mut client = req.into_inner();
         let first = tokio::select! {
             biased;
@@ -430,7 +509,14 @@ impl Binding {
         let id = match first {
             Some(Ok(pb::PtyClientFrame {
                 frame: Some(F::Attach(a)),
-            })) => a.id,
+            })) => {
+                if let Some(p) = &visitor {
+                    super::remote::visitor::authorize_pty(&self.state, p, &a.id, Some(&a.token))
+                        .await
+                        .map_err(|e| e.grpc_status())?;
+                }
+                a.id
+            }
             Some(Ok(_)) => return Err(Status::invalid_argument("first frame must attach")),
             _ => return Err(Status::cancelled("stream closed before attach")),
         };
@@ -540,6 +626,7 @@ fn status_from_error_body(body: &[u8]) -> Status {
 
 #[derive(Clone, Debug, Default)]
 struct Call {
+    principal: Option<super::remote::Principal>,
     relay: bool,
     peer: Option<SocketAddr>,
     headers: http::HeaderMap,
@@ -564,12 +651,14 @@ impl Call {
             "sec-fetch-mode",
             "sec-fetch-dest",
             super::REMOVED_DIRECTORY_HEADER,
+            "x-hya-remote-unlock",
         ] {
             if let Some(v) = md.get(name) {
                 headers.insert(name, v.clone());
             }
         }
         Self {
+            principal: ext.get::<super::remote::Principal>().cloned(),
             relay: Origin::of(ext) == Origin::Relay,
             peer: ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0),
             headers,
@@ -578,6 +667,9 @@ impl Call {
     fn apply(&self, req: &mut http::Request<Body>) {
         for (k, v) in &self.headers {
             req.headers_mut().insert(k, v.clone());
+        }
+        if let Some(p) = &self.principal {
+            req.extensions_mut().insert(p.clone());
         }
         if self.relay {
             req.extensions_mut().insert(Origin::Relay);

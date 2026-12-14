@@ -275,6 +275,12 @@ pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
     store: SessionStore,
     pure_context: bool,
+    // An explicit, closed execution surface on a per-request engine clone.
+    // Never install these capabilities in the shared runtime registry.
+    visitor: Option<(
+        Arc<CompiledResourceView>,
+        tokio_util::sync::CancellationToken,
+    )>,
     providers: ProviderSnapshots,
     generation_seq: Arc<AtomicU64>,
     generation: Arc<ArcSwap<RuntimeGeneration>>,
@@ -320,6 +326,22 @@ macro_rules! setters {
 }
 
 impl SessionEngine {
+    /// Shares the event store and turn gate but cannot resolve workstation
+    /// tools, delegate to a sidecar, or refresh into a more privileged catalog.
+    pub fn for_visitor(
+        &self,
+        tools: Vec<crate::tool::ResolvedTool>,
+        revoked: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        let mut engine = self.clone();
+        engine.visitor = Some((Arc::new(CompiledResourceView::visitor(tools)), revoked));
+        engine.hooks = Arc::new(HookChain::new(Vec::new()));
+        engine.session_bundle_hooks = Arc::default();
+        engine.sidecar_environment = None;
+        engine.pure_context = true;
+        engine
+    }
+
     /// Combine the supplied session fold with the folds of all of its descendants.
     pub async fn session_total_cost(
         &self,
@@ -409,6 +431,7 @@ impl SessionEngine {
             generation_seq,
             generation,
             pure_context: false,
+            visitor: None,
             global_reasoning: None,
             code_tool: None,
             model_fallbacks: HashMap::new(),

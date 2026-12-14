@@ -68,6 +68,148 @@ hya --db ~/.local/state/hya/staging.db server status
 
 ## 2. Remote workstation access over the encrypted relay
 
+### Paired remote access
+
+Run the relay on an Internet-reachable server. The workstation needs only
+outbound connectivity. It remains responsible for sessions, settings,
+execution and authorization. A relay never stores messages for an offline
+workstation. Both ends must run a build supporting `hya-pair://v2/`.
+
+**On your relay server**, put the proxy behind a TLS reverse proxy that
+forwards gRPC and/or WebSocket upgrades, or give it a certificate and key.
+The loopback address here is for a reverse proxy on the same server.
+
+```sh
+hya relay proxy --bind 127.0.0.1:8766
+```
+
+**On the workstation**, use the public HTTPS address. Plain HTTP is
+accepted only for a loopback test. The enable command starts the local
+daemon if needed.
+
+```sh
+hya remote enable --provider server --url https://relay.example.org
+hya remote diagnose
+hya remote pair --qr --require-confirmation
+```
+
+**For a Cloudflare Worker**, deploy the Worker in `relay/cloudflare` using
+its README, with a dedicated registration secret. In place of the server
+enable command, run the following on the host. The Worker is a WebSocket
+transport. Only the workstation needs the secret.
+
+```sh
+hya remote enable --provider cloudflare --url https://relay.example.org \
+  --key-stdin < /private/path/registration.key
+```
+
+**On the receiving device**, scan the QR code with a compatible Hya
+client, paste the private URL into Desktop's **Remote access** panel, or
+use the hidden CLI prompt. Keep the URL out of chat logs, command arguments
+and screenshots. The fragment contains the one-use credential. There is
+no account or third-party identity service.
+
+```sh
+hya remote join - --name studio --label "Travel laptop"
+hya remote --on studio me
+hya remote attach studio
+```
+
+You can also pair without leaving the local TUI. Type
+`/connect-remote --name studio`, press Enter, and paste the invitation into
+the hidden **Relay link** field. The TUI shows the confirmation code while
+it waits for approval. Cancel a pending connection with `/disconnect-remote`.
+A session invitation opens that conversation directly.
+Use `/disconnect-remote` to switch back to the local daemon, then
+`/connect-remote @studio` to reconnect using the saved device. Omitting
+`--name` generates a unique name, visible in `hya remote list`. The
+`--transport` and `--relay-ca` flags apply only to legacy links.
+
+With `--require-confirmation` the client displays a six-digit code and waits.
+In a second terminal on the host, run `hya remote pairing INVITATION_ID`.
+If the client disconnects before approval, the pending code is discarded.
+The invitation can be retried until its original expiry. Recheck the new
+request ID, both codes and the device label. Only if they match, run
+`hya remote approve INVITATION_ID REQUEST_ID`. Otherwise cancel with
+`hya remote cancel INVITATION_ID`. Without confirmation the first device
+that proves possession can enroll. An invitation expires in two minutes by
+default. Access survives daemon restarts until revoked or expired.
+
+#### Share a session or project
+
+```sh
+hya remote share --session SESSION_ID --expires 4h --require-confirmation
+hya remote share --project PROJECT_ID --allow-bash --expires 1d
+hya remote devices
+hya remote update GRANT_ID --revision 1 --allow-bash false
+hya remote revoke-grant GRANT_ID
+```
+
+An **owner** can use the daemon's normal sessions, tools and configuration.
+Remote controls start locked. An explicit unlock protects against accidental
+changes for one device session. In Desktop it lasts up to five minutes.
+In the CLI, confirm a protected command with
+`hya remote --on studio --unlock pair` to invite another owner. An owner
+can execute code as the workstation user. Only give this role to someone
+who should have that authority. Loopback-only operations such as injecting
+a Worker registration secret still require the workstation.
+
+A **visitor** can read and continue shared conversations, answer questions
+and fork. Session access covers that session and forks created with that
+grant. Project access includes present and future sessions in the project.
+The host filters session listings, hydration, event streams and interactions
+before returning results. Configuration, arbitrary bundle calls and approval
+of host tool permissions are unavailable. Treat existing transcript text,
+tool outputs, attachments and workspace paths as shared information.
+
+- `--allow-shell` opens an isolated interactive terminal. `--allow-bash`
+  separately permits shell turns and model-initiated Bash. Both default off.
+- Command access can expose files in the working directory. Use a dedicated
+  project without secrets. A restricted copy excludes symlinks, hard links,
+  hidden paths, selected credentials and build folders. Limits are 128 MiB
+  and 16,384 entries. It is disposable, has no network, and writes do not
+  propagate to the workstation. The filtered copy cannot identify every
+  possible secret. Project visitors may read eligible project files.
+- Execution requires macOS `sandbox-exec` or Linux Bubblewrap with usable
+  namespaces. A missing or unusable sandbox fails closed. This first
+  version restricts tools to the visitor allowlist, including for prompts
+  that ask a model to run a command. It does not run arbitrary host tools.
+
+#### Reconnect and revoke
+
+`hya remote list` shows saved targets. `forget NAME` removes the local
+entry only. `revoke DEVICE_ID` withdraws all grants for that device.
+`revoke-all --confirm` cancels all invitations and grants. `disable` stops
+registrations without forgetting grants. Expired grants do not count as
+devices or prevent a relay change. To move relays, revoke any active
+grants first, then enable the new URL and pair again. A connection lost during
+revocation may look like an offline workstation. Access cannot retract
+data already delivered to a client.
+
+Host credentials and CLI device keys live outside the session database in
+authenticated encrypted files with separate owner-only key files. Protect
+both files and their backups. Someone with access to the OS account and both
+files can recover the credentials. Losing the local device key requires
+revocation and re-pairing.
+
+#### Security profile
+
+Paired mode requires `HYA_PQ_1`. Inside Hya's authenticated Noise stream,
+the client pins the end-to-end TLS certificate from the invitation, requires
+TLS 1.3 with X25519MLKEM768 and AES-256-GCM, and signs a fresh challenge
+bound to that TLS session. This protects recorded traffic with hybrid key
+exchange. Authentication still uses classical signatures. The relay can see
+addresses, routing IDs, timing, size and connection lifetimes, and it can
+drop traffic. It has no endpoint keys. See the
+[SDK guide](../developers/protocol-and-sdk.md#paired-devices) for integration.
+
+#### Existing bearer links
+
+The remaining `hya relay` and `hya attach` examples describe the original
+bearer-link protocol. A `hya://` link conveys broad access and has no paired
+device identity or hybrid TLS requirement. Paired clients never fall back to
+it. Do not distribute legacy links for a scoped share.
+
 When your repositories, GPUs, or Docker environments live on a desktop or cloud workstation behind NAT, Hya's relay connects your laptop directly to that workstation's daemon without port forwarding or VPN setup.
 
 ```mermaid

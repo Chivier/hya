@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from "bun:test"
 import { createRevertController, createTurnRunner } from "../src/app/controller"
-import { HttpError, type MessageInfo, type ToolCallPart } from "../src/client"
+import { HttpError, type HyaClient, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
 import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
 
@@ -185,6 +185,23 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(store.completionContext().panes?.length).toBeGreaterThan(0)
   })
 
+  test("switching grants drops pending prompts, previous results and stale interaction snapshots", () => {
+    const store = createAppStore()
+    const ask = { id: "i1", session: "s1", title: "Owner action", type: "INTERACTION_TYPE_PERMISSION" }
+    store.applyAsk({ permissionRequested: { interaction: ask } })
+    store.set("apiOutput", "owner-only settings")
+    store.set("pendingAgent", "owner-agent")
+    const revision = store.beginInteractionSnapshot()
+    expect(store.state.interactions).toHaveLength(1)
+    store.resetBackend()
+    store.setInteractions([ask], revision)
+    expect(store.state.interactions).toEqual([])
+    expect(store.state.apiOutput).not.toContain("owner-only settings")
+    expect(store.state.pendingAgent).toBeUndefined()
+    store.setInteractions([{ ...ask, title: "New action" }])
+    expect(store.state.interactions.map(row => row.title)).toEqual(["New action"])
+  })
+
   test("setMessages preserves unchanged message/part references and patchSessionRows coalesces updates", () => {
     const store = createAppStore()
     store.openSession({ id: "s1", agent: "a", workdir: "/w" })
@@ -233,6 +250,25 @@ describe("projected busy flag", () => {
     expect(store.state.selected?.lastSeq).toBe("2")
     expect(turnActive(store.state)).toBe(false)
     expect(store.state.sessions[0]?.busy).not.toBe(true)
+  })
+
+  test("visitor Bash uses host settings, while owners retain agent and model selection", async () => {
+    const store = createAppStore(), model = { providerId: "demo", modelId: "small" }
+    store.openSession({ id: "remote", agent: "hya-main", workdir: "/workspace", model })
+    store.set("remote", true); store.set("remoteVisitor", true)
+    const createShellTurn = mock(async (..._args: Parameters<HyaClient["createShellTurn"]>) => { throw new HttpError(403, "POST", "/turns", "remote access denied") })
+    const runner = createTurnRunner({ store, client: {
+      createShellTurn, cancelTurn: async () => {}, createTurn: async () => { throw new HttpError(503, "POST", "/turns", "room offline") },
+    } })
+    await runner.submit("pwd", { shell: true })
+    expect(createShellTurn.mock.calls[0]).toEqual(["remote", "pwd"])
+    expect(store.state.dividers.at(-1)?.text).toContain("Bash access denied")
+    expect(store.state.pendingShell).toBeUndefined()
+    await runner.submit("hello")
+    expect(store.state.dividers.at(-1)?.text).toContain("room offline")
+    store.set("remoteVisitor", false)
+    await runner.submit("pwd", { shell: true })
+    expect(createShellTurn.mock.calls[1]).toEqual(["remote", "pwd", "hya-main", model])
   })
 
   test("a reopened busy session can be cancelled and follows the projection's busy flag", async () => {

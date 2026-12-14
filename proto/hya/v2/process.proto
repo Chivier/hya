@@ -284,6 +284,9 @@ message HydrateTuiResponse {
   repeated BundleSummary bundles = 22;
   // Runtime generation of the returned catalogs and TUI extensions.
   uint64 catalog_generation = 23;
+  // A paired visitor must subscribe without descendants, and receives no
+  // executable workstation extensions. Authorization is enforced on each RPC.
+  bool remote_visitor = 24;
 }
 
 message ReloadServerRequest {

@@ -28,10 +28,12 @@ macro_rules! err_enum {
 }
 
 pub mod client;
+pub mod device;
 pub mod keys;
 pub mod link;
 pub mod proto;
 pub mod proxy;
+pub mod secure;
 pub mod server;
 pub mod transport;
 pub mod tunnel;

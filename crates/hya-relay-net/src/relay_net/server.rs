@@ -49,8 +49,8 @@ use crate::relay_net::proto::relay_server::{Relay, RelayServer as GrpcRelayServe
 use crate::relay_net::proto::{Chunk, HostFrame, ProxyToHost, RelayErrorCode};
 use crate::relay_net::proxy::{PeerInfo, ProxyCore, ProxyLimits};
 use crate::relay_net::transport::{
-    BoxedTransport, ChanTransport, FinalError, TransportError, load_pem_certs, ring_provider,
-    ws_error_close,
+    BoxedTransport, ChanTransport, FinalError, TransportError, load_pem_certs,
+    transport_tls_provider, ws_error_close,
 };
 
 pub use crate::relay_net::transport::{
@@ -250,7 +250,7 @@ fn tls_acceptor(files: &TlsFiles) -> Result<TlsAcceptor, RelayServerError> {
     let certs = load_pem_certs(&files.cert, "cert").map_err(RelayServerError::Tls)?;
     let key = PrivateKeyDer::from_pem_file(&files.key)
         .map_err(|e| RelayServerError::Tls(format!("key {}: {e}", files.key.display())))?;
-    let mut cfg = ServerConfig::builder_with_provider(ring_provider())
+    let mut cfg = ServerConfig::builder_with_provider(transport_tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| RelayServerError::Tls(e.to_string()))?
         .with_no_client_auth()
