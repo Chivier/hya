@@ -3191,13 +3191,27 @@ async fn verify_records_parallel<T: Send + 'static>(
     .map_err(|error| data_err(format!("bundle verification worker failed: {error}")))
 }
 
+fn verification_queue(items: Vec<BundleRegistryRecord>) -> Vec<(usize, BundleRegistryRecord)> {
+    // Decoding and validating large native payloads dominates startup. Schedule
+    // them first so a large record late in registry order doesn't leave all
+    // the other workers idle. Keep each input index for deterministic results.
+    let mut queue: Vec<_> = items.into_iter().enumerate().collect();
+    queue.sort_unstable_by_key(|(index, record)| {
+        (std::cmp::Reverse(record.prepared_bytes.len()), *index)
+    });
+    queue
+}
+
 /// Maps `items` on up to `parallel_verify_workers()` threads, preserving order.
-fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+fn parallel_map<R: Send>(
+    items: Vec<BundleRegistryRecord>,
+    f: impl Fn(BundleRegistryRecord) -> R + Sync,
+) -> Vec<R> {
     let workers = items.len().min(parallel_verify_workers());
     if workers <= 1 {
         return items.into_iter().map(f).collect();
     }
-    let items = std::sync::Mutex::new(items.into_iter().enumerate());
+    let items = std::sync::Mutex::new(verification_queue(items).into_iter());
     let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -3898,6 +3912,31 @@ async fn refuse<T>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_records_start_first_but_do_not_reorder_results() {
+        let records: Vec<_> = [1, 7, 7, 2, 9]
+            .into_iter()
+            .enumerate()
+            .map(|(index, size)| {
+                let mut record = BundleRegistryRecord::test_record(
+                    &index.to_string(),
+                    "1",
+                    "test",
+                    TrustTier::Local,
+                );
+                record.prepared_bytes.resize(size, 1);
+                record
+            })
+            .collect();
+        let order: Vec<_> = verification_queue(records.clone())
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(order, [4, 1, 2, 3, 0]);
+        let results = parallel_map(records, |record| record.bundle_id);
+        assert_eq!(results, ["0", "1", "2", "3", "4"]);
+    }
 
     mod signing_fixture {
         use super::{Digest, Sha256};
