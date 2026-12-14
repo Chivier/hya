@@ -134,7 +134,7 @@ hya [--db <PATH>] [--model <MODEL>] acp [--temp] [--login <PROVIDER> [--api-key-
 
 Runs the [Agent Client Protocol (ACP v1)](../guide/editor-integration.md) JSON-RPC 2.0 server over `stdin`/`stdout` for Zed and other ACP editors. `--temp` creates temporary sessions that are deleted when closed and never register a Project.
 
-`--login <PROVIDER>` signs in instead of starting the ACP server. On a terminal, it uses the configured provider's default OAuth flow if available, or prompts for an API key with input hidden. With piped stdin, it reads an API key from the first line. `--api-key-stdin` reads all of `stdin` as the API key and never prompts, like `hya auth login --api-key-stdin`. It exits with status 0 on success and nonzero on failure or cancellation. Editors that support terminal sign-in append these arguments to their existing command, for example `hya --model anthropic/claude-opus-4-6 acp --temp --login anthropic`.
+`--login <PROVIDER>` signs in instead of starting the ACP server. On a terminal, it uses the configured provider's default OAuth flow if available, or prompts for an API key with input hidden. With piped stdin, it reads an API key from the first line. `--api-key-stdin` reads all of `stdin` as the API key and never prompts, like `hya auth login <PROVIDER> --api-key-stdin`. It exits with status 0 on success and nonzero on failure or cancellation. Editors that support terminal sign-in append these arguments to their existing command, for example `hya --model anthropic/claude-opus-4-6 acp --temp --login anthropic`.
 
 ---
 
@@ -274,6 +274,7 @@ See [Models & Auth](../guide/models-and-auth.md) for provider setup details.
 
 | Command | Description |
 | --- | --- |
+| `hya auth login` | Choose an enabled bundle’s sign-in method or **Custom API** by number or name. Bundle methods can open a browser, check an external session, or ask for a key directly. Custom setup asks for a protocol, base URL, and masked API key, then saves a new provider. See [terminal setup](../guide/models-and-auth.md#sign-in-from-your-terminal). |
 | `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. |
 | `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (e.g. `hya auth login anthropic --oauth claude-plan` with `hya/provider-anthropic`, or `hya auth login chatgpt --oauth chatgpt-plan` with `hya/openai-oauth`). `hya auth login --help` lists the OAuth types the enabled bundles provide. |
 | `hya auth logout <PROVIDER> [<ACCOUNT>] [--forget]` | Clear saved tokens for an account and attempt remote revocation when the OAuth flow supports it. `--forget` also deletes saved OAuth client registration. |

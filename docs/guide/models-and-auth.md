@@ -6,7 +6,18 @@ Before you add any credentials, Hya starts on its built-in **`hya/offline`** ech
 
 Already using **Claude Code**, **Codex**, or **Pi**? Run `hya migrate --dry-run` to preview importing your existing providers, API keys, MCP servers, commands, and skills—see [Migrating from Claude Code, Codex & Pi](migrating-to-hya.md).
 
-## Fastest setup: `/key` or `hya provider add`
+## Sign in from your terminal
+
+Run `hya auth login`. The menu shows the sign-in methods registered by enabled bundles and **Custom API**. Enter a number or name and press **Enter**.
+
+- For browser sign-in, choose an OAuth flow such as `chatgpt-plan`. Follow the browser instructions and return to your terminal. Hya suggests a name from the flow, such as `chatgpt`. If another protocol already uses that name, Hya adds a number, such as `chatgpt-2`.
+- For a service that manages its own sign-in, select its CLI directly. For example, with the `anyin233/agy` bundle enabled, select **agy**. Hya checks for models through the Antigravity CLI. If needed, run `agy login` in another terminal, check `agy models`, and press **Enter** in Hya to retry. Type **q** to cancel. Hya reuses the CLI session without asking for a URL or API key. Use `agy login --status` to check the external account.
+- If a bundle handles its own address and offers an optional API key, choose the bundle directly. Type or paste the key, or press **Enter** to continue without one.
+- For **Custom API**, choose a protocol supported by your service, enter the base URL including any version path, then type or paste your API key. The terminal shows one `*` per character. Press **Enter** to save.
+
+Hya gives a custom provider a name based on its host. For example, `https://api.example.com/v1` becomes `example`, then `example-2` if the name is taken. Hya saves the endpoint in `models.toml` and the key in `auth.json`. Run `hya model list --refresh` to check which models are available. To replace a key for an existing provider, run `hya auth login <PROVIDER>`.
+
+## Other ways to add a provider
 
 Inside `hya`, run **`/key`**:
 
@@ -17,7 +28,7 @@ Inside `hya`, run **`/key`**:
 
 Changes in `/key` apply immediately—no restart required.
 
-Prefer setting things up from your terminal or a setup script? Use `hya provider add` or `hya auth login`:
+Use `hya provider add` to choose the provider name and test model discovery during setup. For scripts, pass the provider name and `--api-key-stdin`.
 
 ```sh
 # Guided terminal wizard (writes models.toml, stores your key, and verifies /models)

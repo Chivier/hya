@@ -27,16 +27,9 @@ Add an API key directly inside the TUI:
 2. Press **`a`** to add a provider, choose a protocol (`anthropic`, `openai-response` for OpenAI, `google` for Gemini, `grok`, or `openai` for OpenRouter, Ollama, and vLLM), and paste your API key.
 3. Pick your default model from the fetched list, then press **Esc** to return to your chat.
 
-Prefer configuring credentials from your shell or signing in with an OAuth subscription? Quit Hya (`Ctrl+C` twice) and run:
+To sign in from your shell, quit Hya (press **Ctrl+C** twice) and run `hya auth login`. Enter a provider number or name and follow the browser or CLI instructions. If you use Antigravity through the AGY bundle, choose **agy** directly. If you have a base URL and an API key, choose **Custom API**, pick the protocol, enter the base URL, then paste the key. Each character appears as `*`.
 
-```sh
-# Interactive terminal setup wizard
-hya provider add
-
-# Or sign in with a ChatGPT or Grok subscription
-hya auth login chatgpt --oauth chatgpt-plan
-hya auth login grok --oauth grok-build
-```
+Run `hya model list --refresh` to see available models.
 
 See [Models & Authentication](../guide/models-and-auth.md) for local servers, environment variables, and custom `models.toml` setups.
 

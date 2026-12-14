@@ -1811,6 +1811,37 @@ pub(crate) fn provider_model_references(pid: &str) -> anyhow::Result<Vec<String>
     Ok(out)
 }
 
+/// Keep disabled providers and orphaned credentials reserved. OAuth can
+/// reuse a name only if the enabled entry uses the flow's own protocol.
+pub(crate) fn available_provider_id(
+    kinds: &ProviderKinds,
+    base: String,
+    reuse_kind: Option<&str>,
+) -> anyhow::Result<String> {
+    let models = provider::load_models_at(&active_models_path()?)?;
+    let saved: BTreeSet<_> = super::auth::list_tokens()?.into_iter().collect();
+    let available = |id: &str| match models.providers.get(id) {
+        None => !saved.contains(id),
+        Some(p) => {
+            p.enabled
+                && reuse_kind.is_some_and(|kind| {
+                    p.effective_kind(id)
+                        .and_then(|label| kinds.protocol(label))
+                        .is_some_and(|protocol| protocol.kind() == kind)
+                })
+        }
+    };
+    let mut id = base.clone();
+    let mut n = 2;
+    while !available(&id) {
+        let suffix = format!("-{n}");
+        // Provider ids are ASCII and at most 64 bytes.
+        id = format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())]);
+        n += 1;
+    }
+    Ok(id)
+}
+
 pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
     provider::load_models_at(&active_models_path()?)?
         .providers
@@ -1842,6 +1873,39 @@ pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_names_respect_protocols_disabled_entries_and_saved_keys() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("HYA_HOME", home.path());
+        let dir = home.path().join("config");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("models.toml"),
+            r#"schema_version = 1
+[providers.org-demo]
+kind = "other"
+base_url = "https://other.invalid"
+[providers.org-demo-2]
+kind = "openai"
+enabled = false
+[providers.org-demo-4]
+kind = "openai-compatible"
+base_url = "https://example.invalid"
+"#,
+        )?;
+        crate::app::auth::save_token("org-demo-3", "reserved")?;
+        let kinds = ProviderKinds::core();
+        let name = crate::app::provider_kinds::suggested_oauth_id("org.demo-plan");
+        assert_eq!(name, "org-demo");
+        assert_eq!(
+            available_provider_id(&kinds, name.clone(), Some("openai"))?,
+            "org-demo-4"
+        );
+        assert_eq!(available_provider_id(&kinds, name, None)?, "org-demo-5");
+        Ok(())
+    }
 
     #[test]
     fn admission_validation_and_defaults() -> anyhow::Result<()> {

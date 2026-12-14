@@ -89,7 +89,8 @@ hya
 Inside the TUI, run **`/key`** to add a provider API key and pick a model — or configure auth from the terminal:
 
 ```sh
-hya provider add                           # Guided wizard (Anthropic, OpenAI, Gemini, OpenRouter, Ollama...)
+hya auth login                             # Choose browser sign-in, a provider CLI, or a custom API
+hya provider add                           # Configure a named provider and test model discovery
 hya auth login chatgpt --oauth chatgpt-plan  # Sign in with ChatGPT (hya/openai-oauth)
 hya auth login grok --oauth grok-build     # Sign in with a Grok subscription
 ```

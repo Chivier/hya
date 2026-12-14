@@ -223,7 +223,31 @@ cli_enums! {
         Disconnect(JsonFlag), Status(JsonFlag), Link(JsonFlag), Rotate(JsonFlag),
     }
     AuthCommand [Subcommand, Debug] {
-        Login { provider: String, #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")] oauth_type: Option<String>, #[arg(long, value_name = "ID", requires = "oauth_type", conflicts_with = "new_account")] account: Option<u32>, #[arg(long = "new")] new_account: bool, #[arg(long, value_name = "NAME")] label: Option<String>, #[arg(long, requires = "oauth_type")] loopback: bool, #[arg(long, requires = "oauth_type", conflicts_with = "browser")] no_browser: bool, #[arg(long, requires = "oauth_type", conflicts_with = "no_browser")] browser: bool, #[arg(long = "register-model", value_name = "MODEL_ID", requires = "oauth_type")] register_model: Option<String>, #[arg(long, value_name = "URL")] base_url: Option<String>, #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")] api_key_stdin: bool },
+        #[command(about = "Choose browser sign-in, a provider CLI, or a custom API")]
+        Login {
+            #[arg(help = "Skip the menu and save a key for this provider, or use --oauth")]
+            provider: Option<String>,
+            #[arg(long = "oauth", value_name = "TYPE", requires = "provider", conflicts_with = "api_key_stdin")]
+            oauth_type: Option<String>,
+            #[arg(long, value_name = "ID", requires = "oauth_type", conflicts_with = "new_account")]
+            account: Option<u32>,
+            #[arg(long = "new", requires = "provider")]
+            new_account: bool,
+            #[arg(long, value_name = "NAME", requires = "provider")]
+            label: Option<String>,
+            #[arg(long, requires = "oauth_type")]
+            loopback: bool,
+            #[arg(long, requires = "oauth_type", conflicts_with = "browser")]
+            no_browser: bool,
+            #[arg(long, requires = "oauth_type", conflicts_with = "no_browser")]
+            browser: bool,
+            #[arg(long = "register-model", value_name = "MODEL_ID", requires = "oauth_type")]
+            register_model: Option<String>,
+            #[arg(long, value_name = "URL", requires = "provider")]
+            base_url: Option<String>,
+            #[arg(long = "api-key-stdin", requires = "provider", conflicts_with = "oauth_type")]
+            api_key_stdin: bool,
+        },
         Logout { provider: String, account: Option<u32>, #[arg(long)] forget: bool },
         Use { provider: String, #[arg(value_name = "ACCOUNT")] account: String },
         #[command(visible_alias = "status")] List { provider: Option<String>, #[arg(long)] json: bool },
@@ -518,6 +542,11 @@ mod tests {
     fn cli_parses_commands_enforces_caps_and_rejects_legacy() {
         assert_eq!(Cli::command().get_name(), "hya");
         for bad in [
+            "hya auth login --api-key-stdin",
+            "hya auth login --oauth test-plan",
+            "hya auth login --new",
+            "hya auth login --label work",
+            "hya auth login --base-url https://example.com",
             "hya --mini",
             "hya --port 3250",
             "hya serve",
@@ -622,7 +651,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(provider, "anthropic");
+        assert_eq!(provider.as_deref(), Some("anthropic"));
         assert!(api_key_stdin);
         assert!(new_account);
         assert_eq!(label.as_deref(), Some("work"));

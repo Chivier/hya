@@ -262,6 +262,7 @@ getters!(ParsedConfig {
 });
 
 getters!(DiscoveryResult {
+    pub(crate) credentialed -> bool : |s| s.auth == PAS::Credentialed;
     pub(crate) ok -> bool : |s| matches!(s.result, PCR::Models | PCR::Empty);
     pub(crate) error_message -> Option<&str> : |s| s.error.as_deref();
     pub(crate) model_count -> usize : |s| s.rows.as_ref().map_or(0, Vec::len);
@@ -335,10 +336,9 @@ impl ProviderConfig {
         self.base_url.as_deref().or_else(|| preset(id).map(|p| p.1))
     }
 
-    /// Returns the entry's kind and base URL. The URL is empty when the
-    /// entry has none: a kind whose process provider declared
-    /// `endpoint: none` needs no URL, and the kinds are not known while the
-    /// file is parsed, so [`require_endpoint`] checks it once they are.
+    /// Returns the entry's kind and base URL, using an empty string when
+    /// the provider handles its own connection. [`require_endpoint`] checks
+    /// whether an empty URL is valid once the kinds have loaded.
     pub(super) fn endpoint(&self, id: &str) -> anyhow::Result<(&str, &str)> {
         let kind = self
             .effective_kind(id)
@@ -468,8 +468,7 @@ pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     }
 }
 
-/// Checks that a provider has a base URL unless its kind declared it needs
-/// none.
+/// Checks that a provider has a base URL unless it handles its own connection.
 ///
 /// * `kinds` - the registered provider kinds.
 /// * `id` - the provider id, for the message.

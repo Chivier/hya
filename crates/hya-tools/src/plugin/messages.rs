@@ -915,8 +915,26 @@ pub struct ProviderKindInfo {
     pub supports_subscription_auth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<ProviderOAuthInfo>,
-    #[serde(default, skip_serializing_if = "ProviderEndpointWire::is_required")]
-    pub endpoint: ProviderEndpointWire,
+    /// Keep omission distinct from an explicit endpoint requirement. Older
+    /// subscription integrations could authenticate through a local CLI
+    /// before the wire protocol had an endpoint field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<ProviderEndpointWire>,
+}
+
+impl ProviderKindInfo {
+    /// Honor explicit declarations. A subscription without a host OAuth
+    /// flow can be driven entirely by the provider when no URL is declared.
+    #[must_use]
+    pub fn effective_endpoint(&self) -> ProviderEndpointWire {
+        match self.endpoint {
+            Some(endpoint) => endpoint,
+            None if self.supports_subscription_auth && self.oauth.is_none() => {
+                ProviderEndpointWire::None
+            }
+            None => ProviderEndpointWire::Required,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1323,7 +1341,7 @@ mod tests {
     fn provider_endpoint_defaults_to_required_and_none_round_trips() {
         let base = serde_json::json!({"kind": "agy", "description": "agy"});
         let info: ProviderKindInfo = serde_json::from_value(base.clone()).unwrap();
-        assert_eq!(info.endpoint, ProviderEndpointWire::Required);
+        assert_eq!(info.effective_endpoint(), ProviderEndpointWire::Required);
         // The default is left out, so older hosts still read the handshake.
         assert!(
             serde_json::to_value(&info)
@@ -1334,8 +1352,38 @@ mod tests {
         let mut none = base;
         none["endpoint"] = "none".into();
         let info: ProviderKindInfo = serde_json::from_value(none).unwrap();
-        assert_eq!(info.endpoint, ProviderEndpointWire::None);
+        assert_eq!(info.effective_endpoint(), ProviderEndpointWire::None);
         assert_eq!(serde_json::to_value(&info).unwrap()["endpoint"], "none");
+    }
+
+    #[test]
+    fn subscription_endpoint_inference_respects_explicit_requirements_and_oauth() {
+        let mut value = serde_json::json!({
+            "kind": "third-party", "description": "Subscription", "supports_subscription_auth": true
+        });
+        let parse = |v: &Value| serde_json::from_value::<ProviderKindInfo>(v.clone()).unwrap();
+        assert_eq!(
+            parse(&value).effective_endpoint(),
+            ProviderEndpointWire::None
+        );
+        value["endpoint"] = "required".into();
+        let http = parse(&value);
+        assert_eq!(http.effective_endpoint(), ProviderEndpointWire::Required);
+        assert_eq!(serde_json::to_value(http).unwrap()["endpoint"], "required");
+        value.as_object_mut().unwrap().remove("endpoint");
+        value["oauth"] = serde_json::json!({
+            "oauth_type": "test-plan", "default_model": "model",
+            "default_base_url": "https://example.invalid/v1"
+        });
+        assert_eq!(
+            parse(&value).effective_endpoint(),
+            ProviderEndpointWire::Required
+        );
+        value["endpoint"] = "none".into();
+        assert_eq!(
+            parse(&value).effective_endpoint(),
+            ProviderEndpointWire::None
+        );
     }
 
     #[test]
