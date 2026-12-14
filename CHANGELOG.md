@@ -1,15 +1,11 @@
-# 0.64.1
+# 0.64.2
 
-Hya now accepts long MCP tool names and can run independent shell and file operations in parallel. This release also adds APIs for settings, provider sign-in, and bundle management.
+Hya starts faster and uses less peak memory when loading installed bundles. Sessions that replay encrypted reasoning can also keep more of the conversation before automatic compaction.
+
+## Performance
+
+- **Bundle startup (#447, #464, #480).** Hya releases database rows and raw bundle records as it processes them. It reuses the catalog from a verified archive when the installed bytes, digest, and bundle metadata match. Signature and integrity checks still run on every load.
 
 ## Fixes
 
-- **Long MCP tool names (#492).** A tool that exceeds the 64-byte provider limit now gets a stable alias. Calls, permission checks, and exposure settings still use the original tool name. A long name no longer blocks unrelated prompts.
-- **Tool scheduling and undo (#433).** Independent tools can run concurrently while conflicting operations stay ordered. Undo preserves background writes, and virtual edits no longer capture unrelated local files. Child tool events remain visible during replay.
-- **Workspace tracking and shell cleanup (#427).** macOS uses kqueue to track workspace changes and cleans up shell processes more reliably. Linux avoids repeated watcher retries when the temporary directory is inside the workspace.
-
-## Features
-
-- **Settings and providers (#426, #428).** Clients can read and edit user settings, see which values are overridden, start provider sign-in sessions, remove providers, and configure a proxy per provider.
-- **Bundle management (#434).** Clients can manage bundle registries, list provider types contributed by bundles, and update several bundles in one batch.
-- **Workspace revisions (#431).** Native ABI v3 bundles can supply a `hya.workspace.v1` driver for workspace state, undo, and redo. Local sessions continue to use file snapshots.
+- **Encrypted reasoning (#452).** With the default `auto` token accounting, Hya counts the provider’s reported reasoning tokens once per assistant message. Large encrypted payloads could previously trigger compaction too early. Hya still counts visible metadata and estimates the payload when usage is unavailable. Explicit `estimate` mode is unchanged.
