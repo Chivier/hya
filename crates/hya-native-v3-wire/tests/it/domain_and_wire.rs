@@ -375,14 +375,7 @@ fn event_decode_contracts_and_round_trips() {
     let v = serde_json::to_value(&finished).unwrap();
     assert_eq!(v["cause"], "user_cancel");
     assert_eq!(serde_json::from_value::<Event>(v).unwrap(), finished);
-    let plain_fin = Event::MessageFinished {
-        session,
-        message: msg,
-        role: Role::Assistant,
-        finish: FinishReason::Stop,
-        tokens: None,
-        cause: None,
-    };
+    let plain_fin = crate::events::finished(session, msg, Role::Assistant, FinishReason::Stop);
     assert!(
         serde_json::to_value(&plain_fin)
             .unwrap()
@@ -408,12 +401,7 @@ fn event_decode_contracts_and_round_trips() {
         .is_err()
     );
 
-    let ext = Event::Extension {
-        session,
-        bundle: "acme/b".into(),
-        kind: "k".into(),
-        payload: json!({"x": 1}),
-    };
+    let ext = crate::events::extension(session, "acme/b".into(), "k".into(), json!({"x": 1}));
     let ext_val = serde_json::to_value(&ext).unwrap();
     assert_eq!(ext_val["type"], "extension");
     assert_eq!(ext.session(), Some(session));
@@ -629,10 +617,7 @@ fn codec_event_and_message_round_trips() {
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Temporary,
         },
-        Event::SessionArchived {
-            session,
-            archived: serde_json::Number::from(12345_i64),
-        },
+        crate::events::archive(session, serde_json::Number::from(12345_i64)),
         Event::ToolCallRequested {
             session,
             message: msg,

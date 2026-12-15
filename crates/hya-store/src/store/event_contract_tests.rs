@@ -11,13 +11,7 @@ async fn memory_spellings_keep_data_across_pool_connections() {
     ] {
         let session = SessionId::new();
         store
-            .append_event(
-                session,
-                &Event::SessionArchived {
-                    session,
-                    archived: 1.into(),
-                },
-            )
+            .append_event(session, &crate::events::archive(session, 1.into()))
             .await
             .unwrap();
         for _ in 0..3 {
@@ -84,13 +78,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
             .await?;
     }
     store
-        .append_event(
-            other,
-            &Event::SessionTitled {
-                session: other,
-                title: "elsewhere".into(),
-            },
-        )
+        .append_event(other, &crate::events::title(other, "elsewhere".into()))
         .await?;
     assert!(matches!(store.health(), StoreHealth::Degraded { .. }));
     let queued = store.replay_tree(root).await?;
@@ -199,13 +187,11 @@ async fn deletion_removes_every_session_owned_table() {
         store
             .append_event(
                 session,
-                &Event::MessageStarted {
+                &crate::events::started(
                     session,
-                    message: hya_native_v3_wire::domain::MessageId::new(),
-                    role: hya_native_v3_wire::domain::Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                    hya_native_v3_wire::domain::MessageId::new(),
+                    hya_native_v3_wire::domain::Role::Assistant,
+                ),
             )
             .await
             .unwrap();

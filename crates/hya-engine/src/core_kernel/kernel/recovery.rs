@@ -372,7 +372,7 @@ pub(super) fn notice(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, PartId, SessionId, ToolCallId};
+    use hya_native_v3_wire::domain::{Envelope, EventSeq, PartId, SessionId, ToolCallId};
     use serde_json::json;
 
     #[test]
@@ -427,13 +427,7 @@ mod tests {
         p.apply(&Envelope {
             seq: EventSeq(1),
             ts_millis: 1,
-            event: Event::MessageStarted {
-                session: SessionId::new(),
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(SessionId::new(), message, Role::Assistant),
         });
         let row = &mut p.session.messages[0];
         for parts in steps {

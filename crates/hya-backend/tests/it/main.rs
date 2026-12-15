@@ -22,6 +22,8 @@ mod db_ownership;
 mod db_writers;
 mod deadline_stream;
 mod engine;
+#[path = "../../../../tests/fixtures/events.rs"]
+mod events;
 #[cfg(unix)]
 mod fault_injection;
 #[cfg(unix)]

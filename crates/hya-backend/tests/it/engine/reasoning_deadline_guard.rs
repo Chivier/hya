@@ -80,30 +80,20 @@ impl Provider for Paced {
             // without consuming a paced turn script or advancing the clock.
             let part = PartId::new();
             let events = vec![
-                Ok(Event::TextStart {
-                    session,
-                    message,
-                    part,
-                }),
+                Ok(crate::events::text_start(session, message, part)),
                 Ok(Event::TextDelta {
                     session,
                     message,
                     part,
                     delta: "## Changes made\n(none)".to_string(),
                 }),
-                Ok(Event::TextEnd {
+                Ok(crate::events::text_end(session, message, part)),
+                Ok(crate::events::finished(
                     session,
                     message,
-                    part,
-                }),
-                Ok(Event::MessageFinished {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    finish: FinishReason::Stop,
-                    tokens: None,
-                    cause: None,
-                }),
+                    Role::Assistant,
+                    FinishReason::Stop,
+                )),
             ];
             return Ok(stream::iter(events).boxed());
         }
@@ -446,16 +436,16 @@ async fn engine_turn_reasoning_cut_compaction_and_replay() {
                 let mut events = turn.reasoning(secs(0), part, "need the schema", false);
                 events.push((
                     secs(0),
-                    Event::ReasoningEnd {
+                    crate::events::reasoning_end(
                         session,
                         message,
                         part,
-                        provider_data: Some(serde_json::json!({
+                        Some(serde_json::json!({
                             "type": "reasoning",
                             "id": "rs_cut",
                             "encrypted_content": "enc_cut",
                         })),
-                    },
+                    ),
                 ));
                 paced(events.into_iter().chain(turn.think_on(secs(0), part, "")))
             }) as Script,

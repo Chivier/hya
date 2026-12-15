@@ -309,13 +309,11 @@ mod tests {
                             model: "fake".into(),
                             workdir: "/tmp".into(),
                         },
-                        Event::MessageStarted {
+                        crate::events::started(
                             session,
-                            message: hya_native_v3_wire::domain::MessageId::new(),
-                            role: Role::Assistant,
-                            agent: None,
-                            model: None,
-                        },
+                            hya_native_v3_wire::domain::MessageId::new(),
+                            Role::Assistant,
+                        ),
                     ],
                 )
                 .await

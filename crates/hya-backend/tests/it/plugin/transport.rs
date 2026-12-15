@@ -15,9 +15,7 @@ use hya_backend::plugin::messages::{
 };
 use hya_backend::plugin::protocol::Frame;
 use hya_backend::plugin::protocol::JsonRpcError;
-use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId,
-};
+use hya_native_v3_wire::domain::{Envelope, EventSeq, MessageId, Role, SessionId, ToolCallId};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
 
@@ -871,13 +869,7 @@ async fn bundle_activation_initialize_preserves_method_roles() {
         envelope: Envelope {
             seq: EventSeq(1),
             ts_millis: 123,
-            event: Event::MessageStarted {
-                session: SessionId::new(),
-                message: MessageId::new(),
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(SessionId::new(), MessageId::new(), Role::Assistant),
         },
     };
     client

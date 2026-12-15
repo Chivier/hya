@@ -201,13 +201,7 @@ mod tests {
         store
             .append_event(
                 session,
-                &Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                &crate::events::started(session, message, Role::Assistant),
             )
             .await
             .unwrap();
@@ -279,13 +273,7 @@ mod tests {
         store
             .append_event(
                 session,
-                &Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                &crate::events::started(session, message, Role::Assistant),
             )
             .await
             .unwrap();

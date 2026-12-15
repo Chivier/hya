@@ -940,13 +940,7 @@ mod tests {
         let mut p = Projection::default();
         apply_ev(
             &mut p,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, message, Role::Assistant),
         );
         for name in ["bash", "write"] {
             let (part, call) = (PartId::new(), ToolCallId::new());
@@ -1007,13 +1001,7 @@ mod tests {
         let mut p = Projection::default();
         apply_ev(
             &mut p,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, message, Role::Assistant),
         );
         let (part, call) = (PartId::new(), ToolCallId::new());
         let raw = serde_json::to_string_pretty(&long_table()).unwrap();
@@ -1171,24 +1159,13 @@ mod tests {
         let mut p = Projection::default();
         apply_ev(
             &mut p,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, message, Role::Assistant),
         );
         let mut ids = vec![];
         for (step, count) in [1, 1, 3, 1].into_iter().enumerate() {
             apply_ev(
                 &mut p,
-                Event::StepStarted {
-                    session,
-                    message,
-                    step: step as u32,
-                    view: None,
-                },
+                crate::events::step_started(session, message, step as u32),
             );
             for _ in 0..count {
                 let part = PartId::new();
@@ -1206,14 +1183,7 @@ mod tests {
                     },
                 );
                 if step == 1 {
-                    apply_ev(
-                        &mut p,
-                        Event::PartDeleted {
-                            session,
-                            message,
-                            part,
-                        },
-                    );
+                    apply_ev(&mut p, crate::events::part_deleted(session, message, part));
                 } else {
                     ids.push(call);
                     apply_ev(
@@ -1354,16 +1324,7 @@ mod tests {
         let session = SessionId::new();
         let mut proj = Projection::default();
         let (u1, p_att) = (MessageId::new(), PartId::new());
-        apply_ev(
-            &mut proj,
-            Event::MessageStarted {
-                session,
-                message: u1,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-        );
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
         apply_ev(
             &mut proj,
             Event::UserPromptContextRecorded {
@@ -1378,39 +1339,14 @@ mod tests {
         );
         apply_ev(
             &mut proj,
-            Event::TextStart {
-                session,
-                message: u1,
-                part: PartId::new(),
-            },
+            crate::events::text_start(session, u1, PartId::new()),
         );
         let (m1, mp) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, m1, Role::System));
+        apply_ev(&mut proj, crate::events::text_start(session, m1, mp));
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: m1,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextStart {
-                session,
-                message: m1,
-                part: mp,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: m1,
-                part: mp,
-                delta: format!("{COMPACT_CONTEXT_MARKER}summary"),
-            },
+            crate::events::text_delta(session, m1, mp, format!("{COMPACT_CONTEXT_MARKER}summary")),
         );
         apply_ev(
             &mut proj,
@@ -1429,13 +1365,7 @@ mod tests {
         let (a1, ap) = (MessageId::new(), PartId::new());
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: a1,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, a1, Role::Assistant),
         );
         apply_ev(
             &mut proj,
@@ -1452,30 +1382,12 @@ mod tests {
         let (notice, np) = (MessageId::new(), PartId::new());
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: notice,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, notice, Role::System),
         );
+        apply_ev(&mut proj, crate::events::text_start(session, notice, np));
         apply_ev(
             &mut proj,
-            Event::TextStart {
-                session,
-                message: notice,
-                part: np,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: notice,
-                part: np,
-                delta: super::super::COMPLETION_CHECK.into(),
-            },
+            crate::events::text_delta(session, notice, np, super::super::COMPLETION_CHECK.into()),
         );
 
         let msgs = projection_to_messages(
@@ -1498,32 +1410,11 @@ mod tests {
         let session = SessionId::new();
         let mut proj = Projection::default();
         let (u1, up) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up));
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: u1,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextStart {
-                session,
-                message: u1,
-                part: up,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: u1,
-                part: up,
-                delta: "hello world".into(),
-            },
+            crate::events::text_delta(session, u1, up, "hello world".into()),
         );
         let (agent, model, att) = (
             AgentName::new("build"),
@@ -1538,30 +1429,12 @@ mod tests {
         let (a1, ap) = (MessageId::new(), PartId::new());
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: a1,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, a1, Role::Assistant),
         );
+        apply_ev(&mut proj, crate::events::text_start(session, a1, ap));
         apply_ev(
             &mut proj,
-            Event::TextStart {
-                session,
-                message: a1,
-                part: ap,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: a1,
-                part: ap,
-                delta: "reply".into(),
-            },
+            crate::events::text_delta(session, a1, ap, "reply".into()),
         );
         apply_ev(
             &mut proj,

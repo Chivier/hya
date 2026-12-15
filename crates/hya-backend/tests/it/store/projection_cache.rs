@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain;
-use hya_native_v3_wire::domain::{Event, PROJECTION_REDUCER_VERSION, Projection, SessionId};
+use hya_native_v3_wire::domain::{PROJECTION_REDUCER_VERSION, Projection, SessionId};
 
 struct TempDb(String);
 
@@ -82,13 +82,7 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
                 // Unrelated traffic interleaves global sequence numbers.
                 if rng.chance(20) {
                     store
-                        .append_event(
-                            source,
-                            &Event::SessionTitled {
-                                session: source,
-                                title: "other".into(),
-                            },
-                        )
+                        .append_event(source, &crate::events::title(source, "other".into()))
                         .await
                         .unwrap();
                 }
@@ -125,38 +119,20 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
         let store = SessionStore::connect_memory().await.unwrap();
         let session = SessionId::new();
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "one".into(),
-                },
-            )
+            .append_event(session, &crate::events::title(session, "one".into()))
             .await
             .unwrap();
         let first = store.read_projection_shared(session).await.unwrap();
         let address = Arc::as_ptr(&first);
         drop(first);
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "two".into(),
-                },
-            )
+            .append_event(session, &crate::events::title(session, "two".into()))
             .await
             .unwrap();
         let earlier = store.read_projection_shared(session).await.unwrap();
         assert_eq!(Arc::as_ptr(&earlier), address);
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "three".into(),
-                },
-            )
+            .append_event(session, &crate::events::title(session, "three".into()))
             .await
             .unwrap();
         let later = store.read_projection_shared(session).await.unwrap();

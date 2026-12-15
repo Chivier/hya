@@ -44,13 +44,7 @@ fn crashed_log(open: SessionId, done: SessionId) -> Vec<(SessionId, Event)> {
     vec![
         (
             open,
-            Event::MessageStarted {
-                session: open,
-                message: open_message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(open, open_message, Role::Assistant),
         ),
         (
             open,
@@ -66,24 +60,11 @@ fn crashed_log(open: SessionId, done: SessionId) -> Vec<(SessionId, Event)> {
         ),
         (
             done,
-            Event::MessageStarted {
-                session: done,
-                message: done_message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(done, done_message, Role::Assistant),
         ),
         (
             done,
-            Event::MessageFinished {
-                session: done,
-                message: done_message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(done, done_message, Role::Assistant, FinishReason::Stop),
         ),
     ]
 }
@@ -248,21 +229,13 @@ async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
             });
         }
         let notice = MessageId::new();
-        events.push(Event::MessageStarted {
-            session: open,
-            message: notice,
-            role: Role::System,
-            agent: None,
-            model: None,
-        });
-        events.push(Event::MessageFinished {
-            session: open,
-            message: notice,
-            role: Role::System,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        });
+        events.push(crate::events::started(open, notice, Role::System));
+        events.push(crate::events::finished(
+            open,
+            notice,
+            Role::System,
+            FinishReason::Stop,
+        ));
         let Event::PermissionGrantIssued { grant, .. } = &events[2] else {
             panic!("turn grant")
         };

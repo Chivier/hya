@@ -607,21 +607,8 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
             .append_events(
                 sid,
                 vec![
-                    Event::MessageStarted {
-                        session: sid,
-                        message: extra,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::MessageFinished {
-                        session: sid,
-                        message: extra,
-                        role: Role::Assistant,
-                        finish: FinishReason::Stop,
-                        tokens: None,
-                        cause: None,
-                    },
+                    crate::events::started(sid, extra, Role::Assistant),
+                    crate::events::finished(sid, extra, Role::Assistant, FinishReason::Stop),
                 ],
             )
             .await

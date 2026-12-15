@@ -28,38 +28,11 @@ async fn migration_projection_and_idempotent_reducer() {
 
     for e in [
         created(s, None),
-        Event::MessageStarted {
-            session: s,
-            message: m,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
-        Event::TextStart {
-            session: s,
-            message: m,
-            part: p,
-        },
-        Event::TextDelta {
-            session: s,
-            message: m,
-            part: p,
-            delta: "Hello ".into(),
-        },
-        Event::TextDelta {
-            session: s,
-            message: m,
-            part: p,
-            delta: "world".into(),
-        },
-        Event::MessageFinished {
-            session: s,
-            message: m,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::started(s, m, Role::Assistant),
+        crate::events::text_start(s, m, p),
+        crate::events::text_delta(s, m, p, "Hello ".into()),
+        crate::events::text_delta(s, m, p, "world".into()),
+        crate::events::finished(s, m, Role::Assistant, FinishReason::Stop),
     ] {
         store.append_event(s, &e).await.unwrap();
     }
@@ -94,13 +67,7 @@ async fn replay_list_and_session_info_are_scoped_and_handle_hysec_ids() {
     for (s, titles) in [(a, ["a1", "a2"].as_slice()), (b, ["b1"].as_slice())] {
         for title in titles {
             store
-                .append_event(
-                    s,
-                    &Event::SessionTitled {
-                        session: s,
-                        title: (*title).into(),
-                    },
-                )
+                .append_event(s, &crate::events::title(s, (*title).into()))
                 .await
                 .unwrap();
         }
@@ -192,23 +159,11 @@ async fn delete_session_at_guards_root_growth_and_cascades_children() {
         .await
         .unwrap();
     store
-        .append_event(
-            other,
-            &Event::SessionTitled {
-                session: other,
-                title: "other".into(),
-            },
-        )
+        .append_event(other, &crate::events::title(other, "other".into()))
         .await
         .unwrap();
     let (grown, _) = store
-        .append_event(
-            root,
-            &Event::SessionTitled {
-                session: root,
-                title: "grown".into(),
-            },
-        )
+        .append_event(root, &crate::events::title(root, "grown".into()))
         .await
         .unwrap();
 

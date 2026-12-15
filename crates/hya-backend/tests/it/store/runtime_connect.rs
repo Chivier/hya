@@ -217,13 +217,7 @@ async fn read_only_connect_neither_migrates_nor_writes_projection_snapshots() {
     assert_eq!(snapshots, 0);
     assert!(
         reader
-            .append_event(
-                session,
-                &Event::SessionArchived {
-                    session,
-                    archived: 1.into(),
-                },
-            )
+            .append_event(session, &crate::events::archive(session, 1.into()),)
             .await
             .is_err()
     );
@@ -276,13 +270,7 @@ async fn database_uri_rejection_lexical_validation_and_literal_punctuation() {
     store.claim_runtime_owner(OwnerRunId::new()).unwrap();
     let session = SessionId::new();
     store
-        .append_event(
-            session,
-            &Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
-        )
+        .append_event(session, &crate::events::archive(session, 1.into()))
         .await
         .unwrap();
     assert!(std::path::Path::new(path).exists());
@@ -314,13 +302,7 @@ async fn warm_read_only_projection_observes_another_process() {
     let session = SessionId::new();
     let seed = SessionStore::connect(&db).await.unwrap();
     let (initial_seq, _) = seed
-        .append_event(
-            session,
-            &Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
-        )
+        .append_event(session, &crate::events::archive(session, 1.into()))
         .await
         .unwrap();
     drop(seed);

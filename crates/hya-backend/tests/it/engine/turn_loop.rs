@@ -402,16 +402,16 @@ impl Provider for OpaqueReasoningRoute {
                 message,
                 part,
                 ..
-            }) => Ok(Event::ReasoningEnd {
+            }) => Ok(crate::events::reasoning_end(
                 session,
                 message,
                 part,
-                provider_data: Some(json!({
+                Some(json!({
                     "type": "reasoning",
                     "id": part.to_string(),
                     "encrypted_content": blob,
                 })),
-            }),
+            )),
             other => other,
         })))
     }
@@ -685,36 +685,11 @@ impl Provider for GatedDeltaProvider {
         *self.request.lock().unwrap() = Some(req);
         let part = PartId::new();
         let events = vec![
-            Event::TextStart {
-                session,
-                message,
-                part,
-            },
-            Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: "hello".into(),
-            },
-            Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: " world".into(),
-            },
-            Event::TextEnd {
-                session,
-                message,
-                part,
-            },
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::text_start(session, message, part),
+            crate::events::text_delta(session, message, part, "hello".into()),
+            crate::events::text_delta(session, message, part, " world".into()),
+            crate::events::text_end(session, message, part),
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         ];
         let release = Arc::clone(&self.release);
         Ok(Box::pin(stream::unfold(
@@ -755,29 +730,22 @@ impl Provider for PartialFailureProvider {
         let reasoning = PartId::new();
         let part = PartId::new();
         Ok(Box::pin(stream::iter([
-            Ok(Event::ReasoningStart {
+            Ok(crate::events::reasoning_start(
+                session, message, reasoning, None,
+            )),
+            Ok(crate::events::reasoning_delta(
                 session,
                 message,
-                part: reasoning,
-                reason: None,
-            }),
-            Ok(Event::ReasoningDelta {
-                session,
-                message,
-                part: reasoning,
-                delta: "partial thought".into(),
-            }),
-            Ok(Event::TextStart {
-                session,
-                message,
-                part,
-            }),
-            Ok(Event::TextDelta {
+                reasoning,
+                "partial thought".into(),
+            )),
+            Ok(crate::events::text_start(session, message, part)),
+            Ok(crate::events::text_delta(
                 session,
                 message,
                 part,
-                delta: "partial".into(),
-            }),
+                "partial".into(),
+            )),
             Err(ProviderError::Decode("invalid event payload".into())),
         ])))
     }
@@ -811,26 +779,12 @@ async fn live_delta_flood_does_not_lag_host_observers() {
     let lifecycle = Envelope {
         seq: hya_native_v3_wire::domain::EventSeq(1),
         ts_millis: 0,
-        event: Event::TextStart {
-            session,
-            message,
-            part,
-        },
+        event: crate::events::text_start(session, message, part),
     };
     engine.publish_envelopes(vec![lifecycle.clone()]);
     let deltas = [
-        Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: "text".into(),
-        },
-        Event::ReasoningDelta {
-            session,
-            message,
-            part,
-            delta: "reason".into(),
-        },
+        crate::events::text_delta(session, message, part, "text".into()),
+        crate::events::reasoning_delta(session, message, part, "reason".into()),
         Event::ToolInputDelta {
             session,
             message,
@@ -1529,12 +1483,7 @@ async fn slow_event_observer_does_not_block_append_events() {
         engine.emit_for_actor(
             None,
             session,
-            Event::Extension {
-                session,
-                bundle: "acme/slow".into(),
-                kind: "first".into(),
-                payload: json!({}),
-            },
+            crate::events::extension(session, "acme/slow".into(), "first".into(), json!({})),
         ),
     )
     .await
@@ -1553,12 +1502,7 @@ async fn slow_event_observer_does_not_block_append_events() {
         engine.emit_for_actor(
             None,
             session,
-            Event::Extension {
-                session,
-                bundle: "acme/slow".into(),
-                kind: "second".into(),
-                payload: json!({}),
-            },
+            crate::events::extension(session, "acme/slow".into(), "second".into(), json!({})),
         ),
     )
     .await

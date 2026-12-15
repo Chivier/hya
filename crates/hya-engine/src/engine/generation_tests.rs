@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{AgentName, Envelope, Event, ModelRef, SessionId, SessionKind};
+use hya_native_v3_wire::domain::{AgentName, Envelope, ModelRef, SessionId, SessionKind};
 use hya_store::store::{
     ReducerBatch, ReducerRegistry, ReducerState, SessionStore, StateHandle, StatefulReducer,
     StoreError,
@@ -251,12 +251,7 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
     store
         .append_event(
             c1,
-            &Event::Extension {
-                session: c1,
-                bundle: "acme.gen".into(),
-                kind: "ping".into(),
-                payload: serde_json::json!({}),
-            },
+            &crate::events::extension(c1, "acme.gen".into(), "ping".into(), serde_json::json!({})),
         )
         .await
         .unwrap();

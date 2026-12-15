@@ -97,37 +97,11 @@ fn message_events(session: SessionId, text: &str) -> Vec<Event> {
     let message = MessageId::new();
     let part = PartId::new();
     vec![
-        Event::MessageStarted {
-            session,
-            message,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
-        Event::TextStart {
-            session,
-            message,
-            part,
-        },
-        Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: text.to_string(),
-        },
-        Event::TextEnd {
-            session,
-            message,
-            part,
-        },
-        Event::MessageFinished {
-            session,
-            message,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::started(session, message, Role::Assistant),
+        crate::events::text_start(session, message, part),
+        crate::events::text_delta(session, message, part, text.to_string()),
+        crate::events::text_end(session, message, part),
+        crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
     ]
 }
 
@@ -183,13 +157,7 @@ async fn cancelled_writer_acquire_does_not_close_pinned_writer() {
             let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
             let session = SessionId::new();
             store
-                .append_events(
-                    session,
-                    vec![Event::SessionArchived {
-                        session,
-                        archived: 1.into(),
-                    }],
-                )
+                .append_events(session, vec![crate::events::archive(session, 1.into())])
                 .await
                 .unwrap();
 
@@ -211,10 +179,7 @@ async fn cancelled_writer_acquire_does_not_close_pinned_writer() {
             store
                 .append_events(
                     session,
-                    vec![Event::SessionTitled {
-                        session,
-                        title: "after-cancel".into(),
-                    }],
+                    vec![crate::events::title(session, "after-cancel".into())],
                 )
                 .await
                 .unwrap();
@@ -265,10 +230,7 @@ async fn write_stall_degrades_preserves_projection_parity_session_exists_and_exa
                 .unwrap();
             let _ = store.read_projection(session_a).await.unwrap();
 
-            let warmed = Event::SessionTitled {
-                session: session_a,
-                title: "healthy-warmed".into(),
-            };
+            let warmed = crate::events::title(session_a, "healthy-warmed".into());
             all_a.extend(
                 store
                     .append_events(session_a, vec![warmed.clone()])
@@ -308,10 +270,7 @@ async fn write_stall_degrades_preserves_projection_parity_session_exists_and_exa
             assert!(store.session_exists(session_b).await.unwrap());
             assert!(!store.session_exists(SessionId::new()).await.unwrap());
 
-            let title_a = Event::SessionTitled {
-                session: session_a,
-                title: "degraded-title".into(),
-            };
+            let title_a = crate::events::title(session_a, "degraded-title".into());
             let mut extra_a = vec![title_a];
             extra_a.extend(message_events(session_a, "reply during stall"));
             all_a.extend(
@@ -367,10 +326,7 @@ async fn non_append_while_degraded_refuses_immediately_and_preserves_queue() {
             let (seq1, ts1) = store.append_event(session, &e1).await.unwrap();
 
             case.policy.hold_wal_writes(true);
-            let e2 = Event::SessionTitled {
-                session,
-                title: "queued-while-stalled".into(),
-            };
+            let e2 = crate::events::title(session, "queued-while-stalled".into());
             let (seq2, ts2) = store.append_event(session, &e2).await.unwrap();
             assert!(matches!(store.health(), StoreHealth::Degraded { .. }));
 
@@ -403,10 +359,7 @@ async fn non_append_while_degraded_refuses_immediately_and_preserves_queue() {
             ));
 
             let t1 = Instant::now();
-            let e3 = Event::SessionTitled {
-                session,
-                title: "queued-final".into(),
-            };
+            let e3 = crate::events::title(session, "queued-final".into());
             let (seq3, ts3) = store.append_event(session, &e3).await.unwrap();
             assert_eq!((seq1, seq2, seq3), (EventSeq(1), EventSeq(2), EventSeq(3)));
             assert!(t1.elapsed() < Duration::from_millis(60));
@@ -472,23 +425,11 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
 
                 case.policy.hold_wal_writes(true);
                 store
-                    .append_event(
-                        session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "catchup-e2".into(),
-                        },
-                    )
+                    .append_event(session, &crate::events::title(session, "catchup-e2".into()))
                     .await
                     .unwrap();
                 store
-                    .append_event(
-                        session,
-                        &Event::SessionArchived {
-                            session,
-                            archived: 2.into(),
-                        },
-                    )
+                    .append_event(session, &crate::events::archive(session, 2.into()))
                     .await
                     .unwrap();
                 assert!(matches!(store.health(), StoreHealth::Degraded { .. }));
@@ -567,10 +508,7 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
                         c_store
                             .append_event(
                                 session,
-                                &Event::SessionTitled {
-                                    session,
-                                    title: "c-committed".into(),
-                                },
+                                &crate::events::title(session, "c-committed".into()),
                             )
                             .await
                     });
@@ -584,24 +522,12 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
                     );
                     c.await.unwrap().unwrap();
                     assert!(matches!(st.health(), StoreHealth::Degraded { .. }));
-                    st.append_event(
-                        session,
-                        &Event::SessionArchived {
-                            session,
-                            archived: 9.into(),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                    st.append_event(
-                        session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "halt-here".into(),
-                        },
-                    )
-                    .await
-                    .unwrap();
+                    st.append_event(session, &crate::events::archive(session, 9.into()))
+                        .await
+                        .unwrap();
+                    st.append_event(session, &crate::events::title(session, "halt-here".into()))
+                        .await
+                        .unwrap();
                     pol.hold_wal_writes(false);
 
                     let ro = SessionStore::connect_read_only(dbp.to_str().unwrap())
@@ -675,10 +601,7 @@ async fn raw_tx_commit_updates_warm_cache_and_prevents_stale_cold_fold() {
             hya_backend::store::append_event_in_transaction(
                 &mut tx,
                 warm,
-                Event::SessionTitled {
-                    session: warm,
-                    title: "warm-raw-tx".into(),
-                },
+                crate::events::title(warm, "warm-raw-tx".into()),
             )
             .await
             .unwrap();
@@ -726,10 +649,7 @@ async fn raw_tx_commit_updates_warm_cache_and_prevents_stale_cold_fold() {
                 hya_backend::store::append_event_in_transaction(
                     &mut rtx,
                     cold,
-                    Event::SessionTitled {
-                        session: cold,
-                        title: "cold-raw-tx".into(),
-                    },
+                    crate::events::title(cold, "cold-raw-tx".into()),
                 )
                 .await
                 .unwrap();
@@ -782,30 +702,21 @@ async fn degraded_flush_logical_error_halts_without_dropping_or_overwriting_reas
             let (seq2, _) = store
                 .append_event(
                     session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "triggers-degrade".into(),
-                    },
+                    &crate::events::title(session, "triggers-degrade".into()),
                 )
                 .await
                 .unwrap();
             let (seq3, _) = store
                 .append_event(
                     session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "forbidden-degraded".into(),
-                    },
+                    &crate::events::title(session, "forbidden-degraded".into()),
                 )
                 .await
                 .unwrap();
             let (seq4, _) = store
                 .append_event(
                     session,
-                    &Event::SessionArchived {
-                        session,
-                        archived: 1.into(),
-                    },
+                    &crate::events::archive(session, 1.into()),
                 )
                 .await
                 .unwrap();
@@ -974,10 +885,7 @@ async fn queued_blobs_and_baseline_accounting_parity_and_overflow() {
                 .append_events_with_blobs(
                     session,
                     &[("h1".into(), b1.clone()), ("h3".into(), b3.clone())],
-                    vec![Event::SessionTitled {
-                        session,
-                        title: "with-blobs".into(),
-                    }],
+                    vec![crate::events::title(session, "with-blobs".into())],
                 )
                 .await
                 .unwrap();
@@ -1200,10 +1108,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
                 let env = hya_backend::store::append_event_in_transaction(
                     &mut tx,
                     session,
-                    Event::SessionTitled {
-                        session,
-                        title: "dropped-after-insert".into(),
-                    },
+                    crate::events::title(session, "dropped-after-insert".into()),
                 )
                 .await
                 .unwrap();
@@ -1211,13 +1116,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
                 env.seq
             };
             let (seq_after_drop, _) = store
-                .append_event(
-                    session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "after-drop".into(),
-                    },
-                )
+                .append_event(session, &crate::events::title(session, "after-drop".into()))
                 .await
                 .unwrap();
             assert_eq!(seq_after_drop, dropped_seq);
@@ -1227,10 +1126,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
             let enospc_seq = hya_backend::store::append_event_in_transaction(
                 &mut tx_err,
                 session,
-                Event::SessionTitled {
-                    session,
-                    title: "x".repeat(200_000),
-                },
+                crate::events::title(session, "x".repeat(200_000)),
             )
             .await
             .map(|e| e.seq);
@@ -1240,10 +1136,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
             let (seq_after_err, _) = store
                 .append_event(
                     session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "after-enospc".into(),
-                    },
+                    &crate::events::title(session, "after-enospc".into()),
                 )
                 .await
                 .unwrap();
@@ -1257,13 +1150,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
             let ahead_store = store.clone();
             let ahead = tokio::spawn(async move {
                 ahead_store
-                    .append_event(
-                        session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "ahead".into(),
-                        },
-                    )
+                    .append_event(session, &crate::events::title(session, "ahead".into()))
                     .await
             });
             let pol = Arc::clone(&case.policy);
@@ -1290,10 +1177,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
             let archive = hya_backend::store::append_event_in_transaction(
                 &mut tx_cancel,
                 session,
-                Event::SessionArchived {
-                    session,
-                    archived: 1.into(),
-                },
+                crate::events::archive(session, 1.into()),
             )
             .await
             .unwrap();
@@ -1320,10 +1204,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
                 Duration::from_secs(3),
                 store.append_event(
                     session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "after-cancelled-ok".into(),
-                    },
+                    &crate::events::title(session, "after-cancelled-ok".into()),
                 ),
             )
             .await
@@ -1348,10 +1229,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
                 let archive2 = hya_backend::store::append_event_in_transaction(
                     &mut tx,
                     session,
-                    Event::SessionArchived {
-                        session,
-                        archived: 2.into(),
-                    },
+                    crate::events::archive(session, 2.into()),
                 )
                 .await
                 .unwrap();
@@ -1371,10 +1249,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
                     Duration::from_secs(2),
                     store.append_event(
                         session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "after-cancelled-err".into(),
-                        },
+                        &crate::events::title(session, "after-cancelled-err".into()),
                     ),
                 )
                 .await
@@ -1393,10 +1268,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
                     hya_backend::store::append_event_in_transaction(
                         &mut tx,
                         session,
-                        Event::SessionTitled {
-                            session,
-                            title: "panic-open".into(),
-                        },
+                        crate::events::title(session, "panic-open".into()),
                     )
                     .await
                     .unwrap();
@@ -1408,10 +1280,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
             store
                 .append_event(
                     session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "after-panic".into(),
-                    },
+                    &crate::events::title(session, "after-panic".into()),
                 )
                 .await
                 .unwrap();
@@ -1551,15 +1420,9 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
                     if trig_rx.await.is_err() {
                         return;
                     }
-                    st.append_event(
-                        target,
-                        &Event::SessionTitled {
-                            session: target,
-                            title: title.into(),
-                        },
-                    )
-                    .await
-                    .unwrap();
+                    st.append_event(target, &crate::events::title(target, title.into()))
+                        .await
+                        .unwrap();
                     if is_shm {
                         pol.fail_reader_shm_locks.store(true, Ordering::Relaxed);
                     } else if is_stall {
@@ -1593,13 +1456,7 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
                     // Confirm the fallback prefix was not cached.
                     case.policy.hold_wal_writes(true);
                     store
-                        .append_event(
-                            warmup,
-                            &Event::SessionTitled {
-                                session: warmup,
-                                title: "degrade".into(),
-                            },
-                        )
+                        .append_event(warmup, &crate::events::title(warmup, "degrade".into()))
                         .await
                         .unwrap();
                     assert!(store.read_projection(target).await.is_err());
@@ -1674,10 +1531,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
                 let (s2, _) = store
                     .append_event(
                         session,
-                        &Event::SessionTitled {
-                            session,
-                            title: format!("after-{mode}"),
-                        },
+                        &crate::events::title(session, format!("after-{mode}")),
                     )
                     .await
                     .unwrap();
@@ -1747,10 +1601,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
                     foreign
                         .append_event(
                             session,
-                            &Event::SessionTitled {
-                                session,
-                                title: "foreign".into(),
-                            },
+                            &crate::events::title(session, "foreign".into()),
                         )
                         .await
                         .unwrap();
@@ -1759,10 +1610,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
                     .append_events_with_blobs(
                         session,
                         &[("qblob".into(), b"queued-blob".to_vec())],
-                        vec![Event::SessionArchived {
-                            session,
-                            archived: 1.into(),
-                        }],
+                        vec![crate::events::archive(session, 1.into())],
                     )
                     .await
                     .unwrap();
@@ -1887,10 +1735,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
                     .execute(&mut external)
                     .await
                     .unwrap();
-                let ev2 = Event::SessionTitled {
-                    session,
-                    title: "same-event".into(),
-                };
+                let ev2 = crate::events::title(session, "same-event".into());
                 let envelopes = store
                     .append_events(session, vec![ev2.clone()])
                     .await
@@ -1912,13 +1757,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
 
                 wait_until_healthy(&store, Duration::from_secs(5)).await;
                 let (seq3, _) = store
-                    .append_event(
-                        session,
-                        &Event::SessionArchived {
-                            session,
-                            archived: 1.into(),
-                        },
-                    )
+                    .append_event(session, &crate::events::archive(session, 1.into()))
                     .await
                     .unwrap();
                 assert_eq!(seq3.0, 3);
@@ -1968,10 +1807,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
                     .await
                     .unwrap();
 
-                let ours = Event::SessionTitled {
-                    session,
-                    title: "our-title".into(),
-                };
+                let ours = crate::events::title(session, "our-title".into());
                 let envelopes = store
                     .append_events(session, vec![ours.clone()])
                     .await
@@ -1980,10 +1816,10 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
                 assert!(matches!(store.health(), StoreHealth::Degraded { .. }));
 
                 let foreign_payload = if diff_payload {
-                    serde_json::to_string(&Event::SessionTitled {
+                    serde_json::to_string(&crate::events::title(
                         session,
-                        title: "foreign-writer-title".into(),
-                    })
+                        "foreign-writer-title".into(),
+                    ))
                     .unwrap()
                 } else {
                     serde_json::to_string(&ours).unwrap()
@@ -2175,14 +2011,8 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
                 assert!(first.is_empty());
 
                 case.policy.enospc.store(true, Ordering::Relaxed);
-                let ev1 = Event::SessionTitled {
-                    session,
-                    title: "unpersisted-1".into(),
-                };
-                let ev2 = Event::SessionArchived {
-                    session,
-                    archived: 1.into(),
-                };
+                let ev1 = crate::events::title(session, "unpersisted-1".into());
+                let ev2 = crate::events::archive(session, 1.into());
                 let blob = b"blob-payload-12345";
                 let expected_bytes = serde_json::to_string(&ev1).unwrap().len()
                     + serde_json::to_string(&ev2).unwrap().len()
@@ -2239,10 +2069,7 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
                 store
                     .append_event(
                         session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "stall-recovered".into(),
-                        },
+                        &crate::events::title(session, "stall-recovered".into()),
                     )
                     .await
                     .unwrap();
@@ -2284,10 +2111,7 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
                 store
                     .append_event(
                         session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "halted".into(),
-                        },
+                        &crate::events::title(session, "halted".into()),
                     )
                     .await
                     .unwrap();
@@ -2315,10 +2139,7 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
                     .unwrap();
                 let session = SessionId::new();
                 let ev1 = session_created_event(session, &case.dir);
-                let ev2 = Event::SessionTitled {
-                    session,
-                    title: "mem-only".into(),
-                };
+                let ev2 = crate::events::title(session, "mem-only".into());
                 let blob = b"memory-blob-payload-xyz";
                 let expected_bytes = serde_json::to_string(&ev1).unwrap().len()
                     + serde_json::to_string(&ev2).unwrap().len()
@@ -2388,11 +2209,7 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
                     agent: Some(AgentName::new("hya")),
                     model: Some(ModelRef::new("fake/model")),
                 },
-                Event::TextStart {
-                    session,
-                    message: msg,
-                    part,
-                },
+                crate::events::text_start(session, msg, part),
             ];
             store_a
                 .append_events(session, start_batch.clone())
@@ -2420,12 +2237,7 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
                     fault_case.policy.enospc.store(false, Ordering::Relaxed);
                 }
 
-                let ev = Event::TextDelta {
-                    session,
-                    message: msg,
-                    part,
-                    delta: format!("[{step:03}]"),
-                };
+                let ev = crate::events::text_delta(session, msg, part, format!("[{step:03}]"));
                 if step.is_multiple_of(20) {
                     let hash = format!("parity-blob-{step:03}");
                     let content = format!("blob-bytes-for-step-{step:03}").into_bytes();
@@ -2468,14 +2280,7 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
                 }
             }
 
-            let finish_ev = Event::MessageFinished {
-                session,
-                message: msg,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            };
+            let finish_ev = crate::events::finished(session, msg, Role::Assistant, FinishReason::Stop);
             store_a.append_event(session, &finish_ev).await.unwrap();
             store_b.append_event(session, &finish_ev).await.unwrap();
 
@@ -2553,22 +2358,13 @@ async fn transient_stat_error_recovers_preserves_raw_tx_health_and_clean_exit() 
                 store
                     .append_event(
                         session,
-                        &Event::SessionTitled {
-                            session,
-                            title: "during-eacces".into(),
-                        },
+                        &crate::events::title(session, "during-eacces".into()),
                     )
                     .await
                     .unwrap();
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
                 store
-                    .append_event(
-                        session,
-                        &Event::SessionArchived {
-                            session,
-                            archived: 1.into(),
-                        },
-                    )
+                    .append_event(session, &crate::events::archive(session, 1.into()))
                     .await
                     .unwrap();
                 assert!(matches!(

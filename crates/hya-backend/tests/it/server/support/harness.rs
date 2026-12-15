@@ -46,30 +46,10 @@ pub fn default_caps() -> Capabilities {
 pub fn text_events(session: SessionId, message: MessageId, text: &str) -> Vec<Event> {
     let part = PartId::new();
     vec![
-        Event::TextStart {
-            session,
-            message,
-            part,
-        },
-        Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: text.to_owned(),
-        },
-        Event::TextEnd {
-            session,
-            message,
-            part,
-        },
-        Event::MessageFinished {
-            session,
-            message,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::text_start(session, message, part),
+        crate::events::text_delta(session, message, part, text.to_owned()),
+        crate::events::text_end(session, message, part),
+        crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
     ]
 }
 

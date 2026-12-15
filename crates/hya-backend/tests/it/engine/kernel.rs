@@ -119,44 +119,12 @@ impl Fixture {
             .append_events(
                 session,
                 vec![
-                    Event::MessageStarted {
-                        session,
-                        message: user,
-                        role: Role::User,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::TextStart {
-                        session,
-                        message: user,
-                        part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: user,
-                        part,
-                        delta: prompt.to_string(),
-                    },
-                    Event::TextEnd {
-                        session,
-                        message: user,
-                        part,
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message: user,
-                        role: Role::User,
-                        finish: FinishReason::Stop,
-                        tokens: None,
-                        cause: None,
-                    },
-                    Event::MessageStarted {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
+                    crate::events::started(session, user, Role::User),
+                    crate::events::text_start(session, user, part),
+                    crate::events::text_delta(session, user, part, prompt.to_string()),
+                    crate::events::text_end(session, user, part),
+                    crate::events::finished(session, user, Role::User, FinishReason::Stop),
+                    crate::events::started(session, message, Role::Assistant),
                 ],
             )
             .await
@@ -4310,41 +4278,20 @@ impl Rewriter for Probe {
             let head = messages.iter().rposition(|m| m.role == Role::User).unwrap();
             let (marker, part) = (MessageId::new(), PartId::new());
             let mut events = vec![
-                Event::MessageStarted {
+                crate::events::started(session, marker, Role::System),
+                crate::events::text_start(session, marker, part),
+                crate::events::text_delta(
                     session,
-                    message: marker,
-                    role: Role::System,
-                    agent: None,
-                    model: None,
-                },
-                Event::TextStart {
-                    session,
-                    message: marker,
+                    marker,
                     part,
-                },
-                Event::TextDelta {
-                    session,
-                    message: marker,
-                    part,
-                    delta: if self.fold {
+                    if self.fold {
                         format!("{COMPACT_CONTEXT_MARKER}\nfolded by the probe")
                     } else {
                         "a note from the probe".to_string()
                     },
-                },
-                Event::TextEnd {
-                    session,
-                    message: marker,
-                    part,
-                },
-                Event::MessageFinished {
-                    session,
-                    message: marker,
-                    role: Role::System,
-                    finish: FinishReason::Stop,
-                    tokens: None,
-                    cause: None,
-                },
+                ),
+                crate::events::text_end(session, marker, part),
+                crate::events::finished(session, marker, Role::System, FinishReason::Stop),
             ];
             if self.fold {
                 events.push(Event::ContextCompacted {

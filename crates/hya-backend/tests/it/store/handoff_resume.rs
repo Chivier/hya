@@ -30,13 +30,7 @@ async fn open_turn(store: &SessionStore, session: SessionId) -> MessageId {
     store
         .append_event(
             session,
-            &Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            &crate::events::started(session, message, Role::Assistant),
         )
         .await
         .unwrap();
@@ -125,13 +119,7 @@ async fn restore_lifecycle_survives_new_owner_replaces_unconsumed_and_clears_on_
         .await
         .unwrap();
     store
-        .append_event(
-            archived,
-            &Event::SessionArchived {
-                session: archived,
-                archived: 123.into(),
-            },
-        )
+        .append_event(archived, &crate::events::archive(archived, 123.into()))
         .await
         .unwrap();
     assert!(
@@ -164,13 +152,13 @@ async fn restore_reports_noncompleted_tools_and_interrupted_children() {
     for name in ["completed", "errored", "denied", "pending", "running"] {
         let part = PartId::new();
         let call = ToolCallId::new();
-        events.push(Event::ToolInputStart {
+        events.push(crate::events::tool_input_start(
             session,
             message,
             part,
             call,
-            name: ToolName::new(name),
-        });
+            ToolName::new(name),
+        ));
         if name == "pending" {
             continue;
         }
@@ -278,10 +266,7 @@ async fn shutdown_resume_only_for_unarchived_roots() {
         .append_events(
             archived,
             vec![
-                Event::SessionArchived {
-                    session: archived,
-                    archived: 123.into(),
-                },
+                crate::events::archive(archived, 123.into()),
                 cancelled(archived, message),
             ],
         )
@@ -305,13 +290,7 @@ async fn shutdown_resume_honors_archive_changes_after_projection_snapshot() {
         create(&store, session).await;
         if snapshot_archived {
             store
-                .append_event(
-                    session,
-                    &Event::SessionArchived {
-                        session,
-                        archived: 123.into(),
-                    },
-                )
+                .append_event(session, &crate::events::archive(session, 123.into()))
                 .await
                 .unwrap();
         }
@@ -321,10 +300,7 @@ async fn shutdown_resume_honors_archive_changes_after_projection_snapshot() {
         let archive_change = if snapshot_archived {
             Event::SessionUnarchived { session }
         } else {
-            Event::SessionArchived {
-                session,
-                archived: 456.into(),
-            }
+            crate::events::archive(session, 456.into())
         };
         store.append_event(session, &archive_change).await.unwrap();
         let message = open_turn(&store, session).await;

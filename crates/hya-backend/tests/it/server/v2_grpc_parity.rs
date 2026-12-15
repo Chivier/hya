@@ -1064,24 +1064,9 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
                         project: None,
                         kind: SessionKind::Project,
                     },
-                    Event::MessageStarted {
-                        session,
-                        message: user_msg,
-                        role: Role::User,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::TextStart {
-                        session,
-                        message: user_msg,
-                        part: user_part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: user_msg,
-                        part: user_part,
-                        delta: "AAAA".into(),
-                    },
+                    crate::events::started(session, user_msg, Role::User),
+                    crate::events::text_start(session, user_msg, user_part),
+                    crate::events::text_delta(session, user_msg, user_part, "AAAA".into()),
                     Event::MessageStarted {
                         session,
                         message: asst_msg,
@@ -1089,25 +1074,9 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
                         agent: Some("build".into()),
                         model: None,
                     },
-                    Event::TextStart {
-                        session,
-                        message: asst_msg,
-                        part: asst_part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: asst_msg,
-                        part: asst_part,
-                        delta: "1111".into(),
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message: asst_msg,
-                        role: Role::Assistant,
-                        finish: FinishReason::Stop,
-                        cause: None,
-                        tokens: None,
-                    },
+                    crate::events::text_start(session, asst_msg, asst_part),
+                    crate::events::text_delta(session, asst_msg, asst_part, "1111".into()),
+                    crate::events::finished(session, asst_msg, Role::Assistant, FinishReason::Stop),
                 ],
             )
             .await
@@ -1161,18 +1130,8 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
         .append_events(
             session,
             vec![
-                Event::TextReplace {
-                    session,
-                    message: user_msg,
-                    part: user_part,
-                    text: "BBBB".into(),
-                },
-                Event::TextReplace {
-                    session,
-                    message: asst_msg,
-                    part: asst_part,
-                    text: "2222".into(),
-                },
+                crate::events::text_replace(session, user_msg, user_part, "BBBB".into()),
+                crate::events::text_replace(session, asst_msg, asst_part, "2222".into()),
             ],
         )
         .await

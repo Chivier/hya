@@ -1106,12 +1106,7 @@ fn core_and_ticks(session: SessionId) -> Vec<Event> {
 }
 
 fn extension(session: SessionId, bundle: &str, kind: &str) -> Event {
-    Event::Extension {
-        session,
-        bundle: bundle.into(),
-        kind: kind.into(),
-        payload: serde_json::Value::Null,
-    }
+    crate::events::extension(session, bundle.into(), kind.into(), serde_json::Value::Null)
 }
 
 async fn snapshot_seq(store: &SessionStore, session: SessionId) -> Option<u64> {
@@ -1722,12 +1717,12 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
 
     let (_db, store, mut external) = Db::open_with_ops(WRITE_TIMEOUT, 16).await;
     let session = SessionId::new();
-    let extension = Event::Extension {
+    let extension = crate::events::extension(
         session,
-        bundle: "test".into(),
-        kind: "registered".into(),
-        payload: serde_json::json!({}),
-    };
+        "test".into(),
+        "registered".into(),
+        serde_json::json!({}),
+    );
     let (first, _) = store.append_event(session, &extension).await.unwrap();
     let old_projection = store.read_projection_shared(session).await.unwrap();
     let (last, _) = store
@@ -1980,12 +1975,12 @@ async fn extension_lookup_refuses_a_degraded_disk_only_view() {
     let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
     let (mut started, release) = gate_writes(&store).await;
     let session = SessionId::new();
-    let event = Event::Extension {
+    let event = crate::events::extension(
         session,
-        bundle: "test".into(),
-        kind: "pending".into(),
-        payload: serde_json::Value::Null,
-    };
+        "test".into(),
+        "pending".into(),
+        serde_json::Value::Null,
+    );
     let mut append = Box::pin(store.append_event(session, &event));
     assert!(poll!(&mut append).is_pending());
     tokio::time::timeout(WRITE_TIMEOUT, started.recv())
@@ -2075,10 +2070,7 @@ async fn cold_fold_and_rollback_keep_exact_watermarks_after_many_sessions() {
         crate::store::append_event_in_transaction(
             &mut tx,
             historical,
-            Event::SessionTitled {
-                session: historical,
-                title: "historical".into(),
-            },
+            crate::events::title(historical, "historical".into()),
         )
         .await
         .unwrap();
@@ -2203,24 +2195,9 @@ mod projection_contention {
                 let id = MessageId::new();
                 let part = PartId::new();
                 events.extend([
-                    Event::MessageStarted {
-                        session,
-                        message: id,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::TextStart {
-                        session,
-                        message: id,
-                        part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: id,
-                        part,
-                        delta: "x".repeat(512),
-                    },
+                    crate::events::started(session, id, Role::Assistant),
+                    crate::events::text_start(session, id, part),
+                    crate::events::text_delta(session, id, part, "x".repeat(512)),
                 ]);
             }
             for bundle in ["one", "two", "three", "four"] {
@@ -2232,18 +2209,8 @@ mod projection_contention {
                 });
             }
             events.extend([
-                Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::started(session, message, Role::Assistant),
+                crate::events::text_start(session, message, part),
             ]);
             let mut tx = store.begin_transaction().await.unwrap();
             for event in events {
@@ -2256,12 +2223,7 @@ mod projection_contention {
             let env = Envelope {
                 seq: EventSeq(held.last_seq + 1),
                 ts_millis: 1,
-                event: Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: "delta".into(),
-                },
+                event: crate::events::text_delta(session, message, part, "delta".into()),
             };
             let cache = &queue.0.0.projections;
             let bytes = super::read_in_code_tests::count_allocations(|| {
@@ -2329,12 +2291,12 @@ mod projection_contention {
             .unwrap();
         let base = store.read_projection_shared(session).await.unwrap();
         store.projections.remove_all([session]);
-        let tail = Event::Extension {
+        let tail = crate::events::extension(
             session,
-            bundle: "paused".into(),
-            kind: "gate".into(),
-            payload: serde_json::Value::Null,
-        };
+            "paused".into(),
+            "gate".into(),
+            serde_json::Value::Null,
+        );
         let tail_seq = store.append_event(session, &tail).await.unwrap().0;
         let snapshot = queue.begin_fold(session);
         let mut conn = store.read_pool.acquire().await.unwrap();
@@ -2751,13 +2713,7 @@ async fn event_log_rows(external: &mut SqliteConnection) -> i64 {
 }
 
 fn titled(session: SessionId, title: &str) -> Vec<(SessionId, Event)> {
-    vec![(
-        session,
-        Event::SessionTitled {
-            session,
-            title: title.into(),
-        },
-    )]
+    vec![(session, crate::events::title(session, title.into()))]
 }
 
 #[tokio::test]

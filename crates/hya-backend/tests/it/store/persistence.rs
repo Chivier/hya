@@ -66,13 +66,11 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
         store
             .append_event(
                 session,
-                &Event::MessageStarted {
+                &crate::events::started(
                     session,
-                    message: hya_native_v3_wire::domain::MessageId::new(),
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                    hya_native_v3_wire::domain::MessageId::new(),
+                    Role::Assistant,
+                ),
             )
             .await
             .unwrap();
@@ -136,13 +134,7 @@ async fn concurrent_appends_do_not_lock() {
             let session = SessionId::new();
             for i in 0..10 {
                 store
-                    .append_event(
-                        session,
-                        &Event::SessionTitled {
-                            session,
-                            title: format!("t{i}"),
-                        },
-                    )
+                    .append_event(session, &crate::events::title(session, format!("t{i}")))
                     .await
                     .unwrap();
             }

@@ -716,14 +716,7 @@ impl Provider for EffortProvider {
     ) -> Result<EventStream, ProviderError> {
         self.0.lock().unwrap().push(req);
         Ok(Box::pin(futures::stream::iter([Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }
@@ -810,22 +803,14 @@ impl Provider for EchoAttributionProvider {
         let part = PartId::new();
         Ok(Box::pin(futures::stream::iter(
             [
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::text_start(session, message, part),
                 Event::TextDelta {
                     session,
                     message,
                     part,
                     delta: format!("answered by {}", req.model),
                 },
-                Event::TextEnd {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::text_end(session, message, part),
                 Event::MessageFinished {
                     session,
                     message,

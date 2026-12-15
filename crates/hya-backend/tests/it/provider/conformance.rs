@@ -171,14 +171,7 @@ impl Provider for RecordingProvider {
     ) -> Result<EventStream, ProviderError> {
         *self.recorded.lock().unwrap() = Some(req);
         Ok(Box::pin(futures::stream::iter(vec![Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }

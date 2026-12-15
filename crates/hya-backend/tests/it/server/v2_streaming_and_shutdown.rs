@@ -61,30 +61,20 @@ impl Provider for StreamingTextProvider {
             });
         }
         let part = PartId::new();
-        let mut events = vec![Event::TextStart {
-            session,
-            message,
-            part,
-        }];
+        let mut events = vec![crate::events::text_start(session, message, part)];
         events.extend(CHUNKS.iter().map(|c| Event::TextDelta {
             session,
             message,
             part,
             delta: (*c).into(),
         }));
-        events.push(Event::TextEnd {
+        events.push(crate::events::text_end(session, message, part));
+        events.push(crate::events::finished(
             session,
             message,
-            part,
-        });
-        events.push(Event::MessageFinished {
-            session,
-            message,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        });
+            Role::Assistant,
+            FinishReason::Stop,
+        ));
         Ok(Box::pin(futures::stream::iter(events).then(
             |ev| async move {
                 tokio::task::yield_now().await;

@@ -361,12 +361,7 @@ mod tests {
         bus.publish(Envelope {
             seq: EventSeq(0),
             ts_millis: 1,
-            event: Event::TextDelta {
-                session: s2,
-                message: MessageId::new(),
-                part: PartId::new(),
-                delta: "tok".into(),
-            },
+            event: crate::events::text_delta(s2, MessageId::new(), PartId::new(), "tok".into()),
         });
         assert!(matches!(
             rx_s1.try_recv(),
@@ -382,10 +377,7 @@ mod tests {
         bus.publish(Envelope {
             seq: EventSeq(1),
             ts_millis: 2,
-            event: Event::SessionTitled {
-                session: s1,
-                title: "hi".into(),
-            },
+            event: crate::events::title(s1, "hi".into()),
         });
         assert!(rx_s1.try_recv().is_ok());
         assert!(rx_root.try_recv().is_ok());

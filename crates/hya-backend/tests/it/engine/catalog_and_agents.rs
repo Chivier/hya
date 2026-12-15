@@ -354,14 +354,12 @@ impl Provider for RecordingProvider {
             let (release, finish) = (release.clone(), self.finish);
             return Ok(Box::pin(stream::once(async move {
                 release.notified().await;
-                Ok(Event::MessageFinished {
+                Ok(crate::events::finished(
                     session,
                     message,
-                    role: Role::Assistant,
+                    Role::Assistant,
                     finish,
-                    tokens: None,
-                    cause: None,
-                })
+                ))
             })));
         }
         let emit_tools = !self.first_round_tools.is_empty()
@@ -387,20 +385,18 @@ impl Provider for RecordingProvider {
             )));
         }
         Ok(Box::pin(stream::iter([
-            Ok(Event::TextDelta {
+            Ok(crate::events::text_delta(
                 session,
                 message,
-                part: PartId::new(),
-                delta: "Captured output".into(),
-            }),
-            Ok(Event::MessageFinished {
+                PartId::new(),
+                "Captured output".into(),
+            )),
+            Ok(crate::events::finished(
                 session,
                 message,
-                role: Role::Assistant,
-                finish: self.finish,
-                tokens: None,
-                cause: None,
-            }),
+                Role::Assistant,
+                self.finish,
+            )),
         ])))
     }
 }
@@ -1587,13 +1583,7 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     store_b.read_projection(sess_b).await.unwrap();
     let _stall = ShmWriteHold::acquire(&db_b);
     store_b
-        .append_event(
-            sess_b,
-            &Event::SessionTitled {
-                session: sess_b,
-                title: "degrade".into(),
-            },
-        )
+        .append_event(sess_b, &crate::events::title(sess_b, "degrade".into()))
         .await
         .unwrap();
     assert!(matches!(store_b.health(), StoreHealth::Degraded { .. }));

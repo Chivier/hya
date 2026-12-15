@@ -492,13 +492,7 @@ mod tests {
     }
 
     fn assistant_started(session: SessionId) -> Event {
-        Event::MessageStarted {
-            session,
-            message: MessageId::new(),
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        }
+        crate::events::started(session, MessageId::new(), Role::Assistant)
     }
 
     #[tokio::test]
@@ -765,10 +759,7 @@ mod tests {
         let (delegated_seq, _) = old_store
             .append_event(
                 pinned,
-                &Event::SessionTitled {
-                    session: pinned,
-                    title: "from draining old".into(),
-                },
+                &crate::events::title(pinned, "from draining old".into()),
             )
             .await
             .unwrap();

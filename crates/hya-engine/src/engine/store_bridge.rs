@@ -365,10 +365,7 @@ mod tests {
                 },
             ],
             staged: if stage {
-                vec![Event::SessionTitled {
-                    session,
-                    title: "barrier".into(),
-                }]
+                vec![crate::events::title(session, "barrier".into())]
             } else {
                 vec![]
             },
@@ -397,37 +394,25 @@ mod tests {
         let store = SessionStore::connect(dir.path().join("test.db").to_str().unwrap())
             .await
             .unwrap();
-        let seed = Event::SessionTitled {
-            session,
-            title: "seed".into(),
-        };
+        let seed = crate::events::title(session, "seed".into());
         assert_eq!(store.append_event(session, &seed).await.unwrap().0.0, 1);
         let first = || ToolResultBatch {
             blobs: vec![("snapshot".into(), b"before".to_vec())],
-            events: vec![Event::SessionTitled {
-                session,
-                title: "first".into(),
-            }],
-            staged: vec![Event::SessionTitled {
-                session: other,
-                title: "staged".into(),
-            }],
+            events: vec![crate::events::title(session, "first".into())],
+            staged: vec![crate::events::title(other, "staged".into())],
         };
         let second = || ToolResultBatch {
             blobs: Vec::new(),
-            events: vec![Event::SessionTitled {
-                session,
-                title: "second".into(),
-            }],
+            events: vec![crate::events::title(session, "second".into())],
             staged: Vec::new(),
         };
         let mut invalid = second();
-        invalid.staged.push(Event::Extension {
-            session: other,
-            bundle: "".into(),
-            kind: "invalid".into(),
-            payload: Value::Null,
-        });
+        invalid.staged.push(crate::events::extension(
+            other,
+            "".into(),
+            "invalid".into(),
+            Value::Null,
+        ));
         assert!(matches!(
             store
                 .commit_tool_results(None, session, vec![first(), invalid])

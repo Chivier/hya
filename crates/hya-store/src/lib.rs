@@ -12,3 +12,7 @@ pub(crate) use hya_version as version;
 
 #[cfg(test)]
 mod test_alloc;
+
+#[cfg(test)]
+#[path = "../../../tests/fixtures/events.rs"]
+mod events;

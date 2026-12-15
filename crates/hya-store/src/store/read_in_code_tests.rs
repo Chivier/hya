@@ -116,22 +116,11 @@ fn created(session: SessionId, project: Option<ProjectId>) -> Event {
 }
 
 fn started(session: SessionId, message: MessageId) -> Event {
-    Event::MessageStarted {
-        session,
-        message,
-        role: Role::Assistant,
-        agent: None,
-        model: None,
-    }
+    crate::events::started(session, message, Role::Assistant)
 }
 
 fn delta(session: SessionId, message: MessageId, part: PartId, bytes: usize) -> Event {
-    Event::TextDelta {
-        session,
-        message,
-        part,
-        delta: "x".repeat(bytes),
-    }
+    crate::events::text_delta(session, message, part, "x".repeat(bytes))
 }
 
 fn percentile(values: &[f64], p: f64) -> f64 {
@@ -153,11 +142,7 @@ async fn read_in_code_wal_tail() {
                     vec![
                         created(session, None),
                         started(session, message),
-                        Event::TextStart {
-                            session,
-                            message,
-                            part,
-                        },
+                        crate::events::text_start(session, message, part),
                     ],
                 )
                 .await
@@ -241,11 +226,7 @@ async fn read_in_code_projection_cache() {
                 [
                     created(session, None),
                     started(session, message),
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
+                    crate::events::text_start(session, message, part),
                 ]
                 .into_iter()
                 .chain((0..24).map(move |_| delta(session, message, part, 256)))
@@ -326,11 +307,7 @@ fn read_in_code_projection_cow() {
                 for (i, event) in [
                     created(session, None),
                     started(session, message),
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
+                    crate::events::text_start(session, message, part),
                     delta(session, message, part, bytes),
                 ]
                 .into_iter()
@@ -353,11 +330,7 @@ fn read_in_code_projection_cow() {
                     let event = Envelope {
                         seq: EventSeq(seq),
                         ts_millis: 0,
-                        event: Event::TextEnd {
-                            session,
-                            message,
-                            part,
-                        },
+                        event: crate::events::text_end(session, message, part),
                     };
                     ALLOCATED.set(Some((0, 0)));
                     let start = Instant::now();
@@ -649,10 +622,7 @@ async fn seed_project(
             let path = format!("/bench/{i}");
             insert_log(&mut tx, session, &changed(session, &[(&path, true)]), 100).await;
         }
-        let title = Event::SessionTitled {
-            session,
-            title: "bench".into(),
-        };
+        let title = crate::events::title(session, "bench".into());
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
              INSERT INTO event_log (session_id, payload, ts)
@@ -938,11 +908,7 @@ async fn read_in_code_project_changes() {
                     [
                         created(session, Some(project)),
                         started(session, message),
-                        Event::TextStart {
-                            session,
-                            message,
-                            part,
-                        },
+                        crate::events::text_start(session, message, part),
                     ]
                     .into_iter()
                     .map(|event| (session, event)),
@@ -1415,17 +1381,13 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
             agent: Some("build".into()),
             model: Some("fake/model".into()),
         });
-        fold(Event::TextStart {
+        fold(crate::events::text_start(session, message, part));
+        growth = fold(crate::events::text_delta(
             session,
             message,
             part,
-        });
-        growth = fold(Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: "x".repeat(2_153 + index * 32),
-        });
+            "x".repeat(2_153 + index * 32),
+        ));
     }
     fold(Event::TodosUpdated {
         session,
@@ -1437,16 +1399,16 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
             })
             .collect(),
     });
-    fold(Event::Extension {
+    fold(crate::events::extension(
         session,
-        bundle: "test/prune".into(),
-        kind: "grow".into(),
-        payload: json!(
+        "test/prune".into(),
+        "grow".into(),
+        json!(
             (0..80)
                 .map(|_| json!({"text": "a".repeat(900)}))
                 .collect::<Vec<_>>()
         ),
-    });
+    ));
     for _ in 0..20 {
         fold(Event::Extension {
             session,
@@ -1456,18 +1418,14 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
         });
     }
     let (message, part) = messages[0];
-    fold(Event::TextReplace {
+    fold(crate::events::text_replace(
         session,
         message,
         part,
-        text: "replacement".into(),
-    });
+        "replacement".into(),
+    ));
     let (message, part) = messages[1];
-    fold(Event::PartDeleted {
-        session,
-        message,
-        part,
-    });
+    fold(crate::events::part_deleted(session, message, part));
     let (message, _) = messages[5];
     let reverted = fold(Event::SessionReverted {
         session,
@@ -1483,13 +1441,11 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
         message,
         files: vec![],
     });
-    fold(Event::MessageStarted {
+    fold(crate::events::started(
         session,
-        message: MessageId::new(),
-        role: Role::User,
-        agent: None,
-        model: None,
-    });
+        MessageId::new(),
+        Role::User,
+    ));
     let shrunk = fold(Event::TodosUpdated {
         session,
         todos: vec![],

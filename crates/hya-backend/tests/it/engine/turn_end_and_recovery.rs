@@ -148,17 +148,13 @@ impl Provider for ScriptProvider {
                             part: reasoning,
                             delta: "thinking".into(),
                         }),
-                        Ok(Event::TextStart {
+                        Ok(crate::events::text_start(session, message, part)),
+                        Ok(crate::events::text_delta(
                             session,
                             message,
                             part,
-                        }),
-                        Ok(Event::TextDelta {
-                            session,
-                            message,
-                            part,
-                            delta: "partial answer".into(),
-                        }),
+                            "partial answer".into(),
+                        )),
                     ])
                     .chain(stream::pending()),
                 ))
@@ -782,21 +778,8 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     let lease = engine.try_begin_turn(session).unwrap();
     let msg = MessageId::new();
     for event in [
-        Event::MessageStarted {
-            session,
-            message: msg,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
-        Event::MessageFinished {
-            session,
-            message: msg,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::started(session, msg, Role::Assistant),
+        crate::events::finished(session, msg, Role::Assistant, FinishReason::Stop),
     ] {
         engine.store().append_event(session, &event).await.unwrap();
     }
@@ -1810,12 +1793,7 @@ async fn stale_claim_fences_tool_and_child_mutations() {
             time_ms: 1,
             authorization: None,
         },
-        Event::Extension {
-            session: root,
-            bundle: "t/bundle".into(),
-            kind: "late".into(),
-            payload: json!({}),
-        },
+        crate::events::extension(root, "t/bundle".into(), "late".into(), json!({})),
     ] {
         assert!(matches!(
             engine.emit_for_actor(Some(&old_claim), root, stale_event).await,
@@ -2003,44 +1981,21 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         let part = PartId::new();
         let reasoning = matches!(boundary, Boundary::Reasoning);
         tx.send(Ok(if reasoning {
-            Event::ReasoningStart {
-                session: child,
-                message,
-                part,
-                reason: None,
-            }
+            crate::events::reasoning_start(child, message, part, None)
         } else {
-            Event::TextStart {
-                session: child,
-                message,
-                part,
-            }
+            crate::events::text_start(child, message, part)
         }))
         .unwrap();
         tx.send(Ok(if reasoning {
-            Event::ReasoningDelta {
-                session: child,
-                message,
-                part,
-                delta: "buffered".into(),
-            }
+            crate::events::reasoning_delta(child, message, part, "buffered".into())
         } else {
-            Event::TextDelta {
-                session: child,
-                message,
-                part,
-                delta: "buffered".into(),
-            }
+            crate::events::text_delta(child, message, part, "buffered".into())
         }))
         .unwrap();
         let complete_before = matches!(boundary, Boundary::Usage | Boundary::Tool);
         if complete_before {
-            tx.send(Ok(Event::TextEnd {
-                session: child,
-                message,
-                part,
-            }))
-            .unwrap();
+            tx.send(Ok(crate::events::text_end(child, message, part)))
+                .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

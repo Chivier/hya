@@ -88,21 +88,9 @@ fn session_ephemeral_mark_clearing_and_snapshot() {
     );
 
     for used in [
-        Event::MessageStarted {
-            session,
-            message: MessageId::new(),
-            role: Role::User,
-            agent: None,
-            model: None,
-        },
-        Event::SessionTitled {
-            session,
-            title: "Named".into(),
-        },
-        Event::SessionArchived {
-            session,
-            archived: serde_json::Number::from(1_700_000_000_000_i64),
-        },
+        crate::events::started(session, MessageId::new(), Role::User),
+        crate::events::title(session, "Named".into()),
+        crate::events::archive(session, serde_json::Number::from(1_700_000_000_000_i64)),
         Event::SessionEphemeralSet {
             session,
             ephemeral: false,

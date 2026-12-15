@@ -2345,19 +2345,13 @@ async fn apply_stateful_tail_async<'a>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_native_v3_wire::domain::{Event, Projection, SessionId};
+    use hya_native_v3_wire::domain::{Projection, SessionId};
 
     use crate::store::{SessionStore, append_event_in_transaction, replay_projection};
 
     async fn titled(store: &SessionStore, session: SessionId) {
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "x".repeat(4096),
-                },
-            )
+            .append_event(session, &crate::events::title(session, "x".repeat(4096)))
             .await
             .unwrap();
         store.read_projection_shared(session).await.unwrap();
@@ -2427,35 +2421,11 @@ mod tests {
             let part = PartId::new();
             let registry = cache.stateful();
             for (i, event) in [
-                Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
-                Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: "x".repeat(4096),
-                },
-                Event::TextReplace {
-                    session,
-                    message,
-                    part,
-                    text: "short".into(),
-                },
-                Event::PartDeleted {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::started(session, message, Role::Assistant),
+                crate::events::text_start(session, message, part),
+                crate::events::text_delta(session, message, part, "x".repeat(4096)),
+                crate::events::text_replace(session, message, part, "short".into()),
+                crate::events::part_deleted(session, message, part),
             ]
             .into_iter()
             .enumerate()
@@ -2496,10 +2466,7 @@ mod tests {
                 let event = Envelope {
                     seq: EventSeq(base.projection.last_seq + 1),
                     ts_millis: 0,
-                    event: Event::SessionTitled {
-                        session,
-                        title: "x".repeat(75_000),
-                    },
+                    event: crate::events::title(session, "x".repeat(75_000)),
                 };
                 drop(base);
                 cache.apply_core_sessions_in_place(
@@ -2648,13 +2615,7 @@ mod tests {
         for _ in 0..12 {
             readers.push(store.read_projection_shared(session).await.unwrap());
             store
-                .append_event(
-                    session,
-                    &Event::SessionTitled {
-                        session,
-                        title: "y".repeat(4096),
-                    },
-                )
+                .append_event(session, &crate::events::title(session, "y".repeat(4096)))
                 .await
                 .unwrap();
             assert_eq!(store.projection_cache_bytes(), bytes * (readers.len() + 1));
@@ -2682,13 +2643,7 @@ mod tests {
         let _pin = store.pin_projection(session);
         titled(&store, session).await;
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "z".repeat(12_000),
-                },
-            )
+            .append_event(session, &crate::events::title(session, "z".repeat(12_000)))
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2762,13 +2717,7 @@ mod tests {
         let session = SessionId::new();
         for title in ["one", "two", "three"] {
             store
-                .append_event(
-                    session,
-                    &Event::SessionTitled {
-                        session,
-                        title: title.into(),
-                    },
-                )
+                .append_event(session, &crate::events::title(session, title.into()))
                 .await
                 .unwrap();
         }
@@ -2782,10 +2731,7 @@ mod tests {
         append_event_in_transaction(
             &mut tx,
             session,
-            Event::SessionTitled {
-                session,
-                title: "uncommitted".into(),
-            },
+            crate::events::title(session, "uncommitted".into()),
         )
         .await
         .unwrap();

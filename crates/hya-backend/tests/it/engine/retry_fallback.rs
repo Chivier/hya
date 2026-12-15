@@ -90,12 +90,12 @@ impl Provider for ScriptedRetryProvider {
         let mut out = Vec::new();
         for item in script {
             match item {
-                RetryItem::EmptyReasoning => out.push(Ok(Event::ReasoningStart {
+                RetryItem::EmptyReasoning => out.push(Ok(crate::events::reasoning_start(
                     session,
                     message,
-                    part: PartId::new(),
-                    reason: None,
-                })),
+                    PartId::new(),
+                    None,
+                ))),
                 RetryItem::BilledReasoning => out.extend(
                     FakeProvider::materialize(
                         &[

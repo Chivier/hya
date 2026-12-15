@@ -233,10 +233,7 @@ mod tests {
                 project: None,
                 kind: SessionKind::Project,
             },
-            Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
+            crate::events::archive(session, 1.into()),
         ];
         let (envelopes, _) = store
             .append_guarded(crate::store::GuardedAppend {
@@ -406,13 +403,11 @@ mod tests {
                         project: None,
                         kind: SessionKind::Project,
                     },
-                    Event::MessageStarted {
+                    crate::events::started(
                         session,
                         message,
-                        role: hya_native_v3_wire::domain::Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
+                        hya_native_v3_wire::domain::Role::Assistant,
+                    ),
                 ],
             )
             .await
