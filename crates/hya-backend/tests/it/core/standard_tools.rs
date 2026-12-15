@@ -694,7 +694,7 @@ async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
     );
 }
 
-async fn grep_keeps_lf_based_display_after_lone_cr() {
+async fn grep_displays_the_matched_segment_after_lone_cr() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("lines"), "first\rneedle\r\nafter\n").unwrap();
@@ -709,13 +709,13 @@ async fn grep_keeps_lf_based_display_after_lone_cr() {
     assert_eq!(result["total"], 1);
     assert_eq!(
         result["matches"],
-        json!([{"file": "lines", "line": 2, "text": "after"}])
+        json!([{"file": "lines", "line": 2, "text": "needle"}])
     );
     assert!(
         result["output"]
             .as_str()
             .unwrap()
-            .contains("1-first\rneedle\n2:after")
+            .contains("1-first\n2:needle\n3-after")
     );
 }
 
@@ -1848,7 +1848,7 @@ async fn standard_tools_suite_3() {
     grep_limit_keeps_component_order_and_stops_after_lookahead().await;
     grep_compiled_filters_preserve_directory_and_anchored_rules().await;
     grep_preserves_line_boundaries_lossy_matching_and_context().await;
-    grep_keeps_lf_based_display_after_lone_cr().await;
+    grep_displays_the_matched_segment_after_lone_cr().await;
     #[cfg(unix)]
     {
         local_read_refuses_fifos().await;
