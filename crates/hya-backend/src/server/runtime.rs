@@ -1167,8 +1167,14 @@ impl Drop for DeleteGuard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionListNotice {
-    Busy { session: SessionId, busy: bool },
-    Deleted { session: SessionId },
+    Busy {
+        session: SessionId,
+        busy: bool,
+    },
+    Deleted {
+        session: SessionId,
+        project: Option<ProjectId>,
+    },
 }
 pub(crate) enum BusyUpdate {
     Engine(SessionActivity),
@@ -1316,9 +1322,10 @@ pub(crate) fn spawn_busy_tracker(
                             st.notify_projects_updated();
                         }
                         if e.is_root {
-                            let _ = st
-                                .session_list
-                                .send(SessionListNotice::Deleted { session: s });
+                            let _ = st.session_list.send(SessionListNotice::Deleted {
+                                session: s,
+                                project: e.project,
+                            });
                         }
                     }
                 }

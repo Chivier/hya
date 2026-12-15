@@ -385,7 +385,7 @@ impl Binding {
         watch: Option<WatchGuard>,
     ) -> GrpcResponse<BoxStream<pb::StreamFrame>> {
         GrpcResponse::new(Box::pin(
-            frame_stream(self.state.clone(), scope, since, watch).map(Ok),
+            frame_stream(self.state.clone(), scope, since, watch).map(|(frame, _)| Ok(frame)),
         ))
     }
     async fn stream_session_events(

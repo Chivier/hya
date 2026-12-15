@@ -251,10 +251,7 @@ impl RelayHost {
     pub(crate) async fn resume_remote(&self) -> Result<()> {
         let m = self.remote()?;
         let mut live = m.live.lock().await;
-        if live.store.enabled {
-            m.restore(&mut live).await?;
-        }
-        Ok(())
+        m.restore(&mut live).await
     }
     pub(crate) async fn stop_remote(&self) {
         if let Some(Ok(m)) = self.inner.remote.get() {
@@ -386,6 +383,11 @@ impl Manager {
         })
     }
     async fn restore(self: &Arc<Self>, l: &mut Live) -> Result<()> {
+        // Grants can be edited offline. Enabling remote access later
+        // brings up the rooms using the latest committed revision.
+        if !l.store.enabled {
+            return Ok(());
+        }
         let grants = l.store.grants.clone();
         for (id, a) in grants {
             if valid_until(a.grant.expires_at) && !l.rooms.contains_key(&id) {
@@ -461,9 +463,7 @@ impl Manager {
             p.finish_reply.store(true, Ordering::Release);
         }
         l.clear();
-        if s.enabled {
-            self.restore(&mut l).await?
-        }
+        self.restore(&mut l).await?;
         Ok(l.status())
     }
     pub async fn issue(
