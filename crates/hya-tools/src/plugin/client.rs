@@ -272,6 +272,49 @@ impl Drop for ChildGuard {
     }
 }
 
+// Unary provider RPCs share one signature on PluginClient and PluginConn.
+// Model discovery accepts larger replies than the other methods.
+macro_rules! provider_requests {
+    ($emit:ident) => {
+        $emit! {
+            call_provider_models(ProviderModelsParams) -> ProviderModelsResult
+                = METHOD_PROVIDER_MODELS, FULL_HISTORY_FRAME_BYTES;
+            call_provider_oauth_start(ProviderOAuthStartParams) -> ProviderOAuthStartResult
+                = METHOD_PROVIDER_OAUTH_START, MAX_LINE_BYTES;
+            call_provider_oauth_exchange(ProviderOAuthExchangeParams) -> ProviderOAuthResult
+                = METHOD_PROVIDER_OAUTH_EXCHANGE, MAX_LINE_BYTES;
+            call_provider_oauth_refresh(ProviderOAuthRefreshParams) -> ProviderOAuthResult
+                = METHOD_PROVIDER_OAUTH_REFRESH, MAX_LINE_BYTES;
+            call_provider_oauth_revoke(ProviderOAuthRevokeParams) -> ProviderOAuthRevokeResult
+                = METHOD_PROVIDER_OAUTH_REVOKE, MAX_LINE_BYTES;
+        }
+    };
+}
+pub(super) use provider_requests;
+
+macro_rules! provider_request {
+    ($($name:ident($params:ty) -> $reply:ty = $method:ident, $limit:ident;)*) => {$(
+        pub async fn $name(
+            &self,
+            params: $params,
+            timeout: Duration,
+        ) -> Result<$reply, PluginError> {
+            let val = self
+                .io
+                .call_with_limits(
+                    $method,
+                    to_json(params)?,
+                    timeout,
+                    MAX_LINE_BYTES,
+                    $limit,
+                    false,
+                )
+                .await?;
+            from_json(val)
+        }
+    )*};
+}
+
 impl PluginClient {
     pub fn new<R: AsyncRead + Send + Unpin + 'static, W: AsyncWrite + Send + Unpin + 'static>(
         r: R,
@@ -521,100 +564,7 @@ impl PluginClient {
         self.io.notify(m, p).await
     }
 
-    pub async fn call_provider_models(
-        &self,
-        params: ProviderModelsParams,
-        timeout: Duration,
-    ) -> Result<ProviderModelsResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_MODELS,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                FULL_HISTORY_FRAME_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_start(
-        &self,
-        params: ProviderOAuthStartParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthStartResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_START,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_exchange(
-        &self,
-        params: ProviderOAuthExchangeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_EXCHANGE,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_refresh(
-        &self,
-        params: ProviderOAuthRefreshParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_REFRESH,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_revoke(
-        &self,
-        params: ProviderOAuthRevokeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthRevokeResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_REVOKE,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
+    provider_requests!(provider_request);
 
     pub async fn start_provider_stream(
         &self,
