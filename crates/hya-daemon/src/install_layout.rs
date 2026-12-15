@@ -376,19 +376,24 @@ pub fn active_release_root_in_prefix(prefix: &Path) -> Option<PathBuf> {
 /// current installation, or `None` for source checkouts and non-immutable legacy installs.
 #[must_use]
 pub fn active_release_root() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    active_release_for_exe(&std::env::current_exe().ok()?).map(|(_, root)| root)
+}
+
+fn active_release_for_exe(exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    let exe = exe.canonicalize().ok()?;
+    // A flat source install can share a prefix with an older release. Only a
+    // binary from the immutable layout should follow subsequent upgrades.
+    release_root_for_exe(&exe)?;
     let prefix = resolve_install_prefix(&exe).ok()?;
-    active_release_root_in_prefix(&prefix)
+    let root = active_release_root_in_prefix(&prefix)?;
+    Some((current_link(&prefix), root))
 }
 
 /// Returns the un-canonicalized `<prefix>/lib/hya/current` symlink path for the current
 /// installation when it exists and resolves to an active release directory.
 #[must_use]
 pub fn active_current_link() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let prefix = resolve_install_prefix(&exe).ok()?;
-    let _ = active_release_root_in_prefix(&prefix)?;
-    Some(current_link(&prefix))
+    active_release_for_exe(&std::env::current_exe().ok()?).map(|(link, _)| link)
 }
 
 /// Returns the active `hya` binary path: `<active_release_root>/bin/hya` when running from an
@@ -996,6 +1001,30 @@ mod tests {
             Some(p.join("lib/hya/releases/0.65.0-abcd1234"))
         );
         assert_eq!(release_root_for_exe(&p.join("bin/hya")), None);
+    }
+
+    #[test]
+    fn flat_binary_ignores_stale_current_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().canonicalize().unwrap();
+        let old = create_fake_release(&prefix, "old", true);
+        let new = create_fake_release(&prefix, "new", true);
+        let link = current_link(&prefix);
+        symlink("releases/new", &link).unwrap();
+        let bin = prefix.join("bin/hya");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        symlink("../lib/hya/current/bin/hya", &bin).unwrap();
+
+        // An immutable binary continues to track the active release after a switch.
+        let expected = Some((link, new));
+        assert_eq!(active_release_for_exe(&old.join("bin/hya")), expected);
+        assert_eq!(active_release_for_exe(&bin), expected);
+
+        // A source install replaces only bin/hya. The old release still exists.
+        fs::remove_file(&bin).unwrap();
+        fs::write(&bin, b"source build").unwrap();
+        assert_eq!(active_release_for_exe(&bin), None);
+        assert!(active_release_root_in_prefix(&prefix).is_some());
     }
 
     #[test]
