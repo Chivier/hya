@@ -374,6 +374,60 @@ grep -q '"0.5.12"' "$scratch/xz-path/lib/hya/current/lib/hya/tui/node_modules/@o
 [[ -f "$scratch/xz-path/lib/hya/current/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'missing OpenTUI LICENSE'
 [[ -f "$scratch/xz-path/lib/hya/current/lib/hya/tui-web/dist/web/index.html" ]] || fail 'missing prebuilt tui-web asset'
 
+# Run two independent installs sharing one OpenTUI pool. Hold both copies until
+# both installers have observed the miss, without racing release activation.
+race="$scratch/opentui-race"
+mkdir -p "$race/bin" "$race/pool"
+cat >"$race/bin/cp" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == "$RACE_SOURCE" ]]; then
+  : >"$RACE_ROOT/ready-$RACE_ID"
+  until [[ -f "$RACE_ROOT/ready-1" && -f "$RACE_ROOT/ready-2" ]]; do
+    (( SECONDS < 15 )) || exit 1
+    sleep 0.05
+  done
+  # Make the second publish start after the first rename has completed.
+  if [[ "$RACE_ID" == 2 ]]; then
+    until [[ -f "$RACE_ROOT/1/bin/hya" ]]; do
+      (( SECONDS < 15 )) || exit 1
+      sleep 0.05
+    done
+  fi
+fi
+exec "$REAL_CP" "$@"
+EOF
+chmod +x "$race/bin/cp"
+real_cp=$(command -v cp)
+race_pids=()
+for id in 1 2; do
+  mkdir -p "$race/$id/lib/hya/runtimes"
+  ln -s "$race/pool" "$race/$id/lib/hya/runtimes/opentui"
+  REAL_CP="$real_cp" RACE_ROOT="$race" RACE_ID="$id" RACE_SOURCE="$good_opentui" PATH="$race/bin:$PATH" \
+    HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$good_opentui" \
+    install_into "$race/$id" --bare --version 10.0.1 >"$race/$id.log" 2>&1 &
+  race_pids+=("$!")
+done
+for pid in "${race_pids[@]}"; do
+  wait "$pid" || { cat "$race"/*.log >&2; fail 'concurrent OpenTUI installation failed'; }
+done
+for id in 1 2; do
+  [[ -f "$race/ready-$id" ]] || fail 'concurrent copy barrier was not reached'
+  cmp "$good_opentui" "$race/$id/lib/hya/current/$opentui_rel" || fail 'concurrent install lost library'
+done
+[[ $(find "$race/pool" -type d | wc -l) -eq 2 ]] || fail 'nested or leftover OpenTUI runtime directory'
+[[ $(find "$race/pool" -name libopentui.so | wc -l) -eq 1 ]] || fail 'duplicate OpenTUI runtime library'
+
+# A damaged pool entry must not become the source of a new runtime with a new hash.
+damaged="$scratch/xz-path/lib/hya/current/$opentui_rel"
+printf 'truncated' >"$damaged"
+out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$good_opentui" \
+  install_into "$scratch/xz-path" --bare --version 10.0.1 --force 2>&1)" ||
+  fail "OpenTUI repair failed: $out"
+cmp "$good_opentui" "$damaged" || fail 'truncated OpenTUI runtime reused'
+[[ $(find "$scratch/xz-path/lib/hya/runtimes/opentui" -name libopentui.so | wc -l) -eq 1 ]] ||
+  fail 'truncated OpenTUI library was copied to another pool entry'
+
 # Standalone HYA_OPENTUI_PATH without sibling package.json synthesizes 0.5.12 package.json.
 bare_opentui="$scratch/bare-libopentui.so"
 printf 'opentui-marker: bare-file\n' >"$bare_opentui"
@@ -504,6 +558,16 @@ out="$(HYA_BUN_RELEASES_URL="file://$scratch/missing-bun" \
 grep -q 'marker: from-path' "$reuse_prefix/lib/hya/current/lib/hya/bin/bun" || fail 'existing prefix Bun was not reused'
 grep -q 'opentui-marker: from-path' "$reuse_prefix/lib/hya/current/$opentui_rel" || fail 'existing prefix OpenTUI was not reused'
 [[ "$("$reuse_prefix/lib/hya/previous/bin/hya" --version)" == 'hya 10.0.1' ]] || fail 'upgrade did not preserve previous release'
+
+# A stale current symlink passed by hya update must not bypass the pool digest check.
+damaged="$scratch/xz-mirror/lib/hya/current/$opentui_rel"
+printf 'truncated' >"$damaged"
+out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$good_bun" \
+  HYA_REUSE_OPENTUI_PATH="$damaged" HYA_OPENTUI_TARBALL_URL="file://$opentui_tgz" HYA_OPENTUI_SHA256="$opentui_tgz_sha" \
+  install_into "$scratch/xz-stage-repair" --bare --version 10.0.1 --force 2>&1)" ||
+  fail "staging from a damaged pool failed: $out"
+grep -q 'opentui-marker: from-mirror' "$scratch/xz-stage-repair/$opentui_rel" ||
+  fail 'hya update copied a corrupt runtime from the active release'
 
 # 5. Reuse via HYA_REUSE_BUN_PATH + HYA_REUSE_OPENTUI_PATH (hya update staging) & self-healing fallback on version mismatch.
 out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$good_bun" \
