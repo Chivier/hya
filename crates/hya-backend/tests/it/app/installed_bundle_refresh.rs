@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::bundle_source::bundle_source;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,52 +103,28 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     // Install Agent+Skill bundle, WorkflowBundle, and Schema bundle.
     install(
         &registry,
-        BundleSource::new(
-            "installed",
-            vec![
-                SourceFile::new(
-                    "bundle.hya.md",
-                    "---\nkind: Bundle\nschema_version: 2\nidentity: { id: hya/installed-test, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: installed-skill, path: resources/skills/installed-skill.md }]\nagents: [{ id: installed-agent, role: main }]\n---\nYou are the installed agent.\n",
-                ),
-                SourceFile::new(
-                    "resources/skills/installed-skill.md",
-                    "---\nname: installed-skill\ndescription: Installed Skill.\n---\nINSTALLED_SKILL_BODY\n",
-                ),
-            ],
+        bundle_source!("installed",
+            "bundle.hya.md" => "---\nkind: Bundle\nschema_version: 2\nidentity: { id: hya/installed-test, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: installed-skill, path: resources/skills/installed-skill.md }]\nagents: [{ id: installed-agent, role: main }]\n---\nYou are the installed agent.\n",
+            "resources/skills/installed-skill.md" => "---\nname: installed-skill\ndescription: Installed Skill.\n---\nINSTALLED_SKILL_BODY\n",
         ),
         0x42,
     )
     .await;
     install(
         &registry,
-        BundleSource::new(
-            "installed-workflow",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: hya/installed-workflow-test, version: 1.0.0, publisher: hya }\nagents: [{ id: refresh-worker, role: subagent, prompt: prompts/w.md }]\nassets: [{ id: refresh-flow, path: workflows/refresh-flow.hya.md }]\n",
-                ),
-                SourceFile::new(
-                    "workflows/refresh-flow.hya.md",
-                    "---\nkind: Workflow\nname: refresh-flow\ndescription: Refresh test.\nnodes:\n  work: { agent: refresh-worker, directive: Run. }\n---\nflowchart TD\n  work\n",
-                ),
-                SourceFile::new("prompts/w.md", "Worker.\n"),
-            ],
+        bundle_source!("installed-workflow",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/installed-workflow-test, version: 1.0.0, publisher: hya }\nagents: [{ id: refresh-worker, role: subagent, prompt: prompts/w.md }]\nassets: [{ id: refresh-flow, path: workflows/refresh-flow.hya.md }]\n",
+            "workflows/refresh-flow.hya.md" => "---\nkind: Workflow\nname: refresh-flow\ndescription: Refresh test.\nnodes:\n  work: { agent: refresh-worker, directive: Run. }\n---\nflowchart TD\n  work\n",
+            "prompts/w.md" => "Worker.\n",
         ),
         0x43,
     )
     .await;
     install(
         &registry,
-        BundleSource::new(
-            "schema-refresh",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: hya/schema-refresh, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nschemas: [{ scheme: db, tool: query, writable: true }]\nresources:\n  tools: [{ id: query, path: extensions/runtime.js }]\nagents:\n  - id: schema-lead\n    role: main\n    resource_view: { allow: [query] }\n",
-                ),
-                SourceFile::new("extensions/runtime.js", "export default {}"),
-            ],
+        bundle_source!("schema-refresh",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/schema-refresh, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nschemas: [{ scheme: db, tool: query, writable: true }]\nresources:\n  tools: [{ id: query, path: extensions/runtime.js }]\nagents:\n  - id: schema-lead\n    role: main\n    resource_view: { allow: [query] }\n",
+            "extensions/runtime.js" => "export default {}",
         ),
         0x44,
     )
@@ -244,18 +221,12 @@ for line in sys.stdin:
 "#;
     install(
         &registry,
-        BundleSource::new(
-            "process",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/process-fixture, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets:\n  - { id: runtime, path: runtime.py }\n  - { id: payload, path: payload.txt }\nresources:\n  tools: [{ id: echo, path: tool.json }]\n  hooks: [{ id: tool.execute.before, path: hook.json }]\n",
-                ),
-                SourceFile::new("runtime.py", script),
-                SourceFile::new("tool.json", "{}"),
-                SourceFile::new("hook.json", "{}"),
-                SourceFile::new("payload.txt", "RETAINED_HOOK_FILES"),
-            ],
+        bundle_source!("process",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/process-fixture, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets:\n  - { id: runtime, path: runtime.py }\n  - { id: payload, path: payload.txt }\nresources:\n  tools: [{ id: echo, path: tool.json }]\n  hooks: [{ id: tool.execute.before, path: hook.json }]\n",
+            "runtime.py" => script,
+            "tool.json" => "{}",
+            "hook.json" => "{}",
+            "payload.txt" => "RETAINED_HOOK_FILES",
         ),
         0x61,
     )
@@ -307,19 +278,10 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     ));
     let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path.clone());
     let good_source = || {
-        BundleSource::new(
-            "old-process",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/old-process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
-                ),
-                SourceFile::new("tool.json", "{}"),
-                SourceFile::new(
-                    "runtime.py",
-                    "import json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('method')=='initialize': res={'protocol_version':1,'plugin':{'id':'old-process','version':'1.0.0','kind':'rust'},'hooks':[],'tools':[{'name':'echo','description':'old','inputSchema':{'type':'object'}}]}\n elif r.get('method')=='tool/call': res={'ok':True,'output':{'generation':'OLD_PROCESS','input':r['params']['input']}}\n else: res={}\n if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':res}),flush=True)\n",
-                ),
-            ],
+        bundle_source!("old-process",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/old-process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
+            "tool.json" => "{}",
+            "runtime.py" => "import json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('method')=='initialize': res={'protocol_version':1,'plugin':{'id':'old-process','version':'1.0.0','kind':'rust'},'hooks':[],'tools':[{'name':'echo','description':'old','inputSchema':{'type':'object'}}]}\n elif r.get('method')=='tool/call': res={'ok':True,'output':{'generation':'OLD_PROCESS','input':r['params']['input']}}\n else: res={}\n if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':res}),flush=True)\n",
         )
     };
     install(&registry, good_source(), 0x71).await;
@@ -343,24 +305,16 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     registry.uninstall("acme/old-process").await.unwrap();
     install(
         &registry,
-        BundleSource::new(
-            "bad-process",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                "kind: Bundle\nschema_version: 2\nidentity: { id: acme/old-process, version: 2.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [/nonexistent/hya-bundle-test-process] }\n",
-            )],
+        bundle_source!("bad-process",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/old-process, version: 2.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [/nonexistent/hya-bundle-test-process] }\n",
         ),
         0x72,
     )
     .await;
     install(
         &registry,
-        BundleSource::new(
-            "healthy",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                "kind: Bundle\nschema_version: 2\nidentity: { id: acme/healthy, version: 1.0.0, publisher: acme }\n",
-            )],
+        bundle_source!("healthy",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/healthy, version: 1.0.0, publisher: acme }\n",
         ),
         0x75,
     )
@@ -401,12 +355,8 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     let old_reg = BundleRegistry::connect(old_reg_path.to_str().unwrap())
         .await
         .unwrap();
-    let prepared = prepare_package(BundleSource::new(
-        "old-fmt",
-        vec![SourceFile::new(
-            "bundle.hya.md",
-            "---\nkind: Bundle\nschema_version: 2\nidentity: { id: hya/old-fmt, version: 1.0.0, publisher: hya }\nagents: [{ id: old-fmt-agent, role: main }]\n---\nBody.\n",
-        )],
+    let prepared = prepare_package(bundle_source!("old-fmt",
+        "bundle.hya.md" => "---\nkind: Bundle\nschema_version: 2\nidentity: { id: hya/old-fmt, version: 1.0.0, publisher: hya }\nagents: [{ id: old-fmt-agent, role: main }]\n---\nBody.\n",
     ))
     .unwrap();
     old_reg
@@ -490,16 +440,10 @@ for line in sys.stdin:
 "#;
     install(
         &registry,
-        BundleSource::new(
-            "config-process",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/config-fixture, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
-                ),
-                SourceFile::new("runtime.py", script),
-                SourceFile::new("tool.json", "{}"),
-            ],
+        bundle_source!("config-process",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/config-fixture, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
+            "runtime.py" => script,
+            "tool.json" => "{}",
         ),
         0x63,
     )

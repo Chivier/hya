@@ -10,6 +10,8 @@ mod bridge_cli;
 mod bundle;
 mod bundle_api;
 mod bundle_cli;
+#[path = "../../../../tests/fixtures/bundle_source.rs"]
+mod bundle_source;
 mod bundle_tooling;
 mod bundle_trust_verification;
 mod common;

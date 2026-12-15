@@ -1,5 +1,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "../../../../../tests/fixtures/bundle_source.rs"]
+mod bundle_source;
+use bundle_source::bundle_source;
+
 use crate::bundle::{
     AgentRole, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
     PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessKind, PreparedRuntimeKind,
@@ -33,32 +37,21 @@ fn v2_manifest_descriptor_abi_and_legacy_rejections() -> Result<(), BundleError>
 }
 
 fn native_chat_params_scope_requires_the_resource_runtime_reads() {
-    let source = BundleSource::new(
-        "wrong-hook-resource",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let source = bundle_source!("wrong-hook-resource",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/wrong-hook-resource, version: 1.0.0, publisher: acme }
 runtime: { kind: native, abi_version: 3, capabilities: [hooks] }
 resources:
   hooks: [{ id: session.start, path: hooks.json }]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new(
-                "hooks.json",
-                br#"{
+"#,
+        "hooks.json" => r#"{
   "chat_params_scope": "full_history",
   "hooks": [
     {"event":"session.start","handler":{"kind":"native","target":"start"}},
     {"event":"chat.params","handler":{"kind":"native","target":"adjust"}}
   ]
-}"#
-                .as_slice(),
-            ),
-        ],
+}"#,
     );
     assert!(matches!(
         prepare_package(source),
@@ -294,12 +287,8 @@ resources:
     assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
 
     // ABI v2 native bundles may also declare `services` and `drivers` capabilities.
-    let driver_source = BundleSource::new(
-        "native-driver",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let driver_source = bundle_source!("native-driver",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity:
   id: acme/native-driver
@@ -310,11 +299,8 @@ runtime:
   abi_version: 3
   crate_dir: native
   capabilities: [drivers, services]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("native/Cargo.toml", b"[package]\nname = \"d\"\n".as_slice()),
-        ],
+"#,
+        "native/Cargo.toml" => "[package]\nname = \"d\"\n",
     );
     let prepared_driver = prepare_package(driver_source)?;
     let driver_rt = prepared_driver.bundles()[0]
@@ -332,12 +318,8 @@ runtime:
 }
 
 fn providers_capability_round_trips_through_prepare() -> Result<(), BundleError> {
-    let source = BundleSource::new(
-        "native-provider",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let source = bundle_source!("native-provider",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity:
   id: acme/provider-demo
@@ -348,11 +330,8 @@ runtime:
   abi_version: 3
   crate_dir: native
   capabilities: [providers, services]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("native/Cargo.toml", b"[package]\nname = \"p\"\n".as_slice()),
-        ],
+"#,
+        "native/Cargo.toml" => "[package]\nname = \"p\"\n",
     );
     let prepared = prepare_package(source)?;
     let expected = vec![
@@ -369,12 +348,8 @@ runtime:
 }
 
 fn js_process_providers_capability_validation_and_round_trip() -> Result<(), BundleError> {
-    let valid = BundleSource::new(
-        "js-provider",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let valid = bundle_source!("js-provider",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity:
   id: acme/js-provider
@@ -386,11 +361,8 @@ runtime:
   entry: dist/main.mjs
   command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']
   capabilities: [providers]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("dist/main.mjs", b"console.error('provider');\n".as_slice()),
-        ],
+"#,
+        "dist/main.mjs" => "console.error('provider');\n",
     );
     let prepared = prepare_package(valid.clone())?;
     let rt = prepared.bundles()[0].runtime().expect("js runtime");
@@ -406,12 +378,8 @@ runtime:
     assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
 
     // Reject capabilities on managed JS mode.
-    let managed_bad = BundleSource::new(
-        "js-managed-prov",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let managed_bad = bundle_source!("js-managed-prov",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/js-managed-prov, version: 0.1.0, publisher: acme }
 runtime:
@@ -419,11 +387,8 @@ runtime:
   mode: managed
   entry: src/index.ts
   capabilities: [providers]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("src/index.ts", b"export {};\n".as_slice()),
-        ],
+"#,
+        "src/index.ts" => "export {};\n",
     );
     assert!(matches!(
         prepare_package(managed_bad),
@@ -431,11 +396,8 @@ runtime:
     ));
 
     // Reject capabilities on claude JS mode.
-    let claude_bad = BundleSource::new(
-        "js-claude-prov",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            br#"kind: Bundle
+    let claude_bad = bundle_source!("js-claude-prov",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/js-claude-prov, version: 0.1.0, publisher: acme }
 runtime:
@@ -443,9 +405,7 @@ runtime:
   mode: claude
   command: [bun, run, index.ts]
   capabilities: [providers]
-"#
-            .as_slice(),
-        )],
+"#,
     );
     assert!(matches!(
         prepare_package(claude_bad),
@@ -454,15 +414,10 @@ runtime:
 
     // Reject non-provider capabilities on kind: js.
     for cap in ["tools", "hooks", "services", "drivers"] {
-        let non_prov = BundleSource::new(
-            "js-bad-cap",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/js-bad-cap, version: 0.1.0, publisher: acme }}\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [{cap}]\n"
-                )
-                .into_bytes(),
-            )],
+        let non_prov = bundle_source!("js-bad-cap",
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/js-bad-cap, version: 0.1.0, publisher: acme }}\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [{cap}]\n"
+            ),
         );
         assert!(
             matches!(
@@ -474,13 +429,8 @@ runtime:
     }
 
     // Reject duplicate capability on kind: js.
-    let dup_cap = BundleSource::new(
-        "js-dup-cap",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-dup-cap, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [providers, providers]\n"
-                .as_slice(),
-        )],
+    let dup_cap = bundle_source!("js-dup-cap",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-dup-cap, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [providers, providers]\n",
     );
     assert!(matches!(
         prepare_package(dup_cap),
@@ -488,13 +438,8 @@ runtime:
     ));
 
     // Reject native-only fields on kind: js.
-    let native_field = BundleSource::new(
-        "js-abi",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-abi, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  abi_version: 3\n  command: [bun, run, index.ts]\n  capabilities: [providers]\n"
-                .as_slice(),
-        )],
+    let native_field = bundle_source!("js-abi",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-abi, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  abi_version: 3\n  command: [bun, run, index.ts]\n  capabilities: [providers]\n",
     );
     assert!(matches!(
         prepare_package(native_field),
@@ -505,19 +450,14 @@ runtime:
 
 fn rejects_legacy_extensions_missing_or_v1_schema_and_invalid_descriptors() {
     // 1. Removed `extensions:` block (process / libraries / files / js / rust) rejected with schema_version: 2
-    let legacy_extensions = BundleSource::new(
-        "legacy-extensions",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            br#"kind: Bundle
+    let legacy_extensions = bundle_source!("legacy-extensions",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/conflict, version: 1.0.0, publisher: acme }
 runtime: { kind: static }
 extensions:
   process: { kind: bun, command: [bun, run, index.ts] }
-"#
-            .as_slice(),
-        )],
+"#,
     );
     assert!(matches!(
         prepare_package(legacy_extensions),
@@ -525,26 +465,16 @@ extensions:
     ));
 
     // 2. Missing schema_version and schema_version: 1 both rejected
-    let missing_schema = BundleSource::new(
-        "missing-schema",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nidentity: { id: acme/missing, version: 1.0.0, publisher: acme }\n"
-                .as_slice(),
-        )],
+    let missing_schema = bundle_source!("missing-schema",
+        "bundle.yaml" => "kind: Bundle\nidentity: { id: acme/missing, version: 1.0.0, publisher: acme }\n",
     );
     assert!(matches!(
         prepare_package(missing_schema),
         Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("schema_version: 2")
     ));
 
-    let v1_schema = BundleSource::new(
-        "v1-schema",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 1\nidentity: { id: acme/v1, version: 1.0.0, publisher: acme }\n"
-                .as_slice(),
-        )],
+    let v1_schema = bundle_source!("v1-schema",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 1\nidentity: { id: acme/v1, version: 1.0.0, publisher: acme }\n",
     );
     assert!(matches!(
         prepare_package(v1_schema),
@@ -552,13 +482,8 @@ extensions:
     ));
 
     // 3. Unsupported schema_version
-    let bad_schema = BundleSource::new(
-        "bad-schema",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 99\nidentity: { id: acme/bad, version: 1.0.0, publisher: acme }\n"
-                .as_slice(),
-        )],
+    let bad_schema = bundle_source!("bad-schema",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 99\nidentity: { id: acme/bad, version: 1.0.0, publisher: acme }\n",
     );
     assert!(matches!(
         prepare_package(bad_schema),
@@ -566,28 +491,17 @@ extensions:
     ));
 
     // 4. tool.execute.before with fail_open rejected
-    let bad_hook = BundleSource::new(
-        "bad-hook",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let bad_hook = bundle_source!("bad-hook",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/bad-hook, version: 1.0.0, publisher: acme }
 runtime: { kind: js, mode: process, command: [bun, run, index.ts] }
 resources:
   hooks: [{ id: tool.execute.before, path: hooks/hooks.json }]
 assets: [{ id: index, path: index.ts }]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("index.ts", b"export {}\n".as_slice()),
-            SourceFile::new(
-                "hooks/hooks.json",
-                br#"{"schema_version":1,"hooks":[{"event":"tool.execute.before","handler":{"kind":"rpc","method":"hook/tool.execute.before"},"failure_mode":"fail_open"}]}"#
-                    .as_slice(),
-            ),
-        ],
+"#,
+        "index.ts" => "export {}\n",
+        "hooks/hooks.json" => r#"{"schema_version":1,"hooks":[{"event":"tool.execute.before","handler":{"kind":"rpc","method":"hook/tool.execute.before"},"failure_mode":"fail_open"}]}"#,
     );
     assert!(matches!(
         prepare_package(bad_hook),
@@ -595,19 +509,9 @@ assets: [{ id: index, path: index.ts }]
     ));
 
     // 5. MCP declaring both command and url rejected
-    let bad_mcp = BundleSource::new(
-        "bad-mcp",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-mcp, version: 1.0.0, publisher: acme }\nresources:\n  mcp: [{ id: both, path: mcp/both.json }]\n"
-                    .as_slice(),
-            ),
-            SourceFile::new(
-                "mcp/both.json",
-                br#"{"command":["node","srv.js"],"url":"https://example.com"}"#.as_slice(),
-            ),
-        ],
+    let bad_mcp = bundle_source!("bad-mcp",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-mcp, version: 1.0.0, publisher: acme }\nresources:\n  mcp: [{ id: both, path: mcp/both.json }]\n",
+        "mcp/both.json" => r#"{"command":["node","srv.js"],"url":"https://example.com"}"#,
     );
     assert!(matches!(
         prepare_package(bad_mcp),
@@ -615,26 +519,16 @@ assets: [{ id: index, path: index.ts }]
     ));
 
     // 6. Tool descriptor name mismatch rejected
-    let bad_tool = BundleSource::new(
-        "bad-tool",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let bad_tool = bundle_source!("bad-tool",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/bad-tool, version: 1.0.0, publisher: acme }
 runtime: { kind: js, mode: managed, entry: src/index.ts }
 resources:
   tools: [{ id: search, path: tools/search.json }]
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("src/index.ts", b"export {}\n".as_slice()),
-            SourceFile::new(
-                "tools/search.json",
-                br#"{"schema_version":1,"name":"other","description":"Mismatch"}"#.as_slice(),
-            ),
-        ],
+"#,
+        "src/index.ts" => "export {}\n",
+        "tools/search.json" => r#"{"schema_version":1,"name":"other","description":"Mismatch"}"#,
     );
     assert!(matches!(
         prepare_package(bad_tool),
@@ -647,16 +541,9 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
     let exposure_yaml = b"schema_version: 1\nidentity: acme/bad\nprotected_names: []\ntools: []\n";
 
     // 1. Undeclared `exposure.yaml` at root rejected.
-    let undeclared = BundleSource::new(
-        "undeclared-exposure",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad, version: 1.0.0, publisher: acme }\n"
-                    .as_slice(),
-            ),
-            SourceFile::new("exposure.yaml", exposure_yaml.as_slice()),
-        ],
+    let undeclared = bundle_source!("undeclared-exposure",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad, version: 1.0.0, publisher: acme }\n",
+        "exposure.yaml" => exposure_yaml.as_slice(),
     );
     assert!(matches!(
         prepare_package(undeclared),
@@ -665,16 +552,9 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
     ));
 
     // 2. Undeclared nested `sub/exposure.yaml` rejected.
-    let nested = BundleSource::new(
-        "nested-exposure",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-nested, version: 1.0.0, publisher: acme }\n"
-                    .as_slice(),
-            ),
-            SourceFile::new("sub/exposure.yaml", exposure_yaml.as_slice()),
-        ],
+    let nested = bundle_source!("nested-exposure",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-nested, version: 1.0.0, publisher: acme }\n",
+        "sub/exposure.yaml" => exposure_yaml.as_slice(),
     );
     assert!(matches!(
         prepare_package(nested),
@@ -687,12 +567,9 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
         let yaml = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bad-asset-{asset_id}, version: 1.0.0, publisher: acme }}\nassets:\n  - {{ id: {asset_id}, path: exposure.yaml }}\n"
         );
-        let declared = BundleSource::new(
-            "declared-exposure",
-            vec![
-                SourceFile::new("bundle.yaml", yaml.into_bytes()),
-                SourceFile::new("exposure.yaml", exposure_yaml.as_slice()),
-            ],
+        let declared = bundle_source!("declared-exposure",
+            "bundle.yaml" => yaml,
+            "exposure.yaml" => exposure_yaml.as_slice(),
         );
         assert!(matches!(
             prepare_package(declared),
@@ -702,16 +579,9 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
     }
 
     // 4. `assets:` declaring `id: exposure` or alias `exposure` on another filename rejected.
-    let by_id = BundleSource::new(
-        "exposure-asset-id",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-id, version: 1.0.0, publisher: acme }\nassets:\n  - { id: exposure, path: policy.yaml }\n"
-                    .as_slice(),
-            ),
-            SourceFile::new("policy.yaml", exposure_yaml.as_slice()),
-        ],
+    let by_id = bundle_source!("exposure-asset-id",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-id, version: 1.0.0, publisher: acme }\nassets:\n  - { id: exposure, path: policy.yaml }\n",
+        "policy.yaml" => exposure_yaml.as_slice(),
     );
     assert!(matches!(
         prepare_package(by_id),
@@ -719,16 +589,9 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
             if detail.contains("exposure") && detail.contains("schema_version 2")
     ));
 
-    let by_alias = BundleSource::new(
-        "exposure-asset-alias",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-alias, version: 1.0.0, publisher: acme }\nassets:\n  - { id: policy, path: policy.yaml, aliases: [exposure] }\n"
-                    .as_slice(),
-            ),
-            SourceFile::new("policy.yaml", exposure_yaml.as_slice()),
-        ],
+    let by_alias = bundle_source!("exposure-asset-alias",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-alias, version: 1.0.0, publisher: acme }\nassets:\n  - { id: policy, path: policy.yaml, aliases: [exposure] }\n",
+        "policy.yaml" => exposure_yaml.as_slice(),
     );
     assert!(matches!(
         prepare_package(by_alias),
@@ -745,12 +608,9 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
     let policy =
         format!("schema_version: 1\nidentity: {former_id}\nprotected_names: []\ntools: []\n");
     assert!(matches!(
-        prepare_package(BundleSource::new(
-            former_id,
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new("exposure.yaml", policy.into_bytes()),
-            ],
+        prepare_package(bundle_source!(former_id,
+            "bundle.yaml" => manifest,
+            "exposure.yaml" => policy,
         )),
         Err(BundleError::InvalidManifest { detail, .. })
             if detail.contains("exposure.yaml") && detail.contains("schema_version 2")
@@ -774,12 +634,8 @@ fn tool_descriptor_effects_reject_unknown_fields() {
 fn supports_managed_js_static_runtime_claude_agent_md_and_multi_tool_yaml()
 -> Result<(), BundleError> {
     // 1. Managed JS runtime + multi-tool tools.yaml + standalone agent with Claude Code `name:` & default role.
-    let managed = BundleSource::new(
-        "managed-js",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let managed = bundle_source!("managed-js",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/managed, version: 1.0.0, publisher: acme }
 runtime:
@@ -792,21 +648,10 @@ resources:
     - { id: beta, path: tools/tools.yaml }
 agents:
   - path: agents/helper.md
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("src/index.ts", b"export const alpha = () => {};\n".as_slice()),
-            SourceFile::new(
-                "tools/tools.yaml",
-                b"schema_version: 1\ntools:\n  - name: alpha\n    description: Alpha tool\n    permission: read_only\n    effects: { effect_class: read_only, read_set: [/path] }\n  - name: beta\n    description: Beta tool\n    permission: tool\n"
-                    .as_slice(),
-            ),
-            SourceFile::new(
-                "agents/helper.md",
-                b"---\nname: claude-helper\ndescription: Claude-compatible agent\n---\nAssist the user.\n"
-                    .as_slice(),
-            ),
-        ],
+"#,
+        "src/index.ts" => "export const alpha = () => {};\n",
+        "tools/tools.yaml" => "schema_version: 1\ntools:\n  - name: alpha\n    description: Alpha tool\n    permission: read_only\n    effects: { effect_class: read_only, read_set: [/path] }\n  - name: beta\n    description: Beta tool\n    permission: tool\n",
+        "agents/helper.md" => "---\nname: claude-helper\ndescription: Claude-compatible agent\n---\nAssist the user.\n",
     );
     let prepared = prepare_package(managed.clone())?;
     let [bundle] = prepared.bundles() else {
@@ -824,26 +669,16 @@ agents:
     assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
 
     // 2. Explicit static runtime + stem-derived agent id.
-    let static_bundle = BundleSource::new(
-        "static-rt",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let static_bundle = bundle_source!("static-rt",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/static-rt, version: 1.0.0, publisher: acme }
 runtime:
   kind: static
 agents:
   - path: agents/reviewer.md
-"#
-                .as_slice(),
-            ),
-            SourceFile::new(
-                "agents/reviewer.md",
-                b"---\ndescription: Code reviewer\n---\nReview carefully.\n".as_slice(),
-            ),
-        ],
+"#,
+        "agents/reviewer.md" => "---\ndescription: Code reviewer\n---\nReview carefully.\n",
     );
     let static_prep = prepare_package(static_bundle)?;
     assert_eq!(
@@ -856,12 +691,8 @@ agents:
 
 fn supports_overrides_hya_bare_and_strictly_reserves_todo_and_rewrite() -> Result<(), BundleError> {
     // 1. Valid manifest-level and tool-level `overrides: hya/bare` on non-reserved tools (`read`).
-    let manifest_override = BundleSource::new(
-        "override-bare",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let manifest_override = bundle_source!("override-bare",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/custom-read, version: 1.0.0, publisher: acme }
 overrides: hya/bare
@@ -869,18 +700,9 @@ runtime: { kind: js, mode: managed, entry: src/index.ts }
 resources:
   tools:
     - { id: read, path: tools/read.json }
-"#
-                .as_slice(),
-            ),
-            SourceFile::new(
-                "src/index.ts",
-                b"export const read = () => {};\n".as_slice(),
-            ),
-            SourceFile::new(
-                "tools/read.json",
-                br#"{"schema_version":1,"name":"read","description":"Custom read"}"#.as_slice(),
-            ),
-        ],
+"#,
+        "src/index.ts" => "export const read = () => {};\n",
+        "tools/read.json" => r#"{"schema_version":1,"name":"read","description":"Custom read"}"#,
     );
     let prepared = prepare_package(manifest_override)?;
     let bundle = &prepared.bundles()[0];
@@ -889,12 +711,8 @@ resources:
     assert_eq!(decoded.bundles()[0].overrides(), Some("hya/bare"));
 
     // 2. Tool-level and descriptor-level `overrides: hya/bare`.
-    let tool_override = BundleSource::new(
-        "tool-override-bare",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let tool_override = bundle_source!("tool-override-bare",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/custom-bash, version: 1.0.0, publisher: acme }
 runtime: { kind: js, mode: managed, entry: src/index.ts }
@@ -902,20 +720,10 @@ resources:
   tools:
     - { id: bash, path: tools/bash.json, overrides: hya/bare }
     - { id: grep, path: tools/grep.json }
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("src/index.ts", b"export {}\n".as_slice()),
-            SourceFile::new(
-                "tools/bash.json",
-                br#"{"schema_version":1,"name":"bash","description":"Custom bash"}"#.as_slice(),
-            ),
-            SourceFile::new(
-                "tools/grep.json",
-                br#"{"schema_version":1,"name":"grep","description":"Custom grep","overrides":"hya/bare"}"#
-                    .as_slice(),
-            ),
-        ],
+"#,
+        "src/index.ts" => "export {}\n",
+        "tools/bash.json" => r#"{"schema_version":1,"name":"bash","description":"Custom bash"}"#,
+        "tools/grep.json" => r#"{"schema_version":1,"name":"grep","description":"Custom grep","overrides":"hya/bare"}"#,
     );
     let tool_prep = prepare_package(tool_override)?;
     assert_eq!(tool_prep.bundles()[0].overrides(), None);
@@ -941,13 +749,10 @@ resources:
         let desc = format!(
             "{{\"schema_version\":1,\"name\":\"{reserved_id}\",\"description\":\"Forbidden\"}}"
         );
-        let bad = BundleSource::new(
-            "reserved-override",
-            vec![
-                SourceFile::new("bundle.yaml", yaml.into_bytes()),
-                SourceFile::new("src/index.ts", b"export {}\n".as_slice()),
-                SourceFile::new("tools/tool.json", desc.into_bytes()),
-            ],
+        let bad = bundle_source!("reserved-override",
+            "bundle.yaml" => yaml,
+            "src/index.ts" => "export {}\n",
+            "tools/tool.json" => desc,
         );
         assert!(
             matches!(
@@ -959,22 +764,15 @@ resources:
     }
 
     // 4. Reject `overrides` on non-tool resources (skills).
-    let non_tool = BundleSource::new(
-        "non-tool-override",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                br#"kind: Bundle
+    let non_tool = bundle_source!("non-tool-override",
+        "bundle.yaml" => r#"kind: Bundle
 schema_version: 2
 identity: { id: acme/bad-skill, version: 1.0.0, publisher: acme }
 resources:
   skills:
     - { id: helper, path: skills/helper.md, overrides: hya/bare }
-"#
-                .as_slice(),
-            ),
-            SourceFile::new("skills/helper.md", b"# Helper\n".as_slice()),
-        ],
+"#,
+        "skills/helper.md" => "# Helper\n",
     );
     assert!(matches!(
         prepare_package(non_tool),
@@ -985,22 +783,11 @@ resources:
 
 fn tool_descriptor_view_flags_are_validated() {
     let bundle = |view: &str| {
-        BundleSource::new(
-            "view-flags",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/view-flags, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }\nresources:\n  tools: [{ id: ping, path: tools/ping.json }]\n"
-                        .as_slice(),
-                ),
-                SourceFile::new(
-                    "tools/ping.json",
-                    format!(
-                        r#"{{"name":"ping","description":"Ping.","view":{view},"entrypoint":{{"native":"ping"}}}}"#
-                    )
-                    .into_bytes(),
-                ),
-            ],
+        bundle_source!("view-flags",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/view-flags, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }\nresources:\n  tools: [{ id: ping, path: tools/ping.json }]\n",
+            "tools/ping.json" => format!(
+                r#"{{"name":"ping","description":"Ping.","view":{view},"entrypoint":{{"native":"ping"}}}}"#
+            ),
         )
     };
     for ok in [
@@ -1020,13 +807,13 @@ fn tool_descriptor_view_flags_are_validated() {
 
 fn stream_permit_hook_resource_is_retired() {
     let prepare = |abi_version, point: &str| {
-        prepare_package(BundleSource::new("stream-hook", vec![
-            SourceFile::new("bundle.yaml", format!(
+        prepare_package(bundle_source!("stream-hook",
+            "bundle.yaml" => format!(
                 "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/stream-hook, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: native, abi_version: {abi_version}, library: hook.so, capabilities: [hooks] }}\nresources:\n  hooks: [{{ id: {point}, path: hook.json }}]\n"
-            ).into_bytes()),
-            SourceFile::new("hook.so", b"fixture".as_slice()),
-            SourceFile::new("hook.json", b"{}".as_slice()),
-        ]))
+            ),
+            "hook.so" => "fixture",
+            "hook.json" => "{}",
+        ))
     };
     assert!(
         prepare(2, "model.stream.permit")
@@ -1051,9 +838,8 @@ fn native_abi_is_explicit_and_retired_majors_point_to_migration() {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/legacy, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: native{field} }}\n"
         );
-        let error = prepare_package(BundleSource::new(
-            "legacy",
-            vec![SourceFile::new("bundle.yaml", manifest)],
+        let error = prepare_package(bundle_source!("legacy",
+            "bundle.yaml" => manifest,
         ))
         .unwrap_err()
         .to_string();
@@ -1148,14 +934,10 @@ fn fixture_tool_descriptors_declare_array_items() {
 #[test]
 fn bundle_profile_and_services_manifest_validation() -> Result<(), BundleError> {
     let prepare = |extra: &str| {
-        prepare_package(BundleSource::new(
-            "profile-services",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bot, version: 1.0.0, publisher: acme }}\nagents: [{{ id: bot-agent, role: main }}]\n{extra}"
-                ),
-            )],
+        prepare_package(bundle_source!("profile-services",
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bot, version: 1.0.0, publisher: acme }}\nagents: [{{ id: bot-agent, role: main }}]\n{extra}"
+            ),
         ))
     };
     let native = "runtime: { kind: native, abi_version: 3, capabilities: [services] }\n";
