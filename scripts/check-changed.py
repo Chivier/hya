@@ -55,8 +55,10 @@ def changed(base: str) -> list[str]:
 
 def commands(files: list[str]) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
+    # Claude re-exports the Bun adapter's wire and transport modules.
+    shared = any(f"crates/hya-plugin-bun/adapter/src/{m}.ts" in files for m in ("wire.gen", "protocol", "stdio"))
     for pkg, cmd in BUN.items():
-        if any(f.startswith(pkg + "/") for f in files):
+        if (shared and pkg == "crates/hya-plugin-claude/adapter") or any(f.startswith(pkg + "/") for f in files):
             deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile --network-concurrency=16) && "
                            for d in BUN_TEST_DEPS.get(pkg, []))
             out.append((pkg, f"{deps}bun install --frozen-lockfile --network-concurrency=16 && {cmd}"))
