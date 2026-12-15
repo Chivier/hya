@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActionView {
     Json,
     Tables,
@@ -405,6 +405,7 @@ pub struct RenderedTranscriptCache {
     messages: Vec<Message>,
     seq: Option<u64>,
     unchanged_prefix: usize,
+    action_views: ActionViews,
 }
 impl RenderedTranscriptCache {
     pub fn seq(&self) -> Option<u64> {
@@ -450,25 +451,8 @@ impl RenderedTranscriptCache {
         actions: Option<ActionView>,
     ) -> &[Message] {
         let mut next = projection_to_messages(a, p, m, att);
-        if let Some(mode) = actions {
-            // Change only the model-facing copy, before prefix comparison, hooks
-            // and token estimation. Projection, tool events and JSONL stay exact.
-            for message in &mut next {
-                if let Message::Assistant { parts, .. } = message {
-                    for part in parts {
-                        if let P::Tool {
-                            name,
-                            state: TS::Completed { output, .. },
-                            ..
-                        } = part
-                            && name.as_str() == super::tools::BASH
-                        {
-                            compact_shell_json(output, mode);
-                        }
-                    }
-                }
-            }
-        }
+        // Apply the view before comparing prefixes, running hooks or estimating tokens.
+        self.action_views.render(&mut next, actions);
         self.unchanged_prefix = ch.map_or(0, |_| {
             self.messages
                 .iter()
@@ -501,11 +485,73 @@ impl RenderedTranscriptCache {
     }
 }
 
-/// Compact a complete JSON document, never a diagnostic, partial capture,
-/// shell transcript or scalar. Re-encoding a Value could reorder keys, fold
-/// duplicate keys or round a number. Keep the original lexical tokens.
-fn compact_shell_json(output: &mut Value, mode: ActionView) {
-    const END: &str = "\n[exit code: 0]";
+/// Reuse only large results still present in this transcript. Every entry is
+/// exact text, never an id or hash. Compaction never grows a capture, so at
+/// most twice the source budget is retained. Hooks see a separate copy.
+#[derive(Default)]
+struct ActionViews {
+    mode: Option<ActionView>,
+    entries: Vec<(Box<str>, Box<str>)>,
+}
+
+impl ActionViews {
+    const MIN_BYTES: usize = 1024;
+    const BUDGET: usize = 1024 * 1024;
+
+    fn render(&mut self, messages: &mut [Message], mode: Option<ActionView>) {
+        if self.mode != mode {
+            self.entries.clear();
+            self.mode = mode;
+        }
+        let Some(mode) = mode else { return };
+        let mut remaining = Self::BUDGET;
+        let mut index = 0;
+        for message in messages {
+            let Message::Assistant { parts, .. } = message else {
+                continue;
+            };
+            for part in parts {
+                let P::Tool {
+                    name,
+                    state: TS::Completed { output, .. },
+                    ..
+                } = part
+                else {
+                    continue;
+                };
+                if name.as_str() != super::tools::BASH {
+                    continue;
+                }
+                let Some(text) = action_capture(output) else {
+                    continue;
+                };
+                if !(Self::MIN_BYTES..=remaining).contains(&text.len()) {
+                    compact_json_text(text, mode);
+                    continue;
+                }
+                remaining -= text.len();
+                // A fold, eviction or replacement may change the order. Rebuild
+                // the suffix on a mismatch, preserving current output metadata.
+                if let Some((source, view)) = self.entries.get(index)
+                    && source.as_ref() == text.as_str()
+                {
+                    text.clear();
+                    text.push_str(view);
+                } else {
+                    self.entries.truncate(index);
+                    let source = Box::from(text.as_str());
+                    compact_json_text(text, mode);
+                    self.entries.push((source, Box::from(text.as_str())));
+                }
+                index += 1;
+            }
+        }
+        self.entries.truncate(index);
+    }
+}
+
+// Recheck these conditions even if a previous step had identical stdout.
+fn action_capture(output: &mut Value) -> Option<&mut String> {
     if output.get("exit_code").and_then(Value::as_i64) != Some(0)
         || output
             .pointer("/metadata/truncated")
@@ -513,17 +559,22 @@ fn compact_shell_json(output: &mut Value, mode: ActionView) {
             != Some(false)
         || output.get("timed_out").is_some()
     {
-        return;
+        return None;
     }
-    let Some(Value::String(text)) = output.get_mut("output") else {
-        return;
+    let Value::String(text) = output.get_mut("output")? else {
+        return None;
     };
+    text.trim_start().starts_with(['{', '[']).then_some(text)
+}
+
+/// Compact a complete JSON document, never a diagnostic, partial capture,
+/// shell transcript or scalar. Re-encoding a Value could reorder keys, fold
+/// duplicate keys or round a number. Keep the original lexical tokens.
+fn compact_json_text(text: &mut String, mode: ActionView) {
+    const END: &str = "\n[exit code: 0]";
     let Some(raw) = text.strip_suffix(END) else {
         return;
     };
-    if !raw.trim_start().starts_with(['{', '[']) {
-        return;
-    }
     let Ok(document) = serde_json::from_str::<Value>(raw) else {
         return;
     };
@@ -705,6 +756,12 @@ mod tests {
 
     fn capture(text: &str) -> Value {
         json!({"exit_code":0,"metadata":{"truncated":false},"output":format!("{text}\n[exit code: 0]")})
+    }
+
+    fn compact_shell_json(output: &mut Value, mode: ActionView) {
+        if let Some(text) = action_capture(output) {
+            compact_json_text(text, mode);
+        }
     }
 
     fn long_table() -> Value {
@@ -941,6 +998,117 @@ mod tests {
         assert_eq!(cache.unchanged_prefix(), 1);
         assert_eq!(cache.update(&a, &p, &m, &att, Some(&[])), original);
         assert_eq!(cache.unchanged_prefix(), 0);
+    }
+
+    #[test]
+    fn action_views_recheck_text_metadata_mode_and_visibility() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut p = Projection::default();
+        apply_ev(
+            &mut p,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        let (part, call) = (PartId::new(), ToolCallId::new());
+        let raw = serde_json::to_string_pretty(&long_table()).unwrap();
+        apply_ev(
+            &mut p,
+            Event::ToolCallRequested {
+                session,
+                message,
+                part,
+                call,
+                name: "bash".into(),
+                input: json!({}),
+                provider_data: None,
+            },
+        );
+        apply_ev(
+            &mut p,
+            Event::ToolResult {
+                session,
+                message,
+                part,
+                call,
+                output: capture(&raw),
+                time_ms: 1,
+                authorization: None,
+            },
+        );
+        let mut views = ActionViews::default();
+        let original = projection_to_messages(
+            &"build".into(),
+            &p,
+            &"test/model".into(),
+            &AttachmentData::new(),
+        );
+        fn output(messages: &mut [Message]) -> &mut Value {
+            let Message::Assistant { parts, .. } = &mut messages[0] else {
+                unreachable!()
+            };
+            let P::Tool {
+                state: TS::Completed { output, .. },
+                ..
+            } = &mut parts[0]
+            else {
+                unreachable!()
+            };
+            output
+        }
+        let mode = Some(ActionView::Tables);
+        let mut first = original.clone();
+        views.render(&mut first, mode);
+        assert_eq!(views.entries.len(), 1);
+        let packed = output(&mut first)["output"].clone();
+        assert!(packed.as_str().unwrap().starts_with(TABLE_VIEW));
+        output(&mut first)["output"] = json!("hook edit");
+        let mut next = original.clone();
+        output(&mut next)["other"] = json!(42);
+        views.render(&mut next, mode);
+        assert_eq!(output(&mut next)["output"], packed);
+        assert_eq!(output(&mut next)["other"], 42);
+
+        let mut changed = original.clone();
+        let replacement = raw.replace("minor_units", "minor_price");
+        *output(&mut changed) = capture(&replacement);
+        views.render(&mut changed, mode);
+        assert_ne!(output(&mut changed)["output"], packed);
+        let mut plain = original.clone();
+        views.render(&mut plain, Some(ActionView::Json));
+        assert_eq!(*output(&mut plain), capture(&long_table().to_string()));
+
+        for flag in ["truncated", "timeout", "failure"] {
+            views.render(&mut original.clone(), mode);
+            let mut invalid = original.clone();
+            match flag {
+                "truncated" => output(&mut invalid)["metadata"]["truncated"] = json!(true),
+                "timeout" => output(&mut invalid)["timed_out"] = json!(true),
+                _ => output(&mut invalid)["exit_code"] = json!(1),
+            }
+            let expected = invalid.clone();
+            views.render(&mut invalid, mode);
+            assert_eq!(invalid, expected);
+            assert!(views.entries.is_empty());
+        }
+        let mut large = original.clone();
+        *output(&mut large) = capture(&format!(r#"[ "{}", 2 ]"#, "x".repeat(ActionViews::BUDGET)));
+        views.render(&mut large, mode);
+        assert!(views.entries.is_empty());
+        assert!(
+            output(&mut large)["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("[\"")
+        );
+        views.render(&mut original.clone(), mode);
+        views.render(&mut [], None);
+        assert!(views.entries.is_empty());
     }
 
     #[test]
