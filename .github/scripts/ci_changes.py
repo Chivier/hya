@@ -17,11 +17,10 @@ Design principles:
      seams, `hya-plugin*`, `versions.toml`, generated contract files, or any
      new unmapped `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
-   - `public/**` (root landing page) and `docs/**` (Starlight documentation
-     mounted under `/docs/`, excluding generated `docs/protocol/*`) form one
-     unified GitHub Pages site (`dist-pages`) and run only the `docs` job
-     (`check_web.py` fast-fail + Starlight build + assembled Pages link check),
-     skipping all Rust/Frontend/TUI code builds.
+   - `public/**` and `docs/**` form one GitHub Pages site (`dist-pages`).
+     Static assets and site configuration run only the `docs` job. Markdown
+     under `docs/`, generated protocol files and embedded public schemas also
+     need Rust tests for TOML samples, code generation or config validation.
    - Pure repository meta-docs (`README.md`, `AGENTS.md`, `.agents/**`, etc.)
      skip all heavy jobs and let `ci-gate` pass immediately.
 3. Fail-safe default:
@@ -264,6 +263,10 @@ def classify_paths(paths: list[str]) -> ScopeResult:
             continue
         if path.startswith("docs/"):
             docs = True
+            # hya-backend's documented_samples_parse_and_validate walks all
+            # Markdown, including files added, renamed or removed by this PR.
+            if path.endswith(".md"):
+                rust = True
             continue
 
         # 6. Explicitly ignored non-CI meta files / directories.

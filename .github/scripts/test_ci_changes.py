@@ -61,10 +61,12 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_classify_paths_table(self) -> None:
         exact_cases: list[tuple[list[str], ScopeResult]] = [
             (["public/index.html", "public/style.css", "public/assets/hya-logo.png"], ScopeResult(docs=True)),
-            (["docs/guide/workflows.md", "docs/site/astro.config.mjs"], ScopeResult(docs=True)),
-            (["docs/extend/native-abi-compatibility.md"], ScopeResult(docs=True)),
+            (["docs/site/astro.config.mjs", "docs/assets/guide.svg"], ScopeResult(docs=True)),
+            (["docs/guide/workflows.md", "docs/site/astro.config.mjs"], ScopeResult(rust=True, docs=True)),
+            (["docs/extend/native-abi-compatibility.md"], ScopeResult(rust=True, docs=True)),
+            (["docs/reference/config.md"], ScopeResult(rust=True, docs=True)),
             (["scripts/hya-install.sh"], ScopeResult(rust=True, docs=True)),
-            (["public/index.html", "docs/README.md"], ScopeResult(docs=True)),
+            (["public/index.html", "docs/README.md"], ScopeResult(rust=True, docs=True)),
             ([".github/workflows/docs.yml"], ScopeResult(docs=True)),
             ([".github/scripts/check_web.py"], ScopeResult(docs=True)),
             (
@@ -186,10 +188,10 @@ class HeadShaFallbackTests(unittest.TestCase):
             self.assertEqual(
                 outputs,
                 {
-                    "rust": "false",
+                    "rust": "true",
                     "frontend": "false",
-                    "build_bin": "false",
-                    "tui": "false",
+                    "build_bin": "true",
+                    "tui": "true",
                     "docs": "true",
                     "abi_v3": "false",
                     "rust_hash": "a" * 32,
@@ -656,6 +658,37 @@ class WorkflowTests(unittest.TestCase):
         spec.loader.exec_module(check_changed)
         cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
         self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
+
+    def test_local_checks_cover_embedded_build_and_test_inputs(self) -> None:
+        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        cases = {
+            "crates/hya-store/migrations/0008_perf_event_log_indexes.sql": {"hya-store"},
+            "crates/hya-backend/bundle_migrations/0005_listing_cache.sql": {"hya-backend"},
+            "crates/hya-tools/src/provider/registry.json": {"hya-tools"},
+            "crates/hya-tools/src/code_mode/bridge.js": {"hya-tools"},
+            "crates/hya-engine/tests/fixtures/v3_rpc.c": {"hya-engine"},
+            "public/schema/v3/config.json": {"hya-backend"},
+            "scripts/hya-install.sh": {"hya-backend", "xtask"},
+            "versions.toml": {"hya-version", "xtask"},
+            "crates/hya-native-v3-wire/include/hya_bundle.h": {
+                "hya-native-v3-wire", "hya-engine", "hya-abi-v3-conformance", "xtask",
+            },
+            "tests/fixtures/provider_test_support.rs": {"hya-backend", "hya-engine"},
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                cmds = [cmd for _, cmd in checker.commands([path]) if cmd.startswith("cargo fmt")]
+                self.assertCountEqual([cmd.split()[3] for cmd in cmds], expected)
+        header = "crates/hya-native-v3-wire/include/hya_bundle.h"
+        self.assertTrue(any("check-native" in cmd for _, cmd in checker.commands([header])))
+        page = "docs/reference/config.md"
+        self.assertTrue(any("documented_samples_parse_and_validate" in cmd for _, cmd in checker.commands([page])))
+        self.assertFalse(any("documented_samples_parse_and_validate" in cmd
+                             for _, cmd in checker.commands([page, "public/schema/v3/config.json"])))
+        self.assertEqual(checker.commands(["public/index.html", "docs/site/astro.config.mjs"]), [])
+        self.assertEqual(checker.commands(["versions.toml", "versions.toml"]), checker.commands(["versions.toml"]))
 
     def test_generated_code_drift_check_covers_relay(self) -> None:
         build = job_block(repo_text(".github/workflows/ci.yml"), "build-bin")
