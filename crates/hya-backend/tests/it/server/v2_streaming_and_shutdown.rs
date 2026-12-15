@@ -1125,7 +1125,7 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     let provider = FakeProvider::scripted_turns(
         ["one", "two", "summary-1", "three", "summary-2"]
             .into_iter()
-            .map(|t| FakeStep::text_round(t))
+            .map(FakeStep::text_round)
             .collect(),
     );
     let state = status_state(provider, dir.clone()).await;
