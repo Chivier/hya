@@ -5891,6 +5891,46 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
     }
 }
 
+async fn ranked_bash_avoids_unnecessary_context_rewrite() {
+    let fx = fixture(
+        "ranked-bash",
+        FakeProvider::scripted_turns(vec![
+            call("bash", json!({"command": "cat log; exit 3"})),
+            text("done"),
+        ])
+        .with_max_context(4_000),
+    )
+    .await;
+    let body =
+        "progress 1\n".repeat(3000) + "ERROR: payment timeout\n" + &"progress 2\n".repeat(3000);
+    std::fs::write(fx.dir.join("log"), &body).unwrap();
+    assert_eq!(
+        fx.turn("find payment timeout", &CancellationToken::new())
+            .await
+            .unwrap(),
+        FinishReason::Stop
+    );
+    let requests = fx.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let output = assistant_parts(&requests[1])
+        .find_map(|part| match part {
+            Part::Tool {
+                state: ToolPartState::Completed { output, .. },
+                ..
+            } => Some(output),
+            _ => None,
+        })
+        .unwrap();
+    let visible = output["output"].as_str().unwrap();
+    assert!(visible.contains("ERROR: payment timeout") && visible.contains("artifact://"));
+    assert!(visible.ends_with("[exit code: 3]") && visible.len() < 500);
+    assert_eq!(
+        std::fs::read_to_string(output["metadata"]["outputPath"].as_str().unwrap()).unwrap(),
+        body
+    );
+    assert!(compactions(&fx.log().await).is_empty());
+}
+
 async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admission() {
     let dir = super::support::TestDir::new("oversized-tail-admission");
     let store = SessionStore::connect(":memory:").await.unwrap();
@@ -5912,8 +5952,15 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         .await
         .unwrap();
 
+    // Use an explicit read for the large tail. A direct Bash result may
+    // already fit after ranking and would never exercise hard admission.
+    std::fs::write(
+        dir.path().join("oversized.txt"),
+        "OVERSIZED_PAYLOAD_".repeat(1500),
+    )
+    .unwrap();
     // Round 0: small bash step so earlier foldable parts exist.
-    // Round 1: bash command emitting ~24,000 chars (~6,000 tokens > raw 4,000 max_context).
+    // Round 1: an exact read larger than the raw 4,000-token context.
     // Summary call (tools: []): returns a concise handoff.
     // Round 2: must pass real hard prompt admission (`check_request_context`) and finish!
     let provider = Arc::new(
@@ -5927,10 +5974,8 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
             ],
             vec![
                 FakeStep::ToolCall {
-                    name: "bash".into(),
-                    input: json!({
-                        "command": "python3 -c 'print(\"OVERSIZED_PAYLOAD_\" * 1500)'"
-                    }),
+                    name: "read".into(),
+                    input: json!({"path":"oversized.txt"}),
                 },
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
@@ -6179,6 +6224,7 @@ async fn kernel_suite_8() {
 
 #[tokio::test]
 async fn kernel_suite_9() {
+    ranked_bash_avoids_unnecessary_context_rewrite().await;
     auto_compaction_folds_oversized_final_tool_result_through_hard_admission().await;
     goal_checkpoint_uses_prepared_tools_on_round_zero().await;
 }
