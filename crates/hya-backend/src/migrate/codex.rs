@@ -8,12 +8,13 @@ use serde_json::Value as JV;
 use toml::Value as TV;
 
 use super::MigrationAdapter;
+use super::inspect::Inspection;
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedMcpServer,
     MigratedProvider, MigrationAction, MigrationContext, Scope, SecretClassification,
-    SourceDiscovery, SourceKind, UnsupportedItem, classify_api_key, collect_skill_entries,
-    format_toml_error, has_skill_entry_shallow, is_allowed_literal_header_name, is_env_var_name,
-    is_hya_secret_ref, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
+    SourceDiscovery, SourceKind, classify_api_key, format_toml_error, has_skill_entry_shallow,
+    is_allowed_literal_header_name, is_env_var_name, is_hya_secret_ref, normalize_env_placeholder,
+    sanitize_mcp_name, validate_migration_url,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -52,7 +53,7 @@ impl MigrationAdapter for CodexAdapter {
     }
 
     fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery> {
-        let mut out = SourceDiscovery::default();
+        let mut out = Inspection::new(self.source());
 
         if scope.includes_user()
             && let Some(dir) = ctx.codex_dir()
@@ -66,11 +67,11 @@ impl MigrationAdapter for CodexAdapter {
             inspect_project(ctx, proj, &mut out);
         }
 
-        Ok(out)
+        Ok(out.found)
     }
 }
 
-fn inspect_user(ctx: &MigrationContext, codex_dir: &Path, out: &mut SourceDiscovery) {
+fn inspect_user(ctx: &MigrationContext, codex_dir: &Path, out: &mut Inspection) {
     let cfg_path = codex_dir.join("config.toml");
     if cfg_path.is_file() {
         inspect_codex_toml(ctx, &cfg_path, ActionScope::User, &ctx.config_file, out);
@@ -81,37 +82,16 @@ fn inspect_user(ctx: &MigrationContext, codex_dir: &Path, out: &mut SourceDiscov
         inspect_codex_auth(ctx, &auth_path, out);
     }
 
-    let codex_agents = codex_dir.join("AGENTS.md");
-    if codex_agents.is_file() {
-        out.files.push(codex_agents.clone());
-        if let Ok(content) = std::fs::read_to_string(&codex_agents)
-            && !content.trim().is_empty()
-        {
-            out.actions.push(MigrationAction::MergeContextMarkdown {
-                scope: ActionScope::User,
-                source: SourceKind::Codex,
-                source_path: codex_agents,
-                target_path: ctx.user_agents_md(),
-                source_label: "Codex ~/.codex/AGENTS.md".into(),
-                content,
-            });
-        }
-    }
-
-    let skills_dir = codex_dir.join("skills");
-    let skills = collect_skill_entries(&skills_dir);
-    if !skills.is_empty() {
-        out.files.push(skills_dir.clone());
-        out.already_interoperable.push(InteroperableNote {
-            source: SourceKind::Codex,
-            source_path: skills_dir,
-            item: format!("{} user skill(s) in ~/.codex/skills", skills.len()),
-            note: "Hya natively auto-discovers skills in `~/.codex/skills`; no copy needed.".into(),
-        });
-    }
+    out.context(
+        ActionScope::User,
+        codex_dir.join("AGENTS.md"),
+        &ctx.user_agents_md(),
+        "Codex ~/.codex/AGENTS.md",
+    );
+    out.native_skills(codex_dir.join("skills"), "~/.codex/skills");
 }
 
-fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut SourceDiscovery) {
+fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
     let proj_codex = proj.join(".codex/config.toml");
     if proj_codex.is_file()
         && let Some(target_cfg) = ctx.project_config_file()
@@ -120,8 +100,8 @@ fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut SourceDiscover
     }
 
     let proj_agents = proj.join("AGENTS.md");
-    if proj_agents.is_file() && !out.files.is_empty() {
-        out.already_interoperable.push(InteroperableNote {
+    if proj_agents.is_file() && !out.found.files.is_empty() {
+        out.found.already_interoperable.push(InteroperableNote {
             source: SourceKind::Codex,
             source_path: proj_agents,
             item: "AGENTS.md".into(),
@@ -135,32 +115,30 @@ fn inspect_codex_toml(
     path: &Path,
     scope: ActionScope,
     target_cfg: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
-    out.files.push(path.to_path_buf());
+    out.found.files.push(path.to_path_buf());
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: path.to_path_buf(),
-                item: "config.toml".into(),
-                reason: format!("failed to read file: {e}"),
-                hint: None,
-            });
+            out.unsupported(
+                path.to_path_buf(),
+                "config.toml".into(),
+                format!("failed to read file: {e}"),
+                None,
+            );
             return;
         }
     };
     let table: toml::Table = match toml::from_str(&raw) {
         Ok(t) => t,
         Err(e) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: path.to_path_buf(),
-                item: "config.toml".into(),
-                reason: format_toml_error(path, &raw, e.span(), e.message()),
-                hint: None,
-            });
+            out.unsupported(
+                path.to_path_buf(),
+                "config.toml".into(),
+                format_toml_error(path, &raw, e.span(), e.message()),
+                None,
+            );
             return;
         }
     };
@@ -183,7 +161,7 @@ fn inspect_codex_toml(
             let provider = model_provider.unwrap_or("openai");
             format!("{provider}/{model}")
         };
-        out.actions.push(MigrationAction::SetDefaultModel {
+        out.found.actions.push(MigrationAction::SetDefaultModel {
             scope,
             source: SourceKind::Codex,
             source_path: path.to_path_buf(),
@@ -199,33 +177,31 @@ fn inspect_codex_toml(
         .filter(|s| !s.is_empty())
     {
         match ReasoningEffort::parse(effort) {
-            Some(parsed) => out.actions.push(MigrationAction::SetReasoning {
+            Some(parsed) => out.found.actions.push(MigrationAction::SetReasoning {
                 scope,
                 source: SourceKind::Codex,
                 source_path: path.to_path_buf(),
                 target_path: target_cfg.to_path_buf(),
                 effort: parsed.as_str().to_owned(),
             }),
-            None => out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: path.to_path_buf(),
-                item: format!("model_reasoning_effort = \"{effort}\""),
-                reason: "unrecognized reasoning effort value".into(),
-                hint: Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
-            }),
+            None => out.unsupported(
+                path.to_path_buf(),
+                format!("model_reasoning_effort = \"{effort}\""),
+                "unrecognized reasoning effort value".into(),
+                Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
+            ),
         }
     }
 
     if let Some(providers) = table.get("model_providers").and_then(TV::as_table) {
         if scope == ActionScope::Project {
             let ids: Vec<&str> = providers.keys().map(String::as_str).collect();
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: path.to_path_buf(),
-                item: format!("model_providers ({})", ids.join(", ")),
-                reason: "provider definitions are user-level in Hya `models.toml`".into(),
-                hint: Some("Add custom providers in `~/.config/hya/models.toml` or via `hya provider add`.".into()),
-            });
+            out.unsupported(
+                path.to_path_buf(),
+                format!("model_providers ({})", ids.join(", ")),
+                "provider definitions are user-level in Hya `models.toml`".into(),
+                Some("Add custom providers in `~/.config/hya/models.toml` or via `hya provider add`.".into()),
+            );
         } else {
             parse_codex_providers(ctx, providers, path, out);
         }
@@ -242,18 +218,17 @@ fn parse_codex_providers(
     ctx: &MigrationContext,
     providers: &toml::Table,
     source_path: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
     for (id, val) in providers {
         let Some(tbl) = val.as_table() else { continue };
         if !valid_provider_id(id) {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: source_path.to_path_buf(),
-                item: format!("model_providers.{id}"),
-                reason: "invalid Hya provider identifier".into(),
-                hint: Some("Use ASCII letters, digits, `-`, and `_` (<= 64 chars).".into()),
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("model_providers.{id}"),
+                "invalid Hya provider identifier".into(),
+                Some("Use ASCII letters, digits, `-`, and `_` (<= 64 chars).".into()),
+            );
             continue;
         }
 
@@ -268,16 +243,15 @@ fn parse_codex_providers(
             Some("responses") => "openai-response".to_owned(),
             Some("chat" | "chat_completions") => "openai".to_owned(),
             Some(other) => {
-                out.unsupported.push(UnsupportedItem {
-                    source: SourceKind::Codex,
-                    source_path: source_path.to_path_buf(),
-                    item: format!("model_providers.{id}.wire_api = \"{other}\""),
-                    reason: "unsupported Codex wire_api value".into(),
-                    hint: Some(
+                out.unsupported(
+                    source_path.to_path_buf(),
+                    format!("model_providers.{id}.wire_api = \"{other}\""),
+                    "unsupported Codex wire_api value".into(),
+                    Some(
                         "Hya supports `openai-response`, `openai`, `anthropic`, and `google`."
                             .into(),
                     ),
-                });
+                );
                 continue;
             }
             None => preset
@@ -294,13 +268,12 @@ fn parse_codex_providers(
             Some(u) => match validate_migration_url(u) {
                 Ok(()) => Some(u.to_owned()),
                 Err(e) => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Codex,
-                        source_path: source_path.to_path_buf(),
-                        item: format!("model_providers.{id}.base_url"),
-                        reason: e,
-                        hint: None,
-                    });
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("model_providers.{id}.base_url"),
+                        e,
+                        None,
+                    );
                     continue;
                 }
             },
@@ -308,13 +281,12 @@ fn parse_codex_providers(
         };
 
         if base_url.is_none() {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: source_path.to_path_buf(),
-                item: format!("model_providers.{id}"),
-                reason: "custom provider is missing `base_url`".into(),
-                hint: Some("Add `base_url` in `models.toml` or via `hya provider add`.".into()),
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("model_providers.{id}"),
+                "custom provider is missing `base_url`".into(),
+                Some("Add `base_url` in `models.toml` or via `hya provider add`.".into()),
+            );
             continue;
         }
 
@@ -327,7 +299,7 @@ fn parse_codex_providers(
         {
             if is_env_var_name(env_key) {
                 let reference = format!("{{env:{env_key}}}");
-                out.credential_notes.push(CredentialNote {
+                out.found.credential_notes.push(CredentialNote {
                     source: SourceKind::Codex,
                     source_path: source_path.to_path_buf(),
                     provider_id: id.clone(),
@@ -337,13 +309,12 @@ fn parse_codex_providers(
                 });
                 api_key_ref = Some(reference);
             } else {
-                out.unsupported.push(UnsupportedItem {
-                    source: SourceKind::Codex,
-                    source_path: source_path.to_path_buf(),
-                    item: format!("model_providers.{id}.env_key"),
-                    reason: "invalid environment variable name".into(),
-                    hint: None,
-                });
+                out.unsupported(
+                    source_path.to_path_buf(),
+                    format!("model_providers.{id}.env_key"),
+                    "invalid environment variable name".into(),
+                    None,
+                );
             }
         }
 
@@ -373,17 +344,16 @@ fn parse_codex_providers(
                 if let Some(s) = v.as_str() {
                     let normalized = normalize_env_placeholder(s, false);
                     if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
-                        out.unsupported.push(UnsupportedItem {
-                            source: SourceKind::Codex,
-                            source_path: source_path.to_path_buf(),
-                            item: format!("model_providers.{id}.http_headers.{k}"),
-                            reason: "literal header value omitted to keep potential secrets out of models.toml"
+                        out.unsupported(
+                            source_path.to_path_buf(),
+                            format!("model_providers.{id}.http_headers.{k}"),
+                            "literal header value omitted to keep potential secrets out of models.toml"
                                 .into(),
-                            hint: Some(
+                            Some(
                                 "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
                                     .into(),
                             ),
-                        });
+                        );
                         continue;
                     }
                     headers.insert(k.clone(), normalized);
@@ -403,17 +373,15 @@ fn parse_codex_providers(
             .and_then(TV::as_table)
             .is_some_and(|m| !m.is_empty())
         {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: source_path.to_path_buf(),
-                item: format!("model_providers.{id}.query_params"),
-                reason: "Hya provider declarations do not support static URL query_params tables"
-                    .into(),
-                hint: None,
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("model_providers.{id}.query_params"),
+                "Hya provider declarations do not support static URL query_params tables".into(),
+                None,
+            );
         }
 
-        out.actions.push(MigrationAction::UpsertProvider {
+        out.found.actions.push(MigrationAction::UpsertProvider {
             source: SourceKind::Codex,
             source_path: source_path.to_path_buf(),
             target_path: ctx.models_file.clone(),
@@ -427,7 +395,7 @@ fn parse_codex_providers(
             },
         });
         if let Some(token) = pending_literal_token {
-            out.actions.push(MigrationAction::SaveCredential {
+            out.found.actions.push(MigrationAction::SaveCredential {
                 source: SourceKind::Codex,
                 source_path: source_path.to_path_buf(),
                 target_path: ctx.auth_file.clone(),
@@ -445,18 +413,17 @@ fn parse_codex_mcp(
     scope: ActionScope,
     source_path: &Path,
     target_cfg: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
     for (raw_name, val) in servers {
         let Some(tbl) = val.as_table() else { continue };
         let Some(name) = sanitize_mcp_name(raw_name) else {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: source_path.to_path_buf(),
-                item: format!("mcp_servers.{raw_name}"),
-                reason: "MCP server name is not a valid Hya server identifier".into(),
-                hint: Some("Use ASCII letters, digits, `-`, and `_` (without `__`).".into()),
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("mcp_servers.{raw_name}"),
+                "MCP server name is not a valid Hya server identifier".into(),
+                Some("Use ASCII letters, digits, `-`, and `_` (without `__`).".into()),
+            );
             continue;
         };
 
@@ -469,13 +436,12 @@ fn parse_codex_mcp(
             Some(u) => match validate_migration_url(u) {
                 Ok(()) => Some(u.to_owned()),
                 Err(e) => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Codex,
-                        source_path: source_path.to_path_buf(),
-                        item: format!("mcp_servers.{raw_name}.url"),
-                        reason: e,
-                        hint: None,
-                    });
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("mcp_servers.{raw_name}.url"),
+                        e,
+                        None,
+                    );
                     continue;
                 }
             },
@@ -500,13 +466,12 @@ fn parse_codex_mcp(
         }
 
         if url.is_none() && command.is_empty() {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: source_path.to_path_buf(),
-                item: format!("mcp_servers.{raw_name}"),
-                reason: "MCP server entry has neither `command` nor `url`".into(),
-                hint: None,
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("mcp_servers.{raw_name}"),
+                "MCP server entry has neither `command` nor `url`".into(),
+                None,
+            );
             continue;
         }
 
@@ -529,25 +494,22 @@ fn parse_codex_mcp(
 
         for hdr_key in ["http_headers", "env_http_headers", "bearer_token_env_var"] {
             if tbl.contains_key(hdr_key) {
-                out.unsupported.push(UnsupportedItem {
-                    source: SourceKind::Codex,
-                    source_path: source_path.to_path_buf(),
-                    item: format!("mcp_servers.{raw_name}.{hdr_key}"),
-                    reason:
-                        "Hya `[mcp.<name>]` does not yet support static remote HTTP headers/bearer fields"
+                out.unsupported(
+                    source_path.to_path_buf(),
+                    format!("mcp_servers.{raw_name}.{hdr_key}"),
+                    "Hya `[mcp.<name>]` does not yet support static remote HTTP headers/bearer fields"
                             .into(),
-                    hint: Some("The MCP server URL was imported; use MCP OAuth or a local proxy for custom headers.".into()),
-                });
+                    Some("The MCP server URL was imported; use MCP OAuth or a local proxy for custom headers.".into()),
+                );
             }
         }
         if tbl.contains_key("cwd") {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: source_path.to_path_buf(),
-                item: format!("mcp_servers.{raw_name}.cwd"),
-                reason: "Hya `[mcp.<name>]` does not have a per-server `cwd` override".into(),
-                hint: None,
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("mcp_servers.{raw_name}.cwd"),
+                "Hya `[mcp.<name>]` does not have a per-server `cwd` override".into(),
+                None,
+            );
         }
 
         let enabled = tbl.get("enabled").and_then(TV::as_bool);
@@ -565,7 +527,7 @@ fn parse_codex_mcp(
                     })
             });
 
-        out.actions.push(MigrationAction::UpsertMcpServer {
+        out.found.actions.push(MigrationAction::UpsertMcpServer {
             scope,
             source: SourceKind::Codex,
             source_path: source_path.to_path_buf(),
@@ -584,41 +546,38 @@ fn parse_codex_mcp(
     }
 }
 
-fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut SourceDiscovery) {
-    out.files.push(auth_path.to_path_buf());
+fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Inspection) {
+    out.found.files.push(auth_path.to_path_buf());
     let raw = match std::fs::read_to_string(auth_path) {
         Ok(s) => s,
         Err(e) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: auth_path.to_path_buf(),
-                item: "auth.json".into(),
-                reason: format!("failed to read file: {e}"),
-                hint: None,
-            });
+            out.unsupported(
+                auth_path.to_path_buf(),
+                "auth.json".into(),
+                format!("failed to read file: {e}"),
+                None,
+            );
             return;
         }
     };
     let obj = match serde_json::from_str::<JV>(&raw) {
         Ok(JV::Object(m)) => m,
         Ok(_) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: auth_path.to_path_buf(),
-                item: "auth.json".into(),
-                reason: "expected a JSON object".into(),
-                hint: None,
-            });
+            out.unsupported(
+                auth_path.to_path_buf(),
+                "auth.json".into(),
+                "expected a JSON object".into(),
+                None,
+            );
             return;
         }
         Err(e) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: auth_path.to_path_buf(),
-                item: "auth.json".into(),
-                reason: format!("invalid JSON: {e}"),
-                hint: None,
-            });
+            out.unsupported(
+                auth_path.to_path_buf(),
+                "auth.json".into(),
+                format!("invalid JSON: {e}"),
+                None,
+            );
             return;
         }
     };
@@ -629,7 +588,7 @@ fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Source
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        out.actions.push(MigrationAction::SaveCredential {
+        out.found.actions.push(MigrationAction::SaveCredential {
             source: SourceKind::Codex,
             source_path: auth_path.to_path_buf(),
             target_path: ctx.auth_file.clone(),
@@ -653,7 +612,7 @@ fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Source
         .is_some_and(|m| m.eq_ignore_ascii_case("chatgpt"));
 
     if has_oauth {
-        out.credential_notes.push(CredentialNote {
+        out.found.credential_notes.push(CredentialNote {
             source: SourceKind::Codex,
             source_path: auth_path.to_path_buf(),
             provider_id: "openai".into(),
@@ -664,17 +623,16 @@ fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Source
                     .into(),
             ),
         });
-        out.unsupported.push(UnsupportedItem {
-            source: SourceKind::Codex,
-            source_path: auth_path.to_path_buf(),
-            item: "auth.json tokens (OAuth)".into(),
-            reason: "raw Codex OAuth session tokens are intentionally not copied".into(),
-            hint: Some("Run `hya auth login openai --oauth chatgpt-plan`.".into()),
-        });
+        out.unsupported(
+            auth_path.to_path_buf(),
+            "auth.json tokens (OAuth)".into(),
+            "raw Codex OAuth session tokens are intentionally not copied".into(),
+            Some("Run `hya auth login openai --oauth chatgpt-plan`.".into()),
+        );
     }
 }
 
-fn report_unsupported_codex_keys(table: &toml::Table, path: &Path, out: &mut SourceDiscovery) {
+fn report_unsupported_codex_keys(table: &toml::Table, path: &Path, out: &mut Inspection) {
     const KNOWN: &[(&str, &str, Option<&str>)] = &[
         (
             "approval_policy",
@@ -713,15 +671,5 @@ fn report_unsupported_codex_keys(table: &toml::Table, path: &Path, out: &mut Sou
         ),
     ];
 
-    for (key, reason, hint) in KNOWN {
-        if table.contains_key(*key) {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Codex,
-                source_path: path.to_path_buf(),
-                item: (*key).to_owned(),
-                reason: (*reason).to_owned(),
-                hint: hint.map(str::to_owned),
-            });
-        }
-    }
+    out.report_keys(path, KNOWN, |k| table.contains_key(k));
 }

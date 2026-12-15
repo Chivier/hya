@@ -7,6 +7,7 @@
 mod apply;
 mod claude;
 mod codex;
+mod inspect;
 mod pi;
 pub mod plan;
 

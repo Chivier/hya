@@ -312,142 +312,72 @@ impl MigratedProvider {
     }
 }
 
-/// A typed, atomic migration action produced by a source adapter.
-#[derive(Clone, Debug)]
-pub enum MigrationAction {
-    SetDefaultModel {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        model: String,
-    },
-    SetReasoning {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        effort: String,
-    },
-    UpsertMcpServer {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        name: String,
-        config: MigratedMcpServer,
-    },
-    UpsertProvider {
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        provider: MigratedProvider,
-    },
-    SaveCredential {
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
+// All actions carry the same provenance. A variant without an explicit
+// scope is user-only. Keep the report key and payload alongside its name.
+macro_rules! migration_actions {
+    (@scope) => { ActionScope::User };
+    (@scope $scope:ident) => { *$scope };
+    ($($name:ident $(($scope:ident))? => $key:literal { $($payload:tt)* })+) => {
+        /// A typed, atomic migration action produced by a source adapter.
+        #[derive(Clone, Debug)]
+        pub enum MigrationAction {
+            $($name {
+                $($scope: ActionScope,)?
+                source: SourceKind,
+                source_path: PathBuf,
+                target_path: PathBuf,
+                $($payload)*
+            },)+
+        }
+
+        impl MigrationAction {
+            #[must_use]
+            pub const fn source(&self) -> SourceKind {
+                match self { $(Self::$name { source, .. } => *source,)+ }
+            }
+
+            #[must_use]
+            pub const fn scope(&self) -> ActionScope {
+                match self { $(Self::$name { $($scope,)? .. } => migration_actions!(@scope $($scope)?),)+ }
+            }
+
+            #[must_use]
+            pub fn source_path(&self) -> &Path {
+                match self { $(Self::$name { source_path, .. } => source_path,)+ }
+            }
+
+            #[must_use]
+            pub fn target_path(&self) -> &Path {
+                match self { $(Self::$name { target_path, .. } => target_path,)+ }
+            }
+
+            #[must_use]
+            pub const fn kind_str(&self) -> &'static str {
+                match self { $(Self::$name { .. } => $key,)+ }
+            }
+        }
+    };
+}
+
+migration_actions! {
+    SetDefaultModel(scope) => "set_default_model" { model: String }
+    SetReasoning(scope) => "set_reasoning" { effort: String }
+    UpsertMcpServer(scope) => "upsert_mcp_server" { name: String, config: MigratedMcpServer }
+    UpsertProvider => "upsert_provider" { provider: MigratedProvider }
+    SaveCredential => "save_credential" {
         provider_id: String,
         token: SecretString,
         note: String,
         /// True when the credential came from a provider route definition in the same run
         /// and must be skipped if that provider route is skipped due to conflict.
         requires_provider_route: bool,
-    },
-    MergeContextMarkdown {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        source_label: String,
-        content: String,
-    },
-    CopyCommandFile {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        name: String,
-    },
-    CopySkillDir {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        name: String,
-    },
+    }
+    MergeContextMarkdown(scope) => "import_context_markdown" { source_label: String, content: String }
+    CopyCommandFile(scope) => "copy_command" { name: String }
+    CopySkillDir(scope) => "copy_skill" { name: String }
 }
 
 impl MigrationAction {
-    #[must_use]
-    pub const fn source(&self) -> SourceKind {
-        match self {
-            Self::SetDefaultModel { source, .. }
-            | Self::SetReasoning { source, .. }
-            | Self::UpsertMcpServer { source, .. }
-            | Self::UpsertProvider { source, .. }
-            | Self::SaveCredential { source, .. }
-            | Self::MergeContextMarkdown { source, .. }
-            | Self::CopyCommandFile { source, .. }
-            | Self::CopySkillDir { source, .. } => *source,
-        }
-    }
-
-    #[must_use]
-    pub const fn scope(&self) -> ActionScope {
-        match self {
-            Self::SetDefaultModel { scope, .. }
-            | Self::SetReasoning { scope, .. }
-            | Self::UpsertMcpServer { scope, .. }
-            | Self::MergeContextMarkdown { scope, .. }
-            | Self::CopyCommandFile { scope, .. }
-            | Self::CopySkillDir { scope, .. } => *scope,
-            Self::UpsertProvider { .. } | Self::SaveCredential { .. } => ActionScope::User,
-        }
-    }
-
-    #[must_use]
-    pub fn source_path(&self) -> &Path {
-        match self {
-            Self::SetDefaultModel { source_path, .. }
-            | Self::SetReasoning { source_path, .. }
-            | Self::UpsertMcpServer { source_path, .. }
-            | Self::UpsertProvider { source_path, .. }
-            | Self::SaveCredential { source_path, .. }
-            | Self::MergeContextMarkdown { source_path, .. }
-            | Self::CopyCommandFile { source_path, .. }
-            | Self::CopySkillDir { source_path, .. } => source_path,
-        }
-    }
-
-    #[must_use]
-    pub fn target_path(&self) -> &Path {
-        match self {
-            Self::SetDefaultModel { target_path, .. }
-            | Self::SetReasoning { target_path, .. }
-            | Self::UpsertMcpServer { target_path, .. }
-            | Self::UpsertProvider { target_path, .. }
-            | Self::SaveCredential { target_path, .. }
-            | Self::MergeContextMarkdown { target_path, .. }
-            | Self::CopyCommandFile { target_path, .. }
-            | Self::CopySkillDir { target_path, .. } => target_path,
-        }
-    }
-
-    #[must_use]
-    pub const fn kind_str(&self) -> &'static str {
-        match self {
-            Self::SetDefaultModel { .. } => "set_default_model",
-            Self::SetReasoning { .. } => "set_reasoning",
-            Self::UpsertMcpServer { .. } => "upsert_mcp_server",
-            Self::UpsertProvider { .. } => "upsert_provider",
-            Self::SaveCredential { .. } => "save_credential",
-            Self::MergeContextMarkdown { .. } => "import_context_markdown",
-            Self::CopyCommandFile { .. } => "copy_command",
-            Self::CopySkillDir { .. } => "copy_skill",
-        }
-    }
-
     /// Key uniquely identifying the setting/artifact targeted by this action.
     #[must_use]
     pub fn conflict_key(&self) -> String {

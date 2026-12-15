@@ -7,12 +7,13 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 
 use super::MigrationAdapter;
+use super::inspect::Inspection;
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    UnsupportedItem, classify_api_key, collect_markdown_files, collect_skill_entries,
-    has_markdown_entry_shallow, has_skill_entry_shallow, is_allowed_literal_header_name,
-    is_hya_secret_ref, normalize_env_placeholder, relative_path_display, validate_migration_url,
+    classify_api_key, has_markdown_entry_shallow, has_skill_entry_shallow,
+    is_allowed_literal_header_name, is_hya_secret_ref, normalize_env_placeholder,
+    validate_migration_url,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -69,7 +70,7 @@ impl MigrationAdapter for PiAdapter {
     }
 
     fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery> {
-        let mut out = SourceDiscovery::default();
+        let mut out = Inspection::new(self.source());
 
         if scope.includes_user()
             && let Some(dir) = ctx.pi_agent_dir()
@@ -83,58 +84,13 @@ impl MigrationAdapter for PiAdapter {
             inspect_project(ctx, proj, &mut out);
         }
 
-        Ok(out)
+        Ok(out.found)
     }
 }
 
-fn read_json_object(path: &Path, out: &mut SourceDiscovery) -> Option<Map<String, Value>> {
-    if !path.is_file() {
-        return None;
-    }
-    out.files.push(path.to_path_buf());
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: path.to_path_buf(),
-                item: path
-                    .file_name()
-                    .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned()),
-                reason: format!("failed to read file: {e}"),
-                hint: None,
-            });
-            return None;
-        }
-    };
-    match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(m)) => Some(m),
-        Ok(_) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: path.to_path_buf(),
-                item: "root".into(),
-                reason: "expected a JSON object".into(),
-                hint: None,
-            });
-            None
-        }
-        Err(e) => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: path.to_path_buf(),
-                item: "json".into(),
-                reason: format!("invalid JSON: {e}"),
-                hint: None,
-            });
-            None
-        }
-    }
-}
-
-fn inspect_user(ctx: &MigrationContext, pi_dir: &Path, out: &mut SourceDiscovery) {
+fn inspect_user(ctx: &MigrationContext, pi_dir: &Path, out: &mut Inspection) {
     let settings_path = pi_dir.join("settings.json");
-    if let Some(obj) = read_json_object(&settings_path, out) {
+    if let Some(obj) = out.json_object(&settings_path) {
         parse_pi_settings(
             &obj,
             ActionScope::User,
@@ -145,12 +101,12 @@ fn inspect_user(ctx: &MigrationContext, pi_dir: &Path, out: &mut SourceDiscovery
     }
 
     let models_path = pi_dir.join("models.json");
-    if let Some(obj) = read_json_object(&models_path, out) {
+    if let Some(obj) = out.json_object(&models_path) {
         parse_pi_models(ctx, &obj, &models_path, out);
     }
 
     let auth_path = pi_dir.join("auth.json");
-    if let Some(obj) = read_json_object(&auth_path, out) {
+    if let Some(obj) = out.json_object(&auth_path) {
         parse_pi_auth(ctx, &obj, &auth_path, out);
     }
 
@@ -158,49 +114,26 @@ fn inspect_user(ctx: &MigrationContext, pi_dir: &Path, out: &mut SourceDiscovery
         ("SYSTEM.md", "Pi SYSTEM.md"),
         ("AGENTS.md", "Pi user AGENTS.md"),
     ] {
-        let p = pi_dir.join(filename);
-        if p.is_file() {
-            out.files.push(p.clone());
-            if let Ok(content) = std::fs::read_to_string(&p)
-                && !content.trim().is_empty()
-            {
-                out.actions.push(MigrationAction::MergeContextMarkdown {
-                    scope: ActionScope::User,
-                    source: SourceKind::Pi,
-                    source_path: p,
-                    target_path: ctx.user_agents_md(),
-                    source_label: label.into(),
-                    content,
-                });
-            }
-        }
+        out.context(
+            ActionScope::User,
+            pi_dir.join(filename),
+            &ctx.user_agents_md(),
+            label,
+        );
     }
-
-    for (name, src) in collect_skill_entries(&pi_dir.join("skills")) {
-        out.files.push(src.clone());
-        out.actions.push(MigrationAction::CopySkillDir {
-            scope: ActionScope::User,
-            source: SourceKind::Pi,
-            source_path: src,
-            target_path: ctx.user_skills_dir().join(&name),
-            name,
-        });
-    }
-
-    for (rel, src) in collect_markdown_files(&pi_dir.join("prompts")) {
-        out.files.push(src.clone());
-        let name = relative_path_display(&rel);
-        out.actions.push(MigrationAction::CopyCommandFile {
-            scope: ActionScope::User,
-            source: SourceKind::Pi,
-            source_path: src,
-            target_path: ctx.user_commands_dir().join(&rel),
-            name,
-        });
-    }
+    out.skills(
+        ActionScope::User,
+        &pi_dir.join("skills"),
+        &ctx.user_skills_dir(),
+    );
+    out.commands(
+        ActionScope::User,
+        &pi_dir.join("prompts"),
+        &ctx.user_commands_dir(),
+    );
 }
 
-fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut SourceDiscovery) {
+fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
     let pi_dir = proj.join(".pi");
     if !pi_dir.is_dir() {
         return;
@@ -208,67 +141,35 @@ fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut SourceDiscover
 
     if let Some(target_cfg) = ctx.project_config_file() {
         let settings_path = pi_dir.join("settings.json");
-        if let Some(obj) = read_json_object(&settings_path, out) {
+        if let Some(obj) = out.json_object(&settings_path) {
             parse_pi_settings(&obj, ActionScope::Project, &settings_path, &target_cfg, out);
         }
     }
 
     let proj_models = pi_dir.join("models.json");
     if proj_models.is_file() {
-        out.files.push(proj_models.clone());
-        out.unsupported.push(UnsupportedItem {
-            source: SourceKind::Pi,
-            source_path: proj_models,
-            item: ".pi/models.json".into(),
-            reason: "provider declarations are user-level in Hya `models.toml`".into(),
-            hint: Some("Move custom providers into `~/.config/hya/models.toml`.".into()),
-        });
+        out.found.files.push(proj_models.clone());
+        out.unsupported(
+            proj_models,
+            ".pi/models.json".into(),
+            "provider declarations are user-level in Hya `models.toml`".into(),
+            Some("Move custom providers into `~/.config/hya/models.toml`.".into()),
+        );
     }
 
-    if let Some(target_agents) = ctx.project_agents_md() {
-        let sys_md = pi_dir.join("SYSTEM.md");
-        if sys_md.is_file() {
-            out.files.push(sys_md.clone());
-            if let Ok(content) = std::fs::read_to_string(&sys_md)
-                && !content.trim().is_empty()
-            {
-                out.actions.push(MigrationAction::MergeContextMarkdown {
-                    scope: ActionScope::Project,
-                    source: SourceKind::Pi,
-                    source_path: sys_md,
-                    target_path: target_agents,
-                    source_label: "Pi .pi/SYSTEM.md".into(),
-                    content,
-                });
-            }
-        }
+    if let Some(target) = ctx.project_agents_md() {
+        out.context(
+            ActionScope::Project,
+            pi_dir.join("SYSTEM.md"),
+            &target,
+            "Pi .pi/SYSTEM.md",
+        );
     }
-
-    if let Some(target_skills) = ctx.project_skills_dir() {
-        for (name, src) in collect_skill_entries(&pi_dir.join("skills")) {
-            out.files.push(src.clone());
-            out.actions.push(MigrationAction::CopySkillDir {
-                scope: ActionScope::Project,
-                source: SourceKind::Pi,
-                source_path: src,
-                target_path: target_skills.join(&name),
-                name,
-            });
-        }
+    if let Some(target) = ctx.project_skills_dir() {
+        out.skills(ActionScope::Project, &pi_dir.join("skills"), &target);
     }
-
-    if let Some(target_cmds) = ctx.project_commands_dir() {
-        for (rel, src) in collect_markdown_files(&pi_dir.join("prompts")) {
-            out.files.push(src.clone());
-            let name = relative_path_display(&rel);
-            out.actions.push(MigrationAction::CopyCommandFile {
-                scope: ActionScope::Project,
-                source: SourceKind::Pi,
-                source_path: src,
-                target_path: target_cmds.join(&rel),
-                name,
-            });
-        }
+    if let Some(target) = ctx.project_commands_dir() {
+        out.commands(ActionScope::Project, &pi_dir.join("prompts"), &target);
     }
 }
 
@@ -277,7 +178,7 @@ fn parse_pi_settings(
     scope: ActionScope,
     source_path: &Path,
     target_cfg: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
     let provider = obj
         .get("defaultProvider")
@@ -299,20 +200,19 @@ fn parse_pi_settings(
             infer_pi_model_provider(m).map(|p| format!("{p}/{m}"))
         };
         match resolved {
-            Some(full) => out.actions.push(MigrationAction::SetDefaultModel {
+            Some(full) => out.found.actions.push(MigrationAction::SetDefaultModel {
                 scope,
                 source: SourceKind::Pi,
                 source_path: source_path.to_path_buf(),
                 target_path: target_cfg.to_path_buf(),
                 model: full,
             }),
-            None => out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: format!("defaultModel = \"{m}\""),
-                reason: "could not determine provider prefix without `defaultProvider`".into(),
-                hint: Some("Set with `hya model default <provider>/<model>`.".into()),
-            }),
+            None => out.unsupported(
+                source_path.to_path_buf(),
+                format!("defaultModel = \"{m}\""),
+                "could not determine provider prefix without `defaultProvider`".into(),
+                Some("Set with `hya model default <provider>/<model>`.".into()),
+            ),
         }
     }
 
@@ -323,20 +223,19 @@ fn parse_pi_settings(
         .filter(|s| !s.is_empty())
     {
         match ReasoningEffort::parse(thinking) {
-            Some(parsed) => out.actions.push(MigrationAction::SetReasoning {
+            Some(parsed) => out.found.actions.push(MigrationAction::SetReasoning {
                 scope,
                 source: SourceKind::Pi,
                 source_path: source_path.to_path_buf(),
                 target_path: target_cfg.to_path_buf(),
                 effort: parsed.as_str().to_owned(),
             }),
-            None => out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: format!("defaultThinkingLevel = \"{thinking}\""),
-                reason: "unrecognized thinking level".into(),
-                hint: Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
-            }),
+            None => out.unsupported(
+                source_path.to_path_buf(),
+                format!("defaultThinkingLevel = \"{thinking}\""),
+                "unrecognized thinking level".into(),
+                Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
+            ),
         }
     }
 
@@ -367,17 +266,9 @@ fn parse_pi_settings(
             Some("Tune compaction under `[context]` in `config.toml`."),
         ),
     ];
-    for (k, reason, hint) in UNSUPPORTED_SETTINGS {
-        if obj.get(*k).is_some_and(|v| !v.is_null()) {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: (*k).to_owned(),
-                reason: (*reason).to_owned(),
-                hint: hint.map(str::to_owned),
-            });
-        }
-    }
+    out.report_keys(source_path, UNSUPPORTED_SETTINGS, |k| {
+        obj.get(k).is_some_and(|v| !v.is_null())
+    });
 }
 
 fn infer_pi_model_provider(model: &str) -> Option<&'static str> {
@@ -413,7 +304,7 @@ fn parse_pi_models(
     ctx: &MigrationContext,
     obj: &Map<String, Value>,
     source_path: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
     let Some(providers) = obj.get("providers").and_then(Value::as_object) else {
         return;
@@ -422,13 +313,12 @@ fn parse_pi_models(
     for (id, val) in providers {
         let Some(p) = val.as_object() else { continue };
         if !valid_provider_id(id) {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: format!("providers.{id}"),
-                reason: "invalid Hya provider identifier".into(),
-                hint: Some("Use ASCII letters, digits, `-`, and `_` (<= 64 chars).".into()),
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("providers.{id}"),
+                "invalid Hya provider identifier".into(),
+                Some("Use ASCII letters, digits, `-`, and `_` (<= 64 chars).".into()),
+            );
             continue;
         }
 
@@ -443,29 +333,27 @@ fn parse_pi_models(
             Some(api) => match map_pi_api_kind(api) {
                 Some(k) => k.to_owned(),
                 None => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Pi,
-                        source_path: source_path.to_path_buf(),
-                        item: format!("providers.{id}.api = \"{api}\""),
-                        reason: "unsupported Pi provider API kind".into(),
-                        hint: Some(
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("providers.{id}.api = \"{api}\""),
+                        "unsupported Pi provider API kind".into(),
+                        Some(
                             "Hya supports `anthropic`, `openai`, `openai-response`, and `google`."
                                 .into(),
                         ),
-                    });
+                    );
                     continue;
                 }
             },
             None => match preset {
                 Some((k, _, _)) => k.to_owned(),
                 None => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Pi,
-                        source_path: source_path.to_path_buf(),
-                        item: format!("providers.{id}"),
-                        reason: "custom provider is missing `api`".into(),
-                        hint: None,
-                    });
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("providers.{id}"),
+                        "custom provider is missing `api`".into(),
+                        None,
+                    );
                     continue;
                 }
             },
@@ -480,13 +368,12 @@ fn parse_pi_models(
             Some(u) => match validate_migration_url(u) {
                 Ok(()) => Some(u.to_owned()),
                 Err(e) => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Pi,
-                        source_path: source_path.to_path_buf(),
-                        item: format!("providers.{id}.baseUrl"),
-                        reason: e,
-                        hint: None,
-                    });
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("providers.{id}.baseUrl"),
+                        e,
+                        None,
+                    );
                     continue;
                 }
             },
@@ -494,13 +381,12 @@ fn parse_pi_models(
         };
 
         if base_url.is_none() {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: format!("providers.{id}"),
-                reason: "custom provider is missing `baseUrl`".into(),
-                hint: None,
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("providers.{id}"),
+                "custom provider is missing `baseUrl`".into(),
+                None,
+            );
             continue;
         }
 
@@ -514,7 +400,7 @@ fn parse_pi_models(
         {
             match classify_api_key(raw_key, true) {
                 SecretClassification::Ref(r) => {
-                    out.credential_notes.push(CredentialNote {
+                    out.found.credential_notes.push(CredentialNote {
                         source: SourceKind::Pi,
                         source_path: source_path.to_path_buf(),
                         provider_id: id.clone(),
@@ -525,16 +411,15 @@ fn parse_pi_models(
                     api_key_ref = Some(r);
                 }
                 SecretClassification::ShellCommand => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Pi,
-                        source_path: source_path.to_path_buf(),
-                        item: format!("providers.{id}.apiKey"),
-                        reason: "Pi `!command` shell API key helpers are not supported in Hya"
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("providers.{id}.apiKey"),
+                        "Pi `!command` shell API key helpers are not supported in Hya"
                             .into(),
-                        hint: Some(format!(
+                        Some(format!(
                             "Store the key with `hya auth login {id} --api-key-stdin` or use `{{env:VAR}}`."
                         )),
-                    });
+                    );
                 }
                 SecretClassification::Literal(secret) => {
                     pending_literal_token = Some(SecretString::new(secret));
@@ -548,17 +433,16 @@ fn parse_pi_models(
                 if let Some(s) = v.as_str() {
                     let normalized = normalize_env_placeholder(s, false);
                     if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
-                        out.unsupported.push(UnsupportedItem {
-                            source: SourceKind::Pi,
-                            source_path: source_path.to_path_buf(),
-                            item: format!("providers.{id}.headers.{k}"),
-                            reason: "literal header value omitted to keep potential secrets out of models.toml"
+                        out.unsupported(
+                            source_path.to_path_buf(),
+                            format!("providers.{id}.headers.{k}"),
+                            "literal header value omitted to keep potential secrets out of models.toml"
                                 .into(),
-                            hint: Some(
+                            Some(
                                 "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
                                     .into(),
                             ),
-                        });
+                        );
                         continue;
                     }
                     headers.insert(k.clone(), normalized);
@@ -614,7 +498,7 @@ fn parse_pi_models(
             }
         }
 
-        out.actions.push(MigrationAction::UpsertProvider {
+        out.found.actions.push(MigrationAction::UpsertProvider {
             source: SourceKind::Pi,
             source_path: source_path.to_path_buf(),
             target_path: ctx.models_file.clone(),
@@ -628,7 +512,7 @@ fn parse_pi_models(
             },
         });
         if let Some(token) = pending_literal_token {
-            out.actions.push(MigrationAction::SaveCredential {
+            out.found.actions.push(MigrationAction::SaveCredential {
                 source: SourceKind::Pi,
                 source_path: source_path.to_path_buf(),
                 target_path: ctx.auth_file.clone(),
@@ -645,17 +529,16 @@ fn parse_pi_auth(
     ctx: &MigrationContext,
     obj: &Map<String, Value>,
     source_path: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
     for (provider_id, val) in obj {
         if !valid_provider_id(provider_id) {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: format!("auth.{provider_id}"),
-                reason: "invalid Hya provider identifier".into(),
-                hint: None,
-            });
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("auth.{provider_id}"),
+                "invalid Hya provider identifier".into(),
+                None,
+            );
             continue;
         }
         if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -687,7 +570,7 @@ fn parse_pi_auth(
                 } else {
                     format!("Run `hya auth login {provider_id}` to authenticate in Hya.")
                 };
-                out.credential_notes.push(CredentialNote {
+                out.found.credential_notes.push(CredentialNote {
                     source: SourceKind::Pi,
                     source_path: source_path.to_path_buf(),
                     provider_id: provider_id.clone(),
@@ -695,22 +578,20 @@ fn parse_pi_auth(
                     message: "Pi OAuth credential skipped (raw OAuth tokens are not copied)".into(),
                     hint: Some(hint.clone()),
                 });
-                out.unsupported.push(UnsupportedItem {
-                    source: SourceKind::Pi,
-                    source_path: source_path.to_path_buf(),
-                    item: format!("auth.{provider_id} (oauth)"),
-                    reason: "OAuth session tokens from Pi are intentionally not copied".into(),
-                    hint: Some(hint),
-                });
+                out.unsupported(
+                    source_path.to_path_buf(),
+                    format!("auth.{provider_id} (oauth)"),
+                    "OAuth session tokens from Pi are intentionally not copied".into(),
+                    Some(hint),
+                );
             }
             other => {
-                out.unsupported.push(UnsupportedItem {
-                    source: SourceKind::Pi,
-                    source_path: source_path.to_path_buf(),
-                    item: format!("auth.{provider_id}"),
-                    reason: format!("unrecognized Pi auth entry type `{other}`"),
-                    hint: Some(format!("Authenticate via `hya auth login {provider_id}`.")),
-                });
+                out.unsupported(
+                    source_path.to_path_buf(),
+                    format!("auth.{provider_id}"),
+                    format!("unrecognized Pi auth entry type `{other}`"),
+                    Some(format!("Authenticate via `hya auth login {provider_id}`.")),
+                );
             }
         }
     }
@@ -721,11 +602,11 @@ fn import_pi_auth_key(
     provider_id: &str,
     raw_key: &str,
     source_path: &Path,
-    out: &mut SourceDiscovery,
+    out: &mut Inspection,
 ) {
     match classify_api_key(raw_key, true) {
         SecretClassification::Ref(r) => {
-            out.credential_notes.push(CredentialNote {
+            out.found.credential_notes.push(CredentialNote {
                 source: SourceKind::Pi,
                 source_path: source_path.to_path_buf(),
                 provider_id: provider_id.to_owned(),
@@ -737,18 +618,17 @@ fn import_pi_auth_key(
             });
         }
         SecretClassification::ShellCommand => {
-            out.unsupported.push(UnsupportedItem {
-                source: SourceKind::Pi,
-                source_path: source_path.to_path_buf(),
-                item: format!("auth.{provider_id}"),
-                reason: "Pi `!command` shell key helpers are not supported in Hya".into(),
-                hint: Some(format!(
+            out.unsupported(
+                source_path.to_path_buf(),
+                format!("auth.{provider_id}"),
+                "Pi `!command` shell key helpers are not supported in Hya".into(),
+                Some(format!(
                     "Store the key with `hya auth login {provider_id} --api-key-stdin`."
                 )),
-            });
+            );
         }
         SecretClassification::Literal(secret) => {
-            out.actions.push(MigrationAction::SaveCredential {
+            out.found.actions.push(MigrationAction::SaveCredential {
                 source: SourceKind::Pi,
                 source_path: source_path.to_path_buf(),
                 target_path: ctx.auth_file.clone(),
