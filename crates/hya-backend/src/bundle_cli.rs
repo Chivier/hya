@@ -4,9 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use clap::{
-    Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches, Parser as _,
-};
+use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches};
 use serde_json::{Map, Value};
 
 use crate::app::CliContribution;
@@ -94,7 +92,7 @@ pub(crate) enum Parsed {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FlagScan {
+struct FlagScan {
     config: Option<std::path::PathBuf>,
     profile: Option<String>,
     /// A subcommand's own `--profile` (`hya bundle install|mirror`): a registry distribution.
@@ -308,10 +306,17 @@ fn own_profile(cli: &mut Cli, local: Option<String>) {
     }
 }
 
-pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
+pub(crate) struct Pending(FlagScan, clap::Error);
+
+pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, Pending>> {
     // Scan the same unmodified command that clap will parse. Parsing builds
     // and propagates global arguments into the subcommands.
-    let command = Cli::command();
+    // A sole version flag never needs subcommands or bundle metadata.
+    let command = if matches!(argv, [_, flag] if flag == "--version" || flag == "-V") {
+        ClapCommand::new("hya").version(env!("CARGO_PKG_VERSION"))
+    } else {
+        Cli::command()
+    };
     let scan = scan_global_flags(argv, &command, &MountedMap::new());
     match command
         .try_get_matches_from(argv)
@@ -328,11 +333,14 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
             Ok(Ok(cli))
         }
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => e.exit(),
-        Err(_) => Ok(Err(scan)),
+        Err(error) => Ok(Err(Pending(scan, error))),
     }
 }
 
-pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result<Parsed> {
+pub(crate) async fn parse_bundled(
+    argv: Vec<OsString>,
+    Pending(init, core): Pending,
+) -> Result<Parsed> {
     if let Some(path) = &init.config {
         crate::app::config::set_cli_config_path(std::path::absolute(path)?);
     }
@@ -346,31 +354,39 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
                 .context("load bundle CLI contributions");
         // A bad selection flag must not hide the core help the user asked for.
         if let Err(e) = &result
-            && let Err(h) = Cli::try_parse_from(&argv)
-            && h.kind() == clap::error::ErrorKind::DisplayHelp
+            && core.kind() == clap::error::ErrorKind::DisplayHelp
         {
             eprintln!("hya: {e:#}");
-            h.exit()
+            core.exit()
         }
         result
     };
 
     let mut choice = init;
     let mut resolution = load(&choice).await?;
-    let mut tree = build_command(&resolution.active)?;
-    let mut scan = scan_global_flags(&argv, &tree.0, &tree.1);
-    // A mounted command may consume what looked like a top-level selector.
-    // Rebuild once only if the resulting bundle selection changes.
-    if scan.late_config_selector.is_none()
-        && (scan.bare != choice.bare || scan.bundles != choice.bundles || scan.pure != choice.pure)
-    {
-        choice = scan;
-        drop(tree);
-        resolution = load(&choice).await?;
-        tree = build_command(&resolution.active)?;
-        scan = scan_global_flags(&argv, &tree.0, &tree.1);
-    }
-    let mut res = parse_tree(&argv, tree, &scan);
+    // With nothing mounted the core parse is final. Still resolve login help
+    // and inactive-command hints below using the same selection.
+    let (scan, mut res) = if resolution.active.is_empty() {
+        (choice.clone(), Err(core.into()))
+    } else {
+        let mut tree = build_command(&resolution.active)?;
+        let mut scan = scan_global_flags(&argv, &tree.0, &tree.1);
+        // A mounted command may consume what looked like a top-level selector.
+        // Rebuild once only if the resulting bundle selection changes.
+        if scan.late_config_selector.is_none()
+            && (scan.bare != choice.bare
+                || scan.bundles != choice.bundles
+                || scan.pure != choice.pure)
+        {
+            choice = scan;
+            drop(tree);
+            resolution = load(&choice).await?;
+            tree = build_command(&resolution.active)?;
+            scan = scan_global_flags(&argv, &tree.0, &tree.1);
+        }
+        let res = parse_tree(&argv, tree, &scan);
+        (scan, res)
+    };
     // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
     // The full command tree decides the help target: bundle options can look like `auth login`.
     if scan.login_help()

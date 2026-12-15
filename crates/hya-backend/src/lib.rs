@@ -218,9 +218,9 @@ pub fn cli_main() -> Result<()> {
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
-        Err(scan) => {
+        Err(pending) => {
             let rt = build_rt(false)?;
-            match rt.block_on(bundle_cli::parse_bundled(argv, scan))? {
+            match rt.block_on(bundle_cli::parse_bundled(argv, pending))? {
                 bundle_cli::Parsed::Core(cli) => {
                     let single = cli.print.is_none() && uses_single_rt(&cli);
                     run(cli, single.then_some(rt))
