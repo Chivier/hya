@@ -1,5 +1,6 @@
 //! Consolidated server runtime: infra, host guard, ephemeral reaper, run registry, busy index, state.
 
+use super::SharedState;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -884,7 +885,7 @@ with_lock!(SessionWatchers, |s| &s.0.watches => {
     }
 });
 
-pub(crate) fn spawn_reaper(state: ServerState) {
+pub(crate) fn spawn_reaper(state: SharedState) {
     let Some(mut checks) = state.watchers.claim_receiver() else {
         return;
     };
@@ -1286,7 +1287,7 @@ impl BusyIndex {
 }
 
 pub(crate) fn spawn_busy_tracker(
-    state: &ServerState,
+    state: &SharedState,
     mut updates: mpsc::UnboundedReceiver<BusyUpdate>,
 ) {
     let tx = state.busy_updates.clone();
@@ -1374,7 +1375,7 @@ pub(crate) fn spawn_busy_tracker(
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) handlers: Arc<TaskGroup>,
-    state: ServerState,
+    pub(super) state: SharedState,
 }
 #[must_use]
 pub struct AppStateBuilder {
@@ -1536,7 +1537,7 @@ impl AppState {
             busy_updates: busy_rx,
         }
     }
-    pub(crate) fn server_state(&self) -> ServerState {
+    pub(crate) fn server_state(&self) -> SharedState {
         self.state.clone()
     }
     pub async fn restore_saved_permissions(&self) -> Result<usize, StoreError> {
@@ -1564,10 +1565,11 @@ macro_rules! builder_with {
 }
 impl AppStateBuilder {
     pub fn build(self) -> AppState {
-        crate::server::spawn_background_drivers(&self.state, self.busy_updates);
+        let state = Arc::new(self.state);
+        crate::server::spawn_background_drivers(&state, self.busy_updates);
         AppState {
             handlers: self.handlers,
-            state: self.state,
+            state,
         }
     }
     builder_with! {

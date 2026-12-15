@@ -26,7 +26,7 @@ use crate::server::support::{
     CatalogPlace, CommandInfo, SkillInfo, command_listing as sup_commands, session_skill_listing,
     skill_listing as sup_skills,
 };
-use crate::server::{BundleControlError, ServerState};
+use crate::server::{BundleControlError, ServerState, SharedState};
 use crate::store::ModelEffortPreference;
 use crate::tool::SkillDiagnostic;
 
@@ -237,7 +237,7 @@ async fn refresh_scope(
 }
 
 pub(super) async fn bundle_verb(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(verb): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<axum::response::Response, V2Error> {
@@ -686,7 +686,7 @@ ep!(upsert_provider(st, path pid, json req: pb::UpsertProviderRequest) -> pb::Pr
     p_update(&st, &pid, p_ctrl(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key, proxy).await?)
 });
 pub(super) async fn refresh_provider(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(pid): AxumPath<String>,
     _: Option<Json<pb::RefreshProviderRequest>>,
 ) -> V2Res<pb::ProviderUpdate> {
@@ -698,7 +698,7 @@ pub(super) async fn refresh_provider(
     )))
 }
 pub(super) async fn set_provider_model(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(pid): AxumPath<String>,
     Json(req): Json<pb::SetProviderModelRequest>,
 ) -> V2Res<pb::ProviderUpdate> {
@@ -741,7 +741,7 @@ ep!(remove_provider_model(st, path pid as "provider_id", query req: pb::RemovePr
     p_update(&st, &pid, p_ctrl(&st)?.remove_model(&pid, &mid).await?)
 });
 pub(super) async fn test_provider_model(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(pid): AxumPath<String>,
     Json(req): Json<pb::TestProviderModelRequest>,
 ) -> V2Res<pb::TestProviderModelResponse> {
@@ -1088,7 +1088,7 @@ ep!(list_agent_models(st, query req: pb::ListAgentModelsRequest) -> pb::ListAgen
 });
 
 pub(super) async fn list_tui_extensions(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(mut q): Query<QMap>,
 ) -> V2Res<pb::ListTuiExtensionsResponse> {
     let known = match q.remove("known") {
@@ -1113,7 +1113,7 @@ pub(super) async fn list_tui_extensions(
         generation,
     }))
 }
-pub(super) async fn list_runtime_schemas(State(st): State<ServerState>) -> Json<Value> {
+pub(super) async fn list_runtime_schemas(State(st): State<SharedState>) -> Json<Value> {
     let (reg, eff) = (
         st.engine.runtime_registry(),
         st.engine.runtime_registry().effective_schemes(),
@@ -1139,7 +1139,7 @@ ep!(list_provider_auth(st) -> pb::ListProviderAuthResponse {
     pb::ListProviderAuthResponse { provider_ids: p_ctrl(&st)?.list_saved_keys()? }
 });
 pub(super) async fn set_provider_auth(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(pid): AxumPath<String>,
     Json(req): Json<pb::SetProviderAuthRequest>,
 ) -> V2Res<pb::SetProviderAuthResponse> {
@@ -1250,7 +1250,7 @@ async fn parse_am_body(
     Ok((model_binding(st, &dir, &sess).await?, sel))
 }
 pub(super) async fn set_agent_model(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::AgentModelState> {
@@ -1262,7 +1262,7 @@ pub(super) async fn set_agent_model(
     Ok(Json(with_agent_effort(&st, &b, r).await?))
 }
 pub(super) async fn save_agent_model_configuration(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::AgentModelState> {
@@ -1286,7 +1286,7 @@ ep!(list_model_effort_preferences(st) -> pb::ListModelEffortPreferencesResponse 
     pb::ListModelEffortPreferencesResponse { preferences }
 });
 pub(super) async fn set_model_effort_preference(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((pid, mid)): AxumPath<(String, String)>,
     body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::ModelEffortPreference> {
@@ -1317,7 +1317,7 @@ pub(super) async fn set_model_effort_preference(
     )))
 }
 pub(super) async fn set_agent_effort(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::AgentEffort> {

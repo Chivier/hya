@@ -9,7 +9,7 @@ mod v2;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::Router;
-use axum::extract::{FromRef, Request, State};
+use axum::extract::{Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse as _, Response};
 
@@ -70,41 +70,28 @@ pub(crate) fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-// Axum clones the router state while dispatching. Share the app between
-// layers and only clone the full ServerState when an extractor requests it.
-#[derive(Clone)]
-struct HttpState(Arc<AppState>);
+// Background drivers share the routing state. AppState owns handler cancellation.
+type SharedState = Arc<ServerState>;
 
-impl FromRef<HttpState> for ServerState {
-    fn from_ref(state: &HttpState) -> Self {
-        state.0.server_state()
-    }
-}
-
-async fn admit_http(
-    State(HttpState(app)): State<HttpState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+async fn admit_http(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Err(err) = runtime::admit(&app.hosts, req.headers(), req.uri(), req.extensions())
         .and_then(|()| v2::removed_directory_header(req.headers()))
     {
         return err.into_response();
     }
     req.extensions_mut().insert(app.handlers.clone());
-    v2::remote::guard(&app, req, next).await
+    v2::remote::guard(&app.state, req, next).await
 }
 
 /// Build the full HTTP app: `/v2` routes behind the Host/browser admission guard.
 pub fn router(state: AppState) -> Router {
-    let shared = HttpState(Arc::new(state));
     v2::router()
-        .with_state(shared.clone())
-        .layer(from_fn_with_state(shared, admit_http))
+        .with_state(state.server_state())
+        .layer(from_fn_with_state(state, admit_http))
 }
 
 pub(crate) fn spawn_background_drivers(
-    state: &ServerState,
+    state: &SharedState,
     busy_updates: tokio::sync::mpsc::UnboundedReceiver<runtime::BusyUpdate>,
 ) {
     runtime::spawn_busy_tracker(state, busy_updates);

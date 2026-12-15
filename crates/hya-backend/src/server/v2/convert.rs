@@ -32,7 +32,7 @@ use crate::app::pending::{InteractionClient, PendingEvent, PendingReceiver};
 use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
-use crate::server::{ServerState, rlock, wlock};
+use crate::server::{ServerState, SharedState, rlock, wlock};
 
 pub(crate) fn finish_reason(f: FinishReason) -> i32 {
     use pb::FinishReason as R;
@@ -762,7 +762,7 @@ ep!(list_events(st, path id as "session", query req: pb::ListEventsRequest) -> p
 });
 
 pub(super) async fn stream_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<QMap>,
 ) -> Result<Response, V2Error> {
@@ -788,7 +788,7 @@ pub(super) async fn stream_session(
 }
 
 pub(super) async fn stream_global(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
 ) -> Result<Response, V2Error> {
     let req: pb::StreamGlobalEventsRequest = query_request(&[], &q)?;
@@ -963,7 +963,7 @@ struct SseSubState {
 }
 
 fn sse(
-    st: ServerState,
+    st: SharedState,
     scope: StreamScope,
     since_seq: u64,
     watching: Option<WatchGuard>,
@@ -1227,7 +1227,7 @@ fn sse(
 }
 
 struct SubState {
-    st: ServerState,
+    st: SharedState,
     scope: StreamScope,
     since_seq: u64,
     _watching: Option<WatchGuard>,
@@ -1251,7 +1251,7 @@ struct SubState {
 
 impl SubState {
     fn new(
-        st: ServerState,
+        st: SharedState,
         scope: StreamScope,
         since_seq: u64,
         watching: Option<WatchGuard>,
@@ -1339,7 +1339,7 @@ async fn handle_pending(
 /// Carry a deleted session's last known project up to the visitor filter.
 /// This routing information is never serialized into the public frame.
 pub(crate) fn frame_stream(
-    st: ServerState,
+    st: SharedState,
     scope: StreamScope,
     since_seq: u64,
     watching: Option<WatchGuard>,

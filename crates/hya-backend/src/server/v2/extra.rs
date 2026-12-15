@@ -41,7 +41,7 @@ use crate::plugin::mcp::{
     McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager,
 };
 use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
-use crate::server::{Origin, ServerState, lock};
+use crate::server::{Origin, ServerState, SharedState, lock};
 use crate::tool::ToolPermission;
 use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
 
@@ -66,7 +66,7 @@ pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
     items
 }
 pub(super) async fn list_interactions(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::ListInteractionsResponse> {
     let req: pb::ListInteractionsRequest = super::query_request(&[], &q)?;
@@ -114,7 +114,7 @@ pub(super) async fn list_interactions(
     }))
 }
 pub(super) async fn respond_interaction(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::RespondInteractionRequest>,
 ) -> V2Res<pb::RespondInteractionResponse> {
@@ -541,7 +541,7 @@ pub(crate) async fn list_messages_resp(
 }
 
 pub(super) async fn list_messages(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<QMap>,
     headers: HeaderMap,
@@ -629,7 +629,7 @@ pub(super) async fn list_messages(
     Ok(super::json_etag_response(&headers, &etag, body))
 }
 pub(super) async fn get_message(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, msg)): AxumPath<(String, String)>,
 ) -> V2Res<pb::MessageInfo> {
     let s = parse_session(&id)?;
@@ -643,7 +643,7 @@ pub(super) async fn get_message(
     Ok(Json(with_sid(&s.to_string(), row)))
 }
 pub(super) async fn delete_message_part(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, msg, part)): AxumPath<(String, String, String)>,
 ) -> V2Res<pb::DeleteMessagePartResponse> {
     let s = parse_session(&id)?;
@@ -745,7 +745,7 @@ async fn mcp_toggle(st: &ServerState, name: String, enable: bool) -> V2Res<pb::M
 }
 macro_rules! mcp_eps {
     (toggle: { $($f:ident = $en:expr;)* } stub: { $($sf:ident -> pb::$R:ident = $msg:expr;)* }) => {
-        $(pub(super) async fn $f(State(st): State<ServerState>, AxumPath(n): AxumPath<String>) -> V2Res<pb::McpServerStatus> { mcp_toggle(&st, n, $en).await })*
+        $(pub(super) async fn $f(State(st): State<SharedState>, AxumPath(n): AxumPath<String>) -> V2Res<pb::McpServerStatus> { mcp_toggle(&st, n, $en).await })*
         $(pub(super) async fn $sf(AxumPath(n): AxumPath<String>) -> V2Res<pb::$R> { let _ = &n; Err(V2Error::unavailable($msg(&n))) })*
     };
 }
@@ -776,7 +776,7 @@ impl Drop for McpLease {
     }
 }
 pub(super) async fn http_open_mcp_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     ext: Extensions,
     headers: HeaderMap,
     Json(req): Json<pb::OpenMcpSessionRequest>,
@@ -863,7 +863,7 @@ fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> V2E
     V2Error::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
 }
 pub(super) async fn open_mcp_session(
-    st: ServerState,
+    st: SharedState,
     req: pb::OpenMcpSessionRequest,
 ) -> Result<impl Stream<Item = pb::OpenMcpSessionResponse> + Send + use<>, V2Error> {
     if req.session.is_empty() && req.peers.is_empty() {
@@ -988,7 +988,7 @@ fn bundle_err_resp(e: BundleApiError) -> Response {
     r
 }
 pub(super) async fn list_bundle_apis(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::ListBundleApisResponse> {
     let req: pb::ListBundleApisRequest = super::query_request(&[], &q)?;
@@ -1022,7 +1022,7 @@ pub(super) async fn list_bundle_apis(
     Ok(Json(pb::ListBundleApisResponse { apis }))
 }
 pub(super) async fn invoke_session_bundle(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, b, _)): AxumPath<(String, String, String)>,
     m: Method,
     u: Uri,
@@ -1034,7 +1034,7 @@ pub(super) async fn invoke_session_bundle(
     }
 }
 pub(super) async fn invoke_global_bundle(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((b, _)): AxumPath<(String, String)>,
     m: Method,
     u: Uri,
@@ -1301,7 +1301,7 @@ pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
     Ok(Json(pb::ListShellsResponse { shells }))
 }
 pub(super) async fn create_pty(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::CreatePtyRequest>,
 ) -> V2Res<pb::PtySession> {
     let cwd = if req.cwd.trim().is_empty() {
@@ -1325,7 +1325,7 @@ pub(super) async fn create_pty(
     start_pty(st, command, cwd, None).await
 }
 pub(super) async fn visitor_pty(
-    st: ServerState,
+    st: SharedState,
     session: String,
     cwd: std::path::PathBuf,
     p: &super::remote::Principal,
@@ -1352,7 +1352,7 @@ pub(super) async fn visitor_pty(
     .await
 }
 async fn start_pty(
-    st: ServerState,
+    st: SharedState,
     command: String,
     cwd: String,
     mut visitor: Option<VisitorPty>,
@@ -1469,7 +1469,7 @@ ep!(get_pty(st, path id) -> pb::PtySession {
     st.pty.0.read().await.sessions.get(&id).map(PtySession::pb).ok_or_else(|| pty_nf(&id))?
 });
 pub(super) async fn update_pty(
-    st: State<ServerState>,
+    st: State<SharedState>,
     id: AxumPath<String>,
     _: Json<pb::UpdatePtyRequest>,
 ) -> V2Res<pb::PtySession> {
@@ -1507,7 +1507,7 @@ pub(super) async fn pty_handle_frame(st: &ServerState, id: &str, frame: CF) -> O
     }
 }
 pub(super) async fn pty_connect_ws(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<QMap>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -1534,7 +1534,7 @@ pub(super) async fn pty_connect_ws(
     let cursor = q.get("cursor").and_then(|v| v.parse::<i64>().ok());
     ws.on_upgrade(move |sock| pty_ws_loop(st, id, cursor, sock))
 }
-async fn pty_ws_loop(st: ServerState, id: String, cursor: Option<i64>, sock: WebSocket) {
+async fn pty_ws_loop(st: SharedState, id: String, cursor: Option<i64>, sock: WebSocket) {
     let Some((replay, mut evs)) = st.pty.attach(&id, cursor).await else {
         return;
     };
@@ -1640,7 +1640,7 @@ fn relay_status_pb(s: RelayStatus) -> pb::RelayStatus {
 macro_rules! relay_ep {
     ($fn:ident($st:ident $(, $req:ident: $Req:ty)?) -> $Resp:ty $body:block) => {
         pub(super) async fn $fn(
-            State($st): State<ServerState>,
+            State($st): State<SharedState>,
             ext: Extensions,
             h: HeaderMap,
             $(Json($req): Json<$Req>,)?

@@ -31,7 +31,7 @@ use crate::engine::{
 use crate::provider::ReasoningEffort;
 use crate::server::runtime::{CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait};
 use crate::server::support::{CatalogPlace, expand_session_prompt};
-use crate::server::{AppState, ServerState, lock};
+use crate::server::{AppState, ServerState, SharedState, lock};
 use crate::store::{Project, SessionInfo, normalize_project_path};
 use crate::tool::ProjectTrust;
 use crate::tool::host_runtime::TurnStart;
@@ -80,7 +80,7 @@ pub(super) fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::Locat
     }
 }
 pub(super) async fn location(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::LocationInfo> {
     let req: pb::GetLocationRequest = query_request(&[], &q)?;
@@ -90,7 +90,7 @@ pub(super) async fn location(
     )))
 }
 pub(super) async fn reload_server(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::ReloadServerResponse> {
     let req = if body.is_empty() {
@@ -473,7 +473,7 @@ fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
 }
 
 pub(super) async fn check_update(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::CheckUpdateResponse> {
     let req: pb::CheckUpdateRequest = query_request(&[], &q)?;
@@ -558,7 +558,7 @@ pub(super) async fn check_update(
 }
 
 fn spawn_update_stream_task(
-    st: ServerState,
+    st: SharedState,
     mut child: tokio::process::Child,
     guard: crate::server::runtime::UpdateInProgressGuard,
     initial_phase: &'static str,
@@ -672,7 +672,7 @@ fn spawn_update_stream_task(
 }
 
 pub(super) async fn apply_update(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::ApplyUpdateResponse> {
     let req = if body.is_empty() {
@@ -728,7 +728,7 @@ pub(super) async fn apply_update(
 }
 
 pub(super) async fn rollback_update(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::RollbackUpdateResponse> {
     let req = if body.is_empty() {
@@ -777,7 +777,7 @@ pub(super) async fn rollback_update(
     }))
 }
 pub(super) async fn reload_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::ReloadSessionResponse> {
@@ -1190,7 +1190,7 @@ fn pick_project_default<'a>(
 }
 
 pub(super) async fn hydrate_tui(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::HydrateTuiRequest>,
 ) -> V2Res<pb::HydrateTuiResponse> {
     let known = catalog::validate_known_digests(&req.known_extensions)?;
@@ -1644,7 +1644,7 @@ fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>,
 }
 
 pub(super) async fn get_vcs_status(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::VcsStatus> {
     let req: pb::GetVcsStatusRequest = query_request(&[], &q)?;
@@ -1691,7 +1691,7 @@ pub(super) async fn get_vcs_status(
 }
 
 pub(super) async fn get_vcs_diff(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<Vec<(String, String)>>,
 ) -> V2Res<pb::GetVcsDiffResponse> {
     let req: pb::GetVcsDiffRequest =
@@ -1758,7 +1758,7 @@ pub(super) async fn get_vcs_diff(
 }
 
 pub(super) async fn apply_patch(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::ApplyPatchRequest>,
 ) -> V2Res<pb::ApplyPatchResponse> {
     let w = scope_directory(&req.directory)?;
@@ -1876,7 +1876,7 @@ pub(crate) struct AcpSessionDefaultsResponse {
 }
 
 pub(super) async fn acp_session_defaults(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> V2Res<AcpSessionDefaultsResponse> {
@@ -1923,7 +1923,7 @@ pub(super) async fn acp_session_defaults(
 }
 
 pub(super) async fn create_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::CreateSessionRequest>,
 ) -> V2Res<pb::CreateSessionResponse> {
     SessionEngine::validate_session_instructions(req.instructions.as_deref())?;
@@ -2675,7 +2675,7 @@ pub(crate) async fn get_session_info(
 }
 
 pub(super) async fn get_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, V2Error> {
@@ -2791,7 +2791,7 @@ pub(super) async fn list_sessions_filtered(
 }
 
 pub(super) async fn list_sessions(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
     headers: HeaderMap,
 ) -> Result<Response, V2Error> {
@@ -2802,7 +2802,7 @@ pub(super) async fn list_sessions(
     Ok(super::json_etag_response(&headers, &etag, body))
 }
 pub(super) async fn update_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::UpdateSessionRequest>,
 ) -> V2Res<pb::SessionInfo> {
@@ -2895,7 +2895,7 @@ ep!(delete_session(st, path id) -> pb::DeleteSessionResponse {
     pb::DeleteSessionResponse {}
 });
 pub(super) async fn fork_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::ForkSessionRequest>,
 ) -> V2Res<pb::ForkSessionResponse> {
@@ -3045,7 +3045,7 @@ ep!(refresh_session_context(st, path id, json _r: pb::RefreshSessionContextReque
     pb::RefreshSessionContextResponse { pending: st.engine.refresh_initial_context(s).await.map_err(|e| map_session_err(&id, e))? }
 });
 pub(super) async fn revert_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::RevertSessionRequest>,
 ) -> V2Res<pb::RevertSessionResponse> {
@@ -3231,7 +3231,7 @@ async fn admit(
 }
 
 async fn spawn_turn_run(
-    st: &ServerState,
+    st: &SharedState,
     session: SessionId,
     run: RunGuard,
     agent: AgentSpec,
@@ -3447,7 +3447,7 @@ fn running_info(session: SessionId, turn: &str) -> pb::TurnInfo {
 }
 
 async fn run_shell_turn(
-    st: &ServerState,
+    st: &SharedState,
     session: SessionId,
     message: MessageId,
     shell: pb::ShellTurn,
@@ -3520,7 +3520,7 @@ async fn run_shell_turn(
 }
 
 pub(super) async fn create_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(mut req): Json<pb::CreateTurnRequest>,
 ) -> V2Res<pb::CreateTurnResponse> {
@@ -3585,7 +3585,7 @@ pub(super) async fn create_turn(
 }
 
 pub(super) async fn get_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
 ) -> V2Res<pb::TurnInfo> {
     let s = parse_session(&id)?;
@@ -3602,7 +3602,7 @@ pub(super) async fn get_turn(
     )))
 }
 pub(super) async fn wait_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::TurnInfo> {
@@ -3652,7 +3652,7 @@ pub(super) async fn wait_turn_info(
     }
 }
 pub(super) async fn cancel_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::TurnInfo> {

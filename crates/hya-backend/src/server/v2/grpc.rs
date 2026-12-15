@@ -31,13 +31,13 @@ use super::convert::{StreamScope, frame_stream, to_pb_value};
 use super::extra::{self, PtyEvent};
 use crate::engine::{ApiMethod, BundleApiCall, BundleApiError};
 use crate::server::runtime::{GrpcAuthority, WatchGuard, admit, percent_encode};
-use crate::server::{AppState, HostPolicy, Origin, ServerState};
+use crate::server::{AppState, HostPolicy, Origin, SharedState};
 
 /// `hya.v2` gRPC service over shared application state.
 #[derive(Clone)]
 pub struct V2Grpc(Arc<Binding>);
 struct Binding {
-    state: ServerState,
+    state: SharedState,
     hosts: HostPolicy,
     router: axum::Router,
 }

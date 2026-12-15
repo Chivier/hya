@@ -2,7 +2,7 @@
 //! never manufacture a principal or turn a legacy relay into a local owner.
 use super::{Json, V2Error, V2Res, core, extra, parse_project};
 pub(super) use crate::server::relay_host::remote::Principal;
-use crate::server::{ServerState, relay_host::remote::Manager};
+use crate::server::{ServerState, SharedState, relay_host::remote::Manager};
 use axum::{
     extract::{Path, Request, State},
     http::{Extensions, HeaderMap, header},
@@ -25,7 +25,7 @@ fn empty() -> V2Res<pb::RemoteEmpty> {
     Ok(Json(pb::RemoteEmpty {}))
 }
 
-pub(crate) async fn guard(st: &ServerState, req: Request, next: Next) -> Response {
+pub(crate) async fn guard(st: &SharedState, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let management = path.starts_with("/v2/remote/");
     if let Some(p) = req.extensions().get::<Principal>().cloned() {
@@ -104,16 +104,16 @@ pub(super) async fn me(ext: Extensions) -> V2Res<pb::RemoteGrant> {
             }),
     ))
 }
-pub(super) async fn status(State(st): State<ServerState>) -> V2Res<pb::RemoteStatus> {
+pub(super) async fn status(State(st): State<SharedState>) -> V2Res<pb::RemoteStatus> {
     Ok(Json(manager(&st)?.status().await))
 }
-pub(super) async fn diagnose(State(st): State<ServerState>) -> V2Res<pb::RemoteStatus> {
+pub(super) async fn diagnose(State(st): State<SharedState>) -> V2Res<pb::RemoteStatus> {
     let m = manager(&st)?;
     m.diagnose().await.map_err(failure)?;
     Ok(Json(m.status().await))
 }
 pub(super) async fn configure(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     ext: Extensions,
     Json(s): Json<pb::RemoteSettings>,
 ) -> V2Res<pb::RemoteStatus> {
@@ -133,7 +133,7 @@ fn caller(ext: &Extensions) -> Result<&str, V2Error> {
         .ok_or_else(denied)
 }
 pub(super) async fn challenge(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     ext: Extensions,
 ) -> V2Res<pb::RemoteUnlock> {
     Ok(Json(
@@ -144,7 +144,7 @@ pub(super) async fn challenge(
     ))
 }
 pub(super) async fn unlock(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     ext: Extensions,
     Json(r): Json<pb::RemoteUnlock>,
 ) -> V2Res<pb::RemoteUnlock> {
@@ -155,12 +155,12 @@ pub(super) async fn unlock(
             .map_err(failure)?,
     ))
 }
-pub(super) async fn lock(State(st): State<ServerState>, ext: Extensions) -> V2Res<pb::RemoteEmpty> {
+pub(super) async fn lock(State(st): State<SharedState>, ext: Extensions) -> V2Res<pb::RemoteEmpty> {
     manager(&st)?.lock(caller(&ext)?).await;
     empty()
 }
 pub(super) async fn pair(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(r): Json<pb::CreatePairingRequest>,
 ) -> V2Res<pb::RemotePairing> {
     if let Some(scope) = r.scope.as_ref().and_then(|s| s.resource.as_ref()) {
@@ -179,7 +179,7 @@ pub(super) async fn pair(
     Ok(Json(manager(&st)?.issue(r).await.map_err(failure)?))
 }
 pub(super) async fn pairing(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Path(id): Path<String>,
 ) -> V2Res<pb::RemotePairing> {
     Ok(Json(
@@ -187,7 +187,7 @@ pub(super) async fn pairing(
     ))
 }
 pub(super) async fn approve(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Path(id): Path<String>,
     Json(r): Json<pb::ApprovePairingRequest>,
 ) -> V2Res<pb::RemotePairing> {
@@ -199,14 +199,14 @@ pub(super) async fn approve(
     ))
 }
 pub(super) async fn cancel(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Path(id): Path<String>,
 ) -> V2Res<pb::RemoteEmpty> {
     manager(&st)?.cancel(&id).await;
     empty()
 }
 pub(super) async fn devices(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     axum::extract::Query(q): axum::extract::Query<super::QMap>,
 ) -> V2Res<pb::RemoteDevices> {
     let req: pb::ListRemoteDevicesRequest = super::query_request(&[], &q)?;
@@ -218,7 +218,7 @@ pub(super) async fn devices(
 }
 pub(super) async fn revoke(
     ext: Extensions,
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Path(id): Path<String>,
 ) -> V2Res<pb::RemoteEmpty> {
     manager(&st)?
@@ -229,7 +229,7 @@ pub(super) async fn revoke(
 }
 pub(super) async fn revoke_device(
     ext: Extensions,
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Path(id): Path<String>,
 ) -> V2Res<pb::RemoteEmpty> {
     manager(&st)?
@@ -240,7 +240,7 @@ pub(super) async fn revoke_device(
 }
 pub(super) async fn revoke_all(
     ext: Extensions,
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
 ) -> V2Res<pb::RemoteEmpty> {
     manager(&st)?
         .revoke(None, None, ext.get::<Principal>())
@@ -253,7 +253,7 @@ pub(super) async fn revoke_all(
     empty()
 }
 pub(super) async fn update(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Path(id): Path<String>,
     Json(mut r): Json<pb::UpdateGrantRequest>,
 ) -> V2Res<pb::RemoteGrant> {

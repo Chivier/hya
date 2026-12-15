@@ -2,7 +2,7 @@
 //! requests. Scope is resolved on the host; unrecognised operations are denied.
 use super::{Principal, denied, failure, manager};
 use crate::server::{
-    ServerState,
+    ServerState, SharedState,
     v2::{self, Json, QMap, V2Error, catalog, convert, core, extra, parse_session, query_request},
 };
 use axum::{
@@ -122,7 +122,7 @@ impl Scope {
         }
         Ok(result)
     }
-    async fn projects(&self, st: &ServerState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
+    async fn projects(&self, st: &SharedState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
         match self.project() {
             Some(id) => Ok(vec![
                 core::get_project(State(st.clone()), Path(id.to_owned()))
@@ -134,7 +134,7 @@ impl Scope {
     }
     async fn hydrate(
         &self,
-        st: &ServerState,
+        st: &SharedState,
         p: &Principal,
         r: pb::HydrateTuiRequest,
     ) -> Result<pb::HydrateTuiResponse, V2Error> {
@@ -264,7 +264,7 @@ pub(in crate::server::v2) async fn authorize_pty(
     scope.check(st, &sid).await
 }
 pub(super) async fn dispatch(
-    st: &ServerState,
+    st: &SharedState,
     p: Principal,
     req: Request,
     next: Next,
@@ -483,11 +483,14 @@ pub(super) async fn dispatch(
                 p.grant.allow_bash,
                 scope.project().is_some() || p.grant.allow_bash,
             );
-            let mut restricted = st.clone();
+            // Keep the capability-limited engine local to this visitor.
+            let mut restricted = (**st).clone();
             restricted.engine = std::sync::Arc::new(st.engine.for_visitor(tools, p.cancel));
-            Ok(core::create_turn(State(restricted), path, Json(turn))
-                .await?
-                .into_response())
+            Ok(
+                core::create_turn(State(std::sync::Arc::new(restricted)), path, Json(turn))
+                    .await?
+                    .into_response(),
+            )
         }
         ("PATCH", []) => {
             let r: pb::UpdateSessionRequest = body(st, req).await?;

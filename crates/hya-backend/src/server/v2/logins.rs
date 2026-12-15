@@ -13,8 +13,8 @@ use crate::app::provider_login::{
     CODE_FIELD, LoginError, LoginPhase, LoginSnapshot, LoginStart, LoginStep,
 };
 use crate::provider::login::LoginWait;
-use crate::server::ServerState;
 use crate::server::v2::{Json, QMap, V2Error, V2Res, query_request};
+use crate::server::{ServerState, SharedState};
 
 /// Longest long poll `GetProviderLogin` allows.
 const MAX_WAIT: Duration = Duration::from_secs(30);
@@ -390,7 +390,7 @@ fn to_pb(st: &ServerState, s: LoginSnapshot) -> pb::ProviderLogin {
 }
 
 pub(super) async fn list_provider_types(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
 ) -> V2Res<pb::ListProviderTypesResponse> {
     let kinds = manager(&st)?.shared_kinds().load_full();
     Ok(Json(pb::ListProviderTypesResponse {
@@ -399,7 +399,7 @@ pub(super) async fn list_provider_types(
 }
 
 pub(super) async fn start_provider_login(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::StartProviderLoginRequest>,
 ) -> V2Res<pb::ProviderLogin> {
     let m = manager(&st)?;
@@ -428,7 +428,7 @@ pub(super) async fn start_provider_login(
 }
 
 pub(super) async fn get_provider_login(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::ProviderLogin> {
@@ -443,7 +443,7 @@ pub(super) async fn get_provider_login(
 }
 
 pub(super) async fn answer_provider_login(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::AnswerProviderLoginRequest>,
 ) -> V2Res<pb::ProviderLogin> {
@@ -455,7 +455,7 @@ pub(super) async fn answer_provider_login(
 }
 
 pub(super) async fn cancel_provider_login(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> V2Res<pb::ProviderLogin> {
     let snap = manager(&st)?.logins().cancel(&id).map_err(api_error)?;

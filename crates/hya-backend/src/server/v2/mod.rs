@@ -29,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::server::support::CatalogPlace;
-use crate::server::{HttpState, ServerState};
+use crate::server::{ServerState, SharedState};
 
 pub use grpc::V2Grpc;
 
@@ -45,11 +45,11 @@ pub(crate) const REMOVED_DIRECTORY_HEADER_MESSAGE: &str =
 type Reply = futures::future::BoxFuture<'static, Response>;
 
 #[derive(Clone, Copy)]
-struct Endpoint(fn(Request, HttpState) -> Reply);
+struct Endpoint(fn(Request, SharedState) -> Reply);
 
-impl axum::handler::Handler<(), HttpState> for Endpoint {
+impl axum::handler::Handler<(), SharedState> for Endpoint {
     type Future = Reply;
-    fn call(self, req: Request, state: HttpState) -> Reply {
+    fn call(self, req: Request, state: SharedState) -> Reply {
         (self.0)(req, state)
     }
 }
@@ -62,7 +62,7 @@ macro_rules! routes {
     };
     ($($group:ident { $($p:expr => $m:ident($h:path)$(.$v:ident($a:expr))*;)+ })+) => {{
         $(
-            fn $group(mut r: Router<HttpState>) -> Router<HttpState> {
+            fn $group(mut r: Router<SharedState>) -> Router<SharedState> {
                 $(r = r.route($p, $m(routes!(@arg $m, $h))$(.$v(routes!(@arg $v, $a)))*);)+
                 r
             }
@@ -91,7 +91,7 @@ macro_rules! err_from {
 macro_rules! ep {
     ($fn:ident($st:ident $(, path $id:ident)? $(, json $req:ident: $Req:ty)?) -> $R:ty $body:block) => {
         pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
+            axum::extract::State($st): axum::extract::State<crate::server::SharedState>,
             $(axum::extract::Path($id): axum::extract::Path<String>,)?
             $(crate::server::v2::Json($req): crate::server::v2::Json<$Req>,)?
         ) -> crate::server::v2::V2Res<$R> {
@@ -100,7 +100,7 @@ macro_rules! ep {
     };
     ($fn:ident($st:ident $(, path $id:ident as $key:literal)?, query $req:ident: $Req:ty) -> $R:ty $body:block) => {
         pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
+            axum::extract::State($st): axum::extract::State<crate::server::SharedState>,
             $(axum::extract::Path($id): axum::extract::Path<String>,)?
             axum::extract::Query(q): axum::extract::Query<crate::server::v2::QMap>,
         ) -> crate::server::v2::V2Res<$R> {
@@ -118,14 +118,14 @@ pub(crate) fn removed_directory_header(headers: &HeaderMap) -> Result<(), V2Erro
     Ok(())
 }
 
-pub(super) fn router() -> Router<HttpState> {
-    fn any_b(h: Endpoint) -> MethodRouter<HttpState> {
+pub(super) fn router() -> Router<SharedState> {
+    fn any_b(h: Endpoint) -> MethodRouter<SharedState> {
         get(h).post(h).put(h).patch(h).delete(h)
     }
     use {catalog as cat, convert as ev, extra as ex};
     // Axum selects a static path before dispatching the method. Both names
     // remain valid provider IDs for PUT and DELETE.
-    fn auth_methods(id: &'static str) -> MethodRouter<HttpState> {
+    fn auth_methods(id: &'static str) -> MethodRouter<SharedState> {
         put(move |st, body| cat::set_provider_auth(st, axum::extract::Path(id.to_owned()), body))
             .delete(move |st| cat::remove_provider_auth(st, axum::extract::Path(id.to_owned())))
     }
