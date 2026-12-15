@@ -1015,7 +1015,7 @@ impl ProcessProvider {
     ) -> Result<BatchEventStream, ProviderError> {
         let (row, served_model, output_limit, max_output_tokens, images) =
             self.resolve_model(&req.model, req.max_output_tokens);
-        let mut headers = req.headers.clone();
+        let mut headers = req.headers;
         let compat = self.apply_compat(&served_model, &mut headers, row);
         let compat_json =
             serde_json::to_value(&compat).map_err(|e| ProviderError::Http(e.to_string()))?;
@@ -1041,6 +1041,31 @@ impl ProcessProvider {
         let mut auth_recovered = false;
         let mut attempt = 0usize;
 
+        // Keep one copy of the (possibly multimodal) history across retries.
+        // Only the stream id and account material depend on the attempt.
+        let mut params = ProviderStreamStartParams {
+            stream_id: String::new(),
+            kind: self.route_kind.clone(),
+            provider_id: self.id.clone(),
+            base_url: pinned_base_url,
+            credential: None,
+            session,
+            message,
+            model: served_model.as_str().to_owned(),
+            system: req.system,
+            messages: req.messages,
+            tools: req.tools,
+            temperature: req.temperature,
+            max_output_tokens,
+            output_limit,
+            reasoning_effort,
+            images,
+            prompt_cache,
+            headers: BTreeMap::new(),
+            compat: compat_json,
+            proxy: self.proxy.clone(),
+        };
+
         loop {
             let mut merged_headers = current.extra_headers.clone();
             merged_headers.extend(headers.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1059,33 +1084,13 @@ impl ProcessProvider {
                     account_id: c.account_id.clone(),
                     oauth_type: c.oauth_type.clone(),
                 });
-            let params = ProviderStreamStartParams {
-                stream_id: Uuid::new_v4().to_string(),
-                kind: self.route_kind.clone(),
-                provider_id: self.id.clone(),
-                base_url: pinned_base_url.clone(),
-                credential: wire_cred,
-                session,
-                message,
-                model: served_model.as_str().to_owned(),
-                system: req.system.clone(),
-                messages: req.messages.clone(),
-                tools: req.tools.clone(),
-                temperature: req.temperature,
-                max_output_tokens,
-                output_limit,
-                reasoning_effort: reasoning_effort.clone(),
-                images,
-                prompt_cache,
-                headers: merged_headers,
-                compat: compat_json.clone(),
-                proxy: self.proxy.clone(),
-            };
-
+            params.stream_id = Uuid::new_v4().to_string();
+            params.credential = wire_cred;
+            params.headers = merged_headers;
             let start_result = self
                 .kind
                 .conn
-                .start_provider_stream(params, self.response_header_timeout)
+                .start_provider_stream_ref(&params, self.response_header_timeout)
                 .await
                 .map_err(|e| map_plugin_error(&self.id, e));
 
@@ -1157,7 +1162,7 @@ impl ProcessProvider {
                     Ok(()) => {
                         let refreshed = self.resolve_account(pinned_sel).await?;
                         if refreshed.account_key != pinned.account_key
-                            || self.effective_base_url(&refreshed) != pinned_base_url
+                            || self.effective_base_url(&refreshed) != params.base_url
                             || refreshed.extra_headers != pinned.extra_headers
                             || refreshed.session_headers != pinned.session_headers
                         {

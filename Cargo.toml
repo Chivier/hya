@@ -82,6 +82,7 @@ secrecy = "0.8"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 tower = { version = "0.5", features = ["util", "limit"] }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+ring = "0.17"
 eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
@@ -228,7 +229,13 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 
+[profile.release.package.base64]
+opt-level = 2
+
 [profile.release.package.bytes]
+opt-level = 2
+
+[profile.release.package.fdeflate]
 opt-level = 2
 
 [profile.release.package.flate2]
@@ -246,10 +253,16 @@ opt-level = "s"
 [profile.release.package.memchr]
 opt-level = 2
 
+[profile.release.package.png]
+opt-level = 2
+
 [profile.release.package.regex-automata]
 opt-level = 2
 
 [profile.release.package.ring]
+opt-level = 2
+
+[profile.release.package.serde_json]
 opt-level = 2
 
 [profile.release.package.sha2]

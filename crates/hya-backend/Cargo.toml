@@ -53,6 +53,7 @@ hya-version = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
+libsqlite3-sys = { version = "=0.30.1", default-features = false }
 # Unifies `log/release_max_level_warn` across transitive crates (`h2`, `hyper`, `sqlx`, etc.).
 log = { workspace = true }
 notify = "8.2"
@@ -63,6 +64,7 @@ reqwest = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 secrecy = { workspace = true }
 semver = "1"
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
@@ -88,10 +90,8 @@ zeroize = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
-libsqlite3-sys = { version = "=0.30.1", default-features = false }
 png = "0.18"
 rcgen = { workspace = true }
-ring = "0.17"
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde_json_canonicalizer = "0.4"

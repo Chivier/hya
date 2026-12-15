@@ -1,5 +1,6 @@
 //! Prepared installable-bundle catalog model, archive verification, and runtime decoding.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ use sevenz_rust2::{
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod native_archive;
+mod native_payload;
 pub mod prepare;
 pub use hya_native_v3_wire::domain::bundle::*;
 
@@ -631,6 +634,7 @@ impl PreparedCatalog {
     pub fn decode(bytes: &[u8], expected_digest: &str) -> Res<Self> {
         decode_prepared_catalog(bytes, expected_digest)
     }
+
     pub fn from_verified_manifest_bundle(
         bundle: Bundle,
         prepared_digest: String,
@@ -645,6 +649,22 @@ impl PreparedCatalog {
         doc.trust_tier = trust_tier;
         Ok(doc)
     }
+    /// Drop the original JSON and extracted library after verification.
+    /// Preserve the validated metadata and reuse the bundle when uniquely owned.
+    #[must_use]
+    pub fn into_runtime_metadata(mut self) -> Self {
+        self.bytes = Vec::new();
+        if self
+            .bundle
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native)
+        {
+            strip_native_payload(Arc::make_mut(&mut self.bundle));
+        }
+        self
+    }
+
     #[must_use]
     pub fn without_native_library_payload(&self) -> Self {
         let mut doc = catalog_from_bundle(
@@ -998,18 +1018,22 @@ pub fn without_binary_payloads(b: &Bundle) -> Bundle {
 }
 pub fn without_native_library_payload(b: &Bundle) -> Bundle {
     let mut b = b.clone();
+    strip_native_payload(&mut b);
+    b
+}
+
+fn strip_native_payload(b: &mut Bundle) {
     if let Some(lib) = b
         .runtime
         .as_ref()
         .filter(|r| r.kind == PreparedRuntimeKind::Native)
-        .and_then(|r| r.library.clone())
+        .and_then(|r| r.library.as_deref())
     {
         b.extensions
             .iter_mut()
             .filter(|r| r.source_path == lib)
             .for_each(|r| r.binary_base64 = None);
     }
-    b
 }
 pub fn default_native_cache_dir() -> PathBuf {
     crate::version::paths::data_dir()
@@ -2079,24 +2103,25 @@ fn decode_prepared_catalog(bytes: &[u8], expected_digest: &str) -> Res<PreparedC
         });
     }
     let bundle = parse_prepared_bundle(bytes)?;
-    validate_decoded_catalog(bundle, bytes.to_vec(), actual)
+    validate_decoded_catalog(bundle, bytes.to_vec(), actual, None)
 }
 fn decode_prepared_catalog_owned(bytes: Vec<u8>) -> Res<PreparedCatalog> {
     let actual = digest_bytes(&bytes);
     let bundle = parse_prepared_bundle(&bytes)?;
-    validate_decoded_catalog(bundle, bytes, actual)
+    validate_decoded_catalog(bundle, bytes, actual, None)
 }
 fn validate_decoded_catalog(
     bundle: Bundle,
     bytes: Vec<u8>,
     digest: String,
+    streamed: Option<native_payload::Digests>,
 ) -> Res<PreparedCatalog> {
     let doc = catalog_from_bundle(bundle, bytes, digest);
     let (b, id) = (doc.bundle.as_ref(), doc.bundle.identity.id.as_str());
     if !prepared_bundle_is_canonical(b) {
         return Err(BundleError::NonCanonicalPreparedCatalog);
     }
-    validate_prepared_content_digests(b)?;
+    validate_prepared_content_digests(b, streamed.as_ref())?;
     native_v3_metadata(b)?;
     validate_relations(id, b.requires(), b.default_agent(), b.agents())?;
     if let Some(p) = b.profile() {
@@ -2108,7 +2133,11 @@ fn validate_decoded_catalog(
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
     }
-    if prepared_bundle_digest(b)? != b.digest {
+    let actual = match streamed {
+        Some(digests) => digests.bundle,
+        None => prepared_bundle_digest(b)?,
+    };
+    if actual != b.digest {
         return Err(BundleError::PreparedBundleDigestMismatch {
             bundle_id: id.into(),
         });
@@ -2357,7 +2386,10 @@ fn digest_base64_standard(b64: &str) -> Res<String> {
     }
     Ok(hex::encode(hasher.finalize()))
 }
-fn validate_prepared_content_digests(b: &Bundle) -> Res<()> {
+fn validate_prepared_content_digests(
+    b: &Bundle,
+    streamed: Option<&native_payload::Digests>,
+) -> Res<()> {
     let bid = b.identity.id.as_str();
     for a in &b.agents {
         match (
@@ -2385,9 +2417,10 @@ fn validate_prepared_content_digests(b: &Bundle) -> Res<()> {
             {
                 return Err(BundleError::NonCanonicalPreparedCatalog);
             }
-            let actual = match r.binary_base64.as_deref() {
-                Some(b64) => digest_base64_standard(b64)?,
-                None => digest_bytes(r.content.as_bytes()),
+            let actual = match (r.binary_base64.as_deref(), streamed) {
+                (Some(""), Some(d)) if std::ptr::eq(r, &b.extensions[d.index]) => d.content.clone(),
+                (Some(b64), _) => digest_base64_standard(b64)?,
+                (None, _) => digest_bytes(r.content.as_bytes()),
             };
             if r.digest != actual {
                 return Err(BundleError::content(bid, &r.source_path));
@@ -2548,7 +2581,7 @@ fn read_public_package_inner(
     };
     let prepared = if let Some(pb) = pbytes {
         let prepared = decode_prepared_catalog_owned(pb)?;
-        verify_archive_against_prepared(&prepared, manifest, &apaths, &files)?;
+        verify_archive_against_prepared(&prepared, manifest, &apaths, &files, None)?;
         if reprepare {
             let mut reprepared =
                 prepare::prepare_package(BundleSource::new("public-package", files.clone()))?;
@@ -2692,6 +2725,7 @@ fn verify_archive_against_prepared(
     manifest: &str,
     apaths: &BTreeSet<String>,
     files: &[SourceFile],
+    streamed_library: Option<(&str, &str)>,
 ) -> Res<()> {
     if closure_paths(prep, manifest) != *apaths {
         return Err(BundleError::UnsafePackage);
@@ -2702,10 +2736,15 @@ fn verify_archive_against_prepared(
             if is_native_v3_metadata(r) && b.extensions().contains(r) {
                 continue;
             }
-            let &raw = by_path
-                .get(r.source_path.as_str())
-                .ok_or(BundleError::UnsafePackage)?;
-            if digest_bytes(raw) != r.digest {
+            let actual = match streamed_library {
+                Some((path, digest)) if r.source_path == path => Cow::Borrowed(digest),
+                _ => Cow::Owned(digest_bytes(
+                    by_path
+                        .get(r.source_path.as_str())
+                        .ok_or(BundleError::UnsafePackage)?,
+                )),
+            };
+            if actual != r.digest {
                 return Err(BundleError::content(&b.identity().id, &r.source_path));
             }
         }

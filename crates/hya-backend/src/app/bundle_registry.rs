@@ -1,5 +1,7 @@
 //! Durable installed-bundle registry (separate SQLite DB from the session store).
 
+mod blob;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -998,16 +1000,30 @@ impl BundleRegistry {
         keep: fn(LoadedBundleRegistryRecord) -> T,
         #[cfg(test)] after_capture: Option<&(tokio::sync::Notify, tokio::sync::Notify)>,
     ) -> Result<(u64, Vec<T>, Vec<UnreadableBundleRegistryRecord>), BundleRegistryError> {
-        let archive_lock = self.lock_archives(false).await?;
+        let archive_lock = self.lock_archives(false).await?.map(Arc::new);
         let mut tx = self.pool.begin().await?;
         let generation = Self::generation_in(&mut tx).await?;
-        let records = sqlx::query(INSTALLED_ROWS)
-            .fetch_all(&mut *tx)
-            .await?
-            // Drop each row's large blobs as the owned record replaces it.
-            .into_iter()
-            .map(|row| record_from_row(&row))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (records, ready) = if let Some(dir) = &native_cache_dir {
+            let (transaction, records, ready) = runtime_records(
+                tx,
+                dir.clone(),
+                self.archive_cache_dir().map(Path::to_path_buf),
+                archive_lock.clone(),
+                #[cfg(test)]
+                self.trusted_root_dir.clone(),
+            )
+            .await?;
+            tx = transaction;
+            (records, ready)
+        } else {
+            let records = sqlx::query(INSTALLED_ROWS)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|row| record_from_row(&row))
+                .collect::<Result<Vec<_>, _>>()?;
+            (records, BTreeMap::new())
+        };
         tx.commit().await?;
 
         #[cfg(test)]
@@ -1018,6 +1034,7 @@ impl BundleRegistry {
 
         let verified = verify_records_parallel(
             records,
+            ready,
             self.archive_cache_dir().map(Path::to_path_buf),
             native_cache_dir,
             archive_lock,
@@ -2441,7 +2458,7 @@ impl BundleRegistry {
             parallel_map(records, |record| {
                 let prepared = decode_record(&record)
                     .map_err(|error| unreadable_record_ref(&record, &error))?
-                    .without_native_library_payload();
+                    .into_runtime_metadata();
                 let json = listing_json(&prepared.bundles()[0]);
                 Ok((record, prepared, json))
             })
@@ -3127,11 +3144,110 @@ fn stored_bundle_verifier(
     cached_bundle_verifier().ok().map(|(verifier, _)| verifier)
 }
 
+// Runtime snapshots only retain metadata after verifying the extracted library.
+// Stream large native records in bounded chunks. Raw snapshots, inline
+// archives, missing libraries and noncanonical rows keep the full path.
+async fn runtime_records(
+    mut tx: Transaction<'static, Sqlite>,
+    dir: PathBuf,
+    archive_cache_dir: Option<PathBuf>,
+    archive_lock: Option<Arc<File>>,
+    #[cfg(test)] trusted_root_dir: Option<PathBuf>,
+) -> Result<
+    (
+        Transaction<'static, Sqlite>,
+        Vec<BundleRegistryRecord>,
+        BTreeMap<String, PreparedCatalog>,
+    ),
+    BundleRegistryError,
+> {
+    let rows = sqlx::query(
+        "SELECT rowid, bundle_id, version, publisher, source_digest, prepared_digest,
+            CASE WHEN trust_tier IN ('local', 'official') AND signed_archive IS NULL
+                AND typeof(prepared_bytes) = 'blob'
+                AND length(prepared_bytes) >= 262144 THEN X'' ELSE prepared_bytes END AS prepared_bytes,
+            length(prepared_bytes) AS payload_len, installed_at, trust_tier, archive_sha256,
+            sigstore_bundle_json, signed_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY"
+    ).fetch_all(&mut *tx).await?;
+    let mut records = Vec::with_capacity(rows.len());
+    let mut deferred = Vec::new();
+    for row in rows {
+        let record = record_from_row(&row)?;
+        let len: i64 = row.try_get("payload_len")?;
+        if record.prepared_bytes.is_empty() && len > 0 {
+            deferred.push((len, row.try_get::<i64, _>("rowid")?, records.len()));
+        }
+        records.push(record);
+    }
+    if deferred.is_empty() {
+        return Ok((tx, records, BTreeMap::new()));
+    }
+    let (mut tx, ready, misses, mut records) = tokio::task::spawn_blocking(move || {
+        let _archive_lock = archive_lock;
+        let policy = OfficialPolicy::hya_official_bundles();
+        let verifier = deferred
+            .iter()
+            .any(|&(_, _, i)| records[i].trust_tier == TrustTier::Official)
+            .then(|| {
+                stored_bundle_verifier(
+                    #[cfg(test)]
+                    trusted_root_dir.as_deref(),
+                )
+            })
+            .flatten();
+        let mut ready = BTreeMap::new();
+        let mut misses = Vec::new();
+        {
+            let db = std::sync::Mutex::new(
+                tokio::runtime::Handle::current().block_on(tx.lock_handle())?,
+            );
+            deferred.sort_unstable_by_key(|&(len, _, _)| std::cmp::Reverse(len));
+            let work = deferred.into_iter().enumerate().collect();
+            for (rowid, index, catalog) in map_queue(work, |(len, rowid, index)| {
+                let record = &records[index];
+                let verified = blob::decode(
+                    &db,
+                    rowid,
+                    len,
+                    record,
+                    archive_cache_dir.as_deref(),
+                    |sha, sig| {
+                        verifier
+                            .as_ref()
+                            .is_some_and(|v| v.verify_artifact_bundle(sha, sig, &policy).is_ok())
+                    },
+                )
+                .and_then(|p| check_record_identity(record, p).ok())
+                .filter(|p| extract_native_library(&dir, &p.bundles()[0]).is_ok());
+                (rowid, index, verified)
+            }) {
+                if let Some(p) = catalog {
+                    ready.insert(records[index].bundle_id.clone(), p);
+                } else {
+                    misses.push((rowid, index));
+                }
+            }
+        }
+        Ok::<_, sqlx::Error>((tx, ready, misses, records))
+    })
+    .await
+    .map_err(|e| data_err(format!("runtime bundle reader failed: {e}")))??;
+    for (rowid, index) in misses {
+        records[index].prepared_bytes =
+            sqlx::query_scalar("SELECT prepared_bytes FROM installed_bundle WHERE rowid = ?")
+                .bind(rowid)
+                .fetch_one(&mut *tx)
+                .await?;
+    }
+    Ok((tx, records, ready))
+}
+
 async fn verify_records_parallel<T: Send + 'static>(
     records: Vec<BundleRegistryRecord>,
+    ready: BTreeMap<String, PreparedCatalog>,
     archive_cache_dir: Option<PathBuf>,
     native_cache_dir: Option<PathBuf>,
-    archive_lock: Option<File>,
+    archive_lock: Option<Arc<File>>,
     keep: fn(LoadedBundleRegistryRecord) -> T,
     #[cfg(test)] trusted_root_dir: Option<PathBuf>,
 ) -> Result<Vec<Result<T, UnreadableBundleRegistryRecord>>, BundleRegistryError> {
@@ -3149,6 +3265,13 @@ async fn verify_records_parallel<T: Send + 'static>(
             })
             .flatten();
         let verify_one = |record: BundleRegistryRecord| {
+            if let Some(prepared) = ready.get(&record.bundle_id) {
+                return Ok(keep(LoadedBundleRegistryRecord {
+                    record,
+                    trust_tier: prepared.trust_tier,
+                    prepared: prepared.clone(),
+                }));
+            }
             let (trust_tier, archived) =
                 record.verify_archive_in(archive_cache_dir.as_deref(), |digest, sig| {
                     verifier.as_ref().is_some_and(|verifier| {
@@ -3169,7 +3292,7 @@ async fn verify_records_parallel<T: Send + 'static>(
             prepared.set_verified_trust(trust_tier);
             if let Some(dir) = native_cache_dir.as_deref() {
                 match extract_native_library(dir, &prepared.bundles()[0]) {
-                    Ok(_) => prepared = prepared.without_native_library_payload(),
+                    Ok(_) => prepared = prepared.into_runtime_metadata(),
                     Err(error) => tracing::warn!(
                         bundle_id = %record.bundle_id,
                         %error,
@@ -3207,11 +3330,17 @@ fn parallel_map<R: Send>(
     items: Vec<BundleRegistryRecord>,
     f: impl Fn(BundleRegistryRecord) -> R + Sync,
 ) -> Vec<R> {
+    map_queue(verification_queue(items), f)
+}
+
+fn map_queue<T: Send, R: Send>(items: Vec<(usize, T)>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
     let workers = items.len().min(parallel_verify_workers());
     if workers <= 1 {
-        return items.into_iter().map(f).collect();
+        let mut items = items;
+        items.sort_unstable_by_key(|(idx, _)| *idx);
+        return items.into_iter().map(|(_, v)| f(v)).collect();
     }
-    let items = std::sync::Mutex::new(verification_queue(items).into_iter());
+    let items = std::sync::Mutex::new(items.into_iter());
     let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -3489,7 +3618,7 @@ fn load_signed_archive(dir: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
     load_archive(&archive_path_in(dir, sha), sha)
 }
 
-fn load_archive(path: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
+fn open_archive(path: &Path) -> Result<(File, usize), String> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -3516,7 +3645,13 @@ fn load_archive(path: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
     if meta.len() > max as u64 {
         return Err(format!("{} exceeds archive size limit", path.display()));
     }
-    let mut out = Vec::with_capacity(meta.len() as usize);
+    Ok((file, meta.len() as usize))
+}
+
+fn load_archive(path: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let (file, len) = open_archive(path)?;
+    let max = crate::bundle::PUBLIC_PACKAGE_MAX_BYTES;
+    let mut out = Vec::with_capacity(len);
     file.take(max as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| e.to_string())?;
@@ -3561,7 +3696,7 @@ fn check_extracted_native_file(path: &Path) -> Result<(), String> {
 fn sha256_file_bytes(path: &Path) -> Result<[u8; 32], String> {
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("open {} for sha256: {error}", path.display()))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0_u8; 64 * 1024];
     loop {
         let read = file
@@ -3572,7 +3707,9 @@ fn sha256_file_bytes(path: &Path) -> Result<[u8; 32], String> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hasher.finalize().into())
+    let mut digest = [0; 32];
+    digest.copy_from_slice(hasher.finish().as_ref());
+    Ok(digest)
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
@@ -4377,6 +4514,7 @@ mod tests {
             .await?;
         let mut old_result = verify_records_parallel(
             vec![record],
+            BTreeMap::new(),
             reader.archive_cache_dir().map(Path::to_path_buf),
             None,
             None,
@@ -4682,6 +4820,63 @@ mod tests {
         assert_eq!(snap_ver(reg.snapshot().await?), "1.1.0");
         rollback.restore(&reg).await?;
         assert_eq!(snap_ver(reg.snapshot().await?), "1.0.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_runtime_catalogs_stream_without_trusting_cached_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let payload = vec![0xa5; 512 * 1024];
+        let (prep, candidate) =
+            native_cli_candidate("test/large", "1.0.0", "large", &payload, [3; 32]);
+        let bytes = &candidate.prepared_bytes;
+        let stripped = PreparedCatalog::try_decode_native_metadata(
+            bytes.len(),
+            prep.digest(),
+            None,
+            |offset, out| {
+                assert!(out.len() <= 64 * 1024);
+                out.copy_from_slice(&bytes[offset..offset + out.len()]);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stripped.bundles(),
+            prep.without_native_library_payload().bundles()
+        );
+        reg.install(&[], NamespaceInstallPolicy::DenyConflicts, candidate)
+            .await?;
+        let path = reg
+            .native_library_path(&crate::bundle::validation::digest_bytes(&payload))
+            .unwrap();
+        for warm in [true, false] {
+            if !warm {
+                std::fs::write(&path, vec![0; payload.len()])?;
+            }
+            let (_, catalogs, errors) = reg.verified_catalogs().await?;
+            assert!(errors.is_empty());
+            assert_eq!(catalogs[0].bundles(), stripped.bundles());
+            assert_eq!(std::fs::read(&path)?, payload);
+        }
+        // Even a matching outer hash and correct extracted file must not
+        // mask corruption of the embedded library.
+        let mut corrupt = prep.bytes().to_vec();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] = if corrupt[mid] == b'a' { b'b' } else { b'a' };
+        let digest = crate::bundle::validation::digest_bytes(&corrupt);
+        sqlx::query("UPDATE installed_bundle SET prepared_digest = ?, prepared_bytes = ?")
+            .bind(digest)
+            .bind(corrupt)
+            .execute(&reg.pool)
+            .await?;
+        let (_, catalogs, errors) = reg.verified_catalogs().await?;
+        assert!(catalogs.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors, reg.snapshot_with_catalogs().await?.unreadable);
         Ok(())
     }
 
@@ -5117,6 +5312,110 @@ mod tests {
                 .is_official("test/arch"),
             tier == TrustTier::Official
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bundle::{BundleSource, SourceFile};
+        use crate::bundle_tooling::package::{encode_public_package, native_library_fixture};
+
+        let dir = tempfile::tempdir()?;
+        let mut reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let mut lib = native_library_fixture(crate::version::TARGET);
+        lib.resize(512 * 1024, 0x5a);
+        let manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: test/arch, version: 1.0.0, publisher: test }\nruntime: { kind: native, abi_version: 3, library: native/libdemo.so, capabilities: [tools] }\n";
+        let files = |bytes: Vec<u8>| {
+            vec![
+                SourceFile::new("bundle.yaml", manifest.as_slice()),
+                SourceFile::new("native/libdemo.so", bytes),
+            ]
+        };
+        let archive = crate::bundle_tooling::write_public_package(&BundleSource::new(
+            "test/arch",
+            files(lib.clone()),
+        ))?;
+        let sha: [u8; 32] = Sha256::digest(&archive).into();
+        let prep = inspect_public_package_prepared_only(&archive)?;
+        let (root, sig) = sign_archive_fixture(&archive);
+        std::fs::write(dir.path().join("trusted_root.json"), &root)?;
+        reg.trusted_root_dir = Some(dir.path().to_path_buf());
+        let candidate = BundleInstallCandidate {
+            source_digest: sha,
+            prepared_digest: prep.digest().into(),
+            prepared_bytes: prep.bytes().to_vec(),
+            installed_at: 1,
+        };
+        let prov = BundleInstallProvenance {
+            archive: ProvenanceArchive::Inline(archive.clone()),
+            archive_sha256: sha,
+            sigstore_bundle_json: sig,
+            trust_tier: TrustTier::Official,
+            verified_prepared_digest: Some(prep.digest().into()),
+        };
+        reg.install_with_provenance(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            candidate,
+            Some(prov),
+        )
+        .await?;
+        let path = archive_path_in(reg.archive_cache_dir().unwrap(), &sha);
+        let read = |offset: usize, out: &mut [u8]| {
+            out.copy_from_slice(&prep.bytes()[offset..offset + out.len()]);
+            true
+        };
+        let n = prep.bytes().len();
+        let check = |file, sha: &[u8; 32]| {
+            PreparedCatalog::try_decode_native_metadata(n, prep.digest(), Some((file, sha)), read)
+        };
+        assert!(check(File::open(&path)?, &sha).is_some());
+        assert!(check(File::open(&path)?, &[0; 32]).is_none());
+        let mut read_bytes = 0;
+        let decoded = PreparedCatalog::try_decode_native_metadata(
+            n,
+            prep.digest(),
+            Some((File::open(&path)?, &sha)),
+            |off, out| {
+                read_bytes += out.len();
+                read(off, out)
+            },
+        );
+        assert!(decoded.is_some());
+        assert!(read_bytes <= n + 2 * 65536);
+        // A valid archive must not substitute its own prepared bytes for
+        // a different database payload, even when the envelope agrees.
+        assert!(
+            PreparedCatalog::try_decode_native_metadata(
+                n,
+                prep.digest(),
+                Some((File::open(&path)?, &sha)),
+                |off, out| {
+                    read(off, out);
+                    if (off..off + out.len()).contains(&150_000) {
+                        out[150_000 - off] ^= 1;
+                    }
+                    true
+                }
+            )
+            .is_none()
+        );
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+        lib[100_000] ^= 1;
+        let other = encode_public_package(&prep, &files(lib))?;
+        std::fs::write(&path, &other)?;
+        let other_sha: [u8; 32] = Sha256::digest(&other).into();
+        assert!(check(File::open(&path)?, &other_sha).is_none());
+        assert!(inspect_public_package_prepared_only(&other).is_err());
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        std::fs::write(&path, &archive)?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+        sqlx::query("UPDATE installed_bundle SET sigstore_bundle_json = '{}'")
+            .execute(&reg.pool)
+            .await?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
         Ok(())
     }
 

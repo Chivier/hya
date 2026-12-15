@@ -437,7 +437,11 @@ pub(crate) fn apply(projection: &mut Projection, bytes: &mut usize, env: &Envelo
     }
 
     let part_update = match &env.event {
-        Event::TextDelta { message, part, .. }
+        Event::TextStart { message, part, .. }
+        | Event::ReasoningStart { message, part, .. }
+        | Event::ToolInputStart { message, part, .. }
+        | Event::ToolCallRequested { message, part, .. }
+        | Event::TextDelta { message, part, .. }
         | Event::TextReplace { message, part, .. }
         | Event::ReasoningDelta { message, part, .. }
         | Event::ReasoningReplace { message, part, .. }
@@ -455,16 +459,25 @@ pub(crate) fn apply(projection: &mut Projection, bytes: &mut usize, env: &Envelo
             .enumerate()
             .rev()
             .find(|(_, row)| row.id == message)
-            .and_then(|(row, message)| {
-                message
-                    .parts
-                    .iter()
-                    .rposition(|item| item.id() == part)
-                    .map(|index| (row, index))
+            .map(|(row, message)| {
+                // A start only appends, and duplicate starts do nothing.
+                // ToolCallRequested can either update or append a part.
+                let parts = &message.parts;
+                let index = match &env.event {
+                    Event::TextStart { .. }
+                    | Event::ReasoningStart { .. }
+                    | Event::ToolInputStart { .. } => parts.len(),
+                    _ => parts
+                        .iter()
+                        .rposition(|item| item.id() == part)
+                        .unwrap_or(parts.len()),
+                };
+                (row, index)
             });
         let part_charge = |projection: &Projection| {
             index.map_or(0, |(row, part)| {
-                part_bytes(&projection.session.messages[row].parts[part])
+                let parts = &projection.session.messages[row].parts;
+                vec_storage(parts) + parts.get(part).map_or(0, part_bytes)
             })
         };
         let legacy_todos = matches!(env.event, Event::ToolResult { .. });
@@ -594,8 +607,55 @@ mod tests {
                 provider_data: None,
             },
         ]);
+        // Force the first insertion to grow the vector, then also exercise
+        // duplicate starts and requests with and without an input start.
+        parts.shrink_to_fit();
+        let added = PartId::new();
         let mut bytes = projection_bytes(&projection);
         for (index, event) in [
+            Event::ToolInputStart {
+                session,
+                message,
+                part: added,
+                call,
+                name: "read".into(),
+            },
+            Event::ToolInputStart {
+                session,
+                message,
+                part: added,
+                call,
+                name: "read".into(),
+            },
+            Event::ToolCallRequested {
+                session,
+                message,
+                part: added,
+                call,
+                name: "read".into(),
+                input: serde_json::json!({"path": "example"}),
+                provider_data: Some(serde_json::json!({"key": "value"})),
+            },
+            Event::ToolCallRequested {
+                session,
+                message,
+                part: PartId::new(),
+                call,
+                name: "other".into(),
+                input: serde_json::json!({"value": "first"}),
+                provider_data: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part: PartId::new(),
+            },
+            Event::ReasoningStart {
+                session,
+                message,
+                part: PartId::new(),
+                reason: Some("why".into()),
+            },
             Event::TextDelta {
                 session,
                 message,
