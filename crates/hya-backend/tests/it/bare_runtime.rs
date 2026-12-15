@@ -31,6 +31,13 @@ impl Drop for RecordingProvider {
 
 impl RecordingProvider {
     async fn start(reply_text: &'static str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::scripted(reply_text, false).await
+    }
+
+    async fn scripted(
+        reply_text: &'static str,
+        request_write: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}/v1", listener.local_addr()?);
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -40,6 +47,16 @@ impl RecordingProvider {
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
                 let recorded = Arc::clone(&recorded);
                 async move {
+                    let first = request_write && !body["messages"].as_array()
+                        .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"));
+                    let delta = if first {
+                        json!({"role": "assistant", "tool_calls": [{
+                            "index": 0, "id": "fixture-write", "type": "function",
+                            "function": {"name": "write", "arguments": r#"{"path":"proof.txt","content":"checked"}"#}
+                        }]})
+                    } else {
+                        json!({"role": "assistant", "content": reply_text})
+                    };
                     if let Ok(mut guard) = recorded.lock() {
                         guard.push(body);
                     }
@@ -50,7 +67,7 @@ impl RecordingProvider {
                         "model": "model",
                         "choices": [{
                             "index": 0,
-                            "delta": { "role": "assistant", "content": reply_text },
+                            "delta": delta,
                             "finish_reason": Value::Null
                         }]
                     });
@@ -62,7 +79,7 @@ impl RecordingProvider {
                         "choices": [{
                             "index": 0,
                             "delta": {},
-                            "finish_reason": "stop"
+                            "finish_reason": if first { "tool_calls" } else { "stop" }
                         }],
                         "usage": {
                             "prompt_tokens": 12,
@@ -159,6 +176,60 @@ fn system_prompt_text(request: &Value) -> String {
         .filter_map(|msg| msg["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_write_uses_a_process_local_fallback_and_respects_policy() -> TestResult {
+    let scratch = Scratch::new("hya-headless-permissions")?;
+    let work = scratch.0.join("work");
+    fs::create_dir_all(&work)?;
+    let provider = RecordingProvider::scripted("finished", true).await?;
+    write_fake_provider_config(&scratch, &provider.base_url)?;
+    let path = scratch.0.join("config/hya/permissions.toml");
+    for (policy, yolo, expected) in [
+        ("", false, true),
+        ("default_mode = 'default'", false, false),
+        ("default_mode = 'dont_ask'", false, false),
+        ("default_mode = 'dont_ask'", true, true),
+        ("allow = ['Write(other.txt)']", false, false),
+        ("ask = ['Write(proof.txt)']", false, false),
+        (
+            "deny = ['Write(proof.txt)']\nbypass_ignores_deny = true",
+            false,
+            false,
+        ),
+        ("deny = ['Write(proof.txt)']", true, false),
+    ] {
+        let config = format!("schema_version = 1\n{policy}\n");
+        fs::write(&path, &config)?;
+        let mut cmd = scratch.hya();
+        cmd.current_dir(&work).env("TMPDIR", std::env::temp_dir());
+        cmd.args(["--bare", "exec", "--ephemeral", "--json"]);
+        if yolo {
+            cmd.arg("--yolo");
+        }
+        let output = run_bounded(cmd.arg("write the proof"), Duration::from_secs(20))?;
+        assert_success("headless write", &output);
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(stdout.contains("tool_call_requested"), "{stdout}");
+        let proof = work.join("proof.txt");
+        assert_eq!(
+            proof.exists(),
+            expected,
+            "policy {policy:?}, yolo {yolo}: {stdout}"
+        );
+        if expected {
+            assert_eq!(fs::read_to_string(&proof)?, "checked");
+            fs::remove_file(proof)?;
+        } else {
+            assert!(
+                stdout.contains("tool_error") && stdout.contains("permission"),
+                "{stdout}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&path)?, config);
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

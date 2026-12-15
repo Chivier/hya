@@ -140,7 +140,7 @@ Runs the [Agent Client Protocol (ACP v1)](../guide/editor-integration.md) JSON-R
 
 ## Headless & autopilot commands
 
-See [Automation & Headless Runs](../advanced/automation.md) for CI and scripting recipes.
+Fresh local headless runs start in `bypass` unless a mode, `allow` or `ask` rule applies. Commands and file changes can run without confirmation. Explicit denies still apply to this fallback. Resumed sessions and server-routed turns keep their existing policy. See [Automation & Headless Runs](../advanced/automation.md#headless-checkout-trust-and-permissions) for CI settings and checkout trust.
 
 ### `hya exec` and `hya -p`
 

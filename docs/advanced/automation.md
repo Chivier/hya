@@ -80,18 +80,23 @@ hya exec --ephemeral --json --include-subagents "Investigate test failures acros
 
 ### Headless checkout trust and permissions
 
-Headless runs enforce two independent safety layers—**checkout trust** (whether Hya loads repo-local config, skills, and project bundles from the working tree) and **tool permissions** (which commands and edits can run without an interactive prompt):
+Fresh local runs of `hya exec`, `hya -p`, `hya goal` and `hya loop` start in **`bypass`** when no permission mode, `allow` or `ask` rule applies. The agent can run commands and change files without waiting for confirmation. Run untrusted jobs in an isolated environment. The `--ephemeral` flag controls session storage only.
 
-- **Checkout trust (`limited` by default):** If a repository does not have an explicit `trust = "all"` entry in `permissions.toml`, headless commands open it in `limited` mode so untrusted `.hya/` project files, hooks, and MCP servers in a freshly cloned checkout cannot execute code automatically. Pass `--trust all` (in-process override for `exec`, `-p`, `goal`, and `loop`) or run `hya trust set all .` when you intentionally want repository-defined extensions loaded.
-- **Unattended permissions:** There is no human at the terminal to answer approval prompts—if a routed `hya exec` turn hits an unapproved action or permission group, Hya automatically declines it rather than hanging. Grant explicit `allow` rules for the commands your script needs, or pass `--yolo` inside a disposable CI container or VM to bypass interactive prompts while still respecting explicit `deny` rules:
+- An explicit `default_mode` from your global policy, active preset or Project applies even when its value is `"default"`. An `allow` or `ask` rule without a mode keeps the usual approval policy. Unattended runs decline actions that need a prompt.
+- The automatic fallback always respects `deny` rules. An explicit `--yolo` still selects `bypass` and honors the configured `bypass_ignores_deny` setting.
+- The fallback applies inside the new local process only. Resuming a session or routing a turn through a running server keeps the existing policy. A new server session can use an explicit `--yolo`.
+- Checkout trust stays `limited` by default. Only use `--trust all` or `hya trust set all .` if you intend to load repository-defined configuration, skills and extensions.
+
+For a CI job that needs a narrow command set, put a policy like this in the runner's `permissions.toml` before starting Hya.
+
+```toml
+schema_version = 1
+default_mode = "dont_ask"
+allow = ["Bash(cargo test *)"]
+```
 
 ```sh
-# Recommended on shared hosts: allow only the specific commands needed
-hya permissions add allow 'Bash(cargo test *)' --project .
-hya exec "Run cargo test and summarize any failures"
-
-# Inside an isolated, disposable CI container or ephemeral VM
-hya exec --ephemeral --yolo "Fix lint warnings and verify the build"
+hya exec --ephemeral "Run cargo test and summarize any failures"
 ```
 
 See [Projects & Permissions](../guide/projects-and-permissions.md) for rule syntax and trust tiers.

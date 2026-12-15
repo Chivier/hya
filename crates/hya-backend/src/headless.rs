@@ -133,11 +133,18 @@ impl Drop for HeadlessRt {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Launch {
+    FreshRun,
+    Configured,
+    Offline,
+}
+
 impl HeadlessRt {
-    async fn start(store: SessionStore, flags: RunFlags, offline: bool) -> Result<Self> {
+    async fn start(store: SessionStore, flags: RunFlags, launch: Launch) -> Result<Self> {
         let (explicit_model, exit_store) = (flags.model.is_some(), store.clone());
         let res = async {
-            let (rt, yolo, proj_plugins) = if offline {
+            let (mut rt, yolo, proj_plugins) = if matches!(launch, Launch::Offline) {
                 let sel = crate::app::builtin_selection_for(
                     flags.runtime.bare,
                     flags.runtime.bundles.as_deref(),
@@ -154,6 +161,9 @@ impl HeadlessRt {
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 (rt, flags.yolo, true)
             };
+            if matches!(launch, Launch::FreshRun) {
+                rt.settings.permission_mode = crate::app::config::RuntimePermissionMode::Headless;
+            }
             let rt = rt.with_yolo(yolo);
             let agent = crate::app::agent_for_runtime(&rt, None)?;
             let build = crate::app::EngineBuild {
@@ -830,7 +840,12 @@ async fn cmd_exec(
         crate::tool::deadline::install(Duration::from_secs(secs));
     }
     let es = store.clone();
-    let mut rt = match race_start(&mut sigs, &es, HeadlessRt::start(store, flags, false)).await {
+    let launch = if existing.is_some() {
+        Launch::Configured
+    } else {
+        Launch::FreshRun
+    };
+    let mut rt = match race_start(&mut sigs, &es, HeadlessRt::start(store, flags, launch)).await {
         Ok(r) => r,
         Err(e) => {
             sigs.guard_drain(
@@ -926,7 +941,12 @@ pub(crate) async fn cmd_driver(
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
-    let mut rt = race_start(&mut sigs, &st, HeadlessRt::start(st.clone(), flags, false)).await?;
+    let mut rt = race_start(
+        &mut sigs,
+        &st,
+        HeadlessRt::start(st.clone(), flags, Launch::FreshRun),
+    )
+    .await?;
     let session = match rt.open_session(None, "headless").await {
         Ok(s) => s,
         Err(e) => {
@@ -1087,7 +1107,12 @@ pub(crate) async fn cmd_bundle_api(
     let body = jobj! { "args": args, "cwd": std::env::current_dir()?.to_string_lossy() };
     let (es, mut sigs) = (store.clone(), Signals::install()?);
     let (mut rt, call, created) = race_start(&mut sigs, &es, async {
-        let mut rt = HeadlessRt::start(store, flags, offline).await?;
+        let launch = if offline {
+            Launch::Offline
+        } else {
+            Launch::Configured
+        };
+        let mut rt = HeadlessRt::start(store, flags, launch).await?;
         let prep = async {
             let ep = rt
                 .built
