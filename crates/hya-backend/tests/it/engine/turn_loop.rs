@@ -651,10 +651,7 @@ async fn invalid_tool_argument_json_fails_without_running() {
             .unwrap();
         assert_eq!(
             msg,
-            format!(
-                "arguments are not valid JSON: {err_msg}. Nothing was run; call the tool \
-                 again with its arguments as one valid JSON object."
-            )
+            format!("arguments are not valid JSON: {err_msg}. Nothing was run.")
         );
     }
 }

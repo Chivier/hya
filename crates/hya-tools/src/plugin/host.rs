@@ -1,3 +1,4 @@
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -501,14 +502,45 @@ impl Tool for PluginTool {
                 if act && self.0.activation_is_lost() {
                     ctx.cancel.cancel();
                     ToolError::Cancelled
-                } else if act {
-                    ToolError::Other(format!("bundle sidecar tool call: {e}"))
                 } else {
-                    ToolError::Other(e.to_string())
+                    match e {
+                        PluginError::Timeout { .. } => {
+                            ToolFailure::new(FailureKind::Timeout, "TOOL_TIMEOUT", e.to_string())
+                                .into()
+                        }
+                        PluginError::Overloaded => ToolFailure::new(
+                            FailureKind::Overloaded,
+                            "PLUGIN_OVERLOADED",
+                            e.to_string(),
+                        )
+                        .into(),
+                        PluginError::Io(m) => {
+                            ToolFailure::new(FailureKind::Io, "PLUGIN_IO_ERROR", m).into()
+                        }
+                        PluginError::Json(m) => {
+                            ToolFailure::new(FailureKind::Execution, "PLUGIN_INVALID_RESPONSE", m)
+                                .into()
+                        }
+                        _ => ToolFailure::new(
+                            FailureKind::Execution,
+                            "PLUGIN_CALL_FAILED",
+                            e.to_string(),
+                        )
+                        .into(),
+                    }
                 }
             })?;
             if !reply.ok {
-                return Err(ToolError::Other(reply.output.to_string()));
+                let message = reply
+                    .output
+                    .pointer("/error/message")
+                    .or_else(|| reply.output.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| reply.output.as_str())
+                    .map_or_else(|| reply.output.to_string(), str::to_owned);
+                return Err(
+                    ToolFailure::new(FailureKind::Execution, "PLUGIN_TOOL_ERROR", message).into(),
+                );
             }
             Ok(reply.output)
         })

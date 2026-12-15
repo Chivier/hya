@@ -786,12 +786,15 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     assert_one_tool_terminal(&err_events, "toolbox__remember");
     assert!(err_events.iter().any(|e| matches!(
         &e.event,
-        Event::ToolError { value: Some(v), .. } if v["error"]["type"] == "unknown"
+        Event::ToolError { value: Some(v), .. } if v["error"]["type"] == "execution"
+            && v["error"]["code"] == "PLUGIN_TOOL_ERROR"
+            && v["error"]["tool"] == "toolbox__remember"
+            && v["error"]["message"] == "PLUGIN_ERROR_MARKER"
     )));
     let err_ctx = env.session_context(&err_session).await.unwrap().to_string();
     assert!(
         err_ctx.contains("TOOL_EXECUTION_STATE_ERROR")
-            && err_ctx.contains("\"errorCode\":\"unknown\"")
+            && err_ctx.contains("\"errorCode\":\"execution\"")
     );
 
     let calls_path = env.project_path(".hya/plugin-calls.log");

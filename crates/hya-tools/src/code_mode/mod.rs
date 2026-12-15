@@ -372,7 +372,8 @@ impl CodeModeTool {
         } else if fail.is_some() && ov {
             Err(ToolError::Overloaded(out))
         } else if fail.is_some() {
-            Err(ToolError::Other(out))
+            use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+            Err(ToolFailure::new(FailureKind::Execution, "SCRIPT_FAILED", out).into())
         } else {
             Ok(Value::String(out))
         }
@@ -596,7 +597,7 @@ fn description(agent_run: bool) -> String {
         ("", "", "tool or judge call")
     };
     format!(
-        "Run a TypeScript program that calls your other tools{a1}. Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{{script, args?, save_as?}}` runs a program (`save_as` stores it under a name, also when it fails); `{{run, args?}}` runs a stored program with new `args`; `{{list: true}}` lists stored programs; `{{show: name}}` returns a stored program's source and last error so you can repair it.\n\n`script` is TypeScript, the body of an async function: top-level `await` and `return` work. Types are erased before it runs and are not checked; `enum`, `namespace`, decorators, and class modifiers such as `private` are refused. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{{}}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{{title, output, metadata}}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` carrying the tool's error text; use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{{name, description}}]` for every tool the program can call. `searchTools(query, {{limit?, namespace?}})` returns the tools that fit a task as `[{{name, description}}]` with each description's first paragraph: tools named exactly in `query` first, then by relevance, 8 unless `limit` says otherwise; `namespace` keeps one MCP server's tools (`mcp__github` or `github`). `describeTool(name)` returns `{{name, description, declaration}}`, where `declaration` types the call as TypeScript, or `undefined`. `describeNamespace(name)` returns `{{name, description?, instructions?, tools}}` for the tools sharing a name prefix such as an MCP server's, with what the server says about using them, or `undefined`.\n{a2}- `await models.classify({{state, questions}})` asks the configured judge model typed questions (`bool`, `choice`, `score`) about `state`; it rejects when no judge is configured.\n- `text(value)` adds an item to the output (a string as is, anything else as JSON); `return value` does the same. `console.log(...)` adds a line to a separate console block.\n- An optional first line sets limits: `// @options: {{\"timeout_ms\": 1800000, \"max_output_chars\": 3000}}` (at most 3000000 and 3600).\n\nOutput longer than `max_output_chars` keeps only its start and end, so select what you need inside the program: slice file text, filter matches, summarise command output. The result ends with one trace line per {a3} (source line, call, arguments, outcome, time). Calls are real: calls made before an error are not undone. Before anything runs, the program is checked for syntax errors, unknown tools, missing required arguments, and unavailable globals; a program that fails the check makes no call, and the result names the line and column to fix."
+        "Run a TypeScript program that calls your other tools{a1}. Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{{script, args?, save_as?}}` runs a program (`save_as` stores it under a name, also when it fails); `{{run, args?}}` runs a stored program with new `args`; `{{list: true}}` lists stored programs; `{{show: name}}` returns a stored program's source and last error so you can repair it.\n\n`script` is TypeScript, the body of an async function: top-level `await` and `return` work. Types are erased before it runs and are not checked; `enum`, `namespace`, decorators, and class modifiers such as `private` are refused. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{{}}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{{title, output, metadata}}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` with the error text in `message` and the structured diagnostic in `error` (tool, type, code, message, and optional hint, retryable and details); use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{{name, description}}]` for every tool the program can call. `searchTools(query, {{limit?, namespace?}})` returns the tools that fit a task as `[{{name, description}}]` with each description's first paragraph: tools named exactly in `query` first, then by relevance, 8 unless `limit` says otherwise; `namespace` keeps one MCP server's tools (`mcp__github` or `github`). `describeTool(name)` returns `{{name, description, declaration}}`, where `declaration` types the call as TypeScript, or `undefined`. `describeNamespace(name)` returns `{{name, description?, instructions?, tools}}` for the tools sharing a name prefix such as an MCP server's, with what the server says about using them, or `undefined`.\n{a2}- `await models.classify({{state, questions}})` asks the configured judge model typed questions (`bool`, `choice`, `score`) about `state`; it rejects when no judge is configured.\n- `text(value)` adds an item to the output (a string as is, anything else as JSON); `return value` does the same. `console.log(...)` adds a line to a separate console block.\n- An optional first line sets limits: `// @options: {{\"timeout_ms\": 1800000, \"max_output_chars\": 3000}}` (at most 3000000 and 3600).\n\nOutput longer than `max_output_chars` keeps only its start and end, so select what you need inside the program: slice file text, filter matches, summarise command output. The result ends with one trace line per {a3} (source line, call, arguments, outcome, time). Calls are real: calls made before an error are not undone. Before anything runs, the program is checked for syntax errors, unknown tools, missing required arguments, and unavailable globals; a program that fails the check makes no call, and the result names the line and column to fix."
     )
 }
 
@@ -629,7 +630,7 @@ impl Deadline {
     }
 }
 
-fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, String>, bool)> {
+fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, Value>, bool)> {
     let mut l = log.borrow_mut();
     match u {
         Upd::State(i, k, Some(v)) => {
@@ -639,7 +640,7 @@ fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, 
         Upd::State(..) => None,
         Upd::Done(idx, inp, res) => {
             let ov = matches!(&res, Err(ToolError::Overloaded(_)));
-            let res = res.map_err(|e| e.to_string());
+            let res = res.map_err(|e| e.failure().value(&l.entries[idx].name));
             l.entries[idx].complete(&inp, &res);
             Some((idx, res, ov))
         }
@@ -736,10 +737,8 @@ fn run_vm(
                 }
                 let u = tokio::select! { biased; f = dl.wait() => return Err(f), u = upd_rx.recv() => u.ok_or("Code Mode host disconnected")? };
                 let Some((i, res, ov)) = apply_upd(log, u) else { continue };
-                let (ok, v) = match res {
-                    Ok(v) => (true, ctx.json_parse(v.to_string()).catch(&ctx).map_err(located)?),
-                    Err(e) => (false, rquickjs::String::from_str(ctx.clone(), &e).catch(&ctx).map_err(located)?.into_value()),
-                };
+                let ok = res.is_ok();
+                let v = ctx.json_parse(res.unwrap_or_else(|e| e).to_string()).catch(&ctx).map_err(located)?;
                 let rej = settle.call::<_, JsValue>((i + 1, ok, v)).catch(&ctx).map_err(located)?;
                 if ov { ovs.push(rej); }
             }
@@ -810,7 +809,7 @@ async fn drive_host(
                 let mut fut = Box::pin(async move {
                     let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
                         Ok(inp) => (inp.clone(), match kind {
-                            Kind::Tool if !inp.is_object() => Err(ToolError::Other(format!("tools.{name} expects an argument object"))),
+                            Kind::Tool if !inp.is_object() => Err(ToolError::Input(format!("tools.{name} expects an argument object"))),
                             Kind::Tool => nested.call(&name, inp).await,
                             Kind::Classify => classify(&tool.config.judge, tool.transport.as_ref(), &inp, &dl.cancel).await.map_err(ToolError::Other),
                             Kind::Agent => async {
@@ -864,7 +863,7 @@ impl Entry {
         self.rendered =
             format!("#{} L{} {call} -> {sum}, {secs:.1} s", self.seq, self.line).replace('\n', " ");
     }
-    fn complete(&mut self, input: &Value, res: &Result<Value, String>) {
+    fn complete(&mut self, input: &Value, res: &Result<Value, Value>) {
         let (el, mut call) = (self.started.elapsed(), self.call_name());
         let disp = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
         self.done = true;
@@ -912,8 +911,9 @@ impl Entry {
                 }
             }
             Err(e) => {
-                self.json.insert("error".into(), json!(e));
-                format!("error: {e}")
+                let message = e["error"]["message"].as_str().unwrap_or_default();
+                self.json.insert("error".into(), json!(message));
+                format!("error: {message}")
             }
         };
         match self.kind {

@@ -25,6 +25,15 @@ describe("TranscriptOverlay and streaming projection merge", () => {
     expect(ov.messages(persisted)).toHaveLength(2)
   })
 
+  test("preserves the structured tool failure alongside the display message", () => {
+    const ov = new TranscriptOverlay("0")
+    const errorJson = JSON.stringify({ error: { tool: "read", type: "io", code: "FILE_NOT_FOUND", message: "Missing file" } })
+    ov.apply({ seq: "1", messageStarted: { message: "m", role: "ROLE_ASSISTANT" } })
+    ov.apply({ seq: "2", partStarted: { message: "m", part: "p", kind: "tool_call", tool: "read", callId: "c" } })
+    ov.apply({ seq: "3", toolStateChanged: { message: "m", part: "p", tool: "read", state: "TOOL_EXECUTION_STATE_ERROR", errorCode: "io", errorMessage: "Missing file", errorJson } })
+    expect(ov.messages([])[0]?.parts?.[0]?.toolCall).toMatchObject({ tool: "read", errorMessage: "Missing file", errorJson })
+  })
+
   test("handles tool state changes, reasoning deltas, part replacement, and liveLost", () => {
     const ov = new TranscriptOverlay("0")
     ov.apply({ seq: "1", messageStarted: { message: "m1", role: "ROLE_USER" } })

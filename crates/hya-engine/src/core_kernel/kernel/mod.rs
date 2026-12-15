@@ -16,6 +16,7 @@ use crate::{
     tool::{ToolError, rewrite::SessionLog},
 };
 use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use hya_native_v3_wire::domain::{
     Event as E, EventSeq, FinishReason as FR, Message, MessageId, ModelRef, PartProjection,
     Projection, SessionId, TokenUsage, ToolCallId,
@@ -274,9 +275,13 @@ async fn execute_calls(
         }
         let (started, mut events) = (Instant::now(), Vec::with_capacity(2));
         let outcome = if let Some(err) = invalid_tool_arguments(&call.input) {
-            Err(format!(
-                "arguments are not valid JSON: {err}. Nothing was run; call the tool again with its arguments as one valid JSON object."
-            ))
+            Err(ToolFailure::new(
+                FailureKind::Input,
+                "INVALID_JSON",
+                format!("arguments are not valid JSON: {err}. Nothing was run."),
+            )
+            .hint("Call the tool again with its arguments as one valid JSON object.")
+            .retryable(false))
         } else if call.name == tools::REWRITE {
             model_rewrite(scope, model, compact_max, &call).await?
         } else {
@@ -291,13 +296,13 @@ async fn execute_calls(
                     }
                     Ok(out)
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e.failure()),
             }
         };
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let ev = match outcome {
             Ok(v) => call.result_event(session, scope.message, v, ms),
-            Err(e) => call.error_event(session, scope.message, e, None),
+            Err(e) => call.error_event(session, scope.message, e),
         };
         events.insert(0, ev);
         emit.emit(session, events).await?;
@@ -530,9 +535,9 @@ async fn model_rewrite(
     model: &ModelRef,
     compact_max: u32,
     call: &ToolCall,
-) -> Result<Result<Value, String>, CoreError> {
+) -> Result<Result<Value, ToolFailure>, CoreError> {
     if let Err(e) = tools::check_rewrite_input(&call.input) {
-        return Ok(Err(e.to_string()));
+        return Ok(Err(e.failure()));
     }
     let proj = scope.store.read_projection_shared(scope.session).await?;
     let cap = scope
@@ -542,7 +547,12 @@ async fn model_rewrite(
     let (pressure, s) = (rewrite::recorded_pressure(&proj, cap), scope.session);
     let evs = rewrite::rewrite_events(&proj, s, scope.message, Initiator::Model, pressure)?;
     let Some((events, removed)) = evs else {
-        return Ok(Err("nothing to remove".into()));
+        return Ok(Err(ToolFailure::new(
+            FailureKind::Conflict,
+            "NOTHING_TO_REMOVE",
+            "nothing to remove",
+        )
+        .retryable(false)));
     };
     scope.emit.emit(s, events).await?;
     let note = "The summary in this call is your own text, not an observation.";

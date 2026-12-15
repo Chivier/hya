@@ -514,8 +514,11 @@ message ToolStateChanged {
   string output_json = 8;
   // Wall time in milliseconds when the call finished OK.
   uint64 duration_ms = 9;
-  // Tool name when known (set on `RUNNING`).
+  // Tool name when known (set on `RUNNING` and structured failures).
   string tool = 10;
+  // Structured failure as JSON text (error.tool, type, code, message and optional
+  // recovery information). Empty on success and for legacy unstructured errors.
+  string error_json = 11;
 }
 
 // A permission decision is pending.

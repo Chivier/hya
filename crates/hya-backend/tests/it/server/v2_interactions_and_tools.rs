@@ -998,7 +998,16 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
             .contains("hello tool output")
     );
     assert_eq!(err["state"], json!("TOOL_EXECUTION_STATE_ERROR"));
-    assert!(err["errorMessage"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(ok.get("errorJson").is_none());
+    let diagnostic = serde_json::from_str::<Value>(err["errorJson"].as_str().unwrap()).unwrap();
+    let failure = &diagnostic["error"];
+    assert_eq!(failure["tool"], "read");
+    assert_eq!(failure["code"], "FILE_NOT_FOUND");
+    assert_eq!(failure["type"], "io");
+    assert_eq!(failure["type"], err["errorCode"]);
+    assert_eq!(failure["message"], err["errorMessage"]);
+    assert!(failure["message"].as_str().unwrap().contains("missing.txt"));
+    assert_eq!(failure["retryable"], false);
 
     let stream = payloads(&collector.await.unwrap());
     let pos =
@@ -1032,6 +1041,8 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
             && v["part"] == json!(err_part)
             && v["state"] == json!("TOOL_EXECUTION_STATE_ERROR")
     });
+    assert_eq!(stream[failed].1["errorJson"], err["errorJson"]);
+    assert_eq!(stream[failed].1["tool"], "read");
     assert!(*live_start < appended && appended < *durable_start);
     assert!(*durable_start < running && running < done);
     assert!(!stream[appended].2 && stream[running].2 && stream[done].2 && stream[failed].2);

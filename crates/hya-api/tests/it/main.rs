@@ -457,6 +457,7 @@ fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
         };
         assert_eq!(tool(&m).input_json, "");
         if cancel {
+            let failure = r#"{"error":{"tool":"read","type":"cancelled","code":"CANCELLED","message":"cancelled"}}"#;
             m.apply(&frame(
                 3,
                 P::ToolStateChanged(pb::ToolStateChanged {
@@ -464,10 +465,12 @@ fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
                     part: "t".into(),
                     state: pb::ToolExecutionState::Error as i32,
                     error_code: "cancelled".into(),
+                    error_json: failure.into(),
                     ..Default::default()
                 }),
             ));
             assert_eq!(tool(&m).input_json, "");
+            assert_eq!(tool(&m).error_json, failure);
         } else {
             m.apply(&frame(
                 3,

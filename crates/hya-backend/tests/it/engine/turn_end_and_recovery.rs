@@ -1521,7 +1521,7 @@ async fn a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn(
     assert!(matches!(
         tool_event_order(&events).as_slice(),
         [Event::ToolInputStart { call, .. }, Event::ToolCallRequested { call: req, .. }, Event::StepFinished { .. }, Event::ToolError { call: failed, value: Some(value), .. }]
-            if call == req && call == failed && value["code"] == "TURN_FAILED"
+            if call == req && call == failed && value["error"]["code"] == "TURN_FAILED" && value["error"]["type"] == "interrupted"
     ));
     assert!(events.iter().any(|e| matches!(
         e.event,

@@ -26,7 +26,7 @@ use tokio_util::task::TaskTracker;
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
 use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
-use super::super::tool_error::{tool_error_message_value, tool_error_value};
+use super::super::tool_error::{plugin_blocked, unknown_tool};
 use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
@@ -54,6 +54,7 @@ use crate::tool::{
     PermissionToolCall, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation,
     ToolResultPolicy, deadline, path as tpath, project_scope, tool_host as th,
 };
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 
 #[derive(Clone)]
 pub(crate) struct TurnContext {
@@ -1038,7 +1039,7 @@ impl TurnToolGate<'_> {
             .ctx
             .resources
             .resolve_tool(&c.name)
-            .ok_or_else(|| ToolError::Other(format!("unknown tool: {}", c.name)))?;
+            .ok_or_else(|| unknown_tool(&c.name))?;
         if !self.ctx.own_call
             && let Some(code) = hidden_behind(
                 self.ctx.offered,
@@ -1755,9 +1756,9 @@ impl TurnToolGate<'_> {
             }
             match call {
                 DoneCall::Blocked(tc, reason) => {
-                    let msg = format!("blocked by plugin: {reason}");
-                    let val = tool_error_message_value("blocked", &msg);
-                    let ev = tc.error_event(ctx.session, ctx.message, msg.clone(), Some(val));
+                    let failure = plugin_blocked(&reason);
+                    let msg = failure.to_string();
+                    let ev = tc.error_event(ctx.session, ctx.message, failure);
                     acc.results.push(ToolResultBatch {
                         blobs: Vec::new(),
                         events: vec![ev],
@@ -1917,10 +1918,13 @@ impl TurnToolGate<'_> {
             (Some(e), _) => r.call.error_event(
                 ctx.session,
                 ctx.message,
-                e.to_string(),
                 match e {
-                    CoreError::Tool(t) => Some(tool_error_value(t)),
-                    _ => None,
+                    CoreError::Tool(t) => t.failure(),
+                    _ => ToolFailure::new(
+                        FailureKind::Internal,
+                        "ARTIFACT_CLEANUP_FAILED",
+                        e.to_string(),
+                    ),
                 },
             ),
             (None, Ok(mut o)) => {
@@ -1941,12 +1945,7 @@ impl TurnToolGate<'_> {
                 }
                 r.call.result_event(ctx.session, ctx.message, o, r.time_ms)
             }
-            (None, Err(e)) => r.call.error_event(
-                ctx.session,
-                ctx.message,
-                e.to_string(),
-                Some(tool_error_value(&e)),
-            ),
+            (None, Err(e)) => r.call.error_event(ctx.session, ctx.message, e.failure()),
         };
         let staged = if staged_ok && ok && !(withheld && replaced) && !ctx.cancel.is_cancelled() {
             r.staged.take()

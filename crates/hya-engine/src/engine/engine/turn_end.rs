@@ -1,3 +1,4 @@
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -378,15 +379,21 @@ impl SessionEngine {
                 }),
             None => Vec::new(),
         };
-        let (reason, code) = match finish {
+        let (reason, code, kind) = match finish {
             FinishReason::Error => (
                 "the turn failed before this tool call finished",
                 "TURN_FAILED",
+                FailureKind::Interrupted,
             ),
-            FinishReason::Refusal => ("not run: the model refused", "REFUSED"),
+            FinishReason::Refusal => (
+                "not run: the model refused",
+                "REFUSED",
+                FailureKind::Cancelled,
+            ),
             _ => (
                 "cancelled: the turn stopped before this tool call finished",
                 "CANCELLED",
+                FailureKind::Cancelled,
             ),
         };
         let mut evs: Vec<_> = entry
@@ -396,17 +403,16 @@ impl SessionEngine {
                 PartProjection::Tool {
                     id,
                     call,
+                    name,
                     state: ToolPartState::Pending { .. } | ToolPartState::Running { .. },
                     ..
-                } => Some(Event::ToolError {
-                    session: s,
-                    message: m,
-                    part: *id,
-                    call: *call,
-                    message_text: reason.to_string(),
-                    value: Some(serde_json::json!({ "code": code })),
-                    authorization: None,
-                }),
+                } => Some(ToolFailure::new(kind, code, reason).event(
+                    s,
+                    m,
+                    *id,
+                    *call,
+                    name.as_str(),
+                )),
                 _ => None,
             })
             .collect();

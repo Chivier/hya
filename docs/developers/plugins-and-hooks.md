@@ -206,7 +206,7 @@ While handling `tool/call` or `api/request`, an installed bundle process receive
 | `workspace.state` | Tool only | Returns an opaque session-scoped stamp from the [workspace driver](native-abi.md#workspace-revisions-and-restore) when bound. Otherwise it uses the local file revision, or `null` without a native watch. Compare stamps only within the same session. |
 | `permission.assert` | Tool only | Evaluates `{ action, resource }` against the active session's permission rules. |
 | `tools.list` | Tool only | Lists the tools visible in the calling agent's view (name, description, JSON Schema). |
-| `tool.call` | Tool only | Invokes another tool (`{ name, input }`) on behalf of the agent, enforcing all user approval prompts and project boundaries. |
+| `tool.call` | Tool only | Invokes another tool (`{ name, input }`) on behalf of the agent, enforcing all user approval prompts and project boundaries. A nested tool failure includes the [tool failure object](../reference/cli.md#tool-failures) in JSON-RPC `error.data`. |
 
 ## Lifecycle Hooks Reference
 

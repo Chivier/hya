@@ -5040,6 +5040,11 @@ pub struct ToolCallPart {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub duration_ms: u64,
+    /// Structured failure as JSON text (error.tool, type, code, message and optional
+    /// recovery information). Empty on success and for legacy unstructured errors.
+    #[prost(string, tag = "9")]
+    #[serde(rename = "errorJson", skip_serializing_if = "String::is_empty")]
+    pub error_json: ::prost::alloc::string::String,
 }
 /// The outcome of a tool invocation.
 #[derive(serde::Serialize)]
@@ -6631,10 +6636,15 @@ pub struct ToolStateChanged {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub duration_ms: u64,
-    /// Tool name when known (set on `RUNNING`).
+    /// Tool name when known (set on `RUNNING` and structured failures).
     #[prost(string, tag = "10")]
     #[serde(rename = "tool", skip_serializing_if = "String::is_empty")]
     pub tool: ::prost::alloc::string::String,
+    /// Structured failure as JSON text (error.tool, type, code, message and optional
+    /// recovery information). Empty on success and for legacy unstructured errors.
+    #[prost(string, tag = "11")]
+    #[serde(rename = "errorJson", skip_serializing_if = "String::is_empty")]
+    pub error_json: ::prost::alloc::string::String,
 }
 /// A permission decision is pending.
 #[derive(serde::Serialize)]
