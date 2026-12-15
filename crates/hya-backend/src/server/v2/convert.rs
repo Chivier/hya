@@ -977,241 +977,56 @@ fn sse(
         sub: SubState::new(st, scope, since_seq, watching),
         keepalive,
     };
-    enum SseAction {
-        Stop,
-        KeepAlive,
-        End,
-        Bus,
-        Other,
-    }
     let stream = futures::stream::unfold(init, |mut state| async move {
-        if state.sub.done {
-            return None;
-        }
-        let mut buf: Vec<u8> = Vec::new();
-        let mut count = 0usize;
+        let s = &mut state.sub;
+        let mut buf = Vec::new();
         loop {
-            let action = {
-                let s = &mut state.sub;
-                let keepalive = &mut state.keepalive;
-                tokio::select! {
-                    biased;
-                    () = &mut s.closed => SseAction::Stop,
-                    res = s.catalogs.recv(), if s.open[4] => {
-                        match res {
-                            Ok(v) => { write_sse_frame(&mut buf, &catalog_frame(&v)); count += 1; }
-                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &catalog_frame(&J::Null)); count += 1; }
-                            Err(RecvError::Closed) => { s.open[4] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.projects.recv(), if s.open[5] => {
-                        match res {
-                            Ok(()) | Err(RecvError::Lagged(_)) => {
-                                write_sse_frame(&mut buf, &notice_frame("", P::ProjectsUpdated(pb::ProjectsUpdated {})));
-                                count += 1;
-                            }
-                            Err(RecvError::Closed) => { s.open[5] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.sessions.recv(), if s.open[6] => {
-                        match res {
-                            Ok(n) => { write_sse_frame(&mut buf, &session_list_frame(n)); count += 1; }
-                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
-                            Err(RecvError::Closed) => { s.open[6] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.server_gen.recv(), if s.open[7] => {
-                        match res {
-                            Ok(ev) => {
-                                write_sse_frame(&mut buf, &notice_frame("", P::ServerGenerationAvailable(ev)));
-                                count += 1;
-                            }
-                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
-                            Err(RecvError::Closed) => { s.open[7] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.update_progress.recv(), if s.open[10] => {
-                        match res {
-                            Ok(ev) => {
-                                write_sse_frame(&mut buf, &notice_frame("", P::UpdateProgress(ev)));
-                                count += 1;
-                            }
-                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
-                            Err(RecvError::Closed) => { s.open[10] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.session_gen.recv(), if s.open[8] => {
-                        match res {
-                            Ok((sid, ev)) => {
-                                let allowed = match s.scope {
-                                    StreamScope::Global { .. } => true,
-                                    StreamScope::Session { session, descendants } => {
-                                        sid == session || (descendants && is_same_or_descendant(&s.st, sid, session).await)
-                                    }
-                                };
-                                if allowed {
-                                    write_sse_frame(&mut buf, &notice_frame(&sid.to_string(), P::SessionGenerationChanged(ev)));
-                                    count += 1;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
-                            Err(RecvError::Closed) => { s.open[8] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.session_handoffs.recv(), if s.open[9] => {
-                        match res {
-                            Ok(sid) => {
-                                let matches_session = match s.scope {
-                                    StreamScope::Global { .. } => false,
-                                    StreamScope::Session { session, descendants } => {
-                                        sid == session || (descendants && is_same_or_descendant(&s.st, sid, session).await)
-                                    }
-                                };
-                                if matches_session {
-                                    s.done = true;
-                                    write_sse_frame(
-                                        &mut buf,
-                                        &notice_frame(
-                                            "",
-                                            P::ServerStopping(pb::ServerStopping {
-                                                reason: crate::server::ShutdownReason::Handoff.as_str().into(),
-                                            }),
-                                        ),
-                                    );
-                                    count += 1;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {}
-                            Err(RecvError::Closed) => { s.open[9] = false; }
-                        }
-                        SseAction::Other
-                    }
-                    res = s.perms.recv(), if s.open[1] => {
-                        if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await {
-                            write_sse_frame(&mut buf, &f);
-                            count += 1;
-                        }
-                        SseAction::Other
-                    }
-                    res = s.quests.recv(), if s.open[2] => {
-                        if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await {
-                            write_sse_frame(&mut buf, &f);
-                            count += 1;
-                        }
-                        SseAction::Other
-                    }
-                    res = s.grants.recv(), if s.open[3] => {
-                        if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await {
-                            write_sse_frame(&mut buf, &f);
-                            count += 1;
-                        }
-                        SseAction::Other
-                    }
-                    res = async {
-                        match s.descendant_usage.as_mut() {
-                            Some((target, rx)) => (*target, rx.recv().await),
-                            None => std::future::pending().await,
-                        }
-                    }, if s.descendant_usage.is_some() => {
-                        let frame = match res {
-                            (target, Ok(env)) => match env.event.session() {
-                                Some(session) if is_descendant(&s.st, session, target).await => {
-                                    Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {})))
-                                }
-                                _ => None,
-                            },
-                            (target, Err(RecvError::Lagged(_))) => Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {}))),
-                            (_, Err(RecvError::Closed)) => { s.descendant_usage = None; None }
-                        };
-                        if let Some(f) = frame {
-                            write_sse_frame(&mut buf, &f);
-                            count += 1;
-                        }
-                        SseAction::Other
-                    }
-                    res = s.bus.recv(), if s.open[0] => {
-                        match res {
-                            Ok(ev) => {
-                                let allowed = bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await;
-                                if allowed && let Some(bytes) = ev.sse_bytes(encode_bus_frame_sse) {
-                                    buf.extend_from_slice(bytes);
-                                    count += 1;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                write_sse_frame(&mut buf, &resync_frame(s.since_seq));
-                                count += 1;
-                            }
-                            Err(RecvError::Closed) => { s.open[0] = false; }
-                        }
-                        SseAction::Bus
-                    }
-                    _ = keepalive.tick() => SseAction::KeepAlive,
-                    else => SseAction::End,
-                }
-            };
-            match action {
-                SseAction::Stop => {
-                    state.sub.done = true;
-                    let reason = state.sub.st.streams.reason();
-                    return reason.map(|r| {
-                        let frame = notice_frame(
-                            "",
-                            P::ServerStopping(pb::ServerStopping {
-                                reason: r.as_str().into(),
-                            }),
-                        );
-                        let mut b = Vec::with_capacity(128);
-                        write_sse_frame(&mut b, &frame);
-                        (Ok::<Bytes, Infallible>(Bytes::from(b)), state)
-                    });
-                }
-                SseAction::KeepAlive => {
+            match next_item(s, Some(&mut state.keepalive)).await? {
+                StreamItem::KeepAlive => {
                     return Some((Ok::<Bytes, Infallible>(Bytes::from_static(b":\n\n")), state));
                 }
-                SseAction::End => return None,
-                SseAction::Bus | SseAction::Other => {}
+                StreamItem::Notice(frame, _) => {
+                    write_sse_frame(&mut buf, &frame);
+                    break;
+                }
+                StreamItem::BusLagged => write_sse_frame(&mut buf, &resync_frame(s.since_seq)),
+                StreamItem::Bus(ev) => {
+                    let Some(bytes) = ev.sse_bytes(encode_bus_frame_sse) else {
+                        continue;
+                    };
+                    buf.extend_from_slice(bytes);
+                }
             }
-            if count == 0 {
-                continue;
-            }
-            // Non-blockingly drain any immediately queued bus events into the same HTTP chunk.
-            if matches!(action, SseAction::Bus) {
-                let s = &mut state.sub;
-                while count < SSE_MAX_BATCH_FRAMES
-                    && buf.len() < SSE_MAX_BATCH_BYTES
-                    && s.open[0]
-                    && !s.st.streams.is_closing()
-                {
-                    match s.bus.try_recv() {
-                        Ok(ev) => {
-                            let allowed =
-                                bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await;
-                            if allowed && let Some(bytes) = ev.sse_bytes(encode_bus_frame_sse) {
-                                buf.extend_from_slice(bytes);
-                                count += 1;
-                            }
+            // Only a bus event or a bus lag notification starts a batch.
+            let mut count = 1;
+            while count < SSE_MAX_BATCH_FRAMES
+                && buf.len() < SSE_MAX_BATCH_BYTES
+                && s.open.bus
+                && !s.st.streams.is_closing()
+            {
+                match s.bus.try_recv() {
+                    Ok(ev) => {
+                        let allowed =
+                            bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await;
+                        if allowed && let Some(bytes) = ev.sse_bytes(encode_bus_frame_sse) {
+                            buf.extend_from_slice(bytes);
+                            count += 1;
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Lagged(_)) => {
-                            write_sse_frame(&mut buf, &resync_frame(s.since_seq));
-                            break;
-                        }
-                        Err(TryRecvError::Closed) => {
-                            s.open[0] = false;
-                            break;
-                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Lagged(_)) => {
+                        write_sse_frame(&mut buf, &resync_frame(s.since_seq));
+                        break;
+                    }
+                    Err(TryRecvError::Closed) => {
+                        s.open.bus = false;
+                        break;
                     }
                 }
             }
-            return Some((Ok::<Bytes, Infallible>(Bytes::from(buf)), state));
+            break;
         }
+        Some((Ok(Bytes::from(buf)), state))
     });
     let mut resp = Response::new(Body::from_stream(stream));
     let h = resp.headers_mut();
@@ -1224,6 +1039,22 @@ fn sse(
         axum::http::HeaderValue::from_static("no-cache"),
     );
     resp
+}
+
+// Keep subscriptions alive for the lifetime of the stream. A closed or
+// out-of-scope channel must no longer participate in the biased select.
+struct OpenChannels {
+    bus: bool,
+    perms: bool,
+    quests: bool,
+    grants: bool,
+    catalogs: bool,
+    projects: bool,
+    sessions: bool,
+    server_gen: bool,
+    session_gen: bool,
+    session_handoffs: bool,
+    update_progress: bool,
 }
 
 struct SubState {
@@ -1245,7 +1076,7 @@ struct SubState {
     session_gen: Receiver<(SessionId, pb::SessionGenerationChanged)>,
     session_handoffs: Receiver<SessionId>,
     update_progress: Receiver<pb::UpdateProgress>,
-    open: [bool; 11],
+    open: OpenChannels,
     done: bool,
 }
 
@@ -1256,7 +1087,7 @@ impl SubState {
         since_seq: u64,
         watching: Option<WatchGuard>,
     ) -> Self {
-        let g = matches!(scope, StreamScope::Global { .. });
+        let global = matches!(scope, StreamScope::Global { .. });
         let bus = match scope {
             StreamScope::Session {
                 session,
@@ -1307,7 +1138,19 @@ impl SubState {
             session_gen: st.session_gen_updates.subscribe(),
             session_handoffs: st.session_handoffs.subscribe(),
             update_progress: st.update_progress.subscribe(),
-            open: [true, true, true, true, true, g, g, true, true, !g, g],
+            open: OpenChannels {
+                bus: true,
+                perms: true,
+                quests: true,
+                grants: true,
+                catalogs: true,
+                projects: global,
+                sessions: global,
+                server_gen: true,
+                session_gen: true,
+                session_handoffs: !global,
+                update_progress: global,
+            },
             done: false,
             st,
             scope,
@@ -1322,18 +1165,140 @@ async fn handle_pending(
     scope: StreamScope,
     since: u64,
     open: &mut bool,
-    res: Result<PendingEvent, RecvError>,
+    res: Result<Arc<PendingEvent>, RecvError>,
 ) -> Option<pb::StreamFrame> {
     match res {
         Ok(ev) => matches_interaction(st, scope, &ev)
             .await
-            .then(|| interaction_frame(ev)),
+            .then(|| interaction_frame(Arc::unwrap_or_clone(ev))),
         Err(RecvError::Lagged(_)) => Some(resync_frame(since)),
         Err(RecvError::Closed) => {
             *open = false;
             None
         }
     }
+}
+
+// Both transports use the same priority, lag recovery and scope checks.
+// Retain shared bus events until encoding: SSE can reuse their cached bytes.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the frame inline to avoid allocating for each notice."
+)]
+enum StreamItem {
+    Notice(pb::StreamFrame, Option<ProjectId>),
+    Bus(Arc<BusEvent>),
+    BusLagged,
+    KeepAlive,
+}
+
+fn stopping(reason: crate::server::ShutdownReason) -> pb::StreamFrame {
+    notice_frame(
+        "",
+        P::ServerStopping(pb::ServerStopping {
+            reason: reason.as_str().into(),
+        }),
+    )
+}
+
+async fn next_item(
+    s: &mut SubState,
+    mut keepalive: Option<&mut tokio::time::Interval>,
+) -> Option<StreamItem> {
+    while !s.done {
+        let notice = tokio::select! {
+            biased;
+            () = &mut s.closed => {
+                s.done = true;
+                return s.st.streams.reason().map(|r| StreamItem::Notice(stopping(r), None));
+            }
+            res = s.catalogs.recv(), if s.open.catalogs => match res {
+                Ok(v) => Some(catalog_frame(&v)),
+                Err(RecvError::Lagged(_)) => Some(catalog_frame(&J::Null)),
+                Err(RecvError::Closed) => { s.open.catalogs = false; None }
+            },
+            res = s.projects.recv(), if s.open.projects => match res {
+                Ok(()) | Err(RecvError::Lagged(_)) => Some(notice_frame("", P::ProjectsUpdated(pb::ProjectsUpdated {}))),
+                Err(RecvError::Closed) => { s.open.projects = false; None }
+            },
+            res = s.sessions.recv(), if s.open.sessions => match res {
+                Ok(n) => return Some(session_list_item(n)),
+                Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                Err(RecvError::Closed) => { s.open.sessions = false; None }
+            },
+            res = s.server_gen.recv(), if s.open.server_gen => match res {
+                Ok(ev) => Some(notice_frame("", P::ServerGenerationAvailable(ev))),
+                Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                Err(RecvError::Closed) => { s.open.server_gen = false; None }
+            },
+            res = s.update_progress.recv(), if s.open.update_progress => match res {
+                Ok(ev) => Some(notice_frame("", P::UpdateProgress(ev))),
+                Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                Err(RecvError::Closed) => { s.open.update_progress = false; None }
+            },
+            res = s.session_gen.recv(), if s.open.session_gen => match res {
+                Ok((sid, ev)) => {
+                    let allowed = session_matches(&s.st, s.scope, sid, true).await;
+                    allowed.then(|| notice_frame(&sid.to_string(), P::SessionGenerationChanged(ev)))
+                }
+                Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                Err(RecvError::Closed) => { s.open.session_gen = false; None }
+            },
+            res = s.session_handoffs.recv(), if s.open.session_handoffs => match res {
+                Ok(sid) => {
+                    if session_matches(&s.st, s.scope, sid, false).await {
+                        s.done = true;
+                        Some(stopping(crate::server::ShutdownReason::Handoff))
+                    } else {
+                        None
+                    }
+                }
+                Err(RecvError::Lagged(_)) => None,
+                Err(RecvError::Closed) => { s.open.session_handoffs = false; None }
+            },
+            res = s.perms.recv(), if s.open.perms => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open.perms, res).await,
+            res = s.quests.recv(), if s.open.quests => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open.quests, res).await,
+            res = s.grants.recv(), if s.open.grants => match res {
+                Ok(ev) => session_matches(&s.st, s.scope, ev.session, true).await.then(|| grant_frame(ev)),
+                Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                Err(RecvError::Closed) => { s.open.grants = false; None }
+            },
+            res = async {
+                match s.descendant_usage.as_mut() {
+                    Some((target, rx)) => (*target, rx.recv().await),
+                    None => std::future::pending().await,
+                }
+            }, if s.descendant_usage.is_some() => match res {
+                (target, Ok(env)) => {
+                    let Some(session) = env.event.session() else { continue; };
+                    is_descendant(&s.st, session, target).await
+                        .then(|| notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {})))
+                }
+                (target, Err(RecvError::Lagged(_))) => Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {}))),
+                (_, Err(RecvError::Closed)) => { s.descendant_usage = None; None }
+            },
+            res = s.bus.recv(), if s.open.bus => match res {
+                Ok(ev) => {
+                    if bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await {
+                        return Some(StreamItem::Bus(ev));
+                    }
+                    None
+                }
+                Err(RecvError::Lagged(_)) => return Some(StreamItem::BusLagged),
+                Err(RecvError::Closed) => { s.open.bus = false; None }
+            },
+            _ = async {
+                if let Some(timer) = &mut keepalive {
+                    timer.tick().await;
+                }
+            }, if keepalive.is_some() => return Some(StreamItem::KeepAlive),
+            else => return None,
+        };
+        if let Some(frame) = notice {
+            return Some(StreamItem::Notice(frame, None));
+        }
+    }
+    None
 }
 
 /// Carry a deleted session's last known project up to the visitor filter.
@@ -1346,111 +1311,19 @@ pub(crate) fn frame_stream(
 ) -> impl Stream<Item = (pb::StreamFrame, Option<ProjectId>)> {
     let sub = SubState::new(st, scope, since_seq, watching);
     futures::stream::unfold(sub, |mut s| async move {
-        if s.done {
-            return None;
-        }
         loop {
-            let mut deleted_project = None;
-            let out: Option<pb::StreamFrame> = tokio::select! {
-                biased;
-                () = &mut s.closed => {
-                    s.done = true;
-                    return s.st.streams.reason().map(|r| ((notice_frame("", P::ServerStopping(pb::ServerStopping { reason: r.as_str().into() })), None), s));
+            let frame = match next_item(&mut s, None).await? {
+                StreamItem::Notice(frame, deleted_project) => (frame, deleted_project),
+                StreamItem::BusLagged => (resync_frame(s.since_seq), None),
+                StreamItem::Bus(ev) => {
+                    let Some(frame) = bus_stream_frame(&ev.frame) else {
+                        continue;
+                    };
+                    (frame, None)
                 }
-                res = s.catalogs.recv(), if s.open[4] => match res {
-                    Ok(v) => Some(catalog_frame(&v)),
-                    Err(RecvError::Lagged(_)) => Some(catalog_frame(&J::Null)),
-                    Err(RecvError::Closed) => { s.open[4] = false; None }
-                },
-                res = s.projects.recv(), if s.open[5] => match res {
-                    Ok(()) | Err(RecvError::Lagged(_)) => Some(notice_frame("", P::ProjectsUpdated(pb::ProjectsUpdated {}))),
-                    Err(RecvError::Closed) => { s.open[5] = false; None }
-                },
-                res = s.sessions.recv(), if s.open[6] => match res {
-                    Ok(n) => {
-                        if let SessionListNotice::Deleted { project, .. } = n {
-                            deleted_project = project;
-                        }
-                        Some(session_list_frame(n))
-                    }
-                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
-                    Err(RecvError::Closed) => { s.open[6] = false; None }
-                },
-                res = s.server_gen.recv(), if s.open[7] => match res {
-                    Ok(ev) => Some(notice_frame("", P::ServerGenerationAvailable(ev))),
-                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
-                    Err(RecvError::Closed) => { s.open[7] = false; None }
-                },
-                res = s.update_progress.recv(), if s.open[10] => match res {
-                    Ok(ev) => Some(notice_frame("", P::UpdateProgress(ev))),
-                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
-                    Err(RecvError::Closed) => { s.open[10] = false; None }
-                },
-                res = s.session_gen.recv(), if s.open[8] => match res {
-                    Ok((sid, ev)) => {
-                        let allowed = match s.scope {
-                            StreamScope::Global { .. } => true,
-                            StreamScope::Session { session, descendants } => {
-                                sid == session || (descendants && is_same_or_descendant(&s.st, sid, session).await)
-                            }
-                        };
-                        allowed.then(|| notice_frame(&sid.to_string(), P::SessionGenerationChanged(ev)))
-                    }
-                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
-                    Err(RecvError::Closed) => { s.open[8] = false; None }
-                },
-                res = s.session_handoffs.recv(), if s.open[9] => match res {
-                    Ok(sid) => {
-                        let matches_session = match s.scope {
-                            StreamScope::Global { .. } => false,
-                            StreamScope::Session { session, descendants } => {
-                                sid == session || (descendants && is_same_or_descendant(&s.st, sid, session).await)
-                            }
-                        };
-                        if matches_session {
-                            s.done = true;
-                            Some(notice_frame(
-                                "",
-                                P::ServerStopping(pb::ServerStopping {
-                                    reason: crate::server::ShutdownReason::Handoff.as_str().into(),
-                                }),
-                            ))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => None,
-                    Err(RecvError::Closed) => { s.open[9] = false; None }
-                },
-                res = s.perms.recv(), if s.open[1] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await,
-                res = s.quests.recv(), if s.open[2] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await,
-                res = s.grants.recv(), if s.open[3] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await,
-                res = async {
-                    match s.descendant_usage.as_mut() {
-                        Some((target, rx)) => (*target, rx.recv().await),
-                        None => std::future::pending().await,
-                    }
-                }, if s.descendant_usage.is_some() => match res {
-                    (target, Ok(env)) => {
-                        let Some(session) = env.event.session() else { continue; };
-                        is_descendant(&s.st, session, target).await
-                            .then(|| notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {})))
-                    }
-                    (target, Err(RecvError::Lagged(_))) => Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {}))),
-                    (_, Err(RecvError::Closed)) => { s.descendant_usage = None; None }
-                },
-                res = s.bus.recv(), if s.open[0] => match res {
-                    Ok(ev) => {
-                        if bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await { bus_stream_frame(&ev.frame) } else { None }
-                    }
-                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
-                    Err(RecvError::Closed) => { s.open[0] = false; None }
-                },
-                else => return None,
+                StreamItem::KeepAlive => continue,
             };
-            if let Some(frame) = out {
-                return Some(((frame, deleted_project), s));
-            }
+            return Some((frame, s));
         }
     })
 }
@@ -1488,16 +1361,15 @@ async fn bus_frame_allowed(
                 None => is_root_list_event(st, &env.event).await,
             }
         }
-        BusFrame::Compaction(p) => match scope {
-            StreamScope::Session {
-                session,
-                descendants,
-            } => {
-                p.session == session
-                    || (descendants && is_same_or_descendant(st, p.session, session).await)
-            }
-            StreamScope::Global { interactions_only } => !interactions_only,
-        },
+        BusFrame::Compaction(p) => {
+            let global = matches!(
+                scope,
+                StreamScope::Global {
+                    interactions_only: false
+                }
+            );
+            session_matches(st, scope, p.session, global).await
+        }
     }
 }
 
@@ -1543,26 +1415,30 @@ async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
     }
 }
 async fn matches_interaction(st: &ServerState, scope: StreamScope, ev: &PendingEvent) -> bool {
+    let ev_s = match ev {
+        PendingEvent::PermissionRequested(v) => v.session,
+        PendingEvent::QuestionRequested(v) => Some(v.session),
+        PendingEvent::Resolved { session, .. } => *session,
+    };
+    let Some(source) = ev_s else { return true };
+    session_matches(st, scope, source, true).await
+}
+
+async fn session_matches(
+    st: &ServerState,
+    scope: StreamScope,
+    mut cur: SessionId,
+    include_global: bool,
+) -> bool {
     let StreamScope::Session {
         session: target,
         descendants,
     } = scope
     else {
-        return true;
+        return include_global;
     };
-    let ev_s = match ev {
-        PendingEvent::PermissionRequested(v) => v.session,
-        PendingEvent::QuestionRequested(v) => Some(v.session),
-        PendingEvent::Resolved { session, .. } => *session,
-        PendingEvent::SessionGrantChanged(c) => Some(c.session),
-    };
-    let Some(source) = ev_s else { return true };
-    source == target || (descendants && is_same_or_descendant(st, source, target).await)
-}
-
-async fn is_same_or_descendant(st: &ServerState, mut cur: SessionId, target: SessionId) -> bool {
-    if cur == target {
-        return true;
+    if cur == target || !descendants {
+        return cur == target;
     }
     for _ in 0..32 {
         let Some(Some(parent)) = st.frames.resolve_parent(st, cur).await else {
@@ -1612,21 +1488,33 @@ fn catalog_frame(v: &J) -> pb::StreamFrame {
         }),
     )
 }
-fn session_list_frame(n: SessionListNotice) -> pb::StreamFrame {
-    match n {
-        SessionListNotice::Busy { session, busy } => notice_frame(
-            &session.to_string(),
+fn session_list_item(n: SessionListNotice) -> StreamItem {
+    let (session, payload, deleted_project) = match n {
+        SessionListNotice::Busy { session, busy } => (
+            session,
             P::SessionUpdated(pb::SessionUpdated {
                 busy: Some(busy),
                 ..Default::default()
             }),
+            None,
         ),
-        SessionListNotice::Deleted { session, .. } => notice_frame(
-            &session.to_string(),
-            P::SessionDeleted(pb::SessionDeleted {}),
-        ),
-    }
+        SessionListNotice::Deleted { session, project } => {
+            (session, P::SessionDeleted(pb::SessionDeleted {}), project)
+        }
+    };
+    StreamItem::Notice(notice_frame(&session.to_string(), payload), deleted_project)
 }
+
+fn grant_frame(e: SessionGrantChange) -> pb::StreamFrame {
+    use pb::SessionGrantChange as G;
+    let change = enum_i32!(e.kind; GK::Created => G::Created, GK::Revoked => G::Revoked, GK::Exhausted => G::Exhausted, GK::Updated => G::Updated);
+    let grant = Some(super::extra::session_grant(e.session, e.id, e.grant));
+    notice_frame(
+        &e.session.to_string(),
+        P::SessionGrantChanged(pb::SessionGrantChanged { grant, change }),
+    )
+}
+
 fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
     let (session, payload) = match ev {
         PendingEvent::PermissionRequested(v) => {
@@ -1647,15 +1535,6 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
                     request: i.id.clone(),
                     interaction: Some(i),
                 }),
-            )
-        }
-        PendingEvent::SessionGrantChanged(e) => {
-            use pb::SessionGrantChange as G;
-            let change = enum_i32!(e.kind; GK::Created => G::Created, GK::Revoked => G::Revoked, GK::Exhausted => G::Exhausted, GK::Updated => G::Updated);
-            let grant = Some(super::extra::session_grant(e.session, e.id, e.grant));
-            (
-                e.session.to_string(),
-                P::SessionGrantChanged(pb::SessionGrantChanged { grant, change }),
             )
         }
         PendingEvent::Resolved { session, id, .. } => (

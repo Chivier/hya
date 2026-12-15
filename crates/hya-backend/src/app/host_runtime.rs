@@ -389,7 +389,7 @@ impl AppHostRuntime {
     async fn observe_interactions(host: Weak<Self>, mut rx: PendingReceiver) {
         use tokio::sync::broadcast::error::RecvError;
         loop {
-            let (point, snapshot) = match rx.recv().await {
+            let (point, snapshot) = match rx.recv().await.map(Arc::unwrap_or_clone) {
                 Ok(PendingEvent::PermissionRequested(v)) => (
                     "interaction.requested",
                     InteractionSnapshot::Permission(Box::new(v)),

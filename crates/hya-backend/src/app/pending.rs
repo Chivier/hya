@@ -25,7 +25,7 @@ use super::control::{ApiError as V2Error, PermissionsControl};
 use super::lock_unpoison as lock;
 use super::tasks::TaskGroup;
 use crate::engine::catalog_scope::canonical_project_path;
-use crate::engine::{SessionEngine, SessionGrantChange, StepApprovalBatch};
+use crate::engine::{SessionEngine, StepApprovalBatch};
 use crate::store::{SavedPermission, SessionStore, StoreError};
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
@@ -46,7 +46,7 @@ const CAP_DENIAL: &str = "Too many different approvals are pending. Narrow or ba
 // for each payload in the two rings, including while the server is idle.
 #[derive(Clone)]
 struct PendingEvents(broadcast::Sender<Arc<PendingEvent>>);
-pub(crate) struct PendingReceiver(broadcast::Receiver<Arc<PendingEvent>>);
+pub(crate) type PendingReceiver = broadcast::Receiver<Arc<PendingEvent>>;
 
 impl Default for PendingEvents {
     fn default() -> Self {
@@ -56,7 +56,7 @@ impl Default for PendingEvents {
 
 impl PendingEvents {
     fn subscribe(&self) -> PendingReceiver {
-        PendingReceiver(self.0.subscribe())
+        self.0.subscribe()
     }
 
     fn publish(&self, event: PendingEvent) {
@@ -77,22 +77,14 @@ impl PendingEvents {
     }
 }
 
-impl PendingReceiver {
-    pub(crate) async fn recv(&mut self) -> Result<PendingEvent, broadcast::error::RecvError> {
-        self.0.recv().await.map(Arc::unwrap_or_clone)
-    }
-
-    #[cfg(test)]
-    fn try_recv(&mut self) -> Result<PendingEvent, broadcast::error::TryRecvError> {
-        self.0.try_recv().map(Arc::unwrap_or_clone)
-    }
-}
-
 #[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The broadcast ring stores an Arc. Boxing a permission would add a second allocation."
+)]
 pub(crate) enum PendingEvent {
     PermissionRequested(PermissionRequestView),
     QuestionRequested(QuestionRequestView),
-    SessionGrantChanged(SessionGrantChange),
     Resolved {
         session: Option<SessionId>,
         id: String,
@@ -1758,7 +1750,7 @@ mod tests {
             let key = i.to_string();
             events.resolved(None, &key, None);
             assert!(
-                matches!(fast.recv().await, Ok(PendingEvent::Resolved { id, .. }) if id == key)
+                matches!(fast.recv().await.as_deref(), Ok(PendingEvent::Resolved { id, .. }) if id == &key)
             );
         }
         drop(events);
@@ -1766,7 +1758,7 @@ mod tests {
         assert!(matches!(fast.recv().await, Err(Closed)));
         for i in 2..4098 {
             assert!(
-                matches!(slow.recv().await, Ok(PendingEvent::Resolved { id, .. }) if id == i.to_string())
+                matches!(slow.recv().await.as_deref(), Ok(PendingEvent::Resolved { id, .. }) if id == &i.to_string())
             );
         }
         assert!(matches!(slow.recv().await, Err(Closed)));
@@ -1830,16 +1822,19 @@ mod tests {
                 }
             );
         }
-        let counts: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
-            .filter_map(|event| match event {
-                PendingEvent::PermissionRequested(view) => Some(view.group.unwrap().member_count),
-                PendingEvent::Resolved {
-                    snapshot: Some(InteractionSnapshot::Permission(view)),
-                    ..
-                } => Some(view.group.unwrap().member_count),
-                _ => None,
-            })
-            .collect();
+        let counts: Vec<_> =
+            std::iter::from_fn(|| observed.try_recv().ok().map(Arc::unwrap_or_clone))
+                .filter_map(|event| match event {
+                    PendingEvent::PermissionRequested(view) => {
+                        Some(view.group.unwrap().member_count)
+                    }
+                    PendingEvent::Resolved {
+                        snapshot: Some(InteractionSnapshot::Permission(view)),
+                        ..
+                    } => Some(view.group.unwrap().member_count),
+                    _ => None,
+                })
+                .collect();
         assert_eq!(counts, [2, 1, 2, 1]);
     }
 }
