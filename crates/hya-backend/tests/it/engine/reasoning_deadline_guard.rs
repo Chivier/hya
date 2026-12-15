@@ -22,19 +22,12 @@ use hya_backend::tool::deadline::{self, Stage};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
-    SessionKind, TokenUsage, ToolCallId, ToolName, UsagePurpose,
+    SessionKind, TokenUsage, UsagePurpose,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// WrapUp starts 585 s into a 900 s budget, Final at 792 s.
-const BUDGET: Duration = Duration::from_secs(900);
-const WRAP_UP: Duration = Duration::from_secs(585);
-const FINAL: Duration = Duration::from_secs(792);
-
-fn secs(n: u64) -> Duration {
-    Duration::from_secs(n)
-}
+use crate::deadline_stream::{BUDGET, FINAL, Turn, WRAP_UP, secs};
 
 /// Hold off Tokio's auto-advance while SQLite runs on its blocking thread.
 fn hold_paused_clock() -> tokio::sync::oneshot::Sender<()> {
@@ -52,153 +45,6 @@ fn paced(events: impl Iterator<Item = (Duration, Event)> + Send + 'static) -> Ev
             Ok(event)
         })
         .boxed()
-}
-
-#[derive(Clone, Copy)]
-struct Turn {
-    session: SessionId,
-    message: MessageId,
-}
-
-impl Turn {
-    fn reasoning(
-        self,
-        at: Duration,
-        part: PartId,
-        text: &str,
-        close: bool,
-    ) -> Vec<(Duration, Event)> {
-        let Self { session, message } = self;
-        let mut events = vec![
-            (
-                at,
-                Event::ReasoningStart {
-                    session,
-                    message,
-                    part,
-                    reason: None,
-                },
-            ),
-            (
-                at,
-                Event::ReasoningDelta {
-                    session,
-                    message,
-                    part,
-                    delta: text.to_string(),
-                },
-            ),
-        ];
-        if close {
-            events.push((
-                at,
-                Event::ReasoningEnd {
-                    session,
-                    message,
-                    part,
-                    provider_data: None,
-                },
-            ));
-        }
-        events
-    }
-
-    fn think_on(
-        self,
-        from: Duration,
-        part: PartId,
-        delta: &'static str,
-    ) -> impl Iterator<Item = (Duration, Event)> + Send + 'static {
-        let Self { session, message } = self;
-        (1..).map(move |n| {
-            (
-                from + secs(5 * n),
-                Event::ReasoningDelta {
-                    session,
-                    message,
-                    part,
-                    delta: delta.to_string(),
-                },
-            )
-        })
-    }
-
-    fn text(self, at: Duration, body: &str) -> Vec<(Duration, Event)> {
-        let Self { session, message } = self;
-        let part = PartId::new();
-        vec![
-            (
-                at,
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
-            ),
-            (
-                at,
-                Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: body.to_string(),
-                },
-            ),
-            (
-                at,
-                Event::TextEnd {
-                    session,
-                    message,
-                    part,
-                },
-            ),
-        ]
-    }
-
-    fn tool_call(self, start: Duration, requested: Duration) -> Vec<(Duration, Event)> {
-        let Self { session, message } = self;
-        let (part, call, name) = (PartId::new(), ToolCallId::new(), ToolName::new("read"));
-        vec![
-            (
-                start,
-                Event::ToolInputStart {
-                    session,
-                    message,
-                    part,
-                    call,
-                    name: name.clone(),
-                },
-            ),
-            (
-                requested,
-                Event::ToolCallRequested {
-                    session,
-                    message,
-                    part,
-                    call,
-                    name,
-                    input: serde_json::json!({"path": "a.txt"}),
-                    provider_data: None,
-                },
-            ),
-            self.finished(requested, FinishReason::ToolCalls),
-        ]
-    }
-
-    fn finished(self, at: Duration, finish: FinishReason) -> (Duration, Event) {
-        let Self { session, message } = self;
-        (
-            at,
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish,
-                tokens: None,
-                cause: None,
-            },
-        )
-    }
 }
 
 type Script = Box<dyn Fn(Turn) -> EventStream + Send + Sync>;
