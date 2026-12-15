@@ -1,13 +1,14 @@
 //! Read-only discovery shared by migration adapters. Keep the source next to
 //! the output so every action and diagnostic retains the same attribution.
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::plan::{
     ActionScope, InteroperableNote, MigrationAction, SourceDiscovery, SourceKind, UnsupportedItem,
-    collect_markdown_files, collect_skill_entries, relative_path_display,
+    is_safe_relative_path,
 };
 
 pub(super) struct Inspection {
@@ -154,4 +155,171 @@ impl Inspection {
             });
         }
     }
+}
+
+pub(super) enum Directory {
+    Markdown(&'static str),
+    Skills(&'static str),
+}
+
+/// Keep the adapter's discovery order. Only direct file probes follow symlinks.
+pub(super) fn probe(files: &mut Vec<PathBuf>, root: &Path, names: &[&str], dirs: &[Directory]) {
+    files.extend(
+        names
+            .iter()
+            .map(|name| root.join(name))
+            .filter(|path| path.is_file()),
+    );
+    for dir in dirs {
+        let path = root.join(match dir {
+            Directory::Markdown(name) | Directory::Skills(name) => name,
+        });
+        if has_entry(&path, dir) {
+            files.push(path);
+        }
+    }
+}
+
+fn markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+/// Count every visible or hidden directory entry against the per-directory
+/// budget, including links. Only the first level requires visible UTF-8 names.
+fn shallow(dir: &Path) -> impl Iterator<Item = (std::fs::FileType, std::fs::DirEntry)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .take(128)
+        .filter_map(|e| Some((e.file_type().ok()?, e)))
+        .filter(|(kind, _)| !kind.is_symlink())
+}
+
+fn has_entry(root: &Path, dir: &Directory) -> bool {
+    std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+        && shallow(root).any(|(kind, entry)| {
+            let name = entry.file_name();
+            if name.to_str().is_none_or(|n| n.starts_with('.')) {
+                return false;
+            }
+            if kind.is_dir() {
+                matches!(dir, Directory::Skills(_))
+                    || shallow(&entry.path()).any(|(t, sub)| t.is_file() && markdown(&sub.path()))
+            } else {
+                kind.is_file() && markdown(Path::new(&name))
+            }
+        })
+}
+
+/// Collect validated native relative paths of `.md` files beneath `root`, staying strictly
+/// within `root`, skipping directory symlinks, and guarding against directory cycles.
+fn collect_markdown_files(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(canon_root) = root.canonicalize() else {
+        return out;
+    };
+    let mut visited = BTreeSet::new();
+    visited.insert(canon_root.clone());
+    collect_markdown_inner(
+        &canon_root,
+        &canon_root,
+        Path::new(""),
+        &mut visited,
+        &mut out,
+    );
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn collect_markdown_inner(
+    boundary: &Path,
+    dir: &Path,
+    rel: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let next_rel = rel.join(&name);
+        if !is_safe_relative_path(&next_rel) {
+            continue;
+        }
+        if ft.is_symlink() {
+            // Never follow directory symlinks during discovery (prevents cycles and escapes).
+            if path.canonicalize().is_ok_and(|c| c.is_dir()) {
+                continue;
+            }
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(boundary) {
+            continue;
+        }
+        if canon.is_dir() {
+            if visited.insert(canon.clone()) {
+                collect_markdown_inner(boundary, &canon, &next_rel, visited, out);
+            }
+        } else if canon.is_file() && markdown(&canon) {
+            out.push((next_rel, path));
+        }
+    }
+}
+
+/// Collect direct skill entries (subdirectories or `.md` files) under `root`.
+fn collect_skill_entries(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(canon_root) = root.canonicalize() else {
+        return out;
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || !is_safe_relative_path(Path::new(&name)) {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_symlink() && path.canonicalize().is_ok_and(|c| c.is_dir()) {
+            continue;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(&canon_root) {
+            continue;
+        }
+        if canon.is_dir() || (canon.is_file() && markdown(&canon)) {
+            out.push((name, path));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Display name for a validated relative command path (uses `/` separator).
+#[must_use]
+fn relative_path_display(rel: &Path) -> String {
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }

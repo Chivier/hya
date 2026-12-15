@@ -7,12 +7,14 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 
 use super::MigrationAdapter;
-use super::inspect::Inspection;
+use super::inspect::{
+    Directory::{Markdown, Skills},
+    Inspection, probe,
+};
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    classify_api_key, has_markdown_entry_shallow, has_skill_entry_shallow,
-    is_allowed_literal_header_name, is_hya_secret_ref, normalize_env_placeholder,
+    classify_api_key, is_allowed_literal_header_name, is_hya_secret_ref, normalize_env_placeholder,
     validate_migration_url,
 };
 use crate::app::config;
@@ -32,39 +34,26 @@ impl MigrationAdapter for PiAdapter {
     fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some(dir) = ctx.pi_agent_dir() {
-            for rel in [
-                "settings.json",
-                "models.json",
-                "auth.json",
-                "SYSTEM.md",
-                "AGENTS.md",
-            ] {
-                let p = dir.join(rel);
-                if p.is_file() {
-                    files.push(p);
-                }
-            }
-            if has_skill_entry_shallow(&dir.join("skills")) {
-                files.push(dir.join("skills"));
-            }
-            if has_markdown_entry_shallow(&dir.join("prompts")) {
-                files.push(dir.join("prompts"));
-            }
+            probe(
+                &mut files,
+                &dir,
+                &[
+                    "settings.json",
+                    "models.json",
+                    "auth.json",
+                    "SYSTEM.md",
+                    "AGENTS.md",
+                ],
+                &[Skills("skills"), Markdown("prompts")],
+            );
         }
         if let Some(proj) = &ctx.project_dir {
-            let pi_dir = proj.join(".pi");
-            for rel in ["settings.json", "models.json", "SYSTEM.md"] {
-                let p = pi_dir.join(rel);
-                if p.is_file() {
-                    files.push(p);
-                }
-            }
-            if has_skill_entry_shallow(&pi_dir.join("skills")) {
-                files.push(pi_dir.join("skills"));
-            }
-            if has_markdown_entry_shallow(&pi_dir.join("prompts")) {
-                files.push(pi_dir.join("prompts"));
-            }
+            probe(
+                &mut files,
+                &proj.join(".pi"),
+                &["settings.json", "models.json", "SYSTEM.md"],
+                &[Skills("skills"), Markdown("prompts")],
+            );
         }
         files
     }

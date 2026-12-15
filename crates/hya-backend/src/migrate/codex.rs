@@ -8,11 +8,11 @@ use serde_json::Value as JV;
 use toml::Value as TV;
 
 use super::MigrationAdapter;
-use super::inspect::Inspection;
+use super::inspect::{Directory::Skills, Inspection, probe};
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedMcpServer,
     MigratedProvider, MigrationAction, MigrationContext, Scope, SecretClassification,
-    SourceDiscovery, SourceKind, classify_api_key, format_toml_error, has_skill_entry_shallow,
+    SourceDiscovery, SourceKind, classify_api_key, format_toml_error,
     is_allowed_literal_header_name, is_env_var_name, is_hya_secret_ref, normalize_env_placeholder,
     sanitize_mcp_name, validate_migration_url,
 };
@@ -33,21 +33,15 @@ impl MigrationAdapter for CodexAdapter {
     fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some(dir) = ctx.codex_dir() {
-            for rel in ["config.toml", "auth.json", "AGENTS.md"] {
-                let p = dir.join(rel);
-                if p.is_file() {
-                    files.push(p);
-                }
-            }
-            if has_skill_entry_shallow(&dir.join("skills")) {
-                files.push(dir.join("skills"));
-            }
+            probe(
+                &mut files,
+                &dir,
+                &["config.toml", "auth.json", "AGENTS.md"],
+                &[Skills("skills")],
+            );
         }
         if let Some(proj) = &ctx.project_dir {
-            let p = proj.join(".codex/config.toml");
-            if p.is_file() {
-                files.push(p);
-            }
+            probe(&mut files, proj, &[".codex/config.toml"], &[]);
         }
         files
     }

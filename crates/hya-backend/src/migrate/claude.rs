@@ -7,12 +7,14 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 
 use super::MigrationAdapter;
-use super::inspect::Inspection;
+use super::inspect::{
+    Directory::{Markdown, Skills},
+    Inspection, probe,
+};
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedMcpServer, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    classify_api_key, has_markdown_entry_shallow, has_skill_entry_shallow,
-    normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
+    classify_api_key, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
 };
 use crate::provider::{ReasoningEffort, SecretString};
 
@@ -30,40 +32,34 @@ impl MigrationAdapter for ClaudeAdapter {
     fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some(home) = &ctx.home_dir {
-            push_if_file(&mut files, home.join(".claude.json"));
+            probe(&mut files, home, &[".claude.json"], &[]);
         }
-        if let Some(claude_dir) = ctx.claude_dir() {
-            for rel in [
-                "settings.json",
-                "settings.local.json",
-                "CLAUDE.md",
-                ".credentials.json",
-            ] {
-                push_if_file(&mut files, claude_dir.join(rel));
-            }
-            if has_markdown_entry_shallow(&claude_dir.join("commands")) {
-                files.push(claude_dir.join("commands"));
-            }
-            if has_skill_entry_shallow(&claude_dir.join("skills")) {
-                files.push(claude_dir.join("skills"));
-            }
+        if let Some(dir) = ctx.claude_dir() {
+            probe(
+                &mut files,
+                &dir,
+                &[
+                    "settings.json",
+                    "settings.local.json",
+                    "CLAUDE.md",
+                    ".credentials.json",
+                ],
+                &[Markdown("commands"), Skills("skills")],
+            );
         }
         if let Some(proj) = &ctx.project_dir {
-            for rel in [
-                ".mcp.json",
-                "CLAUDE.md",
-                ".claude/CLAUDE.md",
-                ".claude/settings.json",
-                ".claude/settings.local.json",
-            ] {
-                push_if_file(&mut files, proj.join(rel));
-            }
-            if has_markdown_entry_shallow(&proj.join(".claude/commands")) {
-                files.push(proj.join(".claude/commands"));
-            }
-            if has_skill_entry_shallow(&proj.join(".claude/skills")) {
-                files.push(proj.join(".claude/skills"));
-            }
+            probe(
+                &mut files,
+                proj,
+                &[
+                    ".mcp.json",
+                    "CLAUDE.md",
+                    ".claude/CLAUDE.md",
+                    ".claude/settings.json",
+                    ".claude/settings.local.json",
+                ],
+                &[Markdown(".claude/commands"), Skills(".claude/skills")],
+            );
         }
         files
     }
@@ -87,12 +83,6 @@ impl MigrationAdapter for ClaudeAdapter {
         }
 
         Ok(out.found)
-    }
-}
-
-fn push_if_file(out: &mut Vec<PathBuf>, p: PathBuf) {
-    if p.is_file() {
-        out.push(p);
     }
 }
 
