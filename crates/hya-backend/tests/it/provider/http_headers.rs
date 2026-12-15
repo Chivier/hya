@@ -438,8 +438,20 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
     let ok = sse_ok(&["data: [DONE]"]);
 
     // 1. Single 401 triggers one refresh and retries with the rotated bearer token.
-    {
-        let (url, conns, reqs) = start_scripted_server(vec![unauth.into(), ok.clone()]).await;
+    // Cover no transient retries, an exhausted budget, and compaction's single try.
+    for (budget, compact) in [(1, false), (2, false), (1, true)] {
+        let mut responses = Vec::new();
+        if budget == 2 {
+            responses
+                .push("HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into());
+        }
+        responses.push(unauth.into());
+        responses.push(if compact {
+            json_ok(r#"{"kept":[{"x":1}]}"#)
+        } else {
+            ok.clone()
+        });
+        let (url, conns, reqs) = start_scripted_server(responses).await;
         let token = Arc::new(std::sync::Mutex::new("expired-token".to_string()));
         let refreshes = Arc::new(AtomicUsize::new(0));
         let (rt, ft, rc) = (
@@ -447,14 +459,15 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
             Arc::clone(&token),
             Arc::clone(&refreshes),
         );
-        let provider = route(
-            "openai",
-            "openai",
+        let provider = HttpProvider::new(
+            "wire",
+            Arc::new(WireProtocol),
             &url,
-            Some("unused".into()),
+            credential("unused", None),
             ["gpt-5".into()],
         )
         .unwrap()
+        .with_retry(fast_retry(budget))
         .with_bearer_resolver(Arc::new(move || {
             let rt = Arc::clone(&rt);
             Box::pin(async move {
@@ -472,14 +485,23 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
                 Ok(())
             })
         }));
-        let evs: Vec<_> = provider
-            .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-            .await
-            .unwrap()
-            .collect()
-            .await;
-        assert!(evs.iter().all(Result::is_ok));
-        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        if compact {
+            let window = provider
+                .compact_responses(&ModelRef::new("wire/gpt-5"), &[], None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(window.items, [json!({"x": 1})]);
+        } else {
+            let evs: Vec<_> = provider
+                .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+                .await
+                .unwrap()
+                .collect()
+                .await;
+            assert!(evs.iter().all(Result::is_ok));
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), budget + 1);
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
         let cap = reqs.lock().unwrap();
         assert!(
@@ -489,7 +511,7 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
                 .contains("authorization: bearer expired-token")
         );
         assert!(
-            cap[1]
+            cap[budget]
                 .headers
                 .to_ascii_lowercase()
                 .contains("authorization: bearer fresh-token")

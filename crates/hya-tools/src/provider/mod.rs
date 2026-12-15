@@ -52,7 +52,7 @@ pub use {
     route::{
         AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
         CredentialResolver, ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig,
-        RouteModel,
+        RouteModel, merge_account_headers,
     },
     router::ProviderRouter,
     secrecy::{ExposeSecret, SecretString},

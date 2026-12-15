@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::app::agent_model_config::{lock_for, stage_replace};
 use crate::app::oauth::id_token_email;
-pub(crate) use crate::provider::OAuthCredential;
 use crate::provider::OAuthError;
+pub(crate) use crate::provider::{OAuthCredential, merge_account_headers};
 
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
@@ -93,18 +93,6 @@ struct StoredOAuth {
 enum StoredAccount {
     SignedIn(StoredCred),
     SignedOut(SignedOutAccount),
-}
-
-pub(crate) fn merge_account_headers<'a>(
-    entries: impl IntoIterator<Item = (&'a String, &'a String)>,
-) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::<String, String>::new();
-    // Keep the last spelling and value, matching HeaderMap insertion order.
-    for (name, value) in entries {
-        headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
-        headers.insert(name.clone(), value.clone());
-    }
-    headers
 }
 
 impl StoredAccount {
