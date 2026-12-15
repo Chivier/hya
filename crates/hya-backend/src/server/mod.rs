@@ -6,9 +6,12 @@ use crate::app::control::publish_catalog_updated;
 mod support;
 mod v2;
 
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::Router;
+use axum::extract::{FromRef, Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse as _, Response};
 
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
@@ -67,20 +70,37 @@ pub(crate) fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+// Axum clones the router state while dispatching. Share the app between
+// layers and only clone the full ServerState when an extractor requests it.
+#[derive(Clone)]
+struct HttpState(Arc<AppState>);
+
+impl FromRef<HttpState> for ServerState {
+    fn from_ref(state: &HttpState) -> Self {
+        state.0.server_state()
+    }
+}
+
+async fn admit_http(
+    State(HttpState(app)): State<HttpState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if let Err(err) = runtime::admit(&app.hosts, req.headers(), req.uri(), req.extensions())
+        .and_then(|()| v2::removed_directory_header(req.headers()))
+    {
+        return err.into_response();
+    }
+    req.extensions_mut().insert(app.handlers.clone());
+    v2::remote::guard(&app, req, next).await
+}
+
 /// Build the full HTTP app: `/v2` routes behind the Host/browser admission guard.
 pub fn router(state: AppState) -> Router {
-    let (handlers, hosts) = (state.handlers.clone(), state.hosts.clone());
+    let shared = HttpState(Arc::new(state));
     v2::router()
-        .with_state(state.server_state())
-        .layer(axum::middleware::from_fn_with_state(
-            state.server_state(),
-            v2::remote::guard,
-        ))
-        .layer(axum::Extension(handlers))
-        .layer(axum::middleware::from_fn(v2::directory_header_guard))
-        .layer(axum::middleware::from_fn(move |req, next| {
-            runtime::host_guard(hosts.clone(), req, next)
-        }))
+        .with_state(shared.clone())
+        .layer(from_fn_with_state(shared, admit_http))
 }
 
 pub(crate) fn spawn_background_drivers(

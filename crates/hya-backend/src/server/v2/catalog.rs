@@ -344,14 +344,14 @@ fn registry_info(r: RegistryView) -> pb::BundleRegistryInfo {
     }
 }
 
-ep!(get list_bundle_registries(st) -> pb::ListBundleRegistriesResponse {
+ep!(list_bundle_registries(st) -> pb::ListBundleRegistriesResponse {
     let registries = bundles_mgr(&st)?.registries().await.map_err(bundle_err)?;
     pb::ListBundleRegistriesResponse {
         registries: registries.into_iter().map(registry_info).collect(),
     }
 });
 
-ep!(path_json add_bundle_registry(st, name, req: pb::AddBundleRegistryRequest) -> pb::BundleRegistryInfo {
+ep!(add_bundle_registry(st, path name, json req: pb::AddBundleRegistryRequest) -> pb::BundleRegistryInfo {
     if !req.name.is_empty() && req.name != name {
         return Err(V2Error::invalid_argument(format!(
             "body name `{}` does not match path name `{name}`",
@@ -361,14 +361,14 @@ ep!(path_json add_bundle_registry(st, name, req: pb::AddBundleRegistryRequest) -
     registry_info(bundles_mgr(&st)?.add_registry(name, req.url).await.map_err(bundle_err)?)
 });
 
-ep!(path remove_bundle_registry(st, name) -> pb::RemoveBundleRegistryResponse {
+ep!(remove_bundle_registry(st, path name) -> pb::RemoveBundleRegistryResponse {
     let left = bundles_mgr(&st)?.remove_registry(name).await.map_err(bundle_err)?;
     pb::RemoveBundleRegistryResponse {
         registries: left.into_iter().map(registry_info).collect(),
     }
 });
 
-ep!(get_q search_registry_bundles(st, req: pb::SearchRegistryBundlesRequest) -> pb::SearchRegistryBundlesResponse {
+ep!(search_registry_bundles(st, query req: pb::SearchRegistryBundlesRequest) -> pb::SearchRegistryBundlesResponse {
     let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
     let found = bundles_mgr(&st)?
         .search_registries(&req.query, registry)
@@ -675,10 +675,10 @@ fn p_update(st: &ServerState, pid: &str, ch: ProviderChange) -> pb::ProviderUpda
     }
 }
 
-ep!(path_q get_provider(st, pid, "provider_id" => req: pb::GetProviderRequest) -> pb::ProviderInfo {
+ep!(get_provider(st, path pid as "provider_id", query req: pb::GetProviderRequest) -> pb::ProviderInfo {
     provider_info(&st, &req.provider_id).ok_or_else(|| V2Error::not_found(format!("provider not found: {}", req.provider_id)))?
 });
-ep!(path_json upsert_provider(st, pid, req: pb::UpsertProviderRequest) -> pb::ProviderUpdate {
+ep!(upsert_provider(st, path pid, json req: pb::UpsertProviderRequest) -> pb::ProviderUpdate {
     check_pid(&pid)?;
     if pid == "hya" { return Err(V2Error::invalid_argument("provider id `hya` is reserved for the offline provider")); }
     let key = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
@@ -735,7 +735,7 @@ pub(super) async fn set_provider_model(
         p_ctrl(&st)?.set_model(&pid, &mid, &ov).await?,
     )))
 }
-ep!(path_q remove_provider_model(st, pid, "provider_id" => req: pb::RemoveProviderModelRequest) -> pb::ProviderUpdate {
+ep!(remove_provider_model(st, path pid as "provider_id", query req: pb::RemoveProviderModelRequest) -> pb::ProviderUpdate {
     check_pid(&req.provider_id)?;
     let mid = check_mid(&req.model_id)?;
     p_update(&st, &pid, p_ctrl(&st)?.remove_model(&pid, &mid).await?)
@@ -982,7 +982,7 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
     Ok(rules)
 }
 
-ep!(get_q list_agents(st, req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
+ep!(list_agents(st, query req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
     let place = match scope_session(&st, &req.session).await? {
         Some(sid) => CatalogPlace::for_session(&st, sid).await?,
         None => catalog_scope(&st, &req.directory).await?,
@@ -990,7 +990,7 @@ ep!(get_q list_agents(st, req: pb::ListAgentsRequest) -> pb::ListAgentsResponse 
     let (agents, page) = paginate(agent_rows(&st, &place).await?, &req.page)?;
     pb::ListAgentsResponse { agents, page: Some(page) }
 });
-ep!(get_q list_bundles(st, req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
+ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
     if let Some(sid) = scope_session(&st, &req.session).await? {
         let binding = st.engine.acquire_session_catalog(sid).await?;
         let catalog = binding.bundle_catalog();
@@ -1021,19 +1021,19 @@ ep!(get_q list_bundles(st, req: pb::ListBundlesRequest) -> pb::ListBundlesRespon
     }
     pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }
 });
-ep!(get_q list_models(st, req: pb::ListModelsRequest) -> pb::ListModelsResponse {
+ep!(list_models(st, query req: pb::ListModelsRequest) -> pb::ListModelsResponse {
     reload_catalog(&st).await;
     let mut rows = model_rows(&st.engine.provider_catalog_snapshot());
     if !req.provider_id.is_empty() { rows.retain(|m| m.provider_id == req.provider_id); }
     let (models, page) = paginate(rows, &req.page)?;
     pb::ListModelsResponse { models, page: Some(page) }
 });
-ep!(get_q list_providers(st, req: pb::ListProvidersRequest) -> pb::ListProvidersResponse {
+ep!(list_providers(st, query req: pb::ListProvidersRequest) -> pb::ListProvidersResponse {
     reload_catalog(&st).await;
     let (providers, page) = paginate(provider_rows(&st, &st.engine.provider_catalog_snapshot()), &req.page)?;
     pb::ListProvidersResponse { providers, page: Some(page), protocols: provider_protocols(&st) }
 });
-ep!(get_q list_commands(st, req: pb::ListCommandsRequest) -> pb::ListCommandsResponse {
+ep!(list_commands(st, query req: pb::ListCommandsRequest) -> pb::ListCommandsResponse {
     let s = scope_session(&st, &req.session).await?;
     let place = match s {
         Some(s) => CatalogPlace::for_session(&st, s).await?,
@@ -1043,7 +1043,7 @@ ep!(get_q list_commands(st, req: pb::ListCommandsRequest) -> pb::ListCommandsRes
     let (commands, page) = paginate(cmds, &req.page)?;
     pb::ListCommandsResponse { commands, page: Some(page), diagnostics }
 });
-ep!(get_q list_skills(st, req: pb::ListSkillsRequest) -> pb::ListSkillsResponse {
+ep!(list_skills(st, query req: pb::ListSkillsRequest) -> pb::ListSkillsResponse {
     let (s, d) = match scope_session(&st, &req.session).await? {
         Some(sid) => session_skill_listing(&st, sid, &CatalogPlace::for_session(&st, sid).await?).await,
         None => sup_skills(&st, &catalog_scope(&st, &req.directory).await?.with_trust(&st).await?),
@@ -1052,7 +1052,7 @@ ep!(get_q list_skills(st, req: pb::ListSkillsRequest) -> pb::ListSkillsResponse 
     let (skills, page) = paginate(skills, &req.page)?;
     pb::ListSkillsResponse { skills, page: Some(page), diagnostics }
 });
-ep!(get_q list_tools(st, req: pb::ListToolsRequest) -> pb::ListToolsResponse {
+ep!(list_tools(st, query req: pb::ListToolsRequest) -> pb::ListToolsResponse {
     let rows = if let Some(sid) = scope_session(&st, &req.session).await? {
         st.engine
             .acquire_session_catalog(sid)
@@ -1072,15 +1072,15 @@ ep!(get_q list_tools(st, req: pb::ListToolsRequest) -> pb::ListToolsResponse {
     let (tools, page) = paginate(rows, &req.page)?;
     pb::ListToolsResponse { tools, page: Some(page) }
 });
-ep!(get_q list_permission_modes(st, req: pb::ListPermissionModesRequest) -> pb::ListPermissionModesResponse {
+ep!(list_permission_modes(st, query req: pb::ListPermissionModesRequest) -> pb::ListPermissionModesResponse {
     let modes = permission_mode_rows(&st, &catalog_scope(&st, &req.directory).await?, scope_session(&st, &req.session).await?).await?;
     pb::ListPermissionModesResponse { modes }
 });
-ep!(get_q list_saved_rules(st, req: pb::ListSavedRulesRequest) -> pb::ListSavedRulesResponse {
+ep!(list_saved_rules(st, query req: pb::ListSavedRulesRequest) -> pb::ListSavedRulesResponse {
     let (rules, page) = paginate(saved_rule_rows(&st).await?, &req.page)?;
     pb::ListSavedRulesResponse { rules, page: Some(page) }
 });
-ep!(get_q list_agent_models(st, req: pb::ListAgentModelsRequest) -> pb::ListAgentModelsResponse {
+ep!(list_agent_models(st, query req: pb::ListAgentModelsRequest) -> pb::ListAgentModelsResponse {
     let (ctrl, b) = (am_ctrl(&st)?, model_binding(&st, &req.directory, &req.session).await?);
     let mut agents = Vec::new();
     for r in ctrl.states(&b, &st.agent.model) { agents.push(with_agent_effort(&st, &b, r).await?); }
@@ -1128,14 +1128,14 @@ pub(super) async fn list_runtime_schemas(State(st): State<ServerState>) -> Json<
         .collect();
     Json(json!({"generation": eff.generation.get(), "schemas": schemas}))
 }
-ep!(path delete_saved_rule(st, rule) -> pb::DeleteSavedRuleResponse {
+ep!(delete_saved_rule(st, path rule) -> pb::DeleteSavedRuleResponse {
     if let Some(c) = &st.permissions_control && c.delete_rule(&rule).await.map_err(V2Error::internal)? {
         st.notify_catalog_updated();
     }
     st.permission_requests.remove_saved(&rule, st.engine.permission_plane()).await?;
     pb::DeleteSavedRuleResponse {}
 });
-ep!(get list_provider_auth(st) -> pb::ListProviderAuthResponse {
+ep!(list_provider_auth(st) -> pb::ListProviderAuthResponse {
     pb::ListProviderAuthResponse { provider_ids: p_ctrl(&st)?.list_saved_keys()? }
 });
 pub(super) async fn set_provider_auth(
@@ -1165,13 +1165,13 @@ pub(super) async fn set_provider_auth(
         discovery: ch.discovery,
     }))
 }
-ep!(path remove_provider(st, pid) -> pb::RemoveProviderResponse {
+ep!(remove_provider(st, path pid) -> pb::RemoveProviderResponse {
     check_pid(&pid)?;
     let (removed, references) = p_ctrl(&st)?.remove_provider(&pid).await?;
     st.notify_catalog_updated();
     pb::RemoveProviderResponse { removed, references }
 });
-ep!(path remove_provider_auth(st, pid) -> pb::RemoveProviderAuthResponse {
+ep!(remove_provider_auth(st, path pid) -> pb::RemoveProviderAuthResponse {
     check_pid(&pid)?;
     let ch = p_ctrl(&st)?.remove_key(&pid).await?;
     st.notify_catalog_updated();
@@ -1281,7 +1281,7 @@ fn effort_pb(r: ModelEffortPreference) -> pb::ModelEffortPreference {
         updated_at: r.updated_at,
     }
 }
-ep!(get list_model_effort_preferences(st) -> pb::ListModelEffortPreferencesResponse {
+ep!(list_model_effort_preferences(st) -> pb::ListModelEffortPreferencesResponse {
     let preferences = am_ctrl(&st)?.list_model_effort_preferences().await?.into_iter().map(effort_pb).collect();
     pb::ListModelEffortPreferencesResponse { preferences }
 });

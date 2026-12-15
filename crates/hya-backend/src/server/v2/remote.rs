@@ -25,7 +25,7 @@ fn empty() -> V2Res<pb::RemoteEmpty> {
     Ok(Json(pb::RemoteEmpty {}))
 }
 
-pub(crate) async fn guard(State(st): State<ServerState>, req: Request, next: Next) -> Response {
+pub(crate) async fn guard(st: &ServerState, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let management = path.starts_with("/v2/remote/");
     if let Some(p) = req.extensions().get::<Principal>().cloned() {
@@ -33,14 +33,14 @@ pub(crate) async fn guard(State(st): State<ServerState>, req: Request, next: Nex
             return denied().into_response();
         }
         if !p.owner() && !management {
-            return visitor::dispatch(&st, p, req, next)
+            return visitor::dispatch(st, p, req, next)
                 .await
                 .unwrap_or_else(IntoResponse::into_response);
         }
     }
     if management
         && let Err(e) = authorize(
-            &st,
+            st,
             req.extensions(),
             req.headers(),
             req.uri().path(),

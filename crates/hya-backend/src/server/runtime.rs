@@ -14,10 +14,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request};
+use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Uri, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse as _, Response};
+use axum::response::Response;
 use hya_api::error::Code;
 use hya_api::v2::TurnInfo;
 use hya_native_v3_wire::domain::{
@@ -690,12 +689,6 @@ pub(crate) fn admit(
     check_host(policy, h, uri, ext, false)
         .map(|_| ())
         .map_err(|m| V2Error::new(Code::PermissionDenied, m))
-}
-pub(crate) async fn host_guard(policy: Arc<HostPolicy>, req: Request, next: Next) -> Response {
-    if let Err(err) = admit(&policy, req.headers(), req.uri(), req.extensions()) {
-        return err.into_response();
-    }
-    next.run(req).await
 }
 pub(crate) fn percent_encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
     text.bytes()

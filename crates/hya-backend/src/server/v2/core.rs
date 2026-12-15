@@ -44,7 +44,7 @@ use super::{
 
 // --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
 
-ep!(get health(st) -> pb::GetHealthResponse {
+ep!(health(st) -> pb::GetHealthResponse {
     if st.streams.is_closing() { return Err(V2Error::unavailable("the server is shutting down")); }
     pb::GetHealthResponse {
         ok: true,
@@ -927,7 +927,7 @@ pub(super) async fn reload_session(
         target_url: String::new(),
     }))
 }
-ep!(get_q get_config(st, _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
+ep!(get_config(st, query _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
     pb::GetConfigResponse { values: Some(convert::to_struct(st.config.read().await.clone())) }
 });
 fn merge_obj(base: Value, patch: Value) -> Value {
@@ -945,7 +945,7 @@ fn merge_obj(base: Value, patch: Value) -> Value {
         (_, p) => p,
     }
 }
-ep!(json update_config(st, req: pb::UpdateConfigRequest) -> pb::GetConfigResponse {
+ep!(update_config(st, json req: pb::UpdateConfigRequest) -> pb::GetConfigResponse {
     let patch = req.patch.as_ref().map(convert::from_struct).unwrap_or_else(|| Value::Object(Default::default()));
     if !patch.is_object() { return Err(V2Error::invalid_argument("config patch must be an object")); }
     let mut g = st.config.write().await;
@@ -990,7 +990,7 @@ async fn build_bootstrap(
         context_files: context_files(st, place.workdir()),
     }
 }
-ep!(get_q bootstrap(st, req: pb::GetBootstrapRequest) -> pb::Bootstrap {
+ep!(bootstrap(st, query req: pb::GetBootstrapRequest) -> pb::Bootstrap {
     let place = catalog_scope(&st, &req.directory).await?.with_trust(&st).await?;
     let (agents, cmds, rules) = tokio::try_join!(
         catalog::agent_rows(&st, &place),
@@ -1522,33 +1522,33 @@ async fn ensure_project_for_path(st: &ServerState, path: &str) -> Result<(Projec
     Ok((p, created))
 }
 
-ep!(get_q list_projects(st, req: pb::ListProjectsRequest) -> pb::ListProjectsResponse {
+ep!(list_projects(st, query req: pb::ListProjectsRequest) -> pb::ListProjectsResponse {
     let (projects, page) = paginate(all_project_infos(&st).await?, &req.page)?;
     pb::ListProjectsResponse { projects, page: Some(page) }
 });
-ep!(get_q current_project(st, req: pb::GetCurrentProjectRequest) -> pb::ProjectInfo {
+ep!(current_project(st, query req: pb::GetCurrentProjectRequest) -> pb::ProjectInfo {
     let dir = scope_directory(&req.directory)?;
     let p = resolve_proj(st.store(), &dir).await?.ok_or_else(|| V2Error::not_found(format!("no project contains {}", dir.display())))?;
     project_info(&st, &p, None).await?
 });
-ep!(get_q resolve_project(st, req: pb::ResolveProjectRequest) -> pb::ResolveProjectResponse {
+ep!(resolve_project(st, query req: pb::ResolveProjectRequest) -> pb::ResolveProjectResponse {
     let path = canonical_workdir(req.path.trim())?;
     let project = match resolve_proj(st.store(), Path::new(&path)).await? { Some(p) => Some(project_info(&st, &p, None).await?), None => None };
     pb::ResolveProjectResponse { project }
 });
-ep!(json ensure_project(st, req: pb::EnsureProjectForPathRequest) -> pb::EnsureProjectForPathResponse {
+ep!(ensure_project(st, json req: pb::EnsureProjectForPathRequest) -> pb::EnsureProjectForPathResponse {
     let (p, created) = ensure_project_for_path(&st, &req.path).await?;
     pb::EnsureProjectForPathResponse { project: Some(project_info(&st, &p, None).await?), created }
 });
-ep!(json create_project(st, req: pb::CreateProjectRequest) -> pb::ProjectInfo {
+ep!(create_project(st, json req: pb::CreateProjectRequest) -> pb::ProjectInfo {
     let p = st.store().create_project(&req.name, &req.roots).await?;
     st.notify_projects_updated();
     project_info(&st, &p, Some(0)).await?
 });
-ep!(path get_project(st, id) -> pb::ProjectInfo {
+ep!(get_project(st, path id) -> pb::ProjectInfo {
     project_info(&st, &load_project(&st, parse_project(&id)?).await?, None).await?
 });
-ep!(path_json update_project(st, id, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
+ep!(update_project(st, path id, json req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let id = parse_project(&id)?;
     let roots = (!req.roots.is_empty()).then_some(req.roots.as_slice());
     let prev = match roots { Some(_) => Some(load_project(&st, id).await?.roots), None => None };
@@ -1558,7 +1558,7 @@ ep!(path_json update_project(st, id, req: pb::UpdateProjectRequest) -> pb::Proje
     if prev.is_some_and(|old| old != p.roots) { st.engine.invalidate_catalog_scope(id); }
     project_info(&st, &p, None).await?
 });
-ep!(path delete_project(st, id) -> pb::DeleteProjectResponse {
+ep!(delete_project(st, path id) -> pb::DeleteProjectResponse {
     let id = parse_project(&id)?;
     if !st.store().delete_project(id).await? { return Err(V2Error::not_found(format!("project not found: {id}"))); }
     st.bump_metadata_epoch();
@@ -1566,10 +1566,10 @@ ep!(path delete_project(st, id) -> pb::DeleteProjectResponse {
     st.engine.invalidate_catalog_scope(id);
     pb::DeleteProjectResponse {}
 });
-ep!(path list_project_directories(st, id) -> pb::ListProjectDirectoriesResponse {
+ep!(list_project_directories(st, path id) -> pb::ListProjectDirectoriesResponse {
     pb::ListProjectDirectoriesResponse { directories: load_project(&st, parse_project(&id)?).await?.roots }
 });
-ep!(path init_project_git(st, id) -> pb::InitProjectGitResponse {
+ep!(init_project_git(st, path id) -> pb::InitProjectGitResponse {
     let p = load_project(&st, parse_project(&id)?).await?;
     let w = p.roots.first().map(PathBuf::from).ok_or_else(|| V2Error::internal("project has no roots"))?;
     let initialized = tokio::task::spawn_blocking(move || -> Result<bool, V2Error> {
@@ -1843,10 +1843,10 @@ fn project_trust_view(
         detected_artifacts: v.detected_artifacts,
     }))
 }
-ep!(get_q get_project_trust(st, req: pb::GetProjectTrustRequest) -> pb::GetProjectTrustResponse {
+ep!(get_project_trust(st, query req: pb::GetProjectTrustRequest) -> pb::GetProjectTrustResponse {
     project_trust_view(&st, &req.path)?.ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?
 });
-ep!(json set_project_trust(st, req: pb::SetProjectTrustRequest) -> pb::SetProjectTrustResponse {
+ep!(set_project_trust(st, json req: pb::SetProjectTrustRequest) -> pb::SetProjectTrustResponse {
     let p = normalize_project_path(&req.path)?;
     let trust = ProjectTrust::parse(&req.trust).ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
     let ctrl = st.permissions_control.as_deref().ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?;
@@ -2890,7 +2890,7 @@ pub(super) async fn update_session(
         st.store().with_interactive_reads(op).await
     }
 }
-ep!(path delete_session(st, id) -> pb::DeleteSessionResponse {
+ep!(delete_session(st, path id) -> pb::DeleteSessionResponse {
     if !st.delete_session(parse_session(&id)?).await? { return Err(V2Error::session_not_found(&id)); }
     pb::DeleteSessionResponse {}
 });
@@ -3021,7 +3021,7 @@ fn map_session_err(id: &str, err: CoreError) -> V2Error {
         other => V2Error::from(other),
     }
 }
-ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
+ep!(compact_session(st, path id, json _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
     let s = parse_session(&id)?;
     let marker = st.engine.summarize_session(s).await.map_err(|e| map_session_err(&id, e))?;
     let strategy = st
@@ -3037,7 +3037,7 @@ ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::Comp
         .ok_or_else(|| V2Error::invalid_argument("compaction record missing"))?;
     pb::CompactSessionResponse { compacted_until_seq: st.proj(s).await?.last_seq, strategy: strategy.as_str().into() }
 });
-ep!(path_json refresh_session_context(st, id, _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
+ep!(refresh_session_context(st, path id, json _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
     let s = parse_session(&id)?;
     st.require_session(s).await?;
     if st.is_busy(s) { return Err(V2Error::session_busy()); }

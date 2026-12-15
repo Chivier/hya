@@ -276,7 +276,7 @@ impl From<QuestionRequestView> for pb::Interaction {
     }
 }
 
-ep!(path_q list_interaction_members(st, id, "request" => req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
+ep!(list_interaction_members(st, path id as "request", query req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
     match st.permission_requests.list_members(&id, &req.page).await {
         Err(e) if e.code == Code::NotFound => {
             let Some((client, _)) = drain::interaction_owner(&st, &id).await? else {
@@ -298,7 +298,7 @@ pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> 
         scope: enum_i32!(g.scope; A::Call => P::Call, A::Step => P::Step, A::Turn => P::Turn, A::Session => P::Session),
     }
 }
-ep!(get_q list_session_grants(st, req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
+ep!(list_session_grants(st, query req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
     let s = parse_session(&req.session)?;
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
         return drain::client(&peer.drain_url)?
@@ -307,7 +307,7 @@ ep!(get_q list_session_grants(st, req: pb::ListSessionGrantsRequest) -> pb::List
     let (grants, page) = paginate(st.engine.list_session_grants(s).await?, &req.page)?;
     pb::ListSessionGrantsResponse { grants: grants.into_iter().map(|(id, g)| session_grant(s, id, g)).collect(), page: Some(page) }
 });
-ep!(path_q revoke_session_grant(st, id, "grant" => req: pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse {
+ep!(revoke_session_grant(st, path id as "grant", query req: pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse {
     let s = parse_session(&req.session)?;
     // Revocation must update the ledger that authorizes the next tool call.
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
@@ -656,7 +656,7 @@ pub(super) async fn delete_message_part(
     st.engine.delete_part(s, m, p).await?;
     Ok(Json(pb::DeleteMessagePartResponse {}))
 }
-ep!(path get_session_todo(st, id) -> pb::TodoList {
+ep!(get_session_todo(st, path id) -> pb::TodoList {
     let p = st.require_proj_core(parse_session(&id)?).await?;
     todo_list(p.session.todos.as_deref().unwrap_or_default())
 });
@@ -711,11 +711,11 @@ async fn mcp_one(st: &ServerState, name: &str) -> pb::McpServerStatus {
         t.get(name),
     )
 }
-ep!(get mcp_status(st) -> pb::GetMcpStatusResponse {
+ep!(mcp_status(st) -> pb::GetMcpStatusResponse {
     let (s, t) = (st.mcp_control.status().await, st.mcp_control.tools().await);
     pb::GetMcpStatusResponse { servers: s.iter().map(|(n, st)| mcp_server_pb(n, st, t.get(n))).collect() }
 });
-ep!(json mcp_add(st, req: pb::AddMcpServerRequest) -> pb::McpServerStatus {
+ep!(mcp_add(st, json req: pb::AddMcpServerRequest) -> pb::McpServerStatus {
     let cfg = match req.transport {
         Some(pb::add_mcp_server_request::Transport::Command(c)) => McpServerConfig {
             command: std::iter::once(c.command).chain(c.args).collect(),
@@ -1465,7 +1465,7 @@ async fn start_pty(
 fn pty_nf(id: &str) -> V2Error {
     V2Error::not_found(format!("pty session not found: {id}"))
 }
-ep!(path get_pty(st, id) -> pb::PtySession {
+ep!(get_pty(st, path id) -> pb::PtySession {
     st.pty.0.read().await.sessions.get(&id).map(PtySession::pb).ok_or_else(|| pty_nf(&id))?
 });
 pub(super) async fn update_pty(
@@ -1475,7 +1475,7 @@ pub(super) async fn update_pty(
 ) -> V2Res<pb::PtySession> {
     get_pty(st, id).await
 }
-ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
+ep!(delete_pty(st, path id) -> pb::DeletePtyResponse {
     let mut rt = st.pty.0.write().await;
     rt.tickets.retain(|_, (p, _)| p != &id);
     rt.exited.retain(|e| e != &id);
@@ -1484,7 +1484,7 @@ ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
     let _ = s.delete.send(());
     pb::DeletePtyResponse {}
 });
-ep!(path pty_connect_token(st, id) -> pb::CreateConnectTokenResponse {
+ep!(pty_connect_token(st, path id) -> pb::CreateConnectTokenResponse {
     let mut rt = st.pty.0.write().await;
     if !rt.sessions.get(&id).is_some_and(|s| s.running) { return Err(pty_nf(&id)); }
     let now = Instant::now();
@@ -1638,23 +1638,13 @@ fn relay_status_pb(s: RelayStatus) -> pb::RelayStatus {
     }
 }
 macro_rules! relay_ep {
-    ($fn:ident($st:ident) -> pb::$Resp:ident $body:block) => {
+    ($fn:ident($st:ident $(, $req:ident: $Req:ty)?) -> $Resp:ty $body:block) => {
         pub(super) async fn $fn(
             State($st): State<ServerState>,
             ext: Extensions,
             h: HeaderMap,
-        ) -> V2Res<pb::$Resp> {
-            require_local_owner(&ext, &h)?;
-            Ok(Json($body))
-        }
-    };
-    ($fn:ident($st:ident, $req:ident: pb::$Req:ident) -> pb::$Resp:ident $body:block) => {
-        pub(super) async fn $fn(
-            State($st): State<ServerState>,
-            ext: Extensions,
-            h: HeaderMap,
-            Json($req): Json<pb::$Req>,
-        ) -> V2Res<pb::$Resp> {
+            $(Json($req): Json<$Req>,)?
+        ) -> V2Res<$Resp> {
             require_local_owner(&ext, &h)?;
             Ok(Json($body))
         }

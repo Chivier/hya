@@ -20,7 +20,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, OptionalFromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{MethodRouter, delete, get, patch, post, put};
 pub(crate) use hya_api::cursor::paginate;
 use hya_api::error::Code;
 use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
@@ -28,8 +28,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::server::ServerState;
 use crate::server::support::CatalogPlace;
+use crate::server::{HttpState, ServerState};
 
 pub use grpc::V2Grpc;
 
@@ -40,13 +40,30 @@ pub(crate) const REMOVED_DIRECTORY_HEADER: &str = "x-hya-directory";
 pub(crate) const REMOVED_DIRECTORY_HEADER_MESSAGE: &str =
     "the x-hya-directory header is no longer supported; set the request's directory field";
 
-// Preserve registration order while letting rustc reuse type checking and
-// code generation for unchanged groups of Axum handlers.
+// Erase the function type before Axum builds its service stack. Each endpoint
+// still uses its original extractors, rejection handling and boxed response.
+type Reply = futures::future::BoxFuture<'static, Response>;
+
+#[derive(Clone, Copy)]
+struct Endpoint(fn(Request, HttpState) -> Reply);
+
+impl axum::handler::Handler<(), HttpState> for Endpoint {
+    type Future = Reply;
+    fn call(self, req: Request, state: HttpState) -> Reply {
+        (self.0)(req, state)
+    }
+}
+
 macro_rules! routes {
-    ($($group:ident { $($p:literal => $h:expr;)+ })+) => {{
+    (@arg layer, $layer:expr) => { $layer };
+    (@arg merge, $router:expr) => { $router };
+    (@arg $verb:ident, $handler:expr) => {
+        Endpoint(|req, state| axum::handler::Handler::call($handler, req, state))
+    };
+    ($($group:ident { $($p:expr => $m:ident($h:path)$(.$v:ident($a:expr))*;)+ })+) => {{
         $(
-            fn $group(mut r: Router<ServerState>) -> Router<ServerState> {
-                $(r = r.route($p, $h);)+
+            fn $group(mut r: Router<HttpState>) -> Router<HttpState> {
+                $(r = r.route($p, $m(routes!(@arg $m, $h))$(.$v(routes!(@arg $v, $a)))*);)+
                 r
             }
         )+
@@ -69,67 +86,30 @@ macro_rules! err_from {
         }
     };
 }
+// The route table determines the method. Endpoint arguments declare their
+// extractors in order. For queries a path can supply a named request field.
 macro_rules! ep {
-    (get $fn:ident($st:ident) -> $R:ty $body:block) => {
+    ($fn:ident($st:ident $(, path $id:ident)? $(, json $req:ident: $Req:ty)?) -> $R:ty $body:block) => {
         pub(super) async fn $fn(
             axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
+            $(axum::extract::Path($id): axum::extract::Path<String>,)?
+            $(crate::server::v2::Json($req): crate::server::v2::Json<$Req>,)?
         ) -> crate::server::v2::V2Res<$R> {
             Ok(crate::server::v2::Json($body))
         }
     };
-    (get_q $fn:ident($st:ident, $req:ident: $Req:ty) -> $R:ty $body:block) => {
+    ($fn:ident($st:ident $(, path $id:ident as $key:literal)?, query $req:ident: $Req:ty) -> $R:ty $body:block) => {
         pub(super) async fn $fn(
             axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
+            $(axum::extract::Path($id): axum::extract::Path<String>,)?
             axum::extract::Query(q): axum::extract::Query<crate::server::v2::QMap>,
         ) -> crate::server::v2::V2Res<$R> {
-            let $req: $Req = crate::server::v2::query_request(&[], &q)?;
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (path $fn:ident($st:ident, $id:ident) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            axum::extract::Path($id): axum::extract::Path<String>,
-        ) -> crate::server::v2::V2Res<$R> {
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (path_q $fn:ident($st:ident, $id:ident, $k:literal => $req:ident: $Req:ty) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            axum::extract::Path($id): axum::extract::Path<String>,
-            axum::extract::Query(q): axum::extract::Query<crate::server::v2::QMap>,
-        ) -> crate::server::v2::V2Res<$R> {
-            let $req: $Req = crate::server::v2::query_request(&[($k, &$id)], &q)?;
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (json $fn:ident($st:ident, $req:ident: $Req:ty) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            crate::server::v2::Json($req): crate::server::v2::Json<$Req>,
-        ) -> crate::server::v2::V2Res<$R> {
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (path_json $fn:ident($st:ident, $id:ident, $req:ident: $Req:ty) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            axum::extract::Path($id): axum::extract::Path<String>,
-            crate::server::v2::Json($req): crate::server::v2::Json<$Req>,
-        ) -> crate::server::v2::V2Res<$R> {
+            let $req: $Req = crate::server::v2::query_request(&[$(($key, &$id))?], &q)?;
             Ok(crate::server::v2::Json($body))
         }
     };
 }
 pub(crate) use {enum_i32, ep};
-
-pub(crate) async fn directory_header_guard(req: Request, next: axum::middleware::Next) -> Response {
-    if let Err(err) = removed_directory_header(req.headers()) {
-        return err.into_response();
-    }
-    next.run(req).await
-}
 
 pub(crate) fn removed_directory_header(headers: &HeaderMap) -> Result<(), V2Error> {
     if headers.contains_key(REMOVED_DIRECTORY_HEADER) {
@@ -138,20 +118,14 @@ pub(crate) fn removed_directory_header(headers: &HeaderMap) -> Result<(), V2Erro
     Ok(())
 }
 
-pub(crate) fn router() -> Router<ServerState> {
-    fn any_b<H: axum::handler::Handler<T, ServerState> + Clone, T: 'static>(
-        h: H,
-    ) -> axum::routing::MethodRouter<ServerState> {
-        get(h.clone())
-            .post(h.clone())
-            .put(h.clone())
-            .patch(h.clone())
-            .delete(h)
+pub(super) fn router() -> Router<HttpState> {
+    fn any_b(h: Endpoint) -> MethodRouter<HttpState> {
+        get(h).post(h).put(h).patch(h).delete(h)
     }
     use {catalog as cat, convert as ev, extra as ex};
     // Axum selects a static path before dispatching the method. Both names
     // remain valid provider IDs for PUT and DELETE.
-    fn auth_methods(id: &'static str) -> axum::routing::MethodRouter<ServerState> {
+    fn auth_methods(id: &'static str) -> MethodRouter<HttpState> {
         put(move |st, body| cat::set_provider_auth(st, axum::extract::Path(id.to_owned()), body))
             .delete(move |st| cat::remove_provider_auth(st, axum::extract::Path(id.to_owned())))
     }
@@ -274,7 +248,7 @@ pub(crate) fn router() -> Router<ServerState> {
             "/v2/remote/pairings/{id}" => get(remote::pairing).delete(remote::cancel);
             "/v2/remote/pairings/{id}/approve" => post(remote::approve);
             "/v2/remote/devices" => get(remote::devices);
-            "/v2/remote/grants/{id}" => axum::routing::patch(remote::update).delete(remote::revoke);
+            "/v2/remote/grants/{id}" => patch(remote::update).delete(remote::revoke);
             "/v2/remote/devices/{id}" => delete(remote::revoke_device);
             "/v2/remote/revoke-all" => post(remote::revoke_all);
             "/v2/relay/connect" => post(ex::relay_connect);
@@ -283,8 +257,10 @@ pub(crate) fn router() -> Router<ServerState> {
             "/v2/relay/link" => get(ex::relay_link);
             "/v2/relay/rotate" => post(ex::relay_rotate);
         }
+        acp_routes {
+            core::ACP_SESSION_DEFAULTS_PATH => post(core::acp_session_defaults);
+        }
     }
-    .route(core::ACP_SESSION_DEFAULTS_PATH, post(core::acp_session_defaults))
 }
 
 pub(crate) struct Json<T>(pub(crate) T);

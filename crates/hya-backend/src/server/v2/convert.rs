@@ -757,7 +757,7 @@ pub(crate) async fn list_events_resp(
     })
 }
 
-ep!(path_q list_events(st, id, "session" => req: pb::ListEventsRequest) -> pb::ListEventsResponse {
+ep!(list_events(st, path id as "session", query req: pb::ListEventsRequest) -> pb::ListEventsResponse {
     list_events_resp(&st, req).await?
 });
 
