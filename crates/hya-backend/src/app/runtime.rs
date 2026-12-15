@@ -168,6 +168,14 @@ pub struct RuntimeConfig {
     pub settings: config::EngineSettings,
     pub(crate) active_bundles: Option<ActiveBundles>,
 }
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunFlags {
+    pub(crate) model: Option<String>,
+    pub(crate) yolo: bool,
+    pub(crate) runtime: RuntimeFlags,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeFlags {
     pub bare: bool,
@@ -491,6 +499,12 @@ async fn open_store_inner(
         },
         source,
     })
+}
+
+pub(crate) async fn open_ro_store(db: &str) -> anyhow::Result<SessionStore> {
+    SessionStore::connect_read_only(db)
+        .await
+        .with_context(|| format!("open existing database read-only at {db}"))
 }
 
 pub async fn open_store(db: &str) -> anyhow::Result<SessionStore> {

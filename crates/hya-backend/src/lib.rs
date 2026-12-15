@@ -270,8 +270,8 @@ fn uses_single_rt(cli: &Cli) -> bool {
     )
 }
 
-fn run_flags(cli: &Cli) -> Result<headless::RunFlags> {
-    Ok(headless::RunFlags {
+fn run_flags(cli: &Cli) -> Result<app::RunFlags> {
+    Ok(app::RunFlags {
         model: cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?,
         yolo: cli.yolo,
         runtime: app::RuntimeFlags {

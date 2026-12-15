@@ -409,7 +409,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) db: String,
     pub(crate) backend: Option<String>,
     pub(crate) resume: Option<Resume>,
-    pub(crate) flags: crate::headless::RunFlags,
+    pub(crate) flags: crate::app::RunFlags,
     pub(crate) state_dir: PathBuf,
     /// The profile that chose `db`; the TUI uses it for its own state and for `/reconnect`.
     pub(crate) profile: Option<String>,

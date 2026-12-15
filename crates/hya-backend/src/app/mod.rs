@@ -82,9 +82,9 @@ pub use runtime::{
     resolve_runtime,
 };
 pub(crate) use runtime::{
-    RuntimeStoreOpenError, agent_for_runtime, builtin_selection_for, installed_agent_catalog,
-    offline_runtime, open_runtime_store, open_runtime_store_handoff, open_runtime_store_or_memory,
-    resolve_headless_agent_name,
+    RunFlags, RuntimeStoreOpenError, agent_for_runtime, builtin_selection_for,
+    installed_agent_catalog, offline_runtime, open_ro_store, open_runtime_store,
+    open_runtime_store_handoff, open_runtime_store_or_memory, resolve_headless_agent_name,
 };
 
 pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

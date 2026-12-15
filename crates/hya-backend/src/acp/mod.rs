@@ -307,7 +307,7 @@ async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
         .is_ok_and(|m| m.is_dir())
         .then_some(())
         .ok_or_else(bad)?;
-    crate::admin::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
+    crate::app::config::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
     Ok(canon)
 }
 
@@ -2690,11 +2690,7 @@ fn plan(items: &[pb::TodoItem], session_id: &str, operations: bool) -> SessionUp
     }
 }
 
-pub(super) async fn run(
-    db: String,
-    flags: crate::headless::RunFlags,
-    temp: bool,
-) -> anyhow::Result<()> {
+pub(super) async fn run(db: String, flags: crate::app::RunFlags, temp: bool) -> anyhow::Result<()> {
     let _ =
         crate::app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
     let model = flags.model.clone();

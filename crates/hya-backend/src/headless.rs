@@ -12,7 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{BuiltSessionEngine, open_store, prepare_driver, run_headless_lead};
+use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
 use crate::cli_args::Cli;
 use crate::engine::{AgentSpec, CreateSession, render_transcript};
 use crate::plugin::child_io::exit_with_child_cleanup;
@@ -21,13 +21,6 @@ use crate::{bundle_cli, daemon, jobj};
 
 const POLL: Duration = Duration::from_millis(250);
 const SIGQUIT_EXIT_CODE: i32 = 128 + libc::SIGQUIT;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RunFlags {
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) runtime: crate::app::RuntimeFlags,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopSignal {
@@ -317,7 +310,7 @@ pub(crate) fn apply_trust_override(cli: &Cli) -> crate::app::config::ProjectTrus
     t
 }
 pub(crate) fn preflight_project_trust(cli: &Cli) -> Result<()> {
-    crate::admin::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
+    crate::app::config::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
 }
 
 struct JsonStream<W: Write> {
@@ -995,7 +988,7 @@ pub(crate) async fn cmd_database_api(
         let cwd = std::env::current_dir()?;
         let proj = if !db_path.is_empty() && std::path::Path::new(&db_path).try_exists()? {
             crate::engine::catalog_scope::resolve_project(
-                &crate::admin::open_ro_store(&db_path).await?,
+                &crate::app::open_ro_store(&db_path).await?,
                 &cwd,
             )
             .await?

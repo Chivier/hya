@@ -20,7 +20,7 @@ use crate::app::config::{
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
 use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use crate::app::{auth, provider_kinds};
+use crate::app::{auth, open_ro_store, provider_kinds};
 use crate::cli_args::*;
 use crate::daemon::{self, Writer};
 use crate::jobj;
@@ -31,12 +31,6 @@ mod login_menu;
 pub(crate) fn print_json(v: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
-}
-
-pub(crate) async fn open_ro_store(db: &str) -> Result<crate::store::SessionStore> {
-    crate::store::SessionStore::connect_read_only(db)
-        .await
-        .with_context(|| format!("open existing database read-only at {db}"))
 }
 
 pub(crate) fn write_stdout_ok(bytes: &[u8], ctx: &str) -> Result<()> {
@@ -858,30 +852,6 @@ pub(crate) async fn cmd_config(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn preflight_trust(dir: &Path, cli_trust: Option<ProjectTrust>) -> Result<()> {
-    preflight_trust_at(&active_config_path(), dir, cli_trust)
-}
-
-pub(crate) fn preflight_trust_at(
-    config_path: &Path,
-    dir: &Path,
-    cli_trust: Option<ProjectTrust>,
-) -> Result<()> {
-    let v = config::inspect_project_trust(config_path, dir)?;
-    ensure!(
-        v.trust != Some(ProjectTrust::None),
-        "project {} is blocked by permissions.toml; run `hya trust <path> limited|all` to allow opening",
-        v.canonical_path.display()
-    );
-    if v.trust.is_none() && cli_trust != Some(ProjectTrust::All) && !v.detected_artifacts.is_empty()
-    {
-        eprintln!(
-            "hya: project trust is undecided; opening in limited mode (see `hya trust --help`)"
-        );
     }
     Ok(())
 }

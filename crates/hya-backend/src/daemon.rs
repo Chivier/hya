@@ -231,7 +231,7 @@ pub(crate) fn exit_unroutable(cmd: &str, db: &str, s: &Discovery, reason: &str) 
 #[derive(Clone, Debug)]
 pub(crate) struct DaemonSpec {
     pub(crate) db: String,
-    pub(crate) flags: crate::headless::RunFlags,
+    pub(crate) flags: crate::app::RunFlags,
     pub(crate) allow_hosts: Vec<String>,
     pub(crate) exe: PathBuf,
 }
@@ -1017,7 +1017,7 @@ async fn abort_successor_handoff(mut stream: UnixStream, reason: &str) {
 pub(crate) async fn cmd_serve(
     bind: String,
     db: String,
-    flags: crate::headless::RunFlags,
+    flags: crate::app::RunFlags,
     rf: RelayFlags,
     allow_hosts: Vec<String>,
     upgrade_from: Option<PathBuf>,
@@ -2053,7 +2053,7 @@ pub(crate) async fn cmd_serve(
 pub(crate) async fn cmd_server_action(
     action: ServerCommand,
     db: String,
-    flags: crate::headless::RunFlags,
+    flags: crate::app::RunFlags,
 ) -> Result<()> {
     let do_stop = |t: u64, force: bool, quiet: bool, reason: ShutdownReason| {
         let db = db.clone();

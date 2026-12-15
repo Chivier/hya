@@ -15,8 +15,8 @@ use super::{
     ConfigSource as CS, PermissionsStore, active_config_path, load_effective_config,
     permissions_file, read_opt,
 };
+use crate::app::RunFlags;
 use crate::app::agent_model_config::lock_for;
-use crate::headless::RunFlags;
 
 /// Shown in place of a secret value.
 pub(crate) const REDACTED: &str = "<redacted>";
