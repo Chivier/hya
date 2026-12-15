@@ -14,45 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::provider_test_support::{FakeProvider, FakeStep};
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
-use http_body_util::BodyExt;
+use crate::server::support::http::{ok_get, ok_post};
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
-use serde_json::{Value, json};
-use tower::ServiceExt;
-
-async fn send(app: axum::Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
-    let body = if body.is_null() {
-        Body::empty()
-    } else {
-        Body::from(body.to_string())
-    };
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
-    };
-    (status, json)
-}
+use serde_json::json;
 
 fn scratch(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -112,41 +81,28 @@ async fn nothing_reads_the_server_process_working_directory() {
     );
 
     // An unscoped listing is global: the cwd's project commands are absent.
-    let (status, commands) = send(app.clone(), Method::GET, "/v2/commands", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{commands}");
+    let commands = ok_get(&app, "/v2/commands").await;
     assert!(!commands.to_string().contains("cwd-only"), "{commands}");
-    let (status, boot) = send(app.clone(), Method::GET, "/v2/bootstrap", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{boot}");
+    let boot = ok_get(&app, "/v2/bootstrap").await;
     assert!(!boot.to_string().contains("cwd-only"), "{boot}");
 
     // A session-scoped rpc expands commands from the session's workdir.
-    let (status, created) = send(
-        app.clone(),
-        Method::POST,
+    let created = ok_post(
+        &app,
         "/v2/sessions",
         json!({"agent": "build", "model": "fake", "workdir": workdir.to_string_lossy()}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
     let session = created["session"]["id"].as_str().unwrap().to_owned();
-    let (status, turn) = send(
-        app.clone(),
-        Method::POST,
+    let _turn = ok_post(
+        &app,
         &format!("/v2/sessions/{session}/turns"),
         json!({"command": {"command": "greet", "arguments": ""}}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{turn}");
     let mut text = String::new();
     for _ in 0..100 {
-        let (status, messages) = send(
-            app.clone(),
-            Method::GET,
-            &format!("/v2/sessions/{session}/messages"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{messages}");
+        let messages = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
         text = messages.to_string();
         if text.contains("from the") {
             break;

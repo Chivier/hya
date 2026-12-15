@@ -4,6 +4,7 @@
 #[allow(clippy::duplicate_mod)]
 #[path = "../../../../../../tests/fixtures/catalogs.rs"]
 pub(crate) mod fixture_catalogs;
+pub(crate) mod http;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
