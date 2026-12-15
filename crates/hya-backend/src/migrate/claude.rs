@@ -9,12 +9,12 @@ use serde_json::{Map, Value};
 use super::MigrationAdapter;
 use super::inspect::{
     Directory::{Markdown, Skills},
-    Inspection, probe,
+    Inspection, Settings, probe,
 };
 use super::plan::{
-    ActionScope, CredentialNote, CredentialNoteKind, MigratedMcpServer, MigratedProvider,
-    MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    classify_api_key, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
+    ActionScope, CredentialNote, CredentialNoteKind, MigratedProvider, MigrationAction,
+    MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind, classify_api_key,
+    validate_migration_url,
 };
 use crate::provider::{ReasoningEffort, SecretString};
 
@@ -289,21 +289,11 @@ fn inspect_settings_pair(
     for (path, opt_map) in [(base_path, base), (local_path, local)] {
         let Some(map) = opt_map else { continue };
 
-        if let Some(m) = map
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(m) = map.text("model") {
             model = Some((m.to_owned(), path.to_path_buf()));
         }
 
-        if let Some(e) = map
-            .get("effortLevel")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(e) = map.text("effortLevel") {
             effort = Some((e.to_owned(), path.to_path_buf()));
         }
 
@@ -577,65 +567,17 @@ fn parse_mcp_servers(
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let Some(name) = sanitize_mcp_name(raw_name) else {
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("mcpServers.{raw_name}"),
-                "MCP server name cannot be represented as a valid Hya server identifier".into(),
-                Some("Use ASCII letters, digits, `-`, and `_` (without `__`).".into()),
-            );
+        let Some((name, mut config)) = out.mcp_server(
+            source_path,
+            "mcpServers",
+            raw_name,
+            obj,
+            "MCP server name cannot be represented as a valid Hya server identifier",
+        ) else {
             continue;
         };
 
-        let url = match obj
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(u) => match validate_migration_url(u) {
-                Ok(()) => Some(u.to_owned()),
-                Err(e) => {
-                    out.unsupported(
-                        source_path.to_path_buf(),
-                        format!("mcpServers.{raw_name}.url"),
-                        e,
-                        None,
-                    );
-                    continue;
-                }
-            },
-            None => None,
-        };
-
-        let mut command = Vec::new();
-        if let Some(cmd) = obj
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            command.push(cmd.to_owned());
-            if let Some(args) = obj.get("args").and_then(Value::as_array) {
-                for a in args {
-                    if let Some(s) = a.as_str() {
-                        command.push(s.to_owned());
-                    }
-                }
-            }
-        }
-
-        if url.is_none() && command.is_empty() {
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("mcpServers.{raw_name}"),
-                "MCP server entry has neither `command` nor `url`".into(),
-                None,
-            );
-            continue;
-        }
-
-        let transport = if url.is_some() {
+        config.transport = if config.url.is_some() {
             match obj.get("type").and_then(Value::as_str) {
                 Some("sse") => Some("sse".to_owned()),
                 Some("http" | "streamable-http" | "streamable_http") => Some("http".to_owned()),
@@ -644,15 +586,6 @@ fn parse_mcp_servers(
         } else {
             None
         };
-
-        let mut env = BTreeMap::new();
-        if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
-            for (k, v) in env_map {
-                if let Some(s) = v.as_str() {
-                    env.insert(k.clone(), normalize_env_placeholder(s, false));
-                }
-            }
-        }
 
         if let Some(headers) = obj.get("headers").and_then(Value::as_object)
             && !headers.is_empty()
@@ -670,8 +603,8 @@ fn parse_mcp_servers(
             );
         }
 
-        let enabled = obj.get("disabled").and_then(Value::as_bool).map(|d| !d);
-        let timeout_ms = obj
+        config.enabled = obj.get("disabled").and_then(Value::as_bool).map(|d| !d);
+        config.timeout_ms = obj
             .get("timeoutMs")
             .or_else(|| obj.get("timeout_ms"))
             .or_else(|| obj.get("timeout"))
@@ -683,15 +616,7 @@ fn parse_mcp_servers(
             source_path: source_path.to_path_buf(),
             target_path: target_cfg.to_path_buf(),
             name,
-            config: MigratedMcpServer {
-                command,
-                env,
-                url,
-                transport,
-                enabled,
-                timeout_ms,
-                description: None,
-            },
+            config,
         });
     }
 }

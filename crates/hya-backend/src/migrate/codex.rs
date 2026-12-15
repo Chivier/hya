@@ -1,6 +1,5 @@
 //! Codex CLI configuration migration adapter.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -8,13 +7,11 @@ use serde_json::Value as JV;
 use toml::Value as TV;
 
 use super::MigrationAdapter;
-use super::inspect::{Directory::Skills, Inspection, probe};
+use super::inspect::{Directory::Skills, Inspection, Settings, probe};
 use super::plan::{
-    ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedMcpServer,
-    MigratedProvider, MigrationAction, MigrationContext, Scope, SecretClassification,
-    SourceDiscovery, SourceKind, classify_api_key, format_toml_error,
-    is_allowed_literal_header_name, is_env_var_name, is_hya_secret_ref, normalize_env_placeholder,
-    sanitize_mcp_name, validate_migration_url,
+    ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedProvider,
+    MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
+    classify_api_key, format_toml_error, is_env_var_name,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -71,10 +68,7 @@ fn inspect_user(ctx: &MigrationContext, codex_dir: &Path, out: &mut Inspection) 
         inspect_codex_toml(ctx, &cfg_path, ActionScope::User, &ctx.config_file, out);
     }
 
-    let auth_path = codex_dir.join("auth.json");
-    if auth_path.is_file() {
-        inspect_codex_auth(ctx, &auth_path, out);
-    }
+    inspect_codex_auth(ctx, &codex_dir.join("auth.json"), out);
 
     out.context(
         ActionScope::User,
@@ -111,18 +105,8 @@ fn inspect_codex_toml(
     target_cfg: &Path,
     out: &mut Inspection,
 ) {
-    out.found.files.push(path.to_path_buf());
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            out.unsupported(
-                path.to_path_buf(),
-                "config.toml".into(),
-                format!("failed to read file: {e}"),
-                None,
-            );
-            return;
-        }
+    let Some(raw) = out.read_config(path) else {
+        return;
     };
     let table: toml::Table = match toml::from_str(&raw) {
         Ok(t) => t,
@@ -137,18 +121,9 @@ fn inspect_codex_toml(
         }
     };
 
-    let model_provider = table
-        .get("model_provider")
-        .and_then(TV::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let model_provider = table.text("model_provider");
 
-    if let Some(model) = table
-        .get("model")
-        .and_then(TV::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(model) = table.text("model") {
         let resolved = if model.contains('/') {
             model.to_owned()
         } else {
@@ -164,12 +139,7 @@ fn inspect_codex_toml(
         });
     }
 
-    if let Some(effort) = table
-        .get("model_reasoning_effort")
-        .and_then(TV::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(effort) = table.text("model_reasoning_effort") {
         match ReasoningEffort::parse(effort) {
             Some(parsed) => out.found.actions.push(MigrationAction::SetReasoning {
                 scope,
@@ -227,11 +197,7 @@ fn parse_codex_providers(
         }
 
         let preset = config::provider_preset(id);
-        let wire_api = tbl
-            .get("wire_api")
-            .and_then(TV::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let wire_api = tbl.text("wire_api");
 
         let kind = match wire_api {
             Some("responses") => "openai-response".to_owned(),
@@ -253,44 +219,19 @@ fn parse_codex_providers(
                 .unwrap_or_else(|| "openai-response".to_owned()),
         };
 
-        let base_url = match tbl
-            .get("base_url")
-            .and_then(TV::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(u) => match validate_migration_url(u) {
-                Ok(()) => Some(u.to_owned()),
-                Err(e) => {
-                    out.unsupported(
-                        source_path.to_path_buf(),
-                        format!("model_providers.{id}.base_url"),
-                        e,
-                        None,
-                    );
-                    continue;
-                }
-            },
-            None => preset.map(|(_, u, _)| u.to_owned()),
+        let Some(base_url) = out.provider_url(
+            source_path,
+            format_args!("model_providers.{id}"),
+            "base_url",
+            tbl.text("base_url"),
+            preset.map(|(_, url, _)| url),
+            Some("Add `base_url` in `models.toml` or via `hya provider add`."),
+        ) else {
+            continue;
         };
 
-        if base_url.is_none() {
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("model_providers.{id}"),
-                "custom provider is missing `base_url`".into(),
-                Some("Add `base_url` in `models.toml` or via `hya provider add`.".into()),
-            );
-            continue;
-        }
-
         let mut api_key_ref = None;
-        if let Some(env_key) = tbl
-            .get("env_key")
-            .and_then(TV::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(env_key) = tbl.text("env_key") {
             if is_env_var_name(env_key) {
                 let reference = format!("{{env:{env_key}}}");
                 out.found.credential_notes.push(CredentialNote {
@@ -313,12 +254,7 @@ fn parse_codex_providers(
         }
 
         let mut pending_literal_token: Option<SecretString> = None;
-        if let Some(tok) = tbl
-            .get("experimental_bearer_token")
-            .and_then(TV::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(tok) = tbl.text("experimental_bearer_token") {
             match classify_api_key(tok, false) {
                 SecretClassification::Ref(r) => {
                     if api_key_ref.is_none() {
@@ -332,33 +268,15 @@ fn parse_codex_providers(
             }
         }
 
-        let mut headers = BTreeMap::new();
-        if let Some(h) = tbl.get("http_headers").and_then(TV::as_table) {
-            for (k, v) in h {
-                if let Some(s) = v.as_str() {
-                    let normalized = normalize_env_placeholder(s, false);
-                    if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
-                        out.unsupported(
-                            source_path.to_path_buf(),
-                            format!("model_providers.{id}.http_headers.{k}"),
-                            "literal header value omitted to keep potential secrets out of models.toml"
-                                .into(),
-                            Some(
-                                "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
-                                    .into(),
-                            ),
-                        );
-                        continue;
-                    }
-                    headers.insert(k.clone(), normalized);
-                }
-            }
-        }
-        if let Some(h) = tbl.get("env_http_headers").and_then(TV::as_table) {
-            for (k, v) in h {
-                if let Some(env_name) = v.as_str().map(str::trim).filter(|n| is_env_var_name(n)) {
-                    headers.insert(k.clone(), format!("{{env:{env_name}}}"));
-                }
+        let mut headers = out.provider_headers(
+            source_path,
+            format_args!("model_providers.{id}.http_headers"),
+            tbl.pairs("http_headers"),
+        );
+        for (key, raw) in tbl.pairs("env_http_headers") {
+            let env_name = raw.trim();
+            if is_env_var_name(env_name) {
+                headers.insert(key.clone(), format!("{{env:{env_name}}}"));
             }
         }
 
@@ -382,7 +300,7 @@ fn parse_codex_providers(
             provider: MigratedProvider {
                 id: id.clone(),
                 kind,
-                base_url,
+                base_url: Some(base_url),
                 api_key_ref,
                 headers,
                 models: Vec::new(),
@@ -411,79 +329,25 @@ fn parse_codex_mcp(
 ) {
     for (raw_name, val) in servers {
         let Some(tbl) = val.as_table() else { continue };
-        let Some(name) = sanitize_mcp_name(raw_name) else {
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("mcp_servers.{raw_name}"),
-                "MCP server name is not a valid Hya server identifier".into(),
-                Some("Use ASCII letters, digits, `-`, and `_` (without `__`).".into()),
-            );
+        let Some((name, mut config)) = out.mcp_server(
+            source_path,
+            "mcp_servers",
+            raw_name,
+            tbl,
+            "MCP server name is not a valid Hya server identifier",
+        ) else {
             continue;
         };
 
-        let url = match tbl
-            .get("url")
-            .and_then(TV::as_str)
+        for name in tbl
+            .strings("env_vars")
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|n| is_env_var_name(n))
         {
-            Some(u) => match validate_migration_url(u) {
-                Ok(()) => Some(u.to_owned()),
-                Err(e) => {
-                    out.unsupported(
-                        source_path.to_path_buf(),
-                        format!("mcp_servers.{raw_name}.url"),
-                        e,
-                        None,
-                    );
-                    continue;
-                }
-            },
-            None => None,
-        };
-
-        let mut command = Vec::new();
-        if let Some(cmd) = tbl
-            .get("command")
-            .and_then(TV::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            command.push(cmd.to_owned());
-            if let Some(args) = tbl.get("args").and_then(TV::as_array) {
-                for a in args {
-                    if let Some(s) = a.as_str() {
-                        command.push(s.to_owned());
-                    }
-                }
-            }
-        }
-
-        if url.is_none() && command.is_empty() {
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("mcp_servers.{raw_name}"),
-                "MCP server entry has neither `command` nor `url`".into(),
-                None,
-            );
-            continue;
-        }
-
-        let mut env = BTreeMap::new();
-        if let Some(env_tbl) = tbl.get("env").and_then(TV::as_table) {
-            for (k, v) in env_tbl {
-                if let Some(s) = v.as_str() {
-                    env.insert(k.clone(), normalize_env_placeholder(s, false));
-                }
-            }
-        }
-        if let Some(vars) = tbl.get("env_vars").and_then(TV::as_array) {
-            for v in vars {
-                if let Some(k) = v.as_str().map(str::trim).filter(|n| is_env_var_name(n)) {
-                    env.entry(k.to_owned())
-                        .or_insert_with(|| format!("{{env:{k}}}"));
-                }
-            }
+            config
+                .env
+                .entry(name.to_owned())
+                .or_insert_with(|| format!("{{env:{name}}}"));
         }
 
         for hdr_key in ["http_headers", "env_http_headers", "bearer_token_env_var"] {
@@ -506,8 +370,8 @@ fn parse_codex_mcp(
             );
         }
 
-        let enabled = tbl.get("enabled").and_then(TV::as_bool);
-        let timeout_ms = tbl
+        config.enabled = tbl.get("enabled").and_then(TV::as_bool);
+        config.timeout_ms = tbl
             .get("tool_timeout_sec")
             .or_else(|| tbl.get("startup_timeout_sec"))
             .and_then(|v| {
@@ -527,61 +391,17 @@ fn parse_codex_mcp(
             source_path: source_path.to_path_buf(),
             target_path: target_cfg.to_path_buf(),
             name,
-            config: MigratedMcpServer {
-                command,
-                env,
-                url,
-                transport: None,
-                enabled,
-                timeout_ms,
-                description: None,
-            },
+            config,
         });
     }
 }
 
 fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Inspection) {
-    out.found.files.push(auth_path.to_path_buf());
-    let raw = match std::fs::read_to_string(auth_path) {
-        Ok(s) => s,
-        Err(e) => {
-            out.unsupported(
-                auth_path.to_path_buf(),
-                "auth.json".into(),
-                format!("failed to read file: {e}"),
-                None,
-            );
-            return;
-        }
-    };
-    let obj = match serde_json::from_str::<JV>(&raw) {
-        Ok(JV::Object(m)) => m,
-        Ok(_) => {
-            out.unsupported(
-                auth_path.to_path_buf(),
-                "auth.json".into(),
-                "expected a JSON object".into(),
-                None,
-            );
-            return;
-        }
-        Err(e) => {
-            out.unsupported(
-                auth_path.to_path_buf(),
-                "auth.json".into(),
-                format!("invalid JSON: {e}"),
-                None,
-            );
-            return;
-        }
+    let Some(obj) = out.json_config(auth_path, Some("auth.json")) else {
+        return;
     };
 
-    if let Some(key) = obj
-        .get("OPENAI_API_KEY")
-        .and_then(JV::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(key) = obj.text("OPENAI_API_KEY") {
         out.found.actions.push(MigrationAction::SaveCredential {
             source: SourceKind::Codex,
             source_path: auth_path.to_path_buf(),
@@ -593,17 +413,14 @@ fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Inspec
         });
     }
 
-    let has_oauth = obj.get("tokens").and_then(JV::as_object).is_some_and(|t| {
-        t.get("access_token")
+    let has_oauth = obj
+        .get("tokens")
+        .and_then(JV::as_object)
+        .is_some_and(|t| t.text("access_token").is_some() || t.text("refresh_token").is_some())
+        || obj
+            .get("auth_mode")
             .and_then(JV::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-            || t.get("refresh_token")
-                .and_then(JV::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-    }) || obj
-        .get("auth_mode")
-        .and_then(JV::as_str)
-        .is_some_and(|m| m.eq_ignore_ascii_case("chatgpt"));
+            .is_some_and(|m| m.eq_ignore_ascii_case("chatgpt"));
 
     if has_oauth {
         out.found.credential_notes.push(CredentialNote {

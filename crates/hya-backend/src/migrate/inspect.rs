@@ -1,15 +1,55 @@
 //! Read-only discovery shared by migration adapters. Keep the source next to
 //! the output so every action and diagnostic retains the same attribution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::plan::{
-    ActionScope, InteroperableNote, MigrationAction, SourceDiscovery, SourceKind, UnsupportedItem,
-    is_safe_relative_path,
+    ActionScope, InteroperableNote, MigratedMcpServer, MigrationAction, SourceDiscovery,
+    SourceKind, UnsupportedItem, is_allowed_literal_header_name, is_hya_secret_ref,
+    is_safe_relative_path, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
 };
+
+/// Read the common subset of our JSON and TOML settings without converting
+/// one format into the other. Trim nonblank text fields, but preserve
+/// whitespace in command arguments and environment or header values.
+pub(super) trait Settings {
+    fn text(&self, key: &str) -> Option<&str>;
+    fn strings(&self, key: &str) -> impl Iterator<Item = &str>;
+    fn pairs(&self, key: &str) -> impl Iterator<Item = (&String, &str)>;
+}
+
+macro_rules! settings {
+    ($map:ty, $value:ty, $object:ident) => {
+        impl Settings for $map {
+            fn text(&self, key: &str) -> Option<&str> {
+                let value = self.get(key)?.as_str()?.trim();
+                (!value.is_empty()).then_some(value)
+            }
+
+            fn strings(&self, key: &str) -> impl Iterator<Item = &str> {
+                self.get(key)
+                    .and_then(<$value>::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(<$value>::as_str)
+            }
+
+            fn pairs(&self, key: &str) -> impl Iterator<Item = (&String, &str)> {
+                self.get(key)
+                    .and_then(<$value>::$object)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k, v.as_str()?)))
+            }
+        }
+    };
+}
+
+settings!(Map<String, Value>, Value, as_object);
+settings!(toml::Table, toml::Value, as_table);
 
 pub(super) struct Inspection {
     source: SourceKind,
@@ -40,6 +80,114 @@ impl Inspection {
         });
     }
 
+    /// Validate the definition before emitting any transport-specific notes.
+    pub(super) fn mcp_server(
+        &mut self,
+        path: &Path,
+        group: &str,
+        raw_name: &str,
+        fields: &impl Settings,
+        invalid_name: &str,
+    ) -> Option<(String, MigratedMcpServer)> {
+        let Some(name) = sanitize_mcp_name(raw_name) else {
+            self.unsupported(
+                path.to_owned(),
+                format!("{group}.{raw_name}"),
+                invalid_name.into(),
+                Some("Use ASCII letters, digits, `-`, and `_` (without `__`).".into()),
+            );
+            return None;
+        };
+        let url = fields.text("url");
+        if let Some(url) = url
+            && let Err(err) = validate_migration_url(url)
+        {
+            self.unsupported(
+                path.to_owned(),
+                format!("{group}.{raw_name}.url"),
+                err,
+                None,
+            );
+            return None;
+        }
+        let mut command = Vec::new();
+        if let Some(cmd) = fields.text("command") {
+            command.push(cmd.to_owned());
+            command.extend(fields.strings("args").map(str::to_owned));
+        } else if url.is_none() {
+            self.unsupported(
+                path.to_owned(),
+                format!("{group}.{raw_name}"),
+                "MCP server entry has neither `command` nor `url`".into(),
+                None,
+            );
+            return None;
+        }
+        let mut env = BTreeMap::new();
+        for (k, s) in fields.pairs("env") {
+            env.insert(k.clone(), normalize_env_placeholder(s, false));
+        }
+        Some((
+            name,
+            MigratedMcpServer {
+                command,
+                env,
+                url: url.map(str::to_owned),
+                ..Default::default()
+            },
+        ))
+    }
+
+    pub(super) fn provider_url(
+        &mut self,
+        path: &Path,
+        provider: std::fmt::Arguments<'_>,
+        field: &str,
+        url: Option<&str>,
+        fallback: Option<&str>,
+        hint: Option<&str>,
+    ) -> Option<String> {
+        if let Some(u) = url
+            && let Err(err) = validate_migration_url(u)
+        {
+            self.unsupported(path.to_owned(), format!("{provider}.{field}"), err, None);
+            return None;
+        }
+        let selected = url.or(fallback);
+        if selected.is_none() {
+            self.unsupported(
+                path.to_owned(),
+                provider.to_string(),
+                format!("custom provider is missing `{field}`"),
+                hint.map(str::to_owned),
+            );
+        }
+        selected.map(str::to_owned)
+    }
+
+    pub(super) fn provider_headers<'a>(
+        &mut self,
+        path: &Path,
+        field: std::fmt::Arguments<'_>,
+        pairs: impl Iterator<Item = (&'a String, &'a str)>,
+    ) -> BTreeMap<String, String> {
+        let mut headers = BTreeMap::new();
+        for (k, s) in pairs {
+            let normalized = normalize_env_placeholder(s, false);
+            if is_hya_secret_ref(&normalized) || is_allowed_literal_header_name(k) {
+                headers.insert(k.clone(), normalized);
+            } else {
+                self.unsupported(
+                    path.to_path_buf(),
+                    format!("{field}.{k}"),
+                    "literal header value omitted to keep potential secrets out of models.toml".into(),
+                    Some("Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead.".into()),
+                );
+            }
+        }
+        headers
+    }
+
     pub(super) fn report_keys(
         &mut self,
         path: &Path,
@@ -58,14 +206,10 @@ impl Inspection {
         }
     }
 
-    pub(super) fn json_object(&mut self, path: &Path) -> Option<Map<String, Value>> {
-        if !path.is_file() {
-            return None;
-        }
+    pub(super) fn read_config(&mut self, path: &Path) -> Option<String> {
         self.found.files.push(path.to_path_buf());
-        let raw = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
+        std::fs::read_to_string(path)
+            .map_err(|e| {
                 let item = path
                     .file_name()
                     .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
@@ -75,15 +219,35 @@ impl Inspection {
                     format!("failed to read file: {e}"),
                     None,
                 );
-                return None;
-            }
-        };
+            })
+            .ok()
+    }
+
+    pub(super) fn json_object(&mut self, path: &Path) -> Option<Map<String, Value>> {
+        self.json_config(path, None)
+    }
+
+    /// Some source formats identify parse errors by filename instead of JSON location.
+    pub(super) fn json_config(
+        &mut self,
+        path: &Path,
+        label: Option<&str>,
+    ) -> Option<Map<String, Value>> {
+        if !path.is_file() {
+            return None;
+        }
+        let raw = self.read_config(path)?;
         let (item, reason) = match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Object(map)) => return Some(map),
             Ok(_) => ("root", "expected a JSON object".into()),
             Err(e) => ("json", format!("invalid JSON: {e}")),
         };
-        self.unsupported(path.to_path_buf(), item.into(), reason, None);
+        self.unsupported(
+            path.to_path_buf(),
+            label.unwrap_or(item).into(),
+            reason,
+            None,
+        );
         None
     }
 

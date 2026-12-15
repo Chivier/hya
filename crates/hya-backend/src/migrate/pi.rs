@@ -1,6 +1,5 @@
 //! Pi coding agent configuration migration adapter.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -9,13 +8,12 @@ use serde_json::{Map, Value};
 use super::MigrationAdapter;
 use super::inspect::{
     Directory::{Markdown, Skills},
-    Inspection, probe,
+    Inspection, Settings, probe,
 };
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    classify_api_key, is_allowed_literal_header_name, is_hya_secret_ref, normalize_env_placeholder,
-    validate_migration_url,
+    classify_api_key,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -169,16 +167,8 @@ fn parse_pi_settings(
     target_cfg: &Path,
     out: &mut Inspection,
 ) {
-    let provider = obj
-        .get("defaultProvider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let model = obj
-        .get("defaultModel")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let provider = obj.text("defaultProvider");
+    let model = obj.text("defaultModel");
 
     if let Some(m) = model {
         let resolved = if m.contains('/') {
@@ -205,12 +195,7 @@ fn parse_pi_settings(
         }
     }
 
-    if let Some(thinking) = obj
-        .get("defaultThinkingLevel")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(thinking) = obj.text("defaultThinkingLevel") {
         match ReasoningEffort::parse(thinking) {
             Some(parsed) => out.found.actions.push(MigrationAction::SetReasoning {
                 scope,
@@ -312,11 +297,7 @@ fn parse_pi_models(
         }
 
         let preset = config::provider_preset(id);
-        let raw_api = p
-            .get("api")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let raw_api = p.text("api");
 
         let kind = match raw_api {
             Some(api) => match map_pi_api_kind(api) {
@@ -348,45 +329,20 @@ fn parse_pi_models(
             },
         };
 
-        let base_url = match p
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(u) => match validate_migration_url(u) {
-                Ok(()) => Some(u.to_owned()),
-                Err(e) => {
-                    out.unsupported(
-                        source_path.to_path_buf(),
-                        format!("providers.{id}.baseUrl"),
-                        e,
-                        None,
-                    );
-                    continue;
-                }
-            },
-            None => preset.map(|(_, u, _)| u.to_owned()),
-        };
-
-        if base_url.is_none() {
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("providers.{id}"),
-                "custom provider is missing `baseUrl`".into(),
-                None,
-            );
+        let Some(base_url) = out.provider_url(
+            source_path,
+            format_args!("providers.{id}"),
+            "baseUrl",
+            p.text("baseUrl"),
+            preset.map(|(_, url, _)| url),
+            None,
+        ) else {
             continue;
-        }
+        };
 
         let mut api_key_ref = None;
         let mut pending_literal_token: Option<SecretString> = None;
-        if let Some(raw_key) = p
-            .get("apiKey")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(raw_key) = p.text("apiKey") {
             match classify_api_key(raw_key, true) {
                 SecretClassification::Ref(r) => {
                     out.found.credential_notes.push(CredentialNote {
@@ -416,28 +372,11 @@ fn parse_pi_models(
             }
         }
 
-        let mut headers = BTreeMap::new();
-        if let Some(h) = p.get("headers").and_then(Value::as_object) {
-            for (k, v) in h {
-                if let Some(s) = v.as_str() {
-                    let normalized = normalize_env_placeholder(s, false);
-                    if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
-                        out.unsupported(
-                            source_path.to_path_buf(),
-                            format!("providers.{id}.headers.{k}"),
-                            "literal header value omitted to keep potential secrets out of models.toml"
-                                .into(),
-                            Some(
-                                "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
-                                    .into(),
-                            ),
-                        );
-                        continue;
-                    }
-                    headers.insert(k.clone(), normalized);
-                }
-            }
-        }
+        let headers = out.provider_headers(
+            source_path,
+            format_args!("providers.{id}.headers"),
+            p.pairs("headers"),
+        );
 
         let mut models = Vec::new();
         if let Some(arr) = p.get("models").and_then(Value::as_array) {
@@ -448,17 +387,11 @@ fn parse_pi_models(
                         ..Default::default()
                     });
                 } else if let Some(mo) = item.as_object()
-                    && let Some(mid) = mo
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    && let Some(mid) = mo.text("id")
                 {
                     let display_name = mo
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .text("name")
+                        .filter(|s| !s.chars().any(char::is_control))
                         .map(str::to_owned);
                     let context_limit = mo
                         .get("contextWindow")
@@ -494,7 +427,7 @@ fn parse_pi_models(
             provider: MigratedProvider {
                 id: id.clone(),
                 kind,
-                base_url,
+                base_url: Some(base_url),
                 api_key_ref,
                 headers,
                 models,
@@ -544,12 +477,7 @@ fn parse_pi_auth(
             .unwrap_or("");
         match entry_type {
             "api_key" => {
-                if let Some(raw_key) = entry
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(raw_key) = entry.text("key") {
                     import_pi_auth_key(ctx, provider_id, raw_key, source_path, out);
                 }
             }
