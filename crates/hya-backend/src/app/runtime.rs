@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 
+use super::control::McpControl;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::app::agent_model_control::PersistentAgentModelControl;
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
@@ -35,7 +36,7 @@ use crate::engine::{
 };
 use crate::plugin::{HostInfo, config::PluginSpec, mcp::McpServerConfig};
 use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
-use crate::server::{AppState, AppStateBuilder, McpControl, RuntimeTaskOwner, ShutdownReason};
+use crate::server::{AppState, AppStateBuilder, RuntimeTaskOwner, ShutdownReason};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
 use crate::tool::{

@@ -129,9 +129,13 @@ pub(crate) async fn agent_rows(
 
 fn bundle_err(e: BundleControlError) -> V2Error {
     match e.code.as_str() {
-        crate::server::BUNDLE_INVALID_REQUEST => V2Error::invalid_argument(e.message),
-        crate::server::BUNDLE_NOT_FOUND => V2Error::not_found(e.message),
-        crate::server::BUNDLE_CONFLICT => V2Error::new(Code::FailedPrecondition, e.message),
+        crate::bundle_tooling::admin::BUNDLE_INVALID_REQUEST => {
+            V2Error::invalid_argument(e.message)
+        }
+        crate::bundle_tooling::admin::BUNDLE_NOT_FOUND => V2Error::not_found(e.message),
+        crate::bundle_tooling::admin::BUNDLE_CONFLICT => {
+            V2Error::new(Code::FailedPrecondition, e.message)
+        }
         _ => V2Error::internal(e.message),
     }
 }

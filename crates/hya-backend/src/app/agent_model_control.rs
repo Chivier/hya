@@ -8,13 +8,13 @@ use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId, now_millis};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use super::control::ApiError;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::engine::{
     AgentDefinition, AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry,
     SessionEngine, TurnBinding, resolve_configured_agent_model,
 };
 use crate::provider::{ProviderModel, ProviderRouter};
-use crate::server::ApiError;
 use crate::store::{AgentModelPreference, SessionStore, StoreError};
 
 type Res<T = ()> = Result<T, AgentModelControlError>;

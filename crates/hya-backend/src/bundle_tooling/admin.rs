@@ -27,11 +27,62 @@ use crate::bundle_tooling::registry::{
     BundleSpec, RegistryConfig, RegistryEntry, RegistryError, RegistryIndexEntry,
 };
 use crate::bundle_tooling::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
-use crate::server::{
-    BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND,
-    BundleControlError, BundleListing, BundleListingComponents,
-};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+
+pub(crate) const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
+pub(crate) const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
+pub(crate) const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
+pub(crate) const BUNDLE_CONTROL_FAILURE: &str = "BUNDLE_CONTROL_FAILURE";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BundleListingComponents {
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
+    pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub permission_modes: Vec<String>,
+    pub apis: Vec<String>,
+    pub hooks: u32,
+    pub tui: bool,
+    pub tui_permissions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BundleListing {
+    pub id: String,
+    pub version: String,
+    pub publisher: String,
+    pub scope: String,
+    pub kind: String,
+    pub state: String,
+    pub enabled: bool,
+    pub removable: bool,
+    pub description: String,
+    pub prepared_digest: String,
+    pub error: String,
+    pub(crate) components: BundleListingComponents,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleControlError {
+    pub code: String,
+    pub message: String,
+}
+impl BundleControlError {
+    #[must_use]
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+impl std::fmt::Display for BundleControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for BundleControlError {}
 
 pub(crate) const SCOPE_USER: &str = "user";
 pub(crate) const SCOPE_PROJECT: &str = "project";

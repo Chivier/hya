@@ -14,12 +14,13 @@ use hya_api::v2 as pb;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use super::control::ApiError as V2Error;
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
 use crate::daemon::{DaemonSpec, upgrade_with_relay};
 use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TTL_SECS};
 use crate::headless::RunFlags;
-use crate::server::{ApiError as V2Error, AppState, ServerReloadControl};
+use crate::server::{AppState, ServerReloadControl};
 
 pub(super) type McpMap = std::collections::BTreeMap<String, crate::plugin::mcp::McpServerConfig>;
 #[derive(Default)]

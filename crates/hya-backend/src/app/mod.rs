@@ -22,6 +22,7 @@ pub(crate) mod bundle_runtime;
 pub(crate) mod code_mode;
 /// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
+pub(crate) mod control;
 mod file_changes;
 mod headless;
 mod headless_run;

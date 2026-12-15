@@ -94,7 +94,7 @@ pub(crate) struct AppHostRuntime {
 struct InteractionQueues {
     permissions: PermissionRequests,
     questions: QuestionRequests,
-    control: Option<Arc<dyn crate::server::PermissionsControl>>,
+    control: Option<Arc<dyn super::control::PermissionsControl>>,
     catalog_updates: tokio::sync::broadcast::Sender<Value>,
     metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
     drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,

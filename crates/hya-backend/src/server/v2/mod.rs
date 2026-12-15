@@ -12,6 +12,7 @@ mod settings;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::app::control::ApiError;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
@@ -370,45 +371,9 @@ pub(crate) fn json_bytes_etag<T: Serialize>(
     Ok((axum::body::Bytes::from(bytes), etag))
 }
 
-/// Shared HTTP and gRPC error using the stable v2 code table.
-#[derive(Debug)]
-pub struct ApiError {
-    pub(crate) code: Code,
-    pub(crate) message: String,
-}
 pub(crate) type V2Error = ApiError;
 
 impl ApiError {
-    pub fn new(code: Code, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-    pub(crate) fn invalid_argument(m: impl Into<String>) -> Self {
-        Self::new(Code::InvalidArgument, m)
-    }
-    pub(crate) fn failed_precondition(m: impl Into<String>) -> Self {
-        Self::new(Code::FailedPrecondition, m)
-    }
-    pub(crate) fn message(&self) -> &str {
-        &self.message
-    }
-    pub(crate) fn session_not_found(s: &str) -> Self {
-        Self::new(Code::SessionNotFound, format!("session not found: {s}"))
-    }
-    pub(crate) fn session_busy() -> Self {
-        Self::new(Code::SessionBusy, "session busy")
-    }
-    pub(crate) fn unavailable(m: impl Into<String>) -> Self {
-        Self::new(Code::Unavailable, m)
-    }
-    pub(crate) fn not_found(m: impl Into<String>) -> Self {
-        Self::new(Code::NotFound, m)
-    }
-    pub(crate) fn internal(m: impl Into<String>) -> Self {
-        Self::new(Code::Internal, m)
-    }
     pub(crate) fn grpc_status(&self) -> tonic::Status {
         self.code.grpc_status(self.message.clone())
     }

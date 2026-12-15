@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
+use super::control::{PermissionsControl, ProjectTrustView, StoredRuleView};
 use crate::app::ProjectScopeRefresh;
 use crate::app::config::{self, PermissionRuleScope, RuleBucket};
 use crate::engine::{ScopeKey, SessionEngine};
-use crate::server::{PermissionsControl, ProjectTrustView, RulePermission, StoredRuleView};
 use crate::tool::{Action, ProjectTrust, format_rule_for_grant};
+use hya_api::v2::RulePermission;
 
 pub(crate) struct PermissionsManager {
     engine: Arc<SessionEngine>,

@@ -18,6 +18,7 @@ use crate::app::installed_bundle_refresh::{
 };
 use crate::bundle::{PreparedBundleProfile, PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
+use crate::bundle_tooling::admin::BundleListing;
 use crate::bundle_tooling::admin::{self as bundle_admin, Removed, SelfCheck};
 use crate::bundle_tooling::project_install::{
     ProjectBundle, find_project_bundle, install_project_batch, plan_project_batch,
@@ -29,7 +30,6 @@ use crate::bundle_tooling::registry::{
     find_profile, parse_sha256, pin_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
-use crate::server::BundleListing;
 use anyhow::{Context as _, bail, ensure};
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use semver::Version;
