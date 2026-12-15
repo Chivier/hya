@@ -43,8 +43,9 @@ fn opt_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PM>, D::Error> {
 #[serde(deny_unknown_fields)]
 pub struct PermissionsFile {
     pub schema_version: u32,
-    #[serde(default, deserialize_with = "parse_mode")]
-    pub default_mode: PM,
+    // An explicit "default" must win over a non-interactive fallback.
+    #[serde(default, deserialize_with = "opt_mode")]
+    pub default_mode: Option<PM>,
     #[serde(default)]
     pub bypass_ignores_deny: bool,
     #[serde(default)]
@@ -400,6 +401,27 @@ fn compile(mut spec: PermissionRuleSpec) -> anyhow::Result<PermissionPolicy> {
     Ok(PermissionPolicy::compile(spec)?)
 }
 
+/// Process-local mode selection. Resolve the fallback with each policy snapshot
+/// so a preset, project or reload can still narrow an unattended run.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) enum RuntimePermissionMode {
+    #[default]
+    Configured,
+    Headless,
+    Override(PM),
+}
+
+impl RuntimePermissionMode {
+    pub(crate) fn compile(
+        self,
+        file: &PermissionsFile,
+        preset: Option<&str>,
+        roots: &[PathBuf],
+    ) -> anyhow::Result<PermissionPolicy> {
+        compile(permission_spec(file, preset, roots, self)?)
+    }
+}
+
 pub(crate) fn compile_effective_policy(
     f: &PermissionsFile,
     preset: Option<&str>,
@@ -415,6 +437,23 @@ pub fn effective_permission_spec(
     roots: &[PathBuf],
     cli: Option<PM>,
 ) -> anyhow::Result<PermissionRuleSpec> {
+    permission_spec(
+        f,
+        preset,
+        roots,
+        cli.map_or(
+            RuntimePermissionMode::Configured,
+            RuntimePermissionMode::Override,
+        ),
+    )
+}
+
+fn permission_spec(
+    f: &PermissionsFile,
+    preset: Option<&str>,
+    roots: &[PathBuf],
+    mode: RuntimePermissionMode,
+) -> anyhow::Result<PermissionRuleSpec> {
     let project_trust = (!roots.is_empty()).then(|| {
         let t = runtime_roots_trust(f, roots);
         if t.has_blocked {
@@ -425,8 +464,8 @@ pub fn effective_permission_spec(
             PT::Limited
         }
     });
+    let mut configured = f.default_mode;
     let mut spec = PermissionRuleSpec {
-        default_mode: f.default_mode,
         bypass_ignores_deny: f.bypass_ignores_deny,
         project_trust,
         ..Default::default()
@@ -437,7 +476,7 @@ pub fn effective_permission_spec(
             .presets
             .get(name)
             .with_context(|| format!("unknown permission preset {name:?}"))?;
-        spec.default_mode = p.default_mode.unwrap_or(spec.default_mode);
+        configured = p.default_mode.or(configured);
         spec.bypass_ignores_deny = p.bypass_ignores_deny.unwrap_or(spec.bypass_ignores_deny);
         ext!(spec, p);
     }
@@ -461,8 +500,17 @@ pub fn effective_permission_spec(
             ext!(spec, p);
         }
     }
-    spec.default_mode = cli.or(p_mode).unwrap_or(spec.default_mode);
     spec.bypass_ignores_deny = bypass.unwrap_or(spec.bypass_ignores_deny);
+    spec.default_mode = match (mode, p_mode.or(configured)) {
+        (RuntimePermissionMode::Override(m), _) | (_, Some(m)) => m,
+        // A rule-only allowlist or approval policy relies on the ordinary
+        // fallback. Never turn an explicit ask into an implicit approval.
+        (RuntimePermissionMode::Headless, None) if spec.ask.is_empty() && spec.allow.is_empty() => {
+            spec.bypass_ignores_deny = false;
+            PM::Bypass
+        }
+        _ => PM::Default,
+    };
     Ok(spec)
 }
 
@@ -847,6 +895,76 @@ pub(crate) fn list_project_trusts(cfg: &Path) -> anyhow::Result<Vec<(PathBuf, PT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_is_a_fallback_below_explicit_modes_and_rules() -> anyhow::Result<()> {
+        use RuntimePermissionMode::{Configured, Headless, Override};
+        for (config, expected) in [
+            ("", PM::Bypass),
+            ("default_mode = 'default'", PM::Default),
+            ("default_mode = 'dont_ask'", PM::DontAsk),
+            ("default_mode = 'plan'", PM::Plan),
+            ("default_mode = 'accept_edits'", PM::AcceptEdits),
+            ("default_mode = 'bypass'", PM::Bypass),
+            ("ask = ['Bash(*)']", PM::Default),
+            ("allow = ['Bash(git status *)']", PM::Default),
+        ] {
+            let f = parse(&format!("schema_version = 1\n{config}"))?;
+            assert_eq!(
+                Headless.compile(&f, None, &[])?.default_mode(),
+                expected,
+                "{config}"
+            );
+            assert_eq!(
+                Override(PM::Bypass).compile(&f, None, &[])?.default_mode(),
+                PM::Bypass
+            );
+        }
+        let f =
+            parse("schema_version = 1\nbypass_ignores_deny = true\ndeny = ['Bash(git push *)']")?;
+        let spec = permission_spec(&f, None, &[], Headless)?;
+        assert_eq!(spec.default_mode, PM::Bypass);
+        assert!(!spec.bypass_ignores_deny);
+        assert_eq!(spec.deny, ["Bash(git push *)"]);
+        assert_eq!(
+            Configured.compile(&f, None, &[])?.default_mode(),
+            PM::Default
+        );
+        assert!(permission_spec(&f, None, &[], Override(PM::Bypass))?.bypass_ignores_deny);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_resolves_project_and_preset_modes_on_reload() -> anyhow::Result<()> {
+        use RuntimePermissionMode::Headless;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("permissions.toml");
+        let store = PermissionsStore::open(path.clone())?;
+        assert_eq!(
+            Headless
+                .compile(&store.snapshot(), None, &[])?
+                .default_mode(),
+            PM::Bypass
+        );
+        fs::write(
+            &path,
+            format!(
+                "schema_version = 1\n[presets.review]\ndefault_mode = 'dont_ask'\n[projects.{:?}]\ndefault_mode = 'default'\ntrust = 'limited'\n",
+                root.display().to_string()
+            ),
+        )?;
+        store.reload_if_changed()?;
+        let snap = store.snapshot();
+        assert_eq!(
+            Headless.compile(&snap, Some("review"), &[])?.default_mode(),
+            PM::DontAsk
+        );
+        let spec = permission_spec(&snap, Some("review"), &[root], Headless)?;
+        assert_eq!(spec.default_mode, PM::Default);
+        assert_eq!(spec.project_trust, Some(PT::Limited));
+        Ok(())
+    }
 
     #[test]
     fn trust_and_effective_policy_rules() -> anyhow::Result<()> {

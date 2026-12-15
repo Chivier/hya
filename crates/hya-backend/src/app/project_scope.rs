@@ -8,7 +8,7 @@ use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_registry::BundleProfileOverrides;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
-use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
+use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
 use crate::app::file_changes::{FileChanges, WatchPath};
 use crate::app::installed_bundle_refresh::{
     BaseCatalogs, InstalledBundleRefresh, PrerequisiteFailures, SourceKey, Unsatisfied,
@@ -24,9 +24,7 @@ use crate::app::runtime_reconcile::{ReconcileError, RuntimeReconciler};
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
-use crate::tool::{
-    Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope,
-};
+use crate::tool::{Action, PermissionPlane, permission_batch::saved_selector_scope};
 use futures::future::BoxFuture;
 use sha2::Digest as _;
 
@@ -71,7 +69,7 @@ struct ScopedPermission {
 pub(crate) struct RuntimePermissions {
     store: Arc<PermissionsStore>,
     preset: Option<String>,
-    mode_override: Option<PermissionModel>,
+    mode: RuntimePermissionMode,
     global: PermissionPlane,
     published: Mutex<Arc<PermissionsFile>>,
     policy_error: Mutex<Option<String>>,
@@ -106,14 +104,14 @@ impl RuntimePermissions {
     pub fn new(
         store: Arc<PermissionsStore>,
         preset: Option<String>,
-        mode_override: Option<PermissionModel>,
+        mode: RuntimePermissionMode,
         global: PermissionPlane,
         snapshot: Arc<PermissionsFile>,
     ) -> Self {
         Self {
             store,
             preset,
-            mode_override,
+            mode,
             global,
             published: Mutex::new(snapshot),
             policy_error: Mutex::new(None),
@@ -130,7 +128,7 @@ impl RuntimePermissions {
         }
         let snap = self.store.snapshot();
         if !Arc::ptr_eq(&pub_guard, &snap) {
-            match compile_effective_policy(&snap, self.preset.as_deref(), &[], self.mode_override) {
+            match self.mode.compile(&snap, self.preset.as_deref(), &[]) {
                 Ok(policy) => {
                     self.global.replace_policy(policy);
                     *pub_guard = snap;
@@ -210,8 +208,7 @@ impl RuntimePermissions {
         {
             return Ok(());
         }
-        let policy =
-            compile_effective_policy(&snapshot, preset.as_deref(), roots, self.mode_override)?;
+        let policy = self.mode.compile(&snapshot, preset.as_deref(), roots)?;
         if let ScopeKey::Project(project) = key {
             let mut rem = self.remembered.lock().await;
             self.publish_remembered(&mut rem, &snapshot, &project.to_string(), roots)

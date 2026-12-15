@@ -97,7 +97,7 @@ cli_structs! {
         #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>,
         #[arg(short = 'm', long, global = true, value_name = "MODEL")] model: Option<String>,
         #[arg(long, global = true, value_name = "EFFORT")] effort: Option<String>,
-        #[arg(long, global = true)] yolo: bool,
+        #[arg(long, global = true, help = "Explicitly bypass approvals. Fresh local headless runs already bypass unless a mode, allow or ask rule applies")] yolo: bool,
         #[arg(long, global = true, conflicts_with = "bundles")] bare: bool,
         #[arg(long, global = true, conflicts_with = "bare", value_name = "SPEC")] bundles: Option<String>,
         #[arg(long, global = true)] pure: bool,

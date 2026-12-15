@@ -239,7 +239,8 @@ impl RuntimeConfig {
     pub(crate) fn with_yolo(mut self, yolo: bool) -> Self {
         if yolo {
             self.permission = PermissionModel::Bypass;
-            self.settings.permission_mode_override = Some(PermissionModel::Bypass);
+            self.settings.permission_mode =
+                config::RuntimePermissionMode::Override(PermissionModel::Bypass);
         }
         self
     }
@@ -841,9 +842,9 @@ async fn build_session_engine_inner_excluding(
             let (snap, preset, mode) = (
                 s.snapshot(),
                 settings.file.permission_preset.clone(),
-                settings.permission_mode_override,
+                settings.permission_mode,
             );
-            let policy = config::compile_effective_policy(&snap, preset.as_deref(), &[], mode)?;
+            let policy = mode.compile(&snap, preset.as_deref(), &[])?;
             Ok::<_, anyhow::Error>(RuntimePermissions::new(
                 s.clone(),
                 preset,

@@ -143,7 +143,7 @@ pub struct EngineSettings {
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
-    pub(crate) permission_mode_override: Option<crate::tool::PermissionModel>,
+    pub(crate) permission_mode: RuntimePermissionMode,
 }
 #[derive(Debug)]
 pub struct EffectiveConfigReport {

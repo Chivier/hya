@@ -455,7 +455,7 @@ models = ["qwen3-coder:30b"]
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `schema_version` | `u32` | **Required (`1`)** | Permissions file schema version. |
-| `default_mode` | `string` | `"default"` | Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). Aliases: `manual`, `acceptEdits`, `auto_edits`, `dontAsk`, `yolo`, `danger`, `bypassPermissions`; any other value is rejected. |
+| `default_mode` | `string` | `"default"` or [local headless fallback](../advanced/automation.md#headless-checkout-trust-and-permissions) | An explicit value suppresses automatic headless bypass. Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). Aliases: `manual`, `acceptEdits`, `auto_edits`, `dontAsk`, `yolo`, `danger`, `bypassPermissions`; any other value is rejected. |
 | `bypass_ignores_deny` | `bool` | `false` | When `true`, `bypass` (`--yolo`) also skips explicit `deny` rules. |
 | `allow`, `ask`, `deny` | `string[]` | `[]` | Rule patterns such as `"Bash(git status)"`, `"Bash(git push *)"`, `"Read(.env)"`, `"WebFetch"`, `"mcp__docs__*"`. |
 | `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |
