@@ -1490,7 +1490,7 @@ impl AppState {
                 runs: RunRegistry::default(),
                 interactive: Arc::new(Semaphore::new(128)),
                 permission_requests: pending::PermissionRequests::new(store),
-                question_requests: pending::QuestionRequests::new(),
+                question_requests: pending::QuestionRequests::default(),
                 config: Arc::new(RwLock::new(json!({}))),
                 user_settings: Arc::default(),
                 settings_edited: Arc::new(AtomicBool::new(false)),

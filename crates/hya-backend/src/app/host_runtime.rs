@@ -1,8 +1,8 @@
 //! App-layer [`HostRuntime`] implementation for native bundles.
 
 use super::pending::{
-    InteractionSnapshot, PendingEvent, PermissionReply, PermissionRequestView, PermissionRequests,
-    QuestionRequestView, QuestionRequests,
+    InteractionSnapshot, PendingEvent, PendingReceiver, PermissionReply, PermissionRequestView,
+    PermissionRequests, QuestionRequestView, QuestionRequests,
 };
 use hya_native_v3_wire::domain::projection::INTERACTION_STARTERS_KEY;
 use hya_native_v3_wire::{wire::PermissionDecision, wire::host as h};
@@ -370,10 +370,7 @@ impl AppHostRuntime {
         }
     }
 
-    pub(super) async fn observe_interactions(
-        host: Weak<Self>,
-        mut rx: tokio::sync::broadcast::Receiver<PendingEvent>,
-    ) {
+    pub(super) async fn observe_interactions(host: Weak<Self>, mut rx: PendingReceiver) {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             let (point, snapshot) = match rx.recv().await {

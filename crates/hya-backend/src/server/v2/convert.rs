@@ -28,7 +28,7 @@ use tokio::sync::broadcast::{
 };
 
 use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
-use crate::app::pending::{InteractionClient, PendingEvent};
+use crate::app::pending::{InteractionClient, PendingEvent, PendingReceiver};
 use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
@@ -1235,8 +1235,8 @@ struct SubState {
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     bus: Receiver<Arc<BusEvent>>,
     descendant_usage: Option<(SessionId, Receiver<Envelope>)>,
-    perms: Receiver<PendingEvent>,
-    quests: Receiver<PendingEvent>,
+    perms: PendingReceiver,
+    quests: PendingReceiver,
     grants: Receiver<SessionGrantChange>,
     catalogs: Receiver<J>,
     projects: Receiver<()>,

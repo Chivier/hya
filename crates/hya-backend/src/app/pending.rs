@@ -42,6 +42,52 @@ const UNATTENDED_PERMISSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const EXPIRY_FEEDBACK: &str = "The permission request expired before anyone answered it.";
 const CAP_DENIAL: &str = "Too many different approvals are pending. Narrow or batch the requests, for example by working in one directory.";
 
+// Share each notification across readers. Only a pointer is reserved
+// for each payload in the two rings, including while the server is idle.
+#[derive(Clone)]
+struct PendingEvents(broadcast::Sender<Arc<PendingEvent>>);
+pub(crate) struct PendingReceiver(broadcast::Receiver<Arc<PendingEvent>>);
+
+impl Default for PendingEvents {
+    fn default() -> Self {
+        Self(broadcast::channel(4096).0)
+    }
+}
+
+impl PendingEvents {
+    fn subscribe(&self) -> PendingReceiver {
+        PendingReceiver(self.0.subscribe())
+    }
+
+    fn publish(&self, event: PendingEvent) {
+        let _ = self.0.send(Arc::new(event));
+    }
+
+    fn resolved(
+        &self,
+        session: Option<SessionId>,
+        id: &str,
+        snapshot: Option<InteractionSnapshot>,
+    ) {
+        self.publish(PendingEvent::Resolved {
+            session,
+            id: id.to_owned(),
+            snapshot,
+        });
+    }
+}
+
+impl PendingReceiver {
+    pub(crate) async fn recv(&mut self) -> Result<PendingEvent, broadcast::error::RecvError> {
+        self.0.recv().await.map(Arc::unwrap_or_clone)
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Result<PendingEvent, broadcast::error::TryRecvError> {
+        self.0.try_recv().map(Arc::unwrap_or_clone)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum PendingEvent {
     PermissionRequested(PermissionRequestView),
@@ -93,7 +139,7 @@ pub(crate) struct PermissionRequests {
     attendance_changed: Arc<tokio::sync::Notify>,
     plane: Option<PermissionPlane>,
     engine: Option<Arc<SessionEngine>>,
-    events: broadcast::Sender<PendingEvent>,
+    events: PendingEvents,
     store: SessionStore,
 }
 #[derive(Default)]
@@ -243,7 +289,7 @@ impl PermissionRequests {
             attendance_changed: Arc::default(),
             plane: None,
             engine: None,
-            events: broadcast::channel(4096).0,
+            events: PendingEvents::default(),
             store,
         }
     }
@@ -390,7 +436,7 @@ impl PermissionRequests {
         self.reject_siblings(&mut pending, &rejected, feedback);
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PendingEvent> {
+    pub(crate) fn subscribe(&self) -> PendingReceiver {
         self.events.subscribe()
     }
     fn view(&self, id: &str, e: &PendingPermission) -> PermissionRequestView {
@@ -410,19 +456,15 @@ impl PermissionRequests {
     }
     fn publish_requested(&self, id: &str, e: &mut PendingPermission) {
         e.group.published = true;
-        let _ = self
-            .events
-            .send(PendingEvent::PermissionRequested(self.view(id, e)));
+        self.events
+            .publish(PendingEvent::PermissionRequested(self.view(id, e)));
     }
     fn publish_resolved(&self, id: &str, entry: &PendingPermission) {
-        let _ = self.events.send(PendingEvent::Resolved {
-            session: entry.session,
-            id: id.to_owned(),
-            snapshot: entry
-                .group
-                .published
-                .then(|| InteractionSnapshot::Permission(Box::new(self.view(id, entry)))),
-        });
+        let snapshot = entry
+            .group
+            .published
+            .then(|| InteractionSnapshot::Permission(Box::new(self.view(id, entry))));
+        self.events.resolved(entry.session, id, snapshot);
     }
 
     pub(crate) async fn list(&self) -> Vec<PermissionRequestView> {
@@ -1433,10 +1475,10 @@ fn mentions(v: &Value, r: &str) -> bool {
 
 // --- User Questions ---
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct QuestionRequests {
     inner: Arc<Mutex<BTreeMap<String, PendingQuestion>>>,
-    events: broadcast::Sender<PendingEvent>,
+    events: PendingEvents,
 }
 struct PendingQuestion {
     session: Option<SessionId>,
@@ -1468,17 +1510,11 @@ pub(crate) struct QuestionOption {
 }
 
 impl QuestionRequests {
-    pub(crate) fn new() -> Self {
-        Self {
-            inner: Arc::default(),
-            events: broadcast::channel(4096).0,
-        }
-    }
     pub(crate) fn spawn(
         mut rx: mpsc::UnboundedReceiver<QuestionRequest>,
         handlers: &TaskGroup,
     ) -> Self {
-        let reqs = Self::new();
+        let reqs = Self::default();
         let (inner, events) = (reqs.inner.clone(), reqs.events.clone());
         handlers.spawn(async move {
             while let Some(req) = rx.recv().await {
@@ -1494,13 +1530,13 @@ impl QuestionRequests {
                 map.insert(id, e);
                 drop(map);
                 if let Some(v) = view {
-                    let _ = events.send(PendingEvent::QuestionRequested(v));
+                    events.publish(PendingEvent::QuestionRequested(v));
                 }
             }
         });
         reqs
     }
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PendingEvent> {
+    pub(crate) fn subscribe(&self) -> PendingReceiver {
         self.events.subscribe()
     }
     pub(crate) async fn list(&self) -> Vec<QuestionRequestView> {
@@ -1576,11 +1612,7 @@ impl QuestionRequests {
         };
         let snapshot = q_view(id, &e).map(InteractionSnapshot::Question);
         let ok = e.reply.send_many(answers);
-        let _ = self.events.send(PendingEvent::Resolved {
-            session: Some(session),
-            id: id.to_owned(),
-            snapshot,
-        });
+        self.events.resolved(Some(session), id, snapshot);
         Ok(ok)
     }
 }
@@ -1631,18 +1663,15 @@ fn answer(q: &QuestionPrompt, labels: Vec<String>) -> Result<QuestionAnswer, V2E
     }
 }
 /// Drops questions whose asker went away, announcing each as resolved.
-fn prune_questions(
-    map: &mut BTreeMap<String, PendingQuestion>,
-    events: &broadcast::Sender<PendingEvent>,
-) {
+fn prune_questions(map: &mut BTreeMap<String, PendingQuestion>, events: &PendingEvents) {
     map.retain(|id, e| {
         let closed = e.reply.is_closed();
         if closed {
-            let _ = events.send(PendingEvent::Resolved {
-                session: e.session,
-                id: id.clone(),
-                snapshot: q_view(id, e).map(InteractionSnapshot::Question),
-            });
+            events.resolved(
+                e.session,
+                id,
+                q_view(id, e).map(InteractionSnapshot::Question),
+            );
         }
         !closed
     });
@@ -1682,6 +1711,29 @@ fn q_view(id: &str, e: &PendingQuestion) -> Option<QuestionRequestView> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interaction_subscribers_lag_and_close_independently() {
+        use broadcast::error::RecvError::{Closed, Lagged};
+        let events = PendingEvents::default();
+        let (mut fast, mut slow) = (events.subscribe(), events.subscribe());
+        for i in 0..4098 {
+            let key = i.to_string();
+            events.resolved(None, &key, None);
+            assert!(
+                matches!(fast.recv().await, Ok(PendingEvent::Resolved { id, .. }) if id == key)
+            );
+        }
+        drop(events);
+        assert!(matches!(slow.recv().await, Err(Lagged(2))));
+        assert!(matches!(fast.recv().await, Err(Closed)));
+        for i in 2..4098 {
+            assert!(
+                matches!(slow.recv().await, Ok(PendingEvent::Resolved { id, .. }) if id == i.to_string())
+            );
+        }
+        assert!(matches!(slow.recv().await, Err(Closed)));
+    }
 
     #[tokio::test]
     async fn expiry_rejects_group_members_and_sibling_checks_in_the_same_batch_call() {
