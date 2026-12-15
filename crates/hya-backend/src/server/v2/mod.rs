@@ -9,6 +9,7 @@ mod grpc;
 mod logins;
 pub(crate) mod remote;
 mod settings;
+mod updates;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -134,9 +135,9 @@ pub(super) fn router() -> Router<SharedState> {
             "/v2/health" => get(core::health);
             "/v2/location" => get(core::location);
             "/v2/server:reload" => post(core::reload_server);
-            "/v2/system/update/check" => get(core::check_update);
-            "/v2/system/update:apply" => post(core::apply_update);
-            "/v2/system/update:rollback" => post(core::rollback_update);
+            "/v2/system/update/check" => get(updates::check_update);
+            "/v2/system/update:apply" => post(updates::apply_update);
+            "/v2/system/update:rollback" => post(updates::rollback_update);
             "/v2/config" => get(core::get_config).patch(core::update_config);
             "/v2/settings" => get(settings::get_settings).patch(settings::update_settings);
             "/v2/bootstrap" => get(core::bootstrap);
@@ -477,6 +478,15 @@ pub(crate) fn scope_directory(requested: &str) -> Result<PathBuf, V2Error> {
             "this rpc needs a directory scope: set the request's `directory` field (hya server has no working directory)",
         )
     })
+}
+
+// Reload and update accept missing bodies and JSON without a content type.
+fn body_or_default<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, V2Error> {
+    if body.is_empty() {
+        Ok(T::default())
+    } else {
+        serde_json::from_slice(body).map_err(|e| V2Error::invalid_argument(e.to_string()))
+    }
 }
 
 pub(crate) fn query_request<T: DeserializeOwned>(

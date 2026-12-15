@@ -56,14 +56,17 @@ const HYA_TOOL_OWNER_ENV: &str = "HYA_TOOL_OWNER";
 // Progress & Check Output
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
-struct UpdateProgressLine<'a> {
-    phase: &'a str,
-    percent: u32,
-    version: &'a str,
-    detail: &'a str,
-    done: bool,
-    error: Option<&'a str>,
+/// One JSON line on the updater's stdout. The emitter borrows its strings,
+/// while the server reads owned values and accepts older, partial lines.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct UpdateProgressLine<S = String> {
+    pub phase: S,
+    pub percent: u32,
+    pub version: S,
+    pub detail: S,
+    pub done: bool,
+    pub error: Option<S>,
 }
 
 struct ProgressEmitter {
@@ -90,7 +93,7 @@ impl ProgressEmitter {
         let line = UpdateProgressLine {
             phase,
             percent: percent.min(100),
-            version: &self.version,
+            version: self.version.as_str(),
             detail,
             done,
             error,
@@ -2026,6 +2029,28 @@ pub(crate) async fn run(
     res
 }
 
+pub(crate) fn versions_differ(current: &str, target: &str) -> bool {
+    match (Version::parse(current), Version::parse(target)) {
+        (Ok(cur), Ok(tgt)) => tgt != cur,
+        _ => target != current,
+    }
+}
+
+/// Only the CLI may run the previous binary to recover a missing version.
+/// HTTP checks use the directory name instead.
+pub(crate) fn previous_release(prefix: &Path) -> Option<(PathBuf, Option<String>)> {
+    let dir = install_layout::previous_link(prefix).canonicalize().ok()?;
+    if !dir.is_dir() || !dir.join("bin/hya").is_file() {
+        return None;
+    }
+    let version = install_layout::read_release_manifest(&dir)
+        .ok()
+        .flatten()
+        .map(|m| m.version)
+        .filter(|v| !v.is_empty());
+    Some((dir, version))
+}
+
 async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -> Result<()> {
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let target = std::env::var("HYA_TARGET")
@@ -2047,13 +2072,7 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
         None => fetch_mirror_sums_and_manifest(&requested, &target).await?,
     };
 
-    let update_available = match (
-        Version::parse(&current_version),
-        Version::parse(&target_version),
-    ) {
-        (Ok(cur), Ok(tgt)) => tgt != cur,
-        _ => target_version != current_version,
-    };
+    let update_available = versions_differ(&current_version, &target_version);
     let online_handoff = manifest
         .as_ref()
         .is_none_or(|m| m.store_schema.migration_class != "breaking_requires_drain");
@@ -2064,18 +2083,10 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
             .and_then(|e| e.canonicalize().ok())
             .and_then(|e| resolve_install_prefix(&e).ok())
     });
-    let previous_version = prefix
-        .as_deref()
-        .and_then(|p| install_layout::previous_link(p).canonicalize().ok())
-        .filter(|d| d.is_dir() && d.join("bin/hya").is_file())
-        .and_then(|d| {
-            install_layout::read_release_manifest(&d)
-                .ok()
-                .flatten()
-                .map(|m| m.version)
-                .filter(|v| !v.is_empty())
-                .or_else(|| detect_staged_version(&d).ok())
-        });
+    let previous_version = prefix.as_deref().and_then(|p| {
+        let (dir, version) = previous_release(p)?;
+        version.or_else(|| detect_staged_version(&dir).ok())
+    });
     let rollback_available = previous_version.is_some();
 
     let bundles_summary = format!("mode={}", bundles_mode.as_str());
