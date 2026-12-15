@@ -2315,7 +2315,8 @@ async fn form_answers(
             if custom {
                 let field =
                     StringPropertySchema::new().title(format!("{} (other / custom)", q.question));
-                schema = schema.property(format!("{key}_custom"), field, false);
+                // Paseo and T3 Code recognize `_other` as a companion input.
+                schema = schema.property(format!("{key}_other"), field, false);
             }
         }
     }
@@ -2341,7 +2342,9 @@ async fn form_answers(
                     let select = !q.options.is_empty();
                     if select
                         && q.custom == Some(true)
-                        && let Some(Text(text)) = content.remove(&format!("{key}_custom"))
+                        && let Some(Text(text)) = content
+                            .remove(&format!("{key}_other"))
+                            .or_else(|| content.remove(&format!("{key}_custom")))
                         && let Some(text) = ne(text.trim())
                     {
                         return Some(pb::QuestionAnswer { labels: vec![text] });

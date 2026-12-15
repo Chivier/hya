@@ -109,9 +109,11 @@ at once. The form supports free text, single-choice and multi-select questions,
 and a separate custom text field when the agent allows another answer. Hya trims
 custom text before using it. Blank custom fields leave selected choices in place.
 
-Form fields use zero-based keys such as `q0` and `q0_custom`. For batches of
+Form fields use zero-based keys such as `q0` and `q0_other`. Clients that
+recognize the `_other` suffix can show the text input alongside the choices.
+Hya also accepts the legacy `q0_custom` key in responses. For batches of
 11 or more questions, Hya pads the indices to keep each question beside its
-custom field. An 11-question batch starts with `q00` and `q00_custom`.
+custom field. An 11-question batch starts with `q00` and `q00_other`.
 
 Clients without form support receive one `session/request_permission` chooser per
 single-choice question. The chooser offers the declared options and a Cancel
