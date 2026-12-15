@@ -575,6 +575,8 @@ async fn unchanged_scope_watches_preserve_input_generation() {
     use crate::engine::{CatalogScope, RuntimeCatalogRefresh};
 
     let f = Fixture::build_without_direct_load().await;
+    // HYA_HOME selects the user skill roots watched below.
+    let _env = crate::app::test_env::StableEnvGuard::new();
     let dir = f._dir.path();
     let runtime = f.engine.runtime_registry();
     let refresh = ProjectScopeRefresh::new(Arc::new(
