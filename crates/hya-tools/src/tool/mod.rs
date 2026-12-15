@@ -39,6 +39,7 @@ pub mod namespace;
 pub mod nested;
 pub mod path;
 pub mod permission;
+pub mod preview;
 #[doc(hidden)]
 pub use permission::batch as permission_batch;
 pub mod post_write;

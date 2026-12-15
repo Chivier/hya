@@ -2104,6 +2104,7 @@ impl SessionEngine {
                         parent_session,
                         offered: &[],
                         own_call: true,
+                        preview: None,
                     };
                     return self.run_user_call(gctx, uc, step).await;
                 }
@@ -2653,6 +2654,7 @@ struct ProviderAttemptReport {
 struct HarnessState {
     route_candidate: Option<usize>,
     request_tokens: RequestTokenEstimate,
+    preview: Option<crate::core_kernel::output_cap::ModelResults>,
     prompt_rev: u64,
     transcript: RenderedTranscriptCache,
     request_bodies: RequestBodyCache,
@@ -3144,6 +3146,7 @@ impl EngineHarness<'_> {
                 parent_session: self.s.parent_session,
                 offered: &self.s.offered,
                 own_call: false,
+                preview: self.s.preview.as_ref(),
             },
             state: &mut self.s.tool_state,
         }
@@ -3508,6 +3511,22 @@ impl Harness for EngineHarness<'_> {
                 unchanged,
                 same_prompt.then_some(self.prompt.overhead_tokens),
             );
+            // Actions owns a lossless JSON/table view of successful commands.
+            // Only select excerpts when the model can also request a reread.
+            self.s.preview = (self.tc.engine.action_mode.is_none()
+                && req.tools.iter().any(|tool| tool.name.as_str() == "read"))
+            .then(|| {
+                let window =
+                    self.routes.resolve(&self.model).as_deref().map(|route| {
+                        rewrite_host::resolved_window(route, self.compact_max_context)
+                    });
+                let remaining = window.filter(|w| w.max_context != 0).map_or(16000, |w| {
+                    (w.max_context as usize)
+                        .saturating_sub(self.s.request_tokens.estimate(&req, w))
+                        .saturating_sub(req.max_output_tokens.unwrap_or_default() as usize)
+                });
+                crate::core_kernel::output_cap::ModelResults::new(remaining, &req.messages)
+            });
             self.s
                 .request_bodies
                 .begin_request(unchanged.unwrap_or(0), tracked.then_some(self.s.prompt_rev));

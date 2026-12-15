@@ -3,6 +3,7 @@
 use super::process_group::{BudgetGroup, CaptureSummary, GroupOutcome};
 use super::pty::Pty;
 use super::{args, cap, check_cancel, ensure, resolve, workdir_normalized};
+use crate::core_kernel::output_cap::{BASH_PREVIEW, preview_text};
 use crate::tool::jobs;
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
@@ -169,20 +170,56 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         (Output::Inline(Vec::new()), max_capture),
     )
     .await?;
-    let (mut output, spilled) = match output {
-        Output::Inline(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), None),
-        Output::Spill(tmp, file) => tokio::task::spawn_blocking(move || {
-            drop(file);
-            let path = tmp.path().join("output");
-            let sp = spill_output(&path, &wd, len).unwrap_or_else(|_| {
-                let _ = tmp.keep();
-                path
-            });
-            Ok::<_, io::Error>((read_output(&sp, len, capped)?, Some(sp)))
+    let preview = BASH_PREVIEW
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|_| crate::tool::preview::Preview::eligible(len));
+    let (mut output, spilled, artifact) = match output {
+        Output::Inline(bytes) if preview.is_none() => {
+            (String::from_utf8_lossy(&bytes).into_owned(), None, None)
+        }
+        remaining => tokio::task::spawn_blocking(move || {
+            let render = |bytes: &[u8]| {
+                let text = std::str::from_utf8(bytes).ok()?;
+                let selected = preview.as_ref()?.excerpt(text);
+                if selected.is_empty() || selected.len() + 160 >= text.len() {
+                    return None;
+                }
+                let path = spill_output(bytes, &wd, len).ok()?;
+                let handle = format!("artifact://{}", path.file_name()?.to_str()?);
+                Some((
+                    preview_text(&selected, &handle, bytes.len()),
+                    Some(path),
+                    Some(handle),
+                ))
+            };
+            match remaining {
+                Output::Inline(bytes) => {
+                    Ok::<_, io::Error>(render(&bytes).unwrap_or_else(|| {
+                        (String::from_utf8_lossy(&bytes).into_owned(), None, None)
+                    }))
+                }
+                Output::Spill(tmp, file) => {
+                    drop(file);
+                    let path = tmp.path().join("output");
+                    // Rank the private capture, never a path supplied by a tool or a hook.
+                    if preview.is_some()
+                        && let Ok(bytes) = std::fs::read(&path)
+                        && let Some(result) = render(&bytes)
+                    {
+                        return Ok(result);
+                    }
+                    let sp = spill_output(File::open(&path)?, &wd, len).unwrap_or_else(|_| {
+                        let _ = tmp.keep();
+                        path
+                    });
+                    Ok((read_output(&sp, len, capped)?, Some(sp), None))
+                }
+                _ => unreachable!("foreground Bash owns its captured output"),
+            }
         })
         .await
         .map_err(io::Error::other)??,
-        _ => unreachable!("foreground Bash owns its captured output"),
     };
     guard.disarm();
     let fmt_out = |mut o: String, st: &str| {
@@ -194,6 +231,11 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     let mut meta = json!({"cwd": cwd_s, "truncated": spilled.is_some()});
     if let Some(sp) = spilled {
         meta["outputPath"] = json!(display_path(&sp));
+    }
+    if let Some(uri) = artifact {
+        meta["artifact"] = json!(uri);
+        meta["originalBytes"] = json!(len);
+        meta["compressionStrategy"] = json!("ranked");
     }
     let capture_stopped = matches!(outcome, GroupOutcome::CaptureLimit);
     let status = capped.then(|| {
@@ -238,6 +280,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     };
     if let Some(note) = status {
         result["status"] = json!(note);
+    }
+    if result["metadata"]["artifact"].is_string() {
+        result["metadata"]["returnedBytes"] = json!(result["output"].as_str().map_or(0, str::len));
     }
     cap(result)
 }
@@ -479,7 +524,7 @@ fn read_output(path: &Path, len: u64, capped: bool) -> io::Result<String> {
     ))
 }
 
-fn spill_output(src: &Path, wd: &Path, len: u64) -> io::Result<PathBuf> {
+fn spill_output(src: impl io::Read, wd: &Path, len: u64) -> io::Result<PathBuf> {
     // Step through `.hya/tool-output` by descriptor so a symlink at either level
     // cannot redirect the write or the pruning.
     let mut dir = File::open(wd)?;
@@ -509,7 +554,7 @@ fn spill_output(src: &Path, wd: &Path, len: u64) -> io::Result<PathBuf> {
     })?;
     // SAFETY: `fd` was just opened and is owned by nothing else.
     let mut dst = unsafe { File::from_raw_fd(fd) };
-    if let Err(e) = io::copy(&mut File::open(src)?.take(len), &mut dst).and_then(|_| {
+    if let Err(e) = io::copy(&mut src.take(len), &mut dst).and_then(|_| {
         drop(dst);
         cvt(unsafe {
             libc::renameat(

@@ -27,7 +27,7 @@ use crate::tool::{
 };
 
 static NEXT_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
-const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
 
 str_enum! { #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum HandleScheme { Artifact => "artifact", Skill => "skill", Local => "local" } }
 
@@ -78,6 +78,9 @@ pub enum Projection {
     },
     Tail {
         lines: usize,
+    },
+    Search {
+        query: String,
     },
     Grep {
         pattern: String,
@@ -181,10 +184,24 @@ impl TryFrom<String> for ArtifactId {
     type Error = HandleError;
 
     fn try_from(t: String) -> Result<Self, HandleError> {
-        if t.is_empty()
-            || !t
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        // Foreground Bash already persists large captures under this exact
+        // basename. Reuse that file, its normal expiry and root checks.
+        let bash = t
+            .strip_prefix("tool_")
+            .and_then(|s| s.strip_suffix(".txt"))
+            .is_some_and(|s| {
+                let mut fields = s.split('_');
+                (0..3).all(|_| {
+                    fields
+                        .next()
+                        .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+                }) && fields.next().is_none()
+            });
+        if !bash
+            && (t.is_empty()
+                || !t
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
         {
             return Err(HandleError::MalformedPath(t));
         }
@@ -422,6 +439,14 @@ impl Projection {
             },
             "head" => Ok(Self::Head { lines: cnt(v)? }),
             "tail" => Ok(Self::Tail { lines: cnt(v)? }),
+            "search" if v.len() <= 1024 && v.chars().any(char::is_alphanumeric) => {
+                Ok(Self::Search {
+                    query: v.replace("%20", " "),
+                })
+            }
+            "search" => Err(HandleError::MalformedQuery(
+                "search needs words (up to 1024 bytes)".into(),
+            )),
             "grep" => Ok(Self::Grep { pattern: v.into() }),
             "q" => Ok(Self::Query { path: v.into() }),
             o => Err(HandleError::UnknownQueryKey(o.into())),
@@ -437,6 +462,7 @@ impl Projection {
             Self::Lines { start, end: None } => format!("?lines={start}"),
             Self::Head { lines } => format!("?head={lines}"),
             Self::Tail { lines } => format!("?tail={lines}"),
+            Self::Search { query } => format!("?search={query}"),
             Self::Grep { pattern } => format!("?grep={pattern}"),
             Self::Query { path } => format!("?q={path}"),
         }
@@ -484,6 +510,11 @@ impl FromStr for HandleRef {
             None => (rest, Projection::Whole),
         };
         validate_path(path)?;
+        if matches!(projection, Projection::Search { .. }) && scheme != HandleScheme::Artifact {
+            return Err(HandleError::MalformedQuery(
+                "search requires artifact://".into(),
+            ));
+        }
         Ok(Self {
             scheme,
             path: path.into(),
@@ -876,6 +907,7 @@ fn apply_projection(body: &str, proj: &Projection) -> Result<String, HandleError
                 .lines()
                 .skip(body.lines().count().saturating_sub(*lines)),
         )),
+        Projection::Search { query } => Ok(super::preview::search(body, query)),
         Projection::Grep { pattern } => {
             let re = regex::Regex::new(pattern)
                 .map_err(|e| HandleError::MalformedQuery(format!("grep={pattern}: {e}")))?;

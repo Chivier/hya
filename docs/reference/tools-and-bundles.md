@@ -101,6 +101,47 @@ processes with `background: true, service: true`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
+### Ranked tool results and artifact search
+
+When the model has the standard `read` tool, Hya can shorten direct foreground
+`bash` results and text-only MCP results larger than 4,096 bytes, up to 16 MiB.
+The model receives selected excerpts in source order, the original byte count,
+and an `artifact://` handle. Bash keeps the exit status or timeout notice.
+If the capture limit stops a command, only the captured bytes are available.
+
+Hya ranks lines using words from the current user request, common diagnostic
+markers, and unusual lines in repeated logs. For a JSON array of objects up to
+2 MiB and 10,000 records, it can select rows with rare field values. Line and
+row numbers start at 1. A row number refers to an array position, independent
+of how the original JSON was formatted. A preview may omit important lines.
+Use `read` for exact text or `?q=.271.status` for a zero-based JSON path.
+
+| Example `read` path | Result |
+|---|---|
+| `artifact://ID?search=payment timeout` | Ranked lines or JSON rows matching either word, case insensitive |
+| `artifact://A,B?search=timeout` | Separate results for up to four specified IDs |
+| `artifact://recent?search=timeout` | Up to four recent ranked results in the current model transcript, newest first |
+| `artifact://ID?lines=450-465` | Exact source lines around a match |
+
+Replace each ID with the value after `artifact://` in a tool result. Use spaces
+between search terms. Search accepts up to 1,024 bytes and uses the first 16
+distinct terms of up to 96 bytes each. The `read` tool checks access to each
+source in the current worktree. It never scans the output directory for
+other sessions. Multi-source and recent searches are features of the built-in
+`read` tool. If history was compacted, use the explicit ID when available.
+
+The excerpt budget uses one eighth of the estimated remaining model window,
+clamped to 800–2,000 estimated tokens for Bash and 800–1,500 for MCP. Handles
+and status notices are additional. Search shares 2,000 estimated tokens across
+the requested sources. Search runs on demand and needs no separate index.
+Bash reuses its expiring capture file. MCP saves the normalized text in the
+worktree's artifact store. The result metadata includes `artifact`,
+`originalBytes`, `returnedBytes` and `compressionStrategy` (`ranked`).
+
+Small results, explicit file reads, direct user shell commands, Code Mode's
+internal calls and the Actions view keep their existing behavior. If storage
+is unavailable or the output exceeds 16 MiB, the usual output limits apply.
+
 ### Background jobs
 
 Use `bash` with `background: true` for long builds, test runs, and services. For a finite
