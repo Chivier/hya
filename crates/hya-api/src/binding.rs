@@ -29,7 +29,8 @@ pub struct Route {
 macro_rules! routes {
     ($($grpc:literal $method:ident $path:literal $request:ident $response:ident;)*) => {
         /// Mappings generated from the v2 service definitions.
-        pub const ROUTES: &[Route] = &[$(Route {
+        /// A single static instantiates the codecs here, alongside the wire types.
+        pub static ROUTES: &[Route] = &[$(Route {
             grpc: $grpc, method: stringify!($method), path: $path,
             request: request_fields::<pb::$request>, response: response_message::<pb::$response>,
         },)*];
