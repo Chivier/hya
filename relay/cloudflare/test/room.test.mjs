@@ -98,6 +98,27 @@ test("registration proves the room identity and binds challenge and token hash",
   assert.equal(wake().control(), host);
 });
 
+test("an active host can answer a heartbeat while verifying its token update", async () => {
+  const { add, wake } = group();
+  const key = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const pub = new Uint8Array(await crypto.subtle.exportKey("raw", key.publicKey));
+  const nonce = random(), digest = random();
+  const room = wake();
+  const host = add("host", { active: true, until: 0, epoch: "old", pub, nonce, tokenHash: random() });
+  const transcript = bytes(encode("hya.relay.v1/update-open-token/v1\0"), nonce, digest);
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", key.privateKey, transcript));
+  const pending = message(room, host, frame(3, bytes(frame(1, digest), frame(2, sig))));
+  assert.equal(host.state.busy, true);
+  const ping = new Uint8Array([8, 7]);
+  await message(room, host, frame(2, ping));
+  await pending;
+  assert.equal(room.control(), host);
+  assert.deepEqual(host.sent, [frame(3, pong(ping)), frame(6)]);
+  assert.deepEqual(host.state.tokenHash, digest);
+  assert.notEqual(host.state.epoch, "old");
+  assert.ok(!host.state.busy);
+});
+
 test("hibernation keeps streams paired, duplicate Accept and bad Open cannot steal a splice", async () => {
   const { add, wake, accept, open, id } = await connected();
   const duplicate = add("accept");
