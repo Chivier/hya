@@ -508,6 +508,37 @@ fn openai_chat_meets_the_canonical_decoding_contract() {
 }
 
 #[test]
+fn openai_chat_merges_cumulative_usage_before_splitting_cached_input() {
+    // A provider can report the inclusive prompt total and its cache breakdown
+    // in different frames. Unknown fields exercise the permissive decoder.
+    let totals = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":3}}"#;
+    let details = r#"{"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":64,"cache_creation_tokens":9},"completion_tokens_details":{"reasoning_tokens":1}}}"#;
+    let full = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":64,"cache_creation_tokens":9},"completion_tokens_details":{"reasoning_tokens":1}}}"#;
+    let extra =
+        r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":3,"vendor":true}}"#;
+    let growing = r#"{"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":12}}}"#;
+    for (first, second) in [
+        (totals, details),
+        (details, totals),
+        (totals, full),
+        (full, totals),
+        (full, full),
+        (growing, full),
+        (extra, full),
+        (full, extra),
+    ] {
+        let events = decode_with(&OpenAiChatProtocol, &[first, second, "[DONE]"]);
+        let usage = finished_tokens(&events).unwrap();
+        assert_eq!(usage.prompt(), 100, "{first} then {second}");
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (27, 64, 9)
+        );
+        assert_eq!((usage.output, usage.reasoning), (3, 1));
+    }
+}
+
+#[test]
 fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
     // 1. Decodes reasoning_content -> closes before text -> closes before tool_calls.
     let events = decode_with(
