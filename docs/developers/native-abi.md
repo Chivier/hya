@@ -269,6 +269,20 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 | `Interactions` | `15` | List and respond to pending permissions and questions within the calling bundle's session scope. |
 
+#### Tool steps in a projection
+
+`SessionStore.ReadProjection` returns `ProjectedMessage.step_starts` (JSON
+`stepStarts`) as zero-based part offsets in the selected view. Equal offsets
+represent steps with no visible parts. Older snapshots or hosts may omit
+boundaries. Do not infer a batch size from adjacent tool calls alone.
+When rendering model history, Hya keeps tools requested together in one
+assistant entry and starts another entry for the next recorded decision.
+These entries share their source transcript ID. Only the final entry carries
+the usage totals and the image replay cursor. The stored conversation and
+the native rewrite transcript keep one assistant row per turn, so pagination
+by message ID and access to later tool parts stay unambiguous. The host
+rebuilds snapshots from older reducer versions using the original events.
+
 #### Identify and cancel a running turn
 
 `TurnRunner` revision 2, introduced in host **0.63.0**, assigns an opaque

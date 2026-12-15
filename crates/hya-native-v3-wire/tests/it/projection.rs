@@ -409,6 +409,7 @@ fn projection_provider_data_and_step_boundaries() {
     ];
     let before_del = Projection::from_events(&log[..9]);
     assert_eq!(before_del.session.messages[0].last_step_start, Some(1));
+    assert_eq!(before_del.session.messages[0].step_starts, [0, 1]);
     assert_eq!(
         before_del.session.messages[0].parts[0],
         PartProjection::Reasoning {
@@ -427,6 +428,7 @@ fn projection_provider_data_and_step_boundaries() {
     let full = Projection::from_events(&log);
     assert_eq!(resumed, full);
     assert_eq!(full.session.messages[0].last_step_start, Some(0));
+    assert_eq!(full.session.messages[0].step_starts, [0, 0]);
     assert_eq!(full.session.messages[0].parts.len(), 1);
     assert_eq!(full.session.messages[0].parts[0].id(), t_part);
 }

@@ -129,7 +129,7 @@ impl Tool for StdTool {
             ),
             Self::Bash => closed(
                 BASH,
-                "Run `bash -c` in the workdir (`sh -c` fallback). Foreground calls return when the shell exits. On Linux and macOS, leftover children stop when hya exits. A timeout kills the process group and returns captured output. Output above 30,000 bytes shows the first 10,000 and last 20,000 bytes plus the full output path. `background: true` returns a job id and a log under `.hya/jobs/`. Headless waits for finite jobs and delivers completion notices, up to the final window when budgeted. For a server or watcher that must survive headless exit, set `background: true, service: true`. Check readiness in a separate foreground call, for example by curling its port. Manage jobs with `job`.",
+                "Run `bash -c` in the workdir (`sh -c` fallback). Use documented command forms literally. When allowed, group independent read-only lookups in one response as separate calls. Wait for prerequisites and approvals before dependent actions or writes. Reuse evidence until the relevant state changes. Foreground calls return when the shell exits. On Linux and macOS, leftover children stop when hya exits. A timeout kills the process group and returns captured output. Output above 30,000 bytes shows the first 10,000 and last 20,000 bytes plus the full output path. `background: true` returns a job id and a log under `.hya/jobs/`. Headless waits for finite jobs and delivers completion notices, up to the final window when budgeted. For a server or watcher that must survive headless exit, set `background: true, service: true`. Check readiness in a separate foreground call, for example by curling its port. Manage jobs with `job`.",
                 json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Seconds (foreground default {}). The run budget can shorten it. Optional for finite jobs. Omit with service: true.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}, "service": {"type": "boolean", "description": "Survive headless exit. Requires background: true. Omit tty and timeout."}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Finite background jobs only: enable job input in a terminal (default false)"}}),
                 &["command"],
             ),
@@ -283,6 +283,67 @@ pub fn rewrite_schema() -> ToolSchema {
 }
 pub fn todo_schema() -> ToolSchema {
     StdTool::Todo.schema()
+}
+
+fn action_fields(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match name {
+        BASH => Some((
+            "Run one foreground command. Issue independent reads as separate calls in the same response.",
+            &["command"],
+        )),
+        "write" => Some((
+            "Create or replace a file with the exact text requested.",
+            &["path", "content"],
+        )),
+        _ => None,
+    }
+}
+
+// Intersect the normal visibility decision with the two standard schemas.
+// Never restore a hidden tool or reinterpret a plugin's own parameters.
+pub(crate) fn action_schemas(tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
+    tools
+        .into_iter()
+        .filter_map(|mut schema| {
+            let (description, fields) = action_fields(schema.name.as_str())?;
+            if ![StdTool::Bash, StdTool::Write].iter().any(|t| {
+                t.name() == schema.name.as_str() && t.schema().input_schema == schema.input_schema
+            }) {
+                return None;
+            }
+            let props = schema.input_schema.get_mut("properties")?.as_object_mut()?;
+            props.retain(|k, _| fields.contains(&k.as_str()));
+            for field in props.values_mut() {
+                field.as_object_mut()?.remove("description");
+            }
+            schema.description = description.into();
+            Some(schema)
+        })
+        .collect()
+}
+
+pub(crate) fn check_action(
+    offered: &[ToolSchema],
+    name: &str,
+    input: &Value,
+) -> Result<(), ToolError> {
+    let Some((_, fields)) =
+        action_fields(name).filter(|_| offered.iter().any(|s| s.name.as_str() == name))
+    else {
+        return Err(ToolError::Input(format!("unavailable action: {name}")));
+    };
+    if !input.as_object().is_some_and(|m| {
+        m.len() == fields.len()
+            && fields
+                .iter()
+                .all(|f| m.get(*f).is_some_and(Value::is_string))
+    }) {
+        return Err(ToolError::Input(format!(
+            "{name} requires only these string fields: {}",
+            fields.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn cap(v: Value) -> Result<Value, ToolError> {
@@ -762,6 +823,58 @@ mod tests {
     use super::*;
     use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn actions_preserve_visibility_and_only_project_standard_tools() {
+        let mut changed = StdTool::Write.schema();
+        changed.input_schema["properties"]["content"]["type"] = json!("number");
+        let mut alias = StdTool::Bash.schema();
+        alias.name = "shell".into();
+        let projected = action_schemas(vec![
+            StdTool::Read.schema(),
+            StdTool::Todo.schema(),
+            changed,
+            alias,
+            StdTool::Bash.schema(),
+        ]);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].name.as_str(), "bash");
+        assert_eq!(
+            projected[0].input_schema["properties"],
+            json!({"command":{"type":"string"}})
+        );
+        let cmd = json!({"command":"echo hello"});
+        assert!(check_action(&projected, "bash", &cmd).is_ok());
+        assert!(check_action(&projected, "shell", &cmd).is_err());
+        assert!(check_action(&projected, "write", &json!({"path":"a","content":"b"})).is_err());
+        assert!(check_action(&[], "bash", &cmd).is_err());
+    }
+
+    #[test]
+    fn actions_reject_unadvertised_options_types_and_missing_parameters() {
+        let tools = action_schemas(vec![StdTool::Bash.schema(), StdTool::Write.schema()]);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            tools[1].input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(check_action(&tools, "write", &json!({"path":"a","content":"b"})).is_ok());
+        for (name, args) in [
+            ("bash", json!({"command":"id","background":true})),
+            ("bash", json!({"command":"id","cwd":"elsewhere"})),
+            ("bash", json!({"command":["id"]})),
+            ("write", json!({"path":"a"})),
+            ("write", json!({"path":"a","content":null})),
+            ("write", json!({"path":"a","content":"b","append":true})),
+            ("edit", json!({})),
+            ("skill", json!({"name":"example"})),
+        ] {
+            assert!(check_action(&tools, name, &args).is_err());
+        }
+    }
 
     #[test]
     fn todo_ops_apply_and_validate() {

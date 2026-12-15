@@ -130,6 +130,9 @@ message ProjectedMessage {
   // references select attachments from the containing ReadProjection packet.
   AttachmentRef message_body = 12;
   RecordedCost cost = 13;
+  // Part offsets in the selected projection, one per recorded model step.
+  // Equal offsets denote empty steps. Older hosts omit this field.
+  repeated uint64 step_starts = 14;
 }
 
 message ExtensionState {

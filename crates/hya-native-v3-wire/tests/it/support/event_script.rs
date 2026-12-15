@@ -94,7 +94,7 @@ impl Script {
 
     fn step(&mut self) -> Event {
         let session = self.session;
-        match self.rng.below(30) {
+        match self.rng.below(31) {
             0 | 1 => {
                 let message = MessageId::from_uuid(self.uuid());
                 self.messages.push((message, Vec::new()));
@@ -347,6 +347,15 @@ impl Script {
             28 => Event::SessionEphemeralSet {
                 session,
                 ephemeral: self.rng.chance(50),
+            },
+            30 => match self.message() {
+                Some((message, _)) => Event::StepStarted {
+                    session,
+                    message,
+                    step: 1,
+                    view: None,
+                },
+                None => self.title(),
             },
             _ => self.title(),
         }

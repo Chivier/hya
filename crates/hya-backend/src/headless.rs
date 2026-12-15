@@ -698,6 +698,7 @@ pub(crate) enum ExecOutput {
 
 pub(crate) struct ExecRun {
     pub(crate) prompt: String,
+    pub(crate) actions: Option<crate::cli_args::ActionOutput>,
     pub(crate) output: ExecOutput,
     pub(crate) time_budget: Option<u64>,
     pub(crate) trust_override: bool,
@@ -811,6 +812,7 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 run.output,
                 run.time_budget,
                 existing,
+                run.actions,
             )
             .await
         }
@@ -824,6 +826,7 @@ async fn cmd_exec(
     output: ExecOutput,
     budget: Option<u64>,
     existing: Option<SessionId>,
+    actions: Option<crate::cli_args::ActionOutput>,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     if let Some(secs) = budget {
@@ -850,7 +853,10 @@ async fn cmd_exec(
         }
     };
     let body = async {
-        let eng = rt.built.engine();
+        let engine = rt.built.engine();
+        let focused =
+            actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
+        let eng = focused.as_ref().unwrap_or(&engine);
         let mut jp = (output != ExecOutput::Transcript).then(|| {
             let ts = (output == ExecOutput::TreeJson).then(|| eng.store().clone());
             let (tx, rx) = oneshot::channel();
@@ -865,7 +871,7 @@ async fn cmd_exec(
             .run_work(
                 &mut sigs,
                 &cancel,
-                run_headless_lead(&eng, session, &rt.agent, cancel.clone(), prompt),
+                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt),
             )
             .await;
         let stopped = stop.is_some();

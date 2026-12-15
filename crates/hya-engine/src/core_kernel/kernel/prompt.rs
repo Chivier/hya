@@ -33,6 +33,29 @@ const RULES: [&str; 7] = [
 pub fn system_prompt(cwd: &Path) -> String {
     compose(cwd, |_| true, &[], None)
 }
+
+/// A terminal task can use a narrow tool vocabulary without losing its
+/// workspace or project policy. Never infer this mode from user content.
+pub(crate) fn actions(cwd: &Path) -> String {
+    format!(
+        "Follow the requested interface exactly. Group all currently independent reads \
+         as separate calls in one response. Never join shell commands. Serialize changes \
+         unless the task explicitly permits parallel changes and each is independent \
+         even if another fails. In that case issue separate calls in one response. \
+         Wait for every required result before dependent work. Check argument count, \
+         identifiers, units, versions, constraints and totals before acting. Never \
+         submit a guess.\n\
+         {}\n{}\n{}\n{}\n\
+         Use write for artifacts. Reconcile the content with source evidence. A write \
+         receipt confirms the write alone. Verify through permitted interfaces. \
+         Do not retry a denied check through another command. End briefly.\n<cwd>\n{}\n</cwd>",
+        RULES[0],
+        RULES[3],
+        RULES[4],
+        RULES[5],
+        cwd.display()
+    )
+}
 #[must_use]
 pub fn compose(
     cwd: &Path,
@@ -82,6 +105,21 @@ pub fn compose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_keep_workspace_receipt_and_verification_rules() {
+        let prompt = actions(Path::new("/bounded"));
+        for i in [0, 3, 4, 5] {
+            assert!(prompt.contains(RULES[i]));
+        }
+        assert!(prompt.contains("<cwd>\n/bounded\n</cwd>"));
+        assert!(prompt.contains("independent reads") && prompt.contains("Serialize changes"));
+        assert!(prompt.contains("explicitly permits parallel changes"));
+        assert!(prompt.contains("even if another fails"));
+        assert!(prompt.contains("Do not retry a denied check"));
+        assert!(!prompt.contains("- grep:"));
+        assert!(!system_prompt(Path::new("/bounded")).contains("Serialize changes"));
+    }
 
     #[test]
     fn prompt_composes_tools_file_rules_and_deduplicates_extras() {

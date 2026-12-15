@@ -2191,11 +2191,27 @@ async fn compaction_commit_is_atomic_single_transaction() {
         )
         .await
         .unwrap();
+    // Recovery advice stays in the transcript after the assistant has
+    // finished. It must never become the id returned by manual compaction.
+    let notice = MessageId::new();
+    engine
+        .store()
+        .append_events(
+            session,
+            hya_backend::core_kernel::kernel::round::system_message_events(
+                session,
+                notice,
+                "[hya] Tool feedback: check the interface.".into(),
+            ),
+        )
+        .await
+        .unwrap();
     let before: i64 = sqlx::query_scalar("PRAGMA data_version")
         .fetch_one(&mut observer)
         .await
         .unwrap();
     let marker = engine.summarize_session(session).await.unwrap();
+    assert_ne!(marker, notice);
     let after: i64 = sqlx::query_scalar("PRAGMA data_version")
         .fetch_one(&mut observer)
         .await

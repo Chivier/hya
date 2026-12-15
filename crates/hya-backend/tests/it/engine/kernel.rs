@@ -2827,12 +2827,21 @@ async fn bash_timeout_kills_group_and_returns_partial_output() {
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: signal 0 probes the reaped group leader.
-        assert_eq!(unsafe { libc::kill(pgid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
+        assert!(pgid > 1);
+        // A stopped group can still have a zombie leader until the
+        // supervisor's asynchronous reap runs after the timeout reply.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // SAFETY: signal 0 probes only the test's group leader.
+            while unsafe { libc::kill(pgid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        })
+        .await
+        .expect("timed-out shell leader was not reaped");
         let pid = std::fs::read_to_string(dir.path().join("child")).unwrap();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_capture_writer_stopped(pid.trim()).await;

@@ -10,6 +10,12 @@ use crate::relay_net::server::{DEFAULT_DRAIN_TIMEOUT, ForwardedHeader};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hya_native_v3_wire::domain::SessionId;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ActionOutput {
+    Json,
+    Tables,
+}
+
 pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
 pub(crate) const DEFAULT_PROXY_BIND: &str = "0.0.0.0:8766";
 pub(crate) const DEFAULT_LISTEN: &str = "127.0.0.1:0";
@@ -118,6 +124,7 @@ cli_structs! {
         #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])] continue_session: bool,
         #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")] session: Option<String>,
         #[arg(long)] ephemeral: bool,
+        #[arg(long, requires = "ephemeral", num_args = 0..=1, require_equals = true, default_missing_value = "json", value_enum, help = "Offer foreground bash and file writing (requires --bare --ephemeral). Use --actions=tables for experimental table packing")] actions: Option<ActionOutput>,
     }
     RelayFlags [Args, Clone, Debug, Default, PartialEq, Eq] {
         #[arg(long = "relay", value_name = "URL")] relay: Option<String>,

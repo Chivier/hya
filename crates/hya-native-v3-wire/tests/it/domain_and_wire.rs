@@ -162,8 +162,37 @@ fn encrypted_reasoning_counts_the_measured_total_once_and_keeps_metadata() {
             last_step_start: Some(1),
             finish: None,
         };
-        TokenAccounting::new(mode)
-            .estimate_with_reasoning_policy(&[msg], ReasoningReplayPolicy::ProviderData)
+        let account = TokenAccounting::new(mode);
+        let policy = ReasoningReplayPolicy::ProviderData;
+        let combined = account.estimate_with_reasoning_policy(std::slice::from_ref(&msg), policy);
+        let mut first = msg.clone();
+        let mut last = msg;
+        if let Message::Assistant {
+            parts,
+            tokens,
+            last_step_start,
+            ..
+        } = &mut first
+        {
+            parts.truncate(1);
+            *tokens = None;
+            *last_step_start = None;
+        }
+        if let Message::Assistant {
+            parts,
+            last_step_start,
+            ..
+        } = &mut last
+        {
+            parts.remove(0);
+            *last_step_start = Some(0);
+        }
+        assert_eq!(
+            account.estimate_with_reasoning_policy(&[first, last], policy),
+            combined,
+            "replaying batches of one assistant message must not charge ciphertext twice",
+        );
+        combined
     };
     let usage = |reasoning, reasoning_unknown| {
         Some(TokenUsage {
@@ -532,6 +561,31 @@ fn codec_event_and_message_round_trips() {
     let wmsg = encode_message(&mut pkt, &big_msg).unwrap();
     assert!(!pkt.attachments.is_empty());
     assert_eq!(decode_message(&pkt, &wmsg).unwrap(), big_msg);
+
+    use hya_native_v3_wire::conversion::decode_projection;
+    use hya_native_v3_wire::wire::{Encoding, host};
+    let project = |step_starts| {
+        let view = host::ProjectionView {
+            messages: vec![host::ProjectedMessage {
+                message: Some(wmsg.clone()),
+                step_starts,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        decode_projection(&pkt, view, Encoding::Protobuf)
+    };
+    assert!(
+        project(vec![]).unwrap().session.messages[0]
+            .step_starts
+            .is_empty()
+    );
+    assert_eq!(
+        project(vec![0, 0, 1]).unwrap().session.messages[0].step_starts,
+        [0, 0, 1]
+    );
+    assert!(project(vec![1, 0]).is_err());
+    assert!(project(vec![0, 3]).is_err());
 }
 
 #[cfg(feature = "bundle-runtime")]

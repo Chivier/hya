@@ -413,6 +413,15 @@ pub struct ProjectedMessage {
     #[prost(message, optional, tag = "13")]
     #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
     pub cost: ::core::option::Option<RecordedCost>,
+    /// Part offsets in the selected projection, one per recorded model step.
+    /// Equal offsets denote empty steps. Older hosts omit this field.
+    #[prost(uint64, repeated, tag = "14")]
+    #[serde(
+        rename = "stepStarts",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_vec_str"
+    )]
+    pub step_starts: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

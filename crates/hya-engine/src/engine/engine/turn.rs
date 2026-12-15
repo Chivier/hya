@@ -293,6 +293,7 @@ pub(super) mod messages {
         init: Option<&str>,
         tools: &[ToolSchema],
         reg: &ToolRegistrySnapshot,
+        actions: bool,
     ) -> String {
         let offered = |n: &str| tools.iter().any(|s| s.name.as_str() == n);
         let lines: Vec<_> = tools
@@ -304,12 +305,16 @@ pub(super) mod messages {
                     .map(|l| (n, l))
             })
             .collect();
-        let kernel = crate::core_kernel::kernel::prompt::compose(
-            wd,
-            offered,
-            &lines,
-            reg.file_operations_rule(offered),
-        );
+        let kernel = if actions {
+            crate::core_kernel::kernel::prompt::actions(wd)
+        } else {
+            crate::core_kernel::kernel::prompt::compose(
+                wd,
+                offered,
+                &lines,
+                reg.file_operations_rule(offered),
+            )
+        };
         [
             Some(kernel.as_str()),
             Some(agent.system_prompt.trim_end()),
@@ -489,7 +494,7 @@ pub(super) mod rewrite_host {
     use super::super::tool_completion::lock;
     use super::super::{AgentSpec, SessionEngine};
     use super::messages::AttachmentData;
-    use crate::core_kernel::{CoreError, kernel::request::projection_to_messages};
+    use crate::core_kernel::{CoreError, kernel::request::projection_to_transcript};
     use crate::engine::bus::CompactionProgress;
     use crate::engine::hooks::{
         NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
@@ -777,7 +782,7 @@ pub(super) mod rewrite_host {
             p: &'a Projection,
         ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
             Box::pin(async move {
-                Ok(projection_to_messages(
+                Ok(projection_to_transcript(
                     &self.agent.name,
                     p,
                     self.model,
@@ -2116,7 +2121,11 @@ impl SessionEngine {
                             discover_context_files_async(workdir.clone()).await
                         };
                         let mut text = render_environment_and_context(&env, &files);
-                        if let Some(sk) = tc.resources.directory_skills_prompt_section() {
+                        // The actions profile cannot call the skill tool. Keep the
+                        // environment and project files, omit the unusable catalog.
+                        if self.action_mode.is_none()
+                            && let Some(sk) = tc.resources.directory_skills_prompt_section()
+                        {
                             text.push('\n');
                             text.push_str(&sk);
                         }
@@ -2158,6 +2167,7 @@ impl SessionEngine {
                     prompt_context.initial.as_deref(),
                     &tools,
                     tc.binding.tools(),
+                    self.action_mode.is_some(),
                 );
                 let prompt = RoundPrompt::new(
                     tc.binding.generation(),
@@ -2354,6 +2364,12 @@ impl SessionEngine {
         let vis = self.tool_visibility_outcome(s, agent, res, d).await;
         let gen_ = self.generation_for_session(Some(s));
         let code_tool = gen_.code_tool.as_ref();
+        if self.action_mode.is_some() {
+            // This per-run subset must never enter the normal shared cache.
+            return kernel::tools::action_schemas(messages::filtered_tool_schemas(
+                res, &vis, code_tool, m,
+            ));
+        }
         if matches!(vis, ToolVisibilityOutcome::Preserve) {
             let key = (
                 Arc::as_ptr(res) as usize,
@@ -2983,12 +2999,13 @@ impl EngineHarness<'_> {
             .transcript
             .seq()
             .and_then(|seq| self.transcript_changes.take(seq, proj.last_seq));
-        self.s.transcript.update(
+        self.s.transcript.update_profile(
             &self.tc.agent.name,
             proj,
             &self.model,
             &self.s.attachments,
             changes.as_deref(),
+            self.tc.engine.action_mode,
         );
         self.s
             .request_bodies
@@ -3045,6 +3062,7 @@ impl EngineHarness<'_> {
             init,
             &tools,
             self.tc.binding.tools(),
+            self.tc.engine.action_mode.is_some(),
         );
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
@@ -3283,6 +3301,10 @@ impl ToolGate for EngineHarness<'_> {
 }
 
 impl Harness for EngineHarness<'_> {
+    fn offered_tools(&self) -> &[ToolSchema] {
+        self.prompt.tools.as_deref().unwrap_or(&self.s.offered)
+    }
+
     fn before_round<'a>(
         &'a mut self,
         proj: &'a Projection,
@@ -3453,6 +3475,13 @@ impl Harness for EngineHarness<'_> {
                 self.s.transcript.take_messages(),
                 effort,
             );
+            if let Some(route) = self.routes.resolve(&self.model) {
+                kernel::request::fit_tool_feedback(
+                    &mut req,
+                    view.projection,
+                    rewrite_host::resolved_window(&route, 0),
+                );
+            }
             if let Some(hooks) = self
                 .engine
                 .active_hook_dispatcher(self.session)

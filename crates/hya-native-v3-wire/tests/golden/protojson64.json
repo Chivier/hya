@@ -269,7 +269,8 @@
     "createdMillis": "-9223372036854775808",
     "updatedMillis": "-9223372036854775808",
     "configGeneration": "18446744073709551615",
-    "foldedParts": "18446744073709551615"
+    "foldedParts": "18446744073709551615",
+    "stepStarts": ["0", "9007199254740993", "18446744073709551615"]
   },
   "hya.native.v3.host.ProjectionView": {
     "revision": "18446744073709551615",

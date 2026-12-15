@@ -159,6 +159,81 @@ hya -p <PROMPT | ->
 | `-c, --continue` | Continue the latest active session on `--db` (conflicts with `-s` and `--ephemeral`). |
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
+| `--actions` | Limit the model to foreground `bash(command)` and `write(path, content)`. Requires `exec --ephemeral --bare` with project instructions enabled. |
+| `--actions=tables` | Experimentally pack repeated field names in large JSON record sets. Same tool and permission limits as `--actions`. |
+
+#### Bounded workflows
+
+Use `hya exec --ephemeral --bare --actions --json '<prompt>'` for a single
+workflow with a known shell interface and a file deliverable. This profile
+asks the model to group independent reads in one response, issue each as a
+separate call and serialize state changes. It allows grouping changes only
+when the task explicitly permits parallel changes and each remains independent
+even if a peer fails. The model chooses the calls. The host still checks each
+call and schedules it according to declared effects. A write receipt confirms
+the write alone. The model is asked to check the result independently within
+the permitted interface and report any verification limits.
+
+The profile omits the directory skills catalog and the general coding
+tool descriptions. It keeps project instructions, tool visibility and
+permission checks. All parameters are required strings. Extra fields,
+including background execution, are rejected. The shell can still run
+any command your policy permits. Use a dedicated permissions file and
+workspace to restrict access. This profile cannot resume a session or
+be combined with `--pure`. Other invocations keep the usual tool set.
+
+In this profile the model sees compact JSON when a successful foreground
+command returns a single complete JSON object or array. It removes whitespace
+outside strings. Plain `--actions` preserves record structure.
+
+Only with `--actions=tables`, large arrays of flat records with identical
+ordered keys can be shown as `$columns` and `$rows` with a legend. The
+positional format can lead to misread fields and extra model turns. Prefer
+plain `--actions` for approval and accounting work. This view is limited to
+top-level arrays and arrays directly inside an envelope. It requires an exact
+JSON round trip after whitespace removal, no conflicting field names and at
+least 25% fewer bytes including the legend. Every value and row stays in order.
+Number spelling, string escapes, key order and the exit marker are preserved.
+Nonzero exits, timeouts, truncated output and mixed text stay intact. The
+original tool events and `--json` output retain the captured text. Omit
+`--actions` for tasks requiring the original document layout or syntax.
+
+#### Feedback after tool calls
+
+Hya keeps the original tool groups when sending history to the model. It can
+offer a one-request reminder after every call in a step has returned. Run
+`hya exec --ephemeral --json '<prompt>'` to inspect the `step_started`,
+`tool_call_requested`, `tool_result` and `tool_error` events. A
+`step_finished` event can precede the tool results. The reminder appears as
+a system event with text beginning `[hya] Tool feedback:` and reaches the
+model at user priority.
+
+- On the first, third and sixth consecutive steps with the same recognized
+  argument error, Hya points back to the interface. When available, it lists
+  the offered tool's field names and marks optional fields with `?`. For a
+  matching shell command, it can quote the current short user request (at
+  most 4,096 UTF-8 bytes) at user priority. If the request contains one
+  group of two to four short literal alternatives with the same verb,
+  it can highlight the original phrases. Their conditions still apply.
+  Request hooks may see this text. Hya does not copy the quote into the
+  event log or conversation summary. If the initial route's context window
+  would overflow, Hya drops the quote first, then the optional reminder.
+  A refusal, a completed turn or a new user instruction ends the reminder.
+- A batch with several identical failures counts once. Mixed outcomes, a
+  permission denial, an incomplete attempt or a normal business response
+  break the streak. Shell feedback requires a simple foreground command
+  and a small, complete JSON object. Shell output never supplies instruction
+  text for a reminder.
+- A reported commitment prompts the model to retain the receipt and finish
+  the requested delivery. An uncertain outcome with an operation identifier
+  prompts a status check. The service remains responsible for idempotency
+  and authorization. Feedback cannot grant permission, execute a retry,
+  force an exit or verify the outcome.
+
+Tracing records `first_output_ms` from the start of a provider attempt to
+the first nonempty text or reasoning delta, or tool input. The event is
+`slow_first_output` at ten seconds or more. It is emitted on arrival and
+leaves the timeout and retry policy unchanged.
 
 ### `hya goal` (`[from: hya/goal]`)
 

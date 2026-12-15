@@ -8,12 +8,20 @@ use crate::{
 use hya_native_v3_wire::domain::{
     AgentName, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part as P, PartId,
     PartProjection as PP, Projection, Role, ToolPartState as TS, ToolSchema,
-    context::{REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy},
+    context::{
+        REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy, TOOL_RECOVERY_NOTICE_PREFIX,
+    },
     context_tokens::TokenAccounting,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionView {
+    Json,
+    Tables,
+}
 
 pub type AttachmentData = HashMap<String, String>;
 pub fn request(
@@ -60,6 +68,27 @@ pub fn projection_to_messages(
     model: &ModelRef,
     att: &AttachmentData,
 ) -> Vec<Message> {
+    render_projection(agent, proj, model, att, true)
+}
+
+/// Rewriters page by message id and spill parts by (message id, part id).
+/// Keep each id addressable as one row even when a model sees multiple batches.
+pub(crate) fn projection_to_transcript(
+    agent: &AgentName,
+    proj: &Projection,
+    model: &ModelRef,
+    att: &AttachmentData,
+) -> Vec<Message> {
+    render_projection(agent, proj, model, att, false)
+}
+
+fn render_projection(
+    agent: &AgentName,
+    proj: &Projection,
+    model: &ModelRef,
+    att: &AttachmentData,
+    split_batches: bool,
+) -> Vec<Message> {
     let msgs = compacted_messages(proj);
     let is_a = |r: &&MessageProjection| r.role == Role::Assistant;
     let latest_a = proj.session.messages.iter().rfind(is_a);
@@ -80,29 +109,74 @@ pub fn projection_to_messages(
         }
     }
     let refused = refused_turns(proj);
+    // Check the actual last turn before excluding refusals. Otherwise a
+    // trailing recovery notice could recall a different, earlier request.
+    let recovery_active = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role != Role::System)
+        .is_some_and(|m| m.role == Role::Assistant && m.finish.is_none());
     let mut out = Vec::with_capacity(msgs.len());
+    let mut user_text = None;
     for r in msgs.iter().filter(|r| !refused.contains(&r.id)) {
         let msg = match r.role {
-            Role::User => Message::User {
-                id: r.id,
-                parts: user_parts(r, att),
-            },
+            Role::User => {
+                user_text = match r.parts.as_slice() {
+                    [PP::Text { text, .. }] => Some(text.as_str()),
+                    _ => None,
+                };
+                Message::User {
+                    id: r.id,
+                    parts: user_parts(r, att),
+                }
+            }
             Role::Assistant => {
-                let sp = sent_parts(r);
-                if sp.is_empty() {
+                if sent_parts(r).is_empty() {
                     continue;
+                }
+                // One transcript id may span many model requests. Emit the tool
+                // batches in their original order, without inventing text between
+                // them. Only the tail carries the aggregate usage and image cursor.
+                let model = r.served_model().unwrap_or(model);
+                let mut start = r.folded_parts;
+                let mut scanned = start;
+                let boundaries = if split_batches {
+                    r.step_starts.as_slice()
+                } else {
+                    &[]
+                };
+                for &end in boundaries {
+                    if end <= scanned || end >= r.parts.len() {
+                        continue;
+                    }
+                    let new_parts = &r.parts[scanned..end];
+                    scanned = end;
+                    if !new_parts.iter().any(|p| matches!(p, PP::Tool { .. })) {
+                        continue;
+                    }
+                    out.push(Message::Assistant {
+                        id: r.id,
+                        agent: agent.clone(),
+                        model: model.clone(),
+                        parts: map_parts(&r.parts[start..end]),
+                        finish: Some(FinishReason::ToolCalls),
+                        tokens: None,
+                        last_round: None,
+                        last_step_start: None,
+                    });
+                    start = end;
                 }
                 let last_step_start = r
                     .last_step_start
                     .filter(|_| vis_a == Some(r.id))
-                    .map(|s| s.saturating_sub(r.folded_parts));
+                    .map(|s| s.saturating_sub(start));
                 let current_usage = usage_in_current_context(r, marker);
                 let usage = r.usage.as_ref().filter(|_| current_usage);
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
-                    model: r.served_model().unwrap_or(model).clone(),
-                    parts: map_parts(sp),
+                    model: model.clone(),
+                    parts: map_parts(&r.parts[start..]),
                     finish: r.finish,
                     // A turn can span many requests before MessageFinished. A partial
                     // fold keeps the last round but invalidates the whole-turn total.
@@ -116,6 +190,9 @@ pub fn projection_to_messages(
             }
             Role::System => {
                 let text = collect_text(&r.parts);
+                if !recovery_active && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+                    continue;
+                }
                 let (dl, kn) = (bare && is_bare_transient(&text), is_kernel_notice(&text));
                 let transient = text.starts_with(CRITERIA_CHECKPOINT) || dl || kn;
                 let after_a = marker.is_none_or(|m| m.id < r.id)
@@ -124,10 +201,11 @@ pub fn projection_to_messages(
                     continue;
                 }
                 if dl || kn {
-                    Message::User {
-                        id: r.id,
-                        parts: map_parts(&r.parts),
+                    let mut parts = map_parts(&r.parts);
+                    if split_batches && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+                        super::recovery::recall(&mut parts, user_text);
                     }
+                    Message::User { id: r.id, parts }
                 } else {
                     Message::System {
                         id: r.id,
@@ -150,6 +228,7 @@ fn is_bare_transient(t: &str) -> bool {
 }
 fn is_kernel_notice(t: &str) -> bool {
     super::is_empty_turn_notice(t)
+        || t.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
         || t.starts_with("[hya] Reasoning replay notice:")
         || t.starts_with(REASONING_DEADLINE_NOTICE_PREFIX)
 }
@@ -326,6 +405,7 @@ pub struct RenderedTranscriptCache {
     messages: Vec<Message>,
     seq: Option<u64>,
     unchanged_prefix: usize,
+    action_views: ActionViews,
 }
 impl RenderedTranscriptCache {
     pub fn seq(&self) -> Option<u64> {
@@ -359,7 +439,20 @@ impl RenderedTranscriptCache {
         att: &AttachmentData,
         ch: Option<&[TranscriptChange]>,
     ) -> &[Message] {
-        let next = projection_to_messages(a, p, m, att);
+        self.update_profile(a, p, m, att, ch, None)
+    }
+    pub(crate) fn update_profile(
+        &mut self,
+        a: &AgentName,
+        p: &Projection,
+        m: &ModelRef,
+        att: &AttachmentData,
+        ch: Option<&[TranscriptChange]>,
+        actions: Option<ActionView>,
+    ) -> &[Message] {
+        let mut next = projection_to_messages(a, p, m, att);
+        // Apply the view before comparing prefixes, running hooks or estimating tokens.
+        self.action_views.render(&mut next, actions);
         self.unchanged_prefix = ch.map_or(0, |_| {
             self.messages
                 .iter()
@@ -391,11 +484,241 @@ impl RenderedTranscriptCache {
         }
     }
 }
+
+/// Reuse only large results still present in this transcript. Every entry is
+/// exact text, never an id or hash. Compaction never grows a capture, so at
+/// most twice the source budget is retained. Hooks see a separate copy.
+#[derive(Default)]
+struct ActionViews {
+    mode: Option<ActionView>,
+    entries: Vec<(Box<str>, Box<str>)>,
+}
+
+impl ActionViews {
+    const MIN_BYTES: usize = 1024;
+    const BUDGET: usize = 1024 * 1024;
+
+    fn render(&mut self, messages: &mut [Message], mode: Option<ActionView>) {
+        if self.mode != mode {
+            self.entries.clear();
+            self.mode = mode;
+        }
+        let Some(mode) = mode else { return };
+        let mut remaining = Self::BUDGET;
+        let mut index = 0;
+        for message in messages {
+            let Message::Assistant { parts, .. } = message else {
+                continue;
+            };
+            for part in parts {
+                let P::Tool {
+                    name,
+                    state: TS::Completed { output, .. },
+                    ..
+                } = part
+                else {
+                    continue;
+                };
+                if name.as_str() != super::tools::BASH {
+                    continue;
+                }
+                let Some(text) = action_capture(output) else {
+                    continue;
+                };
+                if !(Self::MIN_BYTES..=remaining).contains(&text.len()) {
+                    compact_json_text(text, mode);
+                    continue;
+                }
+                remaining -= text.len();
+                // A fold, eviction or replacement may change the order. Rebuild
+                // the suffix on a mismatch, preserving current output metadata.
+                if let Some((source, view)) = self.entries.get(index)
+                    && source.as_ref() == text.as_str()
+                {
+                    text.clear();
+                    text.push_str(view);
+                } else {
+                    self.entries.truncate(index);
+                    let source = Box::from(text.as_str());
+                    compact_json_text(text, mode);
+                    self.entries.push((source, Box::from(text.as_str())));
+                }
+                index += 1;
+            }
+        }
+        self.entries.truncate(index);
+    }
+}
+
+// Recheck these conditions even if a previous step had identical stdout.
+fn action_capture(output: &mut Value) -> Option<&mut String> {
+    if output.get("exit_code").and_then(Value::as_i64) != Some(0)
+        || output
+            .pointer("/metadata/truncated")
+            .and_then(Value::as_bool)
+            != Some(false)
+        || output.get("timed_out").is_some()
+    {
+        return None;
+    }
+    let Value::String(text) = output.get_mut("output")? else {
+        return None;
+    };
+    text.trim_start().starts_with(['{', '[']).then_some(text)
+}
+
+/// Compact a complete JSON document, never a diagnostic, partial capture,
+/// shell transcript or scalar. Re-encoding a Value could reorder keys, fold
+/// duplicate keys or round a number. Keep the original lexical tokens.
+fn compact_json_text(text: &mut String, mode: ActionView) {
+    const END: &str = "\n[exit code: 0]";
+    let Some(raw) = text.strip_suffix(END) else {
+        return;
+    };
+    let Ok(document) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    text.truncate(raw.len());
+    let (mut quoted, mut escaped) = (false, false);
+    text.retain(|c| {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            return !matches!(c, ' ' | '\t' | '\r' | '\n');
+        } else if c == '\\' {
+            escaped = true;
+        }
+        true
+    });
+    if matches!(mode, ActionView::Tables)
+        && let Some(view) = table_view(text, document)
+    {
+        *text = view;
+    }
+    text.push_str(END);
+}
+
+const TABLE_VIEW: &str = "[Hya data view: objects with $columns and $rows encode arrays of records. Pair each row with its column names in order.]\n";
+
+/// Only pack repeated fields at the root or one level inside an envelope.
+/// Requiring an exact canonical round trip rules out duplicate keys, changed
+/// escapes and changes in numeric precision or spelling, including in metadata.
+fn table_view(source: &str, mut doc: Value) -> Option<String> {
+    if source.len() < 2048
+        || source.contains("\"$columns\"")
+        || source.contains("\"$rows\"")
+        || serde_json::to_string(&doc).ok()? != source
+    {
+        return None;
+    }
+    let mut changed = false;
+    if let Some(envelope) = doc.as_object_mut() {
+        for field in envelope.values_mut() {
+            changed |= pack_rows(field);
+        }
+    } else {
+        changed = pack_rows(&mut doc);
+    }
+    if !changed {
+        return None;
+    }
+    let packed = serde_json::to_string(&doc).ok()?;
+    // Include the legend in the savings threshold. Byte savings are a
+    // cheap guard against small or sparse tables, not a tokenizer estimate.
+    (packed.len() + TABLE_VIEW.len() <= source.len() * 3 / 4)
+        .then(|| format!("{TABLE_VIEW}{packed}"))
+}
+
+fn pack_rows(field: &mut Value) -> bool {
+    let Some(records) = field.as_array_mut() else {
+        return false;
+    };
+    let Some(first) = records.first().and_then(Value::as_object) else {
+        return false;
+    };
+    if records.len() < 8
+        || first.len() < 2
+        || !records.iter().all(|row| {
+            row.as_object().is_some_and(|obj| {
+                obj.keys().eq(first.keys()) && obj.values().all(|v| !v.is_array() && !v.is_object())
+            })
+        })
+    {
+        return false;
+    }
+    let columns = first.keys().cloned().map(Value::String).collect();
+    for row in records.iter_mut() {
+        if let Value::Object(object) = row {
+            *row = Value::Array(std::mem::take(object).into_iter().map(|(_, v)| v).collect());
+        }
+    }
+    let mut encoded = serde_json::Map::new();
+    encoded.insert("$columns".into(), Value::Array(columns));
+    encoded.insert("$rows".into(), Value::Array(std::mem::take(records)));
+    *field = Value::Object(encoded);
+    true
+}
 #[derive(Default)]
 pub struct RequestTokenEstimate {
     overhead: Option<usize>,
     cached: Vec<(ReasoningReplayPolicy, bool, usize)>,
 }
+
+/// Adapt only a kernel-authored advisory, before hooks see the request.
+/// A real user message with the same prefix must never be shortened.
+pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, w: ModelWindow) {
+    let Some(Message::User { id, parts }) = req.messages.last_mut() else {
+        return;
+    };
+    let [P::Text { text, .. }] = parts.as_mut_slice() else {
+        return;
+    };
+    if !text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+        return;
+    }
+    let Some(row) = proj.session.messages.iter().rev().find(|m| m.id == *id) else {
+        return;
+    };
+    let [PP::Text { text: original, .. }] = row.parts.as_slice() else {
+        return;
+    };
+    if row.role != Role::System || !text.starts_with(original) {
+        return;
+    }
+    // Older signed-reasoning bundles only know the original transient
+    // prefixes. Do not let an advisory open a new user turn on that route.
+    let mut keep = original.len();
+    if w.reasoning_replay == ReasoningReplayPolicy::SignedCurrentTurn {
+        let prefix = "[hya] Reasoning replay notice: ";
+        text.insert_str(0, prefix);
+        keep += prefix.len();
+    }
+    if w.max_context == 0 {
+        return;
+    }
+    let fits = |r: &CompletionRequest| {
+        RequestTokenEstimate::default()
+            .estimate(r, w)
+            .saturating_add(r.max_output_tokens.unwrap_or(0) as usize)
+            <= w.max_context as usize
+    };
+    if fits(req) {
+        return;
+    }
+    if let Some(Message::User { parts, .. }) = req.messages.last_mut()
+        && let [P::Text { text, .. }] = parts.as_mut_slice()
+        && text.len() > keep
+    {
+        text.truncate(keep);
+        if fits(req) {
+            return;
+        }
+    }
+    req.messages.pop();
+}
+
 impl RequestTokenEstimate {
     pub fn estimate(&mut self, req: &CompletionRequest, w: ModelWindow) -> usize {
         let (p, img) = (w.reasoning_replay, w.sends_tool_images);
@@ -429,6 +752,573 @@ mod tests {
             ts_millis: 1,
             event,
         });
+    }
+
+    fn capture(text: &str) -> Value {
+        json!({"exit_code":0,"metadata":{"truncated":false},"output":format!("{text}\n[exit code: 0]")})
+    }
+
+    fn compact_shell_json(output: &mut Value, mode: ActionView) {
+        if let Some(text) = action_capture(output) {
+            compact_json_text(text, mode);
+        }
+    }
+
+    fn long_table() -> Value {
+        Value::Array(
+            (0..60)
+                .map(|i| {
+                    json!({
+                        "external_reference_code": format!("文  件 \\{i}"),
+                        "active_membership": i % 2 == 0,
+                        "adjustment_in_minor_units": 9_007_199_254_740_993_u64 + i,
+                        "optional_counter": null
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn action_table_is_not_enabled_by_plain_actions() {
+        let doc = long_table();
+        let mut value = capture(&serde_json::to_string_pretty(&doc).unwrap());
+        compact_shell_json(&mut value, ActionView::Json);
+        assert_eq!(value, capture(&doc.to_string()));
+    }
+
+    #[test]
+    fn action_table_round_trips_root_and_envelope_in_order() {
+        let original = long_table();
+        for envelope in [false, true] {
+            let doc = if envelope {
+                json!({"before":"ref","data":original,"other":[1,2]})
+            } else {
+                original.clone()
+            };
+            let raw = doc.to_string();
+            let mut value = capture(&serde_json::to_string_pretty(&doc).unwrap());
+            compact_shell_json(&mut value, ActionView::Tables);
+            let view = value["output"]
+                .as_str()
+                .unwrap()
+                .strip_suffix("\n[exit code: 0]")
+                .unwrap();
+            assert!(view.len() < raw.len() * 3 / 4);
+            let mut decoded: Value =
+                serde_json::from_str(view.strip_prefix(TABLE_VIEW).unwrap()).unwrap();
+            let packed = if envelope {
+                &mut decoded["data"]
+            } else {
+                &mut decoded
+            };
+            let keys = packed["$columns"].as_array().unwrap();
+            let rows = packed["$rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let values = row.as_array().unwrap();
+                    assert_eq!(values.len(), keys.len());
+                    Value::Object(
+                        keys.iter()
+                            .zip(values)
+                            .map(|(k, v)| (k.as_str().unwrap().to_owned(), v.clone()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            *packed = Value::Array(rows);
+            assert_eq!(decoded.to_string(), raw);
+            let frozen = value.clone();
+            compact_shell_json(&mut value, ActionView::Tables);
+            assert_eq!(value, frozen);
+        }
+    }
+
+    #[test]
+    fn action_table_skips_ragged_nested_reordered_and_ambiguous_records() {
+        let mut doc = long_table();
+        let mut reordered = doc[0].clone();
+        let pair = reordered
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("external_reference_code")
+            .unwrap();
+        reordered["external_reference_code"] = pair;
+        for other in [json!(false), json!({"short":1}), reordered, {
+            let mut nested = doc[0].clone();
+            nested["optional_counter"] = json!([1, 2]);
+            nested
+        }] {
+            doc[47] = other;
+            assert!(table_view(&doc.to_string(), doc.clone()).is_none());
+        }
+        for extra in [
+            r#""$columns":1"#,
+            r#""$rows":null"#,
+            r#""a":0,"a":1"#,
+            r#""a":1.20"#,
+            r#""a":"\u0061""#,
+        ] {
+            let source = format!("{{{extra},\"table\":{}}}", long_table());
+            let mut value = capture(&source);
+            compact_shell_json(&mut value, ActionView::Tables);
+            assert_eq!(value, capture(&source));
+        }
+    }
+
+    #[test]
+    fn action_table_skips_short_or_low_gain_arrays_and_partial_outputs() {
+        for n in [1, 7, 50] {
+            let rows = vec![json!({"k": "x".repeat(450),"v": 1}); n];
+            let s = serde_json::to_string(&rows).unwrap();
+            assert!(table_view(&s, Value::Array(rows)).is_none());
+        }
+        let mut value = capture(&long_table().to_string());
+        value["metadata"]["truncated"] = json!(true);
+        let before = value.clone();
+        compact_shell_json(&mut value, ActionView::Tables);
+        assert_eq!(value, before);
+    }
+
+    #[test]
+    fn action_json_keeps_strings_lexical_numbers_escapes_and_order() {
+        let source = r#" { "z": "a  b  中文", "a": [ 1.20, -0, 3.22e+5, 9007199254740993 ],
+            "z": "quote \" end \\ and \u0020 and \t" } "#;
+        let expected = r#"{"z":"a  b  中文","a":[1.20,-0,3.22e+5,9007199254740993],"z":"quote \" end \\ and \u0020 and \t"}"#;
+        let mut value = capture(source);
+        compact_shell_json(&mut value, ActionView::Tables);
+        assert_eq!(value, capture(expected));
+        compact_shell_json(&mut value, ActionView::Tables);
+        assert_eq!(value, capture(expected));
+        let mut list = capture("[\n  {\"id\" : 1 }, false, null ]");
+        compact_shell_json(&mut list, ActionView::Json);
+        assert_eq!(list, capture(r#"[{"id":1},false,null]"#));
+    }
+
+    #[test]
+    fn action_json_skips_incomplete_or_non_document_captures() {
+        let mut cases = vec![
+            capture(r#""just a string""#),
+            capture("one two"),
+            capture("{ missing }"),
+            capture("{ \"v\": 1 }\n{ \"v\": 2 }"),
+            capture("{ \"v\": 1 }\nwarning"),
+            json!("evicted"),
+            json!({}),
+        ];
+        for (pointer, change) in [
+            ("/exit_code", json!(1)),
+            ("/exit_code", Value::Null),
+            ("/metadata/truncated", json!(true)),
+            ("/metadata", Value::Null),
+            ("/output", json!("{ \"v\": 1 }")),
+            (
+                "/output",
+                json!("{ \"v\": 1 }\n[exit code: 0]\n[extra note]"),
+            ),
+        ] {
+            let mut v = capture("{ \"v\": 1 }");
+            *v.pointer_mut(pointer).unwrap() = change;
+            cases.push(v);
+        }
+        let mut timeout = capture("[ 1, 2 ]");
+        timeout["timed_out"] = json!("deadline");
+        cases.push(timeout);
+        for mut value in cases {
+            let unchanged = value.clone();
+            compact_shell_json(&mut value, ActionView::Tables);
+            assert_eq!(value, unchanged);
+        }
+    }
+
+    #[test]
+    fn action_json_is_scoped_to_rendered_bash_output_and_prefix() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut p = Projection::default();
+        apply_ev(
+            &mut p,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        for name in ["bash", "write"] {
+            let (part, call) = (PartId::new(), ToolCallId::new());
+            apply_ev(
+                &mut p,
+                Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: name.into(),
+                    input: json!({"command":"a  b"}),
+                    provider_data: None,
+                },
+            );
+            apply_ev(
+                &mut p,
+                Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: capture("[ 1, 2 ]"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+            );
+        }
+        let (a, m, att) = ("build".into(), "test/model".into(), AttachmentData::new());
+        let original = projection_to_messages(&a, &p, &m, &att);
+        let mut cache = RenderedTranscriptCache::default();
+        let messages = cache.update_profile(&a, &p, &m, &att, None, Some(ActionView::Json));
+        let [Message::Assistant { parts, .. }] = messages else {
+            unreachable!()
+        };
+        assert_eq!(parts.len(), 2);
+        for (part, expected) in parts.iter().zip(["[1,2]", "[ 1, 2 ]"]) {
+            let P::Tool {
+                state: TS::Completed { input, output, .. },
+                ..
+            } = part
+            else {
+                unreachable!()
+            };
+            assert_eq!(input["command"], "a  b");
+            assert_eq!(output, &capture(expected));
+        }
+        cache.update_profile(&a, &p, &m, &att, Some(&[]), Some(ActionView::Json));
+        assert_eq!(cache.unchanged_prefix(), 1);
+        assert_eq!(cache.update(&a, &p, &m, &att, Some(&[])), original);
+        assert_eq!(cache.unchanged_prefix(), 0);
+    }
+
+    #[test]
+    fn action_views_recheck_text_metadata_mode_and_visibility() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut p = Projection::default();
+        apply_ev(
+            &mut p,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        let (part, call) = (PartId::new(), ToolCallId::new());
+        let raw = serde_json::to_string_pretty(&long_table()).unwrap();
+        apply_ev(
+            &mut p,
+            Event::ToolCallRequested {
+                session,
+                message,
+                part,
+                call,
+                name: "bash".into(),
+                input: json!({}),
+                provider_data: None,
+            },
+        );
+        apply_ev(
+            &mut p,
+            Event::ToolResult {
+                session,
+                message,
+                part,
+                call,
+                output: capture(&raw),
+                time_ms: 1,
+                authorization: None,
+            },
+        );
+        let mut views = ActionViews::default();
+        let original = projection_to_messages(
+            &"build".into(),
+            &p,
+            &"test/model".into(),
+            &AttachmentData::new(),
+        );
+        fn output(messages: &mut [Message]) -> &mut Value {
+            let Message::Assistant { parts, .. } = &mut messages[0] else {
+                unreachable!()
+            };
+            let P::Tool {
+                state: TS::Completed { output, .. },
+                ..
+            } = &mut parts[0]
+            else {
+                unreachable!()
+            };
+            output
+        }
+        let mode = Some(ActionView::Tables);
+        let mut first = original.clone();
+        views.render(&mut first, mode);
+        assert_eq!(views.entries.len(), 1);
+        let packed = output(&mut first)["output"].clone();
+        assert!(packed.as_str().unwrap().starts_with(TABLE_VIEW));
+        output(&mut first)["output"] = json!("hook edit");
+        let mut next = original.clone();
+        output(&mut next)["other"] = json!(42);
+        views.render(&mut next, mode);
+        assert_eq!(output(&mut next)["output"], packed);
+        assert_eq!(output(&mut next)["other"], 42);
+
+        let mut changed = original.clone();
+        let replacement = raw.replace("minor_units", "minor_price");
+        *output(&mut changed) = capture(&replacement);
+        views.render(&mut changed, mode);
+        assert_ne!(output(&mut changed)["output"], packed);
+        let mut plain = original.clone();
+        views.render(&mut plain, Some(ActionView::Json));
+        assert_eq!(*output(&mut plain), capture(&long_table().to_string()));
+
+        for flag in ["truncated", "timeout", "failure"] {
+            views.render(&mut original.clone(), mode);
+            let mut invalid = original.clone();
+            match flag {
+                "truncated" => output(&mut invalid)["metadata"]["truncated"] = json!(true),
+                "timeout" => output(&mut invalid)["timed_out"] = json!(true),
+                _ => output(&mut invalid)["exit_code"] = json!(1),
+            }
+            let expected = invalid.clone();
+            views.render(&mut invalid, mode);
+            assert_eq!(invalid, expected);
+            assert!(views.entries.is_empty());
+        }
+        let mut large = original.clone();
+        *output(&mut large) = capture(&format!(r#"[ "{}", 2 ]"#, "x".repeat(ActionViews::BUDGET)));
+        views.render(&mut large, mode);
+        assert!(views.entries.is_empty());
+        assert!(
+            output(&mut large)["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("[\"")
+        );
+        views.render(&mut original.clone(), mode);
+        views.render(&mut [], None);
+        assert!(views.entries.is_empty());
+    }
+
+    #[test]
+    fn optional_advice_preserves_window_signed_turns_and_real_user_messages() {
+        let session = SessionId::new();
+        let id = MessageId::new();
+        let mut p = Projection::default();
+        let notice = format!("{TOOL_RECOVERY_NOTICE_PREFIX} Check the interface.");
+        for event in super::super::round::system_message_events(session, id, notice.clone()) {
+            apply_ev(&mut p, event);
+        }
+        let mut w = ModelWindow {
+            max_context: 0,
+            usage_reporting: false,
+            reasoning_replay: ReasoningReplayPolicy::SignedCurrentTurn,
+            sends_tool_images: false,
+        };
+        let mut req = request_with_messages(
+            "system",
+            vec![],
+            &"test".into(),
+            vec![Message::User {
+                id,
+                parts: map_parts(&p.session.messages[0].parts),
+            }],
+            None,
+        );
+        let extra = "Ab42".repeat(900);
+        let mut signed = req.clone();
+        fit_tool_feedback(&mut signed, &p, w);
+        assert!(
+            matches!(signed.messages.last(), Some(Message::User { parts, .. })
+            if matches!(parts.as_slice(), [P::Text {text, ..}]
+                if text.starts_with("[hya] Reasoning replay notice: ") && text.ends_with(&notice)))
+        );
+        w.reasoning_replay = ReasoningReplayPolicy::None;
+        w.max_context = RequestTokenEstimate::default().estimate(&req, w) as u32;
+        let original = req.messages.clone();
+        if let Message::User { parts, .. } = &mut req.messages[0]
+            && let [P::Text { text, .. }] = parts.as_mut_slice()
+        {
+            text.push_str(&extra);
+        }
+        let with_quote = req.messages.clone();
+        fit_tool_feedback(&mut req, &p, w);
+        assert_eq!(req.messages, original);
+        req.max_output_tokens = Some(1);
+        fit_tool_feedback(&mut req, &p, w);
+        assert!(req.messages.is_empty());
+        p.session.messages[0].role = Role::User;
+        req.messages.clone_from(&with_quote);
+        fit_tool_feedback(&mut req, &p, w);
+        assert_eq!(req.messages, with_quote);
+    }
+
+    #[test]
+    fn serial_steps_keep_real_batches_after_retry_and_folding() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut p = Projection::default();
+        apply_ev(
+            &mut p,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        let mut ids = vec![];
+        for (step, count) in [1, 1, 3, 1].into_iter().enumerate() {
+            apply_ev(
+                &mut p,
+                Event::StepStarted {
+                    session,
+                    message,
+                    step: step as u32,
+                    view: None,
+                },
+            );
+            for _ in 0..count {
+                let part = PartId::new();
+                let call = ToolCallId::new();
+                apply_ev(
+                    &mut p,
+                    Event::ToolCallRequested {
+                        session,
+                        message,
+                        part,
+                        call,
+                        name: "read".into(),
+                        input: json!({}),
+                        provider_data: None,
+                    },
+                );
+                if step == 1 {
+                    apply_ev(
+                        &mut p,
+                        Event::PartDeleted {
+                            session,
+                            message,
+                            part,
+                        },
+                    );
+                } else {
+                    ids.push(call);
+                    apply_ev(
+                        &mut p,
+                        Event::ToolResult {
+                            session,
+                            message,
+                            part,
+                            call,
+                            output: json!({"output":"ok"}),
+                            time_ms: 1,
+                            authorization: None,
+                        },
+                    );
+                }
+            }
+        }
+        let render = |p: &Projection| {
+            projection_to_messages(
+                &"build".into(),
+                p,
+                &"test/model".into(),
+                &AttachmentData::new(),
+            )
+        };
+        let groups = |p: &Projection| {
+            render(p)
+                .into_iter()
+                .map(|msg| {
+                    let Message::Assistant { parts, .. } = msg else {
+                        unreachable!()
+                    };
+                    parts
+                        .into_iter()
+                        .map(|part| {
+                            let P::Tool { call_id, .. } = part else {
+                                unreachable!()
+                            };
+                            call_id
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let usage = TokenUsage {
+            input: 12,
+            ..Default::default()
+        };
+        let check_transcript = |p: &Projection, folded: usize| {
+            let transcript = projection_to_transcript(
+                &"build".into(),
+                p,
+                &"test/model".into(),
+                &AttachmentData::new(),
+            );
+            let [
+                Message::Assistant {
+                    id,
+                    parts,
+                    last_step_start,
+                    tokens,
+                    ..
+                },
+            ] = transcript.as_slice()
+            else {
+                panic!("rewrite transcript must have a single addressable row");
+            };
+            assert_eq!(*id, message);
+            assert_eq!(*last_step_start, Some(4 - folded));
+            assert_eq!(*tokens, (folded == 0).then_some(usage));
+            // A spill of the last tool must resolve within that same row.
+            assert_eq!(*parts, map_parts(&p.session.messages[0].parts[folded..]));
+        };
+        p.session.messages[0].tokens = Some(usage);
+        check_transcript(&p, 0);
+        assert_eq!(p.session.messages[0].step_starts, [0, 1, 1, 4]);
+        assert_eq!(
+            groups(&p),
+            [ids[..1].to_vec(), ids[1..4].to_vec(), ids[4..].to_vec()]
+        );
+        let msgs = render(&p);
+        assert!(matches!(
+            msgs[0],
+            Message::Assistant {
+                tokens: None,
+                last_step_start: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(msgs[2], Message::Assistant { tokens: Some(t), last_step_start: Some(0), .. } if t == usage)
+        );
+        p.session.messages[0].folded_parts = 1;
+        check_transcript(&p, 1);
+        assert_eq!(groups(&p), [ids[1..4].to_vec(), ids[4..].to_vec()]);
+        assert!(matches!(
+            render(&p).last(),
+            Some(Message::Assistant {
+                tokens: None,
+                last_step_start: Some(0),
+                ..
+            })
+        ));
+        p.session.messages[0].step_starts.clear();
+        assert_eq!(groups(&p), [ids[1..].to_vec()]);
     }
 
     #[test]

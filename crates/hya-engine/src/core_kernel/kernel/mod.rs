@@ -1,5 +1,6 @@
 pub mod file_snapshot;
 pub mod prompt;
+mod recovery;
 pub mod request;
 mod rewrite;
 pub mod round;
@@ -170,6 +171,9 @@ pub trait ToolGate: Send {
     ) -> Res<'a>;
 }
 pub trait Harness: ToolGate {
+    fn offered_tools(&self) -> &[hya_native_v3_wire::domain::ToolSchema] {
+        &[]
+    }
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
     fn request<'a, 'b>(&'a mut self, view: &'a View<'b>) -> Res<'a, CompletionRequest>;
     fn open<'a>(
@@ -344,6 +348,14 @@ pub async fn drive(
             let stage = crate::tool::deadline::current().map(|d| d.notice(cut.stage, tool));
             emit_sys(emit, session, deadline_cut_notice(&cut, stage)).await?;
             proj = store.read_projection_shared(session).await?;
+        } else if prev.is_some()
+            && !cancel.is_cancelled()
+            && let Some(text) = recovery::notice(&proj, message, harness.offered_tools())
+        {
+            // The previous execution and its end_step checkpoint have finished.
+            // StepFinished alone can precede all of the tool results.
+            emit_sys(emit, session, text).await?;
+            proj = store.read_projection_shared(session).await?;
         }
         let mut batch = scope
             .watches
@@ -381,6 +393,7 @@ pub async fn drive(
             pending_notice.is_some_and(|id| req.messages.iter().any(|m| m.id() == id));
         drop(proj);
         let (round, served) = loop {
+            let started = std::time::Instant::now();
             let f = match harness.open(&mut req).await {
                 Ok(None) => return Ok(FR::Cancelled),
                 Err(error) => Failure {
@@ -400,6 +413,7 @@ pub async fn drive(
                     let price = harness.served_price(&served);
                     match round::collect_priced_batches(
                         emit, complete, session, message, step, &served, stream, cancel, price,
+                        started,
                     )
                     .await
                     {

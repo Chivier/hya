@@ -898,6 +898,18 @@ exit 17"#;
         let (outcome, pgid) = tokio::join!(group, started);
         assert!(matches!(outcome.unwrap().0, GroupOutcome::Stopped));
         assert!(!group_live(pgid));
-        assert!(peek_exit(pgid).is_err(), "leader was not reaped");
+        // The stop path replies before awaiting the leader. Give that task a
+        // chance to reap it, and require ECHILD rather than any waitid error.
+        let err = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Err(err) = peek_exit(pgid) {
+                    break err;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("leader was not reaped");
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
     }
 }

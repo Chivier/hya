@@ -124,8 +124,13 @@ fn detects_protocol_faults() {
 
 #[test]
 fn blocking_invoke_is_killed_and_reaped() {
+    let fixture = c_fixture();
+    // First loading a freshly linked dylib on macOS can exceed 80 ms.
+    // Exercise it once before measuring the blocked call with the same deadline.
+    #[cfg(target_os = "macos")]
+    assert_conforms(fixture);
     let (output, timed_out) = run_child_with_env(
-        c_fixture(),
+        fixture,
         Duration::from_millis(80),
         &[("HYA_CONFORMANCE_FAULT", "BLOCKING_INVOKE")],
     );
@@ -147,11 +152,11 @@ fn foreign_free_crashes_only_the_child() {
         stderr.contains("fixture: freeing borrowed request"),
         "{output:?}"
     );
+    // macOS 27 libsystem_malloc traps on a foreign free in mfm_free.
+    let signal = output.status.signal();
     assert!(
-        matches!(
-            output.status.signal(),
-            Some(libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS)
-        ),
+        matches!(signal, Some(libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS))
+            || (cfg!(target_os = "macos") && signal == Some(libc::SIGTRAP)),
         "foreign free did not crash: {output:?}"
     );
 }

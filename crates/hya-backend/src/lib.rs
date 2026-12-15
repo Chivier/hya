@@ -401,6 +401,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         headless::preflight_project_trust(&cli)?;
         let run = headless::ExecRun {
             prompt: headless::read_prompt_arg(raw)?,
+            actions: None,
             output: headless::ExecOutput::Transcript,
             time_budget: None,
             trust_override: cli.trust.is_some(),
@@ -505,7 +506,12 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             continue_session,
             session,
             ephemeral,
+            actions,
         })) => {
+            ensure!(
+                actions.is_none() || (ephemeral && cli.bare && !cli.pure),
+                "--actions requires --bare --ephemeral and project instructions enabled"
+            );
             headless::preflight_project_trust(&cli)?;
             ensure!(
                 !(ephemeral && cli.db.is_some()),
@@ -520,6 +526,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             };
             let run = headless::ExecRun {
                 prompt: headless::read_prompt_arg(prompt)?,
+                actions,
                 output,
                 time_budget,
                 trust_override: cli.trust.is_some(),

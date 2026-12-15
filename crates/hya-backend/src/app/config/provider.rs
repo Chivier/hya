@@ -2070,8 +2070,8 @@ pub async fn resolve(
             Err(pl) => plans.push(pl),
         }
     }
+    let mut fams = BTreeSet::from(["deepseek"]);
     if filtered_reg {
-        let mut fams = BTreeSet::from(["deepseek"]);
         for (p, _, pr, cached) in providers
             .iter()
             .filter(|(p, ..)| !implicit_local.contains(&p.id))
@@ -2092,13 +2092,17 @@ pub async fn resolve(
                     .filter_map(|id| id.split_once('/').map(|(v, _)| v)),
             );
         }
-        let reg = mc::startup_registry(
-            models.catalog.models_dev,
-            models.catalog.refresh_ttl_hours,
-            Some(&fams),
-        )
-        .await
-        .map(Arc::new);
+    }
+    // Dispatch the independent price-cache read before parsing models.dev.
+    // Both snapshots must be available before planning provider routes.
+    let ttl = models.catalog.refresh_ttl_hours;
+    let (litellm, reg) = tokio::join!(
+        biased;
+        mc::startup_litellm(!providers.is_empty() && models.catalog.litellm, ttl),
+        mc::startup_registry(filtered_reg && models.catalog.models_dev, ttl, Some(&fams)),
+    );
+    let (reg, litellm) = (reg.map(Arc::new), litellm.map(Arc::new));
+    if filtered_reg {
         for (p, ..) in providers
             .iter_mut()
             .filter(|(p, ..)| !implicit_local.contains(&p.id))
@@ -2106,11 +2110,6 @@ pub async fn resolve(
             p.registry.clone_from(&reg);
         }
     }
-    let litellm = if providers.is_empty() {
-        None
-    } else {
-        mc::startup_litellm(models.catalog.litellm, models.catalog.refresh_ttl_hours).map(Arc::new)
-    };
     let mut pending_discovery = Vec::new();
     for (mut p, cred, pr, cached) in providers {
         p.litellm.clone_from(&litellm);

@@ -326,9 +326,16 @@ fn read_litellm(path: &Path) -> Option<LiteLlmPrices> {
     LiteLlmPrices::parse(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-pub(crate) fn startup_litellm(enabled: bool, ttl: u64) -> Option<LiteLlmPrices> {
+async fn read_startup_prices(path: &Path) -> Option<LiteLlmPrices> {
+    let file = path.to_owned();
+    tokio::task::spawn_blocking(move || read_litellm(&file))
+        .await
+        .unwrap_or_else(|_| read_litellm(path))
+}
+
+pub(crate) async fn startup_litellm(enabled: bool, ttl: u64) -> Option<LiteLlmPrices> {
     let (path, ttl) = catalog_path(LITELLM_FILE, enabled, ttl)?;
-    let cached = read_litellm(&path);
+    let cached = read_startup_prices(&path).await;
     if !is_fresh(&path, ttl) || cached.is_none() {
         tokio::spawn(async move {
             let _ = fetch_catalog(path, LITELLM_URL, LiteLlmPrices::parse).await;
@@ -354,6 +361,28 @@ pub(crate) async fn synced_litellm(enabled: bool, ttl: u64, force: bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_price_read_handles_missing_invalid_and_valid_caches() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(LITELLM_FILE);
+        assert!(read_startup_prices(&path).await.is_none());
+        std::fs::write(&path, "{")?;
+        assert!(read_startup_prices(&path).await.is_none());
+        std::fs::write(
+            &path,
+            r#"{"test/a":{"litellm_provider":"test","input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}"#,
+        )?;
+        let prices = read_startup_prices(&path)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing prices"))?;
+        assert_eq!(
+            prices.get("test", "a"),
+            ModelCost::checked(1.0, 2.0, None, None)
+        );
+        assert!(prices.get("other", "a").is_none());
+        Ok(())
+    }
 
     // `test_env` sets `HYA_DISABLE_MODELS_FETCH=1` before `main`, so a test
     // reaches a remote catalog only if it opts in.

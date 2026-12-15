@@ -162,6 +162,7 @@ pub(super) fn message_bytes(message: &MessageProjection) -> usize {
             .as_ref()
             .map_or(0, |error| error.code.capacity() + error.message.capacity())
         + vec_bytes(&message.parts, part_bytes)
+        + vec_storage(&message.step_starts)
         + vec_bytes(&message.files, json_bytes)
         + vec_bytes(&message.agents, json_bytes)
         + vec_bytes(&message.file_changes, |file| {
@@ -334,6 +335,14 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             _ => 0,
         }
         + match event {
+            // The offset vector can grow on an empty retry. No other part
+            // of the message changes, so avoid scanning a long transcript.
+            Event::StepStarted { message, .. } => session
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.id == *message)
+                .map_or(0, |m| vec_storage(&m.step_starts)),
             Event::SessionCreated { .. }
             | Event::InitialContextRecorded { .. }
             | Event::InitialContextInvalidated { .. }
@@ -503,6 +512,42 @@ pub(crate) fn apply(projection: &mut Projection, bytes: &mut usize, env: &Envelo
 mod tests {
     use super::*;
     use hya_native_v3_wire::domain::{EventSeq, PartId, Role, SessionId, ToolCallId};
+
+    #[test]
+    fn step_boundaries_charge_vector_growth_even_for_empty_attempts() {
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let mut projection = Projection::default();
+        projection.apply(&Envelope {
+            seq: EventSeq(1),
+            ts_millis: 0,
+            event: Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        });
+        let mut bytes = projection_bytes(&projection);
+        for step in 1..=17 {
+            apply(
+                &mut projection,
+                &mut bytes,
+                &Envelope {
+                    seq: EventSeq(u64::from(step) + 1),
+                    ts_millis: 0,
+                    event: Event::StepStarted {
+                        session,
+                        message,
+                        step,
+                        view: None,
+                    },
+                },
+            );
+            assert_eq!(bytes, projection_bytes(&projection), "step {step}");
+        }
+    }
 
     #[test]
     fn single_part_updates_measure_only_the_target_in_a_wide_message() {
