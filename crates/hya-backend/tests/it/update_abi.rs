@@ -61,66 +61,91 @@ fn active_lib(prefix: &Path) -> std::path::PathBuf {
     }
 }
 
-fn release(root: &Path, version: &str, restart_fails: bool, format: ReleaseFormat) {
+impl ReleaseFormat {
+    fn write_frontend(self, package: &Path, version: &str, marker: &str) {
+        if matches!(self, ReleaseFormat::TarGzWithBun) {
+            executable(
+                &package.join("lib/hya/bin/bun"),
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+            );
+            let (opentui_pkg, opentui_lib) = opentui_target_pkg(hya_backend::version::TARGET);
+            let opentui_dir =
+                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+            write(
+                &opentui_dir.join("package.json"),
+                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+            );
+        }
+        write(&package.join("lib/hya/bun-adapter/build"), marker);
+        write(
+            &package.join("lib/hya/tui/frontend-version.ts"),
+            format!("export const frontendVersion = \"{version}\"\n"),
+        );
+        write(&package.join("lib/hya/tui-web/build"), marker);
+    }
+
+    fn archive(self, root: &Path, version: &str, name: &str, mut tar: Command) {
+        let dir = root.join(format!("download/v{version}"));
+        fs::create_dir_all(&dir).unwrap();
+        let (ext, tar_flag) = match self {
+            ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
+            ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
+        };
+        let filename = format!("{name}.{ext}");
+        let archive = dir.join(&filename);
+        succeeded(
+            tar.args([tar_flag])
+                .arg(&archive)
+                .arg(name)
+                .current_dir(root)
+                .output()
+                .unwrap(),
+        );
+        write(
+            &dir.join("SHA256SUMS"),
+            format!(
+                "{}  {filename}\n",
+                digest_bytes(&fs::read(&archive).unwrap())
+            ),
+        );
+    }
+}
+
+fn mock_release(root: &Path, version: &str, format: ReleaseFormat, script: &str) {
     let target = hya_backend::version::TARGET;
     let name = format!("hya-{version}-{target}");
     let package = root.join(&name);
+    executable(&package.join("bin/hya"), script);
+    format.write_frontend(&package, version, version);
+    write(&package.join("bundles/hya-shipped.hyabundle"), version);
+    format.archive(root, version, &name, Command::new("tar"));
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for ent in fs::read_dir(src).unwrap() {
+        let ent = ent.unwrap();
+        let ty = ent.file_type().unwrap();
+        let to = dst.join(ent.file_name());
+        if ty.is_dir() {
+            copy_tree(&ent.path(), &to);
+        } else {
+            fs::copy(ent.path(), &to).unwrap();
+        }
+    }
+}
+
+fn release(root: &Path, version: &str, restart_fails: bool, format: ReleaseFormat) {
     let restart = if restart_fails {
         "printf '%s' attempted > \"$HYA_TEST_RESTART_MARKER\"; exit 42"
     } else {
         "exit 1"
     };
-    executable(
-        &package.join("bin/hya"),
-        &format!(
-            "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */lib/hya/releases/*/bin/hya|*/.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart'*|*' server upgrade'*) {restart} ;; *) exit 1;; esac;;\nesac\n"
-        ),
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */lib/hya/releases/*/bin/hya|*/.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart'*|*' server upgrade'*) {restart} ;; *) exit 1;; esac;;\nesac\n"
     );
-    if matches!(format, ReleaseFormat::TarGzWithBun) {
-        executable(
-            &package.join("lib/hya/bin/bun"),
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-        );
-        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-        write(
-            &opentui_dir.join("package.json"),
-            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-        );
-    }
-    write(&package.join("lib/hya/bun-adapter/build"), version);
-    write(
-        &package.join("lib/hya/tui/frontend-version.ts"),
-        format!("export const frontendVersion = \"{version}\"\n"),
-    );
-    write(&package.join("lib/hya/tui-web/build"), version);
-    write(&package.join("bundles/hya-shipped.hyabundle"), version);
-
-    let dir = root.join(format!("download/v{version}"));
-    fs::create_dir_all(&dir).unwrap();
-    let (ext, tar_flag) = match format {
-        ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
-        ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
-    };
-    let filename = format!("{name}.{ext}");
-    let archive = dir.join(&filename);
-    succeeded(
-        Command::new("tar")
-            .args([tar_flag])
-            .arg(&archive)
-            .arg(&name)
-            .current_dir(root)
-            .output()
-            .unwrap(),
-    );
-    write(
-        &dir.join("SHA256SUMS"),
-        format!(
-            "{}  {filename}\n",
-            digest_bytes(&fs::read(&archive).unwrap())
-        ),
-    );
+    mock_release(root, version, format, &script);
 }
 
 fn library_fixture() -> Vec<u8> {
@@ -504,9 +529,6 @@ impl Drop for DaemonGuard {
 /// `hya` binary (optionally failing `server restart` after stopping the old daemon to exercise
 /// rollback restart).
 fn release_delegating(root: &Path, version: &str, fail_restart: bool, format: ReleaseFormat) {
-    let target = hya_backend::version::TARGET;
-    let name = format!("hya-{version}-{target}");
-    let package = root.join(&name);
     let restart_body = if fail_restart {
         // Stop the old daemon so rollback must restart it with its original launch precedence,
         // then fail the restart to trigger rollback.
@@ -514,57 +536,10 @@ fn release_delegating(root: &Path, version: &str, fail_restart: bool, format: Re
     } else {
         "exec \"$HYA_TEST_REAL_HYA\" \"$@\""
     };
-    executable(
-        &package.join("bin/hya"),
-        &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */lib/hya/releases/*/bin/hya|*/.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n'server run'*|*' server run'*) exec \"$HYA_TEST_REAL_HYA\" \"$@\" ;;\n*' server restart'*|*' server upgrade'*) {restart_body} ;;\n*) exit 1;;\nesac\n"
-        ),
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */lib/hya/releases/*/bin/hya|*/.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n'server run'*|*' server run'*) exec \"$HYA_TEST_REAL_HYA\" \"$@\" ;;\n*' server restart'*|*' server upgrade'*) {restart_body} ;;\n*) exit 1;;\nesac\n"
     );
-    if matches!(format, ReleaseFormat::TarGzWithBun) {
-        executable(
-            &package.join("lib/hya/bin/bun"),
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-        );
-        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-        write(
-            &opentui_dir.join("package.json"),
-            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-        );
-    }
-    write(&package.join("lib/hya/bun-adapter/build"), version);
-    write(
-        &package.join("lib/hya/tui/frontend-version.ts"),
-        format!("export const frontendVersion = \"{version}\"\n"),
-    );
-    write(&package.join("lib/hya/tui-web/build"), version);
-    write(&package.join("bundles/hya-shipped.hyabundle"), version);
-
-    let dir = root.join(format!("download/v{version}"));
-    fs::create_dir_all(&dir).unwrap();
-    let (ext, tar_flag) = match format {
-        ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
-        ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
-    };
-    let filename = format!("{name}.{ext}");
-    let archive = dir.join(&filename);
-    succeeded(
-        Command::new("tar")
-            .args([tar_flag])
-            .arg(&archive)
-            .arg(&name)
-            .current_dir(root)
-            .output()
-            .unwrap(),
-    );
-    write(
-        &dir.join("SHA256SUMS"),
-        format!(
-            "{}  {filename}\n",
-            digest_bytes(&fs::read(&archive).unwrap())
-        ),
-    );
+    mock_release(root, version, format, &script);
 }
 
 #[tokio::test]
@@ -957,31 +932,11 @@ impl UpdateEnv {
     }
     /// Release `version` with `script` as its `bin/hya`.
     fn release_with_script(&self, version: &str, script: &str) {
-        release(
+        mock_release(
             &self.releases,
             version,
-            false,
             ReleaseFormat::TarXzWithoutBun,
-        );
-        let name = format!("hya-{version}-{}", hya_backend::version::TARGET);
-        executable(&self.releases.join(&name).join("bin/hya"), script);
-        let dir = self.releases.join(format!("download/v{version}"));
-        let filename = format!("{name}.tar.xz");
-        succeeded(
-            Command::new("tar")
-                .arg("-cJf")
-                .arg(dir.join(&filename))
-                .arg(&name)
-                .current_dir(&self.releases)
-                .output()
-                .unwrap(),
-        );
-        write(
-            &dir.join("SHA256SUMS"),
-            format!(
-                "{}  {filename}\n",
-                digest_bytes(&fs::read(dir.join(&filename)).unwrap())
-            ),
+            script,
         );
     }
     fn stage_dirs(&self) -> Vec<String> {
@@ -1249,25 +1204,7 @@ fn real_binary_release(
     // Copy the real `hya` binary so `/proc/<pid>/exe` resolves inside `lib/hya/releases/<id>/bin/hya`.
     fs::copy(hya_bin(), package.join("bin/hya")).unwrap();
     fs::set_permissions(package.join("bin/hya"), fs::Permissions::from_mode(0o755)).unwrap();
-    if matches!(format, ReleaseFormat::TarGzWithBun) {
-        executable(
-            &package.join("lib/hya/bin/bun"),
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-        );
-        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-        write(
-            &opentui_dir.join("package.json"),
-            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-        );
-    }
-    write(&package.join("lib/hya/bun-adapter/build"), marker);
-    write(
-        &package.join("lib/hya/tui/frontend-version.ts"),
-        format!("export const frontendVersion = \"{version}\"\n"),
-    );
-    write(&package.join("lib/hya/tui-web/build"), marker);
+    format.write_frontend(&package, version, marker);
     write(
         &package.join("release-manifest.json"),
         serde_json::to_vec_pretty(&json!({
@@ -1298,33 +1235,11 @@ fn real_binary_release(
 
     let dir = releases_root.join(format!("download/v{version}"));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let (ext, tar_flag) = match format {
-        ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
-        ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
-    };
-    let filename = format!("{name}.{ext}");
-    let archive = dir.join(&filename);
     let mut tar_cmd = Command::new("tar");
     if matches!(format, ReleaseFormat::TarXzWithoutBun) {
         tar_cmd.env("XZ_OPT", "-0");
     }
-    succeeded(
-        tar_cmd
-            .args([tar_flag])
-            .arg(&archive)
-            .arg(&name)
-            .current_dir(releases_root)
-            .output()
-            .unwrap(),
-    );
-    write(
-        &dir.join("SHA256SUMS"),
-        format!(
-            "{}  {filename}\n",
-            digest_bytes(&fs::read(&archive).unwrap())
-        ),
-    );
+    format.archive(releases_root, version, &name, tar_cmd);
 }
 
 #[tokio::test]
@@ -1489,23 +1404,7 @@ fn rollback_reconciles_shipped_bundles_and_directory_conflict_leaves_active_rele
             &package.join("bin/hya-migration"),
             &format!("#!/bin/sh\necho 'hya-migration {version}'\n"),
         );
-        executable(
-            &package.join("lib/hya/bin/bun"),
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-        );
-        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-        write(
-            &opentui_dir.join("package.json"),
-            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-        );
-        write(&package.join("lib/hya/bun-adapter/build"), version);
-        write(
-            &package.join("lib/hya/tui/frontend-version.ts"),
-            format!("export const frontendVersion = \"{version}\"\n"),
-        );
-        write(&package.join("lib/hya/tui-web/build"), version);
+        ReleaseFormat::TarGzWithBun.write_frontend(&package, version, version);
         write(
             &package.join("bundles/hya-coding-extras.hyabundle"),
             version,
@@ -1514,26 +1413,7 @@ fn rollback_reconciles_shipped_bundles_and_directory_conflict_leaves_active_rele
             write(&package.join("bundles").join(extra), version);
         }
 
-        let dir = env.releases.join(format!("download/v{version}"));
-        fs::create_dir_all(&dir).unwrap();
-        let filename = format!("{name}.tar.gz");
-        let archive = dir.join(&filename);
-        succeeded(
-            Command::new("tar")
-                .args(["-czf"])
-                .arg(&archive)
-                .arg(&name)
-                .current_dir(&env.releases)
-                .output()
-                .unwrap(),
-        );
-        write(
-            &dir.join("SHA256SUMS"),
-            format!(
-                "{}  {filename}\n",
-                digest_bytes(&fs::read(&archive).unwrap())
-            ),
-        );
+        ReleaseFormat::TarGzWithBun.archive(&env.releases, version, &name, Command::new("tar"));
     }
 
     // 1. Install 9.9.1 and drop an unrelated user bundle into `<prefix>/bundles/`.
@@ -1846,45 +1726,9 @@ fn rollback_conflict_preserves_registry_and_snapshot_save_failure_aborts_upgrade
                 &package.join("bin/hya-migration"),
                 &format!("#!/bin/sh\necho 'hya-migration {version}'\n"),
             );
-            executable(
-                &package.join("lib/hya/bin/bun"),
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-            );
-            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-            let opentui_dir =
-                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-            write(
-                &opentui_dir.join("package.json"),
-                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-            );
-            write(&package.join("lib/hya/bun-adapter/build"), version);
-            write(
-                &package.join("lib/hya/tui/frontend-version.ts"),
-                format!("export const frontendVersion = \"{version}\"\n"),
-            );
-            write(&package.join("lib/hya/tui-web/build"), version);
+            ReleaseFormat::TarGzWithBun.write_frontend(&package, version, version);
 
-            let dir = env.releases.join(format!("download/v{version}"));
-            fs::create_dir_all(&dir).unwrap();
-            let filename = format!("{name}.tar.gz");
-            let archive = dir.join(&filename);
-            succeeded(
-                Command::new("tar")
-                    .args(["-czf"])
-                    .arg(&archive)
-                    .arg(&name)
-                    .current_dir(&env.releases)
-                    .output()
-                    .unwrap(),
-            );
-            write(
-                &dir.join("SHA256SUMS"),
-                format!(
-                    "{}  {filename}\n",
-                    digest_bytes(&fs::read(&archive).unwrap())
-                ),
-            );
+            ReleaseFormat::TarGzWithBun.archive(&env.releases, version, &name, Command::new("tar"));
         }
 
         succeeded(
@@ -2069,44 +1913,13 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
                 &package.join("bin/hya-migration"),
                 &format!("#!/bin/sh\necho 'hya-migration {version}'\n"),
             );
-            executable(
-                &package.join("lib/hya/bin/bun"),
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-            );
-            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-            let opentui_dir =
-                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-            write(
-                &opentui_dir.join("package.json"),
-                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-            );
-            write(&package.join("lib/hya/bun-adapter/build"), &version);
-            write(
-                &package.join("lib/hya/tui/frontend-version.ts"),
-                format!("export const frontendVersion = \"{version}\"\n"),
-            );
-            write(&package.join("lib/hya/tui-web/build"), &version);
+            ReleaseFormat::TarGzWithBun.write_frontend(&package, &version, &version);
 
-            let dir = env.releases.join(format!("download/v{version}"));
-            fs::create_dir_all(&dir).unwrap();
-            let filename = format!("{name}.tar.gz");
-            let archive = dir.join(&filename);
-            succeeded(
-                Command::new("tar")
-                    .args(["-czf"])
-                    .arg(&archive)
-                    .arg(&name)
-                    .current_dir(&env.releases)
-                    .output()
-                    .unwrap(),
-            );
-            write(
-                &dir.join("SHA256SUMS"),
-                format!(
-                    "{}  {filename}\n",
-                    digest_bytes(&fs::read(&archive).unwrap())
-                ),
+            ReleaseFormat::TarGzWithBun.archive(
+                &env.releases,
+                &version,
+                &name,
+                Command::new("tar"),
             );
         };
 
@@ -2545,19 +2358,6 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
 
         // Copy the data dir BEFORE the 9.9.2 upgrade so both share the exact same `registry_id`
         // and `generation = 1`.
-        fn copy_tree(src: &Path, dst: &Path) {
-            fs::create_dir_all(dst).unwrap();
-            for ent in fs::read_dir(src).unwrap() {
-                let ent = ent.unwrap();
-                let ty = ent.file_type().unwrap();
-                let to = dst.join(ent.file_name());
-                if ty.is_dir() {
-                    copy_tree(&ent.path(), &to);
-                } else {
-                    fs::copy(ent.path(), &to).unwrap();
-                }
-            }
-        }
         let copied_data = env.root.join("copied-data");
         copy_tree(&env.root.join("data"), &copied_data);
 
@@ -2592,44 +2392,8 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
                     "#!/bin/sh\ncase \"$1\" in\n{preflight_arm}\n--version) echo 'hya {version}';;\n*) exit 0;;\nesac\n"
                 ),
             );
-            executable(
-                &package.join("lib/hya/bin/bun"),
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-            );
-            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-            let opentui_dir =
-                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-            write(
-                &opentui_dir.join("package.json"),
-                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-            );
-            write(&package.join("lib/hya/bun-adapter/build"), version);
-            write(
-                &package.join("lib/hya/tui/frontend-version.ts"),
-                format!("export const frontendVersion = \"{version}\"\n"),
-            );
-            write(&package.join("lib/hya/tui-web/build"), version);
-            let dir = env.releases.join(format!("download/v{version}"));
-            fs::create_dir_all(&dir).unwrap();
-            let filename = format!("{name}.tar.gz");
-            let archive = dir.join(&filename);
-            succeeded(
-                Command::new("tar")
-                    .args(["-czf"])
-                    .arg(&archive)
-                    .arg(&name)
-                    .current_dir(&env.releases)
-                    .output()
-                    .unwrap(),
-            );
-            write(
-                &dir.join("SHA256SUMS"),
-                format!(
-                    "{}  {filename}\n",
-                    digest_bytes(&fs::read(&archive).unwrap())
-                ),
-            );
+            ReleaseFormat::TarGzWithBun.write_frontend(&package, version, version);
+            ReleaseFormat::TarGzWithBun.archive(&env.releases, version, &name, Command::new("tar"));
         }
 
         succeeded(
@@ -2858,21 +2622,8 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
                 .unwrap(),
         );
 
-        fn copy_tree_r6(src: &Path, dst: &Path) {
-            fs::create_dir_all(dst).unwrap();
-            for ent in fs::read_dir(src).unwrap() {
-                let ent = ent.unwrap();
-                let ty = ent.file_type().unwrap();
-                let to = dst.join(ent.file_name());
-                if ty.is_dir() {
-                    copy_tree_r6(&ent.path(), &to);
-                } else {
-                    fs::copy(ent.path(), &to).unwrap();
-                }
-            }
-        }
         let other_data = env.root.join("other-data");
-        copy_tree_r6(&env.root.join("data"), &other_data);
+        copy_tree(&env.root.join("data"), &other_data);
 
         let plan2 = work.join("plan2.json");
         write(
@@ -2929,50 +2680,14 @@ fn followup_upgrade_failure_readonly_rollback_and_double_rollback_keep_registry_
                     "#!/bin/sh\ncase \"$1\" in\n{preflight_arm}\n--version) echo 'hya {version}';;\n*) exit 0;;\nesac\n"
                 ),
             );
-            executable(
-                &package.join("lib/hya/bin/bun"),
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
-            );
-            let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
-            let opentui_dir =
-                package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
-            write(&opentui_dir.join(opentui_lib), "seeded-opentui");
-            write(
-                &opentui_dir.join("package.json"),
-                format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
-            );
-            write(&package.join("lib/hya/bun-adapter/build"), version);
-            write(
-                &package.join("lib/hya/tui/frontend-version.ts"),
-                format!("export const frontendVersion = \"{version}\"\n"),
-            );
-            write(&package.join("lib/hya/tui-web/build"), version);
+            ReleaseFormat::TarGzWithBun.write_frontend(&package, version, version);
             if version == "9.9.3" {
                 write(
                     &package.join("bundles/hya-coding-extras.hyabundle"),
                     "9.9.3",
                 );
             }
-            let dir = env.releases.join(format!("download/v{version}"));
-            fs::create_dir_all(&dir).unwrap();
-            let filename = format!("{name}.tar.gz");
-            let archive = dir.join(&filename);
-            succeeded(
-                Command::new("tar")
-                    .args(["-czf"])
-                    .arg(&archive)
-                    .arg(&name)
-                    .current_dir(&env.releases)
-                    .output()
-                    .unwrap(),
-            );
-            write(
-                &dir.join("SHA256SUMS"),
-                format!(
-                    "{}  {filename}\n",
-                    digest_bytes(&fs::read(&archive).unwrap())
-                ),
-            );
+            ReleaseFormat::TarGzWithBun.archive(&env.releases, version, &name, Command::new("tar"));
         }
 
         succeeded(
