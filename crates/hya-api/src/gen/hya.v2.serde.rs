@@ -1280,6 +1280,7 @@ crate::protojson::impl_de_msg!(
         (error_message, "errorMessage" | "error_message", plain),
         (output_json, "outputJson" | "output_json", plain),
         (duration_ms, "durationMs" | "duration_ms", num),
+        (error_json, "errorJson" | "error_json", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -1747,6 +1748,7 @@ crate::protojson::impl_de_msg!(
         (output_json, "outputJson" | "output_json", plain),
         (duration_ms, "durationMs" | "duration_ms", num),
         (tool, "tool", plain),
+        (error_json, "errorJson" | "error_json", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

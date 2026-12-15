@@ -1161,17 +1161,26 @@ impl ToolScope {
             outcome: Some(match out {
                 Ok(v) => w::tool_result::Outcome::Output(json(reply, &v)?),
                 Err(e) => {
-                    let code = match e {
-                        ToolError::Cancelled => STATUS_CANCELLED,
-                        ToolError::Input(_) => STATUS_INVALID_ARGUMENT,
-                        ToolError::Permission(_) => STATUS_PERMISSION_DENIED,
-                        ToolError::Overloaded(_) => STATUS_RESOURCE_EXHAUSTED,
+                    use hya_native_v3_wire::domain::tool_error::FailureKind as K;
+                    let failure = e.failure();
+                    let code = match failure.kind() {
+                        K::Cancelled => STATUS_CANCELLED,
+                        K::Input => STATUS_INVALID_ARGUMENT,
+                        K::Permission => STATUS_PERMISSION_DENIED,
+                        K::Overloaded => STATUS_RESOURCE_EXHAUSTED,
+                        K::Conflict => STATUS_FAILED_PRECONDITION,
+                        K::Timeout => STATUS_DEADLINE_EXCEEDED,
                         _ => STATUS_INTERNAL,
                     };
                     w::tool_result::Outcome::Error(w::OperationError {
                         code,
-                        message: e.to_string(),
-                        detail: None,
+                        message: failure.to_string(),
+                        detail: Some(w::ErrorDetail {
+                            domain: "hya.tool".into(),
+                            reason: failure.code().into(),
+                            data: Some(json(reply, &failure.value(&input.tool))?),
+                            ..Default::default()
+                        }),
                     })
                 }
             }),

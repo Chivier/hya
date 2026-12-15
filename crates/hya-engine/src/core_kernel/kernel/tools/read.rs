@@ -13,6 +13,7 @@ use crate::tool::handle::{
 use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -191,7 +192,21 @@ fn read_path(
     limit: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::metadata(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ToolError::from(
+                ToolFailure::new(
+                    FailureKind::Io,
+                    "FILE_NOT_FOUND",
+                    format!("File or directory `{title}` does not exist."),
+                )
+                .hint("Check the path or list the parent directory.")
+                .retryable(false),
+            )
+        } else {
+            e.into()
+        }
+    })?;
     if meta.is_dir() {
         return read_dir(path, title, offset, limit, cancel);
     }
@@ -326,10 +341,17 @@ fn read_dir(
         all.push(name);
     }
     let total = all.len();
-    ensure!(
-        total == 0 || start <= total,
-        "offset {start} is out of range for directory ({total} entries)"
-    );
+    if total > 0 && start > total {
+        return Err(ToolFailure::new(
+            FailureKind::Input,
+            "OFFSET_OUT_OF_RANGE",
+            format!("offset {start} is out of range for directory ({total} entries)"),
+        )
+        .hint(format!("Use an offset between 1 and {total}."))
+        .retryable(false)
+        .details(json!({"offset": start, "total_entries": total}))
+        .into());
+    }
     all.sort_unstable();
     let selected: Vec<String> = all.into_iter().skip(start - 1).take(page).collect();
     let end = if selected.is_empty() {
@@ -362,10 +384,17 @@ fn format_text(
     limit: Option<usize>,
 ) -> Result<Value, ToolError> {
     let start = offset.unwrap_or(1);
-    ensure!(
-        total == 0 || start <= total,
-        "offset {start} is out of range for this file ({total} lines)"
-    );
+    if total > 0 && start > total {
+        return Err(ToolFailure::new(
+            FailureKind::Input,
+            "OFFSET_OUT_OF_RANGE",
+            format!("offset {start} is out of range for this file ({total} lines)"),
+        )
+        .hint(format!("Use an offset between 1 and {total}."))
+        .retryable(false)
+        .details(json!({"offset": start, "total_lines": total}))
+        .into());
+    }
     if total == 0
         || (offset.is_none() && limit.is_none() && serialized_string_len_within(content, MAX_OUT))
     {

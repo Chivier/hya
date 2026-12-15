@@ -107,6 +107,14 @@ async fn assert_recovered(store: &SessionStore, open: SessionId, done: SessionId
         vec![(FinishReason::Cancelled, Some(FinishCause::Interrupted))],
         "the open turn is closed exactly once with cause interrupted"
     );
+    assert!(events.iter().any(|e| matches!(&e.event,
+        Event::ToolError { value: Some(v), message_text, .. }
+            if v["error"]["tool"] == "bash"
+                && v["error"]["type"] == "interrupted"
+                && v["error"]["code"] == "INTERRUPTED"
+                && v["error"]["message"] == message_text.as_str()
+                && v["error"].get("retryable").is_none()
+    )));
     let projection = store.read_projection(open).await.unwrap();
     let message = projection.session.messages.first().unwrap();
     assert_eq!(message.cause, Some(FinishCause::Interrupted));

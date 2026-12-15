@@ -229,7 +229,7 @@ impl TurnNestedTools {
         let resolved = self
             .resources
             .resolve_tool(name)
-            .ok_or_else(|| ToolError::Other(format!("unknown tool: {name}")))?;
+            .ok_or_else(|| super::tool_error::unknown_tool(name))?;
         if resolved.tool.name() == self.caller {
             return Err(ToolError::Input(format!(
                 "tool `{name}` cannot call itself"
@@ -260,7 +260,7 @@ impl TurnNestedTools {
             {
                 return Err(ToolError::Cancelled);
             }
-            rw.map_err(|r| ToolError::Other(format!("blocked by plugin: {r}")))?
+            rw.map_err(|r| super::tool_error::plugin_blocked(&r))?
         } else {
             input
         };

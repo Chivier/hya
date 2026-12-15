@@ -643,6 +643,83 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
     assert_eq!(outputs[1]["output"], "hello\n[exit code: 0]");
 }
 
+async fn structured_tool_failures_reach_the_model() {
+    let fx = fixture(
+        "tool-failures",
+        FakeProvider::scripted_turns(vec![
+            call("todo", json!({})),
+            call("rewrite", json!({})),
+            call("read", json!({"path":"a.txt","offset":4})),
+            call("edit", json!({"path":"a.txt","old":"same","new":"new"})),
+            call("edit", json!({"path":"a.txt","old":"absent","new":"new"})),
+            call("bash", json!({"command":"exit 7"})),
+            text("done"),
+        ]),
+    )
+    .await;
+    std::fs::write(fx.dir.join("a.txt"), "same\nsame").unwrap();
+    fx.turn("check errors", &CancellationToken::new())
+        .await
+        .unwrap();
+    let log = fx.log().await;
+    assert_paired(&log);
+    let failures: Vec<_> = log
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolError {
+                message_text,
+                value,
+                ..
+            } => {
+                let v = value.as_ref().unwrap();
+                assert_eq!(v["error"]["message"], message_text.as_str());
+                Some(v)
+            }
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        ("todo", "input", "MISSING_ARGUMENT"),
+        ("rewrite", "input", "INVALID_ARGUMENT"),
+        ("read", "input", "OFFSET_OUT_OF_RANGE"),
+        ("edit", "conflict", "EDIT_MULTIPLE_MATCHES"),
+        ("edit", "conflict", "EDIT_NO_MATCH"),
+    ];
+    assert_eq!(failures.len(), expected.len(), "{failures:?}");
+    for (v, (tool, kind, code)) in failures.iter().zip(expected) {
+        let e = &v["error"];
+        assert_eq!(e["tool"], tool);
+        assert_eq!(e["type"], kind);
+        assert_eq!(e["code"], code);
+        assert_eq!(e["retryable"], false);
+        assert!(!e["message"].as_str().unwrap().starts_with("input:"));
+    }
+    assert_eq!(
+        failures[2]["error"]["details"],
+        json!({"offset":4,"total_lines":2})
+    );
+    assert_eq!(failures[3]["error"]["details"]["matches"], 2);
+    assert!(failures[3]["error"]["hint"].is_string());
+    assert_eq!(
+        std::fs::read_to_string(fx.dir.join("a.txt")).unwrap(),
+        "same\nsame"
+    );
+    assert!(
+        log.iter()
+            .any(|e| matches!(e, Event::ToolResult {output, ..} if output["exit_code"] == 7))
+    );
+    let requests = fx.provider.requests();
+    let body = OpenAiChatProtocol.encode(requests.last().unwrap()).unwrap();
+    let sent: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| serde_json::from_str::<serde_json::Value>(m["content"].as_str()?).ok())
+        .collect();
+    assert_eq!(sent.iter().collect::<Vec<_>>(), failures);
+}
+
 async fn a2_failures_are_observations() {
     let fx = fixture(
         "a2",
@@ -666,6 +743,11 @@ async fn a2_failures_are_observations() {
     let errors = tool_errors(&log);
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert_eq!(errors[0], "unknown tool: no_such_tool");
+    assert!(
+        log.iter()
+            .any(|e| matches!(e, Event::ToolError {value: Some(v), ..}
+        if v["error"]["tool"] == "no_such_tool" && v["error"]["code"] == "UNKNOWN_TOOL"))
+    );
     assert!(errors[1].contains("old"), "{}", errors[1]);
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 4);
@@ -754,6 +836,14 @@ async fn invalid_argument_json_fails_without_running() {
     );
     assert_eq!(optional.0.load(Ordering::SeqCst), 0);
     let log = fx.log().await;
+    for name in ["bash", "optional"] {
+        assert!(
+            log.iter()
+                .any(|e| matches!(e, Event::ToolError {value: Some(v), ..}
+            if v["error"]["tool"] == name && v["error"]["code"] == "INVALID_JSON"
+                && v["error"]["hint"].is_string()))
+        );
+    }
     assert_paired(&log);
     let requests = fx.provider.requests();
     for (request, error) in [
@@ -775,10 +865,7 @@ async fn invalid_argument_json_fails_without_running() {
             .unwrap();
         assert_eq!(
             message,
-            format!(
-                "arguments are not valid JSON: {error}. Nothing was run; call the tool \
-                 again with its arguments as one valid JSON object."
-            )
+            format!("arguments are not valid JSON: {error}. Nothing was run.")
         );
         OpenAiChatProtocol.encode(request).unwrap();
     }
@@ -2656,7 +2743,7 @@ async fn a3_cancel_is_an_observation() {
          Event::ToolError { call: result, value: Some(value), .. },
          Event::ToolError { call: closed, value: Some(close_value), .. }]
             if call == request && call == result && value["error"]["type"] == "cancelled"
-                && pending == pending_request && pending == closed && close_value["code"] == "CANCELLED"
+                && pending == pending_request && pending == closed && close_value["error"]["code"] == "CANCELLED" && close_value["error"]["type"] == "cancelled"
     ));
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     let pid: libc::pid_t = pid.trim().parse().unwrap();
@@ -6007,6 +6094,7 @@ async fn kernel_suite_1() {
     empty_turn_in_final_stage_stops_without_continuation().await;
     a1_tool_results_pair_with_calls_and_carry_reasoning_default().await;
     a2_failures_are_observations().await;
+    structured_tool_failures_reach_the_model().await;
     invalid_argument_json_fails_without_running().await;
 }
 

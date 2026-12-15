@@ -29,6 +29,7 @@ use crate::tool::{
     ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
 };
 use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use hya_native_v3_wire::domain::{TodoItem, TodoStatus, ToolSchema};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -386,8 +387,19 @@ pub(super) async fn assert_external_directory(
 }
 pub(super) fn map_handle_error(e: HandleError) -> ToolError {
     match e {
-        HandleError::NotFound(h) => ToolError::Other(format!("{h} does not exist")),
-        HandleError::PermissionDenied(m) => ToolError::Other(format!("permission denied: {m}")),
+        HandleError::NotFound(h) => ToolFailure::new(
+            FailureKind::Io,
+            "HANDLE_NOT_FOUND",
+            format!("{h} does not exist"),
+        )
+        .into(),
+        HandleError::PermissionDenied(m) => ToolFailure::new(
+            FailureKind::Permission,
+            "PERMISSION_DENIED",
+            format!("permission denied: {m}"),
+        )
+        .retryable(false)
+        .into(),
         HandleError::Io(e) => ToolError::Io(e),
         HandleError::Handler(m) => ToolError::Other(m),
         o => ToolError::Input(o.to_string()),
@@ -606,20 +618,35 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
             .next()
             .ok_or_else(|| ToolError::Input("`old` must be non-empty".into()))?;
         let first = text.find(&old).ok_or_else(|| {
-            ToolError::Input(format!(
-                "`old` occurs 0 times in {ep}; it must occur exactly once"
-            ))
+            ToolFailure::new(
+                FailureKind::Conflict,
+                "EDIT_NO_MATCH",
+                format!("`old` occurs 0 times in {ep}; it must occur exactly once"),
+            )
+            .hint("Read the current file and copy the exact text to replace.")
+            .retryable(false)
+            .details(json!({"matches": 0}))
         })?;
         if text[first + ch.len_utf8()..].contains(&old) {
+            // str::matches excludes overlapping occurrences.
             let n = text.matches(old.as_str()).count();
-            let why = if n == 1 {
-                "has overlapping matches".into()
+            let (why, details) = if n == 1 {
+                (
+                    "has overlapping matches".into(),
+                    json!({"overlapping": true}),
+                )
             } else {
-                format!("occurs {n} times")
+                (format!("occurs {n} times"), json!({"matches": n}))
             };
-            return Err(ToolError::Input(format!(
-                "`old` {why} in {ep}; it must occur exactly once"
-            )));
+            return Err(ToolFailure::new(
+                FailureKind::Conflict,
+                "EDIT_MULTIPLE_MATCHES",
+                format!("`old` {why} in {ep}; it must occur exactly once"),
+            )
+            .hint("Include more surrounding context in `old` and `new` to identify one match.")
+            .retryable(false)
+            .details(details)
+            .into());
         }
         let start = text[..first].bytes().filter(|&b| b == b'\n').count() + 1;
         text.replace_range(first..first + old.len(), &new);
@@ -673,6 +700,16 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
     let Value::Object(mut top) = input else {
         return Err(ToolError::Input("expected object with `ops`".into()));
     };
+    if !top.contains_key("ops") {
+        return Err(ToolFailure::new(
+            FailureKind::Input,
+            "MISSING_ARGUMENT",
+            "Required argument `ops` is missing.",
+        )
+        .hint("Provide `ops` as an array of operations.")
+        .retryable(false)
+        .into());
+    }
     let Some(Value::Array(ops)) = top.remove("ops").filter(|_| top.is_empty()) else {
         return Err(ToolError::Input(
             "expected object with only `ops` array".into(),

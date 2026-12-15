@@ -4625,7 +4625,7 @@ async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss()
             if fail_before { (1, 0) } else { (0, 1) }
         );
         let evs = eng.replay(sess).await.unwrap();
-        assert!(!evs.iter().any(|e| matches!(&e.event, Event::ToolResult { .. }) || matches!(&e.event, Event::ToolError { value, .. } if value.as_ref().and_then(|v| v.get("code")) != Some(&json!("CANCELLED")))));
+        assert!(!evs.iter().any(|e| matches!(&e.event, Event::ToolResult { .. }) || matches!(&e.event, Event::ToolError { value, .. } if value.as_ref().and_then(|v| v.pointer("/error/code")) != Some(&json!("CANCELLED")))));
         assert!(!evs.iter().any(|e| matches!(
             e.event,
             Event::MessageFinished {

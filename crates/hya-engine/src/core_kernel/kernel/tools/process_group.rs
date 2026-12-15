@@ -127,6 +127,16 @@ impl Drop for BudgetGroup {
     }
 }
 
+fn process_start_failed(error: io::Error) -> ToolError {
+    use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+    ToolFailure::new(
+        FailureKind::Execution,
+        "PROCESS_START_FAILED",
+        error.to_string(),
+    )
+    .into()
+}
+
 impl BudgetGroup {
     fn detach(&mut self) {
         self.2 = false;
@@ -181,7 +191,7 @@ impl BudgetGroup {
                 .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
             Ok(Self(Leader::Tokio(child), pgid, true))
         };
-        let g = spawn(cmd, write)?;
+        let g = spawn(cmd, write).map_err(process_start_failed)?;
         let pgid = g.1;
         #[cfg(target_os = "linux")]
         let scope = WriterScope::new(pgid, format!("{}-{marker}", std::process::id()), pipe_link)?;
@@ -316,7 +326,7 @@ impl BudgetGroup {
             tool_owner::mark(&mut cmd, None);
             (shutdown, Some(reg), dl.map(|d| now + d.remaining()))
         };
-        let child = cmd.spawn()?;
+        let child = cmd.spawn().map_err(process_start_failed)?;
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;

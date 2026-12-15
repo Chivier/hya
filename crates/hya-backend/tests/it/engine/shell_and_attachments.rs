@@ -993,7 +993,9 @@ async fn refused_round_closes_its_tool_calls_as_refused() {
         closed,
         [(
             "not run: the model refused",
-            Some(json!({ "code": "REFUSED" }))
+            Some(
+                json!({"error":{"tool":"read", "type":"cancelled", "code":"REFUSED", "message":"not run: the model refused"}})
+            )
         )]
     );
     let requests = provider.requests();

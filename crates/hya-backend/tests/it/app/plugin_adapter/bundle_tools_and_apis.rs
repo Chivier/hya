@@ -227,6 +227,13 @@ async fn bundle_tool_and_api_capabilities_enforced_over_lease() {
     assert_eq!(nested["denied"]["error"]["code"], codes::PERMISSION_DENIED);
     assert_eq!(nested["failed"]["error"]["code"], codes::TOOL_FAILED);
     assert_eq!(nested["failed"]["error"]["message"], "unknown tool: nope");
+    let failure = &nested["failed"]["error"]["data"]["error"];
+    assert_eq!(failure["tool"], "nope");
+    assert_eq!(failure["message"], nested["failed"]["error"]["message"]);
+    assert_eq!(
+        nested["denied"]["error"]["data"]["error"]["type"],
+        "permission"
+    );
     assert_eq!(nested["big"]["error"]["code"], codes::TOOL_FAILED);
     assert!(
         nested["big"]["error"]["message"]

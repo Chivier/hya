@@ -1,5 +1,6 @@
 //! Native bundle tool and stateful reducer adapters.
 
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -683,7 +684,18 @@ fn call_err(e: CallError) -> ToolError {
         STATUS_CANCELLED => ToolError::Cancelled,
         STATUS_INVALID_ARGUMENT => ToolError::Input(e.message),
         STATUS_RESOURCE_EXHAUSTED => ToolError::Overloaded(e.to_string()),
-        _ => ToolError::Other(e.to_string()),
+        STATUS_DEADLINE_EXCEEDED => {
+            ToolFailure::new(FailureKind::Timeout, "TOOL_TIMEOUT", e.message).into()
+        }
+        STATUS_PERMISSION_DENIED | STATUS_UNAUTHENTICATED => {
+            ToolFailure::new(FailureKind::Permission, "PERMISSION_DENIED", e.message)
+                .retryable(false)
+                .into()
+        }
+        STATUS_FAILED_PRECONDITION | STATUS_ALREADY_EXISTS => {
+            ToolFailure::new(FailureKind::Conflict, "PRECONDITION_FAILED", e.message).into()
+        }
+        _ => ToolFailure::new(FailureKind::Execution, "NATIVE_TOOL_ERROR", e.to_string()).into(),
     }
 }
 

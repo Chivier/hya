@@ -505,6 +505,7 @@ export class TranscriptOverlay {
       if (tc.durationMs) next.durationMs = tc.durationMs
       if (tc.errorCode) next.errorCode = tc.errorCode
       if (tc.errorMessage) next.errorMessage = tc.errorMessage
+      if (tc.errorJson) next.errorJson = tc.errorJson
       f.part.tool = next; f.part.view = undefined; f.m.dirtyParts.add(pid); f.m.view = undefined; return { ...base, changed: true, foldedPartMessage: id }
     }
     if (e.partDeleted) { const m = this.msg(e.partDeleted.message, undefined); (m.deletedParts ??= new Set()).add(e.partDeleted.part); m.parts.delete(e.partDeleted.part); m.published = undefined; m.view = undefined; return { ...base, changed: true } }
@@ -805,7 +806,7 @@ type Signals = { [K in keyof StateFields]: [Accessor<StateFields[K]>, Setter<Sta
 
 const parseModelRef = (ref: string): SessionInfo["model"] | undefined => { const [providerId, rest] = ref.split(/\/(.+)/, 2); if (!providerId || !rest) return undefined; const [modelId, variant] = rest.split("#", 2); return { providerId, modelId, ...(variant ? { variant } : {}) } }
 
-const sameToolCall = (a: ToolCallPart | undefined, b: ToolCallPart | undefined) => a === b || (Boolean(a && b) && a!.tool === b!.tool && a!.state === b!.state && a!.callId === b!.callId && a!.inputJson === b!.inputJson && a!.outputJson === b!.outputJson && a!.durationMs === b!.durationMs && a!.errorCode === b!.errorCode && a!.errorMessage === b!.errorMessage)
+const sameToolCall = (a: ToolCallPart | undefined, b: ToolCallPart | undefined) => a === b || (Boolean(a && b) && a!.tool === b!.tool && a!.state === b!.state && a!.callId === b!.callId && a!.inputJson === b!.inputJson && a!.outputJson === b!.outputJson && a!.durationMs === b!.durationMs && a!.errorCode === b!.errorCode && a!.errorMessage === b!.errorMessage && a!.errorJson === b!.errorJson)
 const sameAttachment = (a: AttachmentPart | undefined, b: AttachmentPart | undefined) => a === b || (Boolean(a && b) && a!.name === b!.name && a!.mime === b!.mime && a!.path === b!.path && a!.size === b!.size)
 const samePart = (a: MessagePart, b: MessagePart) => a === b || (a.id === b.id && a.text?.text === b.text?.text && a.reasoning?.text === b.reasoning?.text && sameToolCall(a.toolCall, b.toolCall) && sameAttachment(a.attachment, b.attachment))
 const sameUsage = (a: TokenUsage | undefined, b: TokenUsage | undefined) => a === b || (Boolean(a && b) && a!.input === b!.input && a!.output === b!.output && a!.reasoning === b!.reasoning && a!.cacheRead === b!.cacheRead && a!.cacheWrite === b!.cacheWrite && a!.reasoningUnknown === b!.reasoningUnknown)

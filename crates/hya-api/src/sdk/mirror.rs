@@ -202,7 +202,7 @@ impl SessionMirror {
                 }
                 if let Some(PK::ToolCall(t)) = self.part_mut(&c.message, &c.part) {
                     t.state = c.state;
-                    cp!(t, c; call_id, tool, input_json, output_json, error_code, error_message);
+                    cp!(t, c; call_id, tool, input_json, output_json, error_code, error_message, error_json);
                     if c.duration_ms != 0 {
                         t.duration_ms = c.duration_ms;
                     }

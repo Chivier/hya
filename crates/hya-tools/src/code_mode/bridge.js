@@ -126,7 +126,8 @@
     if (ok) {
       resolve(value);
     } else {
-      const error = new ScriptError(value);
+      const error = new ScriptError(value.error.message);
+      error.error = value.error;
       error.stack = `    at ${JS}:${line}`;
       reject(error);
       return error;

@@ -65,6 +65,14 @@ fn tool_err_code(v: Option<&J>) -> String {
         .to_owned()
 }
 
+// Old sessions may have only a message, a bare code or a type/message pair.
+fn structured_failure(v: Option<&J>) -> Option<(&str, String)> {
+    let v = v?;
+    let error = v.get("error")?;
+    let tool = error.get("tool")?.as_str()?;
+    Some((tool, v.to_string()))
+}
+
 fn tool_call_part(st: &ToolPartState) -> pb::ToolCallPart {
     use {ToolPartState as S, pb::ToolExecutionState as E};
     let state = enum_i32!(st; S::Pending {..} => E::Pending, S::Running {..} => E::Running, S::Completed {..} => E::Ok, S::Error {..} => E::Error);
@@ -87,6 +95,10 @@ fn tool_call_part(st: &ToolPartState) -> pb::ToolCallPart {
             message,
             value,
         } => {
+            if let Some((tool, json)) = structured_failure(value.as_ref()) {
+                p.tool = tool.to_owned();
+                p.error_json = json;
+            }
             (p.input_json, p.error_code, p.error_message) = (
                 json_text(input),
                 tool_err_code(value.as_ref()),
@@ -507,6 +519,8 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
                 state: f.state,
                 error_code: f.error_code,
                 error_message: f.error_message,
+                error_json: f.error_json,
+                tool: f.tool,
                 input_json: f.input_json,
                 output_json: f.output_json,
                 duration_ms: f.duration_ms,
@@ -534,6 +548,10 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             ..
         } => {
             let mut t = tool_state_ev(message, part, call.to_string(), E::Error);
+            if let Some((tool, json)) = structured_failure(value.as_ref()) {
+                t.tool = tool.to_owned();
+                t.error_json = json;
+            }
             (t.error_code, t.error_message) = (tool_err_code(value.as_ref()), message_text.clone());
             P::ToolStateChanged(t)
         }

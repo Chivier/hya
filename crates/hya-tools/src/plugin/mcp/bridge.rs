@@ -1,3 +1,4 @@
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::plugin::mcp::client::McpClient;
+use crate::plugin::mcp::client::{McpClient, McpError};
 use crate::plugin::mcp::protocol::{ToolCallResult, ToolInfo};
 
 const MAX_RESOURCE_BLOB_BYTES: usize = 10 * 1024 * 1024;
@@ -139,15 +140,59 @@ impl Tool for McpTool {
                     self.timeout,
                 )
                 .await
-                .map_err(|e| ToolError::Other(e.to_string()))?;
-            let res: ToolCallResult =
-                serde_json::from_value(val).map_err(|e| ToolError::Other(e.to_string()))?;
+                .map_err(mcp_failure)?;
+            let res: ToolCallResult = serde_json::from_value(val).map_err(|e| {
+                ToolFailure::new(
+                    FailureKind::Execution,
+                    "MCP_INVALID_RESPONSE",
+                    e.to_string(),
+                )
+            })?;
             if res.is_error {
-                return Err(ToolError::Other(res.content.to_string()));
+                let message = res
+                    .content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.get("text")?.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let message = if message.is_empty() {
+                    res.content
+                        .as_str()
+                        .unwrap_or("The MCP server reported a tool failure.")
+                        .to_owned()
+                } else {
+                    message
+                };
+                return Err(
+                    ToolFailure::new(FailureKind::Execution, "MCP_TOOL_ERROR", message).into(),
+                );
             }
             Ok(normalize_output(res.content))
         })
     }
+}
+
+fn mcp_failure(error: McpError) -> ToolError {
+    use FailureKind as K;
+    let (kind, code) = match error {
+        McpError::Timeout { .. } => (K::Timeout, "TOOL_TIMEOUT"),
+        McpError::Http { status: 429, .. } => (K::Overloaded, "RATE_LIMITED"),
+        McpError::Http {
+            status: 401 | 403, ..
+        } => (K::Permission, "MCP_ACCESS_DENIED"),
+        McpError::Http { .. } => (K::Network, "MCP_HTTP_ERROR"),
+        McpError::Closed => (K::Network, "MCP_CONNECTION_CLOSED"),
+        McpError::Overloaded => (K::Overloaded, "MCP_OVERLOADED"),
+        McpError::Io(m) => return ToolFailure::new(K::Io, "MCP_IO_ERROR", m).into(),
+        McpError::Json(m) => {
+            return ToolFailure::new(K::Execution, "MCP_INVALID_RESPONSE", m).into();
+        }
+        McpError::Rpc { code: -32602, .. } => (K::Input, "INVALID_ARGUMENT"),
+        _ => (K::Execution, "MCP_CALL_FAILED"),
+    };
+    ToolFailure::new(kind, code, error.to_string()).into()
 }
 
 fn normalize_output(content: Value) -> Value {
@@ -299,6 +344,15 @@ mod tests {
                 .write_all(format!("{response}\n").as_bytes())
                 .await
                 .unwrap();
+            let req = lines.next_line().await.unwrap().unwrap();
+            let id = serde_json::from_str::<Value>(&req).unwrap()["id"].clone();
+            let response = json!({"jsonrpc":"2.0", "id":id, "result":{
+                "content":[{"type":"text", "text":"bad query"}], "isError":true
+            }});
+            server_write
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
         });
         let ok_ctx = ctx_with(Action::Mcp, Mode::Allow);
         let out = tool.execute(&ok_ctx, json!({})).await.unwrap();
@@ -320,6 +374,26 @@ mod tests {
                 "url": "data:image/png;base64,aGVsbG8="
             }])
         );
+        let failure = tool
+            .execute(&ok_ctx, json!({}))
+            .await
+            .unwrap_err()
+            .failure();
+        assert_eq!(
+            failure.value(tool.name()),
+            json!({"error":{
+                "tool":tool.name(), "type":"execution", "code":"MCP_TOOL_ERROR", "message":"bad query"
+            }})
+        );
+        let limited = mcp_failure(McpError::Http {
+            status: 429,
+            detail: "slow down".into(),
+        })
+        .failure()
+        .value(tool.name());
+        assert_eq!(limited["error"]["type"], "overloaded");
+        assert_eq!(limited["error"]["code"], "RATE_LIMITED");
+        assert!(limited["error"].get("retryable").is_none());
         server.await.unwrap();
 
         let denied_ctx = ctx_with(Action::Mcp, Mode::Deny);

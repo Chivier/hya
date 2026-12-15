@@ -198,6 +198,48 @@ Nonzero exits, timeouts, truncated output and mixed text stay intact. The
 original tool events and `--json` output retain the captured text. Omit
 `--actions` for tasks requiring the original document layout or syntax.
 
+#### Tool failures
+
+Run `hya exec --ephemeral --json '<prompt>'` and look for
+`event.type == "tool_error"`. Match `event.call` to the request. The
+model receives the following object from `event.value` as JSON text in
+the tool response. Provider-specific wrappers can also mark it as an error.
+
+```json
+{
+  "error": {
+    "tool": "read",
+    "type": "input",
+    "code": "OFFSET_OUT_OF_RANGE",
+    "message": "offset 8 is out of range for this file (4 lines)",
+    "hint": "Use an offset between 1 and 4.",
+    "retryable": false,
+    "details": { "offset": 8, "total_lines": 4 }
+  }
+}
+```
+
+| Field under `error` | Meaning |
+| --- | --- |
+| `tool` | Name on the call, including any MCP or plugin namespace. |
+| `type` | Broad category such as `input`, `io`, `permission`, `conflict`, `execution`, `timeout`, `network`, `overloaded`, `cancelled`, `interrupted`, `internal` or `unknown`. |
+| `code` | Specific identifier for programmatic handling, such as `FILE_NOT_FOUND`, `EDIT_NO_MATCH` or `INVALID_JSON`. Handle unfamiliar codes by category. |
+| `message` | Human-readable diagnostic, also in `event.message_text`. |
+| `hint` (optional) | Suggested correction. |
+| `retryable` (optional) | Whether repeating the same call is safe and likely to help. Missing means unknown. Check for partial effects before retrying. |
+| `details` (optional) | Context specific to the error code. |
+
+A nonzero exit status from a completed Bash command still produces
+`tool_result`. Inspect `event.output.exit_code` and the command output.
+A failure to start the process produces `tool_error`.
+
+The v2 API exposes the full object as JSON text in `errorJson` on
+`ToolCallPart` and `ToolStateChanged`. The existing `errorCode` carries
+the category and `errorMessage` carries the message. Earlier sessions can
+have only a message, a top-level `code`, or a type/message pair in their
+stored event. Replay preserves those values. Clients should fall back to
+the existing fields when `errorJson` is absent.
+
 #### Feedback after tool calls
 
 Hya keeps the original tool groups when sending history to the model. It can

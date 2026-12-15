@@ -230,9 +230,19 @@ impl HostCapabilityHandler for BundleCapability {
                     .nested
                     .call(&req.name, Value::Object(req.input))
                     .await
-                    .map_err(|e| match e {
-                        ToolError::Permission(m) => err(codes::PERMISSION_DENIED, m),
-                        e => err(codes::TOOL_FAILED, e),
+                    .map_err(|e| {
+                        use hya_native_v3_wire::domain::tool_error::FailureKind;
+                        let failure = e.failure();
+                        let code = if failure.kind() == FailureKind::Permission {
+                            codes::PERMISSION_DENIED
+                        } else {
+                            codes::TOOL_FAILED
+                        };
+                        JsonRpcError {
+                            code,
+                            message: failure.to_string(),
+                            data: Some(failure.value(&req.name)),
+                        }
                     })?;
                 let res = json!({ "output": output });
                 let sz = serde_json::to_vec(&res)

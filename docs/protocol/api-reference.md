@@ -2517,7 +2517,8 @@ A tool call's execution state changed.
 | `input_json` (7) | `string` | Full parsed arguments as JSON text; set when the call is requested (`RUNNING`) and replaces the streamed argument fragments. |
 | `output_json` (8) | `string` | Output as JSON text when the call finished OK (same cap as stored). |
 | `duration_ms` (9) | `uint64` | Wall time in milliseconds when the call finished OK. |
-| `tool` (10) | `string` | Tool name when known (set on `RUNNING`). |
+| `tool` (10) | `string` | Tool name when known (set on `RUNNING` and structured failures). |
+| `error_json` (11) | `string` | Structured failure as JSON text (error.tool, type, code, message and optional recovery information). Empty on success and for legacy unstructured errors. |
 
 ### `PermissionRequested`
 
@@ -3040,6 +3041,7 @@ arguments, execution state, and (once finished) its output or error.
 | `error_message` (6) | `string` | Error text when the call failed, denied, or was blocked. |
 | `output_json` (7) | `string` | Tool output as JSON text when the call finished OK: the stored output, under the same size cap the model saw. For the `task` tool it is `{title, metadata: {sessionId, parentSessionId, subagent_type, status}, output}`; `metadata.sessionId` is the child session. |
 | `duration_ms` (8) | `uint64` | Wall time of a finished OK call in milliseconds. |
+| `error_json` (9) | `string` | Structured failure as JSON text (error.tool, type, code, message and optional recovery information). Empty on success and for legacy unstructured errors. |
 
 ### `ToolResultPart`
 

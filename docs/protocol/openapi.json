@@ -4035,6 +4035,9 @@
           },
           "tool": {
             "type": "string"
+          },
+          "errorJson": {
+            "type": "string"
           }
         }
       },
@@ -4898,6 +4901,9 @@
           "durationMs": {
             "type": "integer",
             "format": "int64"
+          },
+          "errorJson": {
+            "type": "string"
           }
         }
       },

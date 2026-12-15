@@ -9,6 +9,7 @@
 //! turn runs. `open_assistant_message` and the temporary-grant partial
 //! indexes identify candidates without scanning historical event rows.
 
+use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::HashSet;
 
 use hya_native_v3_wire::domain::permission::{PermissionGrantScope, PermissionRevocation};
@@ -53,19 +54,23 @@ pub(crate) fn open_turn_terminal_events(
             if let PartProjection::Tool {
                 id,
                 call,
+                name,
                 state: ToolPartState::Pending { .. } | ToolPartState::Running { .. },
                 ..
             } = part
             {
-                events.push(Event::ToolError {
+                let kind = if cause == Some(FinishCause::Interrupted) {
+                    FailureKind::Interrupted
+                } else {
+                    FailureKind::Cancelled
+                };
+                events.push(ToolFailure::new(kind, code, reason).event(
                     session,
-                    message: message.id,
-                    part: *id,
-                    call: *call,
-                    message_text: reason.to_string(),
-                    value: Some(serde_json::json!({ "code": code })),
-                    authorization: None,
-                });
+                    message.id,
+                    *id,
+                    *call,
+                    name.as_str(),
+                ));
             }
         }
         events.push(Event::MessageFinished {

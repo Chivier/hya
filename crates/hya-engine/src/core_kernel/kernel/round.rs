@@ -5,6 +5,7 @@ use crate::{
     tool::deadline::{RunDeadline, Stage},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture};
+use hya_native_v3_wire::domain::tool_error::ToolFailure;
 use hya_native_v3_wire::domain::{
     Event as E, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     UsagePurpose,
@@ -46,22 +47,8 @@ impl ToolCall {
         }
     }
     #[must_use]
-    pub fn error_event(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        message_text: String,
-        value: Option<Value>,
-    ) -> E {
-        E::ToolError {
-            session,
-            message,
-            part: self.part,
-            call: self.call,
-            message_text,
-            value,
-            authorization: None,
-        }
+    pub fn error_event(&self, session: SessionId, message: MessageId, failure: ToolFailure) -> E {
+        failure.event(session, message, self.part, self.call, &self.name)
     }
 }
 pub struct Round {

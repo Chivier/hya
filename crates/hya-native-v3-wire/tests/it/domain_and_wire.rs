@@ -374,6 +374,65 @@ fn bundle_api_templates_overlap_and_request_paths() {
 }
 
 #[test]
+fn tool_failure_envelopes_bind_call_identity_and_omit_unknown_advice() {
+    use hya_native_v3_wire::domain::ToolError;
+    use std::io::ErrorKind;
+    for (error, kind, code) in [
+        (
+            ToolError::Input("bad field".into()),
+            "input",
+            "INVALID_ARGUMENT",
+        ),
+        (
+            ToolError::Io(ErrorKind::PermissionDenied.into()),
+            "permission",
+            "PERMISSION_DENIED",
+        ),
+        (
+            ToolError::Io(ErrorKind::TimedOut.into()),
+            "timeout",
+            "TOOL_TIMEOUT",
+        ),
+        (
+            ToolError::Io(ErrorKind::ConnectionRefused.into()),
+            "network",
+            "CONNECTION_REFUSED",
+        ),
+        (
+            ToolError::Overloaded("busy".into()),
+            "overloaded",
+            "OVERLOADED",
+        ),
+        (
+            ToolError::Coded {
+                code: "CUSTOM_FAILURE".into(),
+                message: "failed".into(),
+            },
+            "execution",
+            "CUSTOM_FAILURE",
+        ),
+        (
+            ToolError::Other("permission denied".into()),
+            "unknown",
+            "UNKNOWN_ERROR",
+        ),
+    ] {
+        let failure = error.failure();
+        let value = failure.value("example__fetch");
+        let e = &value["error"];
+        assert_eq!(e["tool"], "example__fetch");
+        assert_eq!(e["code"], code);
+        assert_eq!(e["type"], kind);
+        assert_eq!(e["message"], failure.to_string());
+        assert!(!failure.to_string().starts_with(&format!("{kind}: ")));
+        assert!(e.get("hint").is_none() && e.get("details").is_none());
+        if kind != "input" {
+            assert!(e.get("retryable").is_none());
+        }
+    }
+}
+
+#[test]
 fn tool_error_custom_action_and_default_title() {
     for name in ["lsp", "subagent"] {
         let a = Action::custom(name);

@@ -199,6 +199,7 @@ fn output(r: Result<Value, ToolError>) -> String {
 }
 fn failure(r: Result<Value, ToolError>) -> String {
     match r.unwrap_err() {
+        ToolError::Diagnostic(f) if f.code() == "SCRIPT_FAILED" => f.to_string(),
         ToolError::Other(s) => s,
         e => panic!("{e:?}"),
     }
@@ -324,6 +325,7 @@ const [a, b, c] = await Promise.allSettled([
 ]);
 tools.echo({ value: "slow" });
 console.log("hi", typeof process, typeof fetch);
+if (c.status === "rejected") text(c.reason.error);
 text({ a: a.status, b: b.status, c: c.status === "rejected" ? c.reason.message : "" });
 return "done";
 "#,
@@ -336,6 +338,8 @@ return "done";
         "<console_output>\nhi undefined undefined\n</console_output>",
     );
     contains(&out, "boom");
+    contains(&out, r#""tool":"echo""#);
+    contains(&out, r#""code":"UNKNOWN_ERROR""#);
     contains(&out, "abandoned");
     contains(&out, "done");
     let recs = f.records();

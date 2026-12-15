@@ -61,10 +61,18 @@ async fn read_verbatim_and_literal_edit_validation() {
             .execute(&ctx, json!({"path": "edit.txt", "old": old, "new": new}))
             .await
             .expect_err("invalid literal edit rejected");
-        assert!(
-            matches!(err, ToolError::Input(ref msg) if msg.contains(reason)),
-            "{err:?}"
-        );
+        if reason == "overlapping" {
+            let v = err.failure().value("edit");
+            assert_eq!(v["error"]["type"], "conflict");
+            assert_eq!(v["error"]["code"], "EDIT_MULTIPLE_MATCHES");
+            assert_eq!(v["error"]["details"], json!({"overlapping":true}));
+            assert!(v["error"]["message"].as_str().unwrap().contains(reason));
+        } else {
+            assert!(
+                matches!(err, ToolError::Input(ref msg) if msg.contains(reason)),
+                "{err:?}"
+            );
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
     }
