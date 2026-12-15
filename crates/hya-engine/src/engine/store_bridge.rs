@@ -1,9 +1,6 @@
 use crate::core_kernel::CoreError;
-use crate::store::{
-    BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
-    append_event_in_transaction,
-};
-use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId, now_millis};
+use crate::store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
+use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -245,15 +242,24 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
             )
         })
         .collect();
-    let (tx, envs) = prepare_durable(store, claim, s, Vec::new(), events).await?;
+    // The predecessor's raw SQLite writer closes at handoff. Submit through
+    // the same fenced writer as tool results, keeping the ledger update and
+    // durable append together even if the caller disconnects during commit.
+    let (store, claim) = (store.clone(), claim.copied());
     let act = crate::engine::hooks::activation_hook_for(s);
-    Ok(tx
-        .commit_then(crate::engine::hooks::scope_optional_activation_hooks(
+    tokio::spawn(async move {
+        let envs = append_durably(&store, claim.as_ref(), s, Vec::new(), events).await?;
+        Ok(crate::engine::hooks::scope_optional_activation_hooks(
             s,
             act,
             async move { on_commit(envs) },
-        ))
-        .await?)
+        )
+        .await)
+    })
+    .await
+    .map_err(|e| {
+        crate::tool::ToolError::Other(format!("permission change publication task failed: {e}"))
+    })?
 }
 
 pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + 'static>(
@@ -314,28 +320,6 @@ async fn append_durably(
         })
         .await?
         .0)
-}
-
-async fn prepare_durable<'a>(
-    store: &'a SessionStore,
-    claim: Option<&ActorClaim>,
-    s: SessionId,
-    blobs: Vec<FileBlob>,
-    events: SessionEvents,
-) -> Result<(StoreTransaction<'a>, Vec<Envelope>), CoreError> {
-    let mut tx = store.begin_transaction().await?;
-    if let Some(c) = claim {
-        SessionStore::fence_bundle_claim_in_tx_at(&mut tx, &claim_to_bundle(c), now_millis())
-            .await?;
-    }
-    for (h, c) in blobs {
-        tx.put_file_blob(s, &h, &c).await?;
-    }
-    let mut envs = Vec::with_capacity(events.len());
-    for (t, e) in events {
-        envs.push(append_event_in_transaction(&mut tx, t, e).await?);
-    }
-    Ok((tx, envs))
 }
 
 #[cfg(test)]

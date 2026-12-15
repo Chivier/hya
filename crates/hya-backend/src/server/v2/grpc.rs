@@ -422,6 +422,18 @@ impl Binding {
             .watchers
             .try_watch(session)
             .ok_or_else(|| Status::not_found(format!("session not found: {session}")))?;
+        if let Some(peer) = self.state.draining_peers.peer_for_session(session) {
+            let mut client = pb::events_client::EventsClient::connect(peer.drain_url.clone())
+                .await
+                .map_err(|e| Status::unavailable(format!("connect to draining server: {e}")))?;
+            let stream = client.stream_session_events(r).await?.into_inner();
+            let closed = self.state.streams.closed();
+            let stream = stream.take_until(async move {
+                let _watch = watch;
+                closed.await;
+            });
+            return Ok(GrpcResponse::new(Box::pin(stream)));
+        }
         match self.state.engine.session_exists(session).await {
             Ok(true) => Ok(self.boxed_frames(
                 StreamScope::Session {

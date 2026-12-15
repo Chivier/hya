@@ -79,6 +79,18 @@ impl Scratch {
         self.0.join("state/sessions.db")
     }
 
+    // Keep CLI clients and daemons on the same runtime root when a long
+    // database path relocates the control socket.
+    pub fn hya_with_runtime(&self) -> Command {
+        let mut cmd = self.hya();
+        for key in ["XDG_RUNTIME_DIR", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    }
+
     pub fn hya(&self) -> Command {
         let mut command = Command::new(hya_bin());
         command

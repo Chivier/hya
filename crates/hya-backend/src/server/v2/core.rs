@@ -37,9 +37,9 @@ use crate::tool::ProjectTrust;
 use crate::tool::host_runtime::TurnStart;
 
 use super::{
-    Json, QMap, V2Error, V2Res, catalog, catalog_scope, convert, enum_i32, ep, extra, paginate,
-    parse_msg, parse_project, parse_session, query_request, query_request_pairs, request_scope,
-    scope_directory,
+    Json, QMap, V2Error, V2Res, catalog, catalog_scope, convert, drain, enum_i32, ep, extra,
+    paginate, parse_msg, parse_project, parse_session, query_request, query_request_pairs,
+    request_scope, scope_directory,
 };
 
 // --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
@@ -1080,12 +1080,25 @@ async fn attach_session_costs(
         .collect()
 }
 
-fn enrich_session_generation(st: &ServerState, session: SessionId, info: &mut pb::SessionInfo) {
+async fn enrich_session_generation(
+    st: &ServerState,
+    session: SessionId,
+    info: &mut pb::SessionInfo,
+) {
     let latest = st.server_generation();
     let eng = st.engine.session_generation_info(session);
     info.latest_generation = latest.max(eng.latest_generation);
     if let Some(peer) = st.draining_peers.peer_for_session(session) {
+        // Busy is process-local and must be refreshed even on a metadata cache hit.
+        // Keep the durable session visible if its owner is already shutting down.
         info.runtime_generation = eng.runtime_generation.min(latest.saturating_sub(1));
+        if let Ok(client) = drain::client(&peer.drain_url)
+            && let Ok(Ok(owner)) =
+                tokio::time::timeout(Duration::from_secs(2), client.get_session(&info.id)).await
+        {
+            info.busy = owner.busy;
+            info.runtime_generation = owner.runtime_generation;
+        }
         info.reload_pending = true;
         info.pinned_server_instance = peer.instance_id.clone();
         info.server_update_available = true;
@@ -1109,7 +1122,7 @@ async fn attach_session_cost(
 ) -> Result<pb::SessionInfo, V2Error> {
     info.total_cost = convert::session_cost(st.engine.session_total_cost(proj).await?);
     if let Some(sid) = proj.session.id {
-        enrich_session_generation(st, sid, &mut info);
+        enrich_session_generation(st, sid, &mut info).await;
     }
     Ok(info)
 }
@@ -3509,39 +3522,17 @@ async fn run_shell_turn(
 pub(super) async fn create_turn(
     State(st): State<ServerState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<pb::CreateTurnRequest>,
+    Json(mut req): Json<pb::CreateTurnRequest>,
 ) -> V2Res<pb::CreateTurnResponse> {
     let session = parse_session(&id)?;
-    // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
-    // If this session is still pinned on a draining Tier 2 predecessor, route follow-up
-    // turns to it until the session is interrupted+restarted or explicitly reloaded.
     if let Some(peer) = st.draining_peers.peer_for_session(session) {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| V2Error::internal(format!("build drain forward client: {e}")))?;
-        let url = format!(
-            "{}/v2/sessions/{session}/turns",
-            peer.drain_url.trim_end_matches('/')
-        );
-        let resp =
-            client.post(url).json(&req).send().await.map_err(|e| {
-                V2Error::unavailable(format!("forward turn to draining server: {e}"))
-            })?;
-        let status = resp.status();
-        let body = resp
-            .bytes()
+        // Keep the path authoritative if the body omits the session or names a different one.
+        req.session = id;
+        return drain::client(&peer.drain_url)?
+            .create_turn_request(&req)
             .await
-            .map_err(|e| V2Error::unavailable(format!("read draining turn response: {e}")))?;
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&body).into_owned();
-            return Err(V2Error::unavailable(format!(
-                "draining server returned {status}: {msg}"
-            )));
-        }
-        let parsed: pb::CreateTurnResponse = serde_json::from_slice(&body)
-            .map_err(|e| V2Error::internal(format!("decode draining turn response: {e}")))?;
-        return Ok(Json(parsed));
+            .map(Json)
+            .map_err(drain::error);
     }
     st.require_session(session).await?;
     st.engine.ensure_external_turn_allowed(session).await?;
@@ -3598,6 +3589,9 @@ pub(super) async fn get_turn(
     AxumPath((id, turn)): AxumPath<(String, String)>,
 ) -> V2Res<pb::TurnInfo> {
     let s = parse_session(&id)?;
+    if let Some(info) = drain::read_turn(&st, s, &turn, None).await? {
+        return Ok(Json(info));
+    }
     st.require_session(s).await?;
     Ok(Json(projected_turn_info(
         &st,
@@ -3621,6 +3615,9 @@ pub(super) async fn wait_turn_info(
     req: pb::WaitTurnRequest,
 ) -> Result<pb::TurnInfo, V2Error> {
     let s = parse_session(&req.session)?;
+    if let Some(info) = drain::read_turn(st, s, &req.turn, Some(req.timeout_ms)).await? {
+        return Ok(info);
+    }
     let Some(mut rx) = req
         .turn
         .parse()
@@ -3667,6 +3664,19 @@ pub(super) async fn cancel_turn(
     st.interactive(async {
         // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
         if let Some(peer) = st.draining_peers.peer_for_session(s) {
+            // CancelSession targets the whole session. Only its owner can
+            // atomically check an ACP cancellation against the current turn.
+            if only_cur {
+                return drain::client(&peer.drain_url)?
+                    .cancel_turn_request(&pb::CancelTurnRequest {
+                        session: id,
+                        turn,
+                        only_if_current: true,
+                    })
+                    .await
+                    .map(Json)
+                    .map_err(drain::error);
+            }
             let cancelled = peer.cancel_session(s).await.map_err(|e| {
                 V2Error::unavailable(format!("draining predecessor cancel failed: {e}"))
             })?;

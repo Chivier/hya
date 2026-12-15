@@ -46,7 +46,9 @@ use crate::tool::ToolPermission;
 use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
 
 use super::convert::{message as msg_info, to_pb_value, to_struct};
-use super::{Json, QMap, V2Error, V2Res, enum_i32, ep, paginate, parse_session, scope_directory};
+use super::{
+    Json, QMap, V2Error, V2Res, drain, enum_i32, ep, paginate, parse_session, scope_directory,
+};
 
 // --- Interactions & Grants ---
 
@@ -55,10 +57,13 @@ pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
         st.permission_requests.list().await,
         st.question_requests.list().await,
     );
-    p.into_iter()
+    let mut items: Vec<_> = p
+        .into_iter()
         .map(pb::Interaction::from)
         .chain(q.into_iter().map(pb::Interaction::from))
-        .collect()
+        .collect();
+    items.extend(drain::pending_interactions(st, None).await);
+    items
 }
 pub(super) async fn list_interactions(
     State(st): State<ServerState>,
@@ -68,6 +73,13 @@ pub(super) async fn list_interactions(
     let want_s = (!req.session.is_empty())
         .then(|| parse_session(&req.session))
         .transpose()?;
+    if let Some(peer) = want_s.and_then(|s| st.draining_peers.peer_for_session(s)) {
+        return drain::client(&peer.drain_url)?
+            .list_interactions_request(&req)
+            .await
+            .map(Json)
+            .map_err(drain::error);
+    }
     let want_t = pb::InteractionType::try_from(req.r#type)
         .ok()
         .filter(|k| *k != pb::InteractionType::Unspecified);
@@ -92,6 +104,9 @@ pub(super) async fn list_interactions(
                 .map(pb::Interaction::from),
         );
     }
+    if want_s.is_none() {
+        items.extend(drain::pending_interactions(&st, want_t).await);
+    }
     let (interactions, page) = paginate(items, &req.page)?;
     Ok(Json(pb::ListInteractionsResponse {
         interactions,
@@ -103,29 +118,24 @@ pub(super) async fn respond_interaction(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::RespondInteractionRequest>,
 ) -> V2Res<pb::RespondInteractionResponse> {
-    let local_res = respond_local_interaction(&st, id.clone(), &req).await;
-    if local_res.is_ok() {
-        return local_res;
+    use pb::respond_interaction_request::Response as R;
+    let local = respond_local_interaction(&st, id.clone(), &req).await;
+    // A missing group produces applied=false, while single requests return
+    // not_found. Neither is a reason to drop an answer to a pinned request.
+    match &local {
+        Ok(Json(r)) if !r.applied && matches!(req.response, Some(R::PermissionGroup(_))) => {}
+        Err(e) if e.code == Code::NotFound => {}
+        _ => return local,
     }
-    let drain_urls = st.draining_peers.all_drain_urls();
-    if drain_urls.is_empty() {
-        return local_res;
+    let Some((client, interaction)) = drain::interaction_owner(&st, &id).await? else {
+        return local;
+    };
+    match req.response {
+        Some(R::PermissionGroup(group)) => drain::respond_group(&client, &interaction, group).await,
+        _ => client.respond_interaction(&id, &req).await,
     }
-    if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
-        for base in drain_urls {
-            let url = format!(
-                "{}/v2/interactions/{id}/respond",
-                base.trim_end_matches('/')
-            );
-            if let Ok(resp) = client.post(url).json(&req).send().await
-                && resp.status().is_success()
-                && let Ok(parsed) = resp.json::<pb::RespondInteractionResponse>().await
-            {
-                return Ok(Json(parsed));
-            }
-        }
-    }
-    local_res
+    .map(Json)
+    .map_err(drain::error)
 }
 
 // Visitor answers must stay on the server that checked the session.
@@ -267,7 +277,15 @@ impl From<QuestionRequestView> for pb::Interaction {
 }
 
 ep!(path_q list_interaction_members(st, id, "request" => req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
-    st.permission_requests.list_members(&id, &req.page).await?
+    match st.permission_requests.list_members(&id, &req.page).await {
+        Err(e) if e.code == Code::NotFound => {
+            let Some((client, _)) = drain::interaction_owner(&st, &id).await? else {
+                return Err(e);
+            };
+            client.list_interaction_members(&req).await.map_err(drain::error)?
+        }
+        other => other?,
+    }
 });
 pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> pb::SessionGrant {
     use {ApprovalScope as A, pb::ApprovalScope as P};
@@ -282,11 +300,20 @@ pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> 
 }
 ep!(get_q list_session_grants(st, req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
     let s = parse_session(&req.session)?;
+    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        return drain::client(&peer.drain_url)?
+            .list_session_grants_request(&req).await.map(Json).map_err(drain::error);
+    }
     let (grants, page) = paginate(st.engine.list_session_grants(s).await?, &req.page)?;
     pb::ListSessionGrantsResponse { grants: grants.into_iter().map(|(id, g)| session_grant(s, id, g)).collect(), page: Some(page) }
 });
 ep!(path_q revoke_session_grant(st, id, "grant" => req: pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse {
     let s = parse_session(&req.session)?;
+    // Revocation must update the ledger that authorizes the next tool call.
+    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        return drain::client(&peer.drain_url)?
+            .revoke_session_grant_request(&req).await.map(Json).map_err(drain::error);
+    }
     let gid = id.parse().map_err(|_| V2Error::invalid_argument("invalid grant id"))?;
     pb::RevokeSessionGrantResponse { revoked: st.engine.revoke_session_grant(s, GrantId(gid)).await? }
 });

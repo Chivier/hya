@@ -646,6 +646,36 @@ async fn transport_encoding_errors_and_prompt_validation() {
         }};
     }
     path!(sdk.get_session(s), root);
+    path!(client.get_session(s), root);
+    path!(client.get_turn(s, t), format!("{root}/turns/{et}"));
+    path!(
+        client.cancel_turn_request(&pb::CancelTurnRequest {
+            session: s.into(),
+            turn: t.into(),
+            only_if_current: true,
+        }),
+        format!("{root}/turns/{et}/cancel")
+    );
+    path!(
+        client.list_interaction_members(&pb::ListInteractionMembersRequest {
+            request: s.into(),
+            page: None,
+        }),
+        format!("/v2/interactions/{es}/members")
+    );
+    let mut ask = pb::Interaction {
+        id: s.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        client.respond_permission_group(&ask, pb::PermissionGroupResponse::default()).await,
+        Err(ClientError::Api { code, .. }) if code == "failed_precondition"
+    ));
+    ask.group = Some(pb::PermissionGroupInfo::default());
+    path!(
+        client.respond_permission_group(&ask, pb::PermissionGroupResponse::default()),
+        format!("/v2/interactions/{es}/respond")
+    );
     path!(
         sdk.update_session(pb::UpdateSessionRequest {
             session: s.into(),
