@@ -301,6 +301,27 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     expect(q.press(true)).toBe("hint")
   })
 
+  test("vim motions, deletion and put preserve whole graphemes", () => {
+    const emoji = "👩🏽‍💻", text = "中" + emoji + "é"
+    let buf = { text, cursor: text.length }, state = initialVimState()
+    const run = (name: string) => {
+      const r = vimKey(state, buf, k(name))
+      if (r.type !== "handled") throw new Error("unhandled " + name)
+      state = r.state
+      buf = r.edit ?? { ...buf, cursor: r.cursor ?? buf.cursor }
+    }
+    run("escape")
+    expect(buf.cursor).toBe(1 + emoji.length)
+    run("h")
+    expect(buf.cursor).toBe(1)
+    run("x")
+    expect(buf.text).toBe("中é")
+    run("P")
+    expect(buf).toEqual({ text, cursor: 1 })
+    run("l"); run("x")
+    expect(buf.text).toBe("中" + emoji)
+  })
+
   test("vimKey handles insert/normal switching, motions, operators, counts, and put", () => {
     let text = "hello world", cursor = 0, st = initialVimState()
     const run = (key: KeyLike) => {

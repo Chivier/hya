@@ -4,6 +4,7 @@ import { stripTerminalControls, type WebInfo } from "../cli"
 import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
 import { apiOperationNames, operations, type CompletionContext } from "../commands"
 import { formatBytes, type VimMode } from "../composer/input"
+import { dropLastGrapheme, printable } from "../composer/text"
 import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
 import { extensionManager, type ExtensionInfo } from "../extensions/manager"
 import { isShiftTab, type KeyLike } from "../keys"
@@ -28,12 +29,11 @@ export const pickerRows = (s: PickerState) => pickerMatches(s.rows, s.query), pi
 export const pickerWindow = (count: number, index: number, height: number) => { if (count <= height) return { start: 0, end: count }; const start = Math.min(Math.max(0, index - height + 1), count - height); return { start, end: start + height } }
 const toList = (s: PickerState): PickerState => ({ ...s, mode: "list", actionRow: undefined, actionId: undefined, editValue: undefined, confirmText: undefined })
 const withQuery = (s: PickerState, query: string): PickerState => ({ ...s, query, index: query ? 0 : currentIdx(s.rows) })
-const printable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
 export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
   if (state.mode === "rename" || state.mode === "confirm") {
     if (key.name === "escape") return { type: "update", state: toList(state) }
     if (isEnter(key)) { const row = state.rows.find((c) => c.id === state.actionRow); return row ? { type: "commit", id: state.actionId ?? "", row, ...(state.mode === "rename" ? { value: state.editValue ?? "" } : {}) } : { type: "update", state: toList(state) } }
-    if (state.mode === "rename") return key.name === "backspace" ? { type: "update", state: { ...state, editValue: (state.editValue ?? "").slice(0, -1) } } : printable(key) ? { type: "update", state: { ...state, editValue: (state.editValue ?? "") + key.sequence } } : { type: "none" }
+    if (state.mode === "rename") return key.name === "backspace" ? { type: "update", state: { ...state, editValue: dropLastGrapheme(state.editValue ?? "") } } : printable(key) ? { type: "update", state: { ...state, editValue: (state.editValue ?? "") + key.sequence } } : { type: "none" }
     return { type: "none" }
   }
   const rows = pickerRows(state), action = !key.meta && !key.shift ? (state.actions ?? []).find((a) => a.key === key.name && Boolean(a.ctrl) === Boolean(key.ctrl)) : undefined
@@ -48,7 +48,7 @@ export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
   if (key.name === "up" || (key.name === "tab" && key.shift)) return rows.length ? { type: "update", state: { ...state, index: (state.index - 1 + rows.length) % rows.length } } : { type: "none" }
   if (key.name === "down" || key.name === "tab") return rows.length ? { type: "update", state: { ...state, index: (state.index + 1) % rows.length } } : { type: "none" }
   if (state.description) return { type: "none" }
-  return key.name === "backspace" ? (state.query ? { type: "update", state: withQuery(state, state.query.slice(0, -1)) } : { type: "none" }) : printable(key) ? { type: "update", state: withQuery(state, state.query + key.sequence) } : { type: "none" }
+  return key.name === "backspace" ? (state.query ? { type: "update", state: withQuery(state, dropLastGrapheme(state.query)) } : { type: "none" }) : printable(key) ? { type: "update", state: withQuery(state, state.query + key.sequence) } : { type: "none" }
 }
 
 export interface PermissionModeInfo { id: string; title?: string; description?: string; source?: string }
@@ -108,8 +108,9 @@ export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: f
 export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
-  // Full ProtoJSON session snapshots omit booleans when false.
-  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.reloadPending) delete merged.reloadPending; if (!row.serverUpdateAvailable) delete merged.serverUpdateAvailable; if (!row.pinnedServerInstance) delete merged.pinnedServerInstance; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; if (row.instructions === undefined) delete merged.instructions; return merged
+  // This is a full ProtoJSON snapshot. Omitted fields have their default
+  // values, including fields the server cleared since the previous row.
+  return { ...row, busy: row.busy ?? false }
 }
 export const isSessionPinnedToOlderGeneration = (s: SessionInfo | undefined): boolean => Boolean(s && (s.reloadPending || s.bundlesOutdated || (s.runtimeGeneration && s.latestGeneration && s.runtimeGeneration !== s.latestGeneration)))
 
@@ -548,11 +549,12 @@ function clippedTextLines(t: string, max = toolBodyLines, tone: Tone = "muted"):
   const tail: ToolLine[] = []; let end = s.length
   for (let i = 0; i < tailCount; i++) {
     const prev = s.lastIndexOf("\n", end - 1)
-    if (prev < pos - 1) return clipLines(s.split("\n").map((text) => ({ text, tone })), max)
+    if (prev < pos) return clipLines(s.split("\n").map((text) => ({ text, tone })), max)
     tail.push({ text: s.slice(prev + 1, end), tone }); end = prev
   }
   tail.reverse()
   let hidden = 1; for (let i = pos; i < end; i++) if (s.charCodeAt(i) === 10) hidden++
+  if (hidden === 1) return [...head, { text: s.slice(pos, end), tone }, ...tail]
   return [...head, { text: `… ${hidden} lines hidden`, tone: "muted" }, ...tail]
 }
 export const toolStatus = (s?: string): ToolStatus => s === "TOOL_EXECUTION_STATE_RUNNING" ? "running" : s === "TOOL_EXECUTION_STATE_OK" ? "done" : s === "TOOL_EXECUTION_STATE_ERROR" ? "failed" : "pending"

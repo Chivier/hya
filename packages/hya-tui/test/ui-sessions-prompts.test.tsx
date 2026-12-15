@@ -35,6 +35,29 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     ] },
   }
 
+  test("a late transcript cannot replace the stream opened by /new", async () => {
+    app = await renderApp({ seed: { sessions: [promptSession, { ...promptSession, id: "older" }] } })
+    const { controller, client, store, backend } = app
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const read = client.listMessagesTail.bind(client)
+    spyOn(client, "listMessagesTail").mockImplementation(async (id, options) => {
+      if (id === "older") { started.resolve(); await release.promise }
+      return read(id, options)
+    })
+    const streams = spyOn(client, "streamSession")
+    const pending = controller.openSession("older")
+    await started.promise
+    try { await controller.newSession() } finally { release.resolve() }
+    const id = store.state.selected!.id
+    expect(id).not.toBe("older")
+    const opened = await pending
+    expect(streams.mock.calls.map(([sid]) => sid)).toEqual([id])
+    expect(streams.mock.calls[0]![3].aborted).toBe(false)
+    expect(opened).toBe(false)
+    backend.emitSession(id, { compactionProgress: { active: true, manual: true } })
+    await app.waitFor(() => Boolean(store.state.compacting), "new session still receives events")
+  })
+
   test("creates new & temporary sessions, renames, and switches via /open", async () => {
     app = await renderApp({
       seed: {

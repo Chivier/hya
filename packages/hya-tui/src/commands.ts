@@ -3,6 +3,7 @@ import type { TextareaAction } from "@opentui/core"
 import { answerPrompt, revertReadOnlyStatus, startupInput, type StructureControl, type SwitchableComponent } from "./app/controller"
 import { HttpError, parseApiCommand, type CommandSummary, type HyaClient, type SessionInfo, type UpdateBundlesMode } from "./client"
 import { copyNotice } from "./composer/input"
+import { dropLastGrapheme, limitGraphemes } from "./composer/text"
 import { switchableComponents, loadPreferences, preferencesPath, type TuiPreferences } from "./config/tuiConfig"
 import { extensionManager } from "./extensions/manager"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
@@ -23,8 +24,8 @@ export class SecretEntry {
   private value = ""
   get mask() { return "•".repeat(this.value.length) }
   get length() { return this.value.length }
-  append(text: string) { this.value += text.replace(/[\r\n\x00-\x1f\x7f]/g, "").slice(0, Math.max(0, 4096 - this.value.length)) }
-  backspace() { this.value = this.value.slice(0, -1) }
+  append(text: string) { this.value = limitGraphemes(this.value + text.replace(/[\r\n\x00-\x1f\x7f]/g, ""), 4096) }
+  backspace() { this.value = dropLastGrapheme(this.value) }
   take() { const r = this.value.trim(); this.value = ""; return r }
   peek() { return this.value.trim() }
   clear() { this.value = "" }
