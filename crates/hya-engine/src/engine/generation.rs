@@ -72,27 +72,58 @@ pub struct RuntimeConfigUpdate {
     pub base_hooks: Option<Arc<HookChain>>,
 }
 
-/// Complete, immutable runtime generation snapshot pinned to session trees.
-///
-/// Holding an `Arc<RuntimeGeneration>` keeps all bundle runtimes (including
-/// native ABI v3 `cdylib` instances, services, tools, hooks, rewriters,
-/// providers, and stateful reducers) alive until the last pinned session
-/// tree unpins or finishes.
-#[derive(Clone)]
-pub struct RuntimeGeneration {
-    /// Monotonic generation ID.
-    pub id: GenerationId,
-    pub(crate) snapshot: Arc<RuntimeSnapshot>,
-    pub(crate) providers: Arc<ProviderSnapshot>,
-    pub(crate) reducers: ReducerRegistry,
-    pub(crate) model_fallbacks: Arc<HashMap<ModelRef, Vec<ModelRef>>>,
-    pub(crate) global_reasoning: Option<ReasoningEffort>,
-    pub(crate) compact_max_context: u32,
-    pub(crate) bundle_session_idle: Duration,
-    pub(crate) code_tool: Option<CodeTool>,
-    pub(crate) model_categories: Arc<CategoryRegistry>,
-    pub(crate) known_bundle_tools: Arc<BTreeSet<String>>,
-    pub(crate) base_hooks: Arc<HookChain>,
+// Keep the immutable snapshot and its borrowed updates in sync. Omitted
+// fields must come from the winning snapshot on *each* ArcSwap retry.
+macro_rules! generation {
+    ($(#[$doc:meta])* pub struct RuntimeGeneration {
+        $($(#[$attr:meta])* $vis:vis $field:ident: $ty:ty,)+
+    }) => {
+        $(#[$doc])*
+        pub struct RuntimeGeneration {
+            $($(#[$attr])* $vis $field: $ty,)+
+        }
+
+        #[derive(Default)]
+        pub(super) struct GenerationPatch<'a> {
+            $(pub $field: Option<&'a $ty>,)+
+        }
+
+        impl GenerationPatch<'_> {
+            pub(super) fn publish(&self, target: &arc_swap::ArcSwap<RuntimeGeneration>) {
+                target.rcu(|cur| Arc::new(RuntimeGeneration {
+                    $($field: match self.$field {
+                        Some(v) => Clone::clone(v),
+                        None => Clone::clone(&cur.$field),
+                    },)+
+                }));
+            }
+        }
+    };
+}
+
+generation! {
+    /// Complete, immutable runtime generation snapshot pinned to session trees.
+    ///
+    /// Holding an `Arc<RuntimeGeneration>` keeps all bundle runtimes (including
+    /// native ABI v3 `cdylib` instances, services, tools, hooks, rewriters,
+    /// providers, and stateful reducers) alive until the last pinned session
+    /// tree unpins or finishes.
+    #[derive(Clone)]
+    pub struct RuntimeGeneration {
+        /// Monotonic generation ID.
+        pub id: GenerationId,
+        pub(crate) snapshot: Arc<RuntimeSnapshot>,
+        pub(crate) providers: Arc<ProviderSnapshot>,
+        pub(crate) reducers: ReducerRegistry,
+        pub(crate) model_fallbacks: Arc<HashMap<ModelRef, Vec<ModelRef>>>,
+        pub(crate) global_reasoning: Option<ReasoningEffort>,
+        pub(crate) compact_max_context: u32,
+        pub(crate) bundle_session_idle: Duration,
+        pub(crate) code_tool: Option<CodeTool>,
+        pub(crate) model_categories: Arc<CategoryRegistry>,
+        pub(crate) known_bundle_tools: Arc<BTreeSet<String>>,
+        pub(crate) base_hooks: Arc<HookChain>,
+    }
 }
 
 impl RuntimeGeneration {

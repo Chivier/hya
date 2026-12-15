@@ -37,6 +37,7 @@ use crate::core_kernel::{
         round::CompleteText,
     },
 };
+use crate::engine::generation::GenerationPatch;
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, GenerationId,
     HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeRegistry, SessionGenerationInfo,
@@ -270,6 +271,17 @@ async fn cached_pref<T: Clone, Fut: Future<Output = Result<T, crate::store::Stor
     }
 }
 
+fn model_fallbacks(
+    routes: HashMap<ModelRef, Vec<ModelRef>>,
+) -> Arc<HashMap<ModelRef, Vec<ModelRef>>> {
+    Arc::new(
+        routes
+            .into_iter()
+            .filter(|(p, c)| c.first() == Some(p))
+            .collect(),
+    )
+}
+
 #[derive(Clone)]
 pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
@@ -285,7 +297,7 @@ pub struct SessionEngine {
     providers: ProviderSnapshots,
     generation_seq: Arc<AtomicU64>,
     generation: Arc<ArcSwap<RuntimeGeneration>>,
-    model_fallbacks: HashMap<ModelRef, Vec<ModelRef>>,
+    model_fallbacks: Arc<HashMap<ModelRef, Vec<ModelRef>>>,
     global_reasoning: Option<ReasoningEffort>,
     code_tool: Option<CodeTool>,
     model_categories: Arc<CategoryRegistry>,
@@ -382,12 +394,13 @@ impl SessionEngine {
         let hooks = Arc::new(HookChain::default());
         let model_categories = Arc::new(CategoryRegistry::default());
         let generation_seq = Arc::new(AtomicU64::new(1));
+        let model_fallbacks = Arc::default();
         let generation = Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
             id: 1,
             snapshot: runtime.active_snapshot(),
             providers: providers.snapshot(),
             reducers: store.current_reducer_registry(),
-            model_fallbacks: Arc::default(),
+            model_fallbacks: Arc::clone(&model_fallbacks),
             global_reasoning: None,
             compact_max_context: crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
             bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
@@ -405,24 +418,14 @@ impl SessionEngine {
                 let next_id = gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let reducers = store_obs.current_reducer_registry();
                 let known_tools = rt_weak.upgrade().map(|r| r.known_bundle_tools_snapshot());
-                gen_swap.rcu(|cur| {
-                    Arc::new(RuntimeGeneration {
-                        id: next_id,
-                        snapshot: Arc::clone(&snap),
-                        providers: Arc::clone(&cur.providers),
-                        reducers: reducers.clone(),
-                        model_fallbacks: Arc::clone(&cur.model_fallbacks),
-                        global_reasoning: cur.global_reasoning,
-                        compact_max_context: cur.compact_max_context,
-                        bundle_session_idle: cur.bundle_session_idle,
-                        code_tool: cur.code_tool.clone(),
-                        model_categories: Arc::clone(&cur.model_categories),
-                        known_bundle_tools: known_tools
-                            .clone()
-                            .unwrap_or_else(|| Arc::clone(&cur.known_bundle_tools)),
-                        base_hooks: Arc::clone(&cur.base_hooks),
-                    })
-                });
+                GenerationPatch {
+                    id: Some(&next_id),
+                    snapshot: Some(&snap),
+                    reducers: Some(&reducers),
+                    known_bundle_tools: known_tools.as_ref(),
+                    ..Default::default()
+                }
+                .publish(&gen_swap);
             }));
         }
         Self {
@@ -436,7 +439,7 @@ impl SessionEngine {
             visitor: None,
             global_reasoning: None,
             code_tool: None,
-            model_fallbacks: HashMap::new(),
+            model_fallbacks,
             model_categories,
             runtime,
             catalog_refresh: None,
@@ -492,22 +495,15 @@ impl SessionEngine {
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
     fn sync_builder_generation(&self) {
-        self.generation.rcu(|cur| {
-            Arc::new(RuntimeGeneration {
-                id: cur.id,
-                snapshot: Arc::clone(&cur.snapshot),
-                providers: Arc::clone(&cur.providers),
-                reducers: cur.reducers.clone(),
-                model_fallbacks: Arc::new(self.model_fallbacks.clone()),
-                global_reasoning: self.global_reasoning,
-                compact_max_context: cur.compact_max_context,
-                bundle_session_idle: cur.bundle_session_idle,
-                code_tool: self.code_tool.clone(),
-                model_categories: Arc::clone(&self.model_categories),
-                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
-                base_hooks: Arc::clone(&self.hooks),
-            })
-        });
+        GenerationPatch {
+            model_fallbacks: Some(&self.model_fallbacks),
+            global_reasoning: Some(&self.global_reasoning),
+            code_tool: Some(&self.code_tool),
+            model_categories: Some(&self.model_categories),
+            base_hooks: Some(&self.hooks),
+            ..Default::default()
+        }
+        .publish(&self.generation);
     }
     pub fn with_model_categories(mut self, model_categories: Arc<CategoryRegistry>) -> Self {
         self.model_categories = model_categories;
@@ -520,12 +516,11 @@ impl SessionEngine {
         self
     }
     pub fn with_compact_max_context(self, compact_max_context: u32) -> Self {
-        self.generation.rcu(|cur| {
-            Arc::new(RuntimeGeneration {
-                compact_max_context,
-                ..cur.as_ref().clone()
-            })
-        });
+        GenerationPatch {
+            compact_max_context: Some(&compact_max_context),
+            ..Default::default()
+        }
+        .publish(&self.generation);
         self
     }
     pub fn with_hook_chain(mut self, hooks: HookChain) -> Self {
@@ -620,47 +615,25 @@ impl SessionEngine {
     /// [`RuntimeGeneration`] without disturbing pinned sessions.
     pub fn publish_config_update(&self, update: RuntimeConfigUpdate) -> GenerationId {
         let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let fallbacks = update.model_fallbacks.map(|f| {
-            Arc::new(
-                f.into_iter()
-                    .filter(|(p, c)| c.first() == Some(p))
-                    .collect::<HashMap<_, _>>(),
-            )
-        });
+        let fallbacks = update.model_fallbacks.map(model_fallbacks);
         let code_tool = update.code_tool.map(|t| {
             t.map(|(n, exclusive)| CodeTool {
                 name: Arc::from(n),
                 exclusive,
             })
         });
-        self.generation.rcu(|cur| {
-            Arc::new(RuntimeGeneration {
-                id: next_id,
-                snapshot: Arc::clone(&cur.snapshot),
-                providers: Arc::clone(&cur.providers),
-                reducers: cur.reducers.clone(),
-                model_fallbacks: fallbacks
-                    .clone()
-                    .unwrap_or_else(|| Arc::clone(&cur.model_fallbacks)),
-                global_reasoning: update.global_reasoning.unwrap_or(cur.global_reasoning),
-                compact_max_context: update
-                    .compact_max_context
-                    .unwrap_or(cur.compact_max_context),
-                bundle_session_idle: update
-                    .bundle_session_idle
-                    .unwrap_or(cur.bundle_session_idle),
-                code_tool: code_tool.clone().unwrap_or_else(|| cur.code_tool.clone()),
-                model_categories: update
-                    .model_categories
-                    .clone()
-                    .unwrap_or_else(|| Arc::clone(&cur.model_categories)),
-                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
-                base_hooks: update
-                    .base_hooks
-                    .clone()
-                    .unwrap_or_else(|| Arc::clone(&cur.base_hooks)),
-            })
-        });
+        GenerationPatch {
+            id: Some(&next_id),
+            model_fallbacks: fallbacks.as_ref(),
+            global_reasoning: update.global_reasoning.as_ref(),
+            compact_max_context: update.compact_max_context.as_ref(),
+            bundle_session_idle: update.bundle_session_idle.as_ref(),
+            code_tool: code_tool.as_ref(),
+            model_categories: update.model_categories.as_ref(),
+            base_hooks: update.base_hooks.as_ref(),
+            ..Default::default()
+        }
+        .publish(&self.generation);
         next_id
     }
     /// Publish a new [`crate::store::ReducerRegistry`] into both the store
@@ -668,22 +641,12 @@ impl SessionEngine {
     pub fn publish_reducers(&self, reducers: crate::store::ReducerRegistry) -> GenerationId {
         self.store.set_reducer_registry(&reducers);
         let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.generation.rcu(|cur| {
-            Arc::new(RuntimeGeneration {
-                id: next_id,
-                snapshot: Arc::clone(&cur.snapshot),
-                providers: Arc::clone(&cur.providers),
-                reducers: reducers.clone(),
-                model_fallbacks: Arc::clone(&cur.model_fallbacks),
-                global_reasoning: cur.global_reasoning,
-                compact_max_context: cur.compact_max_context,
-                bundle_session_idle: cur.bundle_session_idle,
-                code_tool: cur.code_tool.clone(),
-                model_categories: Arc::clone(&cur.model_categories),
-                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
-                base_hooks: Arc::clone(&cur.base_hooks),
-            })
-        });
+        GenerationPatch {
+            id: Some(&next_id),
+            reducers: Some(&reducers),
+            ..Default::default()
+        }
+        .publish(&self.generation);
         next_id
     }
     getters! {
@@ -709,10 +672,7 @@ impl SessionEngine {
         pub fn agent_resource_policy_for_binding(&self, b: &TurnBinding, id: &str) -> Result<AgentResourcePolicy, CoreError> { b.agent_resource_policy(id).map_err(CoreError::bundle) }
     }
     pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
-        self.model_fallbacks = f
-            .into_iter()
-            .filter(|(p, c)| c.first() == Some(p))
-            .collect();
+        self.model_fallbacks = model_fallbacks(f);
         self.sync_builder_generation();
         self
     }
@@ -1072,22 +1032,12 @@ impl SessionEngine {
         });
         let latest_providers = self.providers.snapshot();
         let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.generation.rcu(|cur| {
-            Arc::new(RuntimeGeneration {
-                id: next_id,
-                snapshot: Arc::clone(&cur.snapshot),
-                providers: Arc::clone(&latest_providers),
-                reducers: cur.reducers.clone(),
-                model_fallbacks: Arc::clone(&cur.model_fallbacks),
-                global_reasoning: cur.global_reasoning,
-                compact_max_context: cur.compact_max_context,
-                bundle_session_idle: cur.bundle_session_idle,
-                code_tool: cur.code_tool.clone(),
-                model_categories: Arc::clone(&cur.model_categories),
-                known_bundle_tools: Arc::clone(&cur.known_bundle_tools),
-                base_hooks: Arc::clone(&cur.base_hooks),
-            })
-        });
+        GenerationPatch {
+            id: Some(&next_id),
+            providers: Some(&latest_providers),
+            ..Default::default()
+        }
+        .publish(&self.generation);
     }
     pub async fn probe_model(
         &self,
