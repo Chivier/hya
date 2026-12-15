@@ -53,30 +53,12 @@ pub(crate) fn build_plan(
         for action in &disc.actions {
             validate_destination_read_only(ctx, action, &src_roots)?;
             match action {
-                MigrationAction::SetDefaultModel {
-                    scope: ActionScope::User,
-                    ..
-                }
-                | MigrationAction::SetReasoning {
-                    scope: ActionScope::User,
-                    ..
-                }
-                | MigrationAction::UpsertMcpServer {
-                    scope: ActionScope::User,
-                    ..
-                } => needs_user_cfg = true,
-                MigrationAction::SetDefaultModel {
-                    scope: ActionScope::Project,
-                    ..
-                }
-                | MigrationAction::SetReasoning {
-                    scope: ActionScope::Project,
-                    ..
-                }
-                | MigrationAction::UpsertMcpServer {
-                    scope: ActionScope::Project,
-                    ..
-                } => needs_project_cfg = true,
+                MigrationAction::SetDefaultModel { scope, .. }
+                | MigrationAction::SetReasoning { scope, .. }
+                | MigrationAction::UpsertMcpServer { scope, .. } => match scope {
+                    ActionScope::User => needs_user_cfg = true,
+                    ActionScope::Project => needs_project_cfg = true,
+                },
                 MigrationAction::UpsertProvider { .. } => needs_models = true,
                 _ => {}
             }
@@ -139,206 +121,68 @@ pub(crate) fn build_plan(
         credential_notes.extend(disc.credential_notes);
 
         for action in disc.actions {
-            let target_path = action.target_path().to_path_buf();
-            let key = action.conflict_key();
-            let claim_key = (target_path.clone(), key.clone());
-
-            // Skip credentials whose associated provider route from the same source was skipped.
-            if let MigrationAction::SaveCredential {
+            let claim_key = (action.target_path().to_owned(), action.conflict_key());
+            let merge = matches!(action, MigrationAction::MergeContextMarkdown { .. });
+            // Source order takes precedence over --force. A skipped provider
+            // also blocks that source's associated credential.
+            let (disposition, origin) = if let MigrationAction::SaveCredential {
+                source,
                 provider_id,
-                source: cred_source,
-                source_path,
                 ..
             } = &action
-                && let Some(route_reason) =
-                    skipped_provider_routes.get(&(*cred_source, provider_id.clone()))
+                && let Some(reason) = skipped_provider_routes.get(&(*source, provider_id.clone()))
             {
-                let reason = format!(
-                    "associated provider `[providers.{provider_id}]` skipped ({route_reason})"
-                );
-                conflicts.push(MigrationConflict {
-                    source: *cred_source,
-                    source_path: source_path.clone(),
-                    target_path: target_path.clone(),
-                    key,
-                    reason: reason.clone(),
-                    will_overwrite: false,
-                });
-                credential_notes.push(CredentialNote {
-                    source: *cred_source,
-                    source_path: source_path.clone(),
-                    provider_id: provider_id.clone(),
-                    kind: CredentialNoteKind::ApiKeySkippedConflict,
-                    message: format!("API key skipped ({reason})"),
-                    hint: Some(
-                        "Pass --force to overwrite both the provider endpoint and credential."
-                            .into(),
-                    ),
-                });
-                actions.push(PlannedAction {
-                    action,
-                    disposition: ActionDisposition::SkipConflict { existing: reason },
-                });
-                continue;
-            }
+                (
+                    ActionDisposition::SkipConflict {
+                        existing: route_conflict(provider_id, reason),
+                    },
+                    DecisionOrigin::SkippedRoute,
+                )
+            } else if !merge && let Some(previous) = claimed.get(&claim_key) {
+                (
+                    ActionDisposition::SkipConflict {
+                        existing: format!(
+                            "already set by {} earlier in this migration",
+                            previous.display_name()
+                        ),
+                    },
+                    DecisionOrigin::EarlierAction,
+                )
+            } else {
+                (
+                    evaluate_action(
+                        &action,
+                        opts.force,
+                        user_cfg_table.as_ref(),
+                        project_cfg_table.as_ref(),
+                        models_table.as_ref(),
+                        &auth_store,
+                        &agents_md_written_in_run,
+                    )?,
+                    DecisionOrigin::Destination,
+                )
+            };
 
-            // Check conflict against an earlier source in the same migration run.
-            if !matches!(action, MigrationAction::MergeContextMarkdown { .. })
-                && let Some(&prev_src) = claimed.get(&claim_key)
+            if let ActionDisposition::SkipConflict { existing } = &disposition
+                && let MigrationAction::UpsertProvider {
+                    source, provider, ..
+                } = &action
             {
-                let reason = format!(
-                    "already set by {} earlier in this migration",
-                    prev_src.display_name()
-                );
-                if let MigrationAction::UpsertProvider {
-                    source: prov_source,
-                    provider,
-                    ..
-                } = &action
-                {
-                    skipped_provider_routes
-                        .insert((*prov_source, provider.id.clone()), reason.clone());
-                }
-                conflicts.push(MigrationConflict {
-                    source: action.source(),
-                    source_path: action.source_path().to_path_buf(),
-                    target_path: target_path.clone(),
-                    key,
-                    reason: reason.clone(),
-                    will_overwrite: false,
-                });
-                if let MigrationAction::SaveCredential {
-                    provider_id,
-                    source,
-                    source_path,
-                    ..
-                } = &action
-                {
-                    credential_notes.push(CredentialNote {
-                        source: *source,
-                        source_path: source_path.clone(),
-                        provider_id: provider_id.clone(),
-                        kind: CredentialNoteKind::ApiKeySkippedConflict,
-                        message: format!("API key skipped ({reason})"),
-                        hint: None,
-                    });
-                }
-                actions.push(PlannedAction {
-                    action,
-                    disposition: ActionDisposition::SkipConflict { existing: reason },
-                });
-                continue;
+                skipped_provider_routes.insert((*source, provider.id.clone()), existing.clone());
             }
-
-            let disposition = evaluate_action(
-                &action,
-                opts.force,
-                user_cfg_table.as_ref(),
-                project_cfg_table.as_ref(),
-                models_table.as_ref(),
-                &auth_store,
-                &agents_md_written_in_run,
-            )?;
-
-            match &disposition {
-                ActionDisposition::Apply => {
-                    claimed.insert(claim_key, action.source());
-                    if matches!(action, MigrationAction::MergeContextMarkdown { .. }) {
-                        agents_md_written_in_run.insert(target_path.clone());
-                    }
-                    if let MigrationAction::SaveCredential {
-                        provider_id,
-                        source,
-                        source_path,
-                        note,
-                        ..
-                    } = &action
-                    {
-                        credential_notes.push(CredentialNote {
-                            source: *source,
-                            source_path: source_path.clone(),
-                            provider_id: provider_id.clone(),
-                            kind: CredentialNoteKind::ApiKeyImported,
-                            message: format!("API key imported into auth.json (0600; {note})"),
-                            hint: None,
-                        });
-                    }
-                }
-                ActionDisposition::Overwrite { existing } => {
-                    claimed.insert(claim_key, action.source());
-                    if matches!(action, MigrationAction::MergeContextMarkdown { .. }) {
-                        agents_md_written_in_run.insert(target_path.clone());
-                    }
-                    conflicts.push(MigrationConflict {
-                        source: action.source(),
-                        source_path: action.source_path().to_path_buf(),
-                        target_path: target_path.clone(),
-                        key,
-                        reason: existing.clone(),
-                        will_overwrite: true,
-                    });
-                    if let MigrationAction::SaveCredential {
-                        provider_id,
-                        source,
-                        source_path,
-                        note,
-                        ..
-                    } = &action
-                    {
-                        credential_notes.push(CredentialNote {
-                            source: *source,
-                            source_path: source_path.clone(),
-                            provider_id: provider_id.clone(),
-                            kind: CredentialNoteKind::ApiKeyImported,
-                            message: format!(
-                                "API key overwrites existing auth.json entry (--force; {note})"
-                            ),
-                            hint: None,
-                        });
-                    }
-                }
-                ActionDisposition::SkipConflict { existing } => {
-                    if let MigrationAction::UpsertProvider {
-                        source: prov_source,
-                        provider,
-                        ..
-                    } = &action
-                    {
-                        skipped_provider_routes
-                            .insert((*prov_source, provider.id.clone()), existing.clone());
-                    }
-                    conflicts.push(MigrationConflict {
-                        source: action.source(),
-                        source_path: action.source_path().to_path_buf(),
-                        target_path: target_path.clone(),
-                        key,
-                        reason: existing.clone(),
-                        will_overwrite: false,
-                    });
-                    if let MigrationAction::SaveCredential {
-                        provider_id,
-                        source,
-                        source_path,
-                        ..
-                    } = &action
-                    {
-                        credential_notes.push(CredentialNote {
-                            source: *source,
-                            source_path: source_path.clone(),
-                            provider_id: provider_id.clone(),
-                            kind: CredentialNoteKind::ApiKeySkippedConflict,
-                            message: "existing credential in auth.json preserved (pass --force to overwrite)".into(),
-                            hint: None,
-                        });
-                    }
-                }
-                ActionDisposition::SkipIdentical => {}
-            }
-
-            actions.push(PlannedAction {
+            let planned = PlannedAction {
                 action,
                 disposition,
-            });
+            };
+            conflicts.extend(planned.conflict(claim_key.1.as_str()));
+            credential_notes.extend(planned.credential_note(origin));
+            if planned.disposition.will_write() {
+                if merge {
+                    agents_md_written_in_run.insert(claim_key.0.clone());
+                }
+                claimed.insert(claim_key, planned.action.source());
+            }
+            actions.push(planned);
         }
     }
 
@@ -352,6 +196,79 @@ pub(crate) fn build_plan(
         already_interoperable,
         credential_notes,
     })
+}
+
+fn route_conflict(provider_id: &str, reason: &str) -> String {
+    format!("associated provider `[providers.{provider_id}]` skipped ({reason})")
+}
+
+enum DecisionOrigin {
+    Destination,
+    EarlierAction,
+    SkippedRoute,
+    Recheck,
+}
+
+impl PlannedAction {
+    fn conflict(&self, key: impl Into<String>) -> Option<MigrationConflict> {
+        let (ActionDisposition::Overwrite { existing }
+        | ActionDisposition::SkipConflict { existing }) = &self.disposition
+        else {
+            return None;
+        };
+        Some(MigrationConflict {
+            source: self.action.source(),
+            source_path: self.action.source_path().into(),
+            target_path: self.action.target_path().into(),
+            key: key.into(),
+            reason: existing.clone(),
+            will_overwrite: self.disposition.will_write(),
+        })
+    }
+
+    fn credential_note(&self, origin: DecisionOrigin) -> Option<CredentialNote> {
+        let MigrationAction::SaveCredential {
+            provider_id, note, ..
+        } = &self.action
+        else {
+            return None;
+        };
+        use CredentialNoteKind::{ApiKeyImported, ApiKeySkippedConflict};
+        let (kind, message) = match &self.disposition {
+            ActionDisposition::SkipIdentical => return None,
+            ActionDisposition::Apply => (
+                ApiKeyImported,
+                format!("API key imported into auth.json (0600; {note})"),
+            ),
+            ActionDisposition::Overwrite { .. } => (
+                ApiKeyImported,
+                format!("API key overwrites existing auth.json entry (--force; {note})"),
+            ),
+            ActionDisposition::SkipConflict { existing } => (
+                ApiKeySkippedConflict,
+                match origin {
+                    DecisionOrigin::Destination => {
+                        "existing credential in auth.json preserved (pass --force to overwrite)"
+                            .into()
+                    }
+                    DecisionOrigin::Recheck => existing.clone(),
+                    DecisionOrigin::EarlierAction | DecisionOrigin::SkippedRoute => {
+                        format!("API key skipped ({existing})")
+                    }
+                },
+            ),
+        };
+        Some(CredentialNote {
+            source: self.action.source(),
+            source_path: self.action.source_path().into(),
+            provider_id: provider_id.clone(),
+            kind,
+            message,
+            hint: matches!(origin, DecisionOrigin::SkippedRoute).then(|| {
+                "Pass --force to overwrite both the provider endpoint and credential.".into()
+            }),
+        })
+    }
 }
 
 fn read_toml_checked(path: &Path) -> Result<Option<toml::Table>> {
@@ -1086,28 +1003,13 @@ fn record_recheck(plan: &mut MigrationPlan, i: usize, disposition: ActionDisposi
                 && n.source == action.source()
                 && n.source_path == action.source_path())
         });
-        if let ActionDisposition::SkipConflict { existing } = &disposition {
-            plan.credential_notes.push(CredentialNote {
-                source: action.source(),
-                source_path: action.source_path().into(),
-                provider_id: provider_id.clone(),
-                kind: CredentialNoteKind::ApiKeySkippedConflict,
-                message: existing.clone(),
-                hint: None,
-            });
-        }
-    }
-    if let ActionDisposition::SkipConflict { existing } = &disposition {
-        plan.conflicts.push(MigrationConflict {
-            source: action.source(),
-            source_path: action.source_path().into(),
-            target_path: action.target_path().into(),
-            key: action.conflict_key(),
-            reason: existing.clone(),
-            will_overwrite: false,
-        });
     }
     pa.disposition = disposition;
+    if matches!(pa.disposition, ActionDisposition::SkipConflict { .. }) {
+        plan.credential_notes
+            .extend(pa.credential_note(DecisionOrigin::Recheck));
+        plan.conflicts.extend(pa.conflict(pa.action.conflict_key()));
+    }
     false
 }
 
@@ -1126,9 +1028,7 @@ fn skipped_provider_conflict_reason(
             && provider.id == provider_id
             && let ActionDisposition::SkipConflict { existing } = &pa.disposition
         {
-            return Some(format!(
-                "associated provider `[providers.{provider_id}]` skipped ({existing})"
-            ));
+            return Some(route_conflict(provider_id, existing));
         }
         None
     })
