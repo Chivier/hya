@@ -1239,6 +1239,10 @@ impl ProjectionCache {
         None
     }
 
+    pub(super) fn invalidate_after_handoff(&self) {
+        self.entries().clear();
+    }
+
     pub(crate) fn invalidate_watermarks(&self, sessions: impl IntoIterator<Item = SessionId>) {
         let mut entries = self.entries();
         let Entries { idle, pinned, .. } = &mut *entries;

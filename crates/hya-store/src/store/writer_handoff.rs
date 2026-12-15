@@ -193,6 +193,7 @@ pub struct HandoffQuiesceGuard {
     store: SessionStore,
     owner: OwnerRunId,
     raw_guard: Option<RawTxGuard>,
+    writer: Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
     released_lock: bool,
     settled: bool,
 }
@@ -200,43 +201,55 @@ pub struct HandoffQuiesceGuard {
 impl HandoffQuiesceGuard {
     /// Complete the handoff: switch this store to `transport` and close local SQLite writers.
     pub async fn commit(mut self, transport: Arc<dyn DelegatedWriteTransport>) {
+        self.settled = true;
         self.store.handoff.commit(transport);
+        drop(self.writer.take());
         drop(self.raw_guard.take());
         if let Some(queue) = &self.store.write_queue {
             queue.stop_for_drain().await;
         }
         self.store.writer_pool.close().await;
-        self.settled = true;
     }
 
-    /// Roll back the handoff: re-acquire `<db>.runtime-owner.lock` and resume local writes.
+    /// Roll back the handoff, catching up with any recovery writes before
+    /// allowing local sequence assignment again.
     pub fn abort(mut self) -> Result<(), StoreError> {
-        let res = if self.released_lock {
+        self.rollback()
+    }
+
+    fn rollback(&mut self) -> Result<(), StoreError> {
+        self.settled = true;
+        let result = if self.released_lock {
             self.store
                 .runtime_owner
                 .reacquire_lock_after_handoff_abort(self.owner)
+                .and_then(|()| {
+                    if let (Some(guard), Some(writer)) = (&self.raw_guard, &mut self.writer) {
+                        guard.resume_after_handoff(writer)?;
+                    }
+                    Ok(())
+                })
         } else {
             Ok(())
         };
+        if let Err(error) = &result
+            && let Some(guard) = &self.raw_guard
+        {
+            // Never number or acknowledge writes without ownership and a
+            // verified high-water mark, even when the guard was just dropped.
+            guard.halt_after_handoff(error);
+        }
+        drop(self.writer.take());
         drop(self.raw_guard.take());
         self.store.handoff.abort();
-        self.settled = true;
-        res
+        result
     }
 }
 
 impl Drop for HandoffQuiesceGuard {
     fn drop(&mut self) {
         if !self.settled {
-            if self.released_lock {
-                let _ = self
-                    .store
-                    .runtime_owner
-                    .reacquire_lock_after_handoff_abort(self.owner);
-            }
-            drop(self.raw_guard.take());
-            self.store.handoff.abort();
-            self.settled = true;
+            let _ = self.rollback();
         }
     }
 }
@@ -272,38 +285,25 @@ impl SessionStore {
     ) -> Result<HandoffQuiesceGuard, StoreError> {
         self.require_runtime_owner(owner)?;
         self.handoff.begin_quiesce()?;
-        let raw_guard = match &self.write_queue {
-            Some(queue) => match queue.acquire_raw_barrier().await {
-                Ok(guard) => {
-                    // Local writes are drained behind the barrier: hand the
-                    // successor a truncated WAL. Best-effort and non-blocking
-                    // (`busy_timeout = 0`), so a reader holding an old snapshot
-                    // never adds handoff latency.
-                    queue.try_checkpoint_wal().await;
-                    Some(guard)
-                }
-                Err(err) => {
-                    self.handoff.abort();
-                    return Err(err);
-                }
-            },
-            None => None,
-        };
-        let released_lock = match self.runtime_owner.release_lock_for_handoff(owner) {
-            Ok(released) => released,
-            Err(err) => {
-                drop(raw_guard);
-                self.handoff.abort();
-                return Err(err);
-            }
-        };
-        Ok(HandoffQuiesceGuard {
+        // Install the rollback guard before awaiting the drain so cancellation
+        // cannot leave callers parked in Quiescing.
+        let mut guard = HandoffQuiesceGuard {
             store: self.clone(),
             owner,
-            raw_guard,
-            released_lock,
+            raw_guard: None,
+            writer: None,
+            released_lock: false,
             settled: false,
-        })
+        };
+        if let Some(queue) = &self.write_queue {
+            guard.raw_guard = Some(queue.acquire_raw_barrier().await?);
+            queue.try_checkpoint_wal().await;
+            // Keep the idle worker (no transaction or SQLite lock) for the
+            // synchronous rollback path, including Drop.
+            guard.writer = Some(self.writer_pool.acquire().await?);
+        }
+        guard.released_lock = self.runtime_owner.release_lock_for_handoff(owner)?;
+        Ok(guard)
     }
 
     /// Apply envelopes committed remotely by the sole SQLite writer to this
@@ -521,6 +521,94 @@ mod tests {
         // Second runtime owner must still be rejected because lock was re-acquired.
         let other = SessionStore::connect_runtime(db_str).await;
         assert!(matches!(other, Err(StoreError::RuntimeOwnerBusy)));
+    }
+
+    #[tokio::test]
+    async fn aborted_handoff_observes_successor_recovery_before_resuming_writes() {
+        for explicit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("recovery.db");
+            let path = db.to_str().unwrap();
+            let owner = OwnerRunId::new();
+            let store = SessionStore::connect_runtime(path).await.unwrap();
+            store.claim_runtime_owner(owner).unwrap();
+            let live = SessionId::new();
+            let orphan = SessionId::new();
+            store
+                .append_event(live, &session_created(live))
+                .await
+                .unwrap();
+            store
+                .append_events(
+                    orphan,
+                    vec![session_created(orphan), assistant_started(orphan)],
+                )
+                .await
+                .unwrap();
+            let before = store.read_projection(orphan).await.unwrap();
+            assert!(before.session.messages[0].finish.is_none());
+
+            let guard = store.quiesce_for_handoff(owner).await.unwrap();
+            let next_owner = OwnerRunId::new();
+            let next = SessionStore::connect_runtime_handoff(path).await.unwrap();
+            next.claim_runtime_owner(next_owner).unwrap();
+            let recovery = next
+                .recover_interrupted_turns_excluding(next_owner, &HashSet::from([live]))
+                .await
+                .unwrap();
+            assert!(recovery.events > 0);
+            let recovered = next.read_projection(orphan).await.unwrap();
+            next.release_runtime_owner(next_owner).unwrap();
+            drop(next);
+
+            if explicit {
+                guard.abort().unwrap();
+            } else {
+                drop(guard);
+            }
+            let (seq, _) = store
+                .append_event(live, &assistant_started(live))
+                .await
+                .unwrap();
+            assert!(seq.0 > recovered.last_seq);
+            assert_eq!(store.health(), crate::store::StoreHealth::Healthy);
+            assert!(
+                store
+                    .read_projection(orphan)
+                    .await
+                    .unwrap()
+                    .session
+                    .messages[0]
+                    .finish
+                    .is_some()
+            );
+            let disk = SessionStore::connect_read_only(path).await.unwrap();
+            assert_eq!(disk.read_projection(live).await.unwrap().last_seq, seq.0);
+            assert_eq!(
+                store.session_info(orphan).await.unwrap().unwrap().events,
+                disk.session_info(orphan).await.unwrap().unwrap().events
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reacquisition_does_not_resume_a_second_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.db");
+        let path = db.to_str().unwrap();
+        let owner = OwnerRunId::new();
+        let store = SessionStore::connect_runtime(path).await.unwrap();
+        store.claim_runtime_owner(owner).unwrap();
+        let guard = store.quiesce_for_handoff(owner).await.unwrap();
+        let next = SessionStore::connect_runtime_handoff(path).await.unwrap();
+        next.claim_runtime_owner(OwnerRunId::new()).unwrap();
+        assert!(matches!(guard.abort(), Err(StoreError::RuntimeOwnerBusy)));
+        let id = SessionId::new();
+        assert!(matches!(
+            store.append_event(id, &session_created(id)).await,
+            Err(StoreError::StoreDegraded { .. })
+        ));
+        next.append_event(id, &session_created(id)).await.unwrap();
     }
 
     #[tokio::test]

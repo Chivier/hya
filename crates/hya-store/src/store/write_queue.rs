@@ -584,6 +584,42 @@ pub(crate) struct RawTxGuard {
 }
 
 impl RawTxGuard {
+    /// The successor can append recovery events before deciding to abort.
+    /// No local submission may receive a sequence until we have caught up.
+    pub(super) fn resume_after_handoff(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), StoreError> {
+        // abort and Drop are synchronous. The connection is already checked out
+        // and SQLx runs SQLite on its own worker, so this never waits on the
+        // executor to acquire a connection or to release the raw barrier.
+        let high_water = futures::executor::block_on(read_disk_high_water(conn))?;
+        let mut st = self.inner.state();
+        if st.next_seq != high_water {
+            st.next_seq = st.next_seq.max(high_water);
+            // Fence in-flight folds before forgetting the pre-handoff views.
+            // Keep pins and reducer registrations intact.
+            for epoch in &self.inner.session_epochs[..] {
+                epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(st);
+            self.inner.projections.invalidate_after_handoff();
+            self.inner.session_index.invalidate();
+            self.inner
+                .pending_resume_nonempty
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(super) fn halt_after_handoff(&self, error: &StoreError) {
+        halt_flusher_locked(
+            &self.inner,
+            &mut self.inner.state(),
+            &format!("writer handoff rollback failed: {error}"),
+        );
+    }
+
     pub(crate) fn record_session(&mut self, session: SessionId) {
         self.touched.insert(session);
     }
@@ -871,7 +907,7 @@ impl WriteQueue {
         })
         .await?;
         wal.initialize(wal_bytes).await?;
-        let next_seq = read_disk_high_water(&writer_pool).await?;
+        let next_seq = read_disk_high_water(&mut *writer_pool.acquire().await?).await?;
         let inner = Arc::new(Inner {
             db_path,
             db_identity,
@@ -3707,17 +3743,14 @@ async fn write_submission(
     Ok(())
 }
 
-async fn read_disk_high_water(pool: &SqlitePool) -> Result<u64, StoreError> {
-    let mut conn = pool.acquire().await?;
-    let max_event: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log")
-        .fetch_one(&mut *conn)
-        .await?;
-    let max_auto: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'event_log'), 0)",
+async fn read_disk_high_water(conn: &mut sqlx::SqliteConnection) -> Result<u64, StoreError> {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT MAX(0, COALESCE((SELECT MAX(seq) FROM event_log), 0), \
+         COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'event_log'), 0))",
     )
-    .fetch_one(&mut *conn)
+    .fetch_one(conn)
     .await?;
-    Ok(max_event.max(max_auto).max(0) as u64)
+    Ok(seq as u64)
 }
 
 pub(crate) async fn run_with_timeout<F, T>(
