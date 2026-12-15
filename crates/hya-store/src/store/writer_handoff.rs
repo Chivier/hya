@@ -202,6 +202,9 @@ impl HandoffQuiesceGuard {
     /// Complete the handoff: switch this store to `transport` and close local SQLite writers.
     pub async fn commit(mut self, transport: Arc<dyn DelegatedWriteTransport>) {
         self.settled = true;
+        if let Some(guard) = &self.raw_guard {
+            guard.delegate();
+        }
         self.store.handoff.commit(transport);
         drop(self.writer.take());
         drop(self.raw_guard.take());
@@ -697,12 +700,41 @@ mod tests {
         new_store.claim_runtime_owner(new_owner).unwrap();
         assert!(paths.discovery.exists());
 
+        // A raw transaction queued during the handoff must not reach a closed pool.
+        let raw = old_store.begin_transaction();
+        tokio::pin!(raw);
+        assert!(futures::poll!(&mut raw).is_pending());
+
         // Commit handoff in old_store to delegate writes to new_store.
         let transport: Arc<dyn DelegatedWriteTransport> = Arc::new(LoopbackTransport {
             target: new_store.clone(),
         });
         guard.commit(transport).await;
         assert!(old_store.is_writer_delegated());
+
+        assert!(matches!(raw.await, Err(StoreError::WriterDelegated)));
+        assert!(matches!(
+            old_store.begin_transaction().await,
+            Err(StoreError::WriterDelegated)
+        ));
+        let (committed, _) = old_store
+            .append_guarded(GuardedAppend {
+                events: vec![(
+                    pinned,
+                    Event::SessionTitled {
+                        session: pinned,
+                        title: "guarded".into(),
+                    },
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            new_store.replay(pinned).await.unwrap().last().unwrap().seq,
+            committed[0].seq
+        );
 
         // Successor recovers interrupted turns EXCLUDING `pinned`.
         let mut exclude = HashSet::new();

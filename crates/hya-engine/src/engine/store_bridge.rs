@@ -1,9 +1,6 @@
 use crate::core_kernel::CoreError;
-use crate::store::{
-    BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
-    append_event_in_transaction,
-};
-use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId, now_millis};
+use crate::store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
+use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -245,15 +242,24 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
             )
         })
         .collect();
-    let (tx, envs) = prepare_durable(store, claim, s, Vec::new(), events).await?;
+    // Keep submission and publication together even if the caller goes away.
+    // A guarded append carries the actor fence and any parent grant events
+    // through the delegated transport during a live upgrade.
+    let (store, claim) = (store.clone(), claim.copied());
     let act = crate::engine::hooks::activation_hook_for(s);
-    Ok(tx
-        .commit_then(crate::engine::hooks::scope_optional_activation_hooks(
+    tokio::spawn(async move {
+        let envs = append_durably(&store, claim.as_ref(), s, Vec::new(), events).await?;
+        Ok(crate::engine::hooks::scope_optional_activation_hooks(
             s,
             act,
             async move { on_commit(envs) },
-        ))
-        .await?)
+        )
+        .await)
+    })
+    .await
+    .map_err(|e| {
+        crate::tool::ToolError::Other(format!("permission publication task failed: {e}"))
+    })?
 }
 
 pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + 'static>(
@@ -314,28 +320,6 @@ async fn append_durably(
         })
         .await?
         .0)
-}
-
-async fn prepare_durable<'a>(
-    store: &'a SessionStore,
-    claim: Option<&ActorClaim>,
-    s: SessionId,
-    blobs: Vec<FileBlob>,
-    events: SessionEvents,
-) -> Result<(StoreTransaction<'a>, Vec<Envelope>), CoreError> {
-    let mut tx = store.begin_transaction().await?;
-    if let Some(c) = claim {
-        SessionStore::fence_bundle_claim_in_tx_at(&mut tx, &claim_to_bundle(c), now_millis())
-            .await?;
-    }
-    for (h, c) in blobs {
-        tx.put_file_blob(s, &h, &c).await?;
-    }
-    let mut envs = Vec::with_capacity(events.len());
-    for (t, e) in events {
-        envs.push(append_event_in_transaction(&mut tx, t, e).await?);
-    }
-    Ok((tx, envs))
 }
 
 #[cfg(test)]
@@ -474,6 +458,66 @@ mod tests {
                 .as_deref(),
             Some(&b"before"[..])
         );
+    }
+
+    #[tokio::test]
+    async fn permission_commits_use_guarded_writes_and_publish_only_after_success() {
+        use hya_native_v3_wire::domain::permission::{
+            PermissionGrant, PermissionGrantScope, PermissionSource,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::connect(dir.path().join("permission.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let (session, parent) = (SessionId::new(), SessionId::new());
+        let owner = OwnerRunId::new();
+        let lease = store
+            .acquire_bundle_claim(
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                &session.to_string(),
+                &owner.as_uuid().to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let claim = ActorClaim {
+            actor_id: session,
+            owner_run_id: owner,
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+        };
+        let event = Event::PermissionGrantIssued {
+            session: parent,
+            grant: PermissionGrant {
+                id: "grant".into(),
+                source: PermissionSource::User,
+                scope: PermissionGrantScope::Session,
+                pattern: "read".into(),
+                snapshot_generation: 1,
+                binding: None,
+                budget: Some(1),
+            },
+        };
+        let envs =
+            commit_permission_change(&store, Some(&claim), session, vec![event.clone()], |envs| {
+                envs
+            })
+            .await
+            .unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].seq, store.replay(parent).await.unwrap()[0].seq);
+        assert_eq!(store.write_queue_metrics().unwrap().raw_tx_requests, 0);
+        store.release_bundle_claim(&lease).await.unwrap();
+        let err = commit_permission_change(&store, Some(&claim), session, vec![event], |_| {
+            panic!("published a stale charge")
+        })
+        .await;
+        assert!(matches!(
+            err,
+            Err(CoreError::Store(StoreError::StaleBundleClaim { .. }))
+        ));
+        assert_eq!(store.replay(parent).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -346,6 +346,7 @@ struct QueueState {
     next_seq: u64,
     raw_tx_waiters: usize,
     raw_tx_active: bool,
+    delegated: bool,
     pending_snapshots: HashMap<SessionId, Option<SnapshotRequest>>,
     snapshot_in_flight: Option<(SessionId, u64, u64)>,
     // This single staging slot has a separate bulk-sized byte limit.
@@ -429,6 +430,9 @@ impl QueueState {
     }
 
     fn halt_error(&self) -> Option<StoreError> {
+        if self.delegated {
+            return Some(StoreError::WriterDelegated);
+        }
         self.flush_halted
             .as_ref()
             .map(|reason| StoreError::StoreDegraded {
@@ -610,6 +614,18 @@ impl RawTxGuard {
                 .store(true, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Close local admission under the barrier, including calls that passed
+    /// the handoff gate before quiescence but have yet to acquire the writer.
+    pub(super) fn delegate(&self) {
+        let mut st = self.inner.state();
+        st.delegated = true;
+        for entry in st.interactive.drain(..) {
+            if let Some(tx) = entry.waiter {
+                let _ = tx.send(Err(StoreError::WriterDelegated));
+            }
+        }
     }
 
     pub(super) fn halt_after_handoff(&self, error: &StoreError) {
@@ -1216,7 +1232,10 @@ impl WriteQueue {
             notified.as_mut().enable();
             let ready = {
                 let mut st = inner.state();
-                if let Some(reason) = st.flush_halted.as_ref().or(st.degraded.as_ref()) {
+                if let Some(error) = st.halt_error() {
+                    return Err(error);
+                }
+                if let Some(reason) = st.degraded.as_ref() {
                     return Err(StoreError::StoreDegraded {
                         reason: reason.clone(),
                     });
