@@ -78,6 +78,31 @@ hya exec --ephemeral --json "Audit Cargo.toml dependencies" | jq -c '{seq, event
 hya exec --ephemeral --json --include-subagents "Investigate test failures across crates"
 ```
 
+### Inspect tool failures
+
+Read the [structured diagnostic](../reference/cli.md#tool-failures) from each
+`tool_error` event. For example, this filter prints the call ID, tool name,
+category, code and message, with a hint when available.
+
+```sh
+jq -c '
+  select(.event.type == "tool_error")
+  | .event
+  | .value.error as $e
+  | {call, tool: $e.tool, type: $e.type, code: ($e.code // .value.code),
+     message: ($e.message // .message_text), hint: $e.hint}
+  | with_entries(select(.value != null))
+' events.jsonl
+```
+
+Capture `events.jsonl` by redirecting the output of `hya exec --json`.
+The filter skips fields missing from older records.
+Match results to requests by `call` because parallel tools can finish out
+of order. A single failed call can be followed by a successful correction.
+If a command starts and exits with a nonzero status, check
+`event.output.exit_code` on its `tool_result` event. When a call is interrupted,
+check for partial changes before repeating it.
+
 ### Headless checkout trust and permissions
 
 Fresh local runs of `hya exec`, `hya -p`, `hya goal` and `hya loop` start in **`bypass`** when no permission mode, `allow` or `ask` rule applies. The agent can run commands and change files without waiting for confirmation. Run untrusted jobs in an isolated environment. The `--ephemeral` flag controls session storage only.
