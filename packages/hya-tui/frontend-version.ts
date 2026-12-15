@@ -1,4 +1,4 @@
-export const frontendVersion = "0.65.0"
+export const frontendVersion = "0.66.0"
 export const minimumBackendVersion = "0.56.0"
 const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(v)?.slice(1, 4).map(Number)
 export function isBackendVersionSupported(version: string): boolean {

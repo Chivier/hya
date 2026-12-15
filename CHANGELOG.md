@@ -1,15 +1,12 @@
-# 0.65.0
+# 0.66.0
 
-Pair a second device with a running Hya workstation, or share just the session or project you want someone to work on. Both devices need a build that supports paired access.
+## Before running unattended jobs
 
-## Remote access
+- **Fresh local headless sessions can now run commands and change files without prompting (#507).** A new local `hya exec`, `hya -p`, `hya goal` or `hya loop` uses `bypass` when no permission mode, `allow` or `ask` rule applies. This automatic mode respects `deny` rules. Resumed sessions, server policy and checkout trust keep their previous behavior.
+- To retain the previous approval policy, set `default_mode = "default"` in `permissions.toml`. For a narrow CI job, use `default_mode = "dont_ask"` with explicit allow rules. Isolate untrusted jobs at the operating system level. See the [automation guide](https://github.com/chrono-foundry/hya/blob/v0.66.0/docs/advanced/automation.md#headless-checkout-trust-and-permissions).
 
-- **Pair devices without an account (#503).** Enable a relay with `hya remote enable`, then use `hya remote pair --qr --require-confirmation` to add an Owner. In a running TUI, open `/connect-remote --name studio` and paste the private invitation into the hidden field. Reconnect with `/connect-remote @studio` or return to the local backend with `/disconnect-remote`.
-- **Share a session or project (#503).** Use `hya remote share --session SESSION_ID` or `--project PROJECT_ID`. Visitors can continue conversations and fork within their grant. The TUI keeps your draft in the input while a fork opens so a quick follow-up stays out of the original session. Interactive Shell and Bash are separate opt-ins. Owners can manage normal settings immediately. Changes to remote access require a separate unlock.
-- **Choose your relay (#503).** Run `hya relay proxy` on your server or deploy the Cloudflare Worker. Paired connections use end-to-end encryption with hybrid X25519 and ML-KEM-768 key exchange. Device signatures use Ed25519. Keep invitations private and give the Worker registration key only to trusted workstations. See the [setup and security guide](https://github.com/chrono-foundry/hya/blob/v0.65.0/docs/advanced/daemon-and-relay.md#paired-remote-access).
+## Workflow execution
 
-## Setup and updates
-
-- **Guided sign-in (#501).** Run `hya auth login` to choose an enabled provider, use its supported sign-in method or set up a custom API with masked key entry.
-- **Installation (#500).** The website and installer are available at [hyagent.ai](https://hyagent.ai). The installer now checks the active runtime.
-- **Server hot reload (#502).** Keep server handoff working when long database or temporary paths would exceed the Unix socket path limit.
+- **Run a focused workflow with two tools (#506).** Use `hya exec --ephemeral --bare --actions --json '<prompt>'` to expose foreground commands and file writes. Hya can group independent calls, preserves their step boundaries during replay and gives the model the outcome of each action. The [CLI reference](https://github.com/chrono-foundry/hya/blob/v0.66.0/docs/reference/cli.md) describes the optional compact view for repeated records.
+- **Reuse unchanged tool results (#506).** Hya caches large rendered results within one session and keeps their original event data. It checks visibility, truncation and action settings before reusing a result.
+- **Correct streamed usage totals (#508).** When a Chat provider sends cache details separately from the prompt total, Hya now counts the cached part once. This corrects reported input usage without changing the model request.
