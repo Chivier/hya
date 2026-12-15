@@ -21,6 +21,7 @@ license = "MIT"
 hya-abi-v3-conformance = { path = "crates/hya-abi-v3-conformance" }
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
+hya-daemon = { path = "crates/hya-daemon" }
 hya-engine = { path = "crates/hya-engine" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 hya-relay-net = { path = "crates/hya-relay-net" }
@@ -103,10 +104,8 @@ memchr = "2"
 # Unifies transitive feature sets between `hya-backend`, split host crates, and `xtask` (`flate2`, `tempfile`, `tokio`, `tokio-util`, `indexmap`, `prost-build`).
 allocator-api2 = "0.2"
 crc32fast = "1"
-either = { version = "1", features = ["serde"] }
 futures-channel = "0.3"
 futures-io = "0.3"
-itertools = "0.14"
 mio = "1"
 once_cell = "1"
 simd-adler32 = "0.3"
@@ -120,6 +119,7 @@ log = { version = "0.4", features = ["release_max_level_warn"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "json", "migrate"] }
 thiserror = "2"
 anyhow = "1"
+arc-swap = "1.7"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 tracing = { version = "0.1", features = ["release_max_level_warn"] }
 clap = { version = "4", features = ["derive", "env", "string"] }

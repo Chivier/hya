@@ -15,24 +15,20 @@ workspace = true
 # A task behind a feature re-runs xtask through `cargo run --features <name>`.
 [features]
 codegen = [
-    "dep:either",
     "dep:futures",
     "dep:futures-channel",
     "dep:futures-io",
     "dep:heck",
     "dep:hya-native-v3-wire",
-    "dep:itertools",
     "dep:log",
     "dep:mio",
     "dep:prost",
-    "dep:prost-build",
     "dep:prost-types",
     "dep:protoc-bin-vendored",
     "dep:regex",
     "dep:semver",
     "dep:slab",
     "dep:syn",
-    "dep:tonic-build",
 ]
 
 # Unify host/proc-macro `syn 3`, `syn 2`, `proc-macro2`, and `quote` feature sets
@@ -61,24 +57,20 @@ simd-adler32 = { workspace = true }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = { workspace = true }
-either = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 futures-channel = { workspace = true, optional = true }
 futures-io = { workspace = true, optional = true }
 heck = { version = "0.5", optional = true }
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"], optional = true }
-itertools = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 mio = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
-prost-build = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
 protoc-bin-vendored = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 semver = { version = "1", optional = true }
 slab = { workspace = true, optional = true }
 syn = { version = "2.0.119", features = ["extra-traits", "full", "parsing", "visit", "visit-mut"], optional = true }
-tonic-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 proc-macro2 = "1"

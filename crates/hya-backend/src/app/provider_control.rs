@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use hya_api::v2 as pb;
 
+use super::control::ApiError;
 use crate::app::auth;
 use crate::app::config::{
     self, ConfigEditError as CE, DiscoverMode as DM, PendingCatalogDiscovery, str_enum,
@@ -15,7 +16,6 @@ use crate::app::config::{
 use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
 use crate::core_kernel::CoreError;
 use crate::engine::SessionEngine;
-use crate::server::ApiError;
 
 type ApiRes<T> = Result<T, ApiError>;
 

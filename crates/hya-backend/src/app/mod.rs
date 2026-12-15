@@ -22,6 +22,7 @@ pub(crate) mod bundle_runtime;
 pub(crate) mod code_mode;
 /// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
+pub(crate) mod control;
 mod file_changes;
 mod headless;
 mod headless_run;
@@ -34,6 +35,7 @@ pub mod model_cache;
 mod native_v3;
 /// Interactive OAuth login and access-token refresh.
 pub(crate) mod oauth;
+pub(crate) mod pending;
 /// Headless permission auto-reject responder for non-interactive runs.
 pub(crate) mod permission;
 /// Live provider management behind the v1 provider routes.
@@ -49,13 +51,12 @@ pub(crate) mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
 pub(crate) mod provider_login;
-/// Live Tier 1 in-process hot-reload coordinator (`ServerReloader`).
-pub(crate) mod reload;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
 mod runtime_reconcile;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
 pub(crate) mod startup_trace;
+pub(crate) mod tasks;
 #[cfg(test)]
 mod test_env;
 

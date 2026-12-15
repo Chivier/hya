@@ -90,6 +90,8 @@ class ClassifyPathsTests(unittest.TestCase):
             (["crates/hya-tools/src/code_mode/mod.rs"], ScopeResult(rust=True)),
             (["CHANGELOG.md"], ScopeResult(rust=True)),
             (["proto/hya/v2/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
+            (["proto/hya/codegen.rs"], ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)),
+            (["proto/hya/v2_contract.rs"], ScopeResult(rust=True, frontend=True, docs=True)),
             (["proto/hya/v1/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
             (["proto/hya/native/v3/host.proto"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
             (["crates/hya-native-v3-wire/include/hya_bundle.h"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
@@ -107,6 +109,8 @@ class ClassifyPathsTests(unittest.TestCase):
         for contract_path in [
             "crates/hya-backend/src/server/v2/session.rs",
             "crates/hya-api/src/lib.rs",
+            "crates/hya-native-v3-wire/src/protojson.rs",
+            "crates/hya-native-v3-wire/src/protojson_gen.rs",
             "crates/hya-native-v3-wire/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
             "crates/hya-tools/src/plugin/messages.rs",

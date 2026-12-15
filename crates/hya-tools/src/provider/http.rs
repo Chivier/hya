@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, HashMap},
-    future::{Future, poll_fn},
+    collections::BTreeMap,
+    future::poll_fn,
     pin::{Pin, pin},
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -22,13 +22,18 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use super::route::{RouteModel, RouteModels, retry_delay};
+// Preserve the original public paths for callers of provider::http.
+pub use super::route::{
+    AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
+    CredentialResolver, ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig,
+};
 pub use crate::provider::router::BatchEventStream;
 use crate::provider::{
     router::CompletionRequestView, stream_error::classify_error_frame, wire::push_coalesced, *,
 };
 use host_codec::{Authority, EncodeInput, Encoded, HostDecoder, HostProtocol, Purpose, SseRead};
 
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MAX_PARSED_RETRY_AFTER: Duration = Duration::from_secs(86_400);
 const CLIENT_SHARDS: usize = 16;
 const STREAMS_PER_SHARD: usize = 80;
@@ -39,45 +44,6 @@ const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 const MAX_COMPACT_BYTES: usize = 64 * 1024 * 1024;
 static UPSTREAM_REQUESTS: Semaphore = Semaphore::const_new(2048);
 
-type BoxRes<T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send>>;
-pub type BearerResolver = Arc<dyn Fn() -> BoxRes<SecretString> + Send + Sync>;
-pub type CredentialResolver =
-    Arc<dyn Fn() -> BoxRes<(Option<RouteCredential>, bool)> + Send + Sync>;
-pub type AuthRefresher = Arc<dyn Fn(SecretString) -> BoxRes<()> + Send + Sync>;
-
-#[derive(Clone)]
-pub struct ResolvedAccount {
-    pub account_key: String,
-    pub credential: Option<RouteCredential>,
-    pub session_headers: bool,
-    pub base_url_override: Option<String>,
-    pub extra_headers: BTreeMap<String, String>,
-}
-
-pub type AccountResolver = Arc<dyn Fn(Option<String>) -> BoxRes<ResolvedAccount> + Send + Sync>;
-pub type AccountRefresher = Arc<dyn Fn(Option<String>, SecretString) -> BoxRes<()> + Send + Sync>;
-pub type AccountLister = Arc<dyn Fn() -> Vec<ProviderAccountCandidate> + Send + Sync>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetryConfig {
-    pub max_attempts: usize,
-    pub backoff_base: Duration,
-    pub backoff_max: Duration,
-}
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ModelMetadata {
-    pub cost: Option<ModelCost>,
-    pub modalities_input: Option<Vec<String>>,
-    pub modalities_output: Option<Vec<String>>,
-    pub tools: Option<bool>,
-    pub prompt_cache: Option<bool>,
-    pub compat: ModelCompat,
-}
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ModelLimitOverride {
-    pub context: u32,
-    pub output: u32,
-}
 struct ClientShard {
     plain: OnceLock<Result<reqwest::Client, String>>,
     client: OnceLock<Result<reqwest::Client, String>>,
@@ -87,18 +53,6 @@ struct RequestSlot {
     _shard: OwnedSemaphorePermit,
     _route: OwnedSemaphorePermit,
     _process: SemaphorePermit<'static>,
-}
-#[derive(Default)]
-struct RouteModel {
-    served: bool,
-    metadata: ModelMetadata,
-    reasoning_variants: Option<Vec<String>>,
-    reasoning_default: Option<ReasoningEffort>,
-    limit: Option<ModelLimitOverride>,
-    reasoning_declared: Option<bool>,
-    image_input: Option<bool>,
-    display_name: Option<String>,
-    source: Option<ModelCatalogSource>,
 }
 struct HostEncoderCache {
     route: Arc<()>,
@@ -120,27 +74,6 @@ pub struct RequestBodyCache {
     prepared: Vec<(Arc<()>, BTreeMap<String, String>, PreparedRequest)>,
     tool_revision: Option<u64>,
     host_encoders: Vec<HostEncoderCache>,
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: 3,
-            backoff_base: Duration::from_secs(1),
-            backoff_max: MAX_RETRY_AFTER,
-        }
-    }
-}
-
-impl RetryConfig {
-    #[must_use]
-    pub fn normalized(self) -> Self {
-        Self {
-            max_attempts: self.max_attempts.max(1),
-            backoff_base: self.backoff_base,
-            backoff_max: self.backoff_max.max(self.backoff_base),
-        }
-    }
 }
 
 impl Default for ClientShard {
@@ -251,8 +184,7 @@ impl RequestBodyCache {
 pub struct HttpProvider {
     host_codec: Option<Arc<dyn HostProtocol>>,
     identity: Arc<()>,
-    prompt_caching: bool,
-    id: String,
+    route: RouteModels,
     protocol: Arc<dyn Protocol>,
     builtin_chat: bool,
     credential: Option<RouteCredential>,
@@ -270,19 +202,7 @@ pub struct HttpProvider {
     route_slots: Arc<Semaphore>,
     assign_shard: Mutex<()>,
     base_url: String,
-    models: HashMap<String, RouteModel>,
-    has_reasoning_variants: bool,
-    caps: Capabilities,
-    catalog_source: ModelCatalogSource,
     stream_idle_timeout: Duration,
-}
-
-macro_rules! http_setters {
-    (opt { $($fn:ident -> $field:ident : $ty:ty;)* } val { $($vfn:ident -> $vfield:ident : $vty:ty;)* } map { $($mfn:ident -> $mfield:ident : $mty:ty;)* }) => {
-        $(#[must_use] pub fn $fn(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
-        $(#[must_use] pub fn $vfn(mut self, v: $vty) -> Self { self.$vfield = v; self })*
-        $(#[must_use] pub fn $mfn(self, i: impl IntoIterator<Item = (String, $mty)>) -> Self { self.set_m(i, |r, v| r.$mfield = v) })*
-    };
 }
 
 impl HttpProvider {
@@ -308,7 +228,7 @@ impl HttpProvider {
         Ok(Self {
             host_codec: None,
             identity: Arc::new(()),
-            id: id.into(),
+            route: RouteModels::new(id.into(), models, prompt_caching),
             protocol,
             builtin_chat: false,
             credential: credential.filter(|c| !c.token().is_empty()),
@@ -326,61 +246,18 @@ impl HttpProvider {
             route_slots: Arc::new(Semaphore::new(ROUTE_REQUESTS)),
             assign_shard: Mutex::new(()),
             base_url: base_url.trim_end_matches('/').to_owned(),
-            models: models
-                .into_iter()
-                .map(|m| {
-                    (
-                        m,
-                        RouteModel {
-                            served: true,
-                            ..RouteModel::default()
-                        },
-                    )
-                })
-                .collect(),
-            catalog_source: ModelCatalogSource::Configured,
-            has_reasoning_variants: false,
-            prompt_caching,
             stream_idle_timeout: Duration::from_secs(300),
-            caps: Capabilities {
-                streaming_tool_calls: true,
-                usage_reporting: true,
-                reasoning_request: true,
-                prompt_caching,
-                max_context: 200_000,
-                max_output: 0,
-                ..Capabilities::default()
-            },
         })
     }
 
-    http_setters! {
-        opt {
-            with_host_codec -> host_codec: Arc<dyn HostProtocol>;
-            with_bearer_resolver -> bearer_resolver: BearerResolver;
-            with_credential_resolver -> credential_resolver: CredentialResolver;
-            with_auth_refresher -> auth_refresher: AuthRefresher;
-            with_account_resolver -> account_resolver: AccountResolver;
-            with_account_refresher -> account_refresher: AccountRefresher;
-            with_account_lister -> account_lister: AccountLister;
-        }
-        val {
-            with_session_headers -> session_headers: bool;
-            with_catalog_source -> catalog_source: ModelCatalogSource;
-            with_response_header_timeout -> response_header_timeout: Duration;
-            with_idle_timeout -> stream_idle_timeout: Duration;
-        }
-        map {
-            with_model_reasoning_declared -> reasoning_declared: bool;
-            with_model_limits -> limit: ModelLimitOverride;
-            with_model_image_input -> image_input: bool;
-            with_model_sources -> source: ModelCatalogSource;
-        }
+    super::route::route_builders! {
+        with_host_codec -> host_codec: Arc<dyn HostProtocol>;
+        with_bearer_resolver -> bearer_resolver: BearerResolver;
     }
 
     #[must_use]
-    pub fn with_retry(mut self, v: RetryConfig) -> Self {
-        self.retry = v.normalized();
+    pub fn with_session_headers(mut self, enabled: bool) -> Self {
+        self.session_headers = enabled;
         self
     }
 
@@ -395,66 +272,7 @@ impl HttpProvider {
 
     #[must_use]
     pub fn with_prompt_cache(mut self, e: bool) -> Self {
-        self.prompt_caching = e && self.protocol.supports_prompt_cache();
-        self.caps.prompt_caching = self.prompt_caching;
-        self
-    }
-
-    #[must_use]
-    pub fn with_model_metadata(
-        mut self,
-        entries: impl IntoIterator<Item = (String, ModelMetadata)>,
-    ) -> Self {
-        for (id, m) in entries {
-            self.models.entry(id).or_default().metadata = m;
-        }
-        self
-    }
-
-    #[must_use]
-    pub fn with_model_reasoning_variants(
-        self,
-        i: impl IntoIterator<Item = (String, Vec<String>)>,
-    ) -> Self {
-        let mut any = false;
-        let mut me = self.set_m(i, |r, v| {
-            any |= v.is_some();
-            r.reasoning_variants = v;
-        });
-        me.has_reasoning_variants = any;
-        me
-    }
-
-    #[must_use]
-    pub fn with_model_reasoning_defaults(
-        self,
-        i: impl IntoIterator<Item = (String, Option<ReasoningEffort>)>,
-    ) -> Self {
-        self.set_m(
-            i.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))),
-            |r, v| r.reasoning_default = v,
-        )
-    }
-
-    #[must_use]
-    pub fn with_model_display_names(self, i: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.set_m(
-            i.into_iter().filter(|(_, v)| !v.trim().is_empty()),
-            |r, v| r.display_name = v,
-        )
-    }
-
-    fn set_m<T>(
-        mut self,
-        items: impl IntoIterator<Item = (String, T)>,
-        mut f: impl FnMut(&mut RouteModel, Option<T>),
-    ) -> Self {
-        for r in self.models.values_mut() {
-            f(r, None);
-        }
-        for (id, v) in items {
-            f(self.models.entry(id).or_default(), Some(v));
-        }
+        self.route.prompt_caching = e && self.protocol.supports_prompt_cache();
         self
     }
 
@@ -479,12 +297,15 @@ impl HttpProvider {
         req: &mut CompletionRequest,
     ) -> (Option<u32>, bool, Option<ModelCompat>, bool) {
         let (row, model, limit, max_out, images) =
-            self.resolve_model(&req.model, req.max_output_tokens);
+            self.route
+                .resolve_model(&req.model, req.max_output_tokens, |c| {
+                    self.sends_tool_images(c)
+                });
         (req.model, req.max_output_tokens) = (model, max_out);
         let compat = self.apply_compat(&req.model, &mut req.headers, row);
         let cache = row
             .and_then(|r| r.metadata.prompt_cache)
-            .unwrap_or(self.prompt_caching);
+            .unwrap_or(self.route.prompt_caching);
         (limit, images, compat, cache)
     }
 
@@ -505,6 +326,7 @@ impl HttpProvider {
         cache: Option<&mut RequestBodyCache>,
     ) -> Result<PreparedRequest, ProviderError> {
         let served = self
+            .route
             .served_model_name(&req.model)
             .map_or_else(|| req.model.clone(), ModelRef::new);
         if let Some((_, _, hit)) = cache.as_ref().and_then(|c| {
@@ -540,91 +362,13 @@ impl HttpProvider {
         Ok(prepared)
     }
 
-    fn resolve_model(
-        &self,
-        model: &ModelRef,
-        max_out: Option<u32>,
-    ) -> (
-        Option<&RouteModel>,
-        ModelRef,
-        Option<u32>,
-        Option<u32>,
-        bool,
-    ) {
-        let served = self.served_model_name(model);
-        let row = served.and_then(|id| self.models.get(id));
-        let caps = row.map(|r| self.caps_for_model(Some(r)));
-        let limit = caps.as_ref().map(|c| c.max_output).filter(|n| *n > 0);
-        let capped = limit.map_or(max_out, |l| Some(max_out.map_or(l, |m| m.min(l))));
-        let images = caps.is_some_and(|c| self.sends_tool_images(&c));
-        (
-            row,
-            served.map_or_else(|| model.clone(), ModelRef::new),
-            limit,
-            capped,
-            images,
-        )
-    }
-
     fn apply_compat(
         &self,
         model: &ModelRef,
         headers: &mut BTreeMap<String, String>,
         row: Option<&RouteModel>,
     ) -> Option<ModelCompat> {
-        let row = row?;
-        let reg = crate::provider::registry::embedded_registry();
-        let mut compat = reg
-            .get(self.protocol.kind(), model.as_str())
-            .or_else(|| reg.get("deepseek", model.as_str()))
-            .map_or_else(ModelCompat::default, |m| m.compat.clone());
-        compat.overlay(&row.metadata.compat);
-        let orig = std::mem::take(headers);
-        *headers = compat.headers.clone();
-        headers.extend(orig);
-        Some(compat)
-    }
-
-    fn caps_for_model(&self, row: Option<&RouteModel>) -> Capabilities {
-        let mut c = self.caps.clone();
-        if let Some(r) = row {
-            if let Some(l) = &r.limit {
-                if l.context > 0 {
-                    c.max_context = l.context;
-                }
-                c.max_output = l.output;
-            }
-            c.cost = r.metadata.cost;
-            c.modalities_input.clone_from(&r.metadata.modalities_input);
-            c.modalities_output
-                .clone_from(&r.metadata.modalities_output);
-            if let Some(t) = r.metadata.tools {
-                c.streaming_tool_calls = t;
-            }
-            if let Some(pc) = r.metadata.prompt_cache {
-                c.prompt_caching = pc;
-            }
-            if let Some(img) = r.image_input {
-                c.image_input = Some(img);
-            }
-        }
-        if self.has_reasoning_variants || row.is_some_and(|r| r.reasoning_default.is_some()) {
-            c.reasoning_request = true;
-        }
-        c
-    }
-
-    fn served_model_name<'a>(&'a self, model: &'a ModelRef) -> Option<&'a str> {
-        let base = match model.as_str().rsplit_once('#') {
-            Some((h, v)) if !v.is_empty() => h,
-            _ => model.as_str(),
-        };
-        if self.models.get(base).is_some_and(|r| r.served) {
-            return Some(base);
-        }
-        base.split_once('/').and_then(|(p, m)| {
-            (p == self.id && self.models.get(m).is_some_and(|r| r.served)).then_some(m)
-        })
+        Some(row?.apply_compat(self.protocol.kind(), model, headers))
     }
 
     pub async fn stream_batches(
@@ -726,8 +470,9 @@ impl HttpProvider {
         s: SessionId,
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        let (row, served_model, output_limit, max_output_tokens, images) =
-            self.resolve_model(model, req.max_output_tokens);
+        let (row, served_model, output_limit, max_output_tokens, images) = self
+            .route
+            .resolve_model(model, req.max_output_tokens, |c| self.sends_tool_images(c));
         let mut headers = req.headers.clone();
         let mut compat = self
             .apply_compat(&served_model, &mut headers, row)
@@ -802,7 +547,7 @@ impl HttpProvider {
                         images,
                         prompt_cache: row
                             .and_then(|r| r.metadata.prompt_cache)
-                            .unwrap_or(self.prompt_caching),
+                            .unwrap_or(self.route.prompt_caching),
                         compat: &compat,
                         unchanged_messages: entry.unchanged,
                         tool_revision: tool_rev,
@@ -1174,22 +919,6 @@ fn header_value(value: &str, sensitive: bool, error: &str) -> Result<HeaderValue
     Ok(h)
 }
 
-pub(crate) fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
-    if let Some(d) = error.retry_after() {
-        return d.min(MAX_RETRY_AFTER).min(retry.backoff_max);
-    }
-    let exp = u32::try_from(attempt).unwrap_or(u32::MAX).min(8);
-    let base = retry
-        .backoff_base
-        .saturating_mul(2_u32.saturating_pow(exp))
-        .min(retry.backoff_max);
-    base.saturating_mul(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(100, |e| 75 + e.subsec_nanos() % 51),
-    ) / 100
-}
-
 async fn response_error(resp: reqwest::Response) -> ProviderError {
     let status = resp.status().as_u16();
     let retry_after = resp
@@ -1223,10 +952,10 @@ async fn response_error(resp: reqwest::Response) -> ProviderError {
 #[async_trait]
 impl Provider for HttpProvider {
     fn id(&self) -> &str {
-        &self.id
+        &self.route.id
     }
     fn capabilities(&self, m: &ModelRef) -> Option<Capabilities> {
-        Some(self.caps_for_model(self.models.get(self.served_model_name(m)?)))
+        self.route.capabilities(m)
     }
     fn sends_tool_images(&self, c: &Capabilities) -> bool {
         self.protocol.supports_tool_images() && c.image_input != Some(false)
@@ -1235,64 +964,22 @@ impl Provider for HttpProvider {
         self.protocol.reasoning_replay_policy()
     }
     fn reasoning_default(&self, m: &ModelRef) -> Option<ReasoningEffort> {
-        self.models
-            .get(self.served_model_name(m)?)?
-            .reasoning_default
+        self.route.reasoning_default(m)
     }
 
     fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
-        let s = self.served_model_name(m)?;
-        if e == ReasoningEffort::Off {
-            return Some(true);
-        }
-        if !self.caps.reasoning_request {
-            return Some(false);
-        }
-        let ok = |v: &str| ReasoningEffort::parse(v) == Some(e);
-        Some(
-            self.models
-                .get(s)
-                .and_then(|r| r.reasoning_variants.as_ref())
-                .map_or_else(
-                    || {
-                        self.protocol
-                            .reasoning_variant_labels()
-                            .iter()
-                            .any(|v| ok(v))
-                    },
-                    |vs| vs.iter().any(|v| ok(v)),
-                ),
-        )
+        self.route
+            .supports_reasoning_effort(m, e, || self.protocol.reasoning_variant_labels())
     }
 
     fn catalog(&self) -> Vec<ProviderModel> {
-        let def: Vec<String> = if self.caps.reasoning_request {
+        self.route.catalog(|| {
             self.protocol
                 .reasoning_variant_labels()
                 .iter()
                 .map(|s| (*s).into())
                 .collect()
-        } else {
-            Vec::new()
-        };
-        let mut rows: Vec<_> = self.models.iter().filter(|(_, r)| r.served).collect();
-        rows.sort_unstable_by_key(|(id, _)| *id);
-        rows.into_iter()
-            .map(|(id, r)| {
-                let mut capabilities = self.caps_for_model(Some(r));
-                capabilities.max_context = r.limit.as_ref().map_or(0, |l| l.context);
-                ProviderModel {
-                    provider_id: self.id.clone(),
-                    model_id: id.clone(),
-                    capabilities,
-                    reasoning_variants: r.reasoning_variants.clone().unwrap_or_else(|| def.clone()),
-                    reasoning_default: r.reasoning_default,
-                    reasoning: r.reasoning_declared,
-                    display_name: r.display_name.clone(),
-                    source: r.source.unwrap_or(self.catalog_source),
-                }
-            })
-            .collect()
+        })
     }
 
     fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
@@ -1319,7 +1006,10 @@ impl Provider for HttpProvider {
         let images = self
             .capabilities(model)
             .is_some_and(|c| self.sends_tool_images(&c));
-        let model_id = self.served_model_name(model).unwrap_or(model.as_str());
+        let model_id = self
+            .route
+            .served_model_name(model)
+            .unwrap_or(model.as_str());
         let (resp, slot) = if let Some(codec) = &self.host_codec {
             let (mref, resolved) = (ModelRef::new(model_id), self.resolve_account(None).await?);
             let base_url = self.effective_base_url(&resolved).to_owned();

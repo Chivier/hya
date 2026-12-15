@@ -1,4 +1,4 @@
-//! `hya.v2` gRPC binding: dispatches unary table RPCs (`grpc_generated.rs`) through the HTTP router and handles streaming/passthrough RPCs directly.
+//! `hya.v2` gRPC binding: dispatches unary table RPCs (`hya_api::binding`) through the HTTP router and handles streaming/passthrough RPCs directly.
 
 #![allow(clippy::result_large_err)]
 
@@ -14,14 +14,12 @@ use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{self, HeaderValue};
 use futures::{FutureExt as _, Stream, StreamExt};
+use hya_api::binding::{ROUTES, Route};
 use hya_api::error::Code;
 use hya_api::protobuf::Value as PbValue;
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::SessionId;
-use prost::Message;
 use prost::bytes::{Buf as _, BufMut as _};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder, ProstCodec};
 use tonic::server::Grpc;
@@ -35,16 +33,6 @@ use crate::engine::{ApiMethod, BundleApiCall, BundleApiError};
 use crate::server::runtime::{GrpcAuthority, WatchGuard, admit, percent_encode};
 use crate::server::{AppState, HostPolicy, Origin, ServerState};
 
-macro_rules! routes {
-    ($($grpc:literal $method:ident $path:literal $request:ident $response:ident;)*) => {
-        const ROUTES: &[Route] = &[$(Route {
-            grpc: $grpc, method: stringify!($method), path: $path,
-            request: request_fields::<pb::$request>, response: response_message::<pb::$response>,
-        },)*];
-    };
-}
-include!("grpc_generated.rs");
-
 /// `hya.v2` gRPC service over shared application state.
 #[derive(Clone)]
 pub struct V2Grpc(Arc<Binding>);
@@ -55,14 +43,6 @@ struct Binding {
 }
 type Fields = Map<String, Value>;
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
-struct Route {
-    grpc: &'static str,
-    method: &'static str,
-    path: &'static str,
-    request: fn(&[u8]) -> Result<Fields, Status>,
-    response: fn(&[u8]) -> Result<Bytes, Status>,
-}
-
 impl V2Grpc {
     #[must_use]
     pub fn new(app: AppState) -> Self {
@@ -218,10 +198,7 @@ impl Binding {
             }
         }
         let body = serde_json::to_vec(&fields).map_err(|e| {
-            V2Error::grpc_status_from_code(
-                Code::InvalidArgument,
-                format!("invalid request fields: {e}"),
-            )
+            Code::InvalidArgument.grpc_status(format!("invalid request fields: {e}"))
         })?;
         let mut hreq = http::Request::builder()
             .method(route.method)
@@ -562,23 +539,6 @@ impl Binding {
     }
 }
 
-fn request_fields<T: Message + Default + Serialize>(bytes: &[u8]) -> Result<Fields, Status> {
-    let msg = T::decode(bytes).map_err(|e| Status::internal(e.to_string()))?;
-    match serde_json::to_value(msg) {
-        Ok(Value::Object(m)) => Ok(m),
-        Ok(_) => Ok(Fields::new()),
-        Err(e) => Err(V2Error::grpc_status_from_code(
-            Code::InvalidArgument,
-            format!("invalid request fields: {e}"),
-        )),
-    }
-}
-fn response_message<T: Message + DeserializeOwned>(json: &[u8]) -> Result<Bytes, Status> {
-    serde_json::from_slice::<T>(json)
-        .map(|m| m.encode_to_vec().into())
-        .map_err(|e| Status::internal(format!("decode response: {e}")))
-}
-
 #[derive(Clone, Copy, Default)]
 struct RawCodec;
 impl Codec for RawCodec {
@@ -621,7 +581,7 @@ fn status_from_error_body(body: &[u8]) -> Status {
         .and_then(|e| e.get("message"))
         .and_then(Value::as_str)
         .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
-    V2Error::grpc_status_from_code(code, msg)
+    code.grpc_status(msg)
 }
 
 #[derive(Clone, Debug, Default)]

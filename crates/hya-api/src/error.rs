@@ -29,3 +29,17 @@ wire_codes! {
     BundleApiMethodNotAllowed => ("bundle_api_method_not_allowed", 405, Unimplemented),
     BundleApiBadRequest => ("bundle_api_bad_request", 400, InvalidArgument), BundleApiFailed => ("bundle_api_failed", 502, Unavailable),
 }
+
+impl Code {
+    /// Stable v2 error identifier in gRPC response metadata.
+    pub const GRPC_ERROR_CODE_HEADER: &str = "x-hya-error-code";
+
+    /// Preserve the wire error code even when several codes share a gRPC status.
+    pub fn grpc_status(self, message: impl Into<String>) -> tonic::Status {
+        let mut md = tonic::metadata::MetadataMap::new();
+        if let Ok(v) = tonic::metadata::MetadataValue::try_from(self.as_str()) {
+            md.insert(Self::GRPC_ERROR_CODE_HEADER, v);
+        }
+        tonic::Status::with_metadata(self.grpc_code(), message.into(), md)
+    }
+}

@@ -1,0 +1,388 @@
+//! Shared route configuration, retry policy, model selection and catalog projection.
+//! Transport-specific defaults are evaluated lazily, only for served models.
+
+use std::collections::{BTreeMap, HashMap};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::{
+    Capabilities, ModelCatalogSource, ModelCompat, ModelCost, ModelRef, ProviderAccountCandidate,
+    ProviderError, ProviderModel, ReasoningEffort, RouteCredential, SecretString,
+};
+
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+type BoxRes<T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send>>;
+pub type BearerResolver = Arc<dyn Fn() -> BoxRes<SecretString> + Send + Sync>;
+pub type CredentialResolver =
+    Arc<dyn Fn() -> BoxRes<(Option<RouteCredential>, bool)> + Send + Sync>;
+pub type AuthRefresher = Arc<dyn Fn(SecretString) -> BoxRes<()> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ResolvedAccount {
+    pub account_key: String,
+    pub credential: Option<RouteCredential>,
+    pub session_headers: bool,
+    pub base_url_override: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+pub type AccountResolver = Arc<dyn Fn(Option<String>) -> BoxRes<ResolvedAccount> + Send + Sync>;
+pub type AccountRefresher = Arc<dyn Fn(Option<String>, SecretString) -> BoxRes<()> + Send + Sync>;
+pub type AccountLister = Arc<dyn Fn() -> Vec<ProviderAccountCandidate> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryConfig {
+    pub max_attempts: usize,
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelMetadata {
+    pub cost: Option<ModelCost>,
+    pub modalities_input: Option<Vec<String>>,
+    pub modalities_output: Option<Vec<String>>,
+    pub tools: Option<bool>,
+    pub prompt_cache: Option<bool>,
+    pub compat: ModelCompat,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelLimitOverride {
+    pub context: u32,
+    pub output: u32,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            backoff_base: Duration::from_secs(1),
+            backoff_max: MAX_RETRY_AFTER,
+        }
+    }
+}
+
+impl RetryConfig {
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        Self {
+            max_attempts: self.max_attempts.max(1),
+            backoff_base: self.backoff_base,
+            backoff_max: self.backoff_max.max(self.backoff_base),
+        }
+    }
+}
+
+pub(crate) fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
+    if let Some(d) = error.retry_after() {
+        return d.min(MAX_RETRY_AFTER).min(retry.backoff_max);
+    }
+    let exp = u32::try_from(attempt).unwrap_or(u32::MAX).min(8);
+    let base = retry
+        .backoff_base
+        .saturating_mul(2_u32.saturating_pow(exp))
+        .min(retry.backoff_max);
+    base.saturating_mul(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(100, |e| 75 + e.subsec_nanos() % 51),
+    ) / 100
+}
+
+/// Per-model settings after config and catalog overrides have been merged.
+#[derive(Default)]
+pub struct RouteModel {
+    pub metadata: ModelMetadata,
+    pub reasoning_variants: Option<Vec<String>>,
+    pub reasoning_default: Option<ReasoningEffort>,
+    pub limit: Option<ModelLimitOverride>,
+    pub reasoning_declared: Option<bool>,
+    pub image_input: Option<bool>,
+    pub display_name: Option<String>,
+    pub source: Option<ModelCatalogSource>,
+}
+
+impl RouteModel {
+    pub(super) fn apply_compat(
+        &self,
+        kind: &str,
+        model: &ModelRef,
+        headers: &mut BTreeMap<String, String>,
+    ) -> ModelCompat {
+        let reg = crate::provider::registry::embedded_registry();
+        let mut compat = reg
+            .get(kind, model.as_str())
+            .or_else(|| reg.get("deepseek", model.as_str()))
+            .map_or_else(ModelCompat::default, |m| m.compat.clone());
+        compat.overlay(&self.metadata.compat);
+        let orig = std::mem::take(headers);
+        *headers = compat.headers.clone();
+        headers.extend(orig);
+        compat
+    }
+}
+
+// Setting a column for an unknown ID must not advertise it.
+#[derive(Default)]
+struct Row {
+    served: bool,
+    model: RouteModel,
+}
+
+impl Row {
+    fn served(model: RouteModel) -> Self {
+        Self {
+            served: true,
+            model,
+        }
+    }
+}
+
+pub(super) struct RouteModels {
+    pub(super) id: String,
+    models: HashMap<String, Row>,
+    pub(super) prompt_caching: bool,
+    pub(super) catalog_source: ModelCatalogSource,
+}
+
+impl RouteModels {
+    pub(super) fn new(
+        id: String,
+        models: impl IntoIterator<Item = String>,
+        prompt_caching: bool,
+    ) -> Self {
+        Self {
+            id,
+            models: models
+                .into_iter()
+                .map(|id| (id, Row::served(RouteModel::default())))
+                .collect(),
+            catalog_source: ModelCatalogSource::Configured,
+            prompt_caching,
+        }
+    }
+
+    pub(super) fn configure(&mut self, models: impl IntoIterator<Item = (String, RouteModel)>) {
+        self.models = models
+            .into_iter()
+            .map(|(id, model)| (id, Row::served(model)))
+            .collect();
+    }
+
+    fn caps_for_model(&self, r: &RouteModel) -> Capabilities {
+        let limit = r.limit.as_ref();
+        Capabilities {
+            streaming_tool_calls: r.metadata.tools.unwrap_or(true),
+            usage_reporting: true,
+            reasoning_request: true,
+            prompt_caching: r.metadata.prompt_cache.unwrap_or(self.prompt_caching),
+            max_context: limit
+                .map(|l| l.context)
+                .filter(|&n| n > 0)
+                .unwrap_or(200_000),
+            max_output: limit.map_or(0, |l| l.output),
+            image_input: r.image_input,
+            cost: r.metadata.cost,
+            modalities_input: r.metadata.modalities_input.clone(),
+            modalities_output: r.metadata.modalities_output.clone(),
+        }
+    }
+
+    fn served<'a>(&self, model: &'a ModelRef) -> Option<(&'a str, &RouteModel)> {
+        let base = match model.as_str().rsplit_once('#') {
+            Some((h, v)) if !v.is_empty() => h,
+            _ => model.as_str(),
+        };
+        // An exact name wins even if it looks like a provider-qualified ID.
+        let lookup = |name| self.models.get(name).filter(|r| r.served).map(|r| &r.model);
+        if let Some(row) = lookup(base) {
+            return Some((base, row));
+        }
+        let (provider, name) = base.split_once('/')?;
+        if provider != self.id {
+            return None;
+        }
+        Some((name, lookup(name)?))
+    }
+
+    pub(super) fn served_model_name<'a>(&self, model: &'a ModelRef) -> Option<&'a str> {
+        self.served(model).map(|(name, _)| name)
+    }
+
+    pub(super) fn resolve_model(
+        &self,
+        model: &ModelRef,
+        max_out: Option<u32>,
+        sends_tool_images: impl FnOnce(&Capabilities) -> bool,
+    ) -> (
+        Option<&RouteModel>,
+        ModelRef,
+        Option<u32>,
+        Option<u32>,
+        bool,
+    ) {
+        let Some((name, row)) = self.served(model) else {
+            return (None, model.clone(), None, max_out, false);
+        };
+        let caps = self.caps_for_model(row);
+        let limit = (caps.max_output > 0).then_some(caps.max_output);
+        let capped = limit.map_or(max_out, |l| Some(max_out.map_or(l, |m| m.min(l))));
+        (
+            Some(row),
+            ModelRef::new(name),
+            limit,
+            capped,
+            sends_tool_images(&caps),
+        )
+    }
+
+    pub(super) fn capabilities(&self, m: &ModelRef) -> Option<Capabilities> {
+        Some(self.caps_for_model(self.served(m)?.1))
+    }
+
+    pub(super) fn reasoning_default(&self, m: &ModelRef) -> Option<ReasoningEffort> {
+        self.served(m)?.1.reasoning_default
+    }
+
+    pub(super) fn supports_reasoning_effort<'a, T: 'a + AsRef<str>>(
+        &self,
+        m: &ModelRef,
+        e: ReasoningEffort,
+        defaults: impl FnOnce() -> &'a [T],
+    ) -> Option<bool> {
+        let (_, row) = self.served(m)?;
+        if e == ReasoningEffort::Off {
+            return Some(true);
+        }
+        let ok = |v: &str| ReasoningEffort::parse(v) == Some(e);
+        Some(match &row.reasoning_variants {
+            Some(labels) => labels.iter().any(|s| ok(s)),
+            None => defaults().iter().any(|s| ok(s.as_ref())),
+        })
+    }
+
+    pub(super) fn catalog(&self, defaults: impl FnOnce() -> Vec<String>) -> Vec<ProviderModel> {
+        let def = defaults();
+        let mut rows: Vec<_> = self.models.iter().filter(|(_, r)| r.served).collect();
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        rows.into_iter()
+            .map(|(id, row)| {
+                let r = &row.model;
+                let mut capabilities = self.caps_for_model(r);
+                capabilities.max_context = r.limit.as_ref().map_or(0, |l| l.context);
+                ProviderModel {
+                    provider_id: self.id.clone(),
+                    model_id: id.clone(),
+                    capabilities,
+                    reasoning_variants: r.reasoning_variants.clone().unwrap_or_else(|| def.clone()),
+                    reasoning_default: r.reasoning_default,
+                    reasoning: r.reasoning_declared,
+                    display_name: r.display_name.clone(),
+                    source: r.source.unwrap_or(self.catalog_source),
+                }
+            })
+            .collect()
+    }
+
+    // Each builder replaces one column, including values from earlier calls.
+    // An override alone does not make a model available for serving.
+    pub(super) fn replace<T>(
+        &mut self,
+        items: impl IntoIterator<Item = (String, T)>,
+        mut f: impl FnMut(&mut RouteModel, Option<T>),
+    ) {
+        for r in self.models.values_mut() {
+            f(&mut r.model, None);
+        }
+        for (id, v) in items {
+            f(&mut self.models.entry(id).or_default().model, Some(v));
+        }
+    }
+
+    pub(super) fn metadata(&mut self, entries: impl IntoIterator<Item = (String, ModelMetadata)>) {
+        for (id, metadata) in entries {
+            self.models.entry(id).or_default().model.metadata = metadata;
+        }
+    }
+}
+
+// Keep both public builder APIs inherent, so callers need no extension trait.
+macro_rules! route_builders {
+    (opt { $($name:ident -> $field:ident : $ty:ty;)* }
+     val { $($set:ident -> $value:ident : $vty:ty;)* }
+     map { $($map:ident -> $column:ident : $item:ty;)* }) => {
+        $(#[must_use] pub fn $name(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
+        $(#[must_use] pub fn $set(mut self, v: $vty) -> Self { self.$value = v; self })*
+        $(
+            #[must_use]
+            pub fn $map(mut self, items: impl IntoIterator<Item = (String, $item)>) -> Self {
+                self.route.replace(items, |r, v| r.$column = v);
+                self
+            }
+        )*
+    };
+    ( $($extra:ident -> $field:ident : $ty:ty;)* ) => {
+        super::route::route_builders! {
+            opt {
+                $($extra -> $field: $ty;)*
+                with_credential_resolver -> credential_resolver: CredentialResolver;
+                with_auth_refresher -> auth_refresher: AuthRefresher;
+                with_account_resolver -> account_resolver: AccountResolver;
+                with_account_refresher -> account_refresher: AccountRefresher;
+                with_account_lister -> account_lister: AccountLister;
+            }
+            val {
+                with_response_header_timeout -> response_header_timeout: Duration;
+                with_idle_timeout -> stream_idle_timeout: Duration;
+            }
+            map {
+                with_model_reasoning_variants -> reasoning_variants: Vec<String>;
+                with_model_reasoning_declared -> reasoning_declared: bool;
+                with_model_limits -> limit: ModelLimitOverride;
+                with_model_image_input -> image_input: bool;
+                with_model_sources -> source: ModelCatalogSource;
+            }
+        }
+
+        #[must_use]
+        pub fn with_retry(mut self, v: RetryConfig) -> Self {
+            self.retry = v.normalized();
+            self
+        }
+
+        #[must_use]
+        pub fn with_catalog_source(mut self, source: ModelCatalogSource) -> Self {
+            self.route.catalog_source = source;
+            self
+        }
+
+        /// Replace the served catalog in one pass. A later row for the same ID wins.
+        #[must_use]
+        pub fn with_models(mut self, models: impl IntoIterator<Item = (String, RouteModel)>) -> Self {
+            self.route.configure(models);
+            self
+        }
+
+        #[must_use]
+        pub fn with_model_metadata(mut self, entries: impl IntoIterator<Item = (String, ModelMetadata)>) -> Self {
+            self.route.metadata(entries);
+            self
+        }
+
+        #[must_use]
+        pub fn with_model_reasoning_defaults(mut self, items: impl IntoIterator<Item = (String, Option<ReasoningEffort>)>) -> Self {
+            let defaults = items.into_iter().filter_map(|(k, v)| v.map(|v| (k, v)));
+            self.route.replace(defaults, |r, v| r.reasoning_default = v);
+            self
+        }
+
+        #[must_use]
+        pub fn with_model_display_names(mut self, items: impl IntoIterator<Item = (String, String)>) -> Self {
+            let names = items.into_iter().filter(|(_, v)| !v.trim().is_empty());
+            self.route.replace(names, |r, v| r.display_name = v);
+            self
+        }
+    };
+}
+pub(super) use route_builders;

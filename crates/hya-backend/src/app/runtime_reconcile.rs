@@ -159,8 +159,8 @@ impl RuntimeReconciler {
     }
     pub(crate) fn replace_config_mcp(
         &self,
-        old: &super::reload::McpMap,
-        new: &super::reload::McpMap,
+        old: &super::control::McpMap,
+        new: &super::control::McpMap,
     ) -> Result<ReconcilePlan, ReconcileError> {
         let mut state = lock_unpoison(&self.state);
         let mut next = state.desired.clone();
@@ -461,7 +461,7 @@ impl RuntimeMcpControl {
     }
 }
 
-impl crate::server::McpControl for RuntimeMcpControl {
+impl crate::app::control::McpControl for RuntimeMcpControl {
     fn status(&self) -> ControlFuture<'_, BTreeMap<String, McpStatus>> {
         Box::pin(async move {
             let state = lock_unpoison(&self.reconciler.state);
@@ -656,7 +656,7 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::server::McpControl as _;
+    use crate::app::control::McpControl as _;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 

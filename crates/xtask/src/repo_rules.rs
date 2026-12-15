@@ -47,6 +47,7 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
         "hya-backend",
+        "hya-daemon",
         "hya-engine",
         "hya-relay-net",
         "hya-store",

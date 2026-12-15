@@ -379,8 +379,8 @@ impl ProjectScopeRefresh {
     }
     pub(crate) async fn refresh_config_mcp(
         &self,
-        old: &super::reload::McpMap,
-        new: &super::reload::McpMap,
+        old: &super::control::McpMap,
+        new: &super::control::McpMap,
     ) -> Result<(), CoreError> {
         let Some(cfg) = &self.config_plugins else {
             return Ok(());

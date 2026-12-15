@@ -372,7 +372,7 @@ impl EngineSettings {
     }
 }
 
-pub(super) fn read_opt(path: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_opt(path: &Path) -> anyhow::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

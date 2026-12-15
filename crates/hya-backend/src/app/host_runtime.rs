@@ -1,6 +1,6 @@
 //! App-layer [`HostRuntime`] implementation for native bundles.
 
-use crate::server::pending::{
+use super::pending::{
     InteractionSnapshot, PendingEvent, PermissionReply, PermissionRequestView, PermissionRequests,
     QuestionRequestView, QuestionRequests,
 };
@@ -81,7 +81,7 @@ pub(crate) struct AppHostRuntime {
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
-    interactions: OnceLock<InteractionQueues>,
+    pub(super) interactions: OnceLock<InteractionQueues>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
@@ -91,13 +91,13 @@ pub(crate) struct AppHostRuntime {
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
-struct InteractionQueues {
-    permissions: PermissionRequests,
-    questions: QuestionRequests,
-    control: Option<Arc<dyn crate::server::PermissionsControl>>,
-    catalog_updates: tokio::sync::broadcast::Sender<Value>,
-    metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
-    drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
+pub(super) struct InteractionQueues {
+    pub(super) permissions: PermissionRequests,
+    pub(super) questions: QuestionRequests,
+    pub(super) control: Option<Arc<dyn super::control::PermissionsControl>>,
+    pub(super) catalog_updates: tokio::sync::broadcast::Sender<Value>,
+    pub(super) metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
 fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
@@ -370,54 +370,40 @@ impl AppHostRuntime {
         }
     }
 
-    pub(crate) fn attach_interactions(self: &Arc<Self>, state: &crate::server::AppState) {
-        let st = &**state;
-        let _ = self.interactions.set(InteractionQueues {
-            permissions: st.permission_requests.clone(),
-            questions: st.question_requests.clone(),
-            control: st.permissions_control.clone(),
-            catalog_updates: st.catalog_updates.clone(),
-            metadata_epoch: st.metadata_epoch.clone(),
-            drain_client: Arc::clone(&st.drain_client),
-        });
-        for mut rx in [
-            st.permission_requests.subscribe(),
-            st.question_requests.subscribe(),
-        ] {
-            let host = Arc::downgrade(self);
-            state.handlers.spawn(async move {
-                use tokio::sync::broadcast::error::RecvError;
-                loop {
-                    let (point, snapshot) = match rx.recv().await {
-                        Ok(PendingEvent::PermissionRequested(v)) => (
-                            "interaction.requested",
-                            InteractionSnapshot::Permission(Box::new(v)),
-                        ),
-                        Ok(PendingEvent::QuestionRequested(v)) => {
-                            ("interaction.requested", InteractionSnapshot::Question(v))
-                        }
-                        Ok(PendingEvent::Resolved {
-                            snapshot: Some(v), ..
-                        }) => ("interaction.resolved", v),
-                        Ok(_) => continue,
-                        Err(RecvError::Lagged(dropped)) => {
-                            tracing::warn!(dropped, "interaction observation receiver lagged");
-                            continue;
-                        }
-                        Err(RecvError::Closed) => break,
-                    };
-                    let Some(host) = host.upgrade() else {
-                        break;
-                    };
-                    if let Some((session, payload)) = interaction_observation(snapshot)
-                        && let Ok(engine) = host.engine()
-                    {
-                        engine
-                            .observe_pending_interaction(session, point, &payload)
-                            .await;
-                    }
+    pub(super) async fn observe_interactions(
+        host: Weak<Self>,
+        mut rx: tokio::sync::broadcast::Receiver<PendingEvent>,
+    ) {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let (point, snapshot) = match rx.recv().await {
+                Ok(PendingEvent::PermissionRequested(v)) => (
+                    "interaction.requested",
+                    InteractionSnapshot::Permission(Box::new(v)),
+                ),
+                Ok(PendingEvent::QuestionRequested(v)) => {
+                    ("interaction.requested", InteractionSnapshot::Question(v))
                 }
-            });
+                Ok(PendingEvent::Resolved {
+                    snapshot: Some(v), ..
+                }) => ("interaction.resolved", v),
+                Ok(_) => continue,
+                Err(RecvError::Lagged(dropped)) => {
+                    tracing::warn!(dropped, "interaction observation receiver lagged");
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            };
+            let Some(host) = host.upgrade() else {
+                break;
+            };
+            if let Some((session, payload)) = interaction_observation(snapshot)
+                && let Ok(engine) = host.engine()
+            {
+                engine
+                    .observe_pending_interaction(session, point, &payload)
+                    .await;
+            }
         }
     }
 
@@ -1268,7 +1254,7 @@ impl HostRuntime for AppHostRuntime {
                         .map_err(|e| bad(e.message))?;
                     if taken && matches!(reply, PermissionReply::Always) && queues.control.is_some() {
                         queues.metadata_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        crate::server::publish_catalog_updated(&queues.catalog_updates, None);
+                        super::control::publish_catalog_updated(&queues.catalog_updates, None);
                     }
                     Ok(taken)
                 }

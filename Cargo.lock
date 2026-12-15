@@ -1597,12 +1597,17 @@ dependencies = [
 name = "hya-api"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "axum",
  "base64 0.22.1",
  "chrono",
  "eventsource-stream",
  "futures",
+ "heck",
  "prost",
+ "prost-build",
+ "prost-types",
+ "protoc-bin-vendored",
  "reqwest",
  "serde",
  "serde_core",
@@ -1610,6 +1615,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tonic-build",
 ]
 
 [[package]]
@@ -1634,6 +1640,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-cli-driver-example",
+ "hya-daemon",
  "hya-engine",
  "hya-native-v3-wire",
  "hya-relay-net",
@@ -1702,6 +1709,23 @@ name = "hya-cli-driver-example"
 version = "0.0.0"
 dependencies = [
  "hya-bundle-sdk",
+]
+
+[[package]]
+name = "hya-daemon"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "futures",
+ "hya-native-v3-wire",
+ "hya-store",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1783,12 +1807,15 @@ dependencies = [
 name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "futures",
+ "heck",
  "indexmap 2.14.2",
  "libc",
  "memchr",
  "prost",
+ "prost-build",
  "prost-types",
  "rand_core 0.9.5",
  "serde",
@@ -1806,6 +1833,7 @@ name = "hya-relay-net"
 version = "0.0.0"
 dependencies = [
  "allocator-api2",
+ "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -1822,6 +1850,8 @@ dependencies = [
  "log",
  "mio",
  "prost",
+ "prost-types",
+ "protoc-bin-vendored",
  "rand_core 0.9.5",
  "rcgen",
  "rustls",
@@ -1838,6 +1868,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tonic",
+ "tonic-build",
  "tower",
  "webpki-roots",
  "zeroize",
@@ -5689,7 +5720,6 @@ dependencies = [
  "allocator-api2",
  "anyhow",
  "crc32fast",
- "either",
  "flate2",
  "futures",
  "futures-channel",
@@ -5698,14 +5728,12 @@ dependencies = [
  "heck",
  "hya-native-v3-wire",
  "indexmap 2.14.2",
- "itertools",
  "log",
  "memchr",
  "mio",
  "once_cell",
  "proc-macro2",
  "prost",
- "prost-build",
  "prost-types",
  "protoc-bin-vendored",
  "quote",
@@ -5722,7 +5750,6 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
- "tonic-build",
 ]
 
 [[package]]

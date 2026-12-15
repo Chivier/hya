@@ -32,6 +32,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+[build-dependencies]
+anyhow.workspace = true
+heck = "0.5"
+prost-build.workspace = true
+prost-types.workspace = true
+prost.workspace = true
+
 [dev-dependencies]
 futures.workspace = true
 libc.workspace = true

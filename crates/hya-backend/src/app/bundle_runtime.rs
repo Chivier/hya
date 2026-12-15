@@ -1,5 +1,8 @@
 //! Prepare immutable bundle process/MCP/native resources before generation publication.
 
+mod commands;
+pub use commands::commands_from_bundles;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -621,7 +624,7 @@ pub(crate) async fn prepare_source(
 ) -> Result<CachedBundleSource, CoreError> {
     let id = &bundle.identity().id;
     let fp = fingerprint(bundle, config, parts.official)?;
-    let commands = crate::server::commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
+    let commands = commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
     let implicit =
         if !is_native_runtime(bundle) && parts.process.is_none() && bundle.agents().is_empty() {
             let eps: BTreeSet<_> = bundle

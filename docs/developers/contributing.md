@@ -39,6 +39,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-relay-net` | Host (`entry`) | End-to-end `Noise_NKpsk0` relay tunnel, proxy, and bridge transport (`crates/hya-relay-net/src/relay_net`). |
 | `crates/hya-store` | Host (`entry`) | SQLite WAL v2 `store`, `.hyabundle` preparation (`bundle`), and Sigstore verification (`bundle_trust`). |
 | `crates/hya-tools` | Host (`entry`) | LLM `provider` codecs/router, `tool` permissions & `ProjectScope`, `plugin` (MCP & JSON-RPC), and `code_mode` (QuickJS-NG). |
+| `crates/hya-daemon` | Host (`entry`) | Daemon discovery records, cross-version handoff, release layout and lease-aware cleanup. |
 | `crates/hya-engine` | Host (`entry`) | Three-primitive `core_kernel`, turn orchestration `engine`, and Native ABI v3 `tool_loader`. |
 | `crates/hya-backend` | Host (`entry`) | Unified `hya` binary, CLI, daemon, `acp`, `app`, `bundle_tooling`, `migrate`, and `/v2` `server` (re-exporting the split host crates). |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
@@ -47,7 +48,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `packages/hya-tui` | Client | Interactive Bun + `@opentui/solid` terminal frontend (`hya.v2` HTTP/SSE & gRPC clients, core panes, overlays). |
 | `packages/hya-tui-sdk` | Client | `@hya/tui-sdk` v2 package and sandboxed QuickJS WASM / JSC extension host process. |
 | `packages/hya-tui-web` | Client | Generic real-PTY + `xterm.js` browser WebUI host (`:3250`) and `packages/hya-tui-web/e2e` PTY seam specs. |
-| `proto/hya/v2` | Schema | Canonical 15-service `hya.v2` Protobuf contract (paired with `proto/hya/native/v3` and `proto/hya/relay/v1`). |
+| `proto/hya/v2` | Schema | Canonical `hya.v2` Protobuf contract (paired with `proto/hya/native/v3` and `proto/hya/relay/v1`). |
 
 ### Where should my change go?
 
@@ -55,11 +56,15 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | --- | --- |
 | Wire `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-native-v3-wire/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
 | `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-backend/src/server` |
+| Handoff frames, discovery, or release leases | `crates/hya-daemon/src`. Run `cargo test -p hya-daemon` for the protocol and layout tests. |
+| Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
+| Pending permissions or user questions | `crates/hya-backend/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine` and `crates/hya-backend/src/app` |
 | Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tools/src/tool` and `crates/hya-engine/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
-| Provider router, OpenAI-compatible transport, or Code Mode | `crates/hya-tools/src/provider` and `crates/hya-tools/src/code_mode` |
+| Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-tools/src/provider/route.rs` |
+| Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-tools/src/provider` and `crates/hya-tools/src/code_mode` |
 | `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-store/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-store/src/bundle_trust` |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
 
@@ -158,6 +163,16 @@ cargo tree --workspace -i <crate> --depth 1 -e normal,dev --prefix none
 ```
 
 ### 2. Boundary, contract & test tiers
+
+Cargo generates Rust messages and gRPC stubs in `OUT_DIR`. The API and relay
+build scripts read their schemas under `proto/hya` with the vendored `protoc`.
+The native wire crate reads the descriptor shipped with the standalone bundle
+SDK. Run `gen-native` after editing the native schema to update that descriptor,
+the compatibility lock, and dispatch IDs. The server build also derives its unary
+routes from v2 annotations. Run `gen-api` to refresh TUI operations and reference
+docs, and inspect the generated route table under `target/xtask`.
+`gen-relay` validates the relay schema and writes its descriptor under
+`target/xtask`.
 
 | What you touched | Command to run |
 | --- | --- |

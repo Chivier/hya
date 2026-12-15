@@ -575,6 +575,8 @@ async fn unchanged_scope_watches_preserve_input_generation() {
     use crate::engine::{CatalogScope, RuntimeCatalogRefresh};
 
     let f = Fixture::build_without_direct_load().await;
+    // HYA_HOME selects the user skill roots watched below.
+    let _env = crate::app::test_env::StableEnvGuard::new();
     let dir = f._dir.path();
     let runtime = f.engine.runtime_registry();
     let refresh = ProjectScopeRefresh::new(Arc::new(
@@ -1431,7 +1433,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
     .await;
     assert!(matches!(answer.await.unwrap(), Ok(a) if a == [QuestionAnswer::Cancelled]));
     let (second, answer) = pending_question(child);
-    while !matches!(question_events.recv().await.unwrap(), crate::server::pending::PendingEvent::QuestionRequested(v) if v.id == second)
+    while !matches!(question_events.recv().await.unwrap(), crate::app::pending::PendingEvent::QuestionRequested(v) if v.id == second)
     {
     }
     f.rpc(
@@ -1513,7 +1515,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
             reply,
         })
         .unwrap();
-        while !matches!(permission_events.recv().await.unwrap(), crate::server::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
+        while !matches!(permission_events.recv().await.unwrap(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
         {
         }
         f.rpc(

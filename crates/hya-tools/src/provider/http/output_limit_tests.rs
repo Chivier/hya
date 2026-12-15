@@ -82,3 +82,63 @@ fn output_limits_shape_max_tokens_and_catalog_rows() {
         .unwrap();
     assert_eq!(row.capabilities.max_output, 131_072);
 }
+
+#[test]
+fn bulk_route_matches_column_overrides_and_preserves_exact_ids() {
+    use crate::provider::{ModelCatalogSource, ModelMetadata, RouteModel};
+
+    let id = LIMITED.to_owned();
+    let alias = format!("12th/{id}");
+    let ids = [id.clone(), alias.clone()];
+    let meta = ModelMetadata {
+        tools: Some(false),
+        prompt_cache: Some(false),
+        ..Default::default()
+    };
+    let limit = ModelLimitOverride {
+        context: 0,
+        output: 77,
+    };
+    let effort = ReasoningEffort::High;
+    let legacy = HttpProvider::new_openai_chat("12th", "https://example.com", None, ids)
+        .unwrap()
+        .with_model_metadata([(id.clone(), meta.clone())])
+        .with_model_sources([(id.clone(), ModelCatalogSource::Discovered)])
+        .with_model_reasoning_variants([(id.clone(), vec!["high".into()])])
+        .with_model_reasoning_defaults([(id.clone(), Some(effort))])
+        .with_model_limits([(id.clone(), limit.clone())])
+        .with_model_image_input([(id.clone(), false)])
+        .with_model_display_names([(id.clone(), "Flash".into())])
+        .with_model_reasoning_declared([(id.clone(), true)]);
+    let bulk = route(OpenAiChatProtocol, 1).with_models([
+        (alias.clone(), RouteModel::default()),
+        (
+            id.clone(),
+            RouteModel {
+                metadata: meta,
+                limit: Some(limit),
+                source: Some(ModelCatalogSource::Discovered),
+                reasoning_variants: Some(vec!["high".into()]),
+                reasoning_default: Some(effort),
+                image_input: Some(false),
+                display_name: Some("Flash".into()),
+                reasoning_declared: Some(true),
+            },
+        ),
+    ]);
+    assert_eq!(bulk.catalog(), legacy.catalog());
+    let model = ModelRef::new(format!("{id}#high"));
+    assert_eq!(bulk.capabilities(&model), legacy.capabilities(&model));
+    assert_eq!(bulk.reasoning_default(&model), Some(effort));
+    assert_eq!(
+        bulk.supports_reasoning_effort(&model, ReasoningEffort::Low),
+        Some(false)
+    );
+    assert_eq!(
+        bulk.capabilities(&ModelRef::new(alias)).unwrap().max_output,
+        0
+    );
+    let reset = bulk.with_model_reasoning_defaults([(UNLIMITED.into(), Some(effort))]);
+    assert_eq!(reset.reasoning_default(&model), None);
+    assert!(reset.capabilities(&ModelRef::new(UNLIMITED)).is_none());
+}

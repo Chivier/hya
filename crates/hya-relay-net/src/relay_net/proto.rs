@@ -2,7 +2,7 @@
 
 mod generated {
     #![allow(missing_docs, clippy::all)]
-    include!("gen/hya.relay.v1.rs");
+    tonic::include_proto!("hya.relay.v1");
 }
 pub use generated::*;
 

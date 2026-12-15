@@ -5,6 +5,9 @@ mod abi_v3;
 #[cfg(test)]
 mod boundary;
 #[cfg(feature = "codegen")]
+#[path = "../../../proto/hya/codegen.rs"]
+pub mod codegen;
+#[cfg(feature = "codegen")]
 mod gen_api;
 #[cfg(feature = "codegen")]
 mod gen_native;
@@ -14,8 +17,6 @@ mod matrix_check;
 mod package_abi_v3_sdk;
 mod package_bundle;
 mod profiles;
-#[cfg(feature = "codegen")]
-mod protojson_gen;
 mod prune_target;
 mod release_staging;
 #[cfg(test)]
@@ -217,30 +218,6 @@ pub(crate) fn tar_tree(
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "codegen")]
-pub(crate) fn protoc_fds(
-    proto_dir: &Path,
-    protos: &[PathBuf],
-    out: &Path,
-    fatal: bool,
-) -> Result<Vec<u8>> {
-    let protoc = protoc_bin_vendored::protoc_bin_path().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let inc = protoc_bin_vendored::include_path().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut cmd = Command::new(protoc);
-    if fatal {
-        cmd.arg("--fatal_warnings");
-    }
-    cmd.args(["--include_imports", "--include_source_info", "-I"])
-        .arg(proto_dir);
-    cmd.arg("-I")
-        .arg(inc)
-        .arg("--descriptor_set_out")
-        .arg(out)
-        .args(protos);
-    run_cmd(&mut cmd, "protoc")?;
-    Ok(fs::read(out)?)
 }
 
 fn main() {

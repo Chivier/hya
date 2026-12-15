@@ -22,3 +22,35 @@ pub fn decode_offset(cursor: &str) -> Result<u64, InvalidCursor> {
 #[derive(Debug, thiserror::Error)]
 #[error("invalid pagination cursor: {0}")]
 pub struct InvalidCursor(String);
+
+/// Select an ordered page with the v2 defaults and maximum page size.
+pub fn paginate<T>(
+    rows: Vec<T>,
+    page: &Option<crate::v2::PageRequest>,
+) -> Result<(Vec<T>, crate::v2::PageInfo), InvalidCursor> {
+    let off = decode_offset(page.as_ref().map_or("", |p| p.cursor.as_str()))?;
+    let lim = page.as_ref().map_or(50, |p| {
+        if p.limit == 0 {
+            50
+        } else {
+            p.limit.min(500) as usize
+        }
+    });
+    let total = rows.len();
+    let off = usize::try_from(off).unwrap_or(usize::MAX).min(total);
+    let out: Vec<_> = rows.into_iter().skip(off).take(lim).collect();
+    let next = off + out.len();
+    let has_more = next < total;
+    let next_cursor = if has_more {
+        encode_offset(next as u64)
+    } else {
+        String::new()
+    };
+    Ok((
+        out,
+        crate::v2::PageInfo {
+            next_cursor,
+            has_more,
+        },
+    ))
+}

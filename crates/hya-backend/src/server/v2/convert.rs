@@ -13,9 +13,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::Response;
 use futures::Stream;
-use hya_api::protobuf::{
-    ListValue, Struct as PbStruct, Timestamp, Value as PbValue, value::Kind as PbKind,
-};
+pub(crate) use hya_api::binding::{from_struct, to_pb_value, to_struct};
+use hya_api::protobuf::Timestamp;
 use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
 use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
 use hya_native_v3_wire::domain::{
@@ -29,9 +28,9 @@ use tokio::sync::broadcast::{
 };
 
 use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
+use crate::app::pending::{InteractionClient, PendingEvent};
 use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
-use crate::server::pending::PendingEvent;
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
 use crate::server::{ServerState, rlock, wlock};
 
@@ -241,31 +240,6 @@ pub(crate) fn timestamp(ms: i64) -> Option<Timestamp> {
         seconds: ms.div_euclid(1000),
         nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
     })
-}
-pub(crate) fn to_struct(v: J) -> PbStruct {
-    let map = match v {
-        J::Object(m) => m,
-        _ => Default::default(),
-    };
-    PbStruct {
-        fields: map.into_iter().map(|(k, v)| (k, to_pb_value(v))).collect(),
-    }
-}
-pub(crate) fn to_pb_value(v: J) -> PbValue {
-    let kind = match v {
-        J::Null => PbKind::NullValue(0),
-        J::Bool(b) => PbKind::BoolValue(b),
-        J::Number(n) => PbKind::NumberValue(n.as_f64().unwrap_or(0.0)),
-        J::String(s) => PbKind::StringValue(s),
-        J::Array(a) => PbKind::ListValue(ListValue {
-            values: a.into_iter().map(to_pb_value).collect(),
-        }),
-        J::Object(m) => PbKind::StructValue(to_struct(J::Object(m))),
-    };
-    PbValue { kind: Some(kind) }
-}
-pub(crate) fn from_struct(v: &PbStruct) -> J {
-    serde_json::to_value(v).unwrap_or_else(|_| J::Object(Default::default()))
 }
 pub(crate) fn token_usage(t: &TokenUsage) -> pb::TokenUsage {
     pb::TokenUsage {
@@ -1254,7 +1228,7 @@ struct SubState {
     scope: StreamScope,
     since_seq: u64,
     _watching: Option<WatchGuard>,
-    _interaction_client: Option<super::super::pending::InteractionClient>,
+    _interaction_client: Option<InteractionClient>,
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     bus: Receiver<Arc<BusEvent>>,
     descendant_usage: Option<(SessionId, Receiver<Envelope>)>,

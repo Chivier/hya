@@ -18,6 +18,7 @@ mod config_cli;
 mod core;
 mod db_ownership;
 mod db_writers;
+mod deadline_stream;
 mod engine;
 #[cfg(unix)]
 mod fault_injection;
