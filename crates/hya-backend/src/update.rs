@@ -2505,6 +2505,78 @@ fn activate_immutable_release(prefix: &Path, release_id: &str) -> Result<()> {
     activate_release_at(prefix, &new_target, &release_dir)
 }
 
+/// Only restore a snapshot after a successful write or removal. In particular a
+/// failed backup must leave the original in place, even on a read-only volume.
+struct SnapshotBackup<'a> {
+    path: &'a Path,
+    backup: PathBuf,
+    had_prior: bool,
+    modified: bool,
+}
+
+impl SnapshotBackup<'_> {
+    fn save(&mut self, action: &str) -> Result<()> {
+        if ensure_regular_snapshot_path(self.path, action)?.is_some() {
+            let _ = fs::remove_file(&self.backup);
+            if fs::hard_link(self.path, &self.backup).is_err() {
+                fs::copy(self.path, &self.backup).with_context(|| {
+                    format!(
+                        "backup prior rollback snapshot {} -> {}",
+                        self.path.display(),
+                        self.backup.display()
+                    )
+                })?;
+            }
+            self.had_prior = true;
+        }
+        Ok(())
+    }
+
+    fn remove_stale(&mut self) -> Result<()> {
+        if self.had_prior {
+            fs::remove_file(self.path).with_context(|| {
+                format!(
+                    "remove stale registry rollback snapshot {}",
+                    self.path.display()
+                )
+            })?;
+            self.modified = true;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        write_private_bytes_atomic(self.path, bytes)?;
+        self.modified = true;
+        Ok(())
+    }
+}
+
+fn activate_with_snapshot(
+    path: &Path,
+    activate: impl FnOnce(&mut SnapshotBackup<'_>) -> Result<()>,
+) -> Result<()> {
+    let backup = path.with_added_extension(format!("bak.{}", std::process::id()));
+    let mut snapshot = SnapshotBackup {
+        path,
+        backup,
+        had_prior: false,
+        modified: false,
+    };
+    let result = activate(&mut snapshot);
+    if result.is_err() && snapshot.modified {
+        if snapshot.had_prior {
+            if fs::rename(&snapshot.backup, path).is_err() {
+                let _ = fs::copy(&snapshot.backup, path);
+            }
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let _ = fs::remove_file(&snapshot.backup);
+    result
+}
+
 /// Rolls back `<prefix>/lib/hya/current` to `<prefix>/lib/hya/previous` using reverse Tier 2
 /// online handoff and optional registry snapshot restoration.
 async fn run_rollback(
@@ -2803,50 +2875,16 @@ async fn run_rollback(
         false,
         None,
     );
-    let saved_rb_bak = prep
-        .prefix
-        .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
-    let mut saved_rb_had_prior = false;
-    let mut saved_rb_replaced = false;
-    let activate_res = (|| -> Result<()> {
+    let activate_res = activate_with_snapshot(&saved_rb_path, |snapshot| {
         if let Some(ref inv) = inverse_registry_rb {
             let bytes = serde_json::to_vec_pretty(inv)
                 .context("serialize inverse registry rollback snapshot")?;
-            if ensure_regular_snapshot_path(
-                &saved_rb_path,
-                "persist inverse registry rollback snapshot",
-            )?
-            .is_some()
-            {
-                let _ = fs::remove_file(&saved_rb_bak);
-                if fs::hard_link(&saved_rb_path, &saved_rb_bak).is_err() {
-                    fs::copy(&saved_rb_path, &saved_rb_bak).with_context(|| {
-                        format!(
-                            "backup prior rollback snapshot {} -> {}",
-                            saved_rb_path.display(),
-                            saved_rb_bak.display()
-                        )
-                    })?;
-                }
-                saved_rb_had_prior = true;
-            }
-            write_private_bytes_atomic(&saved_rb_path, &bytes)?;
-            saved_rb_replaced = true;
+            snapshot.save("persist inverse registry rollback snapshot")?;
+            snapshot.write(&bytes)?;
         }
-        activate_release_at(&prep.prefix, &prev_target, &prev_dir)?;
-        Ok(())
-    })();
+        activate_release_at(&prep.prefix, &prev_target, &prev_dir)
+    });
     if let Err(err) = activate_res {
-        if saved_rb_replaced {
-            if saved_rb_had_prior {
-                if fs::rename(&saved_rb_bak, &saved_rb_path).is_err() {
-                    let _ = fs::copy(&saved_rb_bak, &saved_rb_path);
-                }
-            } else {
-                let _ = fs::remove_file(&saved_rb_path);
-            }
-        }
-        let _ = fs::remove_file(&saved_rb_bak);
         let mut comp_errs = Vec::new();
         if let Err(e) = compensate_registry(inverse_registry_rb, saved_rb_path.clone()).await {
             comp_errs.push(format!("compensate bundle registry: {e:#}"));
@@ -2870,7 +2908,6 @@ async fn run_rollback(
         }
         return Err(err.context(comp_errs.join("; ")));
     }
-    let _ = fs::remove_file(&saved_rb_bak);
     if inverse_registry_rb.is_none() {
         let _ = fs::remove_file(&saved_rb_path);
     }
@@ -2961,6 +2998,30 @@ async fn rebase_prior_rollback_after_compensation(
     })
 }
 
+fn preflight_command(new_exe: &Path) -> Result<Command> {
+    let mut cmd = Command::new(new_exe);
+    if let Some(c) = crate::app::config::selected_config_path() {
+        cmd.arg("--config").arg(std::path::absolute(&c)?);
+    }
+    cmd.arg("update-preflight");
+    Ok(cmd)
+}
+
+fn append_install_options(cmd: &mut Command, args: &ReleaseInstallArgs) {
+    if let Some(r) = &args.registry {
+        cmd.args(["--registry", r]);
+    }
+    for (on, f) in [
+        (args.from_source, "--from-source"),
+        (args.auto_toolchain, "--auto-toolchain"),
+        (args.yes, "--yes"),
+    ] {
+        if on {
+            cmd.arg(f);
+        }
+    }
+}
+
 async fn run_upgrade(
     args: &ReleaseInstallArgs,
     db: Option<&str>,
@@ -3045,12 +3106,9 @@ async fn run_upgrade(
     let rb_path = pf_tmp.path().join("rollback.json");
     let bundle_stage_dir = pf_tmp.path().join("staged-bundles");
 
-    let mut plan_cmd = Command::new(&new_exe);
-    if let Some(c) = crate::app::config::selected_config_path() {
-        plan_cmd.arg("--config").arg(std::path::absolute(&c)?);
-    }
+    let mut plan_cmd = preflight_command(&new_exe)?;
     plan_cmd
-        .args(["update-preflight", "--plan"])
+        .arg("--plan")
         .arg(&plan_path)
         .args(["--bundles", bundles_mode.as_str()])
         .arg("--staging-dir")
@@ -3059,18 +3117,7 @@ async fn run_upgrade(
     if manifest_in_release.is_file() {
         plan_cmd.arg("--manifest").arg(&manifest_in_release);
     }
-    if let Some(r) = &args.registry {
-        plan_cmd.args(["--registry", r]);
-    }
-    for (on, f) in [
-        (args.from_source, "--from-source"),
-        (args.auto_toolchain, "--auto-toolchain"),
-        (args.yes, "--yes"),
-    ] {
-        if on {
-            plan_cmd.arg(f);
-        }
-    }
+    append_install_options(&mut plan_cmd, args);
 
     let plan_out = plan_cmd
         .output()
@@ -3146,17 +3193,12 @@ async fn run_upgrade(
         false,
         None,
     );
-    let mut commit_cmd = Command::new(&new_exe);
-    if let Some(c) = crate::app::config::selected_config_path() {
-        commit_cmd.arg("--config").arg(std::path::absolute(&c)?);
-    }
-    commit_cmd
-        .args(["update-preflight", "--commit"])
+    let commit_out = preflight_command(&new_exe)?
+        .arg("--commit")
         .arg(&plan_path)
         .arg("--rollback-out")
         .arg(&rb_path)
-        .arg("--defer-archive-gc");
-    let commit_out = commit_cmd
+        .arg("--defer-archive-gc")
         .output()
         .await
         .context("run staged hya update-preflight --commit")?;
@@ -3170,6 +3212,49 @@ async fn run_upgrade(
         );
     }
     let has_registry_rollback = rb_path.is_file();
+
+    // Both failures after commit use the same recovery order. Rebase after
+    // restoring the registry, then reverse the handoff and thaw the daemons.
+    let compensate = async || -> Result<Vec<String>> {
+        let mut rb_errs = Vec::new();
+        if has_registry_rollback {
+            match preflight_command(&new_exe)?
+                .arg("--rollback")
+                .arg(&rb_path)
+                .status()
+                .await
+            {
+                Ok(st) if st.success() => {
+                    if let Err(e) =
+                        rebase_prior_rollback_after_compensation(&saved_rb, &plan_path, &rb_path)
+                            .await
+                    {
+                        rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
+                    }
+                }
+                Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
+                Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
+            }
+        }
+        if !running.is_empty() {
+            if let Some(ref prev_bin) = old_exe {
+                if let Err(e) = reverse_hot_rollback_servers(
+                    prev_bin,
+                    &running,
+                    args.allow_restart_in_session,
+                    args.json_progress,
+                )
+                .await
+                {
+                    rb_errs.push(format!("{e:#}"));
+                }
+            } else {
+                rb_errs.push("previous binary unavailable for reverse rollback".to_owned());
+            }
+            thaw_running_daemons(&running).await;
+        }
+        Ok(rb_errs)
+    };
 
     // Phase 4: Staged Canary Handoff — upgrade all running daemons BEFORE flipping `current`!
     if !running.is_empty() {
@@ -3196,45 +3281,7 @@ async fn run_upgrade(
                 false,
                 None,
             );
-            let mut rb_errs = Vec::new();
-            if has_registry_rollback {
-                let mut rb_cmd = Command::new(&new_exe);
-                if let Some(c) = crate::app::config::selected_config_path() {
-                    rb_cmd.arg("--config").arg(std::path::absolute(&c)?);
-                }
-                rb_cmd
-                    .args(["update-preflight", "--rollback"])
-                    .arg(&rb_path);
-                match rb_cmd.status().await {
-                    Ok(st) if st.success() => {
-                        let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
-                        if let Err(e) = rebase_prior_rollback_after_compensation(
-                            &saved_rb, &plan_path, &rb_path,
-                        )
-                        .await
-                        {
-                            rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
-                        }
-                    }
-                    Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
-                    Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
-                }
-            }
-            if let Some(ref prev_bin) = old_exe {
-                if let Err(e) = reverse_hot_rollback_servers(
-                    prev_bin,
-                    &running,
-                    args.allow_restart_in_session,
-                    args.json_progress,
-                )
-                .await
-                {
-                    rb_errs.push(format!("{e:#}"));
-                }
-            } else {
-                rb_errs.push("previous binary unavailable for reverse rollback".to_owned());
-            }
-            thaw_running_daemons(&running).await;
+            let rb_errs = compensate().await?;
             if rb_errs.is_empty() {
                 return Err(err.context("restored previous hya release and bundle registry"));
             }
@@ -3251,31 +3298,9 @@ async fn run_upgrade(
         false,
         None,
     );
-    let saved_rb_bak = prep
-        .prefix
-        .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
-    let mut saved_rb_had_prior_file = false;
-    let mut saved_rb_modified = false;
-    let activate_res = (|| -> Result<()> {
+    let activate_res = activate_with_snapshot(&saved_rb, |snapshot| {
         let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
-        if ensure_regular_snapshot_path(
-            &saved_rb,
-            "cannot replace or remove registry rollback snapshot",
-        )?
-        .is_some()
-        {
-            let _ = fs::remove_file(&saved_rb_bak);
-            if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
-                fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
-                    format!(
-                        "backup prior rollback snapshot {} -> {}",
-                        saved_rb.display(),
-                        saved_rb_bak.display()
-                    )
-                })?;
-            }
-            saved_rb_had_prior_file = true;
-        }
+        snapshot.save("cannot replace or remove registry rollback snapshot")?;
         if has_registry_rollback {
             let old_cur_target = fs::read_link(install_layout::current_link(&prep.prefix)).ok();
             let raw = fs::read(&rb_path)
@@ -3286,31 +3311,13 @@ async fn run_upgrade(
             rb.previous_release_target = old_cur_target.map(|p| p.to_string_lossy().into_owned());
             let bytes = serde_json::to_vec_pretty(&rb)
                 .context("serialize bound registry rollback snapshot")?;
-            write_private_bytes_atomic(&saved_rb, &bytes)?;
-            saved_rb_modified = true;
-        } else if saved_rb_had_prior_file {
-            fs::remove_file(&saved_rb).with_context(|| {
-                format!(
-                    "remove stale registry rollback snapshot {}",
-                    saved_rb.display()
-                )
-            })?;
-            saved_rb_modified = true;
+            snapshot.write(&bytes)?;
+        } else {
+            snapshot.remove_stale()?;
         }
-        activate_immutable_release(&prep.prefix, &staged.release_id)?;
-        Ok(())
-    })();
+        activate_immutable_release(&prep.prefix, &staged.release_id)
+    });
     if let Err(err) = activate_res {
-        if saved_rb_modified {
-            if saved_rb_had_prior_file {
-                if fs::rename(&saved_rb_bak, &saved_rb).is_err() {
-                    let _ = fs::copy(&saved_rb_bak, &saved_rb);
-                }
-            } else {
-                let _ = fs::remove_file(&saved_rb);
-            }
-        }
-        let _ = fs::remove_file(&saved_rb_bak);
         if has_registry_rollback || !running.is_empty() {
             progress.emit(
                 "rollback",
@@ -3319,54 +3326,13 @@ async fn run_upgrade(
                 false,
                 None,
             );
-            let mut rb_errs = Vec::new();
-            if has_registry_rollback {
-                let mut rb_cmd = Command::new(&new_exe);
-                if let Some(c) = crate::app::config::selected_config_path() {
-                    rb_cmd.arg("--config").arg(std::path::absolute(&c)?);
-                }
-                rb_cmd
-                    .args(["update-preflight", "--rollback"])
-                    .arg(&rb_path);
-                match rb_cmd.status().await {
-                    Ok(st) if st.success() => {
-                        let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
-                        if let Err(e) = rebase_prior_rollback_after_compensation(
-                            &saved_rb, &plan_path, &rb_path,
-                        )
-                        .await
-                        {
-                            rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
-                        }
-                    }
-                    Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
-                    Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
-                }
-            }
-            if !running.is_empty() {
-                if let Some(ref prev_bin) = old_exe {
-                    if let Err(e) = reverse_hot_rollback_servers(
-                        prev_bin,
-                        &running,
-                        args.allow_restart_in_session,
-                        args.json_progress,
-                    )
-                    .await
-                    {
-                        rb_errs.push(format!("{e:#}"));
-                    }
-                } else {
-                    rb_errs.push("previous binary unavailable for reverse rollback".to_owned());
-                }
-                thaw_running_daemons(&running).await;
-            }
+            let rb_errs = compensate().await?;
             if !rb_errs.is_empty() {
                 return Err(err.context(rb_errs.join("; ")));
             }
         }
         return Err(err);
     }
-    let _ = fs::remove_file(&saved_rb_bak);
     staged.committed = true;
 
     // Phase 6/7: Lease-gated GC (releases + unreferenced runtimes + deferred archives if no leases).
@@ -3410,23 +3376,9 @@ async fn finish_with_legacy_preflight(
     let tmp = tempfile::tempdir()?;
     let spath = tmp.path().join("update.sock");
     let lis = UnixListener::bind(&spath)?;
-    let mut cmd = Command::new(new_exe);
-    if let Some(c) = crate::app::config::selected_config_path() {
-        cmd.arg("--config").arg(std::path::absolute(&c)?);
-    }
-    cmd.arg("update-preflight").arg(&spath);
-    if let Some(r) = &args.registry {
-        cmd.args(["--registry", r]);
-    }
-    for (on, f) in [
-        (args.from_source, "--from-source"),
-        (args.auto_toolchain, "--auto-toolchain"),
-        (args.yes, "--yes"),
-    ] {
-        if on {
-            cmd.arg(f);
-        }
-    }
+    let mut cmd = preflight_command(new_exe)?;
+    cmd.arg(&spath);
+    append_install_options(&mut cmd, args);
     let mut child = cmd.spawn().context("start legacy staged hya preflight")?;
     let (mut sock, _) = tokio::select! {
         r = lis.accept() => r?,
