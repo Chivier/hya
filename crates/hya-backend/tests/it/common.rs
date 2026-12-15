@@ -37,6 +37,20 @@ async fn test_process_disables_remote_catalogs_by_default() {
     );
 }
 
+// Assert at the call site, including when the tool or context is a temporary.
+macro_rules! tool_ok {
+    ($tool:expr, $ctx:expr, $input:expr $(,)?) => {
+        $tool.execute($ctx, $input).await.unwrap()
+    };
+}
+
+macro_rules! tool_err {
+    ($tool:expr, $ctx:expr, $input:expr $(,)?) => {
+        $tool.execute($ctx, $input).await.unwrap_err()
+    };
+}
+pub(crate) use {tool_err, tool_ok};
+
 /// A `default`-mode permission policy with `permissions.toml`-style rules.
 pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::tool::PermissionPolicy {
     let list = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();

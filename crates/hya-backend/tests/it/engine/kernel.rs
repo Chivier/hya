@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::common::{tool_err, tool_ok};
 use crate::fixtures::TestTurn as _;
 use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
@@ -2192,10 +2193,10 @@ with socket.socket(socket.AF_UNIX) as s:
         // Put the daemon in an older kernel clock tick than the shell.
         tokio::time::sleep(Duration::from_millis(30)).await;
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let result = builtin_tool("bash")
-            .execute(
-                &ctx,
-                json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": r#"
+        let result = tool_ok!(
+            builtin_tool("bash"),
+            &ctx,
+            json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": r#"
 python3 -c '
 import array, socket
 with socket.socket(socket.AF_UNIX) as s:
@@ -2203,10 +2204,8 @@ with socket.socket(socket.AF_UNIX) as s:
     s.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [1]))])
 '
 sleep 30
-"#}),
-            )
-            .await
-            .unwrap();
+"#})
+        );
         if stop == "cap" {
             assert!(result["status"].is_string(), "{result}");
         } else {
@@ -2292,10 +2291,11 @@ else:
             format!("touch write; {writer}; echo finished")
         };
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let result = builtin_tool("bash")
-            .execute(&ctx, json!({"command": command, "timeout": 8}))
-            .await
-            .unwrap();
+        let result = tool_ok!(
+            builtin_tool("bash"),
+            &ctx,
+            json!({"command": command, "timeout": 8})
+        );
         if background {
             assert_eq!(result["output"], "started\n[exit code: 0]");
             std::fs::write(dir.path().join("write"), []).unwrap();
@@ -2449,10 +2449,11 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
         std::os::unix::fs::symlink(target.path(), dir.path().join(link)).unwrap();
 
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let result = builtin_tool("bash")
-            .execute(&ctx, json!({"command": "head -c 40000 /dev/zero"}))
-            .await
-            .unwrap();
+        let result = tool_ok!(
+            builtin_tool("bash"),
+            &ctx,
+            json!({"command": "head -c 40000 /dev/zero"})
+        );
         assert_eq!(result["metadata"]["truncated"], true, "{link}");
         let names = |p: &Path| {
             let mut names: Vec<_> = std::fs::read_dir(p)
@@ -2489,13 +2490,11 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
         let session = SessionId::new();
         let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
         ctx.session = Some(session);
-        let out = bash
-            .execute(
-                &ctx,
-                json!({"command": "echo secret-job-output", "background": true}),
-            )
-            .await
-            .unwrap();
+        let out = tool_ok!(
+            bash,
+            &ctx,
+            json!({"command": "echo secret-job-output", "background": true})
+        );
         let id = out["job_id"].as_str().unwrap().to_owned();
         let (_, finished, _) = jobs::hub()
             .wait(
@@ -2694,39 +2693,32 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(Path::new("."), &CancellationToken::new());
     for (command, code) in [("true", 0), ("kill -TERM $$", 143)] {
-        let result = bash
-            .execute(&ctx, json!({"command": command}))
-            .await
-            .unwrap();
+        let result = tool_ok!(bash, &ctx, json!({"command": command}));
         assert_eq!(result["exit_code"], code);
         assert_eq!(tool_result_text(&result), format!("[exit code: {code}]"));
     }
-    let unbuf = bash
-        .execute(
-            &ctx,
-            json!({"command": r#"printf '%s' "$PYTHONUNBUFFERED""#}),
-        )
-        .await
-        .unwrap();
+    let unbuf = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": r#"printf '%s' "$PYTHONUNBUFFERED""#})
+    );
     assert_eq!(unbuf["output"], "1\n[exit code: 0]");
 
     let bash_available = std::process::Command::new("bash")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
-    let syntax = bash
-        .execute(
-            &ctx,
-            json!({"command": r#"
+    let syntax = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": r#"
                 printf 'shell\n'
                 if [ -n "${BASH_VERSION-}" ]; then
                     eval '[[ word == w* ]] && printf "bash\n"'
                 fi
                 false | true
-            "#}),
-        )
-        .await
-        .unwrap();
+            "#})
+    );
     assert_eq!(syntax["exit_code"], 0);
     if bash_available {
         assert_eq!(syntax["output"], "shell\nbash\n[exit code: 0]");
@@ -3023,38 +3015,28 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     let bash = builtin_tool("bash");
     let job = builtin_tool("job");
 
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo $$ > pgid; sleep 30", "background": true}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo $$ > pgid; sleep 30", "background": true})
+    );
     let id = out["job_id"].as_str().unwrap().to_owned();
     let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
-    let stopped = job
-        .execute(&ctx, json!({"op": "stop", "ids": [id]}))
-        .await
-        .unwrap();
+    let stopped = tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
     assert!(
         tool_result_text(&stopped).contains(&format!("stopped {id}  stopped")),
         "{stopped}"
     );
     // SAFETY: probes the process group the test started.
     assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0, "group was killed");
-    let err = job
-        .execute(&ctx, json!({"op": "stop", "ids": ["nope"]}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(job, &ctx, json!({"op": "stop", "ids": ["nope"]}));
     assert!(err.to_string().contains("unknown job id"), "{err}");
 
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo hi; exit 2", "background": true}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo hi; exit 2", "background": true})
+    );
     let done = out["job_id"].as_str().unwrap().to_owned();
     tokio::time::timeout(Duration::from_secs(10), async {
         while wakes.lock().unwrap().is_empty() {
@@ -3091,10 +3073,11 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     let mut cctx = ctx.clone();
     cctx.session = Some(child);
     cctx.parent_session = Some(session);
-    let out = bash
-        .execute(&cctx, json!({"command": "sleep 30", "background": true}))
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &cctx,
+        json!({"command": "sleep 30", "background": true})
+    );
     assert!(tool_result_text(&out).contains("stopped when its turn ends"));
     assert_eq!(jobs::hub().running(child), 1);
     jobs::turn_released(child);
@@ -3141,24 +3124,22 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
             "`timeout` cannot be combined",
         ),
     ] {
-        let err = bash.execute(&ctx, input).await.unwrap_err();
+        let err = tool_err!(bash, &ctx, input);
         assert!(
             matches!(err, ToolError::Input(ref text) if text.contains(message)),
             "{err}"
         );
     }
 
-    let out = bash
-        .execute(
-            &ctx,
-            json!({
-                "command": "echo $$ > pgid; exec sleep 30",
-                "background": true,
-                "service": true
-            }),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({
+            "command": "echo $$ > pgid; exec sleep 30",
+            "background": true,
+            "service": true
+        })
+    );
     let id = out["job_id"].as_str().unwrap();
     let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
     wait_for_bash_test_file(&dir.path().join("pgid")).await;
@@ -3174,15 +3155,9 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     .expect("implicit wait skips a service without a notify pattern")
     .unwrap();
     assert_eq!(waiting["metadata"]["running"], json!([]));
-    let waiting = job
-        .execute(&ctx, json!({"op": "wait", "ids": [id], "timeout": 1}))
-        .await
-        .unwrap();
+    let waiting = tool_ok!(job, &ctx, json!({"op": "wait", "ids": [id], "timeout": 1}));
     assert_eq!(waiting["metadata"]["running"][0]["id"], id);
-    let stopped = job
-        .execute(&ctx, json!({"op": "stop", "ids": [id]}))
-        .await
-        .unwrap();
+    let stopped = tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
     assert_eq!(stopped["metadata"]["jobs"][0]["status"], "stopped");
     assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0);
 
@@ -3214,32 +3189,27 @@ async fn bash_background_job_tty_input_and_notify() {
     let job = builtin_tool("job");
 
     // A terminal job takes keystrokes and `input` returns what follows.
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "[ -t 0 ] && echo is-tty; read -r a; echo \"got:$a\"; read -r b; echo \"bye:$b\"", "background": true, "tty": true}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "[ -t 0 ] && echo is-tty; read -r a; echo \"got:$a\"; read -r b; echo \"bye:$b\"", "background": true, "tty": true})
+    );
     assert_eq!(out["metadata"]["tty"], true);
     assert!(tool_result_text(&out).contains("`job` op `input`"));
     let id = out["job_id"].as_str().unwrap().to_owned();
-    let typed = job
-        .execute(
-            &ctx,
-            json!({"op": "input", "ids": [id], "text": "one\n", "timeout": 10}),
-        )
-        .await
-        .unwrap();
+    let typed = tool_ok!(
+        job,
+        &ctx,
+        json!({"op": "input", "ids": [id], "text": "one\n", "timeout": 10})
+    );
     let t = tool_result_text(&typed);
     assert!(t.contains("got:one"), "{t}");
     assert!(!t.contains("bye:"), "{t}");
-    job.execute(
+    tool_ok!(
+        job,
         &ctx,
-        json!({"op": "input", "ids": [id], "text": "two\n", "timeout": 10}),
-    )
-    .await
-    .unwrap();
+        json!({"op": "input", "ids": [id], "text": "two\n", "timeout": 10})
+    );
     let (notices, finished, _) = jobs::hub()
         .wait(
             session,
@@ -3255,47 +3225,33 @@ async fn bash_background_job_tty_input_and_notify() {
     );
     let log = std::fs::read_to_string(dir.path().join(format!(".hya/jobs/{id}.log"))).unwrap();
     assert!(log.contains("is-tty") && log.contains("bye:two"), "{log}");
-    let err = job
-        .execute(&ctx, json!({"op": "input", "ids": [id], "text": "x"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(job, &ctx, json!({"op": "input", "ids": [id], "text": "x"}));
     assert!(err.to_string().contains("no longer running"), "{err}");
 
     // Input needs a terminal job; `tty`/`notify` need `background`.
-    let plain = bash
-        .execute(&ctx, json!({"command": "sleep 30", "background": true}))
-        .await
-        .unwrap();
+    let plain = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "sleep 30", "background": true})
+    );
     let pid = plain["job_id"].as_str().unwrap().to_owned();
-    let err = job
-        .execute(&ctx, json!({"op": "input", "ids": [pid], "text": "x"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(job, &ctx, json!({"op": "input", "ids": [pid], "text": "x"}));
     assert!(err.to_string().contains("tty: true"), "{err}");
-    job.execute(&ctx, json!({"op": "stop", "ids": [pid]}))
-        .await
-        .unwrap();
-    let err = bash
-        .execute(&ctx, json!({"command": "true", "notify": "x"}))
-        .await
-        .unwrap_err();
+    tool_ok!(job, &ctx, json!({"op": "stop", "ids": [pid]}));
+    let err = tool_err!(bash, &ctx, json!({"command": "true", "notify": "x"}));
     assert!(err.to_string().contains("background: true"), "{err}");
     // Empty or false optional fields are the same as absent ones (#381).
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo fg-ok", "background": false, "notify": "", "tty": false}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo fg-ok", "background": false, "notify": "", "tty": false})
+    );
     assert!(out.to_string().contains("fg-ok"), "{out}");
-    let err = bash
-        .execute(
-            &ctx,
-            json!({"command": "true", "background": true, "notify": "("}),
-        )
-        .await
-        .unwrap_err();
+    let err = tool_err!(
+        bash,
+        &ctx,
+        json!({"command": "true", "background": true, "notify": "("})
+    );
     assert!(err.to_string().contains("invalid `notify` regex"), "{err}");
 
     // Matching output lines arrive as notices while the job runs, and wake
@@ -3307,13 +3263,11 @@ async fn bash_background_job_tty_input_and_notify() {
         busy: false,
         wakes: wakes.clone(),
     }));
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo boot; echo 'server READY on 8080'; echo noise; sleep 30", "background": true, "notify": "READY|ERROR"}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo boot; echo 'server READY on 8080'; echo noise; sleep 30", "background": true, "notify": "READY|ERROR"})
+    );
     let nid = out["job_id"].as_str().unwrap().to_owned();
     assert_eq!(out["metadata"]["notify"], "READY|ERROR");
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -3338,9 +3292,7 @@ async fn bash_background_job_tty_input_and_notify() {
         "{wake}"
     );
     assert!(jobs::hub().is_running(session, &nid));
-    job.execute(&ctx, json!({"op": "stop", "ids": [nid]}))
-        .await
-        .unwrap();
+    tool_ok!(job, &ctx, json!({"op": "stop", "ids": [nid]}));
     let fold = |events: Vec<_>| {
         let mut proj = Projection::default();
         for env in events {
@@ -3369,19 +3321,14 @@ async fn bash_background_job_wait_returns_on_match() {
     ctx.session = Some(session);
     let bash = builtin_tool("bash");
     let job = builtin_tool("job");
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "service": true, "notify": "listening"}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "service": true, "notify": "listening"})
+    );
     let id = out["job_id"].as_str().unwrap().to_owned();
     let t0 = std::time::Instant::now();
-    let waited = job
-        .execute(&ctx, json!({"op": "wait", "timeout": 20}))
-        .await
-        .unwrap();
+    let waited = tool_ok!(job, &ctx, json!({"op": "wait", "timeout": 20}));
     let text = tool_result_text(&waited);
     assert!(t0.elapsed() < Duration::from_secs(10), "{text}");
     assert!(
@@ -3389,9 +3336,7 @@ async fn bash_background_job_wait_returns_on_match() {
         "{text}"
     );
     assert!(text.contains("Still running:"), "{text}");
-    job.execute(&ctx, json!({"op": "stop", "ids": [id]}))
-        .await
-        .unwrap();
+    tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
 }
 
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
@@ -3544,10 +3489,7 @@ async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     deadline.advance_clock(Duration::from_secs(1));
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(&fx.dir, &CancellationToken::new());
-    let refused = bash
-        .execute(&ctx, json!({"command": "touch unexpected"}))
-        .await
-        .unwrap();
+    let refused = tool_ok!(bash, &ctx, json!({"command": "touch unexpected"}));
     assert!(!fx.dir.join("unexpected").exists());
     assert_eq!(refused["exit_code"], serde_json::Value::Null);
     assert_eq!(
@@ -5742,7 +5684,10 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
         .unwrap();
     let visible = output["output"].as_str().unwrap();
     assert!(visible.contains("ERROR: payment timeout") && visible.contains("artifact://"));
-    assert!(visible.ends_with("[exit code: 3]") && visible.len() < 500);
+    assert!(
+        visible.ends_with("[exit code: 3]") && visible.len() < 500,
+        "{visible:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(output["metadata"]["outputPath"].as_str().unwrap()).unwrap(),
         body
