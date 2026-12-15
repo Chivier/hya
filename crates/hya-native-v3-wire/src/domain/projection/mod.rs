@@ -911,7 +911,7 @@ impl Projection {
                 ..
             } => {
                 if let Some(PP::Tool { name, state, .. }) = self.find_part(*message, *part) {
-                    let input = tool_input(state);
+                    let input = take_tool_input(state);
                     let added = if name.as_str() == crate::domain::context::TODO_TOOL
                         && output.is_string()
                     {
@@ -941,7 +941,7 @@ impl Projection {
             } => {
                 if let Some(PP::Tool { state, .. }) = self.find_part(*message, *part) {
                     *state = ToolPartState::Error {
-                        input: tool_input(state),
+                        input: take_tool_input(state),
                         message: message_text.clone(),
                         value: value.clone(),
                     };
@@ -1070,11 +1070,11 @@ fn tool_part(
     }
 }
 
-fn tool_input(state: &ToolPartState) -> Value {
+fn take_tool_input(state: &mut ToolPartState) -> Value {
     match state {
         ToolPartState::Pending { input }
         | ToolPartState::Running { input }
         | ToolPartState::Completed { input, .. }
-        | ToolPartState::Error { input, .. } => input.clone(),
+        | ToolPartState::Error { input, .. } => std::mem::take(input),
     }
 }

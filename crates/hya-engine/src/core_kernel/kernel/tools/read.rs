@@ -17,6 +17,7 @@ use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BinaryHeap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read as _};
 use std::path::Path;
@@ -147,8 +148,10 @@ fn decode_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
             );
             d.set_transformations(png::Transformations::EXPAND);
             let mut r = d.read_info().map_err(|e| se(&e))?;
-            r.next_frame(&mut vec![0; chk(r.output_buffer_size())?])
-                .map_err(|e| se(&e))?;
+            // Validate the complete first frame, including every Adam7 pass.
+            // Attachments use the original bytes, so no pixel canvas is needed.
+            chk(r.output_buffer_size())?;
+            while r.next_interlaced_row().map_err(|e| se(&e))?.is_some() {}
         }
         "image/jpeg" => {
             let opts = DecoderOptions::default()
@@ -229,10 +232,12 @@ fn read_path(
         None
     };
     if let Some(mime) = mime {
-        let empty = json!([{"type": "file", "mime": mime, "url": format!("data:{mime};base64,")}]);
-        let max = MAX_ATT.saturating_sub(empty.to_string().len()) / 4 * 3;
+        let mut attachment =
+            json!([{"type": "file", "mime": mime, "url": format!("data:{mime};base64,")}]);
+        let max = MAX_ATT.saturating_sub(attachment.to_string().len()) / 4 * 3;
         let (mut size, mut bytes) = (meta.len(), Vec::new());
         if size <= max as u64 {
+            bytes.reserve_exact(size as usize);
             rdr.take(max as u64 + 1).read_to_end(&mut bytes)?;
             size = bytes.len() as u64;
         }
@@ -242,7 +247,14 @@ fn read_path(
         } else if let Err(err) = decode_image(mime, &bytes) {
             json!({"title": title, "output": format!("Image file ({mime}, {size} bytes). It does not decode as {mime} ({err}), so it is not attached. The file may be malformed or incomplete. Check the program that wrote it."), "metadata": {"path": disp, "truncated": false}})
         } else {
-            json!({"title": title, "output": format!("Image file ({mime}, {size} bytes)."), "metadata": {"path": disp, "truncated": false}, "attachments": [{"type": "file", "mime": mime, "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes))}]})
+            // Encode into the final URL instead of retaining three copies of
+            // the base64 payload (encode, format, and json!).
+            if let Value::String(url) = &mut attachment[0]["url"] {
+                STANDARD.encode_string(&bytes, url);
+            }
+            let mut result = json!({"title": title, "output": format!("Image file ({mime}, {size} bytes)."), "metadata": {"path": disp, "truncated": false}});
+            result["attachments"] = attachment;
+            result
         });
     }
     read_text(rdr, title, &display_path(path), offset, limit, cancel)
@@ -301,13 +313,26 @@ fn read_text(
             }
             Err(_) => return Err(invalid().into()),
         };
-        for seg in text.split_inclusive('\n') {
-            if total >= start && total < end && kept.len() < MAX_OUT + 4 {
-                let rem = (MAX_OUT + 4) - kept.len();
-                kept.push_str(&seg[..seg.floor_char_boundary(rem.min(seg.len()))]);
+        // Outside the requested page we still validate UTF-8 and count lines.
+        let newlines = || memchr_iter(b'\n', text.as_bytes()).count();
+        if total >= end || kept.len() >= MAX_OUT + 4 {
+            total += newlines();
+        } else if let Some(count) = (total < start)
+            .then(newlines)
+            .filter(|&n| n < start - total)
+        {
+            total += count;
+        } else {
+            for seg in text.split_inclusive('\n') {
+                if total >= start && total < end && kept.len() < MAX_OUT + 4 {
+                    let rem = (MAX_OUT + 4) - kept.len();
+                    kept.push_str(&seg[..seg.floor_char_boundary(rem.min(seg.len()))]);
+                }
+                total += usize::from(seg.ends_with('\n'));
             }
-            open_line = !seg.ends_with('\n');
-            total += usize::from(!open_line);
+        }
+        if !text.is_empty() {
+            open_line = !text.ends_with('\n');
         }
         let done = text.len();
         buf.copy_within(done..n, 0);
@@ -325,7 +350,11 @@ fn read_dir(
     cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
     let (start, page) = (offset.unwrap_or(1), limit.unwrap_or(200));
-    let mut all = Vec::new();
+    // Preserve the exact lexical page, including the slash appended to
+    // directory names, without retaining the rest of a large directory.
+    let needed = (start - 1).saturating_add(page);
+    let mut first = BinaryHeap::new();
+    let mut total = 0;
     for (i, entry) in fs::read_dir(dir)?.enumerate() {
         if i % 256 == 0 && cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -338,9 +367,15 @@ fn read_dir(
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             name.push('/');
         }
-        all.push(name);
+        total += 1;
+        if first.len() < needed {
+            first.push(name);
+        } else if let Some(mut last) = first.peek_mut()
+            && name < *last
+        {
+            *last = name;
+        }
     }
-    let total = all.len();
     if total > 0 && start > total {
         return Err(ToolFailure::new(
             FailureKind::Input,
@@ -352,8 +387,11 @@ fn read_dir(
         .details(json!({"offset": start, "total_entries": total}))
         .into());
     }
-    all.sort_unstable();
-    let selected: Vec<String> = all.into_iter().skip(start - 1).take(page).collect();
+    let selected: Vec<String> = first
+        .into_sorted_vec()
+        .into_iter()
+        .skip(start - 1)
+        .collect();
     let end = if selected.is_empty() {
         0
     } else {
@@ -494,5 +532,89 @@ mod tests {
         assert!(peak < 1 << 20, "paged read allocated {peak} bytes at peak");
         assert_eq!(result["metadata"]["totalLines"], 1);
         assert_eq!(result["metadata"]["truncated"], true);
+    }
+
+    #[test]
+    fn png_validation_does_not_retain_decoded_frame() {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 2048, 1024);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0; 8 << 20]).unwrap();
+        }
+        LIVE_PEAK.set(Some((0, 0)));
+        let result = decode_image("image/png", &png);
+        let (_, peak) = LIVE_PEAK.replace(None).unwrap();
+        result.unwrap();
+        assert!(peak < 2 << 20, "PNG validation allocated {peak} bytes");
+        assert!(decode_image("image/png", &png[..png.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn directory_page_includes_suffix_in_sort_order_and_counts_omitted_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["z", "a.txt", "b", "a0", ".hidden", "a!"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        fs::create_dir(root.join("a")).unwrap();
+        let page = |start, limit| {
+            read_dir(
+                root,
+                ".",
+                Some(start),
+                Some(limit),
+                &CancellationToken::new(),
+            )
+        };
+        let out = page(3, 3).unwrap();
+        assert_eq!(out["metadata"]["entries"], json!(["a.txt", "a/", "a0"]));
+        assert_eq!(out["metadata"]["totalEntries"], 7);
+        assert_eq!(out["metadata"]["nextOffset"], 6);
+        assert_eq!(
+            page(6, usize::MAX).unwrap()["metadata"]["entries"],
+            json!(["b", "z"])
+        );
+        assert!(page(8, 1).is_err());
+    }
+
+    #[test]
+    fn late_page_starts_inside_a_chunk_after_a_split_utf8_character() {
+        let mut bytes = b"p\n".repeat(32_767);
+        bytes.extend_from_slice("中\nselected\ntail".as_bytes());
+        let out = read_text(
+            &bytes[..],
+            "x",
+            "x",
+            Some(32_769),
+            Some(1),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(out["metadata"]["lineStart"], 32_769);
+        assert_eq!(out["metadata"]["totalLines"], 32_770);
+        assert!(out["output"].as_str().unwrap().contains("selected"));
+    }
+
+    #[test]
+    fn paged_read_counts_final_line_and_validates_skipped_bytes() {
+        let mut bytes = b"x\n".repeat(100_000);
+        bytes.extend_from_slice("尾".as_bytes());
+        let read = |data: &[u8]| {
+            read_text(
+                data,
+                "log",
+                "log",
+                Some(2),
+                Some(1),
+                &CancellationToken::new(),
+            )
+        };
+        let out = read(&bytes).unwrap();
+        assert_eq!(out["metadata"]["totalLines"], 100_001);
+        assert_eq!(out["metadata"]["nextOffset"], 3);
+        bytes.push(0xff);
+        assert!(read(&bytes).is_err());
     }
 }

@@ -176,6 +176,18 @@ pub trait CompactWire: Send + Sync {
 
 pub trait Decoder: Send {
     fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError>;
+
+    /// Decode one complete frame within an HTTP read. A decoder may append
+    /// a contiguous delta to the last event instead of allocating an event
+    /// for the caller to merge. An error must leave the prior event intact.
+    fn push_with_tail(
+        &mut self,
+        data: &str,
+        _tail: Option<&mut Event>,
+    ) -> Result<Vec<Event>, ProviderError> {
+        self.push(data)
+    }
+
     fn finish(&mut self) -> Result<Vec<Event>, ProviderError>;
 }
 
@@ -2220,39 +2232,58 @@ pub mod wire {
         state: &'a ToolPartState,
         images: &ToolImages<'_>,
     ) -> ToolResult<'a> {
+        let result = tool_result_view(part, state, images);
+        ToolResult {
+            text: result.text.into_owned(),
+            is_error: result.is_error,
+            images: result.images,
+        }
+    }
+
+    pub(super) struct ToolResultView<'a> {
+        pub text: Cow<'a, str>,
+        pub is_error: bool,
+        pub images: Vec<(&'a str, &'a str)>,
+    }
+
+    pub(super) fn tool_result_view<'a>(
+        part: &PartId,
+        state: &'a ToolPartState,
+        images: &ToolImages<'_>,
+    ) -> ToolResultView<'a> {
         match state {
             ToolPartState::Completed { output, .. } => {
-                let (mut text, mut sent) = (tool_result_text(output).into_owned(), Vec::new());
+                let (mut text, mut sent) = (tool_result_text(output), Vec::new());
                 for (m, d, n) in images.attachments(part, output, |m, d| image_url(m, d).is_ok()) {
                     if let Some(n) = n {
-                        text.push_str(&n);
+                        text.to_mut().push_str(&n);
                     } else {
                         sent.push((m, d));
                     }
                 }
                 if let Some(n) = tool_attachment_limit_notice(output) {
-                    text.push_str(n);
+                    text.to_mut().push_str(n);
                 }
-                ToolResult {
+                ToolResultView {
                     text,
                     is_error: false,
                     images: sent,
                 }
             }
-            ToolPartState::Error { message, value, .. } => ToolResult {
+            ToolPartState::Error { message, value, .. } => ToolResultView {
                 text: match value.as_ref() {
                     Some(Value::Array(_) | Value::Object(_)) => value
                         .as_ref()
                         .and_then(|v| serde_json::to_string(v).ok())
-                        .unwrap_or_else(|| message.clone()),
-                    Some(Value::String(s)) => s.clone(),
-                    Some(v) => v.to_string(),
-                    None => message.clone(),
+                        .map_or_else(|| Cow::Borrowed(message.as_str()), Cow::Owned),
+                    Some(Value::String(s)) => Cow::Borrowed(s),
+                    Some(v) => Cow::Owned(v.to_string()),
+                    None => Cow::Borrowed(message),
                 },
                 is_error: true,
                 images: Vec::new(),
             },
-            ToolPartState::Running { .. } | ToolPartState::Pending { .. } => ToolResult {
+            ToolPartState::Running { .. } | ToolPartState::Pending { .. } => ToolResultView {
                 text: "(no result)".into(),
                 is_error: true,
                 images: Vec::new(),
@@ -2265,12 +2296,25 @@ pub mod wire {
         tb: impl Fn(&str) -> Value,
         mb: impl Fn(&str, &str) -> Result<Value, ProviderError>,
     ) -> Result<(String, Vec<Value>, bool), ProviderError> {
-        let (mut text, mut blocks, mut has_media) = (String::new(), Vec::new(), false);
+        let (text, blocks, media) = user_parts(parts, tb, mb)?;
+        Ok((text.into_owned(), blocks, media))
+    }
+
+    pub(super) fn user_parts<'a, B>(
+        parts: &'a [Part],
+        tb: impl Fn(&'a str) -> B,
+        mb: impl Fn(&'a str, &'a str) -> Result<B, ProviderError>,
+    ) -> Result<(Cow<'a, str>, Vec<B>, bool), ProviderError> {
+        let (mut text, mut blocks, mut has_media) = (Cow::Borrowed(""), Vec::new(), false);
         for p in parts {
             match p {
                 Part::Text { text: v, .. } => {
-                    text.push_str(v);
                     if !v.is_empty() {
+                        if text.is_empty() {
+                            text = Cow::Borrowed(v);
+                        } else {
+                            text.to_mut().push_str(v);
+                        }
                         blocks.push(tb(v));
                     }
                 }
@@ -2359,7 +2403,7 @@ pub mod openai {
         ReasoningEffort, ReasoningField, ReasoningReplayPolicy,
         media::image_url,
         wire::{
-            ToolAsm, ToolImages, assistant_clusters, tool_input, tool_result, user_content,
+            ToolAsm, ToolImages, assistant_clusters, tool_input, tool_result_view, user_parts,
             wire_tool_call_id,
         },
     };
@@ -2367,7 +2411,9 @@ pub mod openai {
         Event, FinishReason, Message, MessageId, Part, PartId, Role, SessionId, TokenUsage,
         ToolName, context::REASONING_CONTENT_TYPE,
     };
+    use serde::Serialize;
     use serde_json::{Value, json};
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
 
     pub struct OpenAiChatProtocol;
@@ -2408,11 +2454,7 @@ pub mod openai {
             limit: Option<u32>,
             images: bool,
         ) -> Result<Value, ProviderError> {
-            static DEFAULT: std::sync::OnceLock<ModelCompat> = std::sync::OnceLock::new();
-            let compat = crate::provider::registry::embedded_registry()
-                .get("deepseek", req.model.as_str())
-                .map_or_else(|| DEFAULT.get_or_init(ModelCompat::default), |m| &m.compat);
-            self.encode_with_compat(req, limit, images, compat)
+            self.encode_with_compat(req, limit, images, default_compat(req))
         }
         fn encode_with_compat(
             &self,
@@ -2421,105 +2463,222 @@ pub mod openai {
             images: bool,
             compat: &ModelCompat,
         ) -> Result<Value, ProviderError> {
-            let images = ToolImages::new(&req.messages, images);
-            let replays = |p: &Part| ReasoningReplayPolicy::ReasoningContent.replays(None, 0, p);
-            let thinking = compat.require_reasoning_replay.unwrap_or(false)
-                || req.messages.iter().any(
-                    |m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)),
-                );
-            let r_field = match compat
+            serde_json::to_value(chat_body(req, images, compat)?)
+                .map_err(|e| ProviderError::Http(e.to_string()))
+        }
+    }
+
+    // Keep the field order shared by the Value API and the HTTP byte encoder.
+    // A long chat may have thousands of messages. A small typed record per
+    // message avoids allocating a JSON map and owned keys for each of them.
+    #[derive(Serialize)]
+    struct ChatBody<'a> {
+        model: &'a str,
+        messages: Vec<ChatMessage<'a>>,
+        stream: bool,
+        #[serde(flatten)]
+        options: Value,
+    }
+
+    #[derive(Serialize)]
+    #[serde(tag = "role", rename_all = "lowercase")]
+    enum ChatMessage<'a> {
+        System {
+            content: &'a str,
+        },
+        Developer {
+            content: &'a str,
+        },
+        User {
+            content: UserContent<'a>,
+        },
+        Assistant {
+            content: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning_content: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning: Option<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            tool_calls: Vec<Call<'a>>,
+        },
+        Tool {
+            tool_call_id: Cow<'a, str>,
+            content: Cow<'a, str>,
+        },
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum UserContent<'a> {
+        Text(Cow<'a, str>),
+        Blocks(Vec<Block<'a>>),
+    }
+
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Block<'a> {
+        Text { text: Cow<'a, str> },
+        ImageUrl { image_url: ImageUrl<'a> },
+    }
+
+    #[derive(Serialize)]
+    struct ImageUrl<'a> {
+        url: Cow<'a, str>,
+    }
+
+    fn image_block<'a>(mime: &str, data: &'a str) -> Result<Block<'a>, ProviderError> {
+        Ok(Block::ImageUrl {
+            image_url: ImageUrl {
+                url: image_url(mime, data)?,
+            },
+        })
+    }
+
+    #[derive(Serialize)]
+    struct Call<'a> {
+        id: Cow<'a, str>,
+        r#type: &'static str,
+        function: Function<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        extra_content: Option<Value>,
+    }
+
+    #[derive(Serialize)]
+    struct Function<'a> {
+        name: &'a str,
+        arguments: String,
+    }
+
+    fn default_compat(req: &CompletionRequest) -> &'static ModelCompat {
+        static DEFAULT: std::sync::OnceLock<ModelCompat> = std::sync::OnceLock::new();
+        crate::provider::registry::embedded_registry()
+            .get("deepseek", req.model.as_str())
+            .map_or_else(|| DEFAULT.get_or_init(ModelCompat::default), |m| &m.compat)
+    }
+
+    pub(super) fn chat_bytes(
+        req: &CompletionRequest,
+        images: bool,
+        compat: Option<&ModelCompat>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let compat = compat.unwrap_or_else(|| default_compat(req));
+        serde_json::to_vec(&chat_body(req, images, compat)?)
+            .map_err(|e| ProviderError::Http(e.to_string()))
+    }
+
+    fn chat_body<'a>(
+        req: &'a CompletionRequest,
+        images: bool,
+        compat: &ModelCompat,
+    ) -> Result<ChatBody<'a>, ProviderError> {
+        let images = ToolImages::new(&req.messages, images);
+        let replays = |p: &Part| ReasoningReplayPolicy::ReasoningContent.replays(None, 0, p);
+        let thinking = compat.require_reasoning_replay.unwrap_or(false)
+            || req.messages.iter().any(
+                |m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)),
+            );
+        let r_field = if thinking {
+            compat
                 .reasoning_field
                 .unwrap_or(ReasoningField::ReasoningContent)
-            {
-                ReasoningField::ReasoningContent => thinking.then_some("reasoning_content"),
-                ReasoningField::Reasoning => thinking.then_some("reasoning"),
-                ReasoningField::None => None,
-            };
-            let sys_role = if compat.supports_developer_role == Some(true) {
-                "developer"
+        } else {
+            ReasoningField::None
+        };
+        let system = |content| {
+            if compat.supports_developer_role == Some(true) {
+                ChatMessage::Developer { content }
             } else {
-                "system"
-            };
-            let mut messages = Vec::new();
-            if let Some(s) = &req.system {
-                messages.push(json!({"role": sys_role, "content": s}));
+                ChatMessage::System { content }
             }
-            for msg in &req.messages {
-                match msg {
-                    Message::System { content, .. } => {
-                        messages.push(json!({"role": sys_role, "content": content}))
-                    }
-                    Message::User { parts, .. } => {
-                        let (t, b, m) = user_content(
+        };
+        let mut messages = Vec::with_capacity(req.messages.len() + 1);
+        if let Some(s) = &req.system {
+            messages.push(system(s));
+        }
+        for msg in &req.messages {
+            match msg {
+                Message::System { content, .. } => messages.push(system(content)),
+                Message::User { parts, .. } => {
+                    let content = if let [Part::Text { text, .. }] = parts.as_slice() {
+                        UserContent::Text(Cow::Borrowed(text))
+                    } else {
+                        let (t, b, media) = user_parts(
                             parts,
-                            |t| json!({"type": "text", "text": t}),
-                            |m, d| {
-                                Ok(
-                                    json!({"type": "image_url", "image_url": {"url": image_url(m, d)?}}),
-                                )
+                            |text| Block::Text {
+                                text: Cow::Borrowed(text),
                             },
+                            image_block,
                         )?;
-                        messages.push(json!({"role": "user", "content": if m { Value::Array(b) } else { Value::String(t) }}));
-                    }
-                    Message::Assistant { model, parts, .. } => emit_assistant(
-                        &mut messages,
-                        parts,
-                        r_field,
-                        hya_native_v3_wire::domain::context::same_model_id(model, &req.model),
-                        &images,
-                        replays,
-                    )?,
+                        if media {
+                            UserContent::Blocks(b)
+                        } else {
+                            UserContent::Text(t)
+                        }
+                    };
+                    messages.push(ChatMessage::User { content });
                 }
+                Message::Assistant { model, parts, .. } => emit_assistant(
+                    &mut messages,
+                    parts,
+                    r_field,
+                    hya_native_v3_wire::domain::context::same_model_id(model, &req.model),
+                    &images,
+                    replays,
+                )?,
             }
-            let mut body =
-                json!({"model": req.model.as_str(), "messages": messages, "stream": true});
-            if compat.supports_stream_options != Some(false) {
-                body["stream_options"] = json!({"include_usage": true});
-            }
-            if !req.tools.is_empty() {
-                body["tools"] = Value::Array(
+        }
+        let mut body = json!({});
+        if compat.supports_stream_options != Some(false) {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(
                     req.tools
                         .iter()
                         .map(|t| json!({"type": "function", "function": {"name": t.name.as_str(), "description": t.description, "parameters": t.input_schema}}))
                         .collect(),
                 );
-            }
-            if let Some(t) = req.temperature {
-                body["temperature"] = json!(t);
-            }
-            if let Some(m) = req.max_output_tokens {
-                let k = match compat.max_tokens_field.unwrap_or(MaxTokensField::MaxTokens) {
-                    MaxTokensField::MaxTokens => "max_tokens",
-                    MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
-                };
-                body[k] = json!(m);
-            }
-            if let Some(l) = req
-                .reasoning
-                .and_then(|e| e.openai_label(req.model.as_str()))
-            {
-                let eff = if l == "xhigh"
-                    && req
-                        .model
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("kimi-k3"))
-                {
-                    "max"
-                } else {
-                    l
-                };
-                body["reasoning_effort"] = json!(eff);
-            }
-            Ok(body)
         }
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(m) = req.max_output_tokens {
+            let k = match compat.max_tokens_field.unwrap_or(MaxTokensField::MaxTokens) {
+                MaxTokensField::MaxTokens => "max_tokens",
+                MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
+            };
+            body[k] = json!(m);
+        }
+        if let Some(l) = req
+            .reasoning
+            .and_then(|e| e.openai_label(req.model.as_str()))
+        {
+            let eff = if l == "xhigh"
+                && req
+                    .model
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("kimi-k3"))
+            {
+                "max"
+            } else {
+                l
+            };
+            body["reasoning_effort"] = json!(eff);
+        }
+        Ok(ChatBody {
+            model: req.model.as_str(),
+            messages,
+            stream: true,
+            options: body,
+        })
     }
 
-    fn emit_assistant(
-        out: &mut Vec<Value>,
-        parts: &[Part],
-        r_field: Option<&str>,
+    fn emit_assistant<'a>(
+        out: &mut Vec<ChatMessage<'a>>,
+        parts: &'a [Part],
+        r_field: ReasoningField,
         same: bool,
         images: &ToolImages<'_>,
         replays: impl Fn(&Part) -> bool,
@@ -2530,7 +2689,9 @@ pub mod openai {
                 match p {
                     Part::Text { text: t, .. } => text.push_str(t),
                     Part::Tool { .. } => tools.push(p),
-                    Part::Reasoning { text: t, .. } if r_field.is_some() && replays(p) => {
+                    Part::Reasoning { text: t, .. }
+                        if r_field != ReasoningField::None && replays(p) =>
+                    {
                         if !reasoning.is_empty() && !t.is_empty() {
                             reasoning.push_str("\n\n");
                         }
@@ -2547,19 +2708,12 @@ pub mod openai {
             if tools.is_empty() && text.is_empty() && reasoning.is_empty() {
                 continue;
             }
-            let content = if text.is_empty() && r_field.is_none() {
-                Value::Null
-            } else {
-                json!(text)
+            let content = (!text.is_empty() || r_field != ReasoningField::None).then_some(text);
+            let (reasoning_content, reasoning) = match r_field {
+                ReasoningField::ReasoningContent => (Some(reasoning), None),
+                ReasoningField::Reasoning => (None, Some(reasoning)),
+                ReasoningField::None => (None, None),
             };
-            let mut msg = json!({"role": "assistant", "content": content});
-            if let Some(f) = r_field {
-                msg[f] = json!(reasoning);
-            }
-            if tools.is_empty() {
-                out.push(msg);
-                continue;
-            }
             let (mut calls, mut tool_msgs, mut shown) = (
                 Vec::with_capacity(tools.len()),
                 Vec::with_capacity(tools.len()),
@@ -2586,7 +2740,15 @@ pub mod openai {
                 } else {
                     serde_json::to_string(input).unwrap_or_else(|_| "{}".into())
                 };
-                let mut tc = json!({"id": wire_id.as_ref(), "type": "function", "function": {"name": name.as_str(), "arguments": args}});
+                let mut tc = Call {
+                    id: wire_id.clone(),
+                    r#type: "function",
+                    function: Function {
+                        name: name.as_str(),
+                        arguments: args,
+                    },
+                    extra_content: None,
+                };
                 if same
                     && let Some(sig) = provider_data
                         .as_ref()
@@ -2594,26 +2756,34 @@ pub mod openai {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 {
-                    tc["extra_content"] = json!({"google": {"thought_signature": sig}});
+                    tc.extra_content = Some(json!({"google": {"thought_signature": sig}}));
                 }
                 calls.push(tc);
-                let res = tool_result(id, state, images);
-                tool_msgs.push(
-                    json!({"role": "tool", "tool_call_id": wire_id.as_ref(), "content": res.text}),
-                );
+                let res = tool_result_view(id, state, images);
                 if !res.images.is_empty() {
-                    shown.push(json!({"type": "text", "text": format!("Image from the result of tool call {wire_id}:")}));
+                    shown.push(Block::Text {
+                        text: Cow::Owned(format!("Image from the result of tool call {wire_id}:")),
+                    });
                 }
                 for (m, d) in res.images {
-                    shown
-                        .push(json!({"type": "image_url", "image_url": {"url": image_url(m, d)?}}));
+                    shown.push(image_block(m, d)?);
                 }
+                tool_msgs.push(ChatMessage::Tool {
+                    tool_call_id: wire_id,
+                    content: res.text,
+                });
             }
-            msg["tool_calls"] = Value::Array(calls);
-            out.push(msg);
+            out.push(ChatMessage::Assistant {
+                content,
+                reasoning_content,
+                reasoning,
+                tool_calls: calls,
+            });
             out.extend(tool_msgs);
             if !shown.is_empty() {
-                out.push(json!({"role": "user", "content": shown}));
+                out.push(ChatMessage::User {
+                    content: UserContent::Blocks(shown),
+                });
             }
         }
         Ok(())
@@ -2747,6 +2917,12 @@ pub mod openai {
         }
     }
 
+    // Serde's borrow support for Cow<str> applies to a field directly, not
+    // through Option. Keep unescaped JSON strings borrowed for this frame.
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct StreamString<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
     #[derive(Default)]
     enum PresentOptStr<'a> {
         #[default]
@@ -2756,8 +2932,8 @@ pub mod openai {
 
     impl<'de: 'a, 'a> serde::Deserialize<'de> for PresentOptStr<'a> {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            <Option<std::borrow::Cow<'a, str>> as serde::Deserialize>::deserialize(d)
-                .map(Self::Present)
+            <Option<StreamString<'a>> as serde::Deserialize>::deserialize(d)
+                .map(|value| Self::Present(value.map(|s| s.0)))
         }
     }
 
@@ -2786,19 +2962,19 @@ pub mod openai {
     #[serde(deny_unknown_fields)]
     struct ChatStreamFrame<'a> {
         #[serde(default, rename = "id", borrow)]
-        _id: Option<std::borrow::Cow<'a, str>>,
+        _id: Option<StreamString<'a>>,
         #[serde(default, rename = "object", borrow)]
-        _object: Option<std::borrow::Cow<'a, str>>,
+        _object: Option<StreamString<'a>>,
         #[serde(default, rename = "created")]
         _created: Option<u64>,
         #[serde(default, rename = "model", borrow)]
-        _model: Option<std::borrow::Cow<'a, str>>,
+        _model: Option<StreamString<'a>>,
         #[serde(default, rename = "system_fingerprint", borrow)]
-        _system_fingerprint: Option<std::borrow::Cow<'a, str>>,
+        _system_fingerprint: Option<StreamString<'a>>,
         #[serde(default, rename = "service_tier", borrow)]
-        _service_tier: Option<std::borrow::Cow<'a, str>>,
+        _service_tier: Option<StreamString<'a>>,
         #[serde(default, rename = "obfuscation", borrow)]
-        _obfuscation: Option<std::borrow::Cow<'a, str>>,
+        _obfuscation: Option<StreamString<'a>>,
         #[serde(default)]
         usage: Option<MapOnly<ChatUsage>>,
         #[serde(default, borrow)]
@@ -2893,15 +3069,15 @@ pub mod openai {
     #[serde(deny_unknown_fields)]
     struct ChatDelta<'a> {
         #[serde(default, rename = "role", borrow)]
-        _role: Option<std::borrow::Cow<'a, str>>,
+        _role: Option<StreamString<'a>>,
         #[serde(default, borrow)]
-        refusal: Option<std::borrow::Cow<'a, str>>,
+        refusal: Option<StreamString<'a>>,
         #[serde(default, borrow)]
         reasoning_content: PresentOptStr<'a>,
         #[serde(default, borrow)]
-        reasoning: Option<std::borrow::Cow<'a, str>>,
+        reasoning: Option<StreamString<'a>>,
         #[serde(default, borrow)]
-        content: Option<std::borrow::Cow<'a, str>>,
+        content: Option<StreamString<'a>>,
         #[serde(default, borrow)]
         tool_calls: Option<Vec<MapOnly<ChatToolCall<'a>>>>,
     }
@@ -3120,6 +3296,14 @@ pub mod openai {
         }
 
         fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
+            self.push_with_tail(data, None)
+        }
+
+        fn push_with_tail(
+            &mut self,
+            data: &str,
+            mut tail: Option<&mut Event>,
+        ) -> Result<Vec<Event>, ProviderError> {
             let data = data.trim();
             if data.is_empty() {
                 return Ok(Vec::new());
@@ -3155,7 +3339,7 @@ pub mod openai {
             if let Some(MapOnly(delta)) = choice.delta {
                 let reasoning = match delta.reasoning_content {
                     PresentOptStr::Present(r) => r,
-                    PresentOptStr::Absent => delta.reasoning,
+                    PresentOptStr::Absent => delta.reasoning.map(|s| s.0),
                 };
                 if let Some(r) = reasoning.filter(|s| !s.is_empty()) {
                     self.end_t(&mut out);
@@ -3169,16 +3353,28 @@ pub mod openai {
                         });
                         p
                     });
-                    out.push(Event::ReasoningDelta {
-                        session,
-                        message,
-                        part,
-                        delta: r.into_owned(),
-                    });
+                    if out.is_empty()
+                        && let Some(Event::ReasoningDelta {
+                            part: previous,
+                            delta,
+                            ..
+                        }) = tail.as_deref_mut()
+                        && *previous == part
+                    {
+                        delta.push_str(&r);
+                    } else {
+                        out.push(Event::ReasoningDelta {
+                            session,
+                            message,
+                            part,
+                            delta: r.into_owned(),
+                        });
+                    }
                 }
                 for c in [delta.content, delta.refusal]
                     .into_iter()
                     .flatten()
+                    .map(|s| s.0)
                     .filter(|s| !s.is_empty())
                 {
                     self.end_r(&mut out);
@@ -3191,12 +3387,23 @@ pub mod openai {
                         });
                         p
                     });
-                    out.push(Event::TextDelta {
-                        session,
-                        message,
-                        part,
-                        delta: c.into_owned(),
-                    });
+                    if out.is_empty()
+                        && let Some(Event::TextDelta {
+                            part: previous,
+                            delta,
+                            ..
+                        }) = tail.as_deref_mut()
+                        && *previous == part
+                    {
+                        delta.push_str(&c);
+                    } else {
+                        out.push(Event::TextDelta {
+                            session,
+                            message,
+                            part,
+                            delta: c.into_owned(),
+                        });
+                    }
                 }
                 if let Some(calls) = delta.tool_calls {
                     for MapOnly(t) in calls {
@@ -3255,6 +3462,55 @@ pub mod openai {
             }
             Ok(out)
         }
+    }
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn chat_stream_borrows_and_coalesces_only_adjacent_deltas() {
+        let text = r#"{"id":"a","model":"x","choices":[{"delta":{"content":"error"}}]}"#;
+        let parsed = serde_json::from_str::<MapOnly<ChatStreamFrame<'_>>>(text)
+            .unwrap()
+            .0;
+        let delta = parsed.choices.0.unwrap().delta.unwrap().0;
+        assert!(matches!(
+            delta.content.unwrap().0,
+            std::borrow::Cow::Borrowed("error")
+        ));
+        let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
+        let mut batch = decoder.push(text).unwrap();
+        let mut add = |input: &str, batch: &mut Vec<Event>| {
+            for ev in decoder.push_with_tail(input, batch.last_mut())? {
+                super::wire::push_coalesced(batch, ev);
+            }
+            Ok::<_, ProviderError>(())
+        };
+        add(text, &mut batch).unwrap();
+        add(
+            r#"{"choices":[{"delta":{"content":"\n\u4e2d","refusal":"!"}}]}"#,
+            &mut batch,
+        )
+        .unwrap();
+        assert!(add("{", &mut batch).is_err());
+        assert_eq!(batch.len(), 2);
+        assert!(
+            matches!(batch.last(), Some(Event::TextDelta {delta,..}) if delta == "errorerror\n中!")
+        );
+        add(
+            r#"{"choices":[{"delta":{"reasoning_content":"x"}}]}"#,
+            &mut batch,
+        )
+        .unwrap();
+        add(
+            r#"{"choices":[{"delta":{"reasoning":"y","content":"z"}}]}"#,
+            &mut batch,
+        )
+        .unwrap();
+        assert!(matches!(&batch[2..], [
+            Event::TextEnd {..}, Event::ReasoningStart {..}, Event::ReasoningDelta {delta: r,..},
+            Event::ReasoningEnd {..}, Event::TextStart {..}, Event::TextDelta {delta: t,..}
+        ] if r == "xy" && t == "z"));
+        assert!(
+            matches!(decoder.push(text).unwrap().as_slice(), [Event::TextDelta {delta,..}] if delta == "error")
+        );
     }
 }
 

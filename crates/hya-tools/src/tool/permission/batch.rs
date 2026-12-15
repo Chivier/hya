@@ -425,6 +425,20 @@ impl CompiledPermissionSnapshot {
         wd: Option<&Path>,
         terminal: bool,
     ) -> Mode {
+        // A standalone Read has no action aliases. With no Read selectors
+        // there is no rule that can inspect its path, and read-only fallback
+        // needs no saved grants. Scope checks are separate from this decision.
+        if *a == Action::Read
+            && [&self.policy.deny, &self.policy.ask, &self.policy.allow]
+                .iter()
+                .all(|tier| tier.for_action(a).is_empty())
+        {
+            return if self.trust == ProjectTrust::None {
+                Mode::Deny
+            } else {
+                self.mode.fallback(true, false)
+            };
+        }
         self.decide(&self.resolve(|res| {
             let mut s = ResolvedSubject::resource(a, r, wd, res);
             for sub in &mut s.subjects {
@@ -1256,4 +1270,72 @@ fn web_origin(raw: &str) -> Option<String> {
     let u = url::Url::parse(raw).ok()?;
     matches!(u.scheme(), "http" | "https")
         .then(|| format!("{}/*", u.origin().ascii_serialization()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::tool::permission::PermissionRuleSpec;
+
+    #[test]
+    fn standalone_read_matches_full_resolution_for_each_mode_and_trust() {
+        let wd = std::env::current_dir().unwrap();
+        let resource = Resource::Path("file.txt".into());
+        for trust in [ProjectTrust::All, ProjectTrust::Limited, ProjectTrust::None] {
+            for mode in [
+                PermissionModel::Default,
+                PermissionModel::DontAsk,
+                PermissionModel::AcceptEdits,
+                PermissionModel::Plan,
+                PermissionModel::Bypass,
+            ] {
+                for rule in ["", "deny", "ask", "allow"] {
+                    let selectors = |tier: &str| {
+                        if rule == tier {
+                            vec!["Read(file.txt)".into()]
+                        } else {
+                            vec![]
+                        }
+                    };
+                    let policy = PermissionPolicy::compile(PermissionRuleSpec {
+                        project_trust: Some(trust),
+                        default_mode: mode,
+                        deny: selectors("deny"),
+                        ask: selectors("ask"),
+                        allow: selectors("allow"),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    let plane = PermissionPlane::new(policy)
+                        .0
+                        .with_permission_workdir(wd.clone());
+                    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let seen = count.clone();
+                    let (view, _) = plane.compile_batch_with_scan(
+                        &[],
+                        &[],
+                        |m| (0, m, None),
+                        move |p| {
+                            seen.fetch_add(1, Ordering::Relaxed);
+                            Ok(p.to_path_buf())
+                        },
+                    );
+                    let (_, plane) = view();
+                    let policy = plane.current_policy();
+                    let PolicyBackend::Snapshot(s) = policy.as_ref() else {
+                        unreachable!()
+                    };
+                    count.store(0, Ordering::Relaxed);
+                    let actual = s.resource_decision(&Action::Read, &resource, Some(&wd), false);
+                    assert_eq!(count.load(Ordering::Relaxed) == 0, rule.is_empty());
+                    assert_eq!(
+                        actual,
+                        s.combined_resource(&Action::Read, &resource, None, Some(&wd)),
+                        "trust={trust:?} mode={mode:?} rule={rule}"
+                    );
+                }
+            }
+        }
+    }
 }

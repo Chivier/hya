@@ -132,8 +132,8 @@ pub(super) fn load_from_path(
                 }
             })
             .map_err(stage_error)?;
-        let mut reader = BufReader::new(source);
-        let mut hash = Sha256::new();
+        let mut reader = BufReader::with_capacity(128 * 1024, source);
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         loop {
             let bytes = reader.fill_buf().map_err(source_error)?;
             if bytes.is_empty() {
@@ -144,8 +144,8 @@ pub(super) fn load_from_path(
             let len = bytes.len();
             reader.consume(len);
         }
-        let actual: [u8; 32] = hash.finalize().into();
-        if actual != digest {
+        let actual = hash.finish();
+        if actual.as_ref() != digest {
             return Err(V3Failure::Sha256 {
                 expected: expected_sha256.to_owned(),
                 actual: hex::encode(actual),

@@ -33,7 +33,9 @@ memchr = { workspace = true }
 png = "0.18"
 prost = { workspace = true }
 regex = { workspace = true }
+regex-syntax = "0.8"
 rustix = { version = "1", features = ["fs"] }
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }

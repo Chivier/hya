@@ -621,10 +621,18 @@ impl PluginClient {
         params: ProviderStreamStartParams,
         timeout: Duration,
     ) -> Result<ProviderStreamHandle, PluginError> {
+        self.start_provider_stream_ref(&params, timeout).await
+    }
+
+    pub(crate) async fn start_provider_stream_ref(
+        &self,
+        params: &ProviderStreamStartParams,
+        timeout: Duration,
+    ) -> Result<ProviderStreamHandle, PluginError> {
         self.io
             .raise_notification_limit(PROVIDER_NOTIFICATION_FRAME_BYTES);
         let stream_id = params.stream_id.clone();
-        let body = to_json(&params)?;
+        let body = to_json(params)?;
         let (tx, rx) = mpsc::channel(STREAM_BATCH_LIMIT + 1);
         {
             let mut guard = lock(&self.provider_streams);

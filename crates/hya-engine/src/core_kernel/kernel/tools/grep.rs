@@ -27,7 +27,16 @@ const DISP_NOTE: &str =
     " Some matching context was omitted because it exceeded the display budget.";
 
 type PolicySource = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
-type IgnRule = (usize, Regex, bool, bool, bool);
+struct IgnRule {
+    start: usize,
+    matcher: Glob,
+    dir_only: bool,
+    negated: bool,
+    path_pattern: bool,
+    // Number of immediately preceding rules with the same literal folder
+    // and base. Never skip across an intervening exception or another base.
+    preceding: usize,
+}
 type Warn = (PathBuf, PathBuf, bool, String);
 type Hit = (
     PathBuf,
@@ -169,6 +178,15 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         explicit,
         ign_base,
         glob: a.glob,
+        // A match with no positional assertions survives embedding a line
+        // in a larger string. Anchors and word boundaries require line mode.
+        block_search: lit
+            || !expr.contains(['^', '$', '\\'])
+            || regex_syntax::ParserBuilder::new()
+                .case_insensitive(a.ignore_case.unwrap_or(false))
+                .build()
+                .parse(&expr)
+                .is_ok_and(|hir| hir.properties().look_set().is_empty()),
         matcher,
         limit,
         context,
@@ -392,6 +410,7 @@ struct Req {
     ign_base: PathBuf,
     glob: Option<String>,
     matcher: Regex,
+    block_search: bool,
     limit: usize,
     context: usize,
     cancel: CancellationToken,
@@ -409,6 +428,90 @@ fn norm_rel(p: &Path, base: &Path) -> String {
         .unwrap_or(p)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+// Keep common ignore patterns as strings. Reserve the regex translation
+// for escapes, character classes, and combinations of wildcards.
+enum Glob {
+    Exact(Box<str>),
+    Star {
+        pattern: Box<str>,
+        at: usize,
+        recursive: bool,
+    },
+    Tree {
+        pattern: Box<str>,
+        at: usize,
+    },
+    Regex(Regex),
+}
+
+impl Glob {
+    fn compile(pat: &str) -> Option<Self> {
+        if !pat.contains(['?', '[', '\\']) {
+            if let Some((root, name)) = pat.split_once("**/")
+                && !root.contains('*')
+                && !name.contains('/')
+                && name.matches('*').count() <= 1
+            {
+                return Some(Self::Tree {
+                    pattern: pat.into(),
+                    at: root.len(),
+                });
+            }
+            let Some((prefix, rest)) = pat.split_once('*') else {
+                return Some(Self::Exact(pat.into()));
+            };
+            let recursive = rest.starts_with('*') && !rest.starts_with("*/");
+            if !rest[usize::from(recursive)..].contains('*') {
+                return Some(Self::Star {
+                    pattern: pat.into(),
+                    at: prefix.len(),
+                    recursive,
+                });
+            }
+        }
+        glob_to_regex(pat).map(Self::Regex)
+    }
+
+    // A slash in the fixed prefix guarantees that this rule is relative
+    // to the ignore file, even if it is a negation or directory-only rule.
+    fn folder(&self) -> Option<&str> {
+        let fixed = match self {
+            Self::Exact(p) => p,
+            Self::Star { pattern, at, .. } | Self::Tree { pattern, at } => &pattern[..*at],
+            Self::Regex(_) => return None,
+        };
+        Some(&fixed[..=fixed.find('/')?])
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Exact(pat) => text == pat.as_ref(),
+            // In the original expression * is [^/]* and ** is .*, so line
+            // breaks in filenames are allowed only by the former.
+            Self::Star {
+                pattern,
+                at,
+                recursive,
+            } => text
+                .strip_prefix(&pattern[..*at])
+                .and_then(|rest| rest.strip_suffix(&pattern[*at + 1 + usize::from(*recursive)..]))
+                .is_some_and(|middle| !middle.contains(if *recursive { '\n' } else { '/' })),
+            Self::Tree { pattern, at } => text.strip_prefix(&pattern[..*at]).is_some_and(|rest| {
+                let (dirs, file) = rest.rsplit_once('/').unwrap_or(("", rest));
+                let name = &pattern[*at + 3..];
+                !dirs.contains('\n')
+                    && match name.split_once('*') {
+                        Some((prefix, suffix)) => file
+                            .strip_prefix(prefix)
+                            .is_some_and(|s| s.ends_with(suffix)),
+                        None => file == name,
+                    }
+            }),
+            Self::Regex(re) => re.is_match(text),
+        }
+    }
 }
 
 fn glob_to_regex(pat: &str) -> Option<Regex> {
@@ -504,11 +607,13 @@ fn load_ign(
             res.warnings.push((p.clone(), canon, false, msg()));
             continue;
         }
-        let (mut parsed, mut skip) = (vec![], false);
+        // Oversized ignore files are ignored atomically. Roll back their
+        // entries without allocating a second copy of the rule list.
+        let saved = rules.len();
         for (idx, line) in text.lines().enumerate() {
             if line.len() > 4096 || idx >= MAX_IGN {
                 res.warnings.push((p.clone(), canon.clone(), false, msg()));
-                skip = true;
+                rules.truncate(saved);
                 break;
             }
             let l = line.trim_end_matches([' ', '\t']);
@@ -518,19 +623,28 @@ fn load_ign(
             let (neg, rest) = l.strip_prefix('!').map_or((false, l), |r| (true, r));
             let pat = rest.trim_matches('/');
             if !pat.is_empty()
-                && let Some(re) = glob_to_regex(pat)
+                && let Some(re) = Glob::compile(pat)
             {
-                parsed.push((
+                let preceding = re
+                    .folder()
+                    .and_then(|folder| {
+                        rules
+                            .last()
+                            .filter(|r| r.start == start && r.matcher.folder() == Some(folder))
+                    })
+                    .map_or(0, |r| r.preceding + 1);
+                rules.push(IgnRule {
                     start,
-                    re,
-                    rest.ends_with('/'),
-                    neg,
-                    rest.starts_with('/') || pat.contains('/'),
-                ));
+                    matcher: re,
+                    dir_only: rest.ends_with('/'),
+                    negated: neg,
+                    path_pattern: rest.starts_with('/') || pat.contains('/'),
+                    preceding,
+                });
             }
         }
-        if !skip && rules.len() + parsed.len() <= MAX_IGN {
-            rules.extend(parsed);
+        if rules.len() > MAX_IGN {
+            rules.truncate(saved);
         }
     }
     Ok(())
@@ -541,11 +655,18 @@ fn is_ignored(rules: &[IgnRule], path: &Path, is_dir: bool, base: &Path) -> bool
         return false;
     }
     let rel = norm_rel(path, base);
-    for (start, re, dir_only, neg, path_pat) in rules.iter().rev() {
-        let Some(sub) = rel.get(*start..) else {
+    let mut remaining = rules;
+    while let Some((rule, prev)) = remaining.split_last() {
+        remaining = prev;
+        let Some(sub) = rel.get(rule.start..) else {
             continue;
         };
-        let hit = if *dir_only {
+        let re = &rule.matcher;
+        if rule.preceding > 0 && re.folder().is_some_and(|prefix| !sub.starts_with(prefix)) {
+            remaining = &prev[..prev.len() - rule.preceding];
+            continue;
+        }
+        let hit = if rule.dir_only {
             let d = if is_dir {
                 sub
             } else {
@@ -554,20 +675,20 @@ fn is_ignored(rules: &[IgnRule], path: &Path, is_dir: bool, base: &Path) -> bool
                 };
                 p
             };
-            if *path_pat {
+            if rule.path_pattern {
                 re.is_match(d) || d.match_indices('/').any(|(e, _)| re.is_match(&d[..e]))
             } else {
                 d.split('/').any(|n| re.is_match(n))
             }
         } else {
-            re.is_match(if *path_pat {
+            re.is_match(if rule.path_pattern {
                 sub
             } else {
                 sub.rsplit('/').next().unwrap_or(sub)
             })
         };
         if hit {
-            return !*neg;
+            return !rule.negated;
         }
     }
     false
@@ -593,7 +714,7 @@ fn run_search(mut req: Req) -> Result<Res, ToolError> {
         } else {
             rest.into()
         };
-        glob_to_regex(&pat).map(|re| (re, excl, !pat.contains('/')))
+        Glob::compile(&pat).map(|re| (re, excl, !pat.contains('/')))
     });
     let allows_glob = |p: &Path| {
         glob.as_ref().is_none_or(|(re, excl, bn)| {
@@ -650,20 +771,27 @@ fn walk_dir(
     let saved = rules.len();
     load_ign(dir, req, rules, res)?;
     if let Ok(rd) = fs::read_dir(&canon) {
+        // DirEntry::file_name allocates. Materialize each name once rather
+        // than twice per comparison, and release the directory stream early.
         let mut es: Vec<_> = rd
             .flatten()
-            .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b".") {
+                    return None;
+                }
+                Some((name, entry.file_type().ok()?))
+            })
             .collect();
-        es.sort_unstable_by_key(|e| e.file_name());
-        for e in es {
+        es.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, ft) in es {
             if req.cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
             if res.truncated {
                 break;
             }
-            let Ok(ft) = e.file_type() else { continue };
-            let (p, c) = (dir.join(e.file_name()), canon.join(e.file_name()));
+            let (p, c) = (dir.join(&name), canon.join(name));
             if ft.is_dir()
                 && !req.perm.denies_subtree(&p)
                 && !is_ignored(rules, &p, true, &req.ign_base)
@@ -711,6 +839,8 @@ fn scan_file(
     let (mut matches, mut rows, mut before) = (vec![], vec![], VecDeque::new());
     let (mut ln, mut dln, mut rb, rem) = (0usize, 0usize, 0usize, req.limit - res.total);
     let (mut extra, mut omitted, mut warned, mut raw) = (false, false, false, vec![]);
+    let mut checked = 0usize;
+    let mut first_relevant = 0;
     let mut push = |l: usize, t: Option<String>| {
         if !omitted {
             if let Some(s) = t
@@ -727,6 +857,33 @@ fn scan_file(
         if req.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        // Probe each buffered block once. Only skip complete short lines
+        // outside the preceding match's context, leaving enough trailing
+        // lines for a match in the next block. A bare CR changes logical
+        // numbering and invalid UTF-8 needs the lossy line decoder.
+        if checked == 0
+            && ln == dln
+            && (extra || req.block_search)
+            && matches.last().is_none_or(|&m| m + req.context <= dln)
+        {
+            let buf = rdr.buffer();
+            checked = buf.len();
+            if let Some(end) = memchr::memrchr(b'\n', buf)
+                && (extra
+                    || std::str::from_utf8(&buf[..=end])
+                        .is_ok_and(|text| !req.matcher.is_match(text)))
+                && let Some(last) = memchr::memchr_iter(b'\n', &buf[..=end])
+                    .rev()
+                    .nth(req.context)
+                && memchr::memchr_iter(b'\r', &buf[..last]).all(|i| buf[i + 1] == b'\n')
+            {
+                let lines = memchr::memchr_iter(b'\n', &buf[..=last]).count();
+                ln += lines;
+                dln += lines;
+                rdr.consume(last + 1);
+                checked -= last + 1;
+            }
+        }
         raw.clear();
         if (&mut rdr)
             .take(MAX_LINE as u64 + 2)
@@ -736,6 +893,7 @@ fn scan_file(
         {
             break;
         }
+        checked = checked.saturating_sub(raw.len());
         let mut trunc_line = false;
         if raw.len() > MAX_LINE + 1 && raw.last() != Some(&b'\n') {
             trunc_line = true;
@@ -781,15 +939,26 @@ fn scan_file(
                 }
             }
         }
-        let owned = (!trunc_line && disp.len() <= MAX_OUT)
-            .then(|| String::from_utf8_lossy(disp).into_owned());
-        if matches.iter().any(|&m| m.abs_diff(dln) <= req.context) {
-            push(dln, owned);
+        let owned = || {
+            (!trunc_line && disp.len() <= MAX_OUT)
+                .then(|| String::from_utf8_lossy(disp).into_owned())
+        };
+        while matches
+            .get(first_relevant)
+            .is_some_and(|&m| m + req.context < dln)
+        {
+            first_relevant += 1;
+        }
+        if matches
+            .get(first_relevant)
+            .is_some_and(|&m| m <= dln + req.context)
+        {
+            push(dln, owned());
         } else if !extra && req.context > 0 && dln + req.context > ln {
             if before.len() == req.context {
                 before.pop_front();
             }
-            before.push_back((dln, owned));
+            before.push_back((dln, owned()));
         }
     }
     res.total += matches.len();
@@ -874,5 +1043,138 @@ mod tests {
                 .to_string()
                 .contains("look-around")
         );
+    }
+
+    #[test]
+    fn compact_globs_match_the_regex_translation() {
+        for pat in [
+            "",
+            "*",
+            "*.rs",
+            "a*b",
+            "abc*abc",
+            "dir/*/x",
+            "dir*/x",
+            "源*",
+            "a+b",
+            "foo.bar",
+            "a?b",
+            "[ab]*",
+            "**/*.rs",
+            "a**b",
+            "**",
+            "**/",
+            "dir/**",
+            "dir/**/x",
+            "a**/b",
+            "dir/**/*.rs",
+            "**/*",
+            "***/foo",
+            "a**/b/c",
+            r"\*",
+            r"\[",
+            "a[*]",
+        ] {
+            let glob = Glob::compile(pat).unwrap();
+            let reference = glob_to_regex(pat).unwrap();
+            for text in [
+                "",
+                "/",
+                "a",
+                "ab",
+                "a/b",
+                "a\nb",
+                "abc",
+                "abcabc",
+                "dir//x",
+                "dir/a/x",
+                "dir/a/b/x",
+                "dir/a.rs",
+                "dir/\n/b.rs",
+                "dir/a/\n.rs",
+                "dir/a/b.rs",
+                "dir/\n/x",
+                "dir/a/b/c",
+                "a/b/c",
+                ".rs",
+                "a.rs",
+                "源文",
+                "a+b",
+                "foo.bar",
+                "*",
+                "[",
+                "a*",
+                "a.rs\n",
+            ] {
+                assert_eq!(
+                    glob.is_match(text),
+                    reference.is_match(text),
+                    "{pat:?} / {text:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignore_runs_preserve_negation_order_and_nested_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
+        let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
+        for sub in ["build", "src", "src/build", "src/build/cache"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for name in [
+            "build/a.rs",
+            "build/b.rs",
+            "src/build/a.rs",
+            "src/build/b.rs",
+            "src/build/cache/x.rs",
+            "src/c.rs",
+            "src/d.rs",
+        ] {
+            fs::write(root.join(name), "target\n").unwrap();
+        }
+        fs::write(
+            root.join(".gitignore"),
+            "*.rs\n!src/**\nsrc/c.rs\nbuild/*.rs\n!build/a.rs\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/.gitignore"),
+            "build/a.rs\nbuild/cache/\n!c.rs\nbuild/*.tmp\nbuild/**/z.rs\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/.ignore"), "build/*.bin\nbuild/tmp/\nd.rs\n").unwrap();
+        let out = exec(&ctx, json!({"pattern":"target"})).await.unwrap();
+        assert_eq!(out["total"], 3);
+        let text = out["output"].as_str().unwrap();
+        for path in ["build/a.rs", "src/build/b.rs", "src/c.rs"] {
+            assert!(text.contains(path), "{text}");
+        }
+        assert!(!text.contains("src/build/a.rs"));
+    }
+
+    #[tokio::test]
+    async fn block_scan_preserves_boundaries_line_numbers_and_late_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
+        let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
+        let mut data = b"skip\r\n".repeat(10_000);
+        data.resize(65533, b'a');
+        data.extend_from_slice(b"needle\nno\xffmatch\nneedle\nneedle\n");
+        data.extend_from_slice(&b"x\n".repeat(100_000));
+        data.extend_from_slice(&vec![b'x'; MAX_LINE + 10]);
+        fs::write(root.join("log"), data).unwrap();
+        for (limit, context) in [(1, 0), (2, 2), (10, 5)] {
+            let query =
+                |pattern| json!({"pattern":pattern,"path":"log","limit":limit,"context":context});
+            let out = exec(&ctx, query("needle")).await.unwrap();
+            let mut reference = exec(&ctx, query("^.*needle")).await.unwrap();
+            reference["title"] = json!("needle");
+            assert_eq!(out, reference);
+            assert!(out.to_string().contains("oversized logical line"));
+        }
     }
 }

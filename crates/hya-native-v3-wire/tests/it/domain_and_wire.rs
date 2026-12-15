@@ -140,6 +140,93 @@ fn provider_anchor_ignores_usage_before_the_latest_compaction() {
 }
 
 #[test]
+fn context_pressure_matches_usage_and_full_estimation_across_batch_boundaries() {
+    use ReasoningReplayPolicy as Policy;
+    let row = |id, usage| Message::Assistant {
+        id,
+        agent: "a".into(),
+        model: "m".into(),
+        parts: vec![
+            Part::Reasoning {
+                id: PartId::new(),
+                text: "analysis".into(),
+                provider_data: Some(
+                    json!({"type":"reasoning","encrypted_content":"abc123".repeat(40)}),
+                ),
+            },
+            Part::Text {
+                id: PartId::new(),
+                text: "tool output".repeat(25),
+            },
+        ],
+        tokens: usage,
+        last_round: None,
+        last_step_start: Some(0),
+        finish: None,
+    };
+    for mode in [
+        TokenAccountingMode::Provider,
+        TokenAccountingMode::Auto,
+        TokenAccountingMode::Estimate,
+    ] {
+        let acct = TokenAccounting::new(mode);
+        for same in [true, false] {
+            for input in [1, 64, 100, 50000] {
+                let id = MessageId::new();
+                let usage = TokenUsage {
+                    input,
+                    reasoning: 25,
+                    ..Default::default()
+                };
+                let msgs = [
+                    row(id, Some(usage)),
+                    row(if same { id } else { MessageId::new() }, None),
+                    Message::User {
+                        id: MessageId::new(),
+                        parts: vec![
+                            Part::Text {
+                                id: PartId::new(),
+                                text: "[hya] Goal ".into(),
+                            },
+                            Part::Text {
+                                id: PartId::new(),
+                                text: "checkpoint: follow-up".into(),
+                            },
+                        ],
+                    },
+                ];
+                for policy in [
+                    Policy::None,
+                    Policy::ProviderData,
+                    Policy::SignedCurrentTurn,
+                    Policy::GoogleThought,
+                    Policy::ReasoningContent,
+                ] {
+                    for report in [false, true] {
+                        let reported =
+                            acct.tokens_in_use_with_reasoning_policy(&msgs, report, policy);
+                        let estimate = acct.estimate_with_reasoning_policy(&msgs, policy);
+                        if reported.source == TokenSource::Estimate {
+                            assert_eq!(reported.tokens, estimate);
+                        }
+                        let expected = if mode == TokenAccountingMode::Auto {
+                            reported.tokens.max(estimate)
+                        } else {
+                            reported.tokens
+                        };
+                        assert_eq!(
+                            acct.pressure_tokens(&msgs, report, policy),
+                            expected,
+                            "{mode:?} {report} {input} {same} {policy:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn encrypted_reasoning_counts_the_measured_total_once_and_keeps_metadata() {
     use TokenAccountingMode::{Auto, Estimate};
     let estimate = |mode, usage, size, summary| {
