@@ -4,7 +4,7 @@
 Usage: python3 scripts/check-changed.py [--base main] [--dry-run]
 
 Changed crates get `cargo fmt --check`, `cargo test -p` and `cargo clippy -p`; changed Bun
-packages get their typecheck and tests; `proto/hya/v2` regenerates the API.
+packages get their typecheck and tests. Shared schema changes check each consuming generator.
 Direct dependents of a changed public API are not run automatically: list
 them with `cargo tree --workspace -i <crate> --depth 1 -e normal,dev --prefix none`.
 CI runs the full suite.
@@ -56,11 +56,16 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         out.append((".", "cargo run -p xtask -- gen-api"))
         crates.update(("xtask", "hya-api"))
     if shared or any(f.startswith("proto/hya/relay/v1/") for f in files):
-        crates.add("hya-relay-net")
+        out.append((".", "cargo run -p xtask -- gen-relay"))
+        crates.update(("xtask", "hya-relay-net"))
     if any(f.startswith("crates/hya-native-v3-wire/src/protojson") for f in files):
         crates.add("hya-api")
-    if "crates/hya-native-v3-wire/src/dispatch_gen.rs" in files:
-        crates.add("xtask")
+    if shared or any(f.startswith("proto/hya/native/v3/") for f in files) or {
+        "crates/hya-native-v3-wire/src/dispatch_gen.rs",
+        "crates/hya-native-v3-wire/src/gen/descriptor.bin",
+    }.intersection(files):
+        out.append((".", "cargo run -p xtask -- check-native"))
+        crates.update(("xtask", "hya-native-v3-wire"))
     for crate in sorted(crates):
         if crate == "hya-e2e":
             out.append((".", "echo 'hya-e2e: run the touched module: cargo test -p hya-e2e --test it <pNN_module>::'"))

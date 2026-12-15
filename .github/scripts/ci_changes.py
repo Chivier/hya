@@ -174,6 +174,7 @@ ABI_V3_FILES = {
     "rust-toolchain.toml",
     "versions.toml",
     "crates/xtask/src/package_abi_v3_sdk.rs",
+    "proto/hya/codegen.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep

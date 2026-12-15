@@ -74,8 +74,9 @@ fn generate(root: &Path, check: bool, baseline: Option<&[u8]>) -> Result<()> {
         &ifaces,
         &policy,
     )?;
+    let dest = root.join(GENERATED);
     if check {
-        output_file(&root.join(GENERATED).join(EMBEDDED), &bytes, true)?;
+        output_file(&dest.join(EMBEDDED), &bytes, true)?;
     }
 
     let (_, c) = dispatch_sources(&ifaces)?;
@@ -89,12 +90,13 @@ fn generate(root: &Path, check: bool, baseline: Option<&[u8]>) -> Result<()> {
         .context("missing dispatch end marker")?;
     let header_src = format!("{prefix}{START}{c}{END}{suffix}");
 
-    let dest = root.join(GENERATED);
     if !check {
         fs::create_dir_all(&dest)?;
     }
     output_file(&header, header_src.as_bytes(), check)?;
-    output_file(&dest.join(EMBEDDED), &bytes, check)?;
+    if !check {
+        output_file(&dest.join(EMBEDDED), &bytes, false)?;
+    }
     output_file(&lock, &bytes, check)?;
     let methods: usize = ifaces.values().map(|(_, s)| s.methods.len()).sum();
     let tag = if check { "check-native" } else { "gen-native" };

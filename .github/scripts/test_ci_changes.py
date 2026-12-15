@@ -90,7 +90,7 @@ class ClassifyPathsTests(unittest.TestCase):
             (["crates/hya-tools/src/code_mode/mod.rs"], ScopeResult(rust=True)),
             (["CHANGELOG.md"], ScopeResult(rust=True)),
             (["proto/hya/v2/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
-            (["proto/hya/codegen.rs"], ScopeResult(rust=True, frontend=True, docs=True)),
+            (["proto/hya/codegen.rs"], ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)),
             (["proto/hya/v2_contract.rs"], ScopeResult(rust=True, frontend=True, docs=True)),
             (["proto/hya/v1/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
             (["proto/hya/native/v3/host.proto"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
