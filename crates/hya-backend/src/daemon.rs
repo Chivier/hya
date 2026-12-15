@@ -13,8 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::future::BoxFuture;
+pub(crate) use hya_daemon::discovery::{
+    DiscoveredLaunch, DiscoveredRelay, Discovery, ProfileLaunchSource, log_path, paths,
+    read_discovery,
+};
 use hya_native_v3_wire::domain::SessionId;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -64,45 +67,6 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ProfileLaunchSource {
-    #[default]
-    Base,
-    Env,
-    Cli,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DiscoveredLaunch {
-    #[serde(default)]
-    pub(crate) profile_source: ProfileLaunchSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) explicit_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) config: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Discovery {
-    pub(crate) url: String,
-    pub(crate) pid: u32,
-    pub(crate) version: String,
-    pub(crate) started_at: u64,
-    #[serde(default)]
-    pub(crate) generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) instance_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) relay: Option<DiscoveredRelay>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) allow_hosts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) launch: Option<DiscoveredLaunch>,
-}
-
 pub(crate) fn current_launch() -> DiscoveredLaunch {
     let (profile_source, explicit_profile) = if let Some(p) = crate::app::config::cli_profile() {
         (ProfileLaunchSource::Cli, Some(p))
@@ -118,33 +82,6 @@ pub(crate) fn current_launch() -> DiscoveredLaunch {
         explicit_profile,
         config,
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DiscoveredRelay {
-    pub(crate) proxy_url: String,
-    #[serde(default = "auto_t")]
-    pub(crate) transport: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ca: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) ephemeral: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) heartbeat_secs: Option<u64>,
-}
-fn auto_t() -> String {
-    "auto".into()
-}
-
-pub(crate) fn paths(db: &str) -> Option<DatabasePaths> {
-    crate::store::database_paths(db).ok().flatten()
-}
-pub(crate) fn log_path(db: &str) -> Option<PathBuf> {
-    paths(db).map(|p| p.log)
-}
-pub(crate) fn read_discovery(p: &Path) -> Option<Discovery> {
-    serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
 
 struct DbLock {
@@ -1738,7 +1675,7 @@ pub(crate) async fn cmd_serve(
                 // event codec downgrades while active sessions are pinned, while allowing
                 // zero-downtime FD handoff when pinned_sessions is empty.
                 let pre_pinned = collect_pinned_sessions(rt.app_state()).await;
-                let inherited_pinned_count = draining_peers.all_pinned_sessions().len();
+                let inherited_pinned_count = draining_peers.pinned_session_count();
                 let pre_total_pinned = pre_pinned.len() + inherited_pinned_count;
                 if migration_class == MigrationCompat::BreakingRequiresDrain && pre_total_pinned > 0
                 {

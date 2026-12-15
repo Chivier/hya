@@ -588,28 +588,28 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Attempts to acquire an exclusive non-blocking lock on `lease_path` if the file exists.
-/// Returns `Ok(Some(file))` when locked, `Ok(None)` if `.lease` does not exist, or `Err(())` if
-/// another process currently holds a lease (`WouldBlock`).
-/// Attempts to acquire an exclusive non-blocking `flock` on `lease_path` so the caller can
-/// safely remove the owning directory while holding the returned guard. Returns `Err(())` if
-/// another process currently holds a shared lease (or if the lease file cannot be opened).
-pub(crate) fn try_lock_for_removal(lease_path: &Path) -> std::result::Result<Option<File>, ()> {
-    let file = match OpenOptions::new()
+/// Remove a release or runtime under its exclusive lease. A missing lease
+/// permits removal. Return `Ok(false)` if the lease is busy or inaccessible.
+pub fn remove_if_unleased(path: &Path) -> std::io::Result<bool> {
+    let lease = path.join(LEASE_FILE);
+    let _guard = match OpenOptions::new()
         .read(true)
         .write(true)
-        .open(lease_path)
-        .or_else(|_| File::open(lease_path))
+        .open(&lease)
+        .or_else(|_| File::open(&lease))
     {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
+        Ok(file) => {
+            set_cloexec(&file);
+            if file.try_lock().is_err() {
+                return Ok(false);
+            }
+            Some(file)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => return Ok(false),
     };
-    set_cloexec(&file);
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(_) => Err(()),
-    }
+    fs::remove_dir_all(path)?;
+    Ok(true)
 }
 
 /// Runs lease-gated garbage collection on `<prefix>/lib/hya/releases` and
@@ -693,16 +693,10 @@ pub fn gc_releases_locked(prefix: &Path) -> Result<GcReport> {
             continue;
         }
 
-        let lease_path = path.join(LEASE_FILE);
-        match try_lock_for_removal(&lease_path) {
-            Ok(_lease_guard) => {
-                if fs::remove_dir_all(&path).is_ok() {
-                    report.removed_releases.push(name);
-                }
-            }
-            Err(()) => {
-                report.skipped_leased_releases.push(name);
-            }
+        match remove_if_unleased(&path) {
+            Ok(true) => report.removed_releases.push(name),
+            Ok(false) => report.skipped_leased_releases.push(name),
+            Err(_) => {}
         }
     }
 
@@ -735,15 +729,10 @@ pub fn gc_releases_locked(prefix: &Path) -> Result<GcReport> {
                 continue;
             }
             let rel_name = format!("{kind}/{}", ent.file_name().to_string_lossy());
-            match try_lock_for_removal(&path.join(LEASE_FILE)) {
-                Ok(_lease_guard) => {
-                    if fs::remove_dir_all(&path).is_ok() {
-                        report.removed_runtimes.push(rel_name);
-                    }
-                }
-                Err(()) => {
-                    report.skipped_leased_runtimes.push(rel_name);
-                }
+            match remove_if_unleased(&path) {
+                Ok(true) => report.removed_runtimes.push(rel_name),
+                Ok(false) => report.skipped_leased_runtimes.push(rel_name),
+                Err(_) => {}
             }
         }
     }

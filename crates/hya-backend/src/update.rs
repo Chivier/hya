@@ -705,12 +705,7 @@ impl Drop for StagedImmutableRelease {
         }
         // Never remove a release directory while any process holds a shared `.lease` flock.
         // Defer cleanup to lease-gated GC (`install_layout::gc_releases`) once the holder exits.
-        let Ok(_lease_guard) =
-            install_layout::try_lock_for_removal(&self.release_dir.join(LEASE_FILE))
-        else {
-            return;
-        };
-        if let Err(e) = fs::remove_dir_all(&self.release_dir) {
+        if let Err(e) = install_layout::remove_if_unleased(&self.release_dir) {
             eprintln!(
                 "hya update: remove uncommitted release {}: {e}",
                 self.release_dir.display()

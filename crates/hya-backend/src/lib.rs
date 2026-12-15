@@ -5,7 +5,7 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
-pub mod install_layout;
+pub use hya_daemon::install_layout;
 pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
@@ -23,7 +23,7 @@ mod admin;
 mod bundle_cli;
 mod cli_args;
 mod daemon;
-mod daemon_handoff;
+use hya_daemon::handoff as daemon_handoff;
 mod frontend;
 mod headless;
 mod private_store;
