@@ -37,7 +37,7 @@ use crate::core_kernel::{
         round::CompleteText,
     },
 };
-use crate::engine::generation::GenerationPatch;
+use crate::engine::generation::publish_generation;
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, GenerationId,
     HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeRegistry, SessionGenerationInfo,
@@ -285,7 +285,7 @@ fn model_fallbacks(
 #[derive(Clone)]
 pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
-    store: SessionStore,
+    store: Arc<SessionStore>,
     pure_context: bool,
     action_mode: Option<crate::core_kernel::kernel::request::ActionView>,
     // An explicit, closed execution surface on a per-request engine clone.
@@ -304,7 +304,7 @@ pub struct SessionEngine {
     runtime: Arc<RuntimeRegistry>,
     catalog_refresh: Option<Arc<dyn RuntimeCatalogRefresh>>,
     scope_invalidations: Arc<scope_binding::ScopeInvalidations>,
-    permission: PermissionPlane,
+    permission: Arc<PermissionPlane>,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
     service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
@@ -385,8 +385,9 @@ impl SessionEngine {
             InteractionPlane::new(),
             Arc::<permissions::SessionPermissions>::default(),
         );
+        let store = Arc::new(store);
         let turn_gate = Arc::new(turn_gate::TurnGate::new(
-            store.clone(),
+            Arc::clone(&store),
             Arc::clone(&session_permissions.grants),
             bus.clone(),
         ));
@@ -412,20 +413,19 @@ impl SessionEngine {
         {
             let gen_swap = Arc::clone(&generation);
             let gen_seq = Arc::clone(&generation_seq);
-            let store_obs = store.clone();
+            let store_obs = Arc::clone(&store);
             let rt_weak = Arc::downgrade(&runtime);
             runtime.add_publish_observer(Arc::new(move |snap| {
                 let next_id = gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let reducers = store_obs.current_reducer_registry();
                 let known_tools = rt_weak.upgrade().map(|r| r.known_bundle_tools_snapshot());
-                GenerationPatch {
+                publish_generation!(
+                    gen_swap,
                     id: Some(&next_id),
                     snapshot: Some(&snap),
                     reducers: Some(&reducers),
                     known_bundle_tools: known_tools.as_ref(),
-                    ..Default::default()
-                }
-                .publish(&gen_swap);
+                );
             }));
         }
         Self {
@@ -444,7 +444,7 @@ impl SessionEngine {
             runtime,
             catalog_refresh: None,
             scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
-            permission,
+            permission: Arc::new(permission),
             session_permissions,
             interaction,
             service_leases: Arc::default(),
@@ -495,15 +495,14 @@ impl SessionEngine {
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
     fn sync_builder_generation(&self) {
-        GenerationPatch {
+        publish_generation!(
+            self.generation,
             model_fallbacks: Some(&self.model_fallbacks),
             global_reasoning: Some(&self.global_reasoning),
             code_tool: Some(&self.code_tool),
             model_categories: Some(&self.model_categories),
             base_hooks: Some(&self.hooks),
-            ..Default::default()
-        }
-        .publish(&self.generation);
+        );
     }
     pub fn with_model_categories(mut self, model_categories: Arc<CategoryRegistry>) -> Self {
         self.model_categories = model_categories;
@@ -516,11 +515,7 @@ impl SessionEngine {
         self
     }
     pub fn with_compact_max_context(self, compact_max_context: u32) -> Self {
-        GenerationPatch {
-            compact_max_context: Some(&compact_max_context),
-            ..Default::default()
-        }
-        .publish(&self.generation);
+        publish_generation!(self.generation, compact_max_context: Some(&compact_max_context));
         self
     }
     pub fn with_hook_chain(mut self, hooks: HookChain) -> Self {
@@ -622,7 +617,8 @@ impl SessionEngine {
                 exclusive,
             })
         });
-        GenerationPatch {
+        publish_generation!(
+            self.generation,
             id: Some(&next_id),
             model_fallbacks: fallbacks.as_ref(),
             global_reasoning: update.global_reasoning.as_ref(),
@@ -631,9 +627,7 @@ impl SessionEngine {
             code_tool: code_tool.as_ref(),
             model_categories: update.model_categories.as_ref(),
             base_hooks: update.base_hooks.as_ref(),
-            ..Default::default()
-        }
-        .publish(&self.generation);
+        );
         next_id
     }
     /// Publish a new [`crate::store::ReducerRegistry`] into both the store
@@ -641,12 +635,7 @@ impl SessionEngine {
     pub fn publish_reducers(&self, reducers: crate::store::ReducerRegistry) -> GenerationId {
         self.store.set_reducer_registry(&reducers);
         let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        GenerationPatch {
-            id: Some(&next_id),
-            reducers: Some(&reducers),
-            ..Default::default()
-        }
-        .publish(&self.generation);
+        publish_generation!(self.generation, id: Some(&next_id), reducers: Some(&reducers));
         next_id
     }
     getters! {
@@ -1032,12 +1021,11 @@ impl SessionEngine {
         });
         let latest_providers = self.providers.snapshot();
         let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        GenerationPatch {
+        publish_generation!(
+            self.generation,
             id: Some(&next_id),
             providers: Some(&latest_providers),
-            ..Default::default()
-        }
-        .publish(&self.generation);
+        );
     }
     pub async fn probe_model(
         &self,

@@ -1,6 +1,6 @@
 use super::SessionEngine;
 use crate::core_kernel::CoreError;
-use crate::engine::generation::{GenerationPatch, RuntimeGeneration};
+use crate::engine::generation::{RuntimeGeneration, publish_generation};
 use crate::engine::runtime_registry::BundleSelection;
 use hya_native_v3_wire::domain::SessionId;
 use std::collections::{HashMap, HashSet};
@@ -279,11 +279,7 @@ impl SessionEngine {
     }
 
     pub fn with_bundle_session_idle(self, idle: Duration) -> Self {
-        GenerationPatch {
-            bundle_session_idle: Some(&idle),
-            ..Default::default()
-        }
-        .publish(&self.generation);
+        publish_generation!(self.generation, bundle_session_idle: Some(&idle));
         self
     }
 }

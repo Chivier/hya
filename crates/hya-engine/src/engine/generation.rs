@@ -72,8 +72,7 @@ pub struct RuntimeConfigUpdate {
     pub base_hooks: Option<Arc<HookChain>>,
 }
 
-// Keep the immutable snapshot and its borrowed updates in sync. Omitted
-// fields must come from the winning snapshot on *each* ArcSwap retry.
+// Borrow every field, replace only those supplied and clone each final value once.
 macro_rules! generation {
     ($(#[$doc:meta])* pub struct RuntimeGeneration {
         $($(#[$attr:meta])* $vis:vis $field:ident: $ty:ty,)+
@@ -83,23 +82,37 @@ macro_rules! generation {
             $($(#[$attr])* $vis $field: $ty,)+
         }
 
-        #[derive(Default)]
-        pub(super) struct GenerationPatch<'a> {
-            $(pub $field: Option<&'a $ty>,)+
+        pub(super) struct GenerationRefs<'a> {
+            $(pub $field: &'a $ty,)+
         }
 
-        impl GenerationPatch<'_> {
-            pub(super) fn publish(&self, target: &arc_swap::ArcSwap<RuntimeGeneration>) {
-                target.rcu(|cur| Arc::new(RuntimeGeneration {
-                    $($field: match self.$field {
-                        Some(v) => Clone::clone(v),
-                        None => Clone::clone(&cur.$field),
-                    },)+
-                }));
+        impl RuntimeGeneration {
+            #[inline(always)]
+            pub(super) fn fields(&self) -> GenerationRefs<'_> {
+                GenerationRefs { $($field: &self.$field,)+ }
+            }
+        }
+
+        impl GenerationRefs<'_> {
+            #[inline(always)]
+            pub(super) fn snapshot(self) -> Arc<RuntimeGeneration> {
+                Arc::new(RuntimeGeneration { $($field: Clone::clone(self.$field),)+ })
             }
         }
     };
 }
+
+// Build the change inside the RCU retry so it always borrows the winning snapshot.
+macro_rules! publish_generation {
+    ($target:expr, $($field:ident: $value:expr),+ $(,)?) => {
+        $target.rcu(|cur| {
+            let mut fields = cur.fields();
+            $(if let Some(v) = $value { fields.$field = v; })+
+            fields.snapshot()
+        });
+    };
+}
+pub(super) use publish_generation;
 
 generation! {
     /// Complete, immutable runtime generation snapshot pinned to session trees.

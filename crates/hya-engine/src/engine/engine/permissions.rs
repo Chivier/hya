@@ -608,7 +608,7 @@ impl SessionEngine {
         }
         let (state, store) = (
             self.permission_mode_revisions.for_root(root),
-            self.store.clone(),
+            self.store().clone(),
         );
         let envs = tokio::spawn(async move {
             let mut rev = state.lock().await;
@@ -986,7 +986,7 @@ impl SessionEngine {
             (g, p)
         });
         Ok(ToolPermission {
-            store: self.store.clone(),
+            store: self.store().clone(),
             current,
             step,
             approver: Arc::new(LiveModeApprover {
