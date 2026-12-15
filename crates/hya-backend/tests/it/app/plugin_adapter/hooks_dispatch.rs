@@ -750,10 +750,7 @@ for line in sys.stdin:
         let provider = Arc::new(FakeProvider::scripted_turns(vec![
             ["a", "b"]
                 .into_iter()
-                .map(|path| FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({"path": path}),
-                })
+                .map(|path| FakeStep::tool("read", json!({"path": path})))
                 .collect(),
             vec![FakeStep::Text("done".into())],
         ]));

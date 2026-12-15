@@ -111,13 +111,10 @@ impl SidecarHandle for HookSidecar {
 #[tokio::test]
 async fn a_round_rebind_keeps_the_scope_pin_on_the_activation_chain() {
     let provider = Arc::new(PinProbe {
-        inner: FakeProvider::scripted_turns(vec![vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": "x"}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ]]),
+        inner: FakeProvider::scripted_turns(vec![FakeStep::tool_round(
+            "read",
+            json!({"path": "x"}),
+        )]),
         runtime: OnceLock::new(),
         seen: Mutex::default(),
     });

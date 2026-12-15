@@ -372,10 +372,7 @@ impl Provider for RecordingProvider {
             let mut steps: Vec<FakeStep> = self
                 .first_round_tools
                 .iter()
-                .map(|(name, input)| FakeStep::ToolCall {
-                    name: name.clone(),
-                    input: input.clone(),
-                })
+                .map(|(name, input)| FakeStep::tool(name.clone(), input.clone()))
                 .collect();
             steps.push(FakeStep::Finish(FinishReason::ToolCalls));
             return Ok(Box::pin(stream::iter(
@@ -3582,14 +3579,8 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
             let script = if call == 0 {
                 self.release_first.notified().await;
                 vec![
-                    FakeStep::ToolCall {
-                        name: "generation_n".into(),
-                        input: json!({}),
-                    },
-                    FakeStep::ToolCall {
-                        name: "skill".into(),
-                        input: json!({ "name": "skill_n" }),
-                    },
+                    FakeStep::tool("generation_n", json!({})),
+                    FakeStep::tool("skill", json!({ "name": "skill_n" })),
                     FakeStep::Finish(FinishReason::ToolCalls),
                 ]
             } else {
@@ -4595,13 +4586,7 @@ async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss()
             ..SidecarSpy::default()
         });
         let prov = Arc::new(FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "echo".into(),
-                    input: json!({}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
+            FakeStep::tool_round("echo", json!({})),
             vec![FakeStep::Finish(FinishReason::Stop)],
         ]));
         let eng = sidecar_engine(prov, spy.clone()).await;

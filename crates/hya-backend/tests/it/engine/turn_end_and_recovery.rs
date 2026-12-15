@@ -109,10 +109,7 @@ impl Provider for ScriptProvider {
             Some(Script::Write) => Ok(Box::pin(stream::iter(
                 FakeProvider::materialize(
                     &[
-                        FakeStep::ToolCall {
-                            name: "write".into(),
-                            input: json!({"path": "partial.txt", "content": "saved"}),
-                        },
+                        FakeStep::tool("write", json!({"path": "partial.txt", "content": "saved"})),
                         FakeStep::Finish(FinishReason::ToolCalls),
                     ],
                     session,
@@ -123,10 +120,7 @@ impl Provider for ScriptProvider {
             ))),
             Some(Script::WriteThree) => {
                 let mut steps: Vec<_> = ["a.txt", "b.txt", "c.txt"]
-                    .map(|path| FakeStep::ToolCall {
-                        name: "write".into(),
-                        input: json!({"path": path, "content": "new"}),
-                    })
+                    .map(|path| FakeStep::tool("write", json!({"path": path, "content": "new"})))
                     .into();
                 steps.push(FakeStep::Finish(FinishReason::ToolCalls));
                 let events = FakeProvider::materialize(&steps, session, message);
@@ -175,10 +169,7 @@ impl Provider for ScriptProvider {
             Some(Script::Tool) => {
                 let events = FakeProvider::materialize(
                     &[
-                        FakeStep::ToolCall {
-                            name: "gate_tool".into(),
-                            input: json!({}),
-                        },
+                        FakeStep::tool("gate_tool", json!({})),
                         FakeStep::Finish(FinishReason::ToolCalls),
                     ],
                     session,

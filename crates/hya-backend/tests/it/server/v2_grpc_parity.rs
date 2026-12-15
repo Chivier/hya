@@ -28,10 +28,7 @@ use crate::server::harness::{
 use crate::server::support;
 
 fn parity_provider() -> FakeProvider {
-    FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("grpc parity hello".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]])
+    FakeProvider::scripted_turns(vec![FakeStep::text_round("grpc parity hello")])
 }
 
 async fn parity_state() -> AppState {

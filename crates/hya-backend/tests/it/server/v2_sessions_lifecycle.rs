@@ -1256,17 +1256,8 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
 
 fn write_turn(content: &str) -> Vec<Vec<FakeStep>> {
     vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({"path": "a.txt", "content": content}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round("write", json!({"path": "a.txt", "content": content})),
+        FakeStep::text_round("done"),
     ]
 }
 

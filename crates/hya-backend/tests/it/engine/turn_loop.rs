@@ -48,16 +48,10 @@ async fn text_tool_result_text_round_trip_and_order() {
     let provider = FakeProvider::scripted_turns(vec![
         vec![
             FakeStep::Text("I'll read it".into()),
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: read_input.clone(),
-            },
+            FakeStep::tool("read", read_input.clone()),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("The file says 42 lines".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("The file says 42 lines"),
     ]);
     let engine =
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Read"], &[]))
@@ -118,20 +112,11 @@ async fn text_tool_result_text_round_trip_and_order() {
 async fn turn_continues_past_twenty_five_tool_rounds() {
     let dir = support::TestDir::new("turn-26-rounds");
     let mut scripts: Vec<_> = (0..26)
-        .map(|_| {
-            vec![
-                FakeStep::ToolCall {
-                    name: "unknown".into(),
-                    input: json!({}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ]
-        })
+        .map(|_| FakeStep::tool_round("unknown", json!({})))
         .collect();
-    scripts.push(vec![
-        FakeStep::Text("continued after twenty-five tool rounds".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    scripts.push(FakeStep::text_round(
+        "continued after twenty-five tool rounds",
+    ));
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted_turns(scripts)),
         PermissionPolicy::default(),
@@ -160,10 +145,9 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
 
     // 1. Pre-cancelled turn finishes Cancelled.
     let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(vec![vec![
-            FakeStep::Text("hi".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]])),
+        Arc::new(FakeProvider::scripted_turns(vec![FakeStep::text_round(
+            "hi",
+        )])),
         PermissionPolicy::default(),
     )
     .await;
@@ -258,22 +242,10 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let dir = support::TestDir::new("turn-rewrite");
     let provider = Arc::new(
         FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::Text("detail across the earlier turn ".repeat(7_000)),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("## Changes made\nCompacted first turn".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("second".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("third".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("detail across the earlier turn ".repeat(7_000)),
+            FakeStep::text_round("## Changes made\nCompacted first turn"),
+            FakeStep::text_round("second"),
+            FakeStep::text_round("third"),
         ])
         .with_max_context(40_000),
     );
@@ -485,18 +457,12 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
         .map(|step| {
             vec![
                 FakeStep::Reasoning(format!("thinking step {step}")),
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({ "path": path }),
-                },
+                FakeStep::tool("read", json!({ "path": path })),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ]
         })
         .collect();
-    scripts.push(vec![
-        FakeStep::Text("done".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    scripts.push(FakeStep::text_round("done"));
     let route = CompactTokenizerRoute {
         inner: OpaqueReasoningRoute {
             inner: FakeProvider::scripted_turns(scripts),
@@ -579,23 +545,11 @@ async fn invalid_tool_argument_json_fails_without_running() {
     let dir = support::TestDir::new("turn-bad-json");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: decoded(r#"{"filePath":"a"#),
-            },
+            FakeStep::tool("read", decoded(r#"{"filePath":"a"#)),
             FakeStep::Finish(FinishReason::Length),
         ],
-        vec![
-            FakeStep::ToolCall {
-                name: "optional".into(),
-                input: decoded(r#"{"note":"a"}}"#),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round("optional", decoded(r#"{"note":"a"}}"#)),
+        FakeStep::text_round("done"),
     ]));
     let tools = support::stand_in_registry();
     let optional = Arc::new(Optional::default());
@@ -991,17 +945,8 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
     let resume = Arc::new(Notify::new());
     let provider = GatedArgsProvider {
         inner: FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: input.clone(),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::tool_round("read", input.clone()),
+            FakeStep::text_round("done"),
         ]),
         resume: Arc::clone(&resume),
     };
@@ -1361,24 +1306,15 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     let store = SessionStore::connect_memory().await.unwrap();
     let call_todo = |input: serde_json::Value| {
         vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "todo".into(),
-                    input,
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text("ok".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::tool_round("todo", input),
+            FakeStep::text_round("ok"),
         ]
     };
     let make_engine = |script: Vec<Vec<FakeStep>>| {
         let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
         support::fixture_engine(
             store.clone(),
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(script)))),
+            FakeProvider::scripted_turns(script).router(),
             support::builtin_test_runtime(),
             perm,
             EventBus::default(),

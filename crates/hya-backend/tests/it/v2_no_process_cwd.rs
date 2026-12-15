@@ -22,7 +22,7 @@ use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
+use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -85,10 +85,7 @@ async fn nothing_reads_the_server_process_working_directory() {
             .unwrap();
             std::env::set_current_dir(&cwd).unwrap();
 
-            let provider = FakeProvider::scripted_turns(vec![vec![
-                FakeStep::Text("ok".to_string()),
-                FakeStep::Finish(FinishReason::Stop),
-            ]]);
+            let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
             let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
             let tools = Arc::new(hya_backend::tool::ToolRegistry::default());
             let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());

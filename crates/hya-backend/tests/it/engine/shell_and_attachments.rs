@@ -19,7 +19,7 @@ use hya_backend::engine::hooks::{
 use hya_backend::engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, HttpProvider, Provider, ProviderError,
-    ProviderRouter, RouteCredential,
+    RouteCredential,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
@@ -116,7 +116,7 @@ async fn policy_shell_engine(
     support::TestDir,
 ) {
     let dir = support::TestDir::new("shell-policy");
-    let router = Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![]))));
+    let router = FakeProvider::scripted(vec![]).router();
     let (permission, asks) = PermissionPlane::new(policy);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
@@ -899,18 +899,12 @@ async fn run_scripted_turns(
 async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
     let dir = support::TestDir::new("refusal-context");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::Text("FIRST-REPLY".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("FIRST-REPLY"),
         vec![
             FakeStep::Text("REFUSAL-TEXT".into()),
             FakeStep::Finish(FinishReason::Refusal),
         ],
-        vec![
-            FakeStep::Text("THIRD-REPLY".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("THIRD-REPLY"),
     ]));
     let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
@@ -950,10 +944,7 @@ async fn refused_round_closes_its_tool_calls_as_refused() {
     let dir = support::TestDir::new("refusal-tool");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({ "path": "REFUSED-PATH" }),
-            },
+            FakeStep::tool("read", json!({ "path": "REFUSED-PATH" })),
             FakeStep::Finish(FinishReason::Refusal),
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
@@ -1132,13 +1123,7 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
 
     // 1. Model `bash` tool runs in session_dir.
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({ "command": "pwd" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("bash", json!({ "command": "pwd" })),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let engine = support::engine_with_provider(Arc::new(provider), bash_rules()).await;

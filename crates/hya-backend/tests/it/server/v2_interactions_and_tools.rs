@@ -851,7 +851,7 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
     let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store,
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
+        FakeProvider::scripted(vec![]).router(),
         support::test_runtime(support::hashline_tools()),
         plane.clone(),
         EventBus::default(),
@@ -923,20 +923,11 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
     std::fs::write(&present, "hello tool output").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": present}),
-            },
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": missing}),
-            },
+            FakeStep::tool("read", json!({"path": present})),
+            FakeStep::tool("read", json!({"path": missing})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ]);
     let (state, _, _) =
         state_with_rules(provider, crate::common::policy(&["Read"], &[]), dir.clone()).await;
@@ -1103,13 +1094,10 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
 async fn permission_interactions_name_tool_and_correlate_call_id() {
     let dir = support::tempdir("tool-perm");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({"command": "printf guarded", "timeout": 5000}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round(
+            "bash",
+            json!({"command": "printf guarded", "timeout": 5000}),
+        ),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let (state, asks, _) = state_with_rules(
@@ -1697,13 +1685,7 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
     let file = dir.join("nested.txt");
     std::fs::write(&file, "nested read succeeded").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "nested_read".into(),
-                input: json!({"path": file}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("nested_read", json!({"path": file})),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let tools = support::hashline_tools();

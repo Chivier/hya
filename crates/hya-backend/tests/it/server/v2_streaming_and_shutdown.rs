@@ -870,7 +870,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        FakeProvider::scripted_turns(vec![]).router(),
         support::test_runtime(support::hashline_tools()),
         perm,
         bus.clone(),
@@ -985,10 +985,7 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
     };
     let provider = FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": dir.join("a.txt")}),
-            },
+            FakeStep::tool("read", json!({"path": dir.join("a.txt")})),
             FakeStep::Usage(usage(100, 1000, 50, 20)),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
@@ -1068,31 +1065,16 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
 async fn todo_tool_calls_stream_and_fold_into_todo_read() {
     let dir = support::tempdir("status-todo");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": [{"op": "add", "content": "first"}, {"op": "add", "content": "second"}]}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": [{"op": "status", "id": "1", "status": "in_progress"}]}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": []}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("planned".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "first"}, {"op": "add", "content": "second"}]}),
+        ),
+        FakeStep::tool_round(
+            "todo",
+            json!({"ops": [{"op": "status", "id": "1", "status": "in_progress"}]}),
+        ),
+        FakeStep::tool_round("todo", json!({"ops": []})),
+        FakeStep::text_round("planned"),
     ]);
     let state = status_state(provider, dir.clone()).await;
     let app = router(state.clone());
@@ -1143,12 +1125,7 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     let provider = FakeProvider::scripted_turns(
         ["one", "two", "summary-1", "three", "summary-2"]
             .into_iter()
-            .map(|t| {
-                vec![
-                    FakeStep::Text(t.into()),
-                    FakeStep::Finish(FinishReason::Stop),
-                ]
-            })
+            .map(|t| FakeStep::text_round(t))
             .collect(),
     );
     let state = status_state(provider, dir.clone()).await;

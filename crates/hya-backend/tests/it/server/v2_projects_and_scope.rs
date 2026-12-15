@@ -23,7 +23,6 @@ use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
@@ -636,10 +635,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
 }
 
 async fn nonexistent_cwd_state() -> AppState {
-    let provider = FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("ok".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]);
+    let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
     let (engine, _) = engine_on(
         SessionStore::connect_memory().await.unwrap(),
         provider,
@@ -1284,10 +1280,7 @@ impl RuntimeCatalogRefresh for ProjectBundleRefresh {
 }
 
 async fn catalog_state() -> AppState {
-    let provider = FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("ok".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]);
+    let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(
         SessionEngine::new(

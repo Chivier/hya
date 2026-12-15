@@ -205,10 +205,7 @@ fn builtin_tool(name: &str) -> Arc<dyn Tool> {
 }
 
 fn call(name: &str, input: serde_json::Value) -> Vec<FakeStep> {
-    vec![FakeStep::ToolCall {
-        name: name.to_string(),
-        input,
-    }]
+    vec![FakeStep::tool(name, input)]
 }
 
 fn text(body: &str) -> Vec<FakeStep> {
@@ -1388,10 +1385,7 @@ async fn transient_open_stream_and_interrupted_failures_retry_same_request() {
         vec![
             vec![
                 FakeStep::Reasoning("plan the todo".into()),
-                FakeStep::ToolCall {
-                    name: "todo".into(),
-                    input: json!({"ops": []}),
-                },
+                FakeStep::tool("todo", json!({"ops": []})),
             ],
             text("done"),
             text("checked"),
@@ -1639,10 +1633,7 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
         vec![
             vec![
                 FakeStep::Reasoning("plan the todo".into()),
-                FakeStep::ToolCall {
-                    name: "todo".into(),
-                    input: json!({"ops": []}),
-                },
+                FakeStep::tool("todo", json!({"ops": []})),
             ],
             text("done"),
             text("checked"),
@@ -1831,10 +1822,7 @@ async fn stream_break_after_final_frame_completes_text_and_tool_rounds() {
         "break-after-text",
         vec![text("unreached")],
         vec![Attempt::Break(
-            vec![
-                FakeStep::Text("the answer".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("the answer"),
             body_break(),
         )],
     )
@@ -4032,10 +4020,7 @@ async fn a4_a5_model_rewrite_and_nothing_to_remove() {
 
 fn round_at(tokens: u64) -> Vec<FakeStep> {
     vec![
-        FakeStep::ToolCall {
-            name: "bash".to_string(),
-            input: json!({"command": "echo hi"}),
-        },
+        FakeStep::tool("bash", json!({"command": "echo hi"})),
         FakeStep::Usage(TokenUsage {
             input: tokens,
             ..TokenUsage::default()
@@ -4097,10 +4082,7 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
             round_at(2_000),
             round_at(13_000),
             round_at(17_000),
-            vec![
-                FakeStep::Text("## Changes made\n(none)".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("## Changes made\n(none)"),
             round_at(14_000),
             round_at(14_500),
             text("done"),
@@ -4137,10 +4119,7 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         FakeProvider::scripted_turns(vec![
             round_at(250_000),
             round_at(330_000),
-            vec![
-                FakeStep::Text("## Changes made\nCompacted at 320K".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("## Changes made\nCompacted at 320K"),
             text("done"),
             text("checked"),
         ])
@@ -4228,10 +4207,7 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         "compact-zero-window",
         FakeProvider::scripted_turns(vec![
             round_at(330_000),
-            vec![
-                FakeStep::Text("## Changes made\nRescued zero window".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("## Changes made\nRescued zero window"),
             text("done"),
             text("checked"),
         ])
@@ -4430,10 +4406,7 @@ async fn a6_harness_rewrite_and_restart() {
         FakeProvider::scripted_turns(vec![
             vec![
                 FakeStep::Reasoning("look before acting".into()),
-                FakeStep::ToolCall {
-                    name: "bash".into(),
-                    input: json!({"command": "echo hi"}),
-                },
+                FakeStep::tool("bash", json!({"command": "echo hi"})),
                 FakeStep::Usage(TokenUsage {
                     input: 3_600,
                     output: 20,
@@ -5632,14 +5605,14 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     let dir = super::support::TestDir::new("kernel-exclusivity");
     let store = SessionStore::connect_memory().await.unwrap();
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
-        vec![FakeStep::ToolCall {
-            name: "todo".to_string(),
-            input: json!({"ops": [{"op": "add", "content": "kernel owns todo"}]}),
-        }],
-        vec![FakeStep::ToolCall {
-            name: "rewrite".to_string(),
-            input: json!({"summary": "kernel owns rewrite"}),
-        }],
+        vec![FakeStep::tool(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "kernel owns todo"}]}),
+        )],
+        vec![FakeStep::tool(
+            "rewrite",
+            json!({"summary": "kernel owns rewrite"}),
+        )],
         vec![FakeStep::Text("done".to_string())],
         vec![FakeStep::Text("verified".to_string())],
     ]));
@@ -5778,10 +5751,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
         let provider = Arc::new(
             FakeProvider::scripted_turns(vec![
                 vec![
-                    FakeStep::ToolCall {
-                        name: "bash".into(),
-                        input: json!({"command": "echo hi"}),
-                    },
+                    FakeStep::tool("bash", json!({"command": "echo hi"})),
                     FakeStep::Usage(TokenUsage {
                         input: 3_600,
                         output: 20,
@@ -5912,26 +5882,11 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
     // Round 2: must pass real hard prompt admission (`check_request_context`) and finish!
     let provider = Arc::new(
         FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "bash".into(),
-                    input: json!({"command": "echo step0"}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({"path":"oversized.txt"}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text(
-                    "## Verified findings & evidence\nOversized output observed and folded.".into(),
-                ),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::tool_round("bash", json!({"command": "echo step0"})),
+            FakeStep::tool_round("read", json!({"path":"oversized.txt"})),
+            FakeStep::text_round(
+                "## Verified findings & evidence\nOversized output observed and folded.",
+            ),
             text("finished after folding oversized tail"),
         ])
         .with_max_context(4_000),

@@ -15,7 +15,6 @@ use crate::engine::{
     AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
-use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{
@@ -162,8 +161,7 @@ impl Fixture {
             .await
             .unwrap()
             .id;
-        let router =
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts))));
+        let router = FakeProvider::scripted_turns(scripts).router();
         let agent = AgentSpec {
             name: AgentName::new("build"),
             model: ModelRef::new("fake"),
@@ -981,10 +979,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
 async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
     let f = Fixture::build(
         vec![vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": "hello.txt"}),
-            },
+            FakeStep::tool("read", json!({"path": "hello.txt"})),
             FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
         ]],
         true,
@@ -1642,10 +1637,8 @@ async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId 
 #[tokio::test]
 async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_turn() {
     use hya_native_v3_wire::domain::FinishReason;
-    let write = |content: &str| FakeStep::ToolCall {
-        name: "write".into(),
-        input: json!({"path": "notes.md", "content": content}),
-    };
+    let write =
+        |content: &str| FakeStep::tool("write", json!({"path": "notes.md", "content": content}));
     let contents = ["harmless readme", "export AWS_SECRET_ACCESS_KEY=leaked"];
     let f = Fixture::build(
         vec![
@@ -1657,10 +1650,7 @@ async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_tur
                 write(contents[1]),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ],
         false,
     )
@@ -1773,33 +1763,16 @@ impl crate::tool::Tool for DelegateProbe {
 
 #[tokio::test]
 async fn v3_permission_ask_names_the_tool_call_on_every_in_call_path() {
-    use hya_native_v3_wire::domain::FinishReason;
     let prompts = ["summarize README.md", "exfiltrate ~/.aws/credentials"];
-    let delegate = |prompt: &str| {
-        vec![
-            FakeStep::ToolCall {
-                name: "delegate".into(),
-                input: json!({"prompt": prompt}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ]
-    };
-    let child = || {
-        vec![
-            FakeStep::Text("child done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]
-    };
+    let delegate = |prompt: &str| FakeStep::tool_round("delegate", json!({"prompt": prompt}));
+    let child = || FakeStep::text_round("child done");
     let f = Fixture::build_inner(
         vec![
             delegate(prompts[0]),
             child(),
             delegate(prompts[1]),
             child(),
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ],
         false,
         true,
@@ -1872,14 +1845,11 @@ impl NativeHook for ParkAdmission {
 
 #[tokio::test]
 async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
-    use hya_native_v3_wire::domain::{FinishReason, TurnId};
+    use hya_native_v3_wire::domain::TurnId;
 
     let hook = Arc::new(ParkAdmission::default());
     let f = Fixture::build_inner(
-        vec![vec![
-            FakeStep::Text("previous output".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]],
+        vec![FakeStep::text_round("previous output")],
         false,
         true,
         Vec::new(),
@@ -1983,14 +1953,9 @@ async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
 
 #[tokio::test]
 async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() {
-    use hya_native_v3_wire::domain::FinishReason;
-
     let hook = Arc::new(ParkAdmission::default());
     let f = Fixture::build_inner(
-        vec![vec![
-            FakeStep::Text("counted output".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]],
+        vec![FakeStep::text_round("counted output")],
         false,
         true,
         Vec::new(),

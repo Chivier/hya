@@ -105,25 +105,13 @@ async fn revert_fixture(dir: &Path, script: Vec<Vec<FakeStep>>) -> RevertFixture
 
 fn tool_turn(name: &str, input: serde_json::Value) -> Vec<Vec<FakeStep>> {
     vec![
-        vec![
-            FakeStep::ToolCall {
-                name: name.into(),
-                input,
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round(name, input),
+        FakeStep::text_round("done"),
     ]
 }
 
 fn text_turn(text: &str) -> Vec<Vec<FakeStep>> {
-    vec![vec![
-        FakeStep::Text(text.into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]
+    vec![FakeStep::text_round(text)]
 }
 
 impl RevertFixture {
@@ -862,32 +850,23 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
     script[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"redirected.txt","content":"edited"}),
-        },
+        FakeStep::tool("write", json!({"path":"redirected.txt","content":"edited"})),
     );
     script[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"large.txt", "content":"x".repeat(LARGE)}),
-        },
+        FakeStep::tool(
+            "write",
+            json!({"path":"large.txt", "content":"x".repeat(LARGE)}),
+        ),
     );
     script[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"local.txt", "content":"tool"}),
-        },
+        FakeStep::tool("write", json!({"path":"local.txt", "content":"tool"})),
     );
     let mut first = tool_turn("write", json!({"path":"shared.txt","content":"before"}));
     first[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"large.txt","content":"small"}),
-        },
+        FakeStep::tool("write", json!({"path":"large.txt","content":"small"})),
     );
     first.extend(script);
     let provider = FakeProvider::scripted_turns(first);
@@ -1261,10 +1240,7 @@ async fn undo_keeps_shell_changes_after_an_identical_write() {
     let mut steps = tool_turn("write", json!({"path":"a.txt", "content":"original"}));
     steps[0].insert(
         1,
-        FakeStep::ToolCall {
-            name: "bash".into(),
-            input: json!({"command":"printf shell > a.txt"}),
-        },
+        FakeStep::tool("bash", json!({"command":"printf shell > a.txt"})),
     );
     let f = revert_fixture(dir.path(), steps).await;
     f.prompt("write then run shell").await;
@@ -1285,24 +1261,15 @@ async fn undo_restores_structured_edits_and_leaves_shell_changes() {
     std::fs::write(root.join("structured.txt"), "original").unwrap();
     let script = vec![
         vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({"command": "printf shell > from-shell.txt"}),
-            },
-            FakeStep::ToolCall {
-                name: "edit".into(),
-                input: json!({"path": "structured.txt", "old": "original", "new": "edited"}),
-            },
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({"path": "new.txt", "content": "new"}),
-            },
+            FakeStep::tool("bash", json!({"command": "printf shell > from-shell.txt"})),
+            FakeStep::tool(
+                "edit",
+                json!({"path": "structured.txt", "old": "original", "new": "edited"}),
+            ),
+            FakeStep::tool("write", json!({"path": "new.txt", "content": "new"})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ];
     let fx = revert_fixture(&root, script).await;
     fx.prompt("edit the files").await;
@@ -1437,12 +1404,11 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         let store = SessionStore::connect(db_str).await.unwrap();
         let engine = SessionEngine::new(
             store,
-            Arc::new(
-                ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(tool_turn(
-                    "write",
-                    json!({"path": "a.txt", "content": "after"}),
-                )))),
-            ),
+            FakeProvider::scripted_turns(tool_turn(
+                "write",
+                json!({"path": "a.txt", "content": "after"}),
+            ))
+            .router(),
             support::builtin_test_runtime(),
             perm.clone(),
             EventBus::default(),
@@ -1653,10 +1619,7 @@ impl Provider for UsageProvider {
             UsageOutcome::PreStreamFailure => Err(ProviderError::Transport("reset".into())),
             UsageOutcome::Tool(path, usage) => Ok(wrap(FakeProvider::materialize(
                 &[
-                    FakeStep::ToolCall {
-                        name: "read".into(),
-                        input: json!({ "path": path }),
-                    },
+                    FakeStep::tool("read", json!({ "path": path })),
                     FakeStep::Usage(usage),
                     FakeStep::Finish(FinishReason::ToolCalls),
                 ],
@@ -1985,10 +1948,7 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
 
     for model in ["qwen/family-test", "somecustom/mystery-9b"] {
         let engine = support::engine_with_provider(
-            Arc::new(FakeProvider::scripted(vec![
-                FakeStep::Text("plain answer".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ])),
+            Arc::new(FakeProvider::scripted(FakeStep::text_round("plain answer"))),
             PermissionPolicy::default(),
         )
         .await;

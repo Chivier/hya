@@ -1779,11 +1779,7 @@ mod tests {
             r.binary_base64 = None;
         }
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(
-            ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![FakeStep::Text(
-                "handoff".into(),
-            )]))),
-        );
+        let router = FakeProvider::scripted(vec![FakeStep::Text("handoff".into())]).router();
         let build = |pure: bool| {
             let agent = AgentSpec {
                 name: AgentName::new(crate::engine::BARE_AGENT_ID),

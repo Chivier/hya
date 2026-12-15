@@ -266,10 +266,7 @@ fn path_text(path: &Path) -> String {
 }
 
 fn tool_step(name: &str, input: Value) -> FakeStep {
-    FakeStep::ToolCall {
-        name: name.to_string(),
-        input,
-    }
+    FakeStep::tool(name, input)
 }
 
 fn tool_then_stop(name: &str, input: Value, final_text: Option<&str>) -> Vec<Vec<FakeStep>> {
@@ -449,10 +446,7 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     let file = dir.path().join("foo.txt");
     tokio::fs::write(&file, "42 lines").await.unwrap();
     let mut turns = tool_then_stop("read", json!({ "path": path_text(&file) }), Some("done"));
-    turns.push(vec![
-        FakeStep::Text("child".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    turns.push(FakeStep::text_round("child"));
     let counts = Arc::new(HookCounts::default());
     let lineage = Arc::new(Mutex::new(Vec::new()));
     let engine = support::engine_with_provider(
@@ -637,10 +631,7 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
             tool_step("bash", json!({"command": "true"})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ]);
     let engine =
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Bash"], &[]))
@@ -1099,7 +1090,7 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
         .register(Arc::new(ContextProbe(Arc::clone(&seen))))
         .unwrap();
     let engine = support::engine_with_router_and_runtime(
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)))),
+        FakeProvider::scripted_turns(scripts).router(),
         support::test_runtime(Arc::new(tools)),
         crate::common::policy(&["Tool(context_probe)"], &[]),
     )

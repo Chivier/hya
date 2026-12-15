@@ -13,7 +13,6 @@ use crate::provider_test_support::{FakeProvider, FakeStep};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hya_backend::server::{AppStateBuilder, ShutdownReason, build, router};
-use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
@@ -26,10 +25,9 @@ use crate::server::harness::{
 use crate::server::support;
 
 async fn hello_state() -> AppStateBuilder {
-    state_with_provider(FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("hello from the agent".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]))
+    state_with_provider(FakeProvider::scripted_turns(vec![FakeStep::text_round(
+        "hello from the agent",
+    )]))
     .await
 }
 
@@ -927,18 +925,9 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
 
 async fn tui_hydrate_and_tail_before_message_pagination() {
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::Text("reply one".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-        vec![
-            FakeStep::Text("reply two".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-        vec![
-            FakeStep::Text("reply three".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("reply one"),
+        FakeStep::text_round("reply two"),
+        FakeStep::text_round("reply three"),
     ]);
     let app = router(state_with_provider(provider).await.build());
     let dir = std::env::temp_dir().join(format!(

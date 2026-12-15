@@ -219,10 +219,9 @@ impl Provider for FailingProvider {
 #[tokio::test]
 async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover() {
     // 1. FakeProvider round-trips canonical events and materializes reasoning/tool/usage.
-    let fake_router = ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![
-        FakeStep::Text("Hello world".to_string()),
-        FakeStep::Finish(FinishReason::Stop),
-    ])));
+    let fake_router = ProviderRouter::new().with(Arc::new(FakeProvider::scripted(
+        FakeStep::text_round("Hello world"),
+    )));
     let events: Vec<Event> = fake_router
         .stream(req("fake"), SessionId::new(), MessageId::new())
         .await
@@ -243,10 +242,7 @@ async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover
     let materialized = FakeProvider::materialize(
         &[
             FakeStep::Reasoning("think".to_string()),
-            FakeStep::ToolCall {
-                name: "read".to_string(),
-                input: json!({ "path": "a" }),
-            },
+            FakeStep::tool("read", json!({ "path": "a" })),
             FakeStep::Usage(TokenUsage {
                 input: 1,
                 output: 2,

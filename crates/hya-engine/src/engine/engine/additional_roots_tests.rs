@@ -165,18 +165,12 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
     }
     let file = more.join("file");
     std::fs::write(&file, "before").unwrap();
-    let read = || FakeStep::ToolCall {
-        name: "read".into(),
-        input: json!({"path": file}),
-    };
+    let read = || FakeStep::tool("read", json!({"path": file}));
     let done = || FakeStep::Finish(FinishReason::ToolCalls);
     let provider = FakeProvider::scripted_turns(vec![
         vec![read(), done()],
         vec![
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({"path": file, "content": "after"}),
-            },
+            FakeStep::tool("write", json!({"path": file, "content": "after"})),
             done(),
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
@@ -411,15 +405,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
     }
     let secret = private.join("secret");
     std::fs::write(&secret, "SECRET").unwrap();
-    let read = || {
-        vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": secret}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ]
-    };
+    let read = || FakeStep::tool_round("read", json!({"path": secret}));
     let stop = || vec![FakeStep::Finish(FinishReason::Stop)];
     let provider = FakeProvider::scripted_turns(vec![read(), stop(), read(), stop()]);
     let (engine, mut asks) = engine_on(
