@@ -518,6 +518,7 @@ pub(super) struct GateCtx<'a> {
     pub(super) parent_session: Option<SessionId>,
     pub(super) offered: &'a [ToolSchema],
     pub(super) own_call: bool,
+    pub(super) preview: Option<&'a crate::core_kernel::output_cap::ModelResults>,
 }
 
 impl Deref for GateCtx<'_> {
@@ -1648,7 +1649,19 @@ impl TurnToolGate<'_> {
                                         &execution,
                                         slot,
                                     ));
-                                    let r = body.await;
+                                    let r = match (resolved.tool.name(), ctx.preview) {
+                                        ("bash", Some(model)) => {
+                                            crate::core_kernel::output_cap::BASH_PREVIEW
+                                                .scope(model.preview.clone(), body)
+                                                .await
+                                        }
+                                        ("read", Some(model)) => {
+                                            crate::core_kernel::output_cap::RECENT_ARTIFACTS
+                                                .scope(model.recent.clone(), body)
+                                                .await
+                                        }
+                                        _ => body.await,
+                                    };
                                     lock(&leaf).take();
                                     r
                                 },
@@ -1875,16 +1888,38 @@ impl TurnToolGate<'_> {
         let result = match result {
             Ok(o) if ctx.own_call => Ok(cap_tool_output_with_policy(o, r.policy)),
             Ok(o) => {
-                let may_spill = o
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.len() > 16 * 1024)
+                let mcp = r.call.name.as_str().starts_with("mcp__")
+                    && r.policy == ToolResultPolicy::Default
+                    && !replaced
+                    && o.get("attachments").is_none()
+                    && o.get("output")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| crate::tool::preview::Preview::eligible(s.len() as u64));
+                let may_spill = mcp
+                    || o.get("output")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.len() > 16 * 1024)
                     || o.as_str().is_some_and(|s| s.len() > 16 * 1024);
                 let store = ctx.engine.artifacts.store(ctx.wd());
                 if may_spill {
                     let policy = r.policy;
                     let name = r.call.name.clone();
+                    let preview = ctx
+                        .preview
+                        .filter(|_| mcp)
+                        .map(|model| model.preview.clone());
                     let capped = tokio::task::spawn_blocking(move || {
+                        if let Some(mut preview) = preview {
+                            preview.tokens = preview.tokens.min(1500);
+                            if let Some(result) = crate::core_kernel::output_cap::mcp_preview(
+                                &o,
+                                &store,
+                                name.as_str(),
+                                &preview,
+                            ) {
+                                return result;
+                            }
+                        }
                         cap_tool_output_spilling(o, policy, &store, name.as_str())
                     })
                     .await

@@ -112,7 +112,7 @@ impl Tool for StdTool {
         match self {
             Self::Read => closed(
                 "read",
-                "Read a UTF-8 text file (with optional 1-based offset and limit), directory listing, or image (PNG, JPEG, GIF, WebP; attached for the next step only). `path` also accepts internal handle URIs (`artifact://`, `skill://`, `local://`, which support one projection: `?lines=N`, `?lines=N-M`, `?head=N`, `?tail=N`, `?grep=<pattern>`, or `?q=<.dotted.path>`) or registered custom URI schemes.",
+                "Read a UTF-8 text file (with optional 1-based offset and limit), directory listing, or image (PNG, JPEG, GIF, WebP; attached for the next step only). `path` also accepts internal handle URIs (`artifact://`, `skill://`, `local://`, which support one projection: `?lines=N`, `?lines=N-M`, `?head=N`, `?tail=N`, `?grep=<pattern>`, or `?q=<.dotted.path>`) or registered custom URI schemes. For ranked excerpts use artifact://ID?search=words, up to four comma-separated IDs, or artifact://recent?search=words for recent results.",
                 json!({"path": {"type": "string", "description": "File or directory path (relative to the working directory or absolute) or handle URI"}, "offset": {"type": "integer", "minimum": 1, "description": "Optional 1-based starting line number (or entry number for directories)"}, "limit": {"type": "integer", "minimum": 1, "description": "Optional maximum number of lines (or directory entries) to return"}}),
                 &["path"],
             ),
@@ -130,7 +130,7 @@ impl Tool for StdTool {
             ),
             Self::Bash => closed(
                 BASH,
-                "Run `bash -c` in the workdir (`sh -c` fallback). Use documented command forms literally. When allowed, group independent read-only lookups in one response as separate calls. Wait for prerequisites and approvals before dependent actions or writes. Reuse evidence until the relevant state changes. Foreground calls return when the shell exits. On Linux and macOS, leftover children stop when hya exits. A timeout kills the process group and returns captured output. Output above 30,000 bytes shows the first 10,000 and last 20,000 bytes plus the full output path. `background: true` returns a job id and a log under `.hya/jobs/`. Headless waits for finite jobs and delivers completion notices, up to the final window when budgeted. For a server or watcher that must survive headless exit, set `background: true, service: true`. Check readiness in a separate foreground call, for example by curling its port. Manage jobs with `job`.",
+                "Run `bash -c` in the workdir (`sh -c` fallback). Use documented command forms literally. When allowed, group independent read-only lookups in one response as separate calls. Wait for prerequisites and approvals before dependent actions or writes. Reuse evidence until the relevant state changes. Foreground calls return when the shell exits. On Linux and macOS, leftover children stop when hya exits. A timeout kills the process group and returns captured output. Large foreground results may show selected lines and a read handle. Otherwise output over 30,000 bytes shows the first 10,000 and last 20,000 bytes plus the capture path. `background: true` returns a job id and a log under `.hya/jobs/`. Headless waits for finite jobs and delivers completion notices, up to the final window when budgeted. For a server or watcher that must survive headless exit, set `background: true, service: true`. Check readiness in a separate foreground call, for example by curling its port. Manage jobs with `job`.",
                 json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Seconds (foreground default {}). The run budget can shorten it. Optional for finite jobs. Omit with service: true.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}, "service": {"type": "boolean", "description": "Survive headless exit. Requires background: true. Omit tty and timeout."}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Finite background jobs only: enable job input in a terminal (default false)"}}),
                 &["command"],
             ),
@@ -961,6 +961,148 @@ mod tests {
             for (a, b) in [(&command, &effect), (&effect, &command)] {
                 assert_eq!(ToolCallEffects::waits_for_earlier(Some(a), Some(b)), exists);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn ranked_bash_boundaries_and_storage_failure_preserve_the_result() {
+        use crate::core_kernel::output_cap::BASH_PREVIEW;
+        use crate::tool::preview::Preview;
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
+        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        for (size, blocked) in [(4096, false), (4097, false), (4097, true)] {
+            let body = "x".repeat(size);
+            fs::write(dir.path().join("log"), &body).unwrap();
+            if blocked {
+                fs::rename(dir.path().join(".hya"), dir.path().join("old")).unwrap();
+                fs::write(dir.path().join(".hya"), "not a directory").unwrap();
+            }
+            let out = BASH_PREVIEW
+                .scope(
+                    Preview::new(1000, String::new()),
+                    StdTool::Bash.execute(&ctx, json!({"command":"cat log"})),
+                )
+                .await
+                .unwrap();
+            if size == 4096 || blocked {
+                assert_eq!(out["output"], format!("{body}\n[exit code: 0]"));
+                assert!(out["metadata"].get("artifact").is_none());
+            } else {
+                assert_eq!(out["metadata"]["originalBytes"], 4097);
+                assert_eq!(out["metadata"]["compressionStrategy"], "ranked");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_search_authorizes_every_source_before_loading_any() {
+        use crate::tool::PermissionRuleSpec;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = PermissionPolicy::compile(PermissionRuleSpec {
+            deny: vec!["Read(*secret)".into()],
+            ..PermissionRuleSpec::default()
+        })
+        .unwrap();
+        let ctx = ToolCtx::new(
+            dir.path().to_owned(),
+            PermissionPlane::new(policy).0,
+            CancellationToken::new(),
+        );
+        let err = StdTool::Read
+            .execute(
+                &ctx,
+                json!({"path":"artifact://absent,secret?search=needle"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Permission(_)), "{err}");
+        for path in [
+            "artifact://a,b,c,d,e?search=error",
+            "artifact://recent?search=error",
+            "artifact://foo.txt?search=error",
+            "artifact://tool_1_2_3.txt.meta.json?search=error",
+            "artifact://../a?search=error",
+            "artifact://id?search=   ",
+            "local://id?search=foo",
+        ] {
+            assert!(
+                StdTool::Read
+                    .execute(&ctx, json!({"path":path}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ranked_bash_keeps_raw_bytes_and_supports_explicit_cross_artifact_search() {
+        use crate::core_kernel::output_cap::BASH_PREVIEW;
+        use crate::tool::preview::Preview;
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
+        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let mut ids = Vec::new();
+        for n in [200, 3000] {
+            let body = (0..n)
+                .map(|i| {
+                    if i == n / 2 {
+                        format!("ERROR job={i} payment timeout\n")
+                    } else {
+                        format!("INFO job={i} payment completed\n")
+                    }
+                })
+                .collect::<String>();
+            fs::write(dir.path().join("log"), &body).unwrap();
+            let input = json!({"command": "cat log; exit 3"});
+            let plain = StdTool::Bash.execute(&ctx, input.clone()).await.unwrap();
+            assert!(plain["metadata"].get("artifact").is_none());
+            let out = BASH_PREVIEW
+                .scope(
+                    Preview::new(1024, "payment".into()),
+                    StdTool::Bash.execute(&ctx, input),
+                )
+                .await
+                .unwrap();
+            let text = out["output"].as_str().unwrap();
+            assert!(
+                text.contains("payment timeout") && text.ends_with("[exit code: 3]"),
+                "{text}"
+            );
+            assert!(text.len() < 500);
+            assert_eq!(out["exit_code"], 3);
+            let uri = out["metadata"]["artifact"].as_str().unwrap();
+            ids.push(uri.strip_prefix("artifact://").unwrap().to_owned());
+            let path = out["metadata"]["outputPath"].as_str().unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), body);
+            let read = StdTool::Read
+                .execute(&ctx, json!({"path":uri, "offset":n/2+1,"limit":1}))
+                .await
+                .unwrap();
+            assert!(read["output"].as_str().unwrap().contains("payment timeout"));
+            let query = StdTool::Read
+                .execute(&ctx, json!({"path":format!("{uri}?search=timeout")}))
+                .await
+                .unwrap();
+            assert!(
+                query["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("payment timeout")
+            );
+        }
+        let query = StdTool::Read
+            .execute(
+                &ctx,
+                json!({"path":format!("artifact://{}?search=timeout",ids.join(","))}),
+            )
+            .await
+            .unwrap();
+        let text = query["output"].as_str().unwrap();
+        assert_eq!(text.matches("payment timeout").count(), 2);
+        for id in ids {
+            assert!(text.contains(&id));
         }
     }
 

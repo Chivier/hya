@@ -57,6 +57,76 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     let handles = ctx.handles();
     if path.starts_with("local://") || path.starts_with("artifact://") {
         let handle: HandleRef = path.parse().map_err(map_handle_error)?;
+        if let Projection::Search { query } = handle.projection() {
+            let recent = handle.path() == "recent";
+            let sources = if recent {
+                crate::core_kernel::output_cap::RECENT_ARTIFACTS
+                    .try_with(Clone::clone)
+                    .unwrap_or_default()
+            } else {
+                handle
+                    .path()
+                    .split(',')
+                    .map(ArtifactId::parse)
+                    .take(5)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_handle_error)?
+            };
+            ensure!(!sources.is_empty(), "no recent ranked results available");
+            ensure!(
+                sources.len() <= 4,
+                "search accepts at most four artifact IDs"
+            );
+            // Check each resource before opening any of them. Never enumerate
+            // unrelated files in the shared worktree, including other sessions.
+            for id in &sources {
+                ctx.permission
+                    .assert(Action::Read, Resource::Path(format!("artifact://{id}")))
+                    .await?;
+            }
+            check_cancel(ctx)?;
+            let cancel = ctx.cancel.clone();
+            let query = query.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut text = String::new();
+                for id in &sources {
+                    if cancel.is_cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
+                    if recent || sources.len() > 1 {
+                        text.push_str(&format!("artifact://{id}\n"));
+                    }
+                    let body = match handles.artifacts().resolve(id) {
+                        Err(HandleError::NotFound(_)) if recent => {
+                            text.push_str("[artifact unavailable]\n");
+                            continue;
+                        }
+                        other => other.map_err(map_handle_error)?,
+                    };
+                    let hits = crate::tool::preview::search_with_budget(
+                        &body,
+                        &query,
+                        2000 / sources.len(),
+                    );
+                    text.push_str(if hits.is_empty() {
+                        "[no matching rows]\n"
+                    } else {
+                        &hits
+                    });
+                }
+                let total = text.lines().count();
+                let start = text
+                    .split_inclusive('\n')
+                    .take(offset.unwrap_or(1) - 1)
+                    .map(str::len)
+                    .sum::<usize>();
+                format_text(&path, &path, &text[start..], total, offset, limit)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            check_cancel(ctx)?;
+            return result;
+        }
         if handle.projection() == &Projection::Whole {
             ctx.permission
                 .assert(Action::Read, Resource::Path(path.clone()))

@@ -1,14 +1,118 @@
 //! Global tool-output size guard for default and coding tool envelopes.
 
-use crate::tool::handle::ArtifactStore;
+use crate::tool::handle::{ArtifactId, ArtifactStore};
+use crate::tool::preview::Preview;
 use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
+use hya_native_v3_wire::domain::{Message, Part, ToolPartState, context::current_turn_start};
 use serde_json::{Map, Value, json};
+
+pub(crate) struct ModelResults {
+    pub preview: Preview,
+    pub recent: Vec<ArtifactId>,
+}
+
+impl ModelResults {
+    // Derive the working set from this request only. Don't enumerate files,
+    // persist prompt text, or create another durable session history.
+    pub fn new(remaining: usize, messages: &[Message]) -> Self {
+        let intent = current_turn_start(messages)
+            .and_then(|i| match &messages[i] {
+                Message::User { parts, .. } => Some(
+                    parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .flat_map(str::chars)
+                        .take(1024)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let recent = messages
+            .iter()
+            .rev()
+            .flat_map(|m| {
+                match m {
+                    Message::Assistant { parts, .. } => parts.as_slice(),
+                    _ => &[],
+                }
+                .iter()
+                .rev()
+            })
+            .filter_map(|p| {
+                let Part::Tool {
+                    name,
+                    state: ToolPartState::Completed { output, .. },
+                    ..
+                } = p
+                else {
+                    return None;
+                };
+                if !matches!(name.as_str(), "bash" | "shell") && !name.as_str().starts_with("mcp__")
+                {
+                    return None;
+                }
+                let meta = output.get("metadata")?;
+                if meta.get("compressionStrategy")? != "ranked" {
+                    return None;
+                }
+                ArtifactId::parse(
+                    meta.get("artifact")?
+                        .as_str()?
+                        .strip_prefix("artifact://")?,
+                )
+                .ok()
+            })
+            .take(4)
+            .collect();
+        Self {
+            preview: Preview::new(remaining, intent),
+            recent,
+        }
+    }
+}
+
+tokio::task_local! { pub(crate) static RECENT_ARTIFACTS: Vec<ArtifactId>; }
+// Scoped to a model's direct Bash dispatch. Programmatic tool callers
+// (including Code Mode) and user-issued commands retain their contract.
+tokio::task_local! { pub(crate) static BASH_PREVIEW: Preview; }
+
+pub(crate) fn mcp_preview(
+    o: &Value,
+    store: &ArtifactStore,
+    name: &str,
+    preview: &Preview,
+) -> Option<Value> {
+    let text = o.get("output")?.as_str()?;
+    let selected = preview.excerpt(text);
+    if selected.is_empty() || selected.len() + 160 >= text.len() {
+        return None;
+    }
+    let artifact = store
+        .store(name, "text/plain", text.as_bytes())
+        .ok()?
+        .handle();
+    let output = preview_text(&selected, &artifact, text.len());
+    Some(json!({"title": name, "output": output, "metadata": {
+        "truncated": true, "artifact": artifact, "originalBytes": text.len(),
+        "returnedBytes": output.len(), "compressionStrategy": "ranked"
+    }}))
+}
+
+pub(crate) fn preview_text(selected: &str, artifact: &str, len: usize) -> String {
+    format!(
+        "[Selected excerpts from {len} bytes. Read {artifact} or append ?search=words.]\n{selected}"
+    )
+}
 
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
 pub(crate) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 const OUT: usize = MAX_CODING_OUTPUT_BYTES;
 const M_LG: &str = "display groups rows preview output text entries loaded noopLocations matches files jobs running";
-const M_SM: &str = "truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
+const M_SM: &str = "artifact originalBytes returnedBytes compressionStrategy truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
 const T_DP: &str = "content stdout stderr paths matches files command";
 const T_SM: &str =
     "exit_code exit ok bytes created replaced total status still_running timed_out timeout job_id";
@@ -304,6 +408,63 @@ fn cap_coding(output: Value, diff: bool) -> Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_results_are_bounded_to_ranked_sources_in_this_transcript() {
+        use hya_native_v3_wire::domain::{
+            AgentName, MessageId, ModelRef, PartId, ToolCallId, ToolName,
+        };
+        let parts = (0..7).map(|i| Part::Tool {
+            id: PartId::new(), call_id: ToolCallId::new(), name: ToolName::new("bash"),
+            state: ToolPartState::Completed {
+                input: Value::Null,
+                output: if i == 6 {json!("evicted")} else {
+                    json!({"metadata":{"artifact":format!("artifact://{i}"),"compressionStrategy":"ranked"}})
+                },
+                time_ms: 1,
+            }, provider_data: None,
+        }).collect();
+        let message = Message::Assistant {
+            id: MessageId::new(),
+            agent: AgentName::new("test"),
+            model: ModelRef::new("p/m"),
+            parts,
+            last_step_start: None,
+            last_round: None,
+            finish: None,
+            tokens: None,
+        };
+        let model = ModelResults::new(16000, &[message]);
+        assert_eq!(
+            model
+                .recent
+                .iter()
+                .map(ArtifactId::as_str)
+                .collect::<Vec<_>>(),
+            ["5", "4", "3", "2"]
+        );
+        assert!(ModelResults::new(16000, &[]).recent.is_empty());
+    }
+
+    #[test]
+    fn mcp_preserves_original_json_for_follow_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path().join("art"));
+        let rows = (0..500)
+            .map(|i| json!({"id":i,"status": if i == 271 {503} else {200}}))
+            .collect::<Vec<_>>();
+        let raw = Value::Array(rows).to_string();
+        let output = json!({"title":"","output":raw,"content":[{"type":"text","text":raw}]});
+        let p = Preview::new(8192, "check service status".into());
+        let summary = mcp_preview(&output, &store, "mcp__api__get", &p).unwrap();
+        let uri = summary["metadata"]["artifact"].as_str().unwrap();
+        let id = crate::tool::handle::ArtifactId::parse(uri.strip_prefix("artifact://").unwrap())
+            .unwrap();
+        assert_eq!(store.resolve(&id).unwrap(), raw);
+        let text = summary["output"].as_str().unwrap();
+        assert!(text.contains("503") && text.contains(uri));
+        assert!(text.len() < 500);
+    }
 
     #[test]
     fn default_cap_and_spill_preserve_small_and_truncate_large_utf8() {
