@@ -663,12 +663,12 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use crate::provider_test_support::{FakeProvider, FakeStep};
     use futures::future::BoxFuture;
     use hya_backend::engine::hooks::{HookChain, HookEntry};
-    use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+    use hya_backend::engine::{EventBus, SessionEngine};
     use hya_backend::provider::ProviderRouter;
     use hya_backend::tool::{
         PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     };
-    use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
+    use hya_native_v3_wire::domain::ToolSchema;
     use serde_json::Value;
     use tokio::sync::Barrier;
 
@@ -679,12 +679,7 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
         }
 
         fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: "read".into(),
-                description: "Read a test path".into(),
-                input_schema: json!({"type": "object"}),
-                output_schema: None,
-            }
+            crate::fixtures::object_tool("read", "Read a test path")
         }
 
         fn execute<'a>(
@@ -769,23 +764,18 @@ for line in sys.stdin:
             adapter.clone(),
             adapter,
         )]));
-        let agent = AgentSpec {
-            name: hya_backend::engine::MAIN_AGENT_ID.into(),
-            model: "fake".into(),
-            workdir: workdir.path().to_owned(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent(
+            hya_backend::engine::MAIN_AGENT_ID,
+            "fake",
+            workdir.path().to_owned(),
+        );
         let session = engine
-            .create(CreateSession {
-                parent: None,
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: agent.workdir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-                additional_roots: Vec::new(),
-            })
+            .create(crate::fixtures::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.display().to_string(),
+            ))
             .await
             .unwrap();
         tokio::time::timeout(

@@ -2072,7 +2072,7 @@ async fn compaction_summarizer_usage_is_recorded() {
 
 #[tokio::test]
 async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
-    use hya_native_v3_wire::domain::{CostTotal, Projection, SessionKind};
+    use hya_native_v3_wire::domain::{CostTotal, Projection};
     let usage = sample_usage(1_000, 200, Some(180));
     let new_provider = |input| {
         let mut provider = UsageProvider::new("model-a", vec![UsageOutcome::Text(usage)]);
@@ -2118,15 +2118,7 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
             .store()
             .append_event(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent,
-                    agent: "build".into(),
-                    model: "model-a".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: SessionKind::Project,
-                },
+                &crate::events::project_session(session, parent, "build", "model-a", "/tmp"),
             )
             .await
             .unwrap();
@@ -2191,15 +2183,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
         store
             .append_event(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent,
-                    agent: AgentName::new(agent),
-                    model: ModelRef::new("fake/model"),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, parent, agent, "fake/model", "/tmp"),
             )
             .await
             .unwrap();

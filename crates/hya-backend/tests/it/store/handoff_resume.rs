@@ -3,23 +3,15 @@
 
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, PartId, Role,
-    SessionId, ToolCallId, ToolName,
+    Event, FinishCause, FinishReason, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId,
+    ToolName,
 };
 
 async fn create(store: &SessionStore, session: SessionId) {
     store
         .append_event(
             session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-                agent: AgentName::new("test"),
-                model: ModelRef::new("test/model"),
-                workdir: "/tmp".into(),
-            },
+            &crate::events::project_session(session, None, "test", "test/model", "/tmp"),
         )
         .await
         .unwrap();
@@ -232,15 +224,7 @@ async fn shutdown_resume_only_for_unarchived_roots() {
     store
         .append_event(
             child,
-            &Event::SessionCreated {
-                session: child,
-                parent: Some(root),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-                agent: AgentName::new("test"),
-                model: ModelRef::new("test/model"),
-                workdir: "/tmp".into(),
-            },
+            &crate::events::project_session(child, Some(root), "test", "test/model", "/tmp"),
         )
         .await
         .unwrap();

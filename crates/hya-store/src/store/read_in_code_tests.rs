@@ -315,11 +315,7 @@ fn read_in_code_projection_cow() {
                 {
                     cache.apply_envelope(
                         session,
-                        &Envelope {
-                            seq: EventSeq(i as u64 + 1),
-                            ts_millis: 0,
-                            event,
-                        },
+                        &crate::events::envelope(EventSeq(i as u64 + 1), 0, event),
                         true,
                     );
                 }
@@ -1173,15 +1169,13 @@ async fn read_in_code_writer_fanout() {
                                 };
                                 let (child_event, acquire) = if round == 0 {
                                     (
-                                        Event::SessionCreated {
-                                            session: child,
-                                            parent: Some(session),
-                                            agent: "build".into(),
-                                            model: "fake".into(),
-                                            workdir: ".".into(),
-                                            project: None,
-                                            kind: SessionKind::Project,
-                                        },
+                                        crate::events::project_session(
+                                            child,
+                                            Some(session),
+                                            "build",
+                                            "fake",
+                                            ".",
+                                        ),
                                         vec![ClaimRequest {
                                             bundle: "bench/placement".into(),
                                             claim_key: child.to_string(),
@@ -1342,11 +1336,7 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
     let mut max_error = 0_f64;
     let mut fold = |event| {
         seq += 1;
-        let envelope = Envelope {
-            seq: EventSeq(seq),
-            ts_millis: 0,
-            event,
-        };
+        let envelope = crate::events::envelope(EventSeq(seq), 0, event);
         ALLOCATED.set(Some((0, 0)));
         projection_size::apply(
             Arc::get_mut(&mut projection).unwrap(),

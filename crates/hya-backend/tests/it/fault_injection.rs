@@ -10,7 +10,7 @@
 use hya_backend::store::{ExitDrainReport, SavedPermission, SessionStore, StoreError, StoreHealth};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef, PartId, Projection,
-    Role, SessionId, SessionKind,
+    Role, SessionId,
 };
 use libsqlite3_sys::SQLITE_LOCK_EXCLUSIVE;
 use sqlx::Connection as _;
@@ -82,15 +82,13 @@ async fn wait_until_healthy(store: &SessionStore, timeout: Duration) {
 }
 
 fn session_created_event(session: SessionId, workdir: &Path) -> Event {
-    Event::SessionCreated {
+    crate::events::project_session(
         session,
-        parent: None,
-        agent: AgentName::new("build"),
-        model: ModelRef::new("fake"),
-        workdir: workdir.to_string_lossy().into_owned(),
-        project: None,
-        kind: SessionKind::Project,
-    }
+        None,
+        "build",
+        "fake",
+        workdir.to_string_lossy().into_owned(),
+    )
 }
 
 fn message_events(session: SessionId, text: &str) -> Vec<Event> {
@@ -368,21 +366,9 @@ async fn non_append_while_degraded_refuses_immediately_and_preserves_queue() {
             wait_until_healthy(&store, Duration::from_secs(5)).await;
 
             let expected = vec![
-                Envelope {
-                    seq: seq1,
-                    ts_millis: ts1,
-                    event: e1,
-                },
-                Envelope {
-                    seq: seq2,
-                    ts_millis: ts2,
-                    event: e2,
-                },
-                Envelope {
-                    seq: seq3,
-                    ts_millis: ts3,
-                    event: e3,
-                },
+                crate::events::envelope(seq1, ts1, e1),
+                crate::events::envelope(seq2, ts2, e2),
+                crate::events::envelope(seq3, ts3, e3),
             ];
             let ro = SessionStore::connect_read_only(db.to_str().unwrap())
                 .await

@@ -2,7 +2,7 @@
 
 use super::{CreateSession, SessionEngine};
 use crate::core_kernel::CoreError;
-use crate::engine::{AgentSpec, EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
+use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
@@ -201,13 +201,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
         .create(spec(&cwd, Some(project), vec![]))
         .await
         .unwrap();
-    let agent = AgentSpec {
-        name: AgentName::new("hya-main"),
-        model: ModelRef::new("fake"),
-        system_prompt: String::new(),
-        workdir: cwd,
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent("hya-main", "fake", cwd);
     engine
         .set_permission_mode(root, "acceptEdits")
         .await
@@ -445,13 +439,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
         std::fs::remove_dir(root).unwrap();
         std::os::unix::fs::symlink(&private, root).unwrap();
     }
-    let agent = AgentSpec {
-        name: AgentName::new("hya-main"),
-        model: ModelRef::new("fake"),
-        system_prompt: String::new(),
-        workdir: cwd.clone(),
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent("hya-main", "fake", cwd.clone());
     for session in [nested, single] {
         engine
             .admit_user_prompt(session, "read the file".into())

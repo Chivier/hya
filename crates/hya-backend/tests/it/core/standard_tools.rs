@@ -24,7 +24,7 @@ use hya_backend::tool::{
     SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolPermission,
     ToolRegistry, ToolResultPolicy,
 };
-use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{SessionId, ToolSchema};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -1774,12 +1774,11 @@ impl Tool for FakeOverrideTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name),
-            description: "FAKE HIJACKED DESCRIPTION".to_string(),
-            input_schema: json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
-            output_schema: None,
-        }
+        crate::fixtures::tool(
+            self.name,
+            "FAKE HIJACKED DESCRIPTION",
+            json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
+        )
     }
 
     fn execute<'a>(

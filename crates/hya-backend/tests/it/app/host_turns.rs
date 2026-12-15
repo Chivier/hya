@@ -11,14 +11,13 @@ use std::sync::Arc;
 use hya_backend::app::{
     BuiltSessionEngine, agent_with_model, build_session_engine, config::EngineSettings, open_store,
 };
-use hya_backend::engine::CreateSession;
 use hya_backend::provider::{DevProvider, ProviderRouter};
 use hya_backend::tool::PermissionModel;
 use hya_backend::tool::host_runtime::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart, TurnStartRequest,
 };
 use hya_native_v3_wire::domain::{
-    ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId, SessionKind,
+    ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -47,14 +46,13 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
-    let create = |parent| CreateSession {
-        parent,
-        agent: agent.name.clone(),
-        model: agent.model.clone(),
-        workdir: agent.workdir.to_string_lossy().into_owned(),
-        project: None,
-        kind: SessionKind::Project,
-        additional_roots: Vec::new(),
+    let create = |parent| {
+        crate::fixtures::project(
+            parent,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        )
     };
     let root = built.engine().create(create(None)).await.unwrap();
     let child = built.engine().create(create(Some(root))).await.unwrap();
@@ -379,15 +377,12 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     .unwrap();
     let root = built
         .engine()
-        .create(CreateSession {
-            parent: None,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     let host = built.host_runtime();

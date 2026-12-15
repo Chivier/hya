@@ -341,7 +341,7 @@ mod tests {
 
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{
-        Envelope, Event, FinishCause, MessageId, OwnerRunId, Role, SessionId, SessionKind,
+        Envelope, Event, FinishCause, MessageId, OwnerRunId, Role, SessionId,
     };
 
     use super::*;
@@ -480,15 +480,7 @@ mod tests {
     }
 
     fn session_created(session: SessionId) -> Event {
-        Event::SessionCreated {
-            session,
-            parent: None,
-            project: None,
-            kind: SessionKind::Project,
-            agent: "build".into(),
-            model: "test/model".into(),
-            workdir: "/tmp".into(),
-        }
+        crate::events::project_session(session, None, "build", "test/model", "/tmp")
     }
 
     fn assistant_started(session: SessionId) -> Event {

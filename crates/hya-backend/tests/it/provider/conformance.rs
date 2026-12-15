@@ -17,7 +17,7 @@ use hya_backend::provider::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
-    TokenUsage, ToolCallId, ToolName, ToolPartState, ToolSchema,
+    TokenUsage, ToolCallId, ToolName, ToolPartState,
 };
 use serde_json::{Value, json};
 
@@ -339,12 +339,9 @@ async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover
 
     // 5. Preflight rejects tools on incapable routes only when tools are present.
     let mut with_tools = req("m");
-    with_tools.tools.push(ToolSchema {
-        name: ToolName::new("read"),
-        description: "read".to_string(),
-        input_schema: json!({"type": "object"}),
-        output_schema: None,
-    });
+    with_tools
+        .tools
+        .push(crate::fixtures::object_tool("read", "read"));
     let incapable = Capabilities::default();
     let capable = Capabilities {
         streaming_tool_calls: true,

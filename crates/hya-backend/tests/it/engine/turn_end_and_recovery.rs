@@ -17,9 +17,9 @@ use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{
-    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, DrivenTurnEnd, EventBus,
-    FencedSidecars, RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment,
-    SidecarHandle, SidecarStart, TurnBinding,
+    AgentSpec, BoundSidecarFactory, DrivenTurn, DrivenTurnEnd, EventBus, FencedSidecars,
+    RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
+    SidecarStart, TurnBinding,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
@@ -31,9 +31,8 @@ use hya_backend::tool::{
     PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
-    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
-    ToolSchema,
+    ActorClaim, ActorEpoch, Envelope, Event, FinishCause, FinishReason, MessageId, ModelRef,
+    PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState, ToolSchema,
 };
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
@@ -191,12 +190,7 @@ impl Tool for GatedTool {
         "gate_tool"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("gate_tool"),
-            description: "gated marker".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("gate_tool", "gated marker")
     }
     fn execute<'a>(
         &'a self,
@@ -219,12 +213,7 @@ impl Tool for ShutdownErrorShell {
         "bash"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("bash"),
-            description: "shutdown shell".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("bash", "shutdown shell")
     }
     fn execute<'a>(
         &'a self,
@@ -248,12 +237,7 @@ impl Tool for WriteAndCancel {
         self.0
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: "complete at cancellation".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, "complete at cancellation")
     }
     fn execute<'a>(
         &'a self,
@@ -277,12 +261,7 @@ impl Tool for BatchedWrite {
         "write"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("write"),
-            description: "write in a batch".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("write", "write in a batch")
     }
     fn execute<'a>(
         &'a self,
@@ -307,12 +286,7 @@ impl Tool for WriteThenWait {
         "write"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("write"),
-            description: "write and wait".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("write", "write and wait")
     }
     fn execute<'a>(
         &'a self,
@@ -512,15 +486,12 @@ fn next_engine(engine: &SessionEngine, provider: Arc<ScriptProvider>) -> Session
 
 async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: &str) -> SessionId {
     engine
-        .create(CreateSession {
+        .create(crate::fixtures::project(
             parent,
-            agent: AgentName::new(agent),
-            model: ModelRef::new("hya/offline"),
-            workdir: "/tmp".into(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+            agent,
+            "hya/offline",
+            "/tmp",
+        ))
         .await
         .unwrap()
 }
@@ -1853,12 +1824,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
             "bash"
         }
         fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: "bash".into(),
-                description: "count".into(),
-                input_schema: json!({"type":"object"}),
-                output_schema: None,
-            }
+            crate::fixtures::object_tool("bash", "count")
         }
         fn execute<'a>(
             &'a self,

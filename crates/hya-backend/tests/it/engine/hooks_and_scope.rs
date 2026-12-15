@@ -34,7 +34,7 @@ use hya_backend::tool::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
-    SessionKind, ToolName, ToolPartState, ToolSchema,
+    SessionKind, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1052,12 +1052,10 @@ impl Tool for ContextProbe {
         "context_probe"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "records ToolCtx workdir, roots, and permission grant scope".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(
+            self.name(),
+            "records ToolCtx workdir, roots, and permission grant scope",
+        )
     }
     fn execute<'a>(
         &'a self,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{AgentName, Envelope, ModelRef, SessionId, SessionKind};
+use hya_native_v3_wire::domain::{Envelope, SessionId};
 use hya_store::store::{
     ReducerBatch, ReducerRegistry, ReducerState, SessionStore, StateHandle, StatefulReducer,
     StoreError,
@@ -126,15 +126,12 @@ async fn make_engine(
 }
 
 fn create_spec(parent: Option<SessionId>, workdir: &std::path::Path) -> CreateSession {
-    CreateSession {
+    crate::fixtures::project(
         parent,
-        agent: AgentName::new("main"),
-        model: ModelRef::new("hya/offline"),
-        workdir: workdir.to_string_lossy().into_owned(),
-        additional_roots: Vec::new(),
-        project: None,
-        kind: SessionKind::Project,
-    }
+        "main",
+        "hya/offline",
+        workdir.to_string_lossy().into_owned(),
+    )
 }
 
 #[tokio::test]

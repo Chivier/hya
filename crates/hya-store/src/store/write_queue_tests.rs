@@ -579,15 +579,7 @@ async fn savepoint_rolls_back_failed_creation_and_cascades_only_to_dependents() 
     let mut rejected = Box::pin(store.append_events(
         parent,
         vec![
-            Event::SessionCreated {
-                session: child,
-                parent: None,
-                agent: "test".into(),
-                model: "test".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            crate::events::project_session(child, None, "test", "test", "/tmp"),
             title(parent, "reject-me".into()).remove(0),
         ],
     ));
@@ -728,14 +720,8 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
         let parent = SessionId::new();
         let child = SessionId::new();
         let independent = SessionId::new();
-        let create = |session, parent| Event::SessionCreated {
-            session,
-            parent,
-            agent: "test".into(),
-            model: "test".into(),
-            workdir: "/tmp".into(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+        let create = |session, parent| {
+            crate::events::project_session(session, parent, "test", "test", "/tmp")
         };
         store
             .append_event(parent, &create(parent, None))
@@ -2630,15 +2616,7 @@ mod projection_contention {
         store
             .append_event(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent: None,
-                    agent: "build".into(),
-                    model: "fake".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, None, "build", "fake", "/tmp"),
             )
             .await
             .unwrap();

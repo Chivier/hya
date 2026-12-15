@@ -1778,13 +1778,7 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let router = FakeProvider::scripted(vec![FakeStep::Text("handoff".into())]).router();
         let build = |pure: bool| {
-            let agent = AgentSpec {
-                name: AgentName::new(crate::engine::BARE_AGENT_ID),
-                model: ModelRef::new("fake"),
-                system_prompt: String::new(),
-                workdir: dir.clone(),
-                reasoning: None,
-            };
+            let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.clone());
             let host = Arc::new(
                 AppHostRuntime::new(
                     store.clone(),
@@ -1876,13 +1870,7 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let fake = Arc::new(FakeProvider::scripted(vec![FakeStep::Text("ok".into())]));
         let router = Arc::new(ProviderRouter::new().with(fake.clone()));
-        let agent = AgentSpec {
-            name: AgentName::new(crate::engine::BARE_AGENT_ID),
-            model: ModelRef::new("fake"),
-            system_prompt: String::new(),
-            workdir: dir.clone(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.clone());
         let host = Arc::new(AppHostRuntime::new(
             store.clone(),
             OwnerRunId::new(),
@@ -2077,13 +2065,7 @@ mod tests {
 
         let store = SessionStore::connect_memory().await.unwrap();
         let router = Arc::new(ProviderRouter::new());
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_path_buf(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());
         let host = AppHostRuntime::new(
             store,
             OwnerRunId::new(),
@@ -2261,13 +2243,7 @@ assets:
 
         let store = SessionStore::connect_memory().await.unwrap();
         let router = Arc::new(ProviderRouter::new());
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_path_buf(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());
         let host = AppHostRuntime::new(
             store,
             OwnerRunId::new(),

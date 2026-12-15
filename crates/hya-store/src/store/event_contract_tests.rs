@@ -42,15 +42,8 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
         SessionId::new(),
         SessionId::new(),
     );
-    let created = |session, parent| Event::SessionCreated {
-        session,
-        parent,
-        agent: "build".into(),
-        model: "fake".into(),
-        workdir: ".".into(),
-        project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
-    };
+    let created =
+        |session, parent| crate::events::project_session(session, parent, "build", "fake", ".");
     store.append_event(root, &created(root, None)).await?;
     store.append_event(other, &created(other, None)).await?;
     let held = store.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -106,15 +99,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
 async fn replay_page_decodes_only_the_sql_interval() {
     let store = SessionStore::connect_memory().await.unwrap();
     let session = SessionId::new();
-    let event = Event::SessionCreated {
-        session,
-        parent: None,
-        agent: "build".into(),
-        model: "fake".into(),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
-    };
+    let event = crate::events::project_session(session, None, "build", "fake", "/tmp");
     for _ in 0..5 {
         store.append_event(session, &event).await.unwrap();
     }
@@ -172,15 +157,7 @@ async fn deletion_removes_every_session_owned_table() {
         store
             .append_event(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent,
-                    agent: "build".into(),
-                    model: "fake".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, parent, "build", "fake", "/tmp"),
             )
             .await
             .unwrap();
@@ -424,15 +401,7 @@ async fn writer_and_read_pools_are_strictly_separated() {
     store
         .append_event(
             session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                model: hya_native_v3_wire::domain::ModelRef::new("fake"),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
         .await
         .unwrap();

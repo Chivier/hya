@@ -598,7 +598,7 @@ fn codec_event_and_message_round_trips() {
     use hya_native_v3_wire::conversion::{
         decode_envelope, decode_message, encode_envelope, encode_message,
     };
-    use hya_native_v3_wire::domain::{Envelope, EventSeq, FileChange, FileState};
+    use hya_native_v3_wire::domain::{EventSeq, FileChange, FileState};
     use hya_native_v3_wire::rpc::Packet;
 
     let (session, msg, part, call) = (
@@ -647,11 +647,7 @@ fn codec_event_and_message_round_trips() {
             budget: 2,
         },
     ] {
-        let env = Envelope {
-            seq: EventSeq(7),
-            ts_millis: 99,
-            event,
-        };
+        let env = crate::events::envelope(EventSeq(7), 99, event);
         let mut pkt: Packet<(), AttachmentData> = Packet::new(());
         let wire = encode_envelope(&mut pkt, &env).unwrap();
         let back = decode_envelope(&pkt, wire).unwrap();

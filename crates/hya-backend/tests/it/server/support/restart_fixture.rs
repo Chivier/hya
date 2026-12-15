@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use futures::stream;
-use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -85,15 +85,12 @@ pub(super) async fn fixture() -> (
         reasoning: None,
     });
     let session = engine
-        .create(CreateSession {
-            parent: None,
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     (store, provider, engine, agent, session)

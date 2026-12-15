@@ -1004,10 +1004,10 @@ impl SessionEngine {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use hya_native_v3_wire::domain::PermissionRequestId;
     use hya_native_v3_wire::domain::permission::{
         PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
     };
-    use hya_native_v3_wire::domain::{ModelRef, PermissionRequestId, SessionKind};
     use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
@@ -1017,15 +1017,13 @@ mod tests {
             SessionId::new(),
         );
         let dir = tempfile::tempdir().unwrap();
-        let created = Event::SessionCreated {
+        let created = crate::events::project_session(
             session,
-            parent: None,
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake/model"),
-            workdir: dir.path().display().to_string(),
-            project: None,
-            kind: SessionKind::Project,
-        };
+            None,
+            "hya-main",
+            "fake/model",
+            dir.path().display().to_string(),
+        );
         let granted = Event::PermissionGrantIssued {
             session,
             grant: PermissionGrant {

@@ -740,18 +740,14 @@ impl RequestTokenEstimate {
 mod tests {
     use super::*;
     use hya_native_v3_wire::domain::{
-        AgentName, CompactionStrategy, Envelope, Event, EventSeq, FinishReason, MessageId, Part,
-        SessionId, TokenUsage, ToolCallId, ToolName, ToolSchema,
+        AgentName, CompactionStrategy, Event, EventSeq, FinishReason, MessageId, Part, SessionId,
+        TokenUsage, ToolCallId, ToolName,
     };
     use serde_json::json;
 
     fn apply_ev(proj: &mut Projection, event: Event) {
         let seq = EventSeq(proj.last_seq + 1);
-        proj.apply(&Envelope {
-            seq,
-            ts_millis: 1,
-            event,
-        });
+        proj.apply(&crate::events::envelope(seq, 1, event));
     }
 
     fn capture(text: &str) -> Value {
@@ -1295,12 +1291,11 @@ mod tests {
     fn request_sha256_sorts_object_keys_recursively_and_ignores_non_digest_fields() {
         let mut req = request_with_messages(
             "sys",
-            vec![ToolSchema {
-                name: "t".into(),
-                description: "d".into(),
-                input_schema: json!({"z": 1, "a": {"y": 2, "b": [3, 1]}}),
-                output_schema: None,
-            }],
+            vec![crate::fixtures::tool(
+                "t",
+                "d",
+                json!({"z": 1, "a": {"y": 2, "b": [3, 1]}}),
+            )],
             &ModelRef::new("p/m1"),
             vec![Message::User {
                 id: MessageId::new(),

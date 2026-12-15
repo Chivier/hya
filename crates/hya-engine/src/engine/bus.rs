@@ -374,11 +374,11 @@ mod tests {
         assert!(rx_all.try_recv().is_ok());
 
         // Durable title on s1 reaches s1, root_list, and global stream.
-        bus.publish(Envelope {
-            seq: EventSeq(1),
-            ts_millis: 2,
-            event: crate::events::title(s1, "hi".into()),
-        });
+        bus.publish(crate::events::envelope(
+            EventSeq(1),
+            2,
+            crate::events::title(s1, "hi".into()),
+        ));
         assert!(rx_s1.try_recv().is_ok());
         assert!(rx_root.try_recv().is_ok());
         assert!(rx_all.try_recv().is_ok());

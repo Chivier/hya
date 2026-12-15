@@ -1215,7 +1215,7 @@ pub(crate) mod publish_counts {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{Message, MessageId, ToolSchema};
+    use hya_native_v3_wire::domain::{Message, MessageId};
     use serde_json::json;
 
     struct TestHook {
@@ -1692,12 +1692,7 @@ mod tests {
             content: s.into(),
         };
         let original = vec![msg("prefix"), msg("last")];
-        let tools = vec![ToolSchema {
-            name: "read".into(),
-            description: "Read".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }];
+        let tools = vec![crate::fixtures::object_tool("read", "Read")];
         let mut req = crate::core_kernel::kernel::request::request_with_messages(
             "sys",
             tools,

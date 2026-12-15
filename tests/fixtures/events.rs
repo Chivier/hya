@@ -4,7 +4,8 @@
 #![allow(dead_code)]
 
 use hya_native_v3_wire::domain::{
-    Event, FinishReason, MessageId, PartId, Role, SessionId, ToolCallId, ToolName,
+    AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef, PartId, Role,
+    SessionId, SessionKind, ToolCallId, ToolName,
 };
 
 macro_rules! events {
@@ -31,4 +32,30 @@ events! {
     reasoning_end(session: SessionId, message: MessageId, part: PartId, provider_data: Option<serde_json::Value>) => ReasoningEnd;
     tool_input_start(session: SessionId, message: MessageId, part: PartId, call: ToolCallId, name: ToolName) => ToolInputStart;
     extension(session: SessionId, bundle: String, kind: String, payload: serde_json::Value) => Extension;
+}
+
+pub(crate) fn envelope(seq: EventSeq, ts_millis: i64, event: Event) -> Envelope {
+    Envelope {
+        seq,
+        ts_millis,
+        event,
+    }
+}
+
+pub(crate) fn project_session(
+    session: SessionId,
+    parent: Option<SessionId>,
+    agent: impl Into<AgentName>,
+    model: impl Into<ModelRef>,
+    workdir: impl Into<String>,
+) -> Event {
+    Event::SessionCreated {
+        session,
+        parent,
+        agent: agent.into(),
+        model: model.into(),
+        workdir: workdir.into(),
+        project: None,
+        kind: SessionKind::Project,
+    }
 }

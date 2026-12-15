@@ -5,22 +5,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use hya_backend::store::SessionStore;
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId};
+use hya_native_v3_wire::domain::SessionId;
 
 async fn session(store: &SessionStore) -> SessionId {
     let session = SessionId::new();
     store
         .append_event(
             session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                agent: AgentName::new("build"),
-                model: ModelRef::new("fake"),
-                workdir: "/tmp".to_string(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
         .await
         .unwrap();

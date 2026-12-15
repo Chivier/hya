@@ -3,28 +3,16 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, OperationId, ProjectId, Projection,
-    Role, SessionArchiveError, SessionId, SessionKind, ToolCallId, session_archive_event,
+    Envelope, Event, EventSeq, MessageId, OperationId, ProjectId, Projection, Role,
+    SessionArchiveError, SessionId, SessionKind, ToolCallId, session_archive_event,
 };
 use uuid::Uuid;
 
 fn env(seq: u64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis: 0,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), 0, event)
 }
 fn created(session: SessionId, parent: Option<SessionId>) -> Event {
-    Event::SessionCreated {
-        session,
-        parent,
-        agent: AgentName::new("build"),
-        model: ModelRef::new("fake"),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: SessionKind::Project,
-    }
+    crate::events::project_session(session, parent, "build", "fake", "/tmp")
 }
 
 #[test]

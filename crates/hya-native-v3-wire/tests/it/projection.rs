@@ -7,35 +7,19 @@ use std::sync::Arc;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, ConfigGeneration, Envelope, Event, EventSeq, FinishReason,
     Message, MessageError, MessageId, ModelRef, OutputSplit, Part, PartId, PartProjection,
-    Projection, ProjectionReducer, ProjectionReducerRegistry, Role, SessionId, SessionKind,
-    SessionUsage, StepCut, TokenUsage, ToolCallId, ToolPartState, UsagePurpose, UsageTotals,
+    Projection, ProjectionReducer, ProjectionReducerRegistry, Role, SessionId, SessionUsage,
+    StepCut, TokenUsage, ToolCallId, ToolPartState, UsagePurpose, UsageTotals,
 };
 use serde_json::json;
 
 fn env(seq: u64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis: 0,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), 0, event)
 }
 fn env_at(seq: u64, ts_millis: i64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), ts_millis, event)
 }
 fn created(session: SessionId, agent: &str, model: &str) -> Event {
-    Event::SessionCreated {
-        session,
-        parent: None,
-        agent: AgentName::new(agent),
-        model: ModelRef::new(model),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: SessionKind::Project,
-    }
+    crate::events::project_session(session, None, agent, model, "/tmp")
 }
 
 #[test]

@@ -27,8 +27,8 @@ use hya_backend::engine::hooks::{
     ToolVisibilityOutcome,
 };
 use hya_backend::engine::{
-    AgentCatalog, CreateSession, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry,
-    RuntimeSource, RuntimeSourceId, SessionEngine,
+    AgentCatalog, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry, RuntimeSource,
+    RuntimeSourceId, SessionEngine,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -40,7 +40,7 @@ use hya_backend::tool::{
     PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
+    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId,
     ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
@@ -414,15 +414,12 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
     let (engine, mut asks) = mode_engine(&["printf child"], PermissionModel::Default, rt()).await;
     let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-main",
+            "fake",
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     engine.set_permission_mode(child, "yolo").await.unwrap();
@@ -494,15 +491,12 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
     ));
     let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-main",
+            "fake",
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     let root_turn = spawn_mode_turn(&engine, root, dir.path());
@@ -547,15 +541,12 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     .await;
     let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-main",
+            "fake",
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
 
@@ -800,12 +791,7 @@ impl Tool for Nester {
         "nester"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("nester"),
-            description: "calls another tool".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("nester", "calls another tool")
     }
     fn execute<'a>(
         &'a self,
@@ -865,12 +851,7 @@ impl Tool for Probe {
         "probe"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("probe"),
-            description: "reports nested plane".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("probe", "reports nested plane")
     }
     fn execute<'a>(
         &'a self,
@@ -887,12 +868,7 @@ impl Tool for Stater {
         "stater"
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("stater"),
-            description: "reads workspace state".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool("stater", "reads workspace state")
     }
     fn execute<'a>(
         &'a self,
@@ -2169,12 +2145,10 @@ impl Tool for HoldBarrier {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Wait for the test to release the session barrier".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(
+            self.name(),
+            "Wait for the test to release the session barrier",
+        )
     }
 
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
@@ -2279,12 +2253,7 @@ impl Tool for RetargetAlias {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Retarget the workspace fixture alias".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.name(), "Retarget the workspace fixture alias")
     }
 
     fn execute<'a>(
@@ -2312,12 +2281,10 @@ impl Tool for YieldingEdit {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Replace the requested text in the fixture file".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(
+            self.name(),
+            "Replace the requested text in the fixture file",
+        )
     }
 
     fn execute<'a>(

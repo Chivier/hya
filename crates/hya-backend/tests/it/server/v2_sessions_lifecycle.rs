@@ -1214,15 +1214,12 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
         for _ in 0..4 {
             ids.push(
                 engine
-                    .create(CreateSession {
-                        parent: None,
-                        agent: AgentName::new("build"),
-                        model: ModelRef::new("fake"),
-                        workdir: std::env::temp_dir().to_string_lossy().into_owned(),
-                        project: None,
-                        kind: hya_native_v3_wire::domain::SessionKind::Project,
-                        additional_roots: Vec::new(),
-                    })
+                    .create(crate::fixtures::project(
+                        None,
+                        "build",
+                        "fake",
+                        std::env::temp_dir().to_string_lossy().into_owned(),
+                    ))
                     .await
                     .unwrap(),
             );

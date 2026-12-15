@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, Projection, SessionId, SessionKind};
+use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, Projection, SessionId};
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -38,15 +38,12 @@ async fn fixture() -> (SessionEngine, Arc<FakeProvider>, AgentSpec) {
 }
 
 fn spec(agent: &AgentSpec, parent: Option<SessionId>) -> CreateSession {
-    CreateSession {
+    crate::fixtures::project(
         parent,
-        agent: agent.name.clone(),
-        model: agent.model.clone(),
-        workdir: agent.workdir.to_string_lossy().into_owned(),
-        project: None,
-        kind: SessionKind::Project,
-        additional_roots: Vec::new(),
-    }
+        agent.name.clone(),
+        agent.model.clone(),
+        agent.workdir.to_string_lossy().into_owned(),
+    )
 }
 
 async fn run(engine: &SessionEngine, session: SessionId, agent: &AgentSpec) {

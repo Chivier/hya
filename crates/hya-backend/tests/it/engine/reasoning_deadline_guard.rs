@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hya_backend::core_kernel::kernel;
-use hya_backend::engine::{AgentSpec, BARE_AGENT_ID};
+use hya_backend::engine::BARE_AGENT_ID;
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -22,7 +22,7 @@ use hya_backend::tool::deadline::{self, Stage};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
-    SessionKind, TokenUsage, UsagePurpose,
+    TokenUsage, UsagePurpose,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -122,15 +122,13 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
     store
         .append_events(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                BARE_AGENT_ID,
+                model.clone(),
+                dir.display().to_string(),
+            )],
         )
         .await
         .unwrap();
@@ -141,13 +139,7 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
     });
     let router = Arc::new(ProviderRouter::new().with(provider.clone()));
     let permission = PermissionPlane::new(crate::common::policy(&["Read"], &[])).0;
-    let agent = AgentSpec {
-        name: AgentName::new(BARE_AGENT_ID),
-        model: model.clone(),
-        system_prompt: String::new(),
-        workdir: dir,
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent(BARE_AGENT_ID, model.clone(), dir);
     let engine = super::support::kernel_engine(store.clone(), router, permission, &[]);
     engine
         .admit_user_prompt(session, "write the report".into())

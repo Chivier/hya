@@ -3554,12 +3554,7 @@ mod tests {
             self.0
         }
         fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: ToolName::new(self.0),
-                description: String::new(),
-                input_schema: json!({}),
-                output_schema: None,
-            }
+            crate::fixtures::tool(self.0, String::new(), json!({}))
         }
         fn execute<'a>(
             &'a self,

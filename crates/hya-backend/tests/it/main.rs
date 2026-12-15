@@ -26,6 +26,8 @@ mod engine;
 mod events;
 #[cfg(unix)]
 mod fault_injection;
+#[path = "../../../../tests/fixtures/engine.rs"]
+mod fixtures;
 #[cfg(unix)]
 mod hot_reload_server;
 mod http_retry_body;

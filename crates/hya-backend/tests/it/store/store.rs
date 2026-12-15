@@ -8,15 +8,7 @@ use hya_native_v3_wire::domain::{
 };
 
 fn created(session: SessionId, parent: Option<SessionId>) -> Event {
-    Event::SessionCreated {
-        session,
-        parent,
-        agent: "build".into(),
-        model: "fake".into(),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
-    }
+    crate::events::project_session(session, parent, "build", "fake", "/tmp")
 }
 
 #[tokio::test]

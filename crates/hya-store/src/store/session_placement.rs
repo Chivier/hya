@@ -224,15 +224,7 @@ mod tests {
         });
         store.observe_session_placements(&observer);
         let events = vec![
-            Event::SessionCreated {
-                session,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: SessionKind::Project,
-            },
+            crate::events::project_session(session, None, "build", "fake", "/tmp"),
             crate::events::archive(session, 1.into()),
         ];
         let (envelopes, _) = store
@@ -394,15 +386,7 @@ mod tests {
             .append_events(
                 session,
                 vec![
-                    Event::SessionCreated {
-                        session,
-                        parent: None,
-                        agent: "build".into(),
-                        model: "fake".into(),
-                        workdir: "/tmp".into(),
-                        project: None,
-                        kind: SessionKind::Project,
-                    },
+                    crate::events::project_session(session, None, "build", "fake", "/tmp"),
                     crate::events::started(
                         session,
                         message,

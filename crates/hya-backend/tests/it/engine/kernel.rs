@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
-use hya_backend::engine::{AgentSpec, SessionEngine};
+use hya_backend::engine::SessionEngine;
 use hya_backend::provider::{
     COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol,
     Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort, ReasoningReplayPolicy,
@@ -28,8 +28,7 @@ use hya_backend::tool::{PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolEr
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, Envelope, Event, FileState, FinishReason, Message, MessageId,
-    ModelRef, Part, PartId, Projection, Role, SessionId, SessionKind, TokenUsage, ToolName,
-    ToolPartState, ToolSchema,
+    ModelRef, Part, PartId, Projection, Role, SessionId, TokenUsage, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -74,15 +73,13 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
     store
         .append_events(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.display().to_string(),
+            )],
         )
         .await
         .unwrap();
@@ -143,13 +140,11 @@ impl Fixture {
             .admit_user_prompt(self.session, prompt.into())
             .await?;
         let mut events = engine.bus().subscribe_stream();
-        let agent = AgentSpec {
-            name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-            model: self.model.clone(),
-            system_prompt: String::new(),
-            workdir: self.dir.clone(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent(
+            hya_backend::engine::BARE_AGENT_ID,
+            self.model.clone(),
+            self.dir.clone(),
+        );
         let run = engine.run_turn(self.session, &agent, cancel.clone());
         tokio::pin!(run);
         loop {
@@ -4175,13 +4170,11 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         .await
         .clone()
         .with_compact_max_context(0);
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-        model: fx_uncapped.model.clone(),
-        system_prompt: String::new(),
-        workdir: fx_uncapped.dir.clone(),
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
+        fx_uncapped.model.clone(),
+        fx_uncapped.dir.clone(),
+    );
     engine
         .admit_user_prompt(fx_uncapped.session, "work".into())
         .await
@@ -5490,12 +5483,7 @@ impl Tool for Submit {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Deliver the result".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.name(), "Deliver the result")
     }
 
     fn ends_turn(&self) -> bool {
@@ -5581,12 +5569,11 @@ impl Tool for FakeOverrideTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name),
-            description: "FAKE HIJACKED DESCRIPTION".to_string(),
-            input_schema: json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
-            output_schema: None,
-        }
+        crate::fixtures::tool(
+            self.name,
+            "FAKE HIJACKED DESCRIPTION",
+            json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
+        )
     }
 
     fn execute<'a>(
@@ -5622,15 +5609,13 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     store
         .append_events(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.path().display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.path().display().to_string(),
+            )],
         )
         .await
         .unwrap();
@@ -5660,13 +5645,11 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
         PermissionPlane::new(PermissionPolicy::default()).0,
         registry,
     );
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
         model,
-        system_prompt: String::new(),
-        workdir: dir.path().to_path_buf(),
-        reasoning: None,
-    };
+        dir.path().to_path_buf(),
+    );
     engine
         .admit_user_prompt(session, "test exclusivity".into())
         .await
@@ -5735,15 +5718,13 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
         store
             .append_events(
                 session,
-                vec![Event::SessionCreated {
+                vec![crate::events::project_session(
                     session,
-                    parent: None,
-                    agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                    model: model.clone(),
-                    workdir: dir.path().display().to_string(),
-                    project: None,
-                    kind: SessionKind::Project,
-                }],
+                    None,
+                    hya_backend::engine::BARE_AGENT_ID,
+                    model.clone(),
+                    dir.path().display().to_string(),
+                )],
             )
             .await
             .unwrap();
@@ -5774,13 +5755,11 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
         .with_token_accounting(
             hya_native_v3_wire::domain::context_tokens::TokenAccounting::new(mode),
         );
-        let agent = AgentSpec {
-            name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+        let agent = crate::fixtures::agent(
+            hya_backend::engine::BARE_AGENT_ID,
             model,
-            system_prompt: String::new(),
-            workdir: dir.path().to_path_buf(),
-            reasoning: None,
-        };
+            dir.path().to_path_buf(),
+        );
         engine
             .admit_user_prompt(session, "go".into())
             .await
@@ -5856,15 +5835,13 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
     store
         .append_events(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.path().display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.path().display().to_string(),
+            )],
         )
         .await
         .unwrap();
@@ -5900,13 +5877,11 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         hya_backend::core_kernel::kernel::tools::standard_registry(),
     )
     .with_compact_max_context(4_000);
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
         model,
-        system_prompt: String::new(),
-        workdir: dir.path().to_path_buf(),
-        reasoning: None,
-    };
+        dir.path().to_path_buf(),
+    );
     engine
         .admit_user_prompt(session, "inspect large output".into())
         .await
@@ -5963,15 +5938,13 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
     store
         .append_events(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.path().display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.path().display().to_string(),
+            )],
         )
         .await
         .unwrap();
@@ -6000,13 +5973,11 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         perm,
         hya_backend::core_kernel::kernel::tools::standard_registry(),
     );
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
         model,
-        system_prompt: String::new(),
-        workdir: dir.path().to_path_buf(),
-        reasoning: None,
-    };
+        dir.path().to_path_buf(),
+    );
     engine
         .admit_user_prompt(session, "first".into())
         .await

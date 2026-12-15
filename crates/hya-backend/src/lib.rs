@@ -6,6 +6,9 @@ extern crate self as hya_backend;
 pub mod app;
 pub mod bundle_tooling;
 pub use hya_daemon::install_layout;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/engine.rs"]
+mod fixtures;
 pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]

@@ -8,11 +8,7 @@ use hya_native_v3_wire::domain::{
 };
 
 fn env(seq: u64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis: 0,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), 0, event)
 }
 fn turn(session: SessionId, text: &str, seq: &mut u64) -> (MessageId, MessageId, Vec<Envelope>) {
     let (user, assistant, part) = (MessageId::new(), MessageId::new(), PartId::new());

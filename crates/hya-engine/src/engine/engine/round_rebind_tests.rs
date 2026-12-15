@@ -7,9 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
-    AgentName, FinishReason, MessageId, ModelRef, SessionId, SessionKind,
-};
+use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -17,8 +15,8 @@ use super::SessionEngine;
 use crate::core_kernel::CoreError;
 use crate::engine::hooks::activation_hook_for;
 use crate::engine::{
-    AgentSpec, BoundSidecarFactory, CreateSession, EventBus, HookEntry, NativeHook,
-    RuntimeRegistry, SidecarEnvironment, SidecarHandle, SidecarStart, TurnBinding,
+    BoundSidecarFactory, EventBus, HookEntry, NativeHook, RuntimeRegistry, SidecarEnvironment,
+    SidecarHandle, SidecarStart, TurnBinding,
 };
 use crate::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -131,23 +129,14 @@ async fn a_round_rebind_keeps_the_scope_pin_on_the_activation_chain() {
         .set(engine.runtime_registry())
         .ok()
         .unwrap();
-    let agent = AgentSpec {
-        name: AgentName::new("hya-main"),
-        model: ModelRef::new("fake"),
-        system_prompt: String::new(),
-        workdir: std::env::temp_dir(),
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent("hya-main", "fake", std::env::temp_dir());
     let session = engine
-        .create(CreateSession {
-            parent: None,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            additional_roots: Vec::new(),
-            project: None,
-            kind: SessionKind::Project,
-        })
+        .create(crate::fixtures::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     engine

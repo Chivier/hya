@@ -51,15 +51,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
         let (seq, ts) = store
             .append_event(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent: None,
-                    agent: "build".into(),
-                    model: "fake".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, None, "build", "fake", "/tmp"),
             )
             .await
             .unwrap();
@@ -210,15 +202,7 @@ async fn read_pool_reads_do_not_block_on_open_write_transaction() {
     store
         .append_event(
             session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
         .await
         .unwrap();
@@ -271,15 +255,7 @@ async fn degraded_ram_ack_recovers_on_exit_drain() {
     let (seq, _) = store
         .append_event(
             s,
-            &Event::SessionCreated {
-                session: s,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(s, None, "build", "fake", "/tmp"),
         )
         .await
         .unwrap();

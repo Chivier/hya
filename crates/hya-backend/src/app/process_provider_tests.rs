@@ -604,7 +604,7 @@ assets:
 
 #[tokio::test]
 async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoints() {
-    use crate::engine::{AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
+    use crate::engine::{EventBus, RuntimeRegistry, SessionEngine};
     use crate::provider::http::{ResolvedAccount, RetryConfig};
     use crate::provider::{
         ProcessProvider, Provider as _, ProviderAccountCandidate, ProviderError, ProviderRouter,
@@ -885,13 +885,8 @@ assets:
         .admit_user_prompt(session, "hello".into())
         .await
         .unwrap();
-    let agent = AgentSpec {
-        name: AgentName::new("build"),
-        model: ModelRef::new("anthropic/claude-sonnet"),
-        workdir: dir.path().to_path_buf(),
-        system_prompt: String::new(),
-        reasoning: None,
-    };
+    let agent =
+        crate::fixtures::agent("build", "anthropic/claude-sonnet", dir.path().to_path_buf());
     assert_eq!(
         engine
             .run_turn(session, &agent, CancellationToken::new())

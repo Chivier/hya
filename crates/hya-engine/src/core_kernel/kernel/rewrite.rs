@@ -715,8 +715,8 @@ mod tests {
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
-        AgentName, Envelope, EventSeq, ModelRef, Part, PartId, TodoItem, TodoStatus, TokenUsage,
-        ToolCallId, ToolName,
+        AgentName, EventSeq, ModelRef, Part, PartId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
+        ToolName,
     };
     use serde_json::json;
     use std::path::Path;
@@ -734,11 +734,7 @@ mod tests {
         fn push(&self, event: Event) {
             let mut p = self.0.lock().unwrap();
             let seq = EventSeq(p.last_seq + 1);
-            p.apply(&Envelope {
-                seq,
-                ts_millis: 1,
-                event,
-            });
+            p.apply(&crate::events::envelope(seq, 1, event));
         }
         fn snap(&self) -> Projection {
             self.0.lock().unwrap().clone()

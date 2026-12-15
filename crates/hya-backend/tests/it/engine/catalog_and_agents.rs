@@ -62,7 +62,7 @@ use hya_backend::tool::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
-    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -405,12 +405,7 @@ impl Tool for CountingTool {
         self.0
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: format!("{} tool", self.0),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, format!("{} tool", self.0))
     }
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
@@ -1249,12 +1244,7 @@ impl Tool for BetweenRoundsTool {
         self.0
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: "between-round hook".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, "between-round hook")
     }
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
@@ -1630,15 +1620,12 @@ async fn agent_model_configuration_session_override_and_model_selection() {
         });
     let root = create_root_session(&engine, "hya-task", "fake/base", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-task"),
-            model: m("base"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-task",
+            m("base"),
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     let other_root = create_root_session(&engine, "hya-task", "fake/base", dir.path()).await;
@@ -3379,15 +3366,12 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         .unwrap();
     for directive in ["iter 1", "iter 2"] {
         let child = eng_l
-            .create(CreateSession {
-                parent: Some(lead),
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: agent.workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-                additional_roots: Vec::new(),
-            })
+            .create(crate::fixtures::project(
+                Some(lead),
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.to_string_lossy().into_owned(),
+            ))
             .await
             .unwrap();
         eng_l

@@ -185,15 +185,7 @@ mod tests {
         store
             .append_event(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent: None,
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                    agent: hya_native_v3_wire::domain::AgentName::new("test"),
-                    model: hya_native_v3_wire::domain::ModelRef::new("test/model"),
-                    workdir: "/tmp".into(),
-                },
+                &crate::events::project_session(session, None, "test", "test/model", "/tmp"),
             )
             .await
             .unwrap();

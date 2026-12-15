@@ -28,8 +28,8 @@ use hya_backend::tool::permission::{
 };
 use hya_backend::tool::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use hya_native_v3_wire::domain::{
-    Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
-    PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
+    Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part, PermissionRequestId,
+    QuestionRequestId, Role, SessionId, ToolCallId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -1215,11 +1215,9 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
                 .append_event(ev.session().unwrap(), &ev)
                 .await
                 .unwrap();
-            engine.bus().publish(Envelope {
-                seq,
-                ts_millis,
-                event: ev,
-            });
+            engine
+                .bus()
+                .publish(crate::events::envelope(seq, ts_millis, ev));
         }
     };
 

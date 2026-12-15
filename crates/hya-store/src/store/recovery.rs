@@ -300,15 +300,7 @@ mod tests {
                 .append_events(
                     session,
                     vec![
-                        Event::SessionCreated {
-                            session,
-                            parent: None,
-                            project: None,
-                            kind: hya_native_v3_wire::domain::SessionKind::Project,
-                            agent: "build".into(),
-                            model: "fake".into(),
-                            workdir: "/tmp".into(),
-                        },
+                        crate::events::project_session(session, None, "build", "fake", "/tmp"),
                         crate::events::started(
                             session,
                             hya_native_v3_wire::domain::MessageId::new(),

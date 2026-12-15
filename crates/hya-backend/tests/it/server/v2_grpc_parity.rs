@@ -1031,7 +1031,7 @@ async fn v2_grpc_parity_suite_1() {
 
 #[tokio::test]
 async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_length_replace() {
-    use hya_native_v3_wire::domain::{Event, MessageId, PartId, Role, SessionId, SessionKind};
+    use hya_native_v3_wire::domain::{Event, MessageId, PartId, Role, SessionId};
     use sqlx::Connection as _;
 
     let dir = std::env::temp_dir().join(format!("hya-msg-cache-parity-{}", SessionId::new()));
@@ -1052,15 +1052,7 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
             .append_events(
                 session,
                 vec![
-                    Event::SessionCreated {
-                        session,
-                        parent: None,
-                        agent: "build".into(),
-                        model: "fake".into(),
-                        workdir: "/tmp".into(),
-                        project: None,
-                        kind: SessionKind::Project,
-                    },
+                    crate::events::project_session(session, None, "build", "fake", "/tmp"),
                     crate::events::started(session, user_msg, Role::User),
                     crate::events::text_start(session, user_msg, user_part),
                     crate::events::text_delta(session, user_msg, user_part, "AAAA".into()),

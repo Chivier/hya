@@ -14,7 +14,7 @@ use hya_backend::tool::handle::{
 use hya_backend::tool::{
     SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolResultPolicy,
 };
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_native_v3_wire::domain::ToolSchema;
 use serde_json::{Value, json};
 
 use crate::tool::common::{TempDirGuard, ctx_with, tempdir};
@@ -373,12 +373,7 @@ impl Tool for RecordingTool {
         &self.name
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name.clone()),
-            description: "recording".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.name.clone(), "recording")
     }
     fn result_policy(&self) -> ToolResultPolicy {
         ToolResultPolicy::Coding

@@ -654,11 +654,7 @@ mod tests {
             apply(
                 &mut projection,
                 &mut bytes,
-                &Envelope {
-                    seq: EventSeq(index as u64 + 2),
-                    ts_millis: 0,
-                    event,
-                },
+                &crate::events::envelope(EventSeq(index as u64 + 2), 0, event),
             );
             assert!(PART_MEASUREMENTS.get() <= 2);
             assert_eq!(bytes, projection_bytes(&projection));
@@ -688,11 +684,7 @@ mod tests {
             apply(
                 &mut projection,
                 &mut bytes,
-                &Envelope {
-                    seq: EventSeq(index as u64 + 1),
-                    ts_millis: 0,
-                    event,
-                },
+                &crate::events::envelope(EventSeq(index as u64 + 1), 0, event),
             );
             assert_eq!(bytes, projection_bytes(&projection), "event {index}");
         }

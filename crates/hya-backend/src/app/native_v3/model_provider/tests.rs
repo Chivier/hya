@@ -572,12 +572,7 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
     // Build tool schemas whose inline protobuf descriptions exceed PROVIDER_PROTOCOL_MESSAGE_BYTES (4 MiB).
     let desc_chunk = format!("{secret}:{}", "x".repeat(256 * 1024));
     let tools: Vec<ToolSchema> = (0..18)
-        .map(|i| ToolSchema {
-            name: format!("tool_{i}").into(),
-            description: desc_chunk.clone(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        })
+        .map(|i| crate::fixtures::object_tool(format!("tool_{i}"), desc_chunk.clone()))
         .collect();
     let messages = vec![Message::User {
         id: MessageId::new(),

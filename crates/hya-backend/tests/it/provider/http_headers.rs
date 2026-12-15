@@ -22,8 +22,7 @@ use hya_backend::provider::{
     Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
 };
 use hya_native_v3_wire::domain::{
-    Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName,
-    ToolSchema,
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -681,12 +680,11 @@ async fn http_provider_routes_request_headers_and_chat_body() {
                 text: "hello provider".into(),
             }],
         }],
-        tools: vec![ToolSchema {
-            name: ToolName::new("read"),
-            description: "read a file".into(),
-            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-            output_schema: None,
-        }],
+        tools: vec![crate::fixtures::tool(
+            "read",
+            "read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        )],
         headers,
         ..req("openai/gpt-5")
     };
@@ -1232,12 +1230,9 @@ async fn borrowed_http_candidates_encode_in_place_and_restore_round_metadata() {
 
     let (url, _, requests) = start_scripted_server(vec![sse_ok(&["data: [DONE]"])]).await;
     let mut request = req("preferred");
-    request.tools.push(ToolSchema {
-        name: ToolName::new("inspect"),
-        description: "inspect data".into(),
-        input_schema: json!({"type": "object"}),
-        output_schema: None,
-    });
+    request
+        .tools
+        .push(crate::fixtures::object_tool("inspect", "inspect data"));
     request.max_output_tokens = Some(80);
     request.reasoning = Some(ReasoningEffort::Low);
     request

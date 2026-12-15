@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use hya_backend::store::{OwnerRunId, SessionStore, database_paths, validate_database_arg};
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId, SessionKind};
+use hya_native_v3_wire::domain::{Event, SessionId};
 use sqlx::Connection as _;
 
 struct Scratch(PathBuf);
@@ -141,15 +141,13 @@ async fn file_store_write_waits_for_sqlite_lock() {
     let session = SessionId::new();
     let write = store.append_events(
         session,
-        vec![Event::SessionCreated {
+        vec![crate::events::project_session(
             session,
-            parent: None,
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: scratch.0.to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-        }],
+            None,
+            "hya-main",
+            "fake",
+            scratch.0.to_string_lossy().into_owned(),
+        )],
     );
     tokio::pin!(write);
     tokio::select! {
@@ -180,15 +178,13 @@ async fn read_only_connect_neither_migrates_nor_writes_projection_snapshots() {
     store
         .append_event(
             session,
-            &Event::SessionCreated {
+            &crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new("hya-main"),
-                model: ModelRef::new("fake"),
-                workdir: scratch.0.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-            },
+                None,
+                "hya-main",
+                "fake",
+                scratch.0.to_string_lossy().into_owned(),
+            ),
         )
         .await
         .unwrap();

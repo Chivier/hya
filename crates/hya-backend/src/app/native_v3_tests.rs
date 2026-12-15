@@ -12,7 +12,7 @@ use crate::app::bundle_registry::{BundleInstallCandidate, BundleRegistry, Namesp
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
-    AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
+    AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
@@ -23,7 +23,7 @@ use crate::tool::host_runtime::{
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
-    AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
+    AgentName, EventSeq, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
     dispatch::host::{session_store, turn_runner},
@@ -162,13 +162,7 @@ impl Fixture {
             .unwrap()
             .id;
         let router = FakeProvider::scripted_turns(scripts).router();
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().into(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent("build", "fake", dir.path().into());
         let host = Arc::new(
             AppHostRuntime::new(
                 store.clone(),
@@ -1261,13 +1255,11 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .is_empty()
     );
 
-    let agent = Arc::new(AgentSpec {
-        name: "build".into(),
-        model: "fake".into(),
-        workdir: f._dir.path().into(),
-        system_prompt: String::new(),
-        reasoning: None,
-    });
+    let agent = Arc::new(crate::fixtures::agent(
+        "build",
+        "fake",
+        f._dir.path().into(),
+    ));
     let (asks, permissions) = mpsc::unbounded_channel();
     let (questions, question_requests) = mpsc::unbounded_channel();
     let state = AppState::builder(f.engine.clone(), agent)
@@ -1318,15 +1310,12 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 
     let outside = f
         .engine
-        .create(CreateSession {
-            parent: None,
-            agent: "external".into(),
-            model: "fake".into(),
-            workdir: f._dir.path().display().to_string(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            "external",
+            "fake",
+            f._dir.path().display().to_string(),
+        ))
         .await
         .unwrap();
     let metadata_write = |session: SessionId, value: serde_json::Value| {

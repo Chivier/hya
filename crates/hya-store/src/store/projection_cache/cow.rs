@@ -508,11 +508,7 @@ mod tests {
     };
 
     fn envelope(seq: u64, event: Event) -> Envelope {
-        Envelope {
-            seq: EventSeq(seq),
-            ts_millis: seq as i64,
-            event,
-        }
+        crate::events::envelope(EventSeq(seq), seq as i64, event)
     }
 
     fn check_overlay(mut expected: Projection, events: Vec<Event>) {
