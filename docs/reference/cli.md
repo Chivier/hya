@@ -167,8 +167,14 @@ hya -p <PROMPT | ->
 Use `hya exec --ephemeral --bare --actions --json '<prompt>'` for a single
 workflow with a known shell interface and a file deliverable. This profile
 asks the model to group independent reads in one response, issue each as a
-separate call and serialize state changes. The model decides how to group
-calls. The profile omits the directory skills catalog and the general coding
+separate call and serialize state changes. It allows grouping changes only
+when the task explicitly permits parallel changes and each remains independent
+even if a peer fails. The model chooses the calls. The host still checks each
+call and schedules it according to declared effects. A write receipt confirms
+the write alone. The model is asked to check the result independently within
+the permitted interface and report any verification limits.
+
+The profile omits the directory skills catalog and the general coding
 tool descriptions. It keeps project instructions, tool visibility and
 permission checks. All parameters are required strings. Extra fields,
 including background execution, are rejected. The shell can still run

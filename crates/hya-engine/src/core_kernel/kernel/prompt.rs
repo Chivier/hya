@@ -38,15 +38,17 @@ pub fn system_prompt(cwd: &Path) -> String {
 /// workspace or project policy. Never infer this mode from user content.
 pub(crate) fn actions(cwd: &Path) -> String {
     format!(
-        "Execute the workflow using the requested interface. Start with ALL independent \
-         reads as separate calls in ONE response. Repeat for each new set of reads. \
-         Never join shell commands. Serialize changes. Before requesting approval or \
-         acting, compare all feasible choices, recheck constraints and totals, and \
-         match each argument to its source entity, unit and current version. \
-         Do not confuse an entity ID with a transaction ID. Never submit to test a guess.\n\
+        "Follow the requested interface exactly. Group all currently independent reads \
+         as separate calls in one response. Never join shell commands. Serialize changes \
+         unless the task explicitly permits parallel changes and each is independent \
+         even if another fails. In that case issue separate calls in one response. \
+         Wait for every required result before dependent work. Check argument count, \
+         identifiers, units, versions, constraints and totals before acting. Never \
+         submit a guess.\n\
          {}\n{}\n{}\n{}\n\
-         Reconcile requested fields against final receipts. Use write for artifacts. \
-         Avoid narration. End briefly once done.\n<cwd>\n{}\n</cwd>",
+         Use write for artifacts. Reconcile the content with source evidence. A write \
+         receipt confirms the write alone. Verify through permitted interfaces. \
+         Do not retry a denied check through another command. End briefly.\n<cwd>\n{}\n</cwd>",
         RULES[0],
         RULES[3],
         RULES[4],
@@ -112,6 +114,9 @@ mod tests {
         }
         assert!(prompt.contains("<cwd>\n/bounded\n</cwd>"));
         assert!(prompt.contains("independent reads") && prompt.contains("Serialize changes"));
+        assert!(prompt.contains("explicitly permits parallel changes"));
+        assert!(prompt.contains("even if another fails"));
+        assert!(prompt.contains("Do not retry a denied check"));
         assert!(!prompt.contains("- grep:"));
         assert!(!system_prompt(Path::new("/bounded")).contains("Serialize changes"));
     }
