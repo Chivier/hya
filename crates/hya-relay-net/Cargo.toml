@@ -12,6 +12,13 @@ version-reference = "hya"
 [lints]
 workspace = true
 
+[build-dependencies]
+prost.workspace = true
+anyhow.workspace = true
+prost-types.workspace = true
+protoc-bin-vendored.workspace = true
+tonic-build.workspace = true
+
 [dependencies]
 allocator-api2 = { workspace = true }
 axum = { workspace = true }

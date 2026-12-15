@@ -103,10 +103,8 @@ memchr = "2"
 # Unifies transitive feature sets between `hya-backend`, split host crates, and `xtask` (`flate2`, `tempfile`, `tokio`, `tokio-util`, `indexmap`, `prost-build`).
 allocator-api2 = "0.2"
 crc32fast = "1"
-either = { version = "1", features = ["serde"] }
 futures-channel = "0.3"
 futures-io = "0.3"
-itertools = "0.14"
 mio = "1"
 once_cell = "1"
 simd-adler32 = "0.3"

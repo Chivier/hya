@@ -45,17 +45,27 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
             deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile --network-concurrency=16) && "
                            for d in BUN_TEST_DEPS.get(pkg, []))
             out.append((pkg, f"{deps}bun install --frozen-lockfile --network-concurrency=16 && {cmd}"))
-    if any(f.startswith("proto/hya/v2/") for f in files):
-        out.append((".", "cargo run -p xtask -- gen-api"))
+    crates = {f.split("/")[1] for f in files if f.startswith("crates/") and f.endswith((".rs", ".toml"))
+              and not any(f.startswith(p + "/") for p in BUN)}
     if "crates/hya-e2e/matrix.toml" in files:
         out.append((".", "cargo run -p xtask -- matrix-check"))
-    crates = sorted({f.split("/")[1] for f in files if f.startswith("crates/") and f.endswith((".rs", ".toml"))
-                     and not any(f.startswith(p + "/") for p in BUN)})
-    for crate in crates:
+    # Shared Rust sources used by multiple build scripts are outside Cargo's
+    # normal dependency graph. Check each consumer when those inputs change.
+    shared = "proto/hya/codegen.rs" in files
+    if shared or "proto/hya/v2_contract.rs" in files or any(f.startswith("proto/hya/v2/") for f in files):
+        out.append((".", "cargo run -p xtask -- gen-api"))
+        crates.update(("xtask", "hya-api"))
+    if shared or any(f.startswith("proto/hya/relay/v1/") for f in files):
+        crates.add("hya-relay-net")
+    if any(f.startswith("crates/hya-native-v3-wire/src/protojson") for f in files):
+        crates.add("hya-api")
+    if "crates/hya-native-v3-wire/src/dispatch_gen.rs" in files:
+        crates.add("xtask")
+    for crate in sorted(crates):
         if crate == "hya-e2e":
             out.append((".", "echo 'hya-e2e: run the touched module: cargo test -p hya-e2e --test it <pNN_module>::'"))
             continue
-        features = " --all-features" if crate == "xtask" else ""
+        features = " --all-features" if crate in {"xtask", "hya-api"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")
            for f in files):

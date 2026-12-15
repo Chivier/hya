@@ -1,6 +1,8 @@
 //! `hya-api` — the hya v2 dual-protocol contract crate.
 #![deny(missing_docs)]
 
+#[cfg(feature = "server")]
+pub mod binding;
 pub mod cursor;
 pub mod error;
 pub mod protobuf;
@@ -17,8 +19,8 @@ pub mod generated {
     pub mod hya {
         /// The `hya.v2` proto package and canonical protojson serde impls.
         pub mod v2 {
-            include!("gen/hya.v2.rs");
-            include!("gen/hya.v2.serde.rs");
+            include!(concat!(env!("OUT_DIR"), "/hya.v2.rs"));
+            include!(concat!(env!("OUT_DIR"), "/hya.v2.serde.rs"));
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Canonical ProtoJSON serde attribute & macro plan for `prost-build`.
+//! Configure prost and emit the matching ProtoJSON implementations for each package.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -8,69 +8,50 @@ use heck::{ToSnakeCase, ToUpperCamelCase};
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet};
 
-pub(crate) struct ProtojsonPlan {
-    pub(crate) type_attrs: Vec<(String, String)>,
-    pub(crate) field_attrs: Vec<(String, String)>,
-    pub(crate) serde_files: BTreeMap<String, String>,
+pub(crate) struct Contract<'a> {
+    pub(crate) pkg: &'a str,
+    pub(crate) root: &'a str,
+    pub(crate) deny: bool,
+    pub(crate) btree: bool,
 }
 
-struct Ctx<'a> {
-    pkg: &'a str,
-    root: &'a str,
-    deny: bool,
-    btree: bool,
-}
-
-pub(crate) fn plan(
-    fds: &FileDescriptorSet,
-    pkg: &str,
-    root: &str,
-    deny: bool,
-    btree: bool,
-) -> Result<ProtojsonPlan> {
-    let ctx = Ctx {
-        pkg,
-        root,
-        deny,
-        btree,
-    };
-    let mut out = ProtojsonPlan {
-        type_attrs: Vec::new(),
-        field_attrs: Vec::new(),
-        serde_files: BTreeMap::new(),
-    };
+pub(crate) fn configure(fds: &FileDescriptorSet, ctx: Contract<'_>) -> Result<prost_build::Config> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("OUT_DIR").ok_or_else(|| anyhow::anyhow!("missing OUT_DIR"))?,
+    );
+    let mut config = prost_build::Config::new();
+    config.out_dir(&dir);
+    if ctx.btree {
+        config.btree_map(["."]);
+    }
+    let mut serde_files = BTreeMap::<&str, String>::new();
+    let prefix = format!("{}.", ctx.pkg);
     for file in &fds.file {
         let p = file.package();
-        if p != pkg && !p.starts_with(&format!("{pkg}.")) {
+        if p != ctx.pkg && !p.starts_with(&prefix) {
             continue;
         }
-        let buf = out.serde_files.entry(p.to_owned()).or_default();
+        let buf = serde_files.entry(p).or_default();
         for en in &file.enum_type {
             emit_enum(buf, &camel(en.name()), en)?;
         }
         let pfx = format!(".{p}");
         for msg in &file.message_type {
-            visit(
-                &ctx,
-                msg,
-                &pfx,
-                &[],
-                &mut out.type_attrs,
-                &mut out.field_attrs,
-                buf,
-            )?;
+            visit(&ctx, msg, &pfx, &[], &mut config, buf)?;
         }
     }
-    Ok(out)
+    for (pkg, src) in serde_files {
+        std::fs::write(dir.join(format!("{pkg}.serde.rs")), src)?;
+    }
+    Ok(config)
 }
 
 fn visit(
-    ctx: &Ctx<'_>,
+    ctx: &Contract<'_>,
     msg: &DescriptorProto,
     parent: &str,
     mods: &[String],
-    ta: &mut Vec<(String, String)>,
-    fa: &mut Vec<(String, String)>,
+    config: &mut prost_build::Config,
     buf: &mut String,
 ) -> Result<()> {
     if msg.options.as_ref().is_some_and(|o| o.map_entry()) {
@@ -88,9 +69,9 @@ fn visit(
     let path = join(mods, &camel(msg.name()));
 
     if oneofs.is_empty() {
-        ta.push((fqn.clone(), "#[derive(serde::Serialize)]".into()));
+        config.type_attribute(&fqn, "#[derive(serde::Serialize)]");
         for f in &msg.field {
-            fa.push((format!("{fqn}.{}", f.name()), field_ser_attr(ctx, msg, f)?));
+            config.field_attribute(format!("{fqn}.{}", f.name()), field_ser_attr(ctx, msg, f)?);
         }
         writeln!(
             buf,
@@ -156,13 +137,13 @@ fn visit(
         emit_enum(buf, &join(&nested, &camel(en.name())), en)?;
     }
     for m in &msg.nested_type {
-        visit(ctx, m, &fqn, &nested, ta, fa, buf)?;
+        visit(ctx, m, &fqn, &nested, config, buf)?;
     }
     Ok(())
 }
 
 fn field_ser_attr(
-    ctx: &Ctx<'_>,
+    ctx: &Contract<'_>,
     msg: &DescriptorProto,
     f: &FieldDescriptorProto,
 ) -> Result<String> {
@@ -222,7 +203,7 @@ fn field_ser_attr(
     Ok(format!("#[serde({s})]"))
 }
 
-fn de_kind(ctx: &Ctx<'_>, msg: &DescriptorProto, f: &FieldDescriptorProto) -> Result<String> {
+fn de_kind(ctx: &Contract<'_>, msg: &DescriptorProto, f: &FieldDescriptorProto) -> Result<String> {
     let t = f.r#type();
     let is_opt = f.proto3_optional.unwrap_or(false);
     let is_rep = f.label() == Label::Repeated;
@@ -261,7 +242,7 @@ fn de_kind(ctx: &Ctx<'_>, msg: &DescriptorProto, f: &FieldDescriptorProto) -> Re
     })
 }
 
-fn oneof_kind(ctx: &Ctx<'_>, f: &FieldDescriptorProto, variant: bool) -> Result<String> {
+fn oneof_kind(ctx: &Contract<'_>, f: &FieldDescriptorProto, variant: bool) -> Result<String> {
     let opt = !variant && (f.proto3_optional.unwrap_or(false) || f.r#type() == Type::Message);
     Ok(match (variant, opt, f.r#type()) {
         (true, _, Type::Message | Type::String | Type::Bool) => "plain".into(),
@@ -315,7 +296,7 @@ fn is_float(t: Type) -> bool {
     matches!(t, Type::Float | Type::Double)
 }
 
-fn enum_ty(ctx: &Ctx<'_>, f: &FieldDescriptorProto) -> Result<String> {
+fn enum_ty(ctx: &Contract<'_>, f: &FieldDescriptorProto) -> Result<String> {
     let rest = f
         .type_name()
         .strip_prefix(&format!(".{}.", ctx.pkg))

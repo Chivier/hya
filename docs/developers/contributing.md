@@ -159,6 +159,16 @@ cargo tree --workspace -i <crate> --depth 1 -e normal,dev --prefix none
 
 ### 2. Boundary, contract & test tiers
 
+Cargo generates Rust messages and gRPC stubs in `OUT_DIR`. The API and relay
+build scripts read their schemas under `proto/hya` with the vendored `protoc`.
+The native wire crate reads the descriptor shipped with the standalone bundle
+SDK. Run `gen-native` after editing the native schema to update that descriptor,
+the compatibility lock, and dispatch IDs. The server build also derives its unary
+routes from v2 annotations. Run `gen-api` to refresh TUI operations and reference
+docs, and inspect the generated route table under `target/xtask`.
+`gen-relay` validates the relay schema and writes its descriptor under
+`target/xtask`.
+
 | What you touched | Command to run |
 | --- | --- |
 | **Crate rings, core/bundle boundary, or repo rules** | `cargo test -p xtask --all-features` and `python3 .github/scripts/check_repo_text.py` |

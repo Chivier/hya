@@ -15,6 +15,8 @@ doctest = false
 workspace = true
 
 [features]
+# Compile the unary HTTP/gRPC transcoders independently of the host runtime.
+server = ["dep:serde_json"]
 # The generated tonic clients (`hya_api::v2::*_client`) and HTTP/SSE SDK (`hya_api::sdk`).
 client = [
     "tonic/channel",
@@ -41,6 +43,15 @@ serde_core = { workspace = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
+
+[build-dependencies]
+prost.workspace = true
+anyhow.workspace = true
+heck = "0.5"
+prost-build.workspace = true
+prost-types.workspace = true
+protoc-bin-vendored.workspace = true
+tonic-build.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true }

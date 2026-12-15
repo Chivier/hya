@@ -379,7 +379,6 @@ pub struct ApiError {
 pub(crate) type V2Error = ApiError;
 
 impl ApiError {
-    pub(crate) const GRPC_ERROR_CODE_HEADER: &str = "x-hya-error-code";
     pub fn new(code: Code, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -410,15 +409,8 @@ impl ApiError {
     pub(crate) fn internal(m: impl Into<String>) -> Self {
         Self::new(Code::Internal, m)
     }
-    pub(crate) fn grpc_status_from_code(code: Code, message: impl Into<String>) -> tonic::Status {
-        let mut md = tonic::metadata::MetadataMap::new();
-        if let Ok(v) = tonic::metadata::MetadataValue::try_from(code.as_str()) {
-            md.insert(Self::GRPC_ERROR_CODE_HEADER, v);
-        }
-        tonic::Status::with_metadata(code.grpc_code(), message.into(), md)
-    }
     pub(crate) fn grpc_status(&self) -> tonic::Status {
-        Self::grpc_status_from_code(self.code, self.message.clone())
+        self.code.grpc_status(self.message.clone())
     }
 }
 
@@ -620,7 +612,7 @@ mod tests {
         assert_eq!(st.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
             st.metadata()
-                .get(ApiError::GRPC_ERROR_CODE_HEADER)
+                .get(Code::GRPC_ERROR_CODE_HEADER)
                 .and_then(|v| v.to_str().ok()),
             Some("session_busy")
         );

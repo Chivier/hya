@@ -45,34 +45,23 @@ pub mod rpc;
 
 /// Assignments from the protobuf service and method options.
 pub mod dispatch {
-    include!("gen/dispatch.rs");
+    include!(concat!(env!("OUT_DIR"), "/dispatch.rs"));
 }
 
 /// The compiled protobuf contract with canonical protojson serde implementations.
 #[allow(missing_docs, clippy::all)]
 pub mod wire {
-    include!("gen/hya.native.v3.rs");
-    include!("gen/hya.native.v3.serde.rs");
-    pub mod handshake {
-        include!("gen/hya.native.v3.handshake.rs");
-        include!("gen/hya.native.v3.handshake.serde.rs");
+    include!(concat!(env!("OUT_DIR"), "/hya.native.v3.rs"));
+    include!(concat!(env!("OUT_DIR"), "/hya.native.v3.serde.rs"));
+    macro_rules! packages {
+        ($($name:ident),*) => {$(
+            pub mod $name {
+                include!(concat!(env!("OUT_DIR"), "/hya.native.v3.", stringify!($name), ".rs"));
+                include!(concat!(env!("OUT_DIR"), "/hya.native.v3.", stringify!($name), ".serde.rs"));
+            }
+        )*};
     }
-    pub mod host {
-        include!("gen/hya.native.v3.host.rs");
-        include!("gen/hya.native.v3.host.serde.rs");
-    }
-    pub mod bundle {
-        include!("gen/hya.native.v3.bundle.rs");
-        include!("gen/hya.native.v3.bundle.serde.rs");
-    }
-    pub mod stream {
-        include!("gen/hya.native.v3.stream.rs");
-        include!("gen/hya.native.v3.stream.serde.rs");
-    }
-    pub mod provider {
-        include!("gen/hya.native.v3.provider.rs");
-        include!("gen/hya.native.v3.provider.serde.rs");
-    }
+    packages!(handshake, host, bundle, stream, provider);
 }
 
 /// Compiled file descriptors including the dispatch options.

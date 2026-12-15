@@ -5,88 +5,32 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
-use prost::Message;
+use anyhow::Result;
 use serde_json::{Map, Value, json};
 
-const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-const DIRECT_RPCS: [&str; 7] = [
-    "StreamSessionEvents",
-    "StreamGlobalEvents",
-    "OpenMcpSession",
-    "StreamPty",
-    "InvokeSessionBundleApi",
-    "InvokeGlobalBundleApi",
-    "WaitTurn",
-];
+#[path = "../../../proto/hya/v2_contract.rs"]
+mod contract;
+
+use contract::{Contract, Field, expand, grpc_routes, parse_contract};
 
 #[cfg(test)]
 pub(crate) fn workspace_root() -> Result<PathBuf> {
     Ok(crate::root())
 }
 
-fn proto_files(proto_sub: &Path) -> Result<Vec<PathBuf>> {
-    let protos = crate::files_with_ext(proto_sub, "proto")?;
-    ensure!(
-        !protos.is_empty(),
-        "no .proto files under {}",
-        proto_sub.display()
-    );
-    Ok(protos)
-}
-
-fn sync_rs_dir(staged: &Path, gen_dir: &Path) -> Result<usize> {
-    fs::create_dir_all(gen_dir)?;
-    let staged_files = crate::files_with_ext(staged, "rs")?;
-    let keep: std::collections::BTreeSet<_> = staged_files
-        .iter()
-        .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
-        .collect();
-    for existing in crate::files_with_ext(gen_dir, "rs")? {
-        if existing.file_name().is_none_or(|name| !keep.contains(name)) {
-            fs::remove_file(existing)?;
-        }
-    }
-    for src in &staged_files {
-        let name = src.file_name().context("staged file name")?;
-        crate::write_file(&gen_dir.join(name), fs::read(src)?)?;
-    }
-    Ok(staged_files.len())
+fn descriptor(root: &Path, source: &str, name: &str) -> Result<Vec<PathBuf>> {
+    let out = root.join("target/xtask");
+    fs::create_dir_all(&out)?;
+    crate::codegen::compile(root, source, &out.join(name), false)
 }
 
 pub fn run(_args: Vec<String>) -> Result<()> {
     let root = crate::root();
-    let (proto_dir, gen_dir) = (root.join("proto"), root.join("crates/hya-api/src/gen"));
-    let protos = proto_files(&proto_dir.join("hya/v2"))?;
-    let desc_path = root.join("target/xtask/hya-v2-descriptor.bin");
-    fs::create_dir_all(desc_path.parent().context("desc dir")?)?;
-    let desc = crate::protoc_fds(&proto_dir, &protos, &desc_path, false)?;
-    let fds = prost_types::FileDescriptorSet::decode(desc.as_slice())?;
-    let plan = crate::protojson_gen::plan(&fds, "hya.v2", "crate::v2", true, false)?;
-    let stage = tempfile::tempdir()?;
-    let mut b = tonic_build::configure()
-        .build_client(true)
-        .client_mod_attribute(".", "#[cfg(feature = \"client\")]")
-        .build_server(false)
-        .compile_well_known_types(true)
-        .extern_path(".google.protobuf", "crate::protobuf")
-        .out_dir(stage.path());
-    for (p, a) in &plan.type_attrs {
-        b = b.type_attribute(p, a);
-    }
-    for (p, a) in &plan.field_attrs {
-        b = b.field_attribute(p, a);
-    }
-    b.compile_fds(fds)?;
-    for (pkg, src) in &plan.serde_files {
-        fs::write(stage.path().join(format!("{pkg}.serde.rs")), src)?;
-    }
-    let emitted = sync_rs_dir(stage.path(), &gen_dir)?;
-
+    let protos = descriptor(&root, "proto/hya/v2", "hya-v2-descriptor.bin")?;
     let c = parse_contract(&protos)?;
-    write_grpc_routes(
-        &root.join("crates/hya-backend/src/server/v2/grpc_generated.rs"),
-        &c,
+    crate::write_file(
+        &root.join("target/xtask/grpc_generated.rs"),
+        grpc_routes(&c)?,
     )?;
     let docs = root.join("docs/protocol");
     write_api_reference(&docs.join("api-reference.md"), &c)?;
@@ -94,7 +38,7 @@ pub fn run(_args: Vec<String>) -> Result<()> {
     write_openapi_and_tui_ops(&docs.join("openapi.json"), &tui_ops, &c)?;
     let rpcs: usize = c.services.iter().map(|s| s.rpcs.len()).sum();
     println!(
-        "gen-api: emitted {emitted} gen files\ngen-api: {} services, {rpcs} rpcs, {} messages",
+        "gen-api: {} services, {rpcs} rpcs, {} messages",
         c.services.len(),
         c.messages.len()
     );
@@ -102,227 +46,13 @@ pub fn run(_args: Vec<String>) -> Result<()> {
 }
 
 pub fn run_relay(_args: Vec<String>) -> Result<()> {
-    let root = crate::root();
-    let (proto_dir, gen_dir) = (
-        root.join("proto"),
-        root.join("crates/hya-relay-net/src/relay_net/gen"),
-    );
-    let protos = proto_files(&proto_dir.join("hya/relay/v1"))?;
-    let scratch = tempfile::tempdir()?;
-    let stage = scratch.path().join("gen");
-    fs::create_dir_all(&stage)?;
-    let desc = crate::protoc_fds(&proto_dir, &protos, &scratch.path().join("desc.bin"), false)?;
-    let fds =
-        prost_types::FileDescriptorSet::decode(desc.as_slice()).context("decode descriptor set")?;
-    tonic_build::configure()
-        .build_client(true)
-        .build_server(true)
-        .out_dir(&stage)
-        .compile_fds(fds)?;
-    sync_rs_dir(&stage, &gen_dir)?;
-    println!("gen-relay: regenerated {}", gen_dir.display());
+    descriptor(
+        &crate::root(),
+        "proto/hya/relay/v1",
+        "hya-relay-v1-descriptor.bin",
+    )?;
+    println!("gen-relay: regenerated the relay descriptor");
     Ok(())
-}
-
-#[derive(Default)]
-struct Contract {
-    services: Vec<Svc>,
-    messages: Vec<Named<Fld>>,
-    enums: Vec<Named<(String, String, Vec<String>)>>,
-}
-struct Svc {
-    name: String,
-    doc: Vec<String>,
-    rpcs: Vec<Rpc>,
-}
-struct Named<T> {
-    name: String,
-    doc: Vec<String>,
-    items: Vec<T>,
-}
-struct Rpc {
-    name: String,
-    doc: Vec<String>,
-    method: String,
-    path: String,
-    input: String,
-    output: String,
-    streaming: bool,
-}
-struct Fld {
-    name: String,
-    number: String,
-    kind: String,
-    label: String,
-    oneof: Option<String>,
-    doc: Vec<String>,
-}
-
-fn expand(m: &str) -> Vec<&str> {
-    if m == "ANY" {
-        HTTP_METHODS.to_vec()
-    } else {
-        vec![m]
-    }
-}
-
-fn block_name(line: &str, kw: &str) -> Option<String> {
-    line.strip_prefix(kw)?
-        .strip_suffix('{')
-        .map(|s| s.trim().to_owned())
-}
-
-fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
-    enum Scope {
-        Msg(usize),
-        Enum(usize),
-        Oneof(String),
-    }
-    let (mut c, mut seen) = (
-        Contract::default(),
-        BTreeMap::<(String, String), String>::new(),
-    );
-    for proto in protos {
-        let (mut doc, mut http, mut depth, mut stack) = (Vec::new(), None, 0usize, Vec::new());
-        for line in fs::read_to_string(proto)?.lines().map(str::trim) {
-            if let Some(body) = line
-                .strip_prefix("//")
-                .map(|s| s.trim_start_matches('/').trim())
-            {
-                if let Some(m) = body.strip_prefix("hya.http:").map(str::trim) {
-                    let (meth, path) = m
-                        .split_once(' ')
-                        .with_context(|| format!("malformed hya.http: {m}"))?;
-                    ensure!(
-                        meth == "ANY" || HTTP_METHODS.contains(&meth),
-                        "unsupported hya.http method `{meth}`"
-                    );
-                    http = Some((meth.to_owned(), path.to_owned()));
-                } else {
-                    doc.push(body.to_owned());
-                }
-            } else if line.starts_with("syntax")
-                || line.starts_with("package")
-                || line.starts_with("import")
-            {
-                doc.clear();
-                http = None;
-            } else if let Some(name) = block_name(line, "service ") {
-                c.services.push(Svc {
-                    name,
-                    doc: std::mem::take(&mut doc),
-                    rpcs: Vec::new(),
-                });
-                depth += 1;
-            } else if let Some(rest) = line.trim_end_matches(';').trim().strip_prefix("rpc ") {
-                let (head, rest) = rest.split_once('(').context("rpc (")?;
-                let (input, tail) = rest.split_once(')').context("rpc )")?;
-                let ret = tail.split_once("returns").context("returns")?.1.trim();
-                let out = ret.trim_start_matches('(').trim_end_matches(')').trim();
-                let (streaming, output) = out
-                    .strip_prefix("stream ")
-                    .map_or((false, out), |s| (true, s.trim()));
-                let svc = c.services.last_mut().context("rpc outside service")?;
-                let name = head.trim().to_owned();
-                let (method, path) = http
-                    .take()
-                    .with_context(|| format!("rpc {}.{name} missing hya.http", svc.name))?;
-                for bound in expand(&method) {
-                    if let Some(prev) =
-                        seen.insert((bound.into(), path.clone()), format!("{}.{name}", svc.name))
-                    {
-                        bail!(
-                            "duplicate HTTP mapping {bound} {path}: {prev} and {}.{name}",
-                            svc.name
-                        );
-                    }
-                }
-                svc.rpcs.push(Rpc {
-                    name,
-                    doc: std::mem::take(&mut doc),
-                    method,
-                    path,
-                    input: input.trim().into(),
-                    output: output.into(),
-                    streaming,
-                });
-            } else if let Some(name) = block_name(line.trim_end_matches('}'), "message ") {
-                c.messages.push(Named {
-                    name,
-                    doc: std::mem::take(&mut doc),
-                    items: Vec::new(),
-                });
-                if !line.ends_with('}') {
-                    stack.push((depth, Scope::Msg(c.messages.len() - 1)));
-                    depth += 1;
-                }
-            } else if let Some(name) = block_name(line, "enum ") {
-                c.enums.push(Named {
-                    name,
-                    doc: std::mem::take(&mut doc),
-                    items: Vec::new(),
-                });
-                stack.push((depth, Scope::Enum(c.enums.len() - 1)));
-                depth += 1;
-            } else if let Some(name) = block_name(line, "oneof ") {
-                stack.push((depth, Scope::Oneof(name)));
-                depth += 1;
-            } else if line == "}" || line == "};" {
-                depth = depth.saturating_sub(1);
-                while stack.last().is_some_and(|(d, _)| *d == depth) {
-                    stack.pop();
-                }
-                doc.clear();
-            } else if let Some((left, num)) = line.trim_end_matches(';').trim().rsplit_once('=')
-                && let num = num.trim()
-                && !num.is_empty()
-                && num.chars().all(|ch| ch.is_ascii_digit())
-            {
-                let oneof = stack.iter().rev().find_map(|(_, s)| match s {
-                    Scope::Oneof(n) => Some(n.clone()),
-                    _ => None,
-                });
-                let owner = stack.iter().rev().find_map(|(_, s)| match s {
-                    Scope::Msg(i) => Some(Ok(*i)),
-                    Scope::Enum(i) => Some(Err(*i)),
-                    Scope::Oneof(_) => None,
-                });
-                match owner {
-                    Some(Ok(i)) => {
-                        let lt = left.trim();
-                        let (label, body) = ["optional ", "repeated "]
-                            .into_iter()
-                            .find_map(|p| lt.strip_prefix(p).map(|r| (p.trim(), r.trim())))
-                            .unwrap_or(("", lt));
-                        if let Some((kind, name)) = body.rsplit_once(' ')
-                            && let name = name.trim()
-                            && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
-                        {
-                            c.messages[i].items.push(Fld {
-                                name: name.into(),
-                                number: num.into(),
-                                kind: kind.trim().into(),
-                                label: label.into(),
-                                oneof,
-                                doc: std::mem::take(&mut doc),
-                            });
-                        }
-                    }
-                    Some(Err(i))
-                        if left.trim().starts_with(|ch: char| ch.is_ascii_alphabetic()) =>
-                    {
-                        c.enums[i].items.push((
-                            left.trim().into(),
-                            num.into(),
-                            std::mem::take(&mut doc),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(c)
 }
 
 fn push_doc(out: &mut String, doc: &[String]) {
@@ -481,7 +211,7 @@ fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Re
     crate::write_file(tui_ops, format!("[\n{body}\n]\n"))
 }
 
-fn json_schema_type(f: &Fld) -> Value {
+fn json_schema_type(f: &Field) -> Value {
     let prim = |k: &str| match k {
         "bool" => Some(json!({"type": "boolean"})),
         "uint32" | "uint64" | "int32" | "int64" => {
@@ -514,46 +244,6 @@ fn json_schema_type(f: &Fld) -> Value {
     } else {
         base
     }
-}
-
-fn write_grpc_routes(path: &Path, c: &Contract) -> Result<()> {
-    let mut out = String::from(
-        "// @generated by xtask gen-api; do not edit.\n\
-         // gRPC path, HTTP method, HTTP path, request, and response of each\n\
-         // unary rpc the gRPC binding answers through its HTTP route.\nroutes! {\n",
-    );
-    for s in &c.services {
-        for r in s
-            .rpcs
-            .iter()
-            .filter(|r| !DIRECT_RPCS.contains(&r.name.as_str()))
-        {
-            ensure!(
-                !r.streaming && r.method != "ANY",
-                "{} needs a direct gRPC implementation",
-                r.name
-            );
-            let (mut http, mut rest) = (String::new(), r.path.as_str());
-            while let Some(st) = rest.find('{') {
-                let end = rest[st..].find('}').context("unclosed route parameter")? + st;
-                write!(
-                    http,
-                    "{}{{{}}}",
-                    &rest[..st],
-                    heck::AsLowerCamelCase(&rest[st + 1..end])
-                )?;
-                rest = &rest[end + 1..];
-            }
-            http.push_str(rest);
-            writeln!(
-                out,
-                "    \"/hya.v2.{}/{}\" {} {http:?} {} {};",
-                s.name, r.name, r.method, r.input, r.output
-            )?;
-        }
-    }
-    out.push_str("}\n");
-    crate::write_file(path, out)
 }
 
 #[cfg(test)]
@@ -599,7 +289,7 @@ mod tests {
         let Err(err) = parse(
             "service Demo {\n  // hya.http: ANY /v2/demo/{path}\n  rpc Invoke(A) returns (B);\n  // hya.http: PATCH /v2/demo/{path}\n  rpc Patch(A) returns (B);\n}\n",
         ) else {
-            bail!("expected collision");
+            anyhow::bail!("expected collision");
         };
         assert!(err.to_string().contains("duplicate HTTP mapping PATCH"));
         assert!(

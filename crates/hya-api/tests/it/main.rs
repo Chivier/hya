@@ -731,3 +731,34 @@ async fn transport_encoding_errors_and_prompt_validation() {
     assert!(rx.try_recv().is_err());
     srv.abort();
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn unary_bindings_preserve_paths_json_and_grpc_status() {
+    let route = |name: &str| {
+        hya_api::binding::ROUTES
+            .iter()
+            .find(|r| r.grpc == name)
+            .unwrap()
+    };
+    let get = route("/hya.v2.Session/GetSession");
+    assert_eq!((get.method, get.path), ("GET", "/v2/sessions/{session}"));
+    let bytes = pb::GetSessionRequest {
+        session: "s1".into(),
+    }
+    .encode_to_vec();
+    assert_eq!((get.request)(&bytes).unwrap()["session"], "s1");
+    assert_eq!(
+        (get.request)(&[0xff]).unwrap_err().code(),
+        tonic::Code::Internal
+    );
+
+    let health = route("/hya.v2.Process/GetHealth");
+    let bytes = (health.response)(br#"{"ok":true,"generation":"9007199254740993"}"#).unwrap();
+    let response = pb::GetHealthResponse::decode(bytes).unwrap();
+    assert!(response.ok);
+    assert_eq!(response.generation, 9_007_199_254_740_993);
+    let err = (health.response)(br#"{"unknown":0}"#).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(err.message().starts_with("decode response: "));
+}
