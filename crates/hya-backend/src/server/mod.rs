@@ -1,5 +1,6 @@
 //! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
 
+pub(crate) mod assembly;
 pub mod relay_host;
 mod runtime;
 use crate::app::control::publish_catalog_updated;
@@ -96,8 +97,8 @@ pub(crate) fn spawn_background_drivers(
 ) {
     runtime::spawn_busy_tracker(state, busy_updates);
     let mut inv = state.engine.subscribe_catalog_scope_invalidations();
-    let notices = state.catalog_updates.clone();
-    let meta_epoch = state.metadata_epoch.clone();
+    let notices = state.controls.catalog_updates.clone();
+    let meta_epoch = state.controls.metadata_epoch.clone();
     state.spawn_background(async move {
         use std::sync::atomic::Ordering;
         use tokio::sync::broadcast::error::RecvError;

@@ -39,7 +39,7 @@ use tower::{Layer as _, ServiceExt as _};
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::control::publish_catalog_updated_gen;
 use crate::app::tasks::{TaskGroup, cancel_and_join, spawn_cancellable};
-use crate::app::{PersistentAgentModelControl, ProviderManager, pending};
+use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager, pending};
 use crate::bundle_tooling::admin::BundleManager;
 use crate::core_kernel::CoreError;
 use crate::engine::{
@@ -1390,25 +1390,21 @@ pub struct ServerState {
     pub(crate) frames: v2::convert::FrameHub,
     pub(crate) msg_cache: v2::extra::MessageResponseCache,
     pub(crate) session_cache: v2::core::SessionMetadataCache,
-    pub(crate) metadata_epoch: Arc<AtomicU64>,
     pub engine: Arc<SessionEngine>,
     pub agent: Arc<AgentSpec>,
     pub(crate) runs: RunRegistry,
     interactive: Arc<Semaphore>,
-    pub(crate) permission_requests: pending::PermissionRequests,
-    pub(crate) question_requests: pending::QuestionRequests,
+    pub(crate) controls: HostControls,
     pub(crate) config: Arc<RwLock<Value>>,
     pub(crate) user_settings: Arc<OnceLock<SettingsContext>>,
     /// `config.toml` was edited through `/v2/settings` since start.
     pub(crate) settings_edited: Arc<AtomicBool>,
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Option<Arc<PersistentAgentModelControl>>,
-    pub(crate) permissions_control: Option<Arc<dyn PermissionsControl>>,
     pub(crate) provider_control: Option<Arc<ProviderManager>>,
     pub(crate) bundle_control: Option<Arc<BundleManager>>,
     pub(crate) pty: v2::extra::PtyState,
     default_agent: Arc<Mutex<Option<String>>>,
-    pub(crate) catalog_updates: broadcast::Sender<Value>,
     pub(crate) projects_updates: broadcast::Sender<()>,
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
@@ -1429,7 +1425,6 @@ pub struct ServerState {
     pub(crate) tui_build_id: Arc<Mutex<String>>,
     pub(crate) tui_web_build_id: Arc<Mutex<String>>,
     pub(crate) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
-    pub(crate) drain_client: Arc<Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
     pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
     pub(crate) session_gen_updates:
         broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
@@ -1487,22 +1482,25 @@ impl AppState {
                 frames: v2::convert::FrameHub::default(),
                 msg_cache: v2::extra::MessageResponseCache::default(),
                 session_cache: v2::core::SessionMetadataCache::default(),
-                metadata_epoch: Arc::new(AtomicU64::new(0)),
                 runs: RunRegistry::default(),
+                controls: HostControls {
+                    permissions: pending::PermissionRequests::new(store),
+                    questions: pending::QuestionRequests::default(),
+                    rules: None,
+                    metadata_epoch: Arc::new(AtomicU64::new(0)),
+                    catalog_updates: broadcast::channel(64).0,
+                    drain_client: Arc::new(Mutex::new(None)),
+                },
                 interactive: Arc::new(Semaphore::new(128)),
-                permission_requests: pending::PermissionRequests::new(store),
-                question_requests: pending::QuestionRequests::default(),
                 config: Arc::new(RwLock::new(json!({}))),
                 user_settings: Arc::default(),
                 settings_edited: Arc::new(AtomicBool::new(false)),
                 mcp_control: Arc::new(EmptyMcpControl),
                 agent_model_control: None,
-                permissions_control: None,
                 provider_control: None,
                 bundle_control: None,
                 pty: v2::extra::PtyState::default(),
                 default_agent: Arc::new(Mutex::new(None)),
-                catalog_updates: broadcast::channel(64).0,
                 projects_updates: broadcast::channel(64).0,
                 scratch_root: crate::store::user_cache_dir().map(|d| d.join("scratch")),
                 streams: StreamShutdown::default(),
@@ -1523,7 +1521,6 @@ impl AppState {
                 tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
                 tui_web_build_id: Arc::new(Mutex::new(compute_tui_web_build_id())),
                 draining_peers: Arc::new(crate::daemon_handoff::DrainingPeers::new()),
-                drain_client: Arc::new(Mutex::new(None)),
                 server_gen_updates: broadcast::channel(16).0,
                 session_gen_updates: broadcast::channel(256).0,
                 session_handoffs: broadcast::channel(256).0,
@@ -1541,16 +1538,17 @@ impl AppState {
         self.state.clone()
     }
     pub async fn restore_saved_permissions(&self) -> Result<usize, StoreError> {
-        self.permission_requests
+        self.controls
+            .permissions
             .restore_saved(
                 self.engine.permission_plane(),
-                self.permissions_control.is_some(),
+                self.controls.rules.is_some(),
             )
             .await
     }
     #[must_use]
     pub fn subscribe_catalog_updates(&self) -> broadcast::Receiver<Value> {
-        self.catalog_updates.subscribe()
+        self.controls.catalog_updates.subscribe()
     }
     #[must_use]
     pub fn streams(&self) -> StreamShutdown {
@@ -1590,20 +1588,15 @@ impl AppStateBuilder {
     }
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
         let s = &mut self.state;
-        s.permission_requests = pending::PermissionRequests::spawn(
-            rx,
-            s.store().clone(),
-            Some(s.engine.clone()),
-            &self.handlers,
-        );
+        s.controls.permissions.bind(rx, &s.engine, &self.handlers);
         self
     }
     pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
-        self.state.question_requests = pending::QuestionRequests::spawn(rx, &self.handlers);
+        self.state.controls.questions.bind(rx, &self.handlers);
         self
     }
     pub fn with_permissions_control(mut self, control: Arc<dyn PermissionsControl>) -> Self {
-        self.state.permissions_control = Some(control);
+        self.state.controls.rules = Some(control);
         self
     }
 }
@@ -1653,12 +1646,12 @@ impl ServerState {
     }
     pub(crate) fn metadata_epoch(&self) -> (u64, u64) {
         (
-            self.metadata_epoch.load(Ordering::Acquire),
+            self.controls.metadata_epoch.load(Ordering::Acquire),
             self.engine.runtime_registry().binding_revision(),
         )
     }
     pub(crate) fn bump_metadata_epoch(&self) {
-        self.metadata_epoch.fetch_add(1, Ordering::AcqRel);
+        self.controls.metadata_epoch.fetch_add(1, Ordering::AcqRel);
     }
     pub(crate) async fn interactive<T>(
         &self,
@@ -1675,7 +1668,12 @@ impl ServerState {
     }
     pub fn notify_catalog_updated(&self) {
         self.bump_metadata_epoch();
-        publish_catalog_updated_gen(&self.catalog_updates, None, self.server_generation(), false);
+        publish_catalog_updated_gen(
+            &self.controls.catalog_updates,
+            None,
+            self.server_generation(),
+            false,
+        );
     }
     pub(crate) fn notify_catalog_updated_with_generation(
         &self,
@@ -1684,7 +1682,12 @@ impl ServerState {
         bundles_changed: bool,
     ) {
         self.bump_metadata_epoch();
-        publish_catalog_updated_gen(&self.catalog_updates, project, generation, bundles_changed);
+        publish_catalog_updated_gen(
+            &self.controls.catalog_updates,
+            project,
+            generation,
+            bundles_changed,
+        );
     }
     #[must_use]
     pub(crate) fn server_generation(&self) -> u64 {
@@ -1708,7 +1711,7 @@ impl ServerState {
     ) {
         *lock(&self.drain_url) = Some(drain_url);
         *lock(&self.replacement_url) = Some(replacement_url);
-        *lock(&self.drain_client) = Some(client);
+        *lock(&self.controls.drain_client) = Some(client);
         self.draining.store(true, Ordering::Release);
         // Wake reload-related background work (config file watcher, SIGUSR1
         // listener) so a draining predecessor stops reloading configs.
@@ -1731,7 +1734,7 @@ impl ServerState {
     }
     #[must_use]
     pub(crate) fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
-        lock(&self.drain_client).clone()
+        lock(&self.controls.drain_client).clone()
     }
     #[must_use]
     pub(crate) fn drain_url(&self) -> Option<String> {

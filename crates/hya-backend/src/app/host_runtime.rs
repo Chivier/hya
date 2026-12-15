@@ -81,7 +81,7 @@ pub(crate) struct AppHostRuntime {
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
-    pub(super) interactions: OnceLock<InteractionQueues>,
+    interactions: OnceLock<HostControls>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
@@ -91,13 +91,15 @@ pub(crate) struct AppHostRuntime {
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
-pub(super) struct InteractionQueues {
-    pub(super) permissions: PermissionRequests,
-    pub(super) questions: QuestionRequests,
-    pub(super) control: Option<Arc<dyn super::control::PermissionsControl>>,
-    pub(super) catalog_updates: tokio::sync::broadcast::Sender<Value>,
-    pub(super) metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
-    pub(super) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
+/// The server and native host must observe the same queues, catalog and handoff.
+#[derive(Clone)]
+pub(crate) struct HostControls {
+    pub(crate) permissions: PermissionRequests,
+    pub(crate) questions: QuestionRequests,
+    pub(crate) rules: Option<Arc<dyn super::control::PermissionsControl>>,
+    pub(crate) catalog_updates: tokio::sync::broadcast::Sender<Value>,
+    pub(crate) metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
 fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
@@ -370,7 +372,21 @@ impl AppHostRuntime {
         }
     }
 
-    pub(super) async fn observe_interactions(host: Weak<Self>, mut rx: PendingReceiver) {
+    pub(crate) fn attach_interactions(
+        self: &Arc<Self>,
+        controls: &HostControls,
+        handlers: &super::tasks::TaskGroup,
+    ) {
+        let _ = self.interactions.set(controls.clone());
+        for rx in [
+            controls.permissions.subscribe(),
+            controls.questions.subscribe(),
+        ] {
+            handlers.spawn(Self::observe_interactions(Arc::downgrade(self), rx));
+        }
+    }
+
+    async fn observe_interactions(host: Weak<Self>, mut rx: PendingReceiver) {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             let (point, snapshot) = match rx.recv().await {
@@ -1247,9 +1263,9 @@ impl HostRuntime for AppHostRuntime {
                         Ok(PermissionDecision::Reject) => PermissionReply::Reject,
                         _ => return Err(bad("expected once, always or reject")),
                     };
-                    let taken = queues.permissions.reply(session, &request.id, reply, p.feedback, queues.control.as_deref()).await
+                    let taken = queues.permissions.reply(session, &request.id, reply, p.feedback, queues.rules.as_deref()).await
                         .map_err(|e| bad(e.message))?;
-                    if taken && matches!(reply, PermissionReply::Always) && queues.control.is_some() {
+                    if taken && matches!(reply, PermissionReply::Always) && queues.rules.is_some() {
                         queues.metadata_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         super::control::publish_catalog_updated(&queues.catalog_updates, None);
                     }

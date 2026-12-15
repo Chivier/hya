@@ -328,7 +328,7 @@ pub(super) async fn dispatch(
                 r.r#type(),
                 pb::InteractionType::Question | pb::InteractionType::Unspecified
             ) {
-                for q in st.question_requests.list().await {
+                for q in st.controls.questions.list().await {
                     let id = q.session.to_string();
                     if (r.session.is_empty() || r.session == id)
                         && scope.check(st, &id).await.is_ok()
@@ -351,7 +351,8 @@ pub(super) async fn dispatch(
                 return Err(denied());
             }
             let sid = st
-                .question_requests
+                .controls
+                .questions
                 .session_for(id)
                 .await
                 .ok_or_else(missing)?;

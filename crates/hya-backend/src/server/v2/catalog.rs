@@ -924,7 +924,7 @@ pub(super) fn permission_mode_summary(
 }
 pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRule>, V2Error> {
     let mut rules = Vec::new();
-    if let Some(ctrl) = &st.permissions_control {
+    if let Some(ctrl) = &st.controls.rules {
         for r in ctrl.list_rules().map_err(V2Error::internal)? {
             let (tool, pat) = r
                 .rule
@@ -956,8 +956,8 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
             });
         }
     }
-    for r in st.permission_requests.list_saved(None).await? {
-        if st.permissions_control.is_some() && !crate::app::pending::is_group_rule(&r) {
+    for r in st.controls.permissions.list_saved(None).await? {
+        if st.controls.rules.is_some() && !crate::app::pending::is_group_rule(&r) {
             continue;
         }
         let (exact, grp) = (r.resource != "*", r.id.starts_with("psv_selector_"));
@@ -1129,10 +1129,10 @@ pub(super) async fn list_runtime_schemas(State(st): State<SharedState>) -> Json<
     Json(json!({"generation": eff.generation.get(), "schemas": schemas}))
 }
 ep!(delete_saved_rule(st, path rule) -> pb::DeleteSavedRuleResponse {
-    if let Some(c) = &st.permissions_control && c.delete_rule(&rule).await.map_err(V2Error::internal)? {
+    if let Some(c) = &st.controls.rules && c.delete_rule(&rule).await.map_err(V2Error::internal)? {
         st.notify_catalog_updated();
     }
-    st.permission_requests.remove_saved(&rule, st.engine.permission_plane()).await?;
+    st.controls.permissions.remove_saved(&rule, st.engine.permission_plane()).await?;
     pb::DeleteSavedRuleResponse {}
 });
 ep!(list_provider_auth(st) -> pb::ListProviderAuthResponse {

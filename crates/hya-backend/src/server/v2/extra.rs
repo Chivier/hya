@@ -54,8 +54,8 @@ use super::{
 
 pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
     let (p, q) = (
-        st.permission_requests.list().await,
-        st.question_requests.list().await,
+        st.controls.permissions.list().await,
+        st.controls.questions.list().await,
     );
     let mut items: Vec<_> = p
         .into_iter()
@@ -86,7 +86,8 @@ pub(super) async fn list_interactions(
     let mut items = Vec::new();
     if want_t.is_none_or(|k| k == pb::InteractionType::Permission) {
         items.extend(
-            st.permission_requests
+            st.controls
+                .permissions
                 .list()
                 .await
                 .into_iter()
@@ -96,7 +97,8 @@ pub(super) async fn list_interactions(
     }
     if want_t.is_none_or(|k| k == pb::InteractionType::Question) {
         items.extend(
-            st.question_requests
+            st.controls
+                .questions
                 .list()
                 .await
                 .into_iter()
@@ -146,15 +148,12 @@ pub(super) async fn respond_local_interaction(
     req: &pb::RespondInteractionRequest,
 ) -> V2Res<pb::RespondInteractionResponse> {
     use pb::respond_interaction_request::Response as R;
+    let controls = &st.controls;
     st.interactive(async {
         let nf = || V2Error::not_found(format!("interaction not found: {id}"));
         let (applied, notify) = match req.response.clone() {
             Some(R::Permission(p)) => {
-                let s = st
-                    .permission_requests
-                    .session_for(&id)
-                    .await
-                    .ok_or_else(nf)?;
+                let s = controls.permissions.session_for(&id).await.ok_or_else(nf)?;
                 let r = match (p.allowed, p.persist) {
                     (true, true) => PermissionReply::Always,
                     (true, false) => PermissionReply::Once,
@@ -162,8 +161,9 @@ pub(super) async fn respond_local_interaction(
                     (false, false) => PermissionReply::Reject,
                 };
                 (
-                    st.permission_requests
-                        .reply(s, &id, r, None, st.permissions_control.as_deref())
+                    controls
+                        .permissions
+                        .reply(s, &id, r, None, controls.rules.as_deref())
                         .await?,
                     p.allowed && p.persist,
                 )
@@ -171,14 +171,15 @@ pub(super) async fn respond_local_interaction(
             Some(R::PermissionGroup(g)) => {
                 let persists = g.scope == pb::ApprovalScope::Always as i32;
                 (
-                    st.permission_requests
-                        .reply_group(&st.engine, &id, g, st.permissions_control.as_deref())
+                    controls
+                        .permissions
+                        .reply_group(&st.engine, &id, g, controls.rules.as_deref())
                         .await?,
                     persists,
                 )
             }
             Some(R::Question(q)) => {
-                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls.questions.session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
                     if !q.answer.is_empty() {
                         return Err(V2Error::invalid_argument(
@@ -186,9 +187,10 @@ pub(super) async fn respond_local_interaction(
                         ));
                     }
                     if q.unsupported_reason.is_empty() {
-                        st.question_requests.reject(s, &id).await?
+                        controls.questions.reject(s, &id).await?
                     } else {
-                        st.question_requests
+                        controls
+                            .questions
                             .fail_unsupported(s, &id, q.unsupported_reason)
                             .await?
                     }
@@ -198,20 +200,21 @@ pub(super) async fn respond_local_interaction(
                             "`unsupportedReason` requires `rejected`",
                         ));
                     }
-                    st.question_requests
+                    controls
+                        .questions
                         .reply(s, &id, vec![vec![q.answer]])
                         .await?
                 };
                 (ok, false)
             }
             Some(R::QuestionBatch(batch)) => {
-                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls.questions.session_for(&id).await.ok_or_else(nf)?;
                 let answers = batch.answers.into_iter().map(|a| a.labels).collect();
-                (st.question_requests.reply(s, &id, answers).await?, false)
+                (controls.questions.reply(s, &id, answers).await?, false)
             }
             None => return Err(V2Error::invalid_argument("missing interaction response")),
         };
-        if applied && notify && st.permissions_control.is_some() {
+        if applied && notify && controls.rules.is_some() {
             st.notify_catalog_updated();
         }
         Ok(Json(pb::RespondInteractionResponse { applied }))
@@ -277,7 +280,7 @@ impl From<QuestionRequestView> for pb::Interaction {
 }
 
 ep!(list_interaction_members(st, path id as "request", query req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
-    match st.permission_requests.list_members(&id, &req.page).await {
+    match st.controls.permissions.list_members(&id, &req.page).await {
         Err(e) if e.code == Code::NotFound => {
             let Some((client, _)) = drain::interaction_owner(&st, &id).await? else {
                 return Err(e);

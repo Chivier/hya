@@ -1814,7 +1814,7 @@ fn check_placement(st: &ServerState, workdir: &str, roots: &[String]) -> Result<
     Ok(())
 }
 fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
-    if let Some(c) = &st.permissions_control
+    if let Some(c) = &st.controls.rules
         && c.get_project_trust(Path::new(path))
             .map_err(V2Error::internal)?
             .trust
@@ -1831,7 +1831,7 @@ fn project_trust_view(
     st: &ServerState,
     path: &str,
 ) -> Result<Option<pb::GetProjectTrustResponse>, V2Error> {
-    let Some(c) = &st.permissions_control else {
+    let Some(c) = &st.controls.rules else {
         return Ok(None);
     };
     let v = c
@@ -1849,7 +1849,7 @@ ep!(get_project_trust(st, query req: pb::GetProjectTrustRequest) -> pb::GetProje
 ep!(set_project_trust(st, json req: pb::SetProjectTrustRequest) -> pb::SetProjectTrustResponse {
     let p = normalize_project_path(&req.path)?;
     let trust = ProjectTrust::parse(&req.trust).ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
-    let ctrl = st.permissions_control.as_deref().ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?;
+    let ctrl = st.controls.rules.as_deref().ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?;
     let canon = ctrl.set_project_trust(Path::new(&p), trust).await.map_err(V2Error::internal)?;
     st.notify_catalog_updated();
     pb::SetProjectTrustResponse { canonical_path: canon.to_string_lossy().into_owned(), trust: trust.as_str().into() }
@@ -2863,7 +2863,8 @@ pub(super) async fn update_session(
         }
         if let Some(mode) = req.permission_mode {
             let root = st.engine.set_permission_mode(s, &mode).await?;
-            st.permission_requests
+            st.controls
+                .permissions
                 .reevaluate_tree(&st.engine, root)
                 .await;
         }

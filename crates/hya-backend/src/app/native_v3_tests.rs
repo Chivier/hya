@@ -1266,8 +1266,8 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .with_permission_requests(permissions)
         .with_question_requests(question_requests)
         .build();
-    f.host.attach_interactions(&state);
-    let mut question_events = state.question_requests.subscribe();
+    f.host.attach_interactions(&state.controls, &state.handlers);
+    let mut question_events = state.controls.questions.subscribe();
 
     let _: w::Empty = hook_probe(&f, 9, f.session()).await;
     f.rpc(
@@ -1470,7 +1470,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         )
         .await
         .unwrap();
-    let mut permission_events = state.permission_requests.subscribe();
+    let mut permission_events = state.controls.permissions.subscribe();
     for (decision, expected) in [
         (w::PermissionDecision::AllowOnce, Decision::AllowOnce),
         (w::PermissionDecision::AllowAlways, Decision::AllowOnce),

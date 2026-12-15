@@ -1290,17 +1290,17 @@ impl SubState {
             StreamScope::Session {
                 session,
                 descendants,
-            } => Some(st.permission_requests.attach_client(session, descendants)),
+            } => Some(st.controls.permissions.attach_client(session, descendants)),
         };
         Self {
             _interaction_client: interaction_client,
             closed: Box::pin(st.streams.closed()),
             bus,
             descendant_usage,
-            perms: st.permission_requests.subscribe(),
-            quests: st.question_requests.subscribe(),
+            perms: st.controls.permissions.subscribe(),
+            quests: st.controls.questions.subscribe(),
             grants: st.engine.subscribe_session_grants(),
-            catalogs: st.catalog_updates.subscribe(),
+            catalogs: st.controls.catalog_updates.subscribe(),
             projects: st.projects_updates.subscribe(),
             sessions: st.session_list.subscribe(),
             server_gen: st.server_gen_updates.subscribe(),
