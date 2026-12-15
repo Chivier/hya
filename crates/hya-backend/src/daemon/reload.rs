@@ -14,7 +14,8 @@ use hya_api::v2 as pb;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::control::ApiError as V2Error;
+use crate::app::control::{ApiError as V2Error, McpMap};
+
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
 use crate::daemon::{DaemonSpec, upgrade_with_relay};
@@ -22,7 +23,9 @@ use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TT
 use crate::headless::RunFlags;
 use crate::server::{AppState, ServerReloadControl};
 
-pub(super) type McpMap = std::collections::BTreeMap<String, crate::plugin::mcp::McpServerConfig>;
+// Keep existing user log filters working after moving reload orchestration.
+const LOG_TARGET: &str = "hya_backend::app::reload";
+
 #[derive(Default)]
 struct Applied {
     digest: Option<[u8; 32]>,
@@ -37,7 +40,7 @@ struct Candidate {
 
 /// Coordinates Tier 1 live reloads (config, providers, permissions, bundles, project scope)
 /// and triggers Tier 2 cross-binary handoff upgrades when `binary == true`.
-pub(crate) struct ServerReloader {
+pub(super) struct ServerReloader {
     state: AppState,
     providers: Arc<ProviderManager>,
     catalog_refresh: Arc<ProjectScopeRefresh>,
@@ -50,7 +53,7 @@ pub(crate) struct ServerReloader {
 
 impl ServerReloader {
     #[must_use]
-    pub(crate) fn new(
+    pub(super) fn new(
         state: AppState,
         providers: Arc<ProviderManager>,
         catalog_refresh: Arc<ProjectScopeRefresh>,
@@ -78,7 +81,7 @@ impl ServerReloader {
 
     /// Spawn a zero-polling background task that wakes whenever `FileChanges` detects
     /// a change to watched config, models, permissions, or bundle files.
-    pub(crate) fn spawn_watcher(self: &Arc<Self>) {
+    pub(super) fn spawn_watcher(self: &Arc<Self>) {
         let notify = self.catalog_refresh.subscribe_notify();
         self.catalog_refresh.watch_global();
         let reloader = Arc::clone(self);
@@ -88,7 +91,7 @@ impl ServerReloader {
                 // Coalesce burst writes briefly (e.g. editor rename/save sequences).
                 tokio::time::sleep(Duration::from_millis(75)).await;
                 if let Err(err) = reloader.reconcile_from_fs().await {
-                    tracing::debug!(error = %err.message(), "background file-watch reload skipped");
+                    tracing::debug!(target: LOG_TARGET, error = %err.message(), "background file-watch reload skipped");
                 }
             }
         });
@@ -133,7 +136,7 @@ impl ServerReloader {
         let mode = settings.code_mode();
         let update = crate::engine::RuntimeConfigUpdate {
             base_hooks: None,
-            model_fallbacks: Some(super::runtime::category_model_fallbacks(&cats)),
+            model_fallbacks: Some(crate::app::runtime::category_model_fallbacks(&cats)),
             model_categories: Some(Arc::new(cats)),
             global_reasoning: Some(settings.reasoning()),
             compact_max_context: Some(settings.compact_max_context()),
@@ -161,7 +164,7 @@ impl ServerReloader {
     /// Pause background filesystem-watch reloads for up to `ttl` (default/capped at 60s)
     /// so `hya update` can commit `registry.sqlite3` without triggering $G_{old}$ to load
     /// next-generation bundles.
-    pub(crate) fn freeze_updates(&self, ttl: Duration) -> u64 {
+    pub(super) fn freeze_updates(&self, ttl: Duration) -> u64 {
         let secs = if ttl.is_zero() {
             DEFAULT_UPDATE_FREEZE_TTL_SECS
         } else {
@@ -176,7 +179,7 @@ impl ServerReloader {
     }
 
     /// Resume background filesystem-watch reloads immediately.
-    pub(crate) fn thaw_updates(&self) {
+    pub(super) fn thaw_updates(&self) {
         *self
             .freeze_until
             .lock()
@@ -186,7 +189,7 @@ impl ServerReloader {
     /// Return `true` when background filesystem-watch reloads are currently paused,
     /// automatically clearing an expired freeze deadline so a crashed updater self-heals.
     #[must_use]
-    pub(crate) fn is_update_frozen(&self) -> bool {
+    pub(super) fn is_update_frozen(&self) -> bool {
         let mut guard = self
             .freeze_until
             .lock()
@@ -203,7 +206,7 @@ impl ServerReloader {
 
     async fn reconcile_from_fs(&self) -> Result<(), V2Error> {
         if self.is_update_frozen() {
-            tracing::debug!("background file-watch reload suppressed during UpdateFreeze");
+            tracing::debug!(target: LOG_TARGET, "background file-watch reload suppressed during UpdateFreeze");
             return Ok(());
         }
         self.reload(None, true).await.map(|_| ())
@@ -389,7 +392,7 @@ impl ServerReloader {
         let relay = self.relay.clone();
         tokio::spawn(async move {
             if let Err(err) = upgrade_with_relay(&spec, &relay, Duration::from_secs(45)).await {
-                tracing::warn!(%err, "background binary hot-reload upgrade failed");
+                tracing::warn!(target: LOG_TARGET, %err, "background binary hot-reload upgrade failed");
             }
         });
         Ok(pb::ReloadServerResponse {

@@ -957,7 +957,7 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
         }
     }
     for r in st.permission_requests.list_saved(None).await? {
-        if st.permissions_control.is_some() && !crate::server::pending::is_group_rule(&r) {
+        if st.permissions_control.is_some() && !crate::app::pending::is_group_rule(&r) {
             continue;
         }
         let (exact, grp) = (r.resource != "*", r.id.starts_with("psv_selector_"));

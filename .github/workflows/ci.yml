@@ -177,8 +177,7 @@ jobs:
       - name: free runner disk
         if: ${{ needs.changes.outputs.rust == 'true' }}
         run: sudo sh -c 'nohup rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &'
-      # `xtask gen-api` runs `rustfmt` on the generated gRPC adapter, and
-      # `clippy-driver` lints workspace crates in the single build pass.
+      # Check formatting and lint workspace crates in the single build pass.
       - if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' }}
         uses: ./.github/actions/setup-rust
         with:

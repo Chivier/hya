@@ -159,8 +159,8 @@ impl RuntimeReconciler {
     }
     pub(crate) fn replace_config_mcp(
         &self,
-        old: &super::reload::McpMap,
-        new: &super::reload::McpMap,
+        old: &super::control::McpMap,
+        new: &super::control::McpMap,
     ) -> Result<ReconcilePlan, ReconcileError> {
         let mut state = lock_unpoison(&self.state);
         let mut next = state.desired.clone();

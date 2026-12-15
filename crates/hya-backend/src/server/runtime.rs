@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::Router;
@@ -37,7 +37,9 @@ use tokio_util::task::TaskTracker;
 use tower::{Layer as _, ServiceExt as _};
 
 use crate::app::config::user_settings::SettingsContext;
-use crate::app::{PersistentAgentModelControl, ProviderManager};
+use crate::app::control::publish_catalog_updated_gen;
+use crate::app::tasks::{TaskGroup, cancel_and_join, spawn_cancellable};
+use crate::app::{PersistentAgentModelControl, ProviderManager, pending};
 use crate::bundle_tooling::admin::BundleManager;
 use crate::core_kernel::CoreError;
 use crate::engine::{
@@ -47,8 +49,7 @@ use crate::engine::{
 use crate::server::relay_host::RelayHost;
 use crate::server::v2::{V2Error, V2Grpc};
 use crate::server::{
-    ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, pending, str_enum, v2,
-    with_lock,
+    ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, v2, with_lock,
 };
 use crate::store::{SessionPlacementChange, SessionPlacementObserver, SessionStore, StoreError};
 use crate::tool::{AskRequest, QuestionRequest};
@@ -76,7 +77,7 @@ str_enum! {
     }
 }
 
-/// Live-reload hook implemented by `app::reload::ServerReloader`.
+/// Live-reload hook implemented by `daemon::reload::ServerReloader`.
 pub trait ServerReloadControl: Send + Sync {
     /// Execute a Tier 1 in-process reload (or spawn Tier 2 binary upgrade when `binary == true`).
     fn reload_server(
@@ -301,52 +302,6 @@ pub(crate) fn compute_tui_web_build_id() -> String {
         }
     }
     crate::version::BACKEND_VERSION.to_owned()
-}
-
-// --- Infra ---
-
-#[must_use]
-#[derive(Default)]
-pub(crate) struct RuntimeTaskOwner {
-    pub stop: CancellationToken,
-    pub tasks: TaskTracker,
-    pub io_tasks: TaskTracker,
-}
-impl RuntimeTaskOwner {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub(crate) fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let (s, t) = (self.stop.clone(), self.tasks.clone());
-        async move { cancel_and_join(&s, &t).await }
-    }
-}
-impl Drop for RuntimeTaskOwner {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
-pub(crate) async fn cancel_and_join(stop: &CancellationToken, tasks: &TaskTracker) {
-    stop.cancel();
-    tasks.close();
-    tasks.wait().await;
-}
-
-pub(crate) fn spawn_cancellable(
-    tasks: &TaskTracker,
-    stop: &CancellationToken,
-    future: impl Future<Output = ()> + Send + 'static,
-) {
-    let tracked = tasks.token();
-    if stop.is_cancelled() {
-        return;
-    }
-    let stop = stop.clone();
-    tokio::spawn(async move {
-        let _t = tracked;
-        tokio::select! { biased; _ = stop.cancelled() => {}, () = future => {} }
-    });
 }
 
 #[must_use]
@@ -1374,30 +1329,14 @@ pub(crate) fn spawn_busy_tracker(
 
 // --- AppState, AppStateBuilder, ServerState ---
 
-#[derive(Default)]
-pub(crate) struct ServerHandlers {
-    stop: CancellationToken,
-    tasks: TaskTracker,
-}
-impl ServerHandlers {
-    pub(crate) fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
-        spawn_cancellable(&self.tasks, &self.stop, fut);
-    }
-}
-impl Drop for ServerHandlers {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
 #[derive(Clone)]
 pub struct AppState {
-    pub(crate) handlers: Arc<ServerHandlers>,
+    pub(crate) handlers: Arc<TaskGroup>,
     state: ServerState,
 }
 #[must_use]
 pub struct AppStateBuilder {
-    handlers: Arc<ServerHandlers>,
+    handlers: Arc<TaskGroup>,
     busy_updates: mpsc::UnboundedReceiver<BusyUpdate>,
     state: ServerState,
 }
@@ -1495,7 +1434,7 @@ impl AppState {
         report
     }
     pub fn builder(engine: Arc<SessionEngine>, agent: Arc<AgentSpec>) -> AppStateBuilder {
-        let handlers = Arc::<ServerHandlers>::default();
+        let handlers = Arc::<TaskGroup>::default();
         let (busy_updates, busy_rx) = mpsc::unbounded_channel();
         let store = engine.store().clone();
         AppStateBuilder {
@@ -1926,32 +1865,6 @@ impl Drop for UpdateInProgressGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
-}
-
-pub(crate) fn publish_catalog_updated(
-    sender: &broadcast::Sender<Value>,
-    project: Option<ProjectId>,
-) {
-    publish_catalog_updated_gen(sender, project, 0, false);
-}
-
-pub(crate) fn publish_catalog_updated_gen(
-    sender: &broadcast::Sender<Value>,
-    project: Option<ProjectId>,
-    generation: u64,
-    bundles_changed: bool,
-) {
-    let mut props = project.map_or_else(|| json!({}), |p| json!({ "projectId": p.to_string() }));
-    if let Some(obj) = props.as_object_mut() {
-        obj.insert("generation".into(), json!(generation));
-        obj.insert("bundlesChanged".into(), json!(bundles_changed));
-    }
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let _ = sender.send(
-        json!({ "id": format!("catalog-{ms}"), "type": "catalog.updated", "properties": props }),
-    );
 }
 
 #[cfg(test)]

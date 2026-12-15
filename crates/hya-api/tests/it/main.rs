@@ -762,3 +762,37 @@ fn unary_bindings_preserve_paths_json_and_grpc_status() {
     assert_eq!(err.code(), tonic::Code::Internal);
     assert!(err.message().starts_with("decode response: "));
 }
+
+#[test]
+fn page_limits_and_offsets_cover_empty_and_truncated_pages() {
+    use hya_api::cursor::paginate;
+
+    let (rows, first) = paginate((0..600).collect(), &None).unwrap();
+    assert_eq!(rows, (0..50).collect::<Vec<_>>());
+    assert!(first.has_more);
+    let mut request = pb::PageRequest {
+        cursor: first.next_cursor,
+        limit: 900,
+    };
+    let (rows, page) = paginate((0..600).collect(), &Some(request.clone())).unwrap();
+    assert_eq!(rows, (50..550).collect::<Vec<_>>());
+    assert_eq!(decode_offset(&page.next_cursor).unwrap(), 550);
+    request.cursor = encode_offset(u64::MAX);
+    let (rows, page) = paginate(vec![1], &Some(request.clone())).unwrap();
+    assert!(rows.is_empty() && !page.has_more && page.next_cursor.is_empty());
+    request.cursor = "???".into();
+    assert!(paginate(vec![1], &Some(request)).is_err());
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn binding_objects_preserve_nested_json_and_default_non_objects() {
+    use hya_api::binding::{from_struct, to_struct};
+    use serde_json::json;
+
+    let nested = json!({"inputs": [null, true, {"n": -2.25, "s": "文本"}]});
+    assert_eq!(from_struct(&to_struct(nested.clone())), nested);
+    for scalar in [json!(null), json!([1]), json!("")] {
+        assert_eq!(from_struct(&to_struct(scalar)), json!({}));
+    }
+}

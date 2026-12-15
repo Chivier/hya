@@ -21,11 +21,11 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::control::{ApiError as V2Error, PermissionsControl};
+use super::lock_unpoison as lock;
+use super::tasks::TaskGroup;
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::{SessionEngine, SessionGrantChange, StepApprovalBatch};
-use crate::server::runtime::ServerHandlers;
-use crate::server::v2::V2Error;
-use crate::server::{PermissionsControl, lock};
 use crate::store::{SavedPermission, SessionStore, StoreError};
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
@@ -251,7 +251,7 @@ impl PermissionRequests {
         mut rx: mpsc::UnboundedReceiver<AskRequest>,
         store: SessionStore,
         engine: Option<Arc<SessionEngine>>,
-        handlers: &ServerHandlers,
+        handlers: &TaskGroup,
     ) -> Self {
         let mut reqs = Self::new(store.clone());
         reqs.plane = engine.as_ref().map(|e| e.permission_plane().clone());
@@ -951,7 +951,7 @@ impl PermissionRequests {
                 "interaction has no permission group",
             ));
         }
-        let (members, page) = crate::server::v2::paginate(
+        let (members, page) = hya_api::cursor::paginate(
             std::iter::once(e).chain(&e.group.followers).collect(),
             page,
         )?;
@@ -1288,7 +1288,7 @@ fn member_pb(e: &PendingPermission) -> pb::PermissionGroupMember {
         input: e
             .tool
             .as_ref()
-            .map(|t| crate::server::v2::convert::to_struct(t.input.clone())),
+            .map(|t| hya_api::binding::to_struct(t.input.clone())),
     }
 }
 fn group_info(e: &PendingPermission, can_save: bool) -> Option<pb::PermissionGroupInfo> {
@@ -1476,7 +1476,7 @@ impl QuestionRequests {
     }
     pub(crate) fn spawn(
         mut rx: mpsc::UnboundedReceiver<QuestionRequest>,
-        handlers: &ServerHandlers,
+        handlers: &TaskGroup,
     ) -> Self {
         let reqs = Self::new();
         let (inner, events) = (reqs.inner.clone(), reqs.events.clone());

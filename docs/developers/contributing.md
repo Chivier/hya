@@ -48,7 +48,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `packages/hya-tui` | Client | Interactive Bun + `@opentui/solid` terminal frontend (`hya.v2` HTTP/SSE & gRPC clients, core panes, overlays). |
 | `packages/hya-tui-sdk` | Client | `@hya/tui-sdk` v2 package and sandboxed QuickJS WASM / JSC extension host process. |
 | `packages/hya-tui-web` | Client | Generic real-PTY + `xterm.js` browser WebUI host (`:3250`) and `packages/hya-tui-web/e2e` PTY seam specs. |
-| `proto/hya/v2` | Schema | Canonical 15-service `hya.v2` Protobuf contract (paired with `proto/hya/native/v3` and `proto/hya/relay/v1`). |
+| `proto/hya/v2` | Schema | Canonical `hya.v2` Protobuf contract (paired with `proto/hya/native/v3` and `proto/hya/relay/v1`). |
 
 ### Where should my change go?
 
@@ -56,11 +56,15 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | --- | --- |
 | Wire `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-native-v3-wire/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
 | `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-backend/src/server` |
+| Handoff frames, discovery, or release leases | `crates/hya-daemon/src`. Run `cargo test -p hya-daemon` for the protocol and layout tests. |
+| Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
+| Pending permissions or user questions | `crates/hya-backend/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine` and `crates/hya-backend/src/app` |
 | Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tools/src/tool` and `crates/hya-engine/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
-| Provider router, OpenAI-compatible transport, or Code Mode | `crates/hya-tools/src/provider` and `crates/hya-tools/src/code_mode` |
+| Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-tools/src/provider/route.rs` |
+| Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-tools/src/provider` and `crates/hya-tools/src/code_mode` |
 | `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-store/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-store/src/bundle_trust` |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
 

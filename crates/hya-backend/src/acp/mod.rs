@@ -1,9 +1,9 @@
 //! ACP v1 stdio frontend to the local database's backend.
 use crate::app::config;
+use crate::app::pending::{QuestionInfo, QuestionOption};
 use crate::daemon;
 use crate::server::{
-    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse, QuestionInfo,
-    QuestionOption,
+    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
 use agent_client_protocol::{
     Client, ConnectTo, Error, Result, Stdio,

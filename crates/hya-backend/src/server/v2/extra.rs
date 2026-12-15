@@ -32,6 +32,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{RwLock, broadcast, oneshot};
 
+use crate::app::pending::{PermissionReply, PermissionRequestView, QuestionRequestView};
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
     RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, SessionEngine,
@@ -39,7 +40,6 @@ use crate::engine::{
 use crate::plugin::mcp::{
     McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager,
 };
-use crate::server::pending::{PermissionReply, PermissionRequestView, QuestionRequestView};
 use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
 use crate::server::{Origin, ServerState, lock};
 use crate::tool::ToolPermission;

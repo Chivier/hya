@@ -1,14 +1,12 @@
 //! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
 
-pub(crate) mod pending;
-pub(crate) use pending::{QuestionInfo, QuestionOption};
 pub mod relay_host;
 mod runtime;
-pub(crate) use runtime::publish_catalog_updated;
+use crate::app::control::publish_catalog_updated;
 mod support;
 mod v2;
 
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::Router;
 
@@ -20,8 +18,7 @@ pub use crate::app::control::{
 pub use crate::bundle_tooling::admin::{BundleControlError, BundleListing};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 pub(crate) use runtime::{
-    ActiveServerConns, RuntimeTaskOwner, ServeOutcome, ServerState, compute_tui_build_id,
-    display_text,
+    ActiveServerConns, ServeOutcome, ServerState, compute_tui_build_id, display_text,
 };
 pub use runtime::{
     AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, Server, ServerReloadControl,
@@ -62,9 +59,7 @@ macro_rules! with_lock {
 }
 pub(crate) use {str_enum, with_lock};
 
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) use crate::app::lock_unpoison as lock;
 pub(crate) fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(PoisonError::into_inner)
 }
@@ -106,7 +101,7 @@ pub(crate) fn spawn_background_drivers(
                 Err(RecvError::Closed) => break,
             };
             meta_epoch.fetch_add(1, Ordering::AcqRel);
-            runtime::publish_catalog_updated(&notices, project);
+            publish_catalog_updated(&notices, project);
         }
     });
     runtime::spawn_reaper(state.clone());

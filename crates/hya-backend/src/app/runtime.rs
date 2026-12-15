@@ -8,11 +8,12 @@ use anyhow::Context as _;
 use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 
 use super::control::McpControl;
+use super::tasks::TaskGroup;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::app::agent_model_control::PersistentAgentModelControl;
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 use crate::app::config::{self, getters};
-use crate::app::host_runtime::AppHostRuntime;
+use crate::app::host_runtime::{AppHostRuntime, InteractionQueues};
 use crate::app::installed_bundle_refresh::{
     ActiveBundles, PreloadedRegistry, resolve_active_bundles,
 };
@@ -36,7 +37,7 @@ use crate::engine::{
 };
 use crate::plugin::{HostInfo, config::PluginSpec, mcp::McpServerConfig};
 use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
-use crate::server::{AppState, AppStateBuilder, RuntimeTaskOwner, ShutdownReason};
+use crate::server::{AppState, AppStateBuilder, ShutdownReason};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
 use crate::tool::{
@@ -181,6 +182,14 @@ pub struct EngineBuild {
     pub defer_mcp: bool,
     pub defer_cached_services: bool,
 }
+// I/O work drains separately from tasks cancelled during a runtime shutdown.
+#[must_use]
+#[derive(Default)]
+struct RuntimeTaskOwner {
+    work: TaskGroup,
+    io_tasks: tokio_util::task::TaskTracker,
+}
+
 struct RuntimeOwnerGuard {
     store: SessionStore,
     owner: Option<OwnerRunId>,
@@ -542,10 +551,10 @@ impl BuiltSessionEngine {
         let restored = state.resume_interrupted_turns().await;
         #[cfg(unix)]
         if let Some(mut ready_rx) = self.deferred_services_ready.clone() {
-            let (engine, stop) = (Arc::clone(&self.engine), self.lifecycle.stop.clone());
+            let (engine, stop) = (Arc::clone(&self.engine), self.lifecycle.work.stop.clone());
             spawn_service(
                 "runtime_restored",
-                self.lifecycle.tasks.track_future(async move {
+                self.lifecycle.work.tasks.track_future(async move {
                     while !*ready_rx.borrow_and_update() {
                         if stop.is_cancelled() || ready_rx.changed().await.is_err() {
                             return;
@@ -570,7 +579,7 @@ impl BuiltSessionEngine {
         &self,
         cause: FinishCause,
     ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
-        let (engine, shutdown) = (self.engine.clone(), self.lifecycle.shutdown());
+        let (engine, shutdown) = (self.engine.clone(), self.lifecycle.work.shutdown());
         async move {
             engine.begin_drain(cause);
             shutdown.await;
@@ -654,7 +663,7 @@ pub(super) fn resolve_host_runtime_context(
     })
 }
 
-pub(super) fn category_model_fallbacks(
+pub(crate) fn category_model_fallbacks(
     categories: &CategoryRegistry,
 ) -> HashMap<ModelRef, Vec<ModelRef>> {
     let mut out = HashMap::new();
@@ -743,7 +752,7 @@ async fn build_session_engine_inner_excluding(
         .file
         .projection_cache_budget_bytes
         .map_or(store.clone(), |b| store.with_projection_cache_budget(b));
-    let (lifecycle, owner_run_id) = (RuntimeTaskOwner::new(), OwnerRunId::new());
+    let (lifecycle, owner_run_id) = (RuntimeTaskOwner::default(), OwnerRunId::new());
     store
         .claim_runtime_owner(owner_run_id)
         .context("claim runtime owner before startup recovery")?;
@@ -944,12 +953,14 @@ async fn build_session_engine_inner_excluding(
         if deferred.is_empty() {
             None
         } else {
-            let ((all_tx, all_rx), stop) =
-                (tokio::sync::watch::channel(false), lifecycle.stop.clone());
+            let ((all_tx, all_rx), stop) = (
+                tokio::sync::watch::channel(false),
+                lifecycle.work.stop.clone(),
+            );
             let (refresh, runtime) = (Arc::clone(&installed_refresh), engine.runtime_registry());
             spawn_service(
                 "native_v3_services",
-                lifecycle.tasks.track_future(async move {
+                lifecycle.work.tasks.track_future(async move {
                     let started = futures::future::join_all(deferred.into_iter().map(|(n, tx)| {
                         let stop = stop.clone();
                         async move {
@@ -1013,7 +1024,7 @@ async fn build_session_engine_inner_excluding(
             .replace_desired(all.clone())
             .context("plan startup plugin reconciliation")?;
         if let Err(e) = reconciler
-            .reconcile_plan(plan, lifecycle.stop.clone())
+            .reconcile_plan(plan, lifecycle.work.stop.clone())
             .await
         {
             eprintln!("hya: plugin reconciliation rejected ({e})");
@@ -1026,26 +1037,26 @@ async fn build_session_engine_inner_excluding(
         "plan startup runtime reconciliation"
     })?;
     if defer_mcp {
-        let (r_bg, stop) = (reconciler.clone(), lifecycle.stop.clone());
+        let (r_bg, stop) = (reconciler.clone(), lifecycle.work.stop.clone());
         spawn_service(
             "mcp_reconcile",
-            lifecycle.tasks.track_future(async move {
+            lifecycle.work.tasks.track_future(async move {
                 if let Err(e) = r_bg.reconcile_plan(plan, stop).await {
                     eprintln!("hya: MCP runtime refresh rejected ({e})");
                 }
             }),
         );
     } else if let Err(e) = reconciler
-        .reconcile_plan(plan, lifecycle.stop.clone())
+        .reconcile_plan(plan, lifecycle.work.stop.clone())
         .await
     {
         eprintln!("hya: startup runtime reconciliation rejected ({e})");
     }
     startup_trace::mark("engine_runtime", None);
-    let (weak_eng, stop) = (Arc::downgrade(&engine), lifecycle.stop.clone());
+    let (weak_eng, stop) = (Arc::downgrade(&engine), lifecycle.work.stop.clone());
     spawn_service(
         "catalog_scope_sweeper",
-        lifecycle.tasks.track_future(async move {
+        lifecycle.work.tasks.track_future(async move {
             let mut ticks = tokio::time::interval(CATALOG_SCOPE_SWEEP_PERIOD);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticks.tick().await;
@@ -1090,6 +1101,28 @@ pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static
 ) -> tokio::task::JoinHandle<()> {
     startup_trace::mark("service", Some(name));
     tokio::spawn(task)
+}
+
+impl AppHostRuntime {
+    pub(super) fn attach_interactions(self: &Arc<Self>, state: &AppState) {
+        let st = &**state;
+        let _ = self.interactions.set(InteractionQueues {
+            permissions: st.permission_requests.clone(),
+            questions: st.question_requests.clone(),
+            control: st.permissions_control.clone(),
+            catalog_updates: st.catalog_updates.clone(),
+            metadata_epoch: st.metadata_epoch.clone(),
+            drain_client: Arc::clone(&st.drain_client),
+        });
+        for rx in [
+            st.permission_requests.subscribe(),
+            st.question_requests.subscribe(),
+        ] {
+            state
+                .handlers
+                .spawn(Self::observe_interactions(Arc::downgrade(self), rx));
+        }
+    }
 }
 
 impl ServerEngine {

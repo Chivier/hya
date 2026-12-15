@@ -1,4 +1,6 @@
 //! Database lock/discovery, writer claiming, detached daemon lifecycle, and `hya server`.
+mod reload;
+
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
@@ -1108,7 +1110,7 @@ pub(crate) async fn cmd_serve(
                 ))
         })?;
         // Attach Tier 1 live reloader control to AppState and start zero-polling file watcher.
-        let reloader = crate::app::reload::ServerReloader::new(
+        let reloader = reload::ServerReloader::new(
             rt.app_state().clone(),
             rt.provider_manager(),
             rt.catalog_refresh(),

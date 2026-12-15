@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use hya_api::error::Code;
 use hya_api::v2::RulePermission;
-use serde_json::Value;
+use hya_native_v3_wire::domain::ProjectId;
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 use crate::plugin::mcp::{McpServerConfig, McpStatus};
 use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
@@ -65,6 +68,8 @@ pub struct StoredRuleView {
     pub rule: String,
 }
 
+pub(crate) type McpMap = BTreeMap<String, McpServerConfig>;
+
 pub trait McpControl: Send + Sync {
     fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>>;
     fn upsert(&self, name: String, config: McpServerConfig) -> BoxFuture<'_, Result<(), String>>;
@@ -113,4 +118,36 @@ pub trait PermissionsControl: Send + Sync {
         pattern: &'a str,
     ) -> BoxFuture<'a, Result<(), String>>;
     fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+}
+
+impl From<hya_api::cursor::InvalidCursor> for ApiError {
+    fn from(_: hya_api::cursor::InvalidCursor) -> Self {
+        Self::invalid_argument("invalid pagination cursor")
+    }
+}
+
+pub(crate) fn publish_catalog_updated(
+    sender: &broadcast::Sender<Value>,
+    project: Option<ProjectId>,
+) {
+    publish_catalog_updated_gen(sender, project, 0, false);
+}
+
+pub(crate) fn publish_catalog_updated_gen(
+    sender: &broadcast::Sender<Value>,
+    project: Option<ProjectId>,
+    generation: u64,
+    bundles_changed: bool,
+) {
+    let mut props = project.map_or_else(|| json!({}), |p| json!({ "projectId": p.to_string() }));
+    if let Some(obj) = props.as_object_mut() {
+        obj.insert("generation".into(), json!(generation));
+        obj.insert("bundlesChanged".into(), json!(bundles_changed));
+    }
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let _ = sender.send(
+        json!({ "id": format!("catalog-{ms}"), "type": "catalog.updated", "properties": props }),
+    );
 }

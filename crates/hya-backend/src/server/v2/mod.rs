@@ -20,8 +20,8 @@ use axum::extract::{DefaultBodyLimit, FromRequest, OptionalFromRequest, Request}
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+pub(crate) use hya_api::cursor::paginate;
 use hya_api::error::Code;
-use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -523,38 +523,6 @@ pub(crate) fn query_request_pairs<'a, T: DeserializeOwned>(
     }
     serde_json::from_value(Value::Object(map))
         .map_err(|e| V2Error::invalid_argument(format!("invalid request fields: {e}")))
-}
-
-pub(crate) fn paginate<T>(
-    rows: Vec<T>,
-    page: &Option<pb::PageRequest>,
-) -> Result<(Vec<T>, pb::PageInfo), V2Error> {
-    let off = hya_api::cursor::decode_offset(page.as_ref().map_or("", |p| p.cursor.as_str()))
-        .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
-    let lim = page.as_ref().map_or(50, |p| {
-        if p.limit == 0 {
-            50
-        } else {
-            p.limit.min(500) as usize
-        }
-    });
-    let total = rows.len();
-    let off = usize::try_from(off).unwrap_or(usize::MAX).min(total);
-    let out: Vec<_> = rows.into_iter().skip(off).take(lim).collect();
-    let next = off + out.len();
-    let has_more = next < total;
-    let next_cursor = if has_more {
-        hya_api::cursor::encode_offset(next as u64)
-    } else {
-        String::new()
-    };
-    Ok((
-        out,
-        pb::PageInfo {
-            next_cursor,
-            has_more,
-        },
-    ))
 }
 
 #[cfg(test)]

@@ -1431,7 +1431,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
     .await;
     assert!(matches!(answer.await.unwrap(), Ok(a) if a == [QuestionAnswer::Cancelled]));
     let (second, answer) = pending_question(child);
-    while !matches!(question_events.recv().await.unwrap(), crate::server::pending::PendingEvent::QuestionRequested(v) if v.id == second)
+    while !matches!(question_events.recv().await.unwrap(), crate::app::pending::PendingEvent::QuestionRequested(v) if v.id == second)
     {
     }
     f.rpc(
@@ -1513,7 +1513,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
             reply,
         })
         .unwrap();
-        while !matches!(permission_events.recv().await.unwrap(), crate::server::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
+        while !matches!(permission_events.recv().await.unwrap(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
         {
         }
         f.rpc(
