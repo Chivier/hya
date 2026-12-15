@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 #[path = "../../../../hya-native-v3-wire/tests/it/support/event_script.rs"]
 mod event_script;
 
@@ -82,9 +83,8 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
                 // Unrelated traffic interleaves global sequence numbers.
                 if rng.chance(20) {
                     store
-                        .append_event(source, &crate::events::title(source, "other".into()))
-                        .await
-                        .unwrap();
+                        .append_ok(source, &crate::events::title(source, "other".into()))
+                        .await;
                 }
             }
             next += chunk;
@@ -119,22 +119,19 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
         let store = SessionStore::connect_memory().await.unwrap();
         let session = SessionId::new();
         store
-            .append_event(session, &crate::events::title(session, "one".into()))
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::title(session, "one".into()))
+            .await;
         let first = store.read_projection_shared(session).await.unwrap();
         let address = Arc::as_ptr(&first);
         drop(first);
         store
-            .append_event(session, &crate::events::title(session, "two".into()))
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::title(session, "two".into()))
+            .await;
         let earlier = store.read_projection_shared(session).await.unwrap();
         assert_eq!(Arc::as_ptr(&earlier), address);
         store
-            .append_event(session, &crate::events::title(session, "three".into()))
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::title(session, "three".into()))
+            .await;
         let later = store.read_projection_shared(session).await.unwrap();
         assert!(!Arc::ptr_eq(&earlier, &later));
         assert_eq!(earlier.session.title.as_deref(), Some("two"));

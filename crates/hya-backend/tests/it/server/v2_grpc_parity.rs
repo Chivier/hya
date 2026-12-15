@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1049,7 +1050,7 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
             .await
             .unwrap();
         seed_store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![
                     crate::events::project_session(session, None, "build", "fake", "/tmp"),
@@ -1068,8 +1069,7 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
                     crate::events::finished(session, asst_msg, Role::Assistant, FinishReason::Stop),
                 ],
             )
-            .await
-            .unwrap();
+            .await;
         let _ = seed_store.drain_for_exit(Duration::from_secs(5)).await;
     }
 
@@ -1116,15 +1116,14 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
     // Apply equal-byte-length `TextReplace` keeping `time_updated`, part ID,
     // parts count, and text byte length identical.
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![
                 crate::events::text_replace(session, user_msg, user_part, "BBBB".into()),
                 crate::events::text_replace(session, asst_msg, asst_part, "2222".into()),
             ],
         )
-        .await
-        .unwrap();
+        .await;
 
     let http_after = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
     let grpc_after = grpc_json(

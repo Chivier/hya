@@ -4,18 +4,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::SessionId;
 
 async fn session(store: &SessionStore) -> SessionId {
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
     session
 }
 

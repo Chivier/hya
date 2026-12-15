@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -619,7 +620,6 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
     use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionKind};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    use tokio_util::sync::CancellationToken;
 
     const POOL_MOCK_PY: &str = r#"import json, sys
 
@@ -881,17 +881,11 @@ assets:
         })
         .await
         .unwrap();
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hello".into()).await;
     let agent =
         crate::fixtures::agent("build", "anthropic/claude-sonnet", dir.path().to_path_buf());
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
 

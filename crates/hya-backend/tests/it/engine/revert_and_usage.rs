@@ -4,6 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -116,15 +118,8 @@ fn text_turn(text: &str) -> Vec<Vec<FakeStep>> {
 
 impl RevertFixture {
     async fn prompt(&self, text: &str) -> MessageId {
-        let user = self
-            .engine
-            .admit_user_prompt(self.session, text.into())
-            .await
-            .unwrap();
-        self.engine
-            .run_turn(self.session, &self.agent, CancellationToken::new())
-            .await
-            .unwrap();
+        let user = self.engine.admit_ok(self.session, text.into()).await;
+        self.engine.run_turn_ok(self.session, &self.agent).await;
         user
     }
 
@@ -249,14 +244,8 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
     let prompt = async |text: &str| {
-        let user = engine
-            .admit_user_prompt(session, text.into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        let user = engine.admit_ok(session, text.into()).await;
+        engine.run_turn_ok(session, &agent).await;
         user
     };
     prompt("write").await;
@@ -369,7 +358,7 @@ async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
     std::fs::write(&file, "shell").unwrap();
     fx.engine
         .store()
-        .append_event(
+        .append_ok(
             fx.session,
             &Event::FilesChanged {
                 session: fx.session,
@@ -386,8 +375,7 @@ async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
                 }],
             },
         )
-        .await
-        .unwrap();
+        .await;
     for message in [second, first] {
         let undo = fx
             .engine
@@ -435,7 +423,7 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
     ] {
         fx.engine
             .store()
-            .append_event(
+            .append_ok(
                 fx.session,
                 &Event::FilesChanged {
                     session: fx.session,
@@ -449,8 +437,7 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
                     }],
                 },
             )
-            .await
-            .unwrap();
+            .await;
     }
     fx.prompt("stable write").await;
     assert_eq!(read_opt(&target).as_deref(), Some("edited"));
@@ -596,7 +583,7 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
             let user = fx.prompt(content).await;
             std::fs::write(&link, content).unwrap();
             store
-                .append_event(
+                .append_ok(
                     fx.session,
                     &Event::FilesChanged {
                         session: fx.session,
@@ -607,8 +594,7 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
                         ],
                     },
                 )
-                .await
-                .unwrap();
+                .await;
             user
         };
         let first = legacy_write("b").await;
@@ -878,24 +864,12 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
-    let earlier = engine
-        .admit_user_prompt(session, "first".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    let earlier = engine.admit_ok(session, "first".into()).await;
+    engine.run_turn_ok(session, &agent).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
     assert_eq!(read_opt(&large).as_deref(), Some("small"));
-    let user = engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    let user = engine.admit_ok(session, "write".into()).await;
+    engine.run_turn_ok(session, &agent).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     assert_eq!(std::fs::metadata(&large).unwrap().len(), LARGE as u64);
     let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
@@ -1414,18 +1388,10 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
             EventBus::default(),
         );
         let session = support::create_root_session(&engine, "hya-main", "fake", &workdir).await;
+        engine.admit_ok(session, "overwrite".into()).await;
         engine
-            .admit_user_prompt(session, "overwrite".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("hya-main", "fake", &workdir),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            .run_turn_ok(session, &support::agent_spec("hya-main", "fake", &workdir))
+            .await;
         let mut tx = engine.store().begin_transaction().await.unwrap();
         sqlx::query(
             "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt LIMIT 60000) \
@@ -1685,10 +1651,7 @@ async fn usage_fixture(
         engine = engine.with_model_fallbacks(fallbacks);
     }
     let session = support::create_root_session(&engine, "build", "model-a", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read the file".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "read the file".into()).await;
     let agent = support::agent_spec("build", "model-a", dir.path());
     (dir, engine, session, agent)
 }
@@ -1747,10 +1710,7 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
     )
     .await;
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
     let records = usage_records(&engine, session).await;
@@ -1811,10 +1771,7 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
     )
     .await;
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
     let records = usage_records(&engine, session).await;
@@ -1916,19 +1873,14 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
     )
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hi".into()).await;
     assert_eq!(
         engine
-            .run_turn(
+            .run_turn_ok(
                 session,
-                &support::agent_spec("hya-main", "fake", dir.path()),
-                CancellationToken::new(),
+                &support::agent_spec("hya-main", "fake", dir.path())
             )
-            .await
-            .unwrap(),
+            .await,
         FinishReason::Stop
     );
     let proj = engine.read_projection(session).await.unwrap();
@@ -1953,18 +1905,10 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
         )
         .await;
         let session = support::create_root_session(&engine, "hya-main", model, dir.path()).await;
+        engine.admit_ok(session, "hi".into()).await;
         engine
-            .admit_user_prompt(session, "hi".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("hya-main", model, dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            .run_turn_ok(session, &support::agent_spec("hya-main", model, dir.path()))
+            .await;
         let proj = engine.read_projection(session).await.unwrap();
         assert!(proj.session.usage.is_empty(), "{model}");
     }
@@ -2032,10 +1976,7 @@ async fn compaction_summarizer_usage_is_recorded() {
         None,
     )
     .await;
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(session, &agent).await;
     engine.summarize_session(session).await.unwrap();
     let records = usage_records(&engine, session).await;
     assert!(
@@ -2080,10 +2021,7 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
         provider
     };
     let (_dir, engine, root, agent) = usage_fixture(|_| vec![new_provider(10.)], None).await;
-    engine
-        .run_turn(root, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(root, &agent).await;
     let first = engine.read_projection(root).await.unwrap();
     let amount = 0.014_012;
     let assert_amount = |actual: Option<f64>, expected: f64| {
@@ -2116,15 +2054,14 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
     ] {
         engine
             .store()
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::project_session(session, parent, "build", "model-a", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         engine
             .store()
-            .append_event(
+            .append_ok(
                 session,
                 &Event::UsageRecorded {
                     session,
@@ -2136,8 +2073,7 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
                     cost,
                 },
             )
-            .await
-            .unwrap();
+            .await;
     }
     assert_eq!(
         engine
@@ -2160,14 +2096,8 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
     );
 
     engine.rebind_session_generation(root).unwrap();
-    engine
-        .admit_user_prompt(root, "another turn".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(root, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(root, "another turn".into()).await;
+    engine.run_turn_ok(root, &agent).await;
     let replayed = Projection::from_events(&engine.replay(root).await.unwrap());
     assert_amount(replayed.session.cost.amount, amount * 2. + 0.04);
 }
@@ -2181,12 +2111,11 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
         (grandchild, Some(child), "explore"),
     ] {
         store
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::project_session(session, parent, agent, "fake/model", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
     }
     let tok = |input, output, reasoning, unknown| TokenUsage {
         input,
@@ -2201,7 +2130,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
         (grandchild, "other/model", tok(1, 1, 1, false)),
     ] {
         store
-            .append_event(
+            .append_ok(
                 session,
                 &Event::UsageRecorded {
                     session,
@@ -2213,8 +2142,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
                     tokens,
                 },
             )
-            .await
-            .unwrap();
+            .await;
     }
 
     let report = session_usage_report(&store, root, UsageScope::Tree)

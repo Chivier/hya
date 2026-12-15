@@ -4,6 +4,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -71,7 +73,7 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
     let model = ModelRef::new("fake/model");
     let session = SessionId::new();
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![crate::events::project_session(
                 session,
@@ -81,8 +83,7 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
                 dir.display().to_string(),
             )],
         )
-        .await
-        .unwrap();
+        .await;
     Fixture {
         engine: Default::default(),
         model_fallbacks: Default::default(),
@@ -113,7 +114,7 @@ impl Fixture {
         let session = self.session;
         let (user, part, message) = (MessageId::new(), PartId::new(), MessageId::new());
         self.store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![
                     crate::events::started(session, user, Role::User),
@@ -124,8 +125,7 @@ impl Fixture {
                     crate::events::started(session, message, Role::Assistant),
                 ],
             )
-            .await
-            .unwrap();
+            .await;
         message
     }
 
@@ -968,12 +968,11 @@ async fn logged_completion_check_survives_wording_change() {
 3. If something differs, fix it and check again. If everything already matches, change nothing.\n\
 Then give your final answer.";
     fx.store
-        .append_events(
+        .append_batch_ok(
             fx.session,
             kernel::round::system_message_events(fx.session, MessageId::new(), old_check.into()),
         )
-        .await
-        .unwrap();
+        .await;
     let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
     let messages = kernel::request::projection_to_messages(
         &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
@@ -4175,15 +4174,9 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         fx_uncapped.model.clone(),
         fx_uncapped.dir.clone(),
     );
-    engine
-        .admit_user_prompt(fx_uncapped.session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(fx_uncapped.session, "work".into()).await;
     assert_eq!(
-        engine
-            .run_turn(fx_uncapped.session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(fx_uncapped.session, &agent).await,
         FinishReason::Stop
     );
     assert!(compactions(&fx_uncapped.log().await).is_empty());
@@ -5607,7 +5600,7 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     let model = ModelRef::new("fake/model");
     let session = SessionId::new();
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![crate::events::project_session(
                 session,
@@ -5617,8 +5610,7 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
                 dir.path().display().to_string(),
             )],
         )
-        .await
-        .unwrap();
+        .await;
 
     let todo_called = Arc::new(Mutex::new(false));
     let rewrite_called = Arc::new(Mutex::new(false));
@@ -5650,14 +5642,8 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
         model,
         dir.path().to_path_buf(),
     );
-    engine
-        .admit_user_prompt(session, "test exclusivity".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "test exclusivity".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(finish, FinishReason::Stop);
 
     // Neither fake tool was ever executed.
@@ -5716,7 +5702,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
         let session = SessionId::new();
         let model = ModelRef::new("fake/model");
         store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![crate::events::project_session(
                     session,
@@ -5726,8 +5712,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
                     dir.path().display().to_string(),
                 )],
             )
-            .await
-            .unwrap();
+            .await;
         // Tiny prompt + tool call, but provider reports 3,600 input tokens (> 80% of 4,000).
         let provider = Arc::new(
             FakeProvider::scripted_turns(vec![
@@ -5760,14 +5745,8 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             model,
             dir.path().to_path_buf(),
         );
-        engine
-            .admit_user_prompt(session, "go".into())
-            .await
-            .unwrap();
-        let finish = engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "go".into()).await;
+        let finish = engine.run_turn_ok(session, &agent).await;
         assert_eq!(finish, FinishReason::Stop, "{label}");
 
         let envelopes = store.replay(session).await.unwrap();
@@ -5833,7 +5812,7 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
     let session = SessionId::new();
     let model = ModelRef::new("fake/model");
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![crate::events::project_session(
                 session,
@@ -5843,8 +5822,7 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
                 dir.path().display().to_string(),
             )],
         )
-        .await
-        .unwrap();
+        .await;
 
     // Use an explicit read for the large tail. A direct Bash result may
     // already fit after ranking and would never exercise hard admission.
@@ -5883,13 +5861,9 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         dir.path().to_path_buf(),
     );
     engine
-        .admit_user_prompt(session, "inspect large output".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+        .admit_ok(session, "inspect large output".into())
+        .await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(
         finish,
         FinishReason::Stop,
@@ -5936,7 +5910,7 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
     let session = SessionId::new();
     let model = ModelRef::new("fake/model");
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![crate::events::project_session(
                 session,
@@ -5946,8 +5920,7 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
                 dir.path().display().to_string(),
             )],
         )
-        .await
-        .unwrap();
+        .await;
     let provider = Arc::new(
         FakeProvider::scripted_turns(vec![
             // Turn 1 ends reporting 6,500 input tokens on a 10,000 window (65%).
@@ -5978,24 +5951,12 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         model,
         dir.path().to_path_buf(),
     );
-    engine
-        .admit_user_prompt(session, "first".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "first".into()).await;
+    engine.run_turn_ok(session, &agent).await;
     assert_eq!(checkpoint_count(&store.replay(session).await.unwrap()), 0);
 
-    engine
-        .admit_user_prompt(session, "second".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "second".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(finish, FinishReason::Stop);
     assert_eq!(
         checkpoint_count(&store.replay(session).await.unwrap()),

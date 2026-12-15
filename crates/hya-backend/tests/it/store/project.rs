@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,7 +52,7 @@ async fn create_session(
 ) -> SessionId {
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &Event::SessionCreated {
                 session,
@@ -63,8 +64,7 @@ async fn create_session(
                 kind,
             },
         )
-        .await
-        .unwrap();
+        .await;
     session
 }
 
@@ -291,15 +291,14 @@ async fn delete_project_enforces_live_session_guard_and_sqlite_root_cascade() {
 
     // Archived or deleted sessions do not block project deletion.
     store
-        .append_event(
+        .append_ok(
             s1,
             &Event::SessionArchived {
                 session: s1,
                 archived: serde_json::Number::from(1_700_000_000_000_i64),
             },
         )
-        .await
-        .unwrap();
+        .await;
     assert!(store.delete_project(p_archived.id).await.unwrap());
     assert_eq!(store.get_project(p_archived.id).await.unwrap(), None);
     assert!(!store.delete_project(p_archived.id).await.unwrap());
@@ -466,9 +465,8 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
     let cutoff = hya_native_v3_wire::domain::now_millis();
     tick().await;
     store
-        .append_event(b, &files_changed(b, "/first/shared", stored()))
-        .await
-        .unwrap();
+        .append_ok(b, &files_changed(b, "/first/shared", stored()))
+        .await;
 
     // Scoping, newest-first order, and last-writer ownership.
     let rows = store

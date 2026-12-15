@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
 
 use std::collections::{HashMap, HashSet};
@@ -57,19 +58,11 @@ async fn text_tool_result_text_round_trip_and_order() {
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Read"], &[]))
             .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read foo.txt".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "read foo.txt".into()).await;
     assert_eq!(
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
 
@@ -125,13 +118,8 @@ async fn turn_continues_past_twenty_five_tool_rounds() {
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     assert_eq!(
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     assert_eq!(
@@ -186,13 +174,8 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let proj = engine.store().read_projection(session).await.unwrap();
     assert_eq!(
         proj.session
@@ -212,10 +195,7 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "no-such-model", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hello".into()).await;
     assert!(
         engine
             .run_turn(
@@ -254,14 +234,8 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let agent = support::agent_spec("build", "fake", dir.path());
 
     for prompt in ["ORIGINAL_PROMPT_0", "NEXT_PROMPT_1", "THIRD_PROMPT"] {
-        engine
-            .admit_user_prompt(session, prompt.into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.admit_ok(session, prompt.into()).await;
+        engine.run_turn_ok(session, &agent).await;
     }
 
     let envelopes = engine.replay(session).await.unwrap();
@@ -474,19 +448,11 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
     let engine =
         support::engine_with_provider(Arc::new(route), crate::common::policy(&["Read"], &[])).await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     assert_eq!(
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     assert!(rewrite_count(&engine.replay(session).await.unwrap()) > 0);
@@ -561,19 +527,11 @@ async fn invalid_tool_argument_json_fails_without_running() {
     )
     .await;
     let session = support::create_root_session(&engine, "general", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "call".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "call".into()).await;
     assert_eq!(
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("general", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(session, &support::agent_spec("general", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     assert_eq!(optional.0.load(Ordering::SeqCst), 0);
@@ -783,10 +741,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
         .await,
     );
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "stream".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "stream".into()).await;
     let mut live = engine.bus().subscribe_stream();
     let runner = engine.clone();
     let agent = support::agent_spec("build", "fake", dir.path());
@@ -830,18 +785,10 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "reasoning".into()).await;
     engine
-        .admit_user_prompt(session, "reasoning".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let replay = engine.store().replay(session).await.unwrap();
     assert_eq!(
         replay
@@ -869,10 +816,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     .await;
     let session =
         support::create_root_session(&engine, "build", "partial-failure", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "fail".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "fail".into()).await;
     assert!(
         engine
             .run_turn(
@@ -955,10 +899,7 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
             .await,
     );
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "read".into()).await;
     let mut live = engine.bus().subscribe_stream();
     let runner = engine.clone();
     let agent = support::agent_spec("build", "fake", dir.path());
@@ -1076,18 +1017,10 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
         .copy_messages_to_session(session, &source, None)
         .await
         .unwrap();
+    engine.admit_ok(session, "continue".into()).await;
     engine
-        .admit_user_prompt(session, "continue".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let captured = request.lock().unwrap();
     let sent = captured
         .as_ref()
@@ -1251,10 +1184,7 @@ async fn concurrent_turns_serialize_queued_cancel_and_claim_error() {
 
     // 2. Concurrent run_turn serializes; a queued turn can be cancelled before starting.
     provider.gate(root);
-    engine
-        .admit_user_prompt(root, "first".into())
-        .await
-        .unwrap();
+    engine.admit_ok(root, "first".into()).await;
     let first = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
@@ -1319,14 +1249,8 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     };
     async fn run(engine: &SessionEngine, session: SessionId, workdir: &Path) {
         let agent = support::agent_spec("build", "fake", workdir);
-        engine
-            .admit_user_prompt(session, "go".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "go".into()).await;
+        engine.run_turn_ok(session, &agent).await;
     }
 
     let first = make_engine(call_todo(json!({"ops": [

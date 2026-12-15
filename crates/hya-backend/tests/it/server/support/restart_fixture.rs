@@ -1,3 +1,4 @@
+use crate::test_store::TestLog as _;
 use async_trait::async_trait;
 use axum::{
     body::Body,
@@ -137,12 +138,11 @@ pub(super) async fn wait_idle(app: axum::Router, session: SessionId) {
 pub(super) async fn seed_interruption(store: &SessionStore, session: SessionId) -> MessageId {
     let message = MessageId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::started(session, message, Role::Assistant),
         )
-        .await
-        .unwrap();
+        .await;
     store
         .close_open_turns(session, FinishCause::Shutdown, "stopping")
         .await

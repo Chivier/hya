@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -867,10 +868,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         })
         .await
         .unwrap();
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hello".into()).await;
     engine
         .run_turn(
             session,

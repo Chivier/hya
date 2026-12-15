@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::test_store::TestLog as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -898,7 +899,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
         }
         let session = id.parse().unwrap();
         let envelopes = store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![Event::UsageRecorded {
                     session,
@@ -913,8 +914,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
                     cost,
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         for envelope in envelopes {
             bus.publish(envelope);
         }

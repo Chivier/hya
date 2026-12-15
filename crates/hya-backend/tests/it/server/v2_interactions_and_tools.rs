@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1210,11 +1211,7 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
     let emit = |ev: Event| {
         let engine = engine.clone();
         async move {
-            let (seq, ts_millis) = engine
-                .store()
-                .append_event(ev.session().unwrap(), &ev)
-                .await
-                .unwrap();
+            let (seq, ts_millis) = engine.store().append_ok(ev.session().unwrap(), &ev).await;
             engine
                 .bus()
                 .publish(crate::events::envelope(seq, ts_millis, ev));
@@ -1311,9 +1308,8 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
         if !archived {
             engine
                 .store()
-                .append_event(root, &reg(child, "helper", Some("main/lead")))
-                .await
-                .unwrap();
+                .append_ok(root, &reg(child, "helper", Some("main/lead")))
+                .await;
         }
         emit(ev).await;
         let json = serde_json::to_value(

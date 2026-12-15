@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::SessionStore;
 use crate::test_alloc::ALLOCATED;
+use crate::test_store::TestLog as _;
 use hya_native_v3_wire::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
 use std::cell::RefCell;
 use std::hint::black_box;
@@ -137,7 +138,7 @@ async fn read_in_code_wal_tail() {
             let message = MessageId::new();
             let part = PartId::new();
             store
-                .append_events(
+                .append_batch_ok(
                     session,
                     vec![
                         created(session, None),
@@ -145,8 +146,7 @@ async fn read_in_code_wal_tail() {
                         crate::events::text_start(session, message, part),
                     ],
                 )
-                .await
-                .unwrap();
+                .await;
             // This historical experiment compares the old autocheckpoint modes
             // in isolation from the production background worker.
             store.write_queue.as_ref().unwrap().0.0.wal.stop();
@@ -553,10 +553,7 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
         );
     }
 
-    let (_, appended_at) = writer
-        .append_event(a, &changed(a, &[("/shared", true)]))
-        .await
-        .unwrap();
+    let (_, appended_at) = writer.append_ok(a, &changed(a, &[("/shared", true)])).await;
     // A later sequence with an older timestamp must lose to the newest timestamp.
     let mut tx = writer
         .writer_pool

@@ -53,6 +53,8 @@ mod serve_relay;
 mod server;
 mod sessions_cli;
 mod store;
+#[path = "../../../../tests/fixtures/store.rs"]
+mod test_store;
 mod tool;
 #[cfg(unix)]
 mod update_abi;

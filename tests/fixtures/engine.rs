@@ -2,9 +2,9 @@
 //! Keep non-default fields at the call site when testing special cases.
 #![allow(dead_code)]
 
-use hya_engine::engine::{AgentSpec, CreateSession};
+use hya_engine::engine::{AgentSpec, CreateSession, SessionEngine};
 use hya_native_v3_wire::domain::{
-    AgentName, ModelRef, SessionId, SessionKind, ToolName, ToolSchema,
+    AgentName, FinishReason, MessageId, ModelRef, SessionId, SessionKind, ToolName, ToolSchema,
 };
 use std::path::PathBuf;
 
@@ -54,4 +54,23 @@ pub(crate) fn tool(
 
 pub(crate) fn object_tool(name: impl Into<ToolName>, description: impl Into<String>) -> ToolSchema {
     tool(name, description, serde_json::json!({"type": "object"}))
+}
+
+/// Successful admission and completion. Tests of cancellation or failure use the full API.
+pub(crate) trait TestTurn {
+    async fn admit_ok(&self, session: SessionId, text: String) -> MessageId;
+    async fn run_turn_ok(&self, session: SessionId, agent: &AgentSpec) -> FinishReason;
+}
+
+#[allow(clippy::unwrap_used)]
+impl TestTurn for SessionEngine {
+    async fn admit_ok(&self, session: SessionId, text: String) -> MessageId {
+        self.admit_user_prompt(session, text).await.unwrap()
+    }
+
+    async fn run_turn_ok(&self, session: SessionId, agent: &AgentSpec) -> FinishReason {
+        self.run_turn(session, agent, tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap()
+    }
 }

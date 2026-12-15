@@ -4,6 +4,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 #[path = "support/restart_fixture.rs"]
 mod restart_fixture;
 
@@ -66,7 +68,7 @@ async fn duplicate_session_created_keeps_child_in_parent_listing() {
 
     let child_id = child.parse().unwrap();
     let envelopes = store
-        .append_events(
+        .append_batch_ok(
             child_id,
             vec![Event::SessionCreated {
                 session: child_id,
@@ -78,8 +80,7 @@ async fn duplicate_session_created_keeps_child_in_parent_listing() {
                 kind: Default::default(),
             }],
         )
-        .await
-        .unwrap();
+        .await;
     engine.publish_envelopes(envelopes);
 
     assert_eq!(id_str(&ok_get(&app, &child_uri).await["parent"]), root);
@@ -604,15 +605,14 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
         let extra = MessageId::new();
         engine_racer
             .store()
-            .append_events(
+            .append_batch_ok(
                 sid,
                 vec![
                     crate::events::started(sid, extra, Role::Assistant),
                     crate::events::finished(sid, extra, Role::Assistant, FinishReason::Stop),
                 ],
             )
-            .await
-            .unwrap();
+            .await;
         (shell_msg, extra)
     });
     let raced = ok_post(
@@ -718,7 +718,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
     let session = SessionId::new();
     let workdir = std::env::temp_dir();
     store
-        .append_event(
+        .append_ok(
             session,
             &Event::SessionCreated {
                 session,
@@ -730,8 +730,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
                 kind: Default::default(),
             },
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
 
     let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
@@ -1713,10 +1712,7 @@ async fn undo_after_interruption_drops_pending_restore() {
 
     for injected in [false, true] {
         let (store, provider, engine, agent, session) = fixture().await;
-        engine
-            .admit_user_prompt(session, "work".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "work".into()).await;
         seed_interruption(&store, session).await;
         if injected {
             assert!(

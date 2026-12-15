@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -481,18 +482,12 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .pid,
         before
     );
-    h.engine
-        .admit_user_prompt(session, "marker-before".into())
-        .await
-        .unwrap();
+    h.engine.admit_ok(session, "marker-before".into()).await;
     assert_eq!(event_pids(&root, "marker-before").await[0], before);
 
     // Editing plugin.toml respawns on next session bind and routes new events only to the new process.
     write_manifest(&root, "watcher", "watcher", "timeout_ms = 4000\n");
-    h.engine
-        .admit_user_prompt(session, "marker-after".into())
-        .await
-        .unwrap();
+    h.engine.admit_ok(session, "marker-after".into()).await;
     let after = echo(&h.bind(&scope).await, "watcher__echo").pid;
     assert_ne!(after, before);
     assert!(wait_until_exited(before).await);

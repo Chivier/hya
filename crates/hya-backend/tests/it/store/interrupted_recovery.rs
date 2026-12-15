@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -240,15 +241,14 @@ async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
             panic!("turn grant")
         };
         store
-            .append_events(
+            .append_batch_ok(
                 done,
                 vec![Event::PermissionGrantIssued {
                     session: done,
                     grant: grant.clone(),
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         assert!(
             store
                 .read_projection(done)

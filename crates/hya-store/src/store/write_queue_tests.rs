@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::SessionStore;
+use crate::test_store::TestLog as _;
 use futures::poll;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
@@ -430,9 +431,8 @@ async fn successful_head_restores_commit_acks_before_the_queue_empties() {
     tokio::time::resume();
     first.await.unwrap();
     let old_tail = store
-        .append_events(session, title(session, "acknowledged".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "acknowledged".into()))
+        .await;
 
     release.send(()).unwrap();
     started.recv().await.unwrap();
@@ -723,10 +723,7 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
         let create = |session, parent| {
             crate::events::project_session(session, parent, "test", "test", "/tmp")
         };
-        store
-            .append_event(parent, &create(parent, None))
-            .await
-            .unwrap();
+        store.append_ok(parent, &create(parent, None)).await;
         sqlx::query(&format!(
             "CREATE TRIGGER reject_title BEFORE INSERT ON event_log
              WHEN NEW.payload LIKE '%reject-me%'
@@ -785,9 +782,8 @@ async fn delayed_reducer_keeps_other_sessions_and_later_groups_publishable() {
         .unwrap();
     for session in [first, second, third] {
         store
-            .append_events(session, title(session, "old".into()))
-            .await
-            .unwrap();
+            .append_batch_ok(session, title(session, "old".into()))
+            .await;
         assert_eq!(
             store
                 .read_projection_shared(session)
@@ -835,9 +831,8 @@ async fn delayed_reducer_keeps_other_sessions_and_later_groups_publishable() {
     let other_writes = tokio::time::timeout(Duration::from_secs(1), async {
         let peer = (&mut second_write).await.unwrap();
         let core = store
-            .append_events(third, title(third, "later group".into()))
-            .await
-            .unwrap();
+            .append_batch_ok(third, title(third, "later group".into()))
+            .await;
         (peer, core)
     })
     .await;
@@ -888,9 +883,8 @@ async fn degraded_reducer_does_not_block_the_runtime_thread() {
         .set_stateful_reducers(vec![Gated::new("test/ram", 1, Some(gate))])
         .unwrap();
     store
-        .append_events(session, title(session, "base".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "base".into()))
+        .await;
     store.read_projection_shared(session).await.unwrap();
     lock(&mut external).await;
 
@@ -980,14 +974,13 @@ async fn hung_reducer_publication_releases_acknowledgement_and_raw_barrier() {
         .set_stateful_reducers(vec![Arc::new(Hung(Gated::new("test/hung", 1, None)))])
         .unwrap();
     store
-        .append_events(session, title(session, "base".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "base".into()))
+        .await;
     // A cached fold makes the extension publish through the reducer.
     store.read_projection_shared(session).await.unwrap();
     tokio::time::timeout(write_timeout * 10, async {
         store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![Event::Extension {
                     session,
@@ -996,8 +989,7 @@ async fn hung_reducer_publication_releases_acknowledgement_and_raw_barrier() {
                     payload: serde_json::Value::Null,
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         store
             .begin_transaction()
             .await
@@ -1139,9 +1131,8 @@ async fn failing_reducer_omits_owner_on_read_and_drops_cached_fold_on_publish() 
 
     let warm_session = SessionId::new();
     let healthy = store
-        .append_events(warm_session, core_and_ticks(warm_session))
-        .await
-        .unwrap()[2]
+        .append_batch_ok(warm_session, core_and_ticks(warm_session))
+        .await[2]
         .seq
         .0;
     // The healthy fold is cached and snapshotted with the `test/broken` state,
@@ -1150,12 +1141,11 @@ async fn failing_reducer_omits_owner_on_read_and_drops_cached_fold_on_publish() 
     assert!(projection.extensions.contains_key("test/broken"));
     assert_eq!(snapshot_seq(&store, warm_session).await, Some(healthy));
     let rejected = store
-        .append_events(
+        .append_batch_ok(
             warm_session,
             vec![extension(warm_session, "test/broken", "reject")],
         )
-        .await
-        .unwrap()[0]
+        .await[0]
         .seq
         .0;
     assert!(
@@ -1176,9 +1166,8 @@ async fn unrestorable_reducer_snapshot_refolds_the_whole_log() {
     let (_db, store) = open_with_failing_reducer(true).await;
     let session = SessionId::new();
     let last_seq = store
-        .append_events(session, core_and_ticks(session))
-        .await
-        .unwrap()[2]
+        .append_batch_ok(session, core_and_ticks(session))
+        .await[2]
         .seq
         .0;
     store.read_projection_shared(session).await.unwrap();
@@ -1264,9 +1253,8 @@ async fn exercise_wal_ceiling(rounds: impl Iterator) {
             .await
             .unwrap();
         store
-            .append_events(session, title(session, "start".into()))
-            .await
-            .unwrap();
+            .append_batch_ok(session, title(session, "start".into()))
+            .await;
         let mut remote = reader.read_pool.begin().await.unwrap();
         sqlx::query("SELECT * FROM event_log LIMIT 1")
             .fetch_optional(&mut *remote)
@@ -1582,9 +1570,8 @@ async fn healthy_read_deadline_interrupts_sqlite_and_releases_snapshot() {
     let (_db, store, _reader) = open_with_small_wal().await;
     let session = SessionId::new();
     store
-        .append_events(session, title(session, "before".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "before".into()))
+        .await;
     let result = store
         .run_read_bounded("long_select", async |conn| {
             let mut tx = conn.begin().await?;
@@ -1604,9 +1591,8 @@ async fn healthy_read_deadline_interrupts_sqlite_and_releases_snapshot() {
     );
     let inner = &store.write_queue.as_ref().unwrap().0.0;
     store
-        .append_events(session, title(session, "after".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "after".into()))
+        .await;
     let _writer = store.writer_pool.acquire().await.unwrap();
     inner.wal.prepare_write(true).await.unwrap();
     assert_eq!(store.health(), StoreHealth::Healthy);
@@ -1712,9 +1698,8 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
     let (first, _) = store.append_event(session, &extension).await.unwrap();
     let old_projection = store.read_projection_shared(session).await.unwrap();
     let (last, _) = store
-        .append_event(session, &title(session, "last".into()).remove(0))
-        .await
-        .unwrap();
+        .append_ok(session, &title(session, "last".into()).remove(0))
+        .await;
     let new_projection = store.read_projection_shared(session).await.unwrap();
     let signature = store.projections.signature();
     let old_snapshot = old_projection.encode_snapshot_with(&signature).unwrap();
@@ -1950,9 +1935,8 @@ async fn bulk_submission_times_out_at_a_held_raw_barrier() {
     assert_eq!(store.write_queue_metrics().unwrap().depth, 0);
     raw.rollback().await.unwrap();
     let accepted = store
-        .append_events(session, title(session, "accepted".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "accepted".into()))
+        .await;
     assert_eq!(accepted[0].seq, EventSeq(1));
 }
 
@@ -2010,9 +1994,8 @@ async fn delete_epoch_rejects_an_in_flight_cold_fold() {
     let queue = store.write_queue.as_ref().unwrap();
     let session = SessionId::new();
     let events = store
-        .append_events(session, title(session, "before deletion".into()))
-        .await
-        .unwrap();
+        .append_batch_ok(session, title(session, "before deletion".into()))
+        .await;
 
     // Pause the miss between fetching the SQLite rows and publishing them.
     let snapshot = queue.begin_fold(session);
@@ -2096,10 +2079,7 @@ async fn cold_fold_and_rollback_keep_exact_watermarks_after_many_sessions() {
         assert!(queue.cached_projection(session).is_some());
     }
 
-    let (seq, _) = store
-        .append_event(session, &event("writer batch"))
-        .await
-        .unwrap();
+    let (seq, _) = store.append_ok(session, &event("writer batch")).await;
     store.read_pool.close().await;
     let visible = store.read_projection_shared(session).await.unwrap();
     assert_eq!(visible.last_seq, seq.0);
@@ -2114,10 +2094,7 @@ async fn savepoint_rollback_never_publishes_rolled_back_envelopes() {
         session,
         title: title.into(),
     };
-    store
-        .append_event(session, &titled("initial"))
-        .await
-        .unwrap();
+    store.append_ok(session, &titled("initial")).await;
     store.read_projection_shared(session).await.unwrap();
     let reader = SessionStore::connect_read_only(db.0.join("test.db").to_str().unwrap())
         .await
@@ -2272,9 +2249,8 @@ mod projection_contention {
             .unwrap();
         let session = SessionId::new();
         store
-            .append_events(session, title(session, "base".into()))
-            .await
-            .unwrap();
+            .append_batch_ok(session, title(session, "base".into()))
+            .await;
         let base = store.read_projection_shared(session).await.unwrap();
         store.projections.remove_all([session]);
         let tail = crate::events::extension(
@@ -2336,9 +2312,8 @@ mod projection_contention {
             let queue = store.write_queue.as_ref().unwrap();
             let session = SessionId::new();
             let seq = store
-                .append_event(session, &title(session, "snapshot".into()).remove(0))
+                .append_ok(session, &title(session, "snapshot".into()).remove(0))
                 .await
-                .unwrap()
                 .0;
             let raw = store.begin_transaction().await.unwrap();
             let before = queue.0.0.snapshot_encodes.load(Ordering::Relaxed);
@@ -2382,9 +2357,8 @@ mod projection_contention {
             let sessions = std::array::from_fn::<_, 6, _>(|_| SessionId::new());
             for session in sessions {
                 store
-                    .append_events(session, title(session, "checkpoint".into()))
-                    .await
-                    .unwrap();
+                    .append_batch_ok(session, title(session, "checkpoint".into()))
+                    .await;
             }
             store.projections.set_snapshot_interval(1);
             let raw = store.begin_transaction().await.unwrap();
@@ -2424,9 +2398,8 @@ mod projection_contention {
             let inner = &queue.0.0;
             let session = SessionId::new();
             store
-                .append_events(session, title(session, "checkpoint".into()))
-                .await
-                .unwrap();
+                .append_batch_ok(session, title(session, "checkpoint".into()))
+                .await;
             let projection = store.read_projection_shared(session).await.unwrap();
             store.projections.set_snapshot_interval(1);
             let epoch = store.projections.reducers_epoch();
@@ -2467,7 +2440,7 @@ mod projection_contention {
             let session = SessionId::new();
             let limit = inner.bulk_budget.max_bytes as usize;
             store
-                .append_events(
+                .append_batch_ok(
                     session,
                     vec![Event::Extension {
                         session,
@@ -2476,8 +2449,7 @@ mod projection_contention {
                         payload: serde_json::Value::String("x".repeat(limit * 16)),
                     }],
                 )
-                .await
-                .unwrap();
+                .await;
             let view = store.read_projection_shared(session).await.unwrap();
             let error = encode_snapshot_bounded(&view, "", limit).unwrap_err();
             assert!(is_snapshot_too_large(&error));
@@ -2489,9 +2461,8 @@ mod projection_contention {
             assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
 
             store
-                .append_events(session, title(session, "after rejection".into()))
-                .await
-                .unwrap();
+                .append_batch_ok(session, title(session, "after rejection".into()))
+                .await;
             assert!(matches!(
                 store.drain_for_exit(WRITE_TIMEOUT).await,
                 ExitDrainReport::Clean
@@ -2510,9 +2481,8 @@ mod projection_contention {
             let (_db, store, mut observer) = Db::open(WRITE_TIMEOUT).await;
             let session = SessionId::new();
             let (seq, _) = store
-                .append_event(session, &title(session, "before".into()).remove(0))
-                .await
-                .unwrap();
+                .append_ok(session, &title(session, "before".into()).remove(0))
+                .await;
             let projection = store.read_projection_shared(session).await.unwrap();
             let signature = store.projections.signature();
             let payload = projection.encode_snapshot_with(&signature).unwrap();
@@ -2575,7 +2545,7 @@ mod projection_contention {
             .set_stateful_reducers(vec![Gated::new("versioned", 1, Some(gate))])
             .unwrap();
         store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![Event::Extension {
                     session,
@@ -2584,8 +2554,7 @@ mod projection_contention {
                     payload: serde_json::Value::Null,
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         let reading = tokio::spawn({
             let store = store.clone();
             async move { store.read_projection_shared(session).await.unwrap() }
@@ -2614,12 +2583,11 @@ mod projection_contention {
         let (dir, store, _external) = Db::open(Duration::from_secs(5)).await;
         let session = SessionId::new();
         store
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::project_session(session, None, "build", "fake", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         assert!(store.session_exists(session).await.unwrap());
         assert_eq!(store.list_sessions().await.unwrap().len(), 1);
 

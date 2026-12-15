@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use hya_backend::store::{SessionStore, StoreError};
 use hya_native_v3_wire::domain::{
     Event, EventSeq, FinishReason, MessageId, PartId, PartProjection, Projection, Role, SessionId,
@@ -59,9 +60,8 @@ async fn replay_list_and_session_info_are_scoped_and_handle_hysec_ids() {
     for (s, titles) in [(a, ["a1", "a2"].as_slice()), (b, ["b1"].as_slice())] {
         for title in titles {
             store
-                .append_event(s, &crate::events::title(s, (*title).into()))
-                .await
-                .unwrap();
+                .append_ok(s, &crate::events::title(s, (*title).into()))
+                .await;
         }
     }
     assert_eq!(store.replay(a).await.unwrap().len(), 2);
@@ -109,10 +109,7 @@ async fn delete_session_cascades_descendants_without_touching_unrelated_sessions
         (grandchild, Some(child)),
         (unrelated, None),
     ] {
-        store
-            .append_event(session, &created(session, parent))
-            .await
-            .unwrap();
+        store.append_ok(session, &created(session, parent)).await;
     }
     assert_eq!(
         store.read_projection(child).await.unwrap().session.id,
@@ -142,22 +139,14 @@ async fn delete_session_at_guards_root_growth_and_cascades_children() {
     let root = SessionId::new();
     let child = SessionId::new();
     let other = SessionId::new();
-    let (checked, _) = store
-        .append_event(root, &created(root, None))
-        .await
-        .unwrap();
+    let (checked, _) = store.append_ok(root, &created(root, None)).await;
+    store.append_ok(child, &created(child, Some(root))).await;
     store
-        .append_event(child, &created(child, Some(root)))
-        .await
-        .unwrap();
-    store
-        .append_event(other, &crate::events::title(other, "other".into()))
-        .await
-        .unwrap();
+        .append_ok(other, &crate::events::title(other, "other".into()))
+        .await;
     let (grown, _) = store
-        .append_event(root, &crate::events::title(root, "grown".into()))
-        .await
-        .unwrap();
+        .append_ok(root, &crate::events::title(root, "grown".into()))
+        .await;
 
     assert!(!store.delete_session_tree_at(root, checked).await.unwrap().0);
     assert!(store.session_exists(root).await.unwrap());

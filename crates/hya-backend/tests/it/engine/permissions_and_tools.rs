@@ -5,6 +5,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
 
 use std::collections::BTreeMap;
@@ -87,14 +89,8 @@ fn spawn_mode_turn(
     let engine = Arc::clone(engine);
     let agent = support::agent_spec("hya-main", "fake", dir);
     tokio::spawn(async move {
-        engine
-            .admit_user_prompt(session, "run".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap()
+        engine.admit_ok(session, "run".into()).await;
+        engine.run_turn_ok(session, &agent).await
     })
 }
 
@@ -194,10 +190,7 @@ async fn permissions_bypass_completes_parallel_greps_and_read_after_bash() {
     );
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     assert_eq!(engine.permission_mode(session).await.unwrap(), "bypass");
-    engine
-        .admit_user_prompt(session, "run".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run".into()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
     let finish = tokio::time::timeout(
         Duration::from_secs(5),
@@ -340,15 +333,14 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     for (old, canonical) in [("yolo", "bypass"), ("manual", "default")] {
         engine
             .store()
-            .append_event(
+            .append_ok(
                 session,
                 &Event::SessionPermissionModeSet {
                     session,
                     mode: old.into(),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(engine.permission_mode(session).await.unwrap(), canonical);
     }
 }
@@ -369,7 +361,7 @@ async fn undecodable_persisted_grant_does_not_block_permission_checks() {
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     engine
         .store()
-        .append_event(
+        .append_ok(
             session,
             &Event::PermissionGrantIssued {
                 session,
@@ -388,8 +380,7 @@ async fn undecodable_persisted_grant_does_not_block_permission_checks() {
                 },
             },
         )
-        .await
-        .unwrap();
+        .await;
     let task = spawn_mode_turn(&engine, session, dir.path());
     next_ask(&mut asks)
         .await
@@ -707,16 +698,10 @@ async fn capture_request(
     .with_hook_list(hooks)
     .with_interaction(interaction);
     let session = support::create_root_session(&engine, "build", model, dir.path()).await;
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "go".into()).await;
     let mut agent = support::agent_spec("build", model, dir.path());
     agent.reasoning = reasoning;
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(session, &agent).await;
     requests.lock().unwrap()[0].clone()
 }
 
@@ -1004,19 +989,14 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     .with_hook_list(vec![Arc::new(HideHumanAnswerToolsWhenAlone)]);
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
-    engine
-        .admit_user_prompt(session, "nest".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "nest".into()).await;
     assert_eq!(
         engine
-            .run_turn(
+            .run_turn_ok(
                 session,
-                &support::agent_spec("nesting-agent", "fake", workdir.path()),
-                CancellationToken::new(),
+                &support::agent_spec("nesting-agent", "fake", workdir.path())
             )
-            .await
-            .unwrap(),
+            .await,
         FinishReason::Stop
     );
 
@@ -1132,10 +1112,7 @@ async fn drain_cancels_a_pending_workspace_checkpoint() {
     )
     .await;
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "state".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "state".into()).await;
     let agent = support::agent_spec("nesting-agent", "fake", dir.path());
     let turn = engine.run_turn(session, &agent, CancellationToken::new());
     let drain = async {
@@ -1168,10 +1145,7 @@ async fn cancel_during_the_final_workspace_checkpoint_finishes_as_cancelled() {
     )
     .await;
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "state".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "state".into()).await;
     let agent = support::agent_spec("nesting-agent", "fake", dir.path());
     let turn = engine.run_turn(session, &agent, CancellationToken::new());
     let cancel = async {
@@ -1210,18 +1184,13 @@ async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
     .await;
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
+    engine.admit_ok(session, "state".into()).await;
     engine
-        .admit_user_prompt(session, "state".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
+        .run_turn_ok(
             session,
             &support::agent_spec("nesting-agent", "fake", workdir.path()),
-            CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
 
     let events: Vec<_> = engine
         .replay(session)
@@ -1381,18 +1350,13 @@ async fn code_mode_preserves_partial_edit_without_a_shell() {
     )
     .await;
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine.admit_ok(session, "run".into()).await;
     engine
-        .admit_user_prompt(session, "run".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
+        .run_turn_ok(
             session,
             &support::agent_spec("nesting-agent", "fake", dir.path()),
-            CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial");
     engine
         .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
@@ -1617,18 +1581,13 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
             .unwrap();
     }
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine.admit_ok(session, "edit and run shell".into()).await;
     engine
-        .admit_user_prompt(session, "edit and run shell".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
+        .run_turn_ok(
             session,
             &support::agent_spec("nesting-agent", "fake", dir.path()),
-            CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "shell");
     let secondary = dir.path().join("secondary.txt");
     let wrote_secondary = matches!(case, EditCase::Secondary(_));
@@ -1711,19 +1670,11 @@ async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
         workdir: dir.path().to_path_buf(),
     }) as Arc<dyn NativeHook>]);
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "write then read".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write then read".into()).await;
     assert_eq!(
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
 
@@ -1767,19 +1718,11 @@ async fn tool_errors_record_structured_payload_for_provider_replay() {
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&[], &["Read"]))
             .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "read".into()).await;
     assert_eq!(
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     let proj = engine.store().read_projection(session).await.unwrap();
@@ -1920,18 +1863,9 @@ async fn compacting_engine(hooks: Arc<dyn NativeHook>) -> Arc<SessionEngine> {
 async fn setup_overflow_session(engine: &SessionEngine, dir: &Path) -> SessionId {
     let session = support::create_root_session(engine, "build", "fake", dir).await;
     let agent = support::agent_spec("build", "fake", dir);
-    engine
-        .admit_user_prompt(session, "PROMPT_0".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(session, "PROMPT_1".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "PROMPT_0".into()).await;
+    engine.run_turn_ok(session, &agent).await;
+    engine.admit_ok(session, "PROMPT_1".into()).await;
     session
 }
 
@@ -1955,13 +1889,8 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
         let engine = compacting_engine(hooks.clone()).await;
         let session = setup_overflow_session(&engine, dir.path()).await;
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await;
         let rewrites = engine
             .replay(session)
             .await
@@ -2056,24 +1985,16 @@ async fn compaction_commit_is_atomic_single_transaction() {
         EventBus::default(),
     );
     let session = support::create_root_session(&engine, "build", "fake", dir2.path()).await;
+    engine.admit_ok(session, "summarize".into()).await;
     engine
-        .admit_user_prompt(session, "summarize".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir2.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir2.path()))
+        .await;
     // Recovery advice stays in the transcript after the assistant has
     // finished. It must never become the id returned by manual compaction.
     let notice = MessageId::new();
     engine
         .store()
-        .append_events(
+        .append_batch_ok(
             session,
             hya_backend::core_kernel::kernel::round::system_message_events(
                 session,
@@ -2081,8 +2002,7 @@ async fn compaction_commit_is_atomic_single_transaction() {
                 "[hya] Tool feedback: check the interface.".into(),
             ),
         )
-        .await
-        .unwrap();
+        .await;
     let before: i64 = sqlx::query_scalar("PRAGMA data_version")
         .fetch_one(&mut observer)
         .await
@@ -2199,10 +2119,7 @@ async fn session_control_barrier_does_not_block_other_sessions() {
     let agent = support::agent_spec("hya-main", "fake", dir.path());
     let holder = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let other = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(holder, "hold".into())
-        .await
-        .unwrap();
+    engine.admit_ok(holder, "hold".into()).await;
     engine.admit_user_prompt(other, "run".into()).await.unwrap();
 
     let (held, other_turn) = tokio::join!(

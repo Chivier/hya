@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,14 +50,13 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
     let (seq, ts) = {
         let store = SessionStore::connect(&db.0).await.unwrap();
         let (seq, ts) = store
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::project_session(session, None, "build", "fake", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         store
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::started(
                     session,
@@ -64,15 +64,14 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
                     Role::Assistant,
                 ),
             )
-            .await
-            .unwrap();
+            .await;
         for (model, purpose) in [
             ("12th/glm-5.3", UsagePurpose::Turn),
             ("12th/glm-5.3", UsagePurpose::Turn),
             ("title-model", UsagePurpose::Title),
         ] {
             store
-                .append_event(
+                .append_ok(
                     hysec,
                     &Event::UsageRecorded {
                         session: hysec,
@@ -88,8 +87,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
                         },
                     },
                 )
-                .await
-                .unwrap();
+                .await;
         }
         (seq, ts)
     };
@@ -126,9 +124,8 @@ async fn concurrent_appends_do_not_lock() {
             let session = SessionId::new();
             for i in 0..10 {
                 store
-                    .append_event(session, &crate::events::title(session, format!("t{i}")))
-                    .await
-                    .unwrap();
+                    .append_ok(session, &crate::events::title(session, format!("t{i}")))
+                    .await;
             }
             session
         }));
@@ -200,12 +197,11 @@ async fn read_pool_reads_do_not_block_on_open_write_transaction() {
     let store = SessionStore::connect(&db.0).await.unwrap();
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
 
     let tx = store.begin_transaction().await.unwrap();
     let deadline = std::time::Duration::from_millis(500);
@@ -253,12 +249,11 @@ async fn degraded_ram_ack_recovers_on_exit_drain() {
     let tx = blocker.begin_transaction().await.unwrap();
     let s = SessionId::new();
     let (seq, _) = store
-        .append_event(
+        .append_ok(
             s,
             &crate::events::project_session(s, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(seq.0, 1);
     assert!(matches!(
         store.health(),

@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
 
 use std::path::Path;
@@ -640,9 +641,8 @@ async fn prompt_media_and_file_context_replay_correctly() {
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     let message = engine
-        .admit_user_prompt(session, "inspect attached image".into())
-        .await
-        .unwrap();
+        .admit_ok(session, "inspect attached image".into())
+        .await;
     engine
         .record_user_prompt_context(
             session,
@@ -658,13 +658,8 @@ async fn prompt_media_and_file_context_replay_correctly() {
         .await
         .unwrap();
     engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     {
         let requests = requests.lock().unwrap();
         let Message::User { parts, .. } = &requests[0].messages[0] else {
@@ -692,10 +687,7 @@ async fn prompt_media_and_file_context_replay_correctly() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    let message = engine
-        .admit_user_prompt(session, "Read @notes.txt".into())
-        .await
-        .unwrap();
+    let message = engine.admit_ok(session, "Read @notes.txt".into()).await;
     engine
         .record_user_prompt_context(
             session,
@@ -830,14 +822,8 @@ async fn chat_refusal_finishes_without_reporting_an_error() {
         support::engine_with_provider(Arc::new(provider), PermissionPolicy::default()).await;
     let agent = support::agent_spec("build", "openai/model", dir.path());
     let session = support::create_root_session(&engine, "build", "openai/model", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "test refusal".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "test refusal".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(finish, FinishReason::Refusal);
     assert_eq!(requests.lock().await.len(), 1);
 
@@ -885,10 +871,7 @@ async fn run_scripted_turns(
     let agent = support::agent_spec("hya-main", "fake", dir);
     let mut finishes = Vec::new();
     for prompt in prompts {
-        engine
-            .admit_user_prompt(session, (*prompt).into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, (*prompt).into()).await;
         let turn = engine.run_turn(session, &agent, CancellationToken::new());
         finishes.push(turn.await.unwrap());
     }
@@ -1008,9 +991,8 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let session =
         support::create_root_session(&engine, "build", "openai/gpt-5.6-luna", dir.path()).await;
     let first = engine
-        .admit_user_prompt(session, "inspect attached image".into())
-        .await
-        .unwrap();
+        .admit_ok(session, "inspect attached image".into())
+        .await;
     let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=";
     engine
         .record_user_prompt_context(
@@ -1026,18 +1008,9 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
         )
         .await
         .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(session, "follow up".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(session, &agent).await;
+    engine.admit_ok(session, "follow up".into()).await;
+    engine.run_turn_ok(session, &agent).await;
 
     let requests = requests.lock().await;
     assert_eq!(requests.len(), 2);
@@ -1075,18 +1048,12 @@ async fn session_workdir_wins_over_agent_workdir_for_skills() {
     .await;
     let session =
         support::create_root_session(&engine, "hya-main", "fake", session_dir.path()).await;
-    engine
-        .admit_user_prompt(session, "record prompt".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "record prompt".into()).await;
     let mut agent = support::agent_spec("hya-main", "fake", agent_dir.path());
     agent.system_prompt = "base prompt".into();
 
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
     let requests = requests.lock().unwrap();
@@ -1129,19 +1096,14 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
     let engine = support::engine_with_provider(Arc::new(provider), bash_rules()).await;
     let session =
         support::create_root_session(&engine, "hya-main", "fake", session_dir.path()).await;
-    engine
-        .admit_user_prompt(session, "pwd please".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "pwd please".into()).await;
     assert_eq!(
         engine
-            .run_turn(
+            .run_turn_ok(
                 session,
-                &support::agent_spec("hya-main", "fake", agent_dir.path()),
-                CancellationToken::new(),
+                &support::agent_spec("hya-main", "fake", agent_dir.path())
             )
-            .await
-            .unwrap(),
+            .await,
         FinishReason::Stop
     );
     let projection = engine.store().read_projection(session).await.unwrap();

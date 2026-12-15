@@ -5,6 +5,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support::{self, TestDir};
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -350,18 +352,10 @@ async fn run_prompt(
     workdir: &Path,
     prompt: &str,
 ) -> FinishReason {
+    engine.admit_ok(session, prompt.to_string()).await;
     engine
-        .admit_user_prompt(session, prompt.to_string())
+        .run_turn_ok(session, &support::agent_spec(agent, "fake", workdir))
         .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec(agent, "fake", workdir),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap()
 }
 
 async fn completed_tool_output(engine: &SessionEngine, session: SessionId, name: &str) -> Value {
@@ -413,10 +407,7 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         })),
     );
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "run shell".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run shell".into()).await;
 
     let runner = Arc::clone(&engine);
     let task_agent = support::agent_spec("hya-main", "fake", dir.path());
@@ -779,20 +770,14 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
             .is_empty()
     );
 
-    let pinned_msg = engine
-        .admit_user_prompt(session, "pinned".into())
-        .await
-        .unwrap();
+    let pinned_msg = engine.admit_ok(session, "pinned".into()).await;
     assert_eq!(
         text_of(&engine.read_projection(session).await.unwrap(), pinned_msg),
         "pinned/old"
     );
     engine.refresh_session_bundles(session).await.unwrap();
 
-    let fresh_msg = engine
-        .admit_user_prompt(session, "fresh".into())
-        .await
-        .unwrap();
+    let fresh_msg = engine.admit_ok(session, "fresh".into()).await;
     assert_eq!(
         text_of(&engine.read_projection(session).await.unwrap(), fresh_msg),
         "fresh"
@@ -907,10 +892,7 @@ async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHook
 }
 
 async fn admit_hi(engine: &SessionEngine, session: SessionId) {
-    engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hi".into()).await;
     engine.flush_event_observers().await;
 }
 
@@ -1199,7 +1181,7 @@ async fn append_root_event(
     let root = SessionId::new();
     engine
         .store()
-        .append_event(
+        .append_ok(
             root,
             &Event::SessionCreated {
                 session: root,
@@ -1211,8 +1193,7 @@ async fn append_root_event(
                 kind,
             },
         )
-        .await
-        .unwrap();
+        .await;
     root
 }
 

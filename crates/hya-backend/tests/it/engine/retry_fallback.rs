@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
 
 use std::collections::{HashMap, VecDeque};
@@ -193,10 +194,7 @@ async fn retry_fixture(
     let engine = Arc::new(engine);
     let session =
         support::create_root_session(&engine, "build", "fake", std::path::Path::new("/tmp")).await;
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "go".into()).await;
     let mut agent = support::agent_spec("build", "fake", "/tmp");
     agent.system_prompt = "x".into();
     (engine, agent, session, opens)
@@ -288,15 +286,9 @@ async fn full_mode_request_replays_to_recorded_view() {
     let mut agent = support::agent_spec("build", "fake", "/tmp");
     agent.system_prompt = "full replay system prompt".into();
     let session = support::create_root_session(&engine, "build", "fake", &agent.workdir).await;
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "go".into()).await;
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
     let log = engine.store().replay(session).await.unwrap();
@@ -714,10 +706,7 @@ async fn fallback_fixture(
         engine = engine.with_hooks(hooks);
     }
     let session = support::create_root_session(&engine, "build", session_model, dir.path()).await;
-    engine
-        .admit_user_prompt(session, "say something".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "say something".into()).await;
     let mut agent = support::agent_spec("build", session_model, dir.path());
     agent.system_prompt = "you are build".into();
     FallbackFixture {
@@ -755,10 +744,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
     )
     .await;
     assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -767,10 +753,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
             .contains("BETA_LANDED")
     );
     assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -814,10 +797,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
     )
     .await;
     assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -856,10 +836,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
     )
     .await;
     assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -978,10 +955,7 @@ async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
     )
     .await;
     assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -1021,10 +995,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
     )
     .await;
     assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -1079,10 +1050,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(hook),
     )
     .await;
-    fx.engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap();
+    fx.engine.run_turn_ok(fx.session, &fx.agent).await;
     assert_eq!(*attempts.lock().unwrap(), vec!["alpha", "beta", "gamma"]);
     assert_eq!(consults.lock().unwrap().len(), 1);
     assert_eq!(
@@ -1683,16 +1651,10 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
     .with_hooks(hook);
     let session =
         support::create_root_session(&engine, "build", "anthropic/claude", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hi".into()).await;
     let agent = support::agent_spec("build", "anthropic/claude", dir.path());
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
     assert!(
@@ -1805,16 +1767,10 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
     .with_hooks(hook2);
     let session2 =
         support::create_root_session(&engine2, "build", "anthropic/claude", dir2.path()).await;
-    engine2
-        .admit_user_prompt(session2, "hi".into())
-        .await
-        .unwrap();
+    engine2.admit_ok(session2, "hi".into()).await;
     let agent2 = support::agent_spec("build", "anthropic/claude", dir2.path());
     assert_eq!(
-        engine2
-            .run_turn(session2, &agent2, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine2.run_turn_ok(session2, &agent2).await,
         FinishReason::Stop
     );
     assert!(
@@ -1859,16 +1815,10 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
     .with_hooks(hook3);
     let session3 =
         support::create_root_session(&engine3, "build", "anthropic/claude", dir3.path()).await;
-    engine3
-        .admit_user_prompt(session3, "hi".into())
-        .await
-        .unwrap();
+    engine3.admit_ok(session3, "hi".into()).await;
     let agent3 = support::agent_spec("build", "anthropic/claude", dir3.path());
     assert_eq!(
-        engine3
-            .run_turn(session3, &agent3, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine3.run_turn_ok(session3, &agent3).await,
         FinishReason::Stop
     );
     assert!(
@@ -2099,13 +2049,7 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
     let s1 = support::create_root_session(&engine1, "build", "anthropic/claude", dir1.path()).await;
     engine1.admit_user_prompt(s1, "hi".into()).await.unwrap();
     let a1 = support::agent_spec("build", "anthropic/claude", dir1.path());
-    assert_eq!(
-        engine1
-            .run_turn(s1, &a1, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(engine1.run_turn_ok(s1, &a1).await, FinishReason::Stop);
     {
         let sels = select_inputs.lock().unwrap();
         let anthropic_sels: Vec<_> = sels.iter().filter(|s| s.provider == "anthropic").collect();
@@ -2172,13 +2116,7 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
     let s2 = support::create_root_session(&engine2, "build", "anthropic/claude", dir2.path()).await;
     engine2.admit_user_prompt(s2, "hi".into()).await.unwrap();
     let a2 = support::agent_spec("build", "anthropic/claude", dir2.path());
-    assert_eq!(
-        engine2
-            .run_turn(s2, &a2, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(engine2.run_turn_ok(s2, &a2).await, FinishReason::Stop);
     assert!(
         support::assistant_text(&engine2, s2)
             .await

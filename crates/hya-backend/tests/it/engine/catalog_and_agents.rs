@@ -6,6 +6,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
+#[cfg(target_os = "linux")]
+use crate::test_store::TestLog as _;
 use support::{
     MarkerTool, TestDir, ZERO_RETRY_WAITS, agent_spec, builtin_only_catalog, builtin_test_runtime,
     builtin_test_runtime_with_catalog, create_root_session, discover_local_skills,
@@ -955,10 +958,7 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
     .await;
 
     let src = create_root_session(&engine, HISTORICAL, "session-model", dir.path()).await;
-    engine
-        .admit_user_prompt(src, "historical msg".into())
-        .await
-        .unwrap();
+    engine.admit_ok(src, "historical msg".into()).await;
 
     let created = engine
         .replay(src)
@@ -1003,16 +1003,10 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
         .agent_catalog()
         .default_agent_id()
         .to_string();
-    engine
-        .admit_user_prompt(forked, "fork continue".into())
-        .await
-        .unwrap();
+    engine.admit_ok(forked, "fork continue".into()).await;
     let base = agent_spec("base", "base-model", dir.path());
     for (idx, sess) in [src, forked].into_iter().enumerate() {
-        engine
-            .run_turn(sess, &base, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.run_turn_ok(sess, &base).await;
         assert_eq!(provider.requests().len(), idx + 1);
         assert_eq!(
             engine
@@ -1520,20 +1514,12 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     let work_a = dir_a.path().join("work");
     std::fs::create_dir_all(&work_a).unwrap();
     let sess_a = create_root_session(&eng_a, "hya-main", "fake/model", &work_a).await;
-    eng_a
-        .admit_user_prompt(sess_a, "stall".into())
-        .await
-        .unwrap();
+    eng_a.admit_ok(sess_a, "stall".into()).await;
     store_a.read_projection(sess_a).await.unwrap();
     assert_eq!(
         eng_a
-            .run_turn(
-                sess_a,
-                &agent_spec("hya-main", "fake/model", &work_a),
-                CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(sess_a, &agent_spec("hya-main", "fake/model", &work_a))
+            .await,
         FinishReason::Stop
     );
     assert_eq!(
@@ -1563,16 +1549,12 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     let work_b = dir_b.path().join("work");
     std::fs::create_dir_all(&work_b).unwrap();
     let sess_b = create_root_session(&eng_b, "hya-main", "fake", &work_b).await;
-    eng_b
-        .admit_user_prompt(sess_b, "first fail".into())
-        .await
-        .unwrap();
+    eng_b.admit_ok(sess_b, "first fail".into()).await;
     store_b.read_projection(sess_b).await.unwrap();
     let _stall = ShmWriteHold::acquire(&db_b);
     store_b
-        .append_event(sess_b, &crate::events::title(sess_b, "degrade".into()))
-        .await
-        .unwrap();
+        .append_ok(sess_b, &crate::events::title(sess_b, "degrade".into()))
+        .await;
     assert!(matches!(store_b.health(), StoreHealth::Degraded { .. }));
     let err = eng_b
         .run_turn(
@@ -1691,10 +1673,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
 
     let agent = agent_spec("hya-task", "fake/base", dir.path());
     prompt_turn(&engine, root, "omitted", &agent).await.unwrap();
-    engine
-        .admit_user_prompt(root, "explicit".into())
-        .await
-        .unwrap();
+    engine.admit_ok(root, "explicit".into()).await;
     engine
         .run_turn_with_external_dirs_and_guidance(
             root,
@@ -3300,13 +3279,8 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     ));
     assert_eq!(
         eng_t
-            .run_turn(
-                s_t,
-                &agent_spec("hya-task", "fake", dir.path()),
-                CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+            .run_turn_ok(s_t, &agent_spec("hya-task", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     assert_eq!(c_turn.load(Ordering::SeqCst), 1);
@@ -3431,13 +3405,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
         Ok(true)
     }));
     assert_eq!(
-        ea.run_turn(
-            sa,
-            &agent_spec("hya-task", "fake", dir.path()),
-            CancellationToken::new()
-        )
-        .await
-        .unwrap(),
+        ea.run_turn_ok(sa, &agent_spec("hya-task", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     assert_eq!(ca.load(Ordering::SeqCst), 1);
@@ -3470,13 +3439,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
         }
     }));
     assert_eq!(
-        eb.run_turn(
-            sb,
-            &agent_spec("hya-task", "fake", dir.path()),
-            CancellationToken::new()
-        )
-        .await
-        .unwrap(),
+        eb.run_turn_ok(sb, &agent_spec("hya-task", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     let rb = pb.requests();
@@ -3513,13 +3477,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
         Ok(true)
     }));
     assert_eq!(
-        ec.run_turn(
-            sc,
-            &agent_spec("hya-task", "fake", dir.path()),
-            CancellationToken::new()
-        )
-        .await
-        .unwrap(),
+        ec.run_turn_ok(sc, &agent_spec("hya-task", "fake", dir.path()))
+            .await,
         FinishReason::Stop
     );
     let rc = pc.requests();
@@ -3605,10 +3564,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     );
     let sess = create_root_session(&engine, "build", "gated/model", dir.path()).await;
     let spec = agent_spec("build", "gated/model", dir.path());
-    engine
-        .admit_user_prompt(sess, "first".into())
-        .await
-        .unwrap();
+    engine.admit_ok(sess, "first".into()).await;
 
     let (ec, sc) = (engine.clone(), spec.clone());
     let turn1 = tokio::spawn(async move { ec.run_turn(sess, &sc, CancellationToken::new()).await });
@@ -3760,13 +3716,8 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         .map_err(CoreError::runtime_refresh)?;
         Ok(true)
     }));
-    eh.run_turn(
-        sh,
-        &agent_spec("general", "fake", dir.path()),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    eh.run_turn_ok(sh, &agent_spec("general", "fake", dir.path()))
+        .await;
     assert_eq!(
         ph.requests()
             .iter()
@@ -4403,10 +4354,7 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let prov_b = RecordingProvider::new().with_gate(me.clone(), mr.clone());
     let eng_b = sidecar_engine(prov_b.clone(), spy_b.clone()).await;
     let s_b = create_root_session(&eng_b, "hya-main", "session-model", dir.path()).await;
-    eng_b
-        .admit_user_prompt(s_b, "in-flight loss".into())
-        .await
-        .unwrap();
+    eng_b.admit_ok(s_b, "in-flight loss".into()).await;
     let (eb, sb) = (eng_b.clone(), spec.clone());
     let tb = tokio::spawn(async move { eb.run_turn(s_b, &sb, CancellationToken::new()).await });
     me.notified().await;
@@ -4465,10 +4413,7 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let prov_c = RecordingProvider::new();
     let eng_c = sidecar_engine(prov_c.clone(), spy_c.clone()).await;
     let s_c = create_root_session(&eng_c, "hya-main", "session-model", dir.path()).await;
-    eng_c
-        .admit_user_prompt(s_c, "cancel start".into())
-        .await
-        .unwrap();
+    eng_c.admit_ok(s_c, "cancel start".into()).await;
     let cancel_c = CancellationToken::new();
     let (ec, sc, cc) = (eng_c.clone(), spec.clone(), cancel_c.clone());
     let mut tc = tokio::spawn(async move { ec.run_turn(s_c, &sc, cc).await });

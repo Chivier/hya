@@ -1,6 +1,7 @@
 //! Shutdown cancellation is atomic; restore prompts survive until turn start.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{
     Event, FinishCause, FinishReason, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId,
@@ -9,23 +10,21 @@ use hya_native_v3_wire::domain::{
 
 async fn create(store: &SessionStore, session: SessionId) {
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::project_session(session, None, "test", "test/model", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
 }
 
 async fn open_turn(store: &SessionStore, session: SessionId) -> MessageId {
     let message = MessageId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::started(session, message, Role::Assistant),
         )
-        .await
-        .unwrap();
+        .await;
     message
 }
 
@@ -111,9 +110,8 @@ async fn restore_lifecycle_survives_new_owner_replaces_unconsumed_and_clears_on_
         .await
         .unwrap();
     store
-        .append_event(archived, &crate::events::archive(archived, 123.into()))
-        .await
-        .unwrap();
+        .append_ok(archived, &crate::events::archive(archived, 123.into()))
+        .await;
     assert!(
         store
             .take_restart_resume_with_suffix(archived, next, None)
@@ -222,12 +220,11 @@ async fn shutdown_resume_only_for_unarchived_roots() {
     create(&store, root).await;
     let child = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             child,
             &crate::events::project_session(child, Some(root), "test", "test/model", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
     let archived = SessionId::new();
     create(&store, archived).await;
     let cancelled = |session, message| Event::MessageFinished {
@@ -240,22 +237,18 @@ async fn shutdown_resume_only_for_unarchived_roots() {
     };
     for session in [root, child] {
         let message = open_turn(&store, session).await;
-        store
-            .append_event(session, &cancelled(session, message))
-            .await
-            .unwrap();
+        store.append_ok(session, &cancelled(session, message)).await;
     }
     let message = open_turn(&store, archived).await;
     store
-        .append_events(
+        .append_batch_ok(
             archived,
             vec![
                 crate::events::archive(archived, 123.into()),
                 cancelled(archived, message),
             ],
         )
-        .await
-        .unwrap();
+        .await;
     let resumes = store.list_pending_resumes().await.unwrap();
     assert_eq!(
         resumes.iter().map(|r| r.session).collect::<Vec<_>>(),
@@ -274,9 +267,8 @@ async fn shutdown_resume_honors_archive_changes_after_projection_snapshot() {
         create(&store, session).await;
         if snapshot_archived {
             store
-                .append_event(session, &crate::events::archive(session, 123.into()))
-                .await
-                .unwrap();
+                .append_ok(session, &crate::events::archive(session, 123.into()))
+                .await;
         }
         let snapshot = store.read_projection_shared(session).await.unwrap();
         assert_eq!(snapshot.session.is_archived(), snapshot_archived);
@@ -289,7 +281,7 @@ async fn shutdown_resume_honors_archive_changes_after_projection_snapshot() {
         store.append_event(session, &archive_change).await.unwrap();
         let message = open_turn(&store, session).await;
         store
-            .append_event(
+            .append_ok(
                 session,
                 &Event::MessageFinished {
                     session,
@@ -300,8 +292,7 @@ async fn shutdown_resume_honors_archive_changes_after_projection_snapshot() {
                     cause: Some(FinishCause::Shutdown),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         let resumes = store.list_pending_resumes().await.unwrap();
         assert_eq!(resumes.len(), usize::from(snapshot_archived));
         if snapshot_archived {

@@ -1,3 +1,4 @@
+use crate::test_store::TestLog as _;
 use std::path::Path;
 
 use super::*;
@@ -11,9 +12,8 @@ async fn memory_spellings_keep_data_across_pool_connections() {
     ] {
         let session = SessionId::new();
         store
-            .append_event(session, &crate::events::archive(session, 1.into()))
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::archive(session, 1.into()))
+            .await;
         for _ in 0..3 {
             store
                 .writer_pool
@@ -155,14 +155,13 @@ async fn deletion_removes_every_session_owned_table() {
     let other = SessionId::new();
     for (session, parent) in [(root, None), (child, Some(root)), (other, None)] {
         store
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::project_session(session, parent, "build", "fake", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         store
-            .append_event(
+            .append_ok(
                 session,
                 &crate::events::started(
                     session,
@@ -170,8 +169,7 @@ async fn deletion_removes_every_session_owned_table() {
                     hya_native_v3_wire::domain::Role::Assistant,
                 ),
             )
-            .await
-            .unwrap();
+            .await;
         store.read_projection(session).await.unwrap();
         store.put_file_blob(session, "hash", &[1]).await.unwrap();
         for sql in [
@@ -335,9 +333,8 @@ async fn warm_appends_checkpoint_without_sql_on_cache_hits() {
 
     for titles in [["two", "three"], ["four", "five"]] {
         let envelopes = store
-            .append_events(session, titles.map(event).into())
-            .await
-            .unwrap();
+            .append_batch_ok(session, titles.map(event).into())
+            .await;
         let seq = envelopes.last().unwrap().seq.0;
         wait_for_snapshot(&store, session, seq).await;
         assert!(matches!(
@@ -399,12 +396,11 @@ async fn writer_and_read_pools_are_strictly_separated() {
 
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(
         store.read_pool.size(),
         0,

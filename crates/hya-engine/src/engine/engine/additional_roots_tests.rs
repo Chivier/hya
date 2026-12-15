@@ -3,6 +3,7 @@
 use super::{CreateSession, SessionEngine};
 use crate::core_kernel::CoreError;
 use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
+use crate::fixtures::TestTurn as _;
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
@@ -212,9 +213,8 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
             engine.set_additional_roots(root, vec![]).await.unwrap();
         }
         engine
-            .admit_user_prompt(turn, "read or update the file".into())
-            .await
-            .unwrap();
+            .admit_ok(turn, "read or update the file".into())
+            .await;
         let result = engine.run_turn(turn, &agent, CancellationToken::new());
         tokio::pin!(result);
         let count = tokio::time::timeout(Duration::from_secs(5), async {
@@ -441,10 +441,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
     }
     let agent = crate::fixtures::agent("hya-main", "fake", cwd.clone());
     for session in [nested, single] {
-        engine
-            .admit_user_prompt(session, "read the file".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "read the file".into()).await;
         let result = engine.run_turn(session, &agent, CancellationToken::new());
         tokio::pin!(result);
         let mut seen = Vec::new();

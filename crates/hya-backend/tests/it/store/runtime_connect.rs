@@ -1,6 +1,7 @@
 //! Runtime reservation, shared path identity, and read-only connection contracts.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -176,7 +177,7 @@ async fn read_only_connect_neither_migrates_nor_writes_projection_snapshots() {
     let store = SessionStore::connect_runtime(&scratch.db()).await.unwrap();
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &crate::events::project_session(
                 session,
@@ -186,8 +187,7 @@ async fn read_only_connect_neither_migrates_nor_writes_projection_snapshots() {
                 scratch.0.to_string_lossy().into_owned(),
             ),
         )
-        .await
-        .unwrap();
+        .await;
     let mut sqlite = sqlx::SqliteConnection::connect(&format!("sqlite://{}", scratch.db()))
         .await
         .unwrap();
@@ -266,9 +266,8 @@ async fn database_uri_rejection_lexical_validation_and_literal_punctuation() {
     store.claim_runtime_owner(OwnerRunId::new()).unwrap();
     let session = SessionId::new();
     store
-        .append_event(session, &crate::events::archive(session, 1.into()))
-        .await
-        .unwrap();
+        .append_ok(session, &crate::events::archive(session, 1.into()))
+        .await;
     assert!(std::path::Path::new(path).exists());
     let reader = SessionStore::connect_read_only(path).await.unwrap();
     assert_eq!(reader.replay(session).await.unwrap().len(), 1);
@@ -286,10 +285,7 @@ async fn warm_read_only_projection_observes_another_process() {
         let session = std::env::var(SESSION).unwrap().parse().unwrap();
         let writer = SessionStore::connect_runtime(&db).await.unwrap();
         writer.claim_runtime_owner(OwnerRunId::new()).unwrap();
-        writer
-            .append_event(session, &append_title(session))
-            .await
-            .unwrap();
+        writer.append_ok(session, &append_title(session)).await;
         return;
     }
 
@@ -298,9 +294,8 @@ async fn warm_read_only_projection_observes_another_process() {
     let session = SessionId::new();
     let seed = SessionStore::connect(&db).await.unwrap();
     let (initial_seq, _) = seed
-        .append_event(session, &crate::events::archive(session, 1.into()))
-        .await
-        .unwrap();
+        .append_ok(session, &crate::events::archive(session, 1.into()))
+        .await;
     drop(seed);
     let reader = SessionStore::connect_read_only(&db).await.unwrap();
     assert_eq!(

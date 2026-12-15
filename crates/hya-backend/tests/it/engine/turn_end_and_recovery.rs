@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -690,27 +691,15 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     let empty = make_session(&engine, None, "hya-main").await;
     let answered = make_session(&engine, None, "hya-main").await;
     let unowned = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(unowned, "someone else's".into())
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(answered, "done".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(answered, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(unowned, "someone else's".into()).await;
+    engine.admit_ok(answered, "done".into()).await;
+    engine.run_turn_ok(answered, &agent).await;
     let before = engine.replay(answered).await.unwrap();
     let unowned_before = engine.replay(unowned).await.unwrap();
     engine.begin_drain(FinishCause::Shutdown);
     for session in [empty, answered, unowned] {
         assert_eq!(
-            engine
-                .run_turn(session, &agent, CancellationToken::new())
-                .await
-                .unwrap(),
+            engine.run_turn_ok(session, &agent).await,
             FinishReason::Cancelled
         );
     }
@@ -761,10 +750,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 1. Stop during pre-start binding restores turn once.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    let prompt = engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    let prompt = engine.admit_ok(session, "work".into()).await;
     let gate = Arc::new(BindGate::default());
     let gated = Arc::new(next_engine(&engine, provider.clone()).with_catalog_refresh(gate.clone()));
     stop_during_bind(gated.clone(), agent.clone(), session, prompt, gate).await;
@@ -786,10 +772,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 2. Second stop before restored assistant start is a new interruption.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let gate = Arc::new(BindGate::default());
     let second =
@@ -819,10 +802,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 3. Crash after injection reuses the injected prompt without injecting a second.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let second = next_engine(&engine, provider.clone());
     let injected = second
@@ -853,20 +833,11 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 4. Ordinary turn discards an uninjected restore.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let ordinary = next_engine(&engine, provider.clone());
-    ordinary
-        .admit_user_prompt(session, "continue directly".into())
-        .await
-        .unwrap();
-    ordinary
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    ordinary.admit_ok(session, "continue directly".into()).await;
+    ordinary.run_turn_ok(session, &agent).await;
     assert!(
         ordinary
             .store()
@@ -884,10 +855,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     for zero_deadline in [false, true] {
         let (engine, agent, provider) = engine_with_script().await;
         let session = make_session(&engine, None, "hya-main").await;
-        let prompt = engine
-            .admit_user_prompt(session, "work".into())
-            .await
-            .unwrap();
+        let prompt = engine.admit_ok(session, "work".into()).await;
         let sidecar = Arc::new(StartingSidecar::default());
         if !zero_deadline {
             sidecar.release_cleanup.notify_one();
@@ -965,10 +933,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     // 3. User cancel during binding keeps UserCancel finish without queueing restore.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    let prompt = engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    let prompt = engine.admit_ok(session, "work".into()).await;
     let gate = Arc::new(BindGate::default());
     let engine = Arc::new(next_engine(&engine, provider).with_catalog_refresh(gate.clone()));
     let turn = {
@@ -1087,10 +1052,7 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     let (engine, agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
     let session = make_session(&engine, None, "hya-main").await;
     provider.script(session, Script::Tool);
-    engine
-        .admit_user_prompt(session, "run tool".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run tool".into()).await;
     let task = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move { e.run_turn(session, &a, CancellationToken::new()).await })
@@ -1164,10 +1126,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     ] {
         let (engine, agent, provider) = engine_with_script().await;
         let session = make_session(&engine, None, "hya-main").await;
-        engine
-            .admit_user_prompt(session, "answer".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "answer".into()).await;
         provider.script(session, Script::PartialText);
         let mut live = engine.bus().subscribe_stream();
         let turn = {
@@ -1215,10 +1174,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
         )
         .await;
         provider.script(session, Script::Write);
-        engine
-            .admit_user_prompt(session, "write".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "write".into()).await;
         let finish = if shell {
             support::user_bash(
                 &engine,
@@ -1231,10 +1187,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
             .unwrap()
             .1
         } else {
-            engine
-                .run_turn(session, &agent, CancellationToken::new())
-                .await
-                .unwrap()
+            engine.run_turn_ok(session, &agent).await
         };
         assert_eq!(finish, FinishReason::Cancelled);
         let events = engine.replay(session).await.unwrap();
@@ -1266,10 +1219,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     agent.workdir = dir.path().to_path_buf();
     let session =
         support::create_root_session(&engine, "hya-main", "hya/offline", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write".into()).await;
     provider.script(session, Script::Write);
     let turn = {
         let (e, a) = (engine.clone(), agent.clone());
@@ -1343,10 +1293,7 @@ async fn a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch() {
     agent.system_prompt = "x".into();
     let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
     provider.script(session, Script::WriteThree);
-    engine
-        .admit_user_prompt(session, "write three".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write three".into()).await;
     // Keeping the prior content of the overwritten `c.txt` now fails.
     use sqlx::Connection as _;
     let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
@@ -1410,10 +1357,7 @@ async fn a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn(
     let agent = support::agent_spec("hya-task", "hya/offline", &work);
     let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
     provider.script(session, Script::Write);
-    engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write".into()).await;
 
     // Saving the overwritten file's prior contents fails after the write runs.
     let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
@@ -1501,10 +1445,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
         )
         .await;
         provider.script(session, Script::Write);
-        engine
-            .admit_user_prompt(session, "write".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "write".into()).await;
         let turn = {
             let (e, a) = (engine.clone(), agent.clone());
             tokio::spawn(async move { e.run_turn(session, &a, CancellationToken::new()).await })

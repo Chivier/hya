@@ -6,6 +6,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +27,6 @@ use hya_native_v3_wire::domain::{
     TokenUsage, UsagePurpose,
 };
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::deadline_stream::{BUDGET, FINAL, Turn, WRAP_UP, secs};
 
@@ -120,7 +121,7 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
     let dir = std::env::temp_dir();
     let model = ModelRef::new("paced/model");
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![crate::events::project_session(
                 session,
@@ -130,8 +131,7 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
                 dir.display().to_string(),
             )],
         )
-        .await
-        .unwrap();
+        .await;
     let provider = Arc::new(Paced {
         scripts: Mutex::new(scripts.into_iter()),
         requests: Mutex::default(),
@@ -141,14 +141,8 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
     let permission = PermissionPlane::new(crate::common::policy(&["Read"], &[])).0;
     let agent = crate::fixtures::agent(BARE_AGENT_ID, model.clone(), dir);
     let engine = super::support::kernel_engine(store.clone(), router, permission, &[]);
-    engine
-        .admit_user_prompt(session, "write the report".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write the report".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     let log = store
         .replay(session)
         .await
