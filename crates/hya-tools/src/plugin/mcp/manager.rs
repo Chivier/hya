@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -227,6 +227,45 @@ async fn prepare_connected(
         .map_err(|e| e.error)
 }
 
+#[derive(Deserialize)]
+struct ListPage<T> {
+    #[serde(rename = "nextCursor")]
+    next_cursor: Option<String>,
+    #[serde(flatten)]
+    items: T,
+}
+
+/// Keep the original timeout for the whole listing. A peer can supply opaque
+/// cursors, including distinct cursors for empty intermediate pages.
+async fn list_pages<T: serde::de::DeserializeOwned>(
+    client: &McpClient,
+    method: &str,
+    timeout: Duration,
+    mut visit: impl FnMut(T),
+) -> Result<(), McpError> {
+    tokio::time::timeout(timeout, async {
+        let mut seen = HashSet::new();
+        let mut params = json!({});
+        loop {
+            let value = client.call(method, params, timeout).await?;
+            let page: ListPage<T> =
+                serde_json::from_value(value).map_err(|e| McpError::Json(e.to_string()))?;
+            visit(page.items);
+            let Some(cursor) = page.next_cursor else {
+                return Ok(());
+            };
+            if !seen.insert(cursor.clone()) {
+                return Err(McpError::Json(format!("{method}: repeated cursor")));
+            }
+            params = json!({ "cursor": cursor });
+        }
+    })
+    .await
+    .map_err(|_| McpError::Timeout {
+        method: method.into(),
+    })?
+}
+
 async fn prepare_phased(
     name: String,
     client: McpClient,
@@ -250,14 +289,14 @@ async fn prepare_phased(
             })
         })
         .map_err(at("initialize"))?;
-    let val = client
-        .call("tools/list", json!({}), timeout)
-        .await
-        .map_err(at("tools/list"))?;
-    let listed: ToolsListResult =
-        serde_json::from_value(val).map_err(|e| at("tools/list")(McpError::Json(e.to_string())))?;
+    let mut listed = Vec::new();
+    list_pages(&client, "tools/list", timeout, |page: ToolsListResult| {
+        listed.extend(page.tools);
+    })
+    .await
+    .map_err(at("tools/list"))?;
     let (mut tools, mut source_names) = (Vec::new(), HashMap::new());
-    for t in listed.tools {
+    for t in listed {
         let (eff, source) = (t.effect_selector(), t.name.clone());
         let Some(tool) = McpTool::try_new(&name, t, client.clone(), timeout) else {
             continue;
@@ -287,12 +326,26 @@ async fn prepare_phased(
 }
 
 async fn load_resources(client: &McpClient, client_name: &str, timeout: Duration) -> ResourceMap {
-    let Ok(val) = client.call("resources/list", json!({}), timeout).await else {
-        return ResourceMap::new();
-    };
-    let Some(items) = val.get("resources").and_then(Value::as_array) else {
-        return ResourceMap::new();
-    };
+    #[derive(Deserialize)]
+    struct ResourcesListResult {
+        resources: Vec<Value>,
+    }
+    // Resources are optional. Retain any pages already received if a later
+    // page fails and let the server's tools remain available.
+    let mut items = Vec::new();
+    if let Err(error) = list_pages(
+        client,
+        "resources/list",
+        timeout,
+        |page: ResourcesListResult| {
+            items.extend(page.resources);
+        },
+    )
+    .await
+        && !items.is_empty()
+    {
+        tracing::warn!(server = client_name, %error, "incomplete MCP resource list");
+    }
     let san = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -592,6 +645,70 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(server.tools()[0].name(), "mcp__good__ping");
         assert!(server.resources().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_follows_opaque_cursors_for_tools_and_resources() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req["method"]
+    cursor = req["params"].get("cursor")
+    if method == "initialize":
+        result = {"capabilities": {"tools": {}, "resources": {}}}
+    elif method == "tools/list":
+        assert cursor in (None, "next /+=", "last")
+        name = "first" if cursor is None else "second"
+        result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+        if cursor is None:
+            result["nextCursor"] = "next /+="
+        elif cursor != "last":
+            result = {"tools": [], "nextCursor": "last"}
+        else:
+            result["tools"].append({"name": "first", "inputSchema": {"type": "object"}})
+    elif method == "resources/list":
+        assert cursor in (None, "next /+=")
+        name = "one" if cursor is None else "two"
+        result = {"resources": [{"name": name, "uri": "file:///" + name}]}
+        if cursor is None:
+            result["nextCursor"] = "next /+="
+    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
+"#;
+        let command = vec!["python3".into(), "-c".into(), script.into()];
+        let server = prepare("demo".into(), server_config(command))
+            .await
+            .unwrap();
+        let tools = server.tools();
+        assert_eq!(
+            tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            ["mcp__demo__first", "mcp__demo__second"]
+        );
+        let resources = server.resources();
+        assert_eq!(resources["demo:one"]["uri"], "file:///one");
+        assert_eq!(resources["demo:two"]["uri"], "file:///two");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_repeated_tool_cursors() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    result = {"tools": [], "nextCursor": "loop"} if req["method"] == "tools/list" else {}
+    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
+"#;
+        let command = vec!["python3".into(), "-c".into(), script.into()];
+        let error = prepare("demo".into(), server_config(command))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, McpError::Json(m) if m.contains("cursor")));
     }
 
     /// A stdio peer that answers `initialize` after `delay` and everything else at once.

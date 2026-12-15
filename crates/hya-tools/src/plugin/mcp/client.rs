@@ -480,59 +480,67 @@ impl HttpTransport {
             }
             HttpMode::Streamable(state) => {
                 let resp = self.post(&body).await?;
-                if method == METHOD_INITIALIZE {
-                    let hdr = |n| Some(resp.headers().get(n)?.to_str().ok()?.to_string());
-                    let mut st = lock(state);
-                    if let Some(s) = hdr("mcp-session-id") {
-                        st.0 = Some(s);
-                    }
-                    if let Some(v) = hdr("mcp-protocol-version") {
-                        st.1 = Some(v);
-                    }
+                let init = (method == METHOD_INITIALIZE).then(|| {
+                    let header = |n| Some(resp.headers().get(n)?.to_str().ok()?.to_owned());
+                    (header("mcp-session-id"), header("mcp-protocol-version"))
+                });
+                let result = Self::streamable_result(resp, id).await?;
+                if let Some((session, legacy_version)) = init {
+                    // Commit the negotiated pair together, only after a successful
+                    // initialize response (JSON or SSE). Older peers use a header.
+                    let version = result
+                        .get("protocolVersion")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(legacy_version);
+                    *lock(state) = (session, version);
                 }
-                let ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if ct.contains("text/event-stream") {
-                    let mut seen = 0;
-                    let mut events = resp
-                        .bytes_stream()
-                        .map(move |chunk| {
-                            let chunk = chunk.map_err(http_io)?;
-                            seen += chunk.len();
-                            if seen > MAX_REPLY_BYTES {
-                                return Err(McpError::OversizedLine);
-                            }
-                            Ok(chunk)
-                        })
-                        .eventsource();
-                    while let Some(ev) = events.next().await {
-                        let ev = ev.map_err(|e| match e {
-                            eventsource_stream::EventStreamError::Transport(e) => e,
-                            other => McpError::Io(other.to_string()),
-                        })?;
-                        if let Some(parsed) = sse_response(&ev)
-                            && parsed.id == id
-                        {
-                            return response_result(parsed, false);
-                        }
-                    }
-                    Err(McpError::Closed)
-                } else {
-                    let (bytes, cut) = read_capped(resp, MAX_REPLY_BYTES).await?;
-                    if cut {
+                Ok(result)
+            }
+        }
+    }
+
+    async fn streamable_result(resp: reqwest::Response, id: u64) -> Result<Value, McpError> {
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ct.contains("text/event-stream") {
+            let mut seen = 0;
+            let mut events = resp
+                .bytes_stream()
+                .map(move |chunk| {
+                    let chunk = chunk.map_err(http_io)?;
+                    seen += chunk.len();
+                    if seen > MAX_REPLY_BYTES {
                         return Err(McpError::OversizedLine);
                     }
-                    response_result(
-                        serde_json::from_slice(&bytes)
-                            .map_err(|e| McpError::Json(e.to_string()))?,
-                        false,
-                    )
+                    Ok(chunk)
+                })
+                .eventsource();
+            while let Some(ev) = events.next().await {
+                let ev = ev.map_err(|e| match e {
+                    eventsource_stream::EventStreamError::Transport(e) => e,
+                    other => McpError::Io(other.to_string()),
+                })?;
+                if let Some(parsed) = sse_response(&ev)
+                    && parsed.id == id
+                {
+                    return response_result(parsed, false);
                 }
             }
+            Err(McpError::Closed)
+        } else {
+            let (bytes, cut) = read_capped(resp, MAX_REPLY_BYTES).await?;
+            if cut {
+                return Err(McpError::OversizedLine);
+            }
+            response_result(
+                serde_json::from_slice(&bytes).map_err(|e| McpError::Json(e.to_string()))?,
+                false,
+            )
         }
     }
 

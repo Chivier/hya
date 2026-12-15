@@ -175,6 +175,20 @@ impl From<ToolError> for HostError {
             ToolError::Overloaded(m) => Self::Unavailable(m),
             ToolError::Io(e) => Self::Storage(e.to_string()),
             ToolError::Json(e) => Self::InvalidInput(e.to_string()),
+            ToolError::Diagnostic(failure) => {
+                use hya_native_v3_wire::domain::tool_error::FailureKind as K;
+                match failure.kind() {
+                    K::Input => Self::InvalidInput(failure.to_string()),
+                    K::Io => Self::Storage(failure.to_string()),
+                    K::Permission => Self::PermissionDenied(failure.to_string()),
+                    K::Conflict => Self::Conflict(failure.to_string()),
+                    K::Cancelled => Self::Cancelled,
+                    K::Timeout | K::Network | K::Overloaded | K::Interrupted => {
+                        Self::Unavailable(failure.to_string())
+                    }
+                    K::Execution | K::Internal | K::Unknown => Self::Internal(failure.to_string()),
+                }
+            }
             o => Self::Internal(o.to_string()),
         }
     }
@@ -530,5 +544,32 @@ pub trait NativeHook: Send + Sync {
         fn runtime_restored() -> () => Ok(());
         fn provider_select_account(_i: NativeProviderAccountSelectInput) -> Option<NativeProviderAccountSelectOutcome> => Ok(None);
         fn provider_attempt(_i: NativeProviderAttemptObservation) -> () => Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hya_native_v3_wire::domain::tool_error::{FailureKind as K, ToolFailure};
+
+    #[test]
+    fn diagnostic_categories_survive_host_conversion() {
+        for (kind, expected) in [
+            (K::Input, HostError::InvalidInput("detail".into())),
+            (K::Io, HostError::Storage("detail".into())),
+            (K::Permission, HostError::PermissionDenied("detail".into())),
+            (K::Conflict, HostError::Conflict("detail".into())),
+            (K::Cancelled, HostError::Cancelled),
+            (K::Timeout, HostError::Unavailable("detail".into())),
+            (K::Network, HostError::Unavailable("detail".into())),
+            (K::Overloaded, HostError::Unavailable("detail".into())),
+            (K::Interrupted, HostError::Unavailable("detail".into())),
+            (K::Execution, HostError::Internal("detail".into())),
+            (K::Internal, HostError::Internal("detail".into())),
+            (K::Unknown, HostError::Internal("detail".into())),
+        ] {
+            let error = ToolError::from(ToolFailure::new(kind, "TEST", "detail"));
+            assert_eq!(HostError::from(error), expected, "{kind:?}");
+        }
     }
 }

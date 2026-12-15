@@ -155,13 +155,20 @@ impl Tool for McpTool {
                     .into_iter()
                     .flatten()
                     .filter_map(|item| item.get("text")?.as_str())
+                    .filter(|text| !text.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
                 let message = if message.is_empty() {
-                    res.content
-                        .as_str()
-                        .unwrap_or("The MCP server reported a tool failure.")
-                        .to_owned()
+                    match res.content {
+                        Value::String(s) if !s.trim().is_empty() => s,
+                        Value::Null | Value::String(_) => {
+                            "The MCP server reported a tool failure.".into()
+                        }
+                        Value::Array(items) if items.is_empty() => {
+                            "The MCP server reported a tool failure.".into()
+                        }
+                        other => other.to_string(),
+                    }
                 } else {
                     message
                 };
@@ -344,15 +351,22 @@ mod tests {
                 .write_all(format!("{response}\n").as_bytes())
                 .await
                 .unwrap();
-            let req = lines.next_line().await.unwrap().unwrap();
-            let id = serde_json::from_str::<Value>(&req).unwrap()["id"].clone();
-            let response = json!({"jsonrpc":"2.0", "id":id, "result":{
-                "content":[{"type":"text", "text":"bad query"}], "isError":true
-            }});
-            server_write
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
+            for content in [
+                json!([{"type":"text", "text":"bad query"}]),
+                json!([{"type":"resource", "resource":{"uri":"err://1","text":"E_QUOTA"}}]),
+                json!({"code":"NOT_READY"}),
+                json!([]),
+            ] {
+                let req = lines.next_line().await.unwrap().unwrap();
+                let id = serde_json::from_str::<Value>(&req).unwrap()["id"].clone();
+                let response = json!({"jsonrpc":"2.0", "id":id, "result":{
+                    "content":content, "isError":true
+                }});
+                server_write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
         });
         let ok_ctx = ctx_with(Action::Mcp, Mode::Allow);
         let out = tool.execute(&ok_ctx, json!({})).await.unwrap();
@@ -385,6 +399,15 @@ mod tests {
                 "tool":tool.name(), "type":"execution", "code":"MCP_TOOL_ERROR", "message":"bad query"
             }})
         );
+        for expected in [
+            "E_QUOTA",
+            "NOT_READY",
+            "The MCP server reported a tool failure.",
+        ] {
+            let error = tool.execute(&ok_ctx, json!({})).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(error.failure().code(), "MCP_TOOL_ERROR");
+        }
         let limited = mcp_failure(McpError::Http {
             status: 429,
             detail: "slow down".into(),
