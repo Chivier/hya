@@ -18,8 +18,7 @@ use hya_backend::engine::{
     TurnBinding,
 };
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
-    ReasoningEffort,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter, ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
@@ -755,17 +754,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     struct Recording(std::sync::Mutex<Vec<CompletionRequest>>);
     #[async_trait::async_trait]
     impl Provider for Recording {
-        fn id(&self) -> &str {
-            "p"
-        }
-        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-            Some(Capabilities {
-                reasoning_request: true,
-                streaming_tool_calls: true,
-                max_context: 200_000,
-                ..Capabilities::default()
-            })
-        }
+        crate::doubles::provider!("p", reasoning_request: true, streaming_tool_calls: true, max_context: 200_000);
         async fn stream(
             &self,
             request: CompletionRequest,

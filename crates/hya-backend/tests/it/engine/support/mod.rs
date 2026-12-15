@@ -516,12 +516,7 @@ impl MaskFirstResult {
 }
 
 impl NativeHook for MaskFirstResult {
-    fn id(&self) -> &str {
-        "MaskFirstResult"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-    }
+    crate::doubles::hook!("MaskFirstResult", ToolExecuteAfter);
 
     fn tool_execute_after<'a>(
         &'a self,

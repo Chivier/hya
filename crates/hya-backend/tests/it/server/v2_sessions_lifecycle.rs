@@ -26,9 +26,7 @@ use hya_backend::engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
-use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError,
-};
+use hya_backend::provider::{CompletionRequest, EventStream, Provider, ProviderError};
 use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::PermissionPolicy;
@@ -377,21 +375,14 @@ async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
 }
 
 async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id() {
-    use hya_backend::tool::host_runtime::{
-        HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    };
+    use hya_backend::tool::host_runtime::{NativeToolBeforeInput, NativeToolBeforeOutcome};
 
     struct VetoHook {
         veto_prefix: &'static str,
     }
 
     impl hya_backend::engine::NativeHook for VetoHook {
-        fn id(&self) -> &str {
-            "veto-hook"
-        }
-        fn hook_points(&self) -> &[HookPoint] {
-            &[HookPoint::ToolExecuteBefore]
-        }
+        crate::doubles::hook!("veto-hook", ToolExecuteBefore);
         fn tool_execute_before<'a>(
             &'a self,
             input: NativeToolBeforeInput,
@@ -636,12 +627,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
 struct RecordingSystemProvider(Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Provider for RecordingSystemProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         req: CompletionRequest,
@@ -967,7 +953,7 @@ async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
 
 async fn temp_chat_watches_are_excluded_during_reaping() {
     use hya_backend::tool::host_runtime::{
-        HookPoint, HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
+        HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
     };
 
     struct LifecycleHook {
@@ -978,13 +964,7 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     }
 
     impl hya_backend::engine::NativeHook for LifecycleHook {
-        fn id(&self) -> &str {
-            "temp-chat-lifecycle"
-        }
-
-        fn hook_points(&self) -> &[HookPoint] {
-            &[HookPoint::SessionStart, HookPoint::SessionClose]
-        }
+        crate::doubles::hook!("temp-chat-lifecycle", SessionStart, SessionClose);
 
         fn session_start<'a>(
             &'a self,

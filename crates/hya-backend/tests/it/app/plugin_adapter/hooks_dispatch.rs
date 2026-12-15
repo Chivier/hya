@@ -668,19 +668,13 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use hya_backend::tool::{
         PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     };
-    use hya_native_v3_wire::domain::ToolSchema;
+
     use serde_json::Value;
     use tokio::sync::Barrier;
 
     struct ParallelReads(Barrier);
     impl Tool for ParallelReads {
-        fn name(&self) -> &str {
-            "read"
-        }
-
-        fn schema(&self) -> ToolSchema {
-            crate::fixtures::object_tool("read", "Read a test path")
-        }
+        crate::doubles::object_tool!("read", "Read a test path");
 
         fn execute<'a>(
             &'a self,

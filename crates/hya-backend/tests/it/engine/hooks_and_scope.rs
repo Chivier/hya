@@ -36,7 +36,7 @@ use hya_backend::tool::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
-    SessionKind, ToolPartState, ToolSchema,
+    SessionKind, ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -118,22 +118,18 @@ impl ScriptedHook {
 }
 
 impl NativeHook for ScriptedHook {
-    fn id(&self) -> &str {
-        "ScriptedHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::EventObserve,
-            hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::TextComplete,
-            hya_backend::tool::host_runtime::HookPoint::MessageUserBefore,
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
-        ]
-    }
+    crate::doubles::hook!(
+        "ScriptedHook",
+        EventObserve,
+        CommandExecuteBefore,
+        TextComplete,
+        MessageUserBefore,
+        ChatParams,
+        ToolExecuteBefore,
+        ToolExecuteAfter,
+        SessionStart,
+        SessionEnd
+    );
 
     fn on_event(&self, envelope: &Envelope) {
         self.counts.event.fetch_add(1, Ordering::SeqCst);
@@ -1030,15 +1026,10 @@ struct ContextSample {
 struct ContextProbe(Arc<Mutex<Vec<ContextSample>>>);
 
 impl Tool for ContextProbe {
-    fn name(&self) -> &str {
-        "context_probe"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool(
-            self.name(),
-            "records ToolCtx workdir, roots, and permission grant scope",
-        )
-    }
+    crate::doubles::object_tool!(
+        "context_probe",
+        "records ToolCtx workdir, roots, and permission grant scope"
+    );
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,

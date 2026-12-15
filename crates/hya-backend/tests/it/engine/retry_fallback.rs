@@ -619,15 +619,7 @@ impl FallbackHook {
 }
 
 impl NativeHook for FallbackHook {
-    fn id(&self) -> &str {
-        "FallbackHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ModelFallback,
-        ]
-    }
+    crate::doubles::hook!("FallbackHook", ChatParams, ModelFallback);
 
     fn chat_params<'a>(
         &'a self,
@@ -1460,7 +1452,7 @@ fn retry_fallback_suite_4() {
 async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account_rejection() {
     use hya_backend::provider::ProviderAccountCandidate;
     use hya_backend::tool::host_runtime::{
-        HookPoint, HostError, NativeProviderAccountSelectInput, NativeProviderAccountSelectOutcome,
+        HostError, NativeProviderAccountSelectInput, NativeProviderAccountSelectOutcome,
         NativeProviderAttemptObservation,
     };
 
@@ -1551,13 +1543,7 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
     }
 
     impl NativeHook for AccountPoolHook {
-        fn id(&self) -> &str {
-            "test-account-pool"
-        }
-
-        fn hook_points(&self) -> &[HookPoint] {
-            &[HookPoint::ProviderSelectAccount, HookPoint::ProviderAttempt]
-        }
+        crate::doubles::hook!("test-account-pool", ProviderSelectAccount, ProviderAttempt);
 
         fn provider_select_account(
             &self,
@@ -1834,7 +1820,7 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
 async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard() {
     use hya_backend::provider::ProviderAccountCandidate;
     use hya_backend::tool::host_runtime::{
-        HookPoint, HostError, NativeModelFallbackInput, NativeProviderAccountSelectInput,
+        HostError, NativeModelFallbackInput, NativeProviderAccountSelectInput,
         NativeProviderAccountSelectOutcome, NativeProviderAttemptObservation,
     };
 
@@ -1927,16 +1913,12 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
     }
 
     impl NativeHook for CombinedHook {
-        fn id(&self) -> &str {
-            "test-p1-security-hook"
-        }
-        fn hook_points(&self) -> &[HookPoint] {
-            &[
-                HookPoint::ProviderSelectAccount,
-                HookPoint::ProviderAttempt,
-                HookPoint::ModelFallback,
-            ]
-        }
+        crate::doubles::hook!(
+            "test-p1-security-hook",
+            ProviderSelectAccount,
+            ProviderAttempt,
+            ModelFallback
+        );
         fn provider_select_account(
             &self,
             input: NativeProviderAccountSelectInput,

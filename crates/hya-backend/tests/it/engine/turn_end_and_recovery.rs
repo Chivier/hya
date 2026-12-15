@@ -187,12 +187,7 @@ struct GatedTool {
 }
 
 impl Tool for GatedTool {
-    fn name(&self) -> &str {
-        "gate_tool"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("gate_tool", "gated marker")
-    }
+    crate::doubles::object_tool!("gate_tool", "gated marker");
     fn execute<'a>(
         &'a self,
         _: &'a ToolCtx,
@@ -210,12 +205,7 @@ struct ShutdownErrorShell {
 }
 
 impl Tool for ShutdownErrorShell {
-    fn name(&self) -> &str {
-        "bash"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("bash", "shutdown shell")
-    }
+    crate::doubles::object_tool!("bash", "shutdown shell");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -258,12 +248,7 @@ impl Tool for WriteAndCancel {
 struct BatchedWrite(tokio::sync::Barrier);
 
 impl Tool for BatchedWrite {
-    fn name(&self) -> &str {
-        "write"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("write", "write in a batch")
-    }
+    crate::doubles::object_tool!("write", "write in a batch");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -283,12 +268,7 @@ struct WriteThenWait {
 }
 
 impl Tool for WriteThenWait {
-    fn name(&self) -> &str {
-        "write"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("write", "write and wait")
-    }
+    crate::doubles::object_tool!("write", "write and wait");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -392,15 +372,7 @@ struct BoundaryHooks {
 }
 
 impl hya_backend::engine::NativeHook for BoundaryHooks {
-    fn id(&self) -> &str {
-        "BoundaryHooks"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-        ]
-    }
+    crate::doubles::hook!("BoundaryHooks", SessionStart, ToolExecuteAfter);
 
     fn session_start<'a>(
         &'a self,
@@ -1761,12 +1733,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
     }
     struct CountedTool(Arc<AtomicUsize>);
     impl Tool for CountedTool {
-        fn name(&self) -> &str {
-            "bash"
-        }
-        fn schema(&self) -> ToolSchema {
-            crate::fixtures::object_tool("bash", "count")
-        }
+        crate::doubles::object_tool!("bash", "count");
         fn execute<'a>(
             &'a self,
             _: &'a ToolCtx,
@@ -1968,12 +1935,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
 struct HoldingStop;
 
 impl hya_backend::tool::host_runtime::NativeHook for HoldingStop {
-    fn id(&self) -> &str {
-        "holding-stop"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::TurnStop]
-    }
+    crate::doubles::hook!("holding-stop", TurnStop);
     fn turn_stop<'a>(
         &'a self,
         _input: hya_backend::tool::host_runtime::NativeTurnStopInput,

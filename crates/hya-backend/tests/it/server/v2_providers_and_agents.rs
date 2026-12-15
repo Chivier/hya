@@ -688,16 +688,7 @@ struct EffortProvider(Arc<Mutex<Vec<CompletionRequest>>>);
 
 #[async_trait]
 impl Provider for EffortProvider {
-    fn id(&self) -> &str {
-        "effort"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            reasoning_request: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("effort", streaming_tool_calls: true, reasoning_request: true);
     fn reasoning_default(&self, model: &ModelRef) -> Option<ReasoningEffort> {
         let base = model
             .as_str()
@@ -788,12 +779,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
 struct EchoAttributionProvider;
 #[async_trait]
 impl Provider for EchoAttributionProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         req: CompletionRequest,

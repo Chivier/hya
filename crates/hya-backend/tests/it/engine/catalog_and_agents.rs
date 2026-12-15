@@ -3502,15 +3502,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     }
     #[async_trait]
     impl Provider for GatedTurnProvider {
-        fn id(&self) -> &str {
-            "gated"
-        }
-        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-            Some(Capabilities {
-                streaming_tool_calls: true,
-                ..Capabilities::default()
-            })
-        }
+        crate::doubles::provider!("gated", streaming_tool_calls: true);
         async fn stream(
             &self,
             req: CompletionRequest,
@@ -3793,17 +3785,13 @@ impl HookProbe {
 }
 
 impl NativeHook for HookProbe {
-    fn id(&self) -> &str {
-        "HookProbe"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::EventObserve,
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-        ]
-    }
+    crate::doubles::hook!(
+        "HookProbe",
+        EventObserve,
+        ChatParams,
+        ToolExecuteBefore,
+        ToolExecuteAfter
+    );
 
     fn on_event(&self, env: &Envelope) {
         self.events.lock().unwrap().push(env.clone());

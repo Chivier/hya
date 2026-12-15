@@ -7,7 +7,7 @@ use axum::{
 use futures::stream;
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
@@ -28,16 +28,7 @@ pub(super) struct WaitingProvider {
 }
 #[async_trait]
 impl Provider for WaitingProvider {
-    fn id(&self) -> &str {
-        "hya"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            max_context: 200_000,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("hya", streaming_tool_calls: true, max_context: 200_000);
     async fn stream(
         &self,
         request: CompletionRequest,

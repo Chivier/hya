@@ -113,12 +113,7 @@ struct Approver {
 }
 
 impl NativeHook for Approver {
-    fn id(&self) -> &str {
-        "Approver"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::PermissionApprove]
-    }
+    crate::doubles::hook!("Approver", PermissionApprove);
 
     fn permission_approve<'a>(
         &'a self,
@@ -649,13 +644,7 @@ impl Provider for RequestCaptureProvider {
 struct HideHumanAnswerToolsWhenAlone;
 
 impl NativeHook for HideHumanAnswerToolsWhenAlone {
-    fn id(&self) -> &str {
-        "test.hide-human-answer-tools"
-    }
-
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolVisibility]
-    }
+    crate::doubles::hook!("test.hide-human-answer-tools", ToolVisibility);
 
     fn tool_visibility<'a>(
         &'a self,
@@ -772,12 +761,7 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
 
 struct Nester;
 impl Tool for Nester {
-    fn name(&self) -> &str {
-        "nester"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("nester", "calls another tool")
-    }
+    crate::doubles::object_tool!("nester", "calls another tool");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -832,12 +816,7 @@ impl Tool for Nester {
 
 struct Probe;
 impl Tool for Probe {
-    fn name(&self) -> &str {
-        "probe"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("probe", "reports nested plane")
-    }
+    crate::doubles::object_tool!("probe", "reports nested plane");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -849,12 +828,7 @@ impl Tool for Probe {
 
 struct Stater;
 impl Tool for Stater {
-    fn name(&self) -> &str {
-        "stater"
-    }
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool("stater", "reads workspace state")
-    }
+    crate::doubles::object_tool!("stater", "reads workspace state");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -1408,12 +1382,7 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
         normalize: bool,
     }
     impl NativeHook for WaitForShell {
-        fn id(&self) -> &str {
-            "test.wait-for-shell"
-        }
-        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-            &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-        }
+        crate::doubles::hook!("test.wait-for-shell", ToolExecuteAfter);
         fn tool_execute_after<'a>(
             &'a self,
             input: NativeToolAfterInput,
@@ -1628,13 +1597,7 @@ struct FormatAfterWrite {
 }
 
 impl NativeHook for FormatAfterWrite {
-    fn id(&self) -> &str {
-        "test.format-after-write"
-    }
-
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-    }
+    crate::doubles::hook!("test.format-after-write", ToolExecuteAfter);
 
     fn tool_execute_after<'a>(
         &'a self,
@@ -1776,17 +1739,13 @@ impl CompactionTestHook {
 }
 
 impl NativeHook for CompactionTestHook {
-    fn id(&self) -> &str {
-        "CompactionTestHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::CompactionBefore,
-            hya_backend::tool::host_runtime::HookPoint::CompactionAfter,
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
-        ]
-    }
+    crate::doubles::hook!(
+        "CompactionTestHook",
+        CompactionBefore,
+        CompactionAfter,
+        SessionStart,
+        SessionEnd
+    );
 
     fn compaction_before<'a>(
         &'a self,
@@ -2060,16 +2019,10 @@ struct HoldBarrier {
 }
 
 impl Tool for HoldBarrier {
-    fn name(&self) -> &str {
-        "hold_barrier"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool(
-            self.name(),
-            "Wait for the test to release the session barrier",
-        )
-    }
+    crate::doubles::object_tool!(
+        "hold_barrier",
+        "Wait for the test to release the session barrier"
+    );
 
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async {
@@ -2165,13 +2118,7 @@ async fn session_control_barrier_does_not_block_other_sessions() {
 struct RetargetAlias;
 
 impl Tool for RetargetAlias {
-    fn name(&self) -> &str {
-        "retarget_alias"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool(self.name(), "Retarget the workspace fixture alias")
-    }
+    crate::doubles::object_tool!("retarget_alias", "Retarget the workspace fixture alias");
 
     fn execute<'a>(
         &'a self,
@@ -2193,16 +2140,7 @@ struct YieldingEdit {
 }
 
 impl Tool for YieldingEdit {
-    fn name(&self) -> &str {
-        "edit"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool(
-            self.name(),
-            "Replace the requested text in the fixture file",
-        )
-    }
+    crate::doubles::object_tool!("edit", "Replace the requested text in the fixture file");
 
     fn execute<'a>(
         &'a self,

@@ -5471,13 +5471,7 @@ async fn reasoning_drop_check_uses_the_serving_route() {
 struct Submit;
 
 impl Tool for Submit {
-    fn name(&self) -> &str {
-        "submit"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        crate::fixtures::object_tool(self.name(), "Deliver the result")
-    }
+    crate::doubles::object_tool!("submit", "Deliver the result");
 
     fn ends_turn(&self) -> bool {
         true

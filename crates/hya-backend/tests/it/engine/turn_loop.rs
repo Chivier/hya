@@ -579,15 +579,7 @@ struct GatedDeltaProvider {
 
 #[async_trait]
 impl Provider for GatedDeltaProvider {
-    fn id(&self) -> &str {
-        "gated-delta"
-    }
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("gated-delta", streaming_tool_calls: true);
     async fn stream(
         &self,
         req: CompletionRequest,
@@ -624,15 +616,7 @@ struct PartialFailureProvider;
 
 #[async_trait]
 impl Provider for PartialFailureProvider {
-    fn id(&self) -> &str {
-        "partial-failure"
-    }
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("partial-failure", streaming_tool_calls: true);
     async fn stream(
         &self,
         _req: CompletionRequest,
@@ -1305,12 +1289,7 @@ async fn slow_event_observer_does_not_block_append_events() {
     }
 
     impl hya_backend::engine::NativeHook for BlockingObserver {
-        fn id(&self) -> &str {
-            "blocking-observer"
-        }
-        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-            &[hya_backend::tool::host_runtime::HookPoint::EventObserve]
-        }
+        crate::doubles::hook!("blocking-observer", EventObserve);
         fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
             if matches!(envelope.event, Event::Extension { .. })
                 && let Some(tx) = self.entered_tx.lock().unwrap().take()

@@ -21,6 +21,7 @@ mod core;
 mod db_ownership;
 mod db_writers;
 mod deadline_stream;
+mod doubles;
 mod engine;
 #[path = "../../../../tests/fixtures/events.rs"]
 mod events;

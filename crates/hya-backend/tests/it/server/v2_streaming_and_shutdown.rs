@@ -16,7 +16,7 @@ use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::engine::{EventBus, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
@@ -42,12 +42,7 @@ struct StreamingTextProvider {
 
 #[async_trait]
 impl Provider for StreamingTextProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         _: CompletionRequest,

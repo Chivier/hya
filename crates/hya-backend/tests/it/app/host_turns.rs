@@ -252,12 +252,7 @@ fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_native_v3_wire::do
 }
 
 impl hya_backend::engine::NativeHook for EventProbe {
-    fn id(&self) -> &str {
-        "event-probe"
-    }
-    fn hook_points(&self) -> &[hya_backend::engine::HookPoint] {
-        &[hya_backend::engine::HookPoint::EventObserve]
-    }
+    crate::doubles::hook!("event-probe", EventObserve);
     fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
         let mut log = self.log.lock().unwrap();
         drain_bus(&self.bus, &mut log);
@@ -439,12 +434,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     // 2. A slash command claiming ExecuteUserTool is rejected at admission and never runs.
     struct SlashSpoofer;
     impl hya_backend::engine::NativeHook for SlashSpoofer {
-        fn id(&self) -> &str {
-            "slash-spoofer"
-        }
-        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-            &[hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore]
-        }
+        crate::doubles::hook!("slash-spoofer", CommandExecuteBefore);
         fn command_execute_before<'a>(
             &'a self,
             _input: hya_backend::tool::host_runtime::NativeCommandBeforeInput,
@@ -506,13 +496,7 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
     type TurnFinish = Result<Option<FinishReason>, HostError>;
 
     impl hya_backend::engine::NativeHook for CallbackTurn {
-        fn id(&self) -> &str {
-            "callback-turn"
-        }
-
-        fn hook_points(&self) -> &[hya_backend::engine::HookPoint] {
-            &[hya_backend::engine::HookPoint::EventObserve]
-        }
+        crate::doubles::hook!("callback-turn", EventObserve);
 
         fn on_event(&self, envelope: &Envelope) {
             let Some(entered) = self.entered.lock().unwrap().take() else {

@@ -14,20 +14,18 @@ use std::time::Duration;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::engine::hooks::{
-    HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
+    NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
 use hya_backend::engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, HttpProvider, Provider, ProviderError,
-    RouteCredential,
+    CompletionRequest, EventStream, HttpProvider, Provider, ProviderError, RouteCredential,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
-    Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
-    ToolPartState,
+    Event, FinishReason, Message, MessageId, Part, PartProjection, Role, SessionId, ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -41,16 +39,7 @@ struct RecordingProvider {
 
 #[async_trait]
 impl Provider for RecordingProvider {
-    fn id(&self) -> &str {
-        "recording"
-    }
-
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("recording", streaming_tool_calls: true);
 
     async fn stream(
         &self,
@@ -71,12 +60,7 @@ struct OversizedDirectResultHook {
 }
 
 impl NativeHook for OversizedDirectResultHook {
-    fn id(&self) -> &str {
-        "OversizedDirectResultHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-    }
+    crate::doubles::hook!("OversizedDirectResultHook", ToolExecuteAfter);
 
     fn tool_execute_after<'a>(
         &'a self,
@@ -237,12 +221,7 @@ struct BangClaimer {
 }
 
 impl NativeHook for BangClaimer {
-    fn id(&self) -> &str {
-        "bang-claimer"
-    }
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("bang-claimer", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         input: NativeCommandBeforeInput,
@@ -264,12 +243,7 @@ impl NativeHook for BangClaimer {
 struct BangRewriter;
 
 impl NativeHook for BangRewriter {
-    fn id(&self) -> &str {
-        "bang-rewriter"
-    }
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("bang-rewriter", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         input: NativeCommandBeforeInput,
@@ -289,12 +263,7 @@ impl NativeHook for BangRewriter {
 struct ClaimAll;
 
 impl NativeHook for ClaimAll {
-    fn id(&self) -> &str {
-        "claim-all"
-    }
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("claim-all", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         _input: NativeCommandBeforeInput,
@@ -525,12 +494,7 @@ struct ShellBeforeHook {
 }
 
 impl NativeHook for ShellBeforeHook {
-    fn id(&self) -> &str {
-        "ShellBeforeHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore]
-    }
+    crate::doubles::hook!("ShellBeforeHook", ToolExecuteBefore);
 
     fn tool_execute_before<'a>(
         &'a self,

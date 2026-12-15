@@ -184,13 +184,7 @@ struct FailingProvider {
 
 #[async_trait]
 impl Provider for FailingProvider {
-    fn id(&self) -> &str {
-        "failing"
-    }
-
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities::default())
-    }
+    crate::doubles::provider!("failing", Capabilities::default());
 
     async fn stream(
         &self,

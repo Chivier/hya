@@ -58,12 +58,7 @@ pub struct TextProvider;
 
 #[async_trait]
 impl Provider for TextProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         _: CompletionRequest,
@@ -109,12 +104,7 @@ impl GatedProvider {
 
 #[async_trait]
 impl Provider for GatedProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         _: CompletionRequest,
@@ -153,12 +143,7 @@ pub fn default_agent(workdir: PathBuf) -> Arc<AgentSpec> {
 pub struct DirectShellStandIn;
 
 impl hya_backend::engine::NativeHook for DirectShellStandIn {
-    fn id(&self) -> &str {
-        "direct-shell-stand-in"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("direct-shell-stand-in", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         input: hya_backend::tool::host_runtime::NativeCommandBeforeInput,
