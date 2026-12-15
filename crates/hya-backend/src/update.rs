@@ -3448,11 +3448,6 @@ async fn finish_with_legacy_preflight(
 }
 
 #[cfg(test)]
-#[path = "../tests/fixtures/sigstore.rs"]
-#[allow(clippy::unwrap_used)]
-mod sigstore_fixture;
-
-#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -3602,7 +3597,8 @@ mod tests {
             (14, tag.as_str()),
             (11, "github-hosted"),
         ];
-        let (root, bundle) = sigstore_fixture::signed_fixture(sums, claims, dsse);
+        let (root, bundle) = crate::sigstore_fixture::signed_fixture(sums, claims, dsse);
+        let root = serde_json::from_str(&root).unwrap();
         (BundleVerifier::new(&root).unwrap(), bundle)
     }
 

@@ -12,19 +12,7 @@ use rcgen::{CertificateParams, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use sigstore::{extension, leaf_params, signed_fixture};
-
-const BUNDLE_CLAIMS: [(u64, &str); 6] = [
-    (8, "https://token.actions.githubusercontent.com"),
-    (17, "338064108"),
-    (12, "https://github.com/chrono-foundry/hya-bundles"),
-    (
-        9,
-        "https://github.com/chrono-foundry/hya-bundles/.github/workflows/release-official-bundle.yml@refs/tags/v1",
-    ),
-    (14, "refs/tags/v1"),
-    (11, "github-hosted"),
-];
+use sigstore::{ADVISORY_CLAIMS, BUNDLE_CLAIMS, extension, leaf_params, signed_fixture};
 
 fn parse_leaf(params: CertificateParams) -> Result<FulcioExtensions, TrustError> {
     let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
@@ -101,6 +89,7 @@ fn verifies_dsse_and_message_signatures_against_artifact_bytes() {
     let policy = OfficialPolicy::hya_official_bundles();
     for dsse in [false, true] {
         let (root, bundle) = signed_fixture(artifact, BUNDLE_CLAIMS, dsse);
+        let root = serde_json::from_str(&root).unwrap();
         let provenance =
             verify_artifact_bundle(Sha256::digest(artifact).into(), &bundle, &root, &policy)
                 .unwrap();
@@ -123,10 +112,8 @@ fn verifies_signed_advisories_and_rejects_yanked_digest() {
         }]
     })
     .to_string();
-    let mut claims = BUNDLE_CLAIMS;
-    claims[2].1 = "https://github.com/chrono-foundry/hya-registry";
-    claims[3].1 = "https://github.com/chrono-foundry/hya-registry/.github/workflows/release-advisories.yml@refs/tags/v1";
-    let (root, bundle) = signed_fixture(bytes.as_bytes(), claims, true);
+    let (root, bundle) = signed_fixture(bytes.as_bytes(), ADVISORY_CLAIMS, true);
+    let root = serde_json::from_str(&root).unwrap();
     let policy = OfficialPolicy::hya_official_advisories();
     let advisories = verify_advisories(bytes.as_bytes(), &bundle, &root, &policy).unwrap();
     assert!(

@@ -11,6 +11,10 @@ pub mod migrate;
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
 pub mod server;
+#[cfg(test)]
+#[path = "../tests/fixtures/sigstore.rs"]
+#[allow(clippy::unwrap_used)]
+mod sigstore_fixture;
 
 pub use hya_engine::{core_kernel, engine, tool_loader};
 pub use hya_relay_net::relay_net;

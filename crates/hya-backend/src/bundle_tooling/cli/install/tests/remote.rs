@@ -25,7 +25,7 @@ use crate::bundle_tooling::{
     registry::ArtifactTarget,
 };
 
-use super::sigstore_fixture::{signed_advisories, signed_fixture};
+use crate::sigstore_fixture::{ADVISORY_CLAIMS, BUNDLE_CLAIMS, signed_fixture};
 
 #[derive(Parser)]
 struct Cli {
@@ -743,7 +743,7 @@ async fn remote_registry_cli_lifecycle() {
     let mut signed = release(&root, "signed", "1.0.0", &["acme/leaf"], false);
     let artifact = &mut signed["artifacts"][0];
     let archive = fs::read(root.join(artifact["download_url"].as_str().unwrap())).unwrap();
-    let (artifact_root, artifact_proof) = signed_fixture(&archive);
+    let (artifact_root, artifact_proof) = signed_fixture(&archive, BUNDLE_CLAIMS, false);
     artifact["sigstore_bundle_url"] = json!("v2/artifacts/signed.sigstore.json");
     let signature = root.join("v2/artifacts/signed.sigstore.json");
     write(&signature, "{}");
@@ -757,7 +757,7 @@ async fn remote_registry_cli_lifecycle() {
         }]
     }))
     .unwrap();
-    let (trust_root, proof) = signed_advisories(&advisories);
+    let (trust_root, proof) = signed_fixture(&advisories, ADVISORY_CLAIMS, false);
     let mut roots: Value = serde_json::from_str(&artifact_root).unwrap();
     let advisory_root: Value = serde_json::from_str(&trust_root).unwrap();
     for key in ["tlogs", "ctlogs", "certificateAuthorities"] {
@@ -998,7 +998,7 @@ async fn remote_registry_cli_lifecycle() {
     let mut older: Value = serde_json::from_slice(&fs::read(&mirror_feed).unwrap()).unwrap();
     older["generated_at"] = json!("2025-01-01T00:00:01Z");
     let older = serde_json::to_vec(&older).unwrap();
-    let (trust_root, proof) = signed_advisories(&older);
+    let (trust_root, proof) = signed_fixture(&older, ADVISORY_CLAIMS, false);
     write(&cwd.join("root.json"), trust_root);
     write(&mirror_feed, older);
     write(&cwd.join("mirror/v2/advisories.json.sigstore.json"), proof);
