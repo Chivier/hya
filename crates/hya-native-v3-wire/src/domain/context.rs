@@ -128,14 +128,21 @@ pub fn current_turn_start(messages: &[Message]) -> Option<usize> {
         let Message::User { parts, .. } = m else {
             return false;
         };
-        let s: String = parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        !s.is_empty() && !is_harness_transient_notice_text(&s)
+        let mut texts = parts.iter().filter_map(|p| match p {
+            Part::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(first) = texts.next() else {
+            return false;
+        };
+        // A prefix may straddle text parts. Only join them in that case.
+        let Some(second) = texts.next() else {
+            return !is_harness_transient_notice_text(first);
+        };
+        let mut joined = String::from(first);
+        joined.push_str(second);
+        joined.extend(texts);
+        !is_harness_transient_notice_text(&joined)
     })
 }
 
@@ -195,7 +202,7 @@ pub fn tool_result_text(v: &Value) -> Cow<'_, str> {
 /// Notice appended when the tool-result size cap dropped an attachment.
 #[must_use]
 pub fn tool_attachment_limit_notice(output: &Value) -> Option<&'static str> {
-    (output.pointer("/metadata/attachmentsTruncated") == Some(&Value::Bool(true))).then_some(
+    (output.get("metadata").and_then(|m| m.get("attachmentsTruncated")) == Some(&Value::Bool(true))).then_some(
         "\n\n[An attachment of this result was dropped by the size limit and is not shown to you. Inspect the file with a program instead.]",
     )
 }

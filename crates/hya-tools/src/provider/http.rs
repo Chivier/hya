@@ -79,6 +79,7 @@ pub struct ModelLimitOverride {
     pub output: u32,
 }
 struct ClientShard {
+    plain: OnceLock<Result<reqwest::Client, String>>,
     client: OnceLock<Result<reqwest::Client, String>>,
     slots: Arc<Semaphore>,
 }
@@ -145,6 +146,7 @@ impl RetryConfig {
 impl Default for ClientShard {
     fn default() -> Self {
         Self {
+            plain: OnceLock::new(),
             client: OnceLock::new(),
             slots: Arc::new(Semaphore::new(STREAMS_PER_SHARD)),
         }
@@ -157,11 +159,48 @@ impl ClientShard {
         Self::builder_with_connect_limit(1)
     }
 
-    fn builder_for_url(url: &str) -> reqwest::ClientBuilder {
-        let is_plain_http = url
+    fn direct_http(http: bool, proxy: Option<&str>, is_set: impl Fn(&str) -> bool) -> bool {
+        // Redirects are off. A direct HTTP request has no TLS peer, but an
+        // explicit or environment proxy may itself use HTTPS. Keep the normal
+        // client for those routes and for any custom certificate store.
+        http && proxy.is_none()
+            && [
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+            ]
+            .iter()
+            .all(|key| !is_set(key))
+    }
+
+    fn for_endpoint(
+        &self,
+        url: &str,
+        proxy: Option<&str>,
+    ) -> Result<&reqwest::Client, ProviderError> {
+        let http = url
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
-        Self::builder_with_connect_limit(if is_plain_http { 4 } else { 1 })
+        let direct = Self::direct_http(http, proxy, |key| std::env::var_os(key).is_some());
+        // Account overrides can change the scheme on the same shard.
+        let slot = if direct { &self.plain } else { &self.client };
+        slot.get_or_init(|| {
+            let builder = Self::builder_with_connect_limit(if http { 4 } else { 1 });
+            let builder = if direct {
+                builder.tls_built_in_root_certs(false)
+            } else {
+                crate::provider::apply_proxy(builder, proxy)?
+                    .use_preconfigured_tls(shared_tls()?.clone())
+            };
+            builder.build().map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| ProviderError::Http(e.clone()))
     }
 
     fn builder_with_connect_limit(connect_limit: usize) -> reqwest::ClientBuilder {
@@ -215,6 +254,7 @@ pub struct HttpProvider {
     prompt_caching: bool,
     id: String,
     protocol: Arc<dyn Protocol>,
+    builtin_chat: bool,
     credential: Option<RouteCredential>,
     session_headers: bool,
     bearer_resolver: Option<BearerResolver>,
@@ -252,7 +292,9 @@ impl HttpProvider {
         cred: Option<RouteCredential>,
         models: impl IntoIterator<Item = String>,
     ) -> Result<Self, ProviderError> {
-        Self::new(id, Arc::new(OpenAiChatProtocol), base_url, cred, models)
+        let mut provider = Self::new(id, Arc::new(OpenAiChatProtocol), base_url, cred, models)?;
+        provider.builtin_chat = true;
+        Ok(provider)
     }
 
     pub fn new(
@@ -268,6 +310,7 @@ impl HttpProvider {
             identity: Arc::new(()),
             id: id.into(),
             protocol,
+            builtin_chat: false,
             credential: credential.filter(|c| !c.token().is_empty()),
             session_headers: true,
             bearer_resolver: None,
@@ -431,23 +474,28 @@ impl HttpProvider {
         self.encode_req(&mut req)
     }
 
-    fn encode_req(&self, req: &mut CompletionRequest) -> Result<Value, ProviderError> {
+    fn request_options(
+        &self,
+        req: &mut CompletionRequest,
+    ) -> (Option<u32>, bool, Option<ModelCompat>, bool) {
         let (row, model, limit, max_out, images) =
             self.resolve_model(&req.model, req.max_output_tokens);
         (req.model, req.max_output_tokens) = (model, max_out);
-        let mut body = match self
-            .apply_compat(&req.model, &mut req.headers, row)
-            .as_ref()
-        {
+        let compat = self.apply_compat(&req.model, &mut req.headers, row);
+        let cache = row
+            .and_then(|r| r.metadata.prompt_cache)
+            .unwrap_or(self.prompt_caching);
+        (limit, images, compat, cache)
+    }
+
+    fn encode_req(&self, req: &mut CompletionRequest) -> Result<Value, ProviderError> {
+        let (limit, images, compat, cache) = self.request_options(req);
+        let mut body = match &compat {
             Some(c) => self.protocol.encode_with_compat(req, limit, images, c)?,
             None => self.protocol.encode_for_model(req, limit, images)?,
         };
-        self.protocol.post_encode(
-            &mut body,
-            &mut req.headers,
-            row.and_then(|r| r.metadata.prompt_cache)
-                .unwrap_or(self.prompt_caching),
-        );
+        self.protocol
+            .post_encode(&mut body, &mut req.headers, cache);
         Ok(body)
     }
 
@@ -470,10 +518,15 @@ impl HttpProvider {
             return Ok(hit.clone());
         }
         let extra = cache.as_ref().map(|_| req.headers.clone());
-        let body = Bytes::from(
+        // Only the built-in protocol has no post-encoding hook. A custom
+        // protocol with the same kind still takes the full Value route.
+        let body = Bytes::from(if self.builtin_chat {
+            let (_, images, compat, _) = self.request_options(req);
+            super::openai::chat_bytes(req, images, compat.as_ref())?
+        } else {
             serde_json::to_vec(&self.encode_req(req)?)
-                .map_err(|e| ProviderError::Http(e.to_string()))?,
-        );
+                .map_err(|e| ProviderError::Http(e.to_string()))?
+        });
         let prepared = PreparedRequest {
             model: req.model.clone(),
             reasoning: req.reasoning,
@@ -911,19 +964,7 @@ impl HttpProvider {
         pinned: &ResolvedAccount,
     ) -> Result<(reqwest::Response, RequestSlot), ProviderError> {
         let (shard, slot) = self.request_slot().await?;
-        let client = shard
-            .client
-            .get_or_init(|| {
-                crate::provider::apply_proxy(
-                    ClientShard::builder_for_url(url),
-                    self.proxy.as_deref(),
-                )?
-                .use_preconfigured_tls(shared_tls()?.clone())
-                .build()
-                .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| ProviderError::Http(e.clone()))?;
+        let client = shard.for_endpoint(url, self.proxy.as_deref())?;
         let max_attempts = max_attempts.max(1);
         let max_transient = if skip_transient_retry {
             1
@@ -1767,7 +1808,15 @@ fn decode_frame(
     } else {
         first
     };
+    // A text delta may itself be the string "error". Only a key can
+    // identify an error frame. Keep the original JSON check if an escaped
+    // key could be present, or a candidate is followed by a colon.
     if data.contains("\"error\"")
+        && (data.contains('\\')
+            || data.split("\"error\"").skip(1).any(|s| {
+                s.trim_start_matches([' ', '\n', '\r', '\t'])
+                    .starts_with(':')
+            }))
         && let Some(err) = error_frame(data.as_bytes())
     {
         return Err(err);
@@ -2008,7 +2057,7 @@ async fn pump_decoder(
                     const MAX_LEGACY_COALESCE_BYTES: usize = 16 * 1024;
                     let mut drained = read.as_ref().len();
                     let mut parsed = framing.frames(read.as_ref(), |data| {
-                        for ev in dec.push(data)? {
+                        for ev in dec.push_with_tail(data, batch.last_mut())? {
                             push_coalesced(&mut batch, ev);
                         }
                         Ok(())
@@ -2019,7 +2068,7 @@ async fn pump_decoder(
                                 Some(Some(Ok(more))) => {
                                     drained += more.as_ref().len();
                                     parsed = framing.frames(more.as_ref(), |data| {
-                                        for ev in dec.push(data)? {
+                                        for ev in dec.push_with_tail(data, batch.last_mut())? {
                                             push_coalesced(&mut batch, ev);
                                         }
                                         Ok(())
@@ -2129,6 +2178,192 @@ async fn pump_decoder(
 mod stream_tests {
     use super::*;
     use hya_native_v3_wire::domain::{MessageId, PartId, SessionId};
+
+    #[test]
+    fn error_text_and_error_keys_remain_distinct() {
+        for (data, error) in [
+            (r#"{"content":"error"}"#, false),
+            (r#"{"nested":{"error":"text"}}"#, false),
+            (r#"{"content":"error","error"  : "bad"}"#, true),
+            (
+                r#"{"content":"error","err\u006fr":{"message":"bad"}}"#,
+                true,
+            ),
+            (r#"{"error":null}"#, false),
+            (r#"{"error":"first","error":null}"#, false),
+        ] {
+            let input = format!("data: {data}");
+            let mut forwarded = false;
+            let result = decode_frame(input.as_bytes(), &mut |s| {
+                assert_eq!(s, data);
+                forwarded = true;
+                Ok(())
+            });
+            assert_eq!(result.is_err(), error);
+            assert_eq!(forwarded, !error);
+        }
+    }
+
+    #[test]
+    fn chat_http_bytes_preserve_wire_order_media_headers_and_custom_hooks() {
+        use hya_native_v3_wire::domain::{AgentName, Part, ToolCallId, ToolPartState};
+        use serde_json::json;
+
+        let endpoint = "https://example.test";
+        let model = "model";
+        let url = "data:image/png;base64,aGVsbG8=";
+        let mut req = CompletionRequest {
+            model: ModelRef::new(model),
+            system: Some("instructions".into()),
+            messages: vec![
+                Message::User {
+                    id: MessageId::new(),
+                    parts: vec![
+                        Part::Text {
+                            id: PartId::new(),
+                            text: "测试\n".into(),
+                        },
+                        Part::Media {
+                            id: PartId::new(),
+                            media_type: "image/png".into(),
+                            data: url.into(),
+                            filename: None,
+                        },
+                    ],
+                },
+                Message::Assistant {
+                    id: MessageId::new(),
+                    agent: AgentName::new("a"),
+                    model: ModelRef::new(model),
+                    parts: vec![Part::Tool {
+                        id: PartId::new(),
+                        call_id: ToolCallId::new(),
+                        name: "read".into(),
+                        state: ToolPartState::Completed {
+                            input: json!({"q":"\"\n","x":-0.0}),
+                            output: json!({"output":"result","attachments":[{"url":url,"mime":"image/png"}]}),
+                            time_ms: 12,
+                        },
+                        provider_data: Some(
+                            json!({"call_id":"call_1","google_thought_signature":"sig"}),
+                        ),
+                    }],
+                    last_round: None,
+                    last_step_start: Some(0),
+                    finish: None,
+                    tokens: None,
+                },
+            ],
+            tools: vec![],
+            max_output_tokens: Some(32),
+            temperature: Some(0.25),
+            reasoning: None,
+            headers: BTreeMap::from([("x-user".into(), "kept".into())]),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let metadata = ModelMetadata {
+            modalities_input: Some(vec!["text".into(), "image".into()]),
+            compat: ModelCompat {
+                supports_developer_role: Some(true),
+                max_tokens_field: Some(MaxTokensField::MaxCompletionTokens),
+                headers: BTreeMap::from([
+                    ("x-user".into(), "default".into()),
+                    ("x-route".into(), "added".into()),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let route = HttpProvider::new_openai_chat("chat", endpoint, None, [model.into()])
+            .unwrap()
+            .with_model_metadata([(model.into(), metadata)]);
+        let value = route.encoded_body(req.clone()).unwrap();
+        let prepared = route.prepare_bytes(&mut req.clone(), None).unwrap();
+        assert_eq!(prepared.body.as_ref(), serde_json::to_vec(&value).unwrap());
+        assert_eq!(value["messages"][0]["role"], "developer");
+        assert_eq!(value["messages"][1]["content"][1]["image_url"]["url"], url);
+        assert_eq!(
+            value["messages"][2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig"
+        );
+        assert_eq!(
+            value["messages"][3],
+            json!({"role":"tool","tool_call_id":"call_1","content":"result"})
+        );
+        assert_eq!(value["messages"][4]["content"][1]["image_url"]["url"], url);
+        assert_eq!(value["max_completion_tokens"], 32);
+        assert_eq!(prepared.headers["x-route"], "added");
+        assert_eq!(prepared.headers["x-user"], "kept");
+
+        struct Custom;
+        impl Protocol for Custom {
+            fn kind(&self) -> &str {
+                "openai"
+            }
+            fn description(&self) -> &str {
+                "custom"
+            }
+            fn encode(&self, _: &CompletionRequest) -> Result<Value, ProviderError> {
+                Ok(json!({"a":1}))
+            }
+            fn decoder(
+                &self,
+                s: SessionId,
+                m: MessageId,
+                r: Option<ReasoningEffort>,
+            ) -> Box<dyn Decoder> {
+                OpenAiChatProtocol.decoder(s, m, r)
+            }
+            fn post_encode(
+                &self,
+                body: &mut Value,
+                headers: &mut BTreeMap<String, String>,
+                _: bool,
+            ) {
+                body["b"] = json!(2);
+                headers.insert("x-codec".into(), "custom".into());
+            }
+        }
+        let custom =
+            HttpProvider::new("custom", Arc::new(Custom), endpoint, None, [model.into()]).unwrap();
+        let prepared = custom.prepare_bytes(&mut req, None).unwrap();
+        assert_eq!(prepared.body.as_ref(), br#"{"a":1,"b":2}"#);
+        assert_eq!(prepared.headers["x-codec"], "custom");
+    }
+
+    #[test]
+    fn direct_http_never_supplies_the_tls_or_proxy_client() {
+        assert!(ClientShard::direct_http(true, None, |_| false));
+        assert!(!ClientShard::direct_http(false, None, |_| false));
+        assert!(!ClientShard::direct_http(
+            true,
+            Some("https://proxy"),
+            |_| false
+        ));
+        for name in [
+            "HTTP_PROXY",
+            "all_proxy",
+            "https_proxy",
+            "SSL_CERT_DIR",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(!ClientShard::direct_http(true, None, |k| k == name));
+        }
+        // A single shard can serve account overrides with different schemes.
+        let shard = ClientShard::default();
+        shard.plain.set(Err("plain".into())).unwrap();
+        shard.client.set(Err("tls".into())).unwrap();
+        for (url, proxy) in [
+            ("HTTPS://example.org", None),
+            ("http://example.org", Some("https://proxy")),
+        ] {
+            assert!(matches!(
+                shard.for_endpoint(url, proxy),
+                Err(ProviderError::Http(e)) if e == "tls"
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn json_content_type_sniffs_across_reads() {

@@ -1,7 +1,5 @@
 //! Token accounting: local token estimation and reported-usage reconciliation.
 
-use std::sync::Arc;
-
 use serde_json::Value;
 
 use crate::domain::context::{
@@ -104,7 +102,7 @@ pub_struct! {
 #[derive(Clone)]
 pub struct TokenAccounting {
     mode: TokenAccountingMode,
-    tokenizer: Arc<dyn Tokenizer>,
+    tokenizer: CalibratedTokenizer,
     sends_tool_images: bool,
 }
 impl Default for TokenAccounting {
@@ -127,7 +125,7 @@ impl TokenAccounting {
     pub fn new(mode: TokenAccountingMode) -> Self {
         Self {
             mode,
-            tokenizer: Arc::new(CalibratedTokenizer),
+            tokenizer: CalibratedTokenizer,
             sends_tool_images: true,
         }
     }
@@ -147,7 +145,7 @@ impl TokenAccounting {
     /// Backing tokenizer.
     #[must_use]
     pub fn tokenizer(&self) -> &dyn Tokenizer {
-        self.tokenizer.as_ref()
+        &self.tokenizer
     }
     /// Estimated tokens for `msgs` with route reasoning replay `pol`.
     #[must_use]
@@ -180,7 +178,7 @@ impl TokenAccounting {
     /// Best available window occupancy for `msgs`.
     #[must_use]
     pub fn tokens_in_use(&self, msgs: &[Message], rep: bool) -> TokenCount {
-        self.in_use(msgs, rep, None)
+        self.in_use(msgs, rep, None, false)
     }
     /// [`Self::tokens_in_use`] for a known route reasoning replay policy.
     #[must_use]
@@ -190,7 +188,14 @@ impl TokenAccounting {
         rep: bool,
         pol: Policy,
     ) -> TokenCount {
-        self.in_use(msgs, rep, Some(pol))
+        self.in_use(msgs, rep, Some(pol), false)
+    }
+
+    /// Message tokens used for context pressure. In automatic mode a
+    /// plausible provider count may raise, but never lower, the estimate.
+    #[must_use]
+    pub fn pressure_tokens(&self, msgs: &[Message], rep: bool, pol: Policy) -> usize {
+        self.in_use(msgs, rep, Some(pol), true).tokens
     }
 
     fn ct(&self, s: &str) -> usize {
@@ -205,10 +210,15 @@ impl TokenAccounting {
     }
 
     fn est_range(&self, msgs: &[Message], r: std::ops::Range<usize>, pol: Option<Policy>) -> usize {
-        let (turn, img) = (
-            current_turn_start(msgs),
-            ToolImageReplay::new(msgs, self.sends_tool_images),
-        );
+        if r.is_empty() {
+            return 0;
+        }
+        let turn = if pol == Some(Policy::SignedCurrentTurn) {
+            current_turn_start(msgs)
+        } else {
+            None
+        };
+        let img = ToolImageReplay::new(msgs, self.sends_tool_images);
         let slice = msgs.get(r.clone()).unwrap_or_default();
         // Tool batches of a single assistant message share one measured
         // reasoning total, stored on the tail. Visit it first and consume
@@ -284,13 +294,21 @@ impl TokenAccounting {
         self.json(data)
     }
 
-    fn in_use(&self, msgs: &[Message], rep: bool, pol: Option<Policy>) -> TokenCount {
-        let est = TokenCount {
+    fn in_use(
+        &self,
+        msgs: &[Message],
+        rep: bool,
+        pol: Option<Policy>,
+        floor_at_estimate: bool,
+    ) -> TokenCount {
+        let estimate = || TokenCount {
             tokens: self.est_range(msgs, 0..msgs.len(), pol),
             source: TokenSource::Estimate,
         };
-        if self.mode == TokenAccountingMode::Estimate {
-            return est;
+        if self.mode == TokenAccountingMode::Estimate
+            || (self.mode == TokenAccountingMode::Auto && !rep)
+        {
+            return estimate();
         }
         let marker = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
             Message::System { id, content } if content.starts_with(COMPACT_CONTEXT_MARKER) => {
@@ -324,7 +342,7 @@ impl TokenAccounting {
             })
         });
         let Some((idx, reported)) = anchor else {
-            return est;
+            return estimate();
         };
         let tail = self.est_range(msgs, idx + 1..msgs.len(), pol);
         let prov = TokenCount {
@@ -335,10 +353,28 @@ impl TokenAccounting {
             return prov;
         }
         let prefix = self.est_range(msgs, 0..idx + 1, pol);
-        if rep && (prefix == 0 || (0.5..=2.0).contains(&(reported as f64 / prefix as f64))) {
+        let plausible = prefix == 0 || (0.5..=2.0).contains(&(reported as f64 / prefix as f64));
+        if plausible && !floor_at_estimate {
+            return prov;
+        }
+        // Prefix and tail were measured against the same transcript (image
+        // cursor and turn start included). Encrypted reasoning shared by two
+        // batches of the same assistant is the one non-additive boundary.
+        let local = if pol == Some(Policy::ProviderData)
+            && matches!((&msgs[idx], msgs.get(idx + 1)),
+                (Message::Assistant { id: a, .. }, Some(Message::Assistant { id: b, .. })) if a == b)
+        {
+            estimate()
+        } else {
+            TokenCount {
+                tokens: prefix.saturating_add(tail),
+                source: TokenSource::Estimate,
+            }
+        };
+        if plausible && prov.tokens >= local.tokens {
             prov
         } else {
-            est
+            local
         }
     }
 

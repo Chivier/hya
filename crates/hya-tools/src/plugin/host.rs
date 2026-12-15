@@ -325,7 +325,15 @@ impl PluginConn {
         params: ProviderStreamStartParams,
         timeout: Duration,
     ) -> Result<ProviderStreamHandle, PluginError> {
-        self.with_client(|c| async move { c.start_provider_stream(params, timeout).await })
+        self.start_provider_stream_ref(&params, timeout).await
+    }
+
+    pub(crate) async fn start_provider_stream_ref(
+        &self,
+        params: &ProviderStreamStartParams,
+        timeout: Duration,
+    ) -> Result<ProviderStreamHandle, PluginError> {
+        self.with_client(|c| async move { c.start_provider_stream_ref(params, timeout).await })
             .await
     }
 

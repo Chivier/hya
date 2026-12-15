@@ -191,16 +191,10 @@ async fn measure(
         }
     };
     let acct = TokenAccounting::new(cx.token_accounting).with_tool_images(w.sends_tool_images);
-    let est = acct.estimate_with_reasoning_policy(msgs, w.reasoning_replay);
-    let (usage, replay) = (w.usage_reporting, w.reasoning_replay);
-    let in_use = || {
-        acct.tokens_in_use_with_reasoning_policy(msgs, usage, replay)
-            .tokens
-    };
-    let count = match (stale, acct.mode()) {
-        (true, _) => est,
-        (false, TokenAccountingMode::Auto) => in_use().max(est),
-        _ => in_use(),
+    let count = if stale {
+        acct.estimate_with_reasoning_policy(msgs, w.reasoning_replay)
+    } else {
+        acct.pressure_tokens(msgs, w.usage_reporting, w.reasoning_replay)
     };
     let mut used = count.saturating_add(cx.overhead_tokens) as u64;
     if !stale
