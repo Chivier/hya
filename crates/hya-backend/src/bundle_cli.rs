@@ -315,7 +315,7 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, Pending>> {
     let command = if matches!(argv, [_, flag] if flag == "--version" || flag == "-V") {
         ClapCommand::new("hya").version(env!("CARGO_PKG_VERSION"))
     } else {
-        Cli::command()
+        crate::cli_args::core_command(argv)
     };
     let scan = scan_global_flags(argv, &command, &MountedMap::new());
     match command

@@ -59,10 +59,10 @@ fn parse_fwd(t: &str) -> Result<ForwardedHeader, String> {
 }
 
 macro_rules! cli_structs {
-    ($($(#[$sm:meta])* $n:ident [$($d:tt)*] { $($(#[$fm:meta])* $f:ident : $ty:ty),* $(,)? })*) => {$(
+    ($($(#[$sm:meta])* $n:ident $(<$param:ident>)? [$($d:tt)*] { $($(#[$fm:meta])* $f:ident : $ty:ty),* $(,)? })*) => {$(
         #[derive($($d)*)]
         $(#[$sm])*
-        pub(crate) struct $n { $($(#[$fm])* pub(crate) $f: $ty,)* }
+        pub(crate) struct $n $(<$param: Subcommand>)? { $($(#[$fm])* pub(crate) $f: $ty,)* }
     )*};
 }
 
@@ -86,7 +86,8 @@ macro_rules! caps_table {
 cli_structs! {
     #[command(name = "hya", version, about = "hya — a multi-agent coding agent",
         long_about = "hya — a multi-agent coding agent.\n\nRun bare `hya` in a terminal to open the TUI and WebUI (http://127.0.0.1:3250) against the local database's backend daemon. Use `hya attach`, `hya exec` (`-p`), `hya server`, `hya relay`, and `hya auth`/`provider`/`model`/`session`/`bundle`.")]
-    Cli [Parser] {
+    #[group(id = "Cli")]
+    Root<C> [Parser] {
         #[arg(long, global = true, value_name = "PATH")] config: Option<PathBuf>,
         #[arg(long, global = true, env = "HYA_PROFILE", value_name = "NAME")] profile: Option<String>,
         #[arg(long, global = true, value_parser = ["all", "limited"])] trust: Option<String>,
@@ -102,7 +103,7 @@ cli_structs! {
         #[arg(long, global = true, conflicts_with = "bare", value_name = "SPEC")] bundles: Option<String>,
         #[arg(long, global = true)] pure: bool,
         #[arg(long, global = true, value_name = "PATH")] db: Option<String>,
-        #[command(subcommand)] command: Option<Command>,
+        #[command(subcommand)] command: Option<C>,
     }
     JsonFlag [Args, Clone, Copy, Debug, Default, PartialEq, Eq] { #[arg(long)] json: bool }
     AttachArgs [Args, Clone, Debug, PartialEq, Eq] {
@@ -273,26 +274,68 @@ cli_enums! {
     MigrateSource [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Pi, Codex, Claude }
     MigrateScope [ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq] { #[default] All, User, Project }
     CompletionShell [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Bash, Zsh, Fish, Powershell }
-    #[allow(clippy::large_enum_variant)]
-    Command [Subcommand] {
-        Config { #[command(subcommand)] command: ConfigCommand }, Trust { #[command(subcommand)] command: TrustCommand },
-        Permissions { #[command(subcommand)] command: PermissionsCommand }, Profile { #[command(subcommand)] command: ProfileCommand },
+    AttachTarget [Clone, Debug, PartialEq, Eq] { Http(String), Relay { source: crate::relay::LinkSource, ca: Option<PathBuf>, transport: Option<crate::relay_net::link::Transport> } }
+}
+
+pub(crate) type Cli = Root<Command>;
+
+macro_rules! root_commands {
+    ($( $(#[$attr:meta])* $variant:ident $(($args:ty))? $({ $field:ident: $nested:ty })?, )* ; $($other:tt)*) => {
+        cli_enums! {
+            #[allow(clippy::large_enum_variant)]
+            Command [Subcommand] {
+                $($(#[$attr])* $variant $(($args))? $({ #[command(subcommand)] $field: $nested })?,)*
+                $($other)*
+            }
+        }
+
+        // The initial flag scan walks unbuilt subcommands, including their local
+        // overrides of global flags. Populate those names eagerly. Clap can
+        // still load any other branch for help and spelling suggestions.
+        pub(crate) fn core_command(argv: &[OsString]) -> clap::Command {
+            use clap::CommandFactory as _;
+            #[derive(Subcommand)]
+            #[allow(dead_code)]
+            enum Outline {
+                $($(#[$attr])* $variant $({ #[command(subcommand)] $field: std::convert::Infallible })?,)*
+                $($other)*
+            }
+            Root::<Outline>::command().mut_subcommands(|cmd| {
+                let name = cmd.get_name();
+                let expand: fn(clap::Command) -> clap::Command = $(
+                    if name.eq_ignore_ascii_case(stringify!($variant)) {
+                        $(<$nested>::augment_subcommands)?
+                        $(<$args>::augment_args)?
+                    } else
+                )* { return cmd };
+                if argv.iter().skip(1).any(|a| a == name) {
+                    expand(cmd)
+                } else {
+                    cmd.defer(expand)
+                }
+            })
+        }
+    };
+}
+
+root_commands! {
+        Config { command: ConfigCommand }, Trust { command: TrustCommand },
+        Permissions { command: PermissionsCommand }, Profile { command: ProfileCommand },
         #[command(about="Pair devices and share remote sessions or projects")]
         Remote(crate::remote::Args),
-        Server { #[command(subcommand)] action: ServerCommand }, Relay { #[command(subcommand)] command: RelayCommand },
-        Auth { #[command(subcommand)] command: AuthCommand }, Provider { #[command(subcommand)] command: ProviderCommand },
-        Model { #[command(subcommand)] command: ModelCommand }, Session { #[command(subcommand)] command: SessionCommand },
-        Agent { #[command(subcommand)] command: AgentCommand }, Bundle { #[command(subcommand)] command: BundleCommand },
-        Abi { #[command(subcommand)] command: AbiCommand },
+        Server { action: ServerCommand }, Relay { command: RelayCommand },
+        Auth { command: AuthCommand }, Provider { command: ProviderCommand },
+        Model { command: ModelCommand }, Session { command: SessionCommand },
+        Agent { command: AgentCommand }, Bundle { command: BundleCommand },
+        Abi { command: AbiCommand },
         Migrate(MigrateArgs),
         Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag),
         #[command(after_help = "Bundle co-upgrade policy: pass --bundles <profile|compat|all|none> (default: profile) or --no-bundles.")]
         Update(ReleaseInstallArgs),
+    ;
         #[command(hide = true)] UpdatePreflight(UpdatePreflightArgs),
         #[command(name = "__detached-restart", hide = true)] DetachedRestart(DetachedRestartArgs),
         Completions { #[arg(value_enum)] shell: CompletionShell },
-    }
-    AttachTarget [Clone, Debug, PartialEq, Eq] { Http(String), Relay { source: crate::relay::LinkSource, ca: Option<PathBuf>, transport: Option<crate::relay_net::link::Transport> } }
 }
 
 impl From<TrustLevel> for crate::app::config::ProjectTrust {
@@ -546,6 +589,27 @@ mod tests {
 
     fn p(cmd: &str) -> Cli {
         Cli::try_parse_from(cmd.split_whitespace()).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+    }
+
+    #[test]
+    fn deferred_branches_preserve_help_and_suggestions() {
+        let full = Cli::command();
+        for branch in std::iter::once(&full).chain(full.get_subcommands()) {
+            for flag in ["--help", "-h", "--profil"] {
+                let mut argv = vec![OsString::from("hya")];
+                if branch.get_name() != "hya" {
+                    argv.push(branch.get_name().into());
+                }
+                argv.push(flag.into());
+                let output =
+                    |cmd: clap::Command| cmd.try_get_matches_from(&argv).unwrap_err().to_string();
+                assert_eq!(
+                    output(core_command(&argv)),
+                    output(full.clone()),
+                    "{argv:?}"
+                );
+            }
+        }
     }
 
     #[test]
