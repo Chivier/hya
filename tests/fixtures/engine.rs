@@ -60,6 +60,10 @@ pub(crate) fn object_tool(name: impl Into<ToolName>, description: impl Into<Stri
 pub(crate) trait TestTurn {
     async fn admit_ok(&self, session: SessionId, text: String) -> MessageId;
     async fn run_turn_ok(&self, session: SessionId, agent: &AgentSpec) -> FinishReason;
+
+    async fn expect_stop(&self, session: SessionId, agent: &AgentSpec) {
+        assert_eq!(self.run_turn_ok(session, agent).await, FinishReason::Stop);
+    }
 }
 
 #[allow(clippy::unwrap_used)]

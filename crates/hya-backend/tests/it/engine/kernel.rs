@@ -102,6 +102,11 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
 }
 
 impl Fixture {
+    async fn expect_stop(&self, prompt: &str) {
+        let finish = self.turn(prompt, &CancellationToken::new()).await.unwrap();
+        assert_eq!(finish, FinishReason::Stop, "{prompt}");
+    }
+
     async fn turn(
         &self,
         prompt: &str,
@@ -398,12 +403,7 @@ async fn engine_deadline_notices() {
             deadline.advance_clock(deadline.remaining().saturating_sub(target_remaining));
         }
         assert_eq!(deadline.stage(), stage, "{case}");
-        assert_eq!(
-            fx.turn("write the deliverable", &CancellationToken::new())
-                .await
-                .unwrap(),
-            FinishReason::Stop
-        );
+        fx.expect_stop("write the deliverable").await;
         let log = fx.log().await;
         assert_eq!(deadline.stage(), stage, "{case}");
         assert_eq!(deadline.remaining() > cutoff, send_check, "{case}");
@@ -540,10 +540,7 @@ async fn empty_turn_in_final_stage_stops_without_continuation() {
     .await;
     let deadline = deadline::install_scoped(Duration::from_secs(40));
     assert_eq!(deadline.stage(), Stage::Final);
-    assert_eq!(
-        fx.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("do it").await;
     assert_eq!(fx.provider.requests().len(), 2);
     let log = fx.log().await;
     assert!(notices_logged(&log).is_empty());
@@ -692,12 +689,7 @@ async fn a2_failures_are_observations() {
         ]),
     )
     .await;
-    assert_eq!(
-        fx.turn("fail three ways", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("fail three ways").await;
     let log = fx.log().await;
     assert_paired(&log);
     let errors = tool_errors(&log);
@@ -788,12 +780,7 @@ async fn invalid_argument_json_fails_without_running() {
     .await;
     let optional = Arc::new(Optional::default());
     fx.tools.push(optional.clone());
-    assert_eq!(
-        fx.turn("call with broken arguments", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("call with broken arguments").await;
     assert_eq!(optional.0.load(Ordering::SeqCst), 0);
     let log = fx.log().await;
     for name in ["bash", "optional"] {
@@ -843,10 +830,7 @@ async fn completion_check_belongs_to_headless_driver() {
         ]),
     )
     .await;
-    assert_eq!(
-        fx.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("do it").await;
     // Headless continuation is owned by the driver; the turn ends on its answer.
     assert_eq!(checks_logged(&fx.log().await), 0);
     assert_eq!(last_answer(&fx).await.as_deref(), Some("draft"));
@@ -1015,10 +999,7 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
         ]),
     )
     .await;
-    assert_eq!(
-        fx.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("do it").await;
     let log = fx.log().await;
     let notices = notices_logged(&log);
     assert_eq!(notices.len(), 1);
@@ -1919,12 +1900,7 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
         STANDARD.decode(BOARD_PNG).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        fx.turn("look at the board", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("look at the board").await;
     let requests = fx.provider.requests();
     assert!(requests.len() >= 4);
     let wire: Vec<serde_json::Value> = requests
@@ -2029,10 +2005,7 @@ async fn large_image_result_stays_below_rewrite_pressure() {
     png.resize(384 * 1024, 0);
     std::fs::write(fx.dir.join("board.png"), png).unwrap();
 
-    assert_eq!(
-        fx.turn("look", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("look").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(
@@ -4054,10 +4027,7 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
         .with_max_context(20_000),
     )
     .await;
-    assert_eq!(
-        fx.turn("go", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("go").await;
     assert_eq!(
         fx.provider
             .requests()
@@ -4120,10 +4090,7 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         .with_max_context(1_048_576),
     )
     .await;
-    assert_eq!(
-        fx.turn("work", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("work").await;
     let log = fx.log().await;
     let compacted: Vec<_> = log
         .iter()
@@ -4175,10 +4142,7 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         fx_uncapped.dir.clone(),
     );
     engine.admit_ok(fx_uncapped.session, "work".into()).await;
-    assert_eq!(
-        engine.run_turn_ok(fx_uncapped.session, &agent).await,
-        FinishReason::Stop
-    );
+    engine.expect_stop(fx_uncapped.session, &agent).await;
     assert!(compactions(&fx_uncapped.log().await).is_empty());
     assert!(
         fx_uncapped
@@ -4407,10 +4371,7 @@ async fn a6_harness_rewrite_and_restart() {
         .with_max_context(4_000),
     )
     .await;
-    assert_eq!(
-        fx.turn("go", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("go").await;
     let envelopes = fx.store.replay(fx.session).await.unwrap();
     let log: Vec<_> = envelopes.iter().map(|e| e.event.clone()).collect();
     assert_paired(&log);
@@ -5160,10 +5121,7 @@ async fn dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt() {
         ]),
     )
     .await;
-    assert_eq!(
-        fx.turn("work", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("work").await;
     assert_eq!(reasoning_notice_requests(&fx), vec![2]);
 
     // A user prompt quoting the prefix does not suppress the kernel's notice.
@@ -5516,10 +5474,7 @@ async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
             .remaining()
             .saturating_sub(deadline.wrap_up_window()),
     );
-    assert_eq!(
-        fx.turn("deliver", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("deliver").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 3);
     assert!(
@@ -5773,12 +5728,7 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
     let body =
         "progress 1\n".repeat(3000) + "ERROR: payment timeout\n" + &"progress 2\n".repeat(3000);
     std::fs::write(fx.dir.join("log"), &body).unwrap();
-    assert_eq!(
-        fx.turn("find payment timeout", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("find payment timeout").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 2);
     let output = assistant_parts(&requests[1])

@@ -1709,10 +1709,7 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
         fb(),
     )
     .await;
-    assert_eq!(
-        engine.run_turn_ok(session, &agent).await,
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let records = usage_records(&engine, session).await;
     assert_eq!(records.len(), 2);
     let msg_id = records[0].0.expect("turn round message");
@@ -1770,10 +1767,7 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
         fb(),
     )
     .await;
-    assert_eq!(
-        engine.run_turn_ok(session, &agent).await,
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let records = usage_records(&engine, session).await;
     let billed: Vec<_> = records.iter().map(|(_, s, m, _, t)| (*s, m, *t)).collect();
     assert_eq!(billed, [(Some(0), &b, first), (Some(1), &b, next)]);
@@ -1874,15 +1868,12 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     engine.admit_ok(session, "hi".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(
-                session,
-                &support::agent_spec("hya-main", "fake", dir.path())
-            )
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(
+            session,
+            &support::agent_spec("hya-main", "fake", dir.path()),
+        )
+        .await;
     let proj = engine.read_projection(session).await.unwrap();
     let totals = proj.session.usage.by_model[&ModelRef::new("fake")];
     assert_eq!(

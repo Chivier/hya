@@ -964,15 +964,12 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
     engine.admit_ok(session, "nest".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(
-                session,
-                &support::agent_spec("nesting-agent", "fake", workdir.path())
-            )
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(
+            session,
+            &support::agent_spec("nesting-agent", "fake", workdir.path()),
+        )
+        .await;
 
     let events: Vec<_> = engine
         .replay(session)
@@ -1634,12 +1631,9 @@ async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
     }) as Arc<dyn NativeHook>]);
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine.admit_ok(session, "write then read".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
 
     let written = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
     assert!(written.starts_with(FORMATTED_HEADER), "{written:?}");
@@ -1682,12 +1676,9 @@ async fn tool_errors_record_structured_payload_for_provider_replay() {
             .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine.admit_ok(session, "read".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let proj = engine.store().read_projection(session).await.unwrap();
     let (msg, val) = proj
         .session

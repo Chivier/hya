@@ -287,10 +287,7 @@ async fn full_mode_request_replays_to_recorded_view() {
     agent.system_prompt = "full replay system prompt".into();
     let session = support::create_root_session(&engine, "build", "fake", &agent.workdir).await;
     engine.admit_ok(session, "go".into()).await;
-    assert_eq!(
-        engine.run_turn_ok(session, &agent).await,
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let log = engine.store().replay(session).await.unwrap();
     let (index, recorded) = log
         .iter()
@@ -735,19 +732,13 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
-        FinishReason::Stop
-    );
+    fx.engine.expect_stop(fx.session, &fx.agent).await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
             .contains("BETA_LANDED")
     );
-    assert_eq!(
-        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
-        FinishReason::Stop
-    );
+    fx.engine.expect_stop(fx.session, &fx.agent).await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -788,10 +779,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
-        FinishReason::Stop
-    );
+    fx.engine.expect_stop(fx.session, &fx.agent).await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -827,10 +815,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
-        FinishReason::Stop
-    );
+    fx.engine.expect_stop(fx.session, &fx.agent).await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -946,10 +931,7 @@ async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
-        FinishReason::Stop
-    );
+    fx.engine.expect_stop(fx.session, &fx.agent).await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -986,10 +968,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(hook),
     )
     .await;
-    assert_eq!(
-        fx.engine.run_turn_ok(fx.session, &fx.agent).await,
-        FinishReason::Stop
-    );
+    fx.engine.expect_stop(fx.session, &fx.agent).await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -1639,10 +1618,7 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
         support::create_root_session(&engine, "build", "anthropic/claude", dir.path()).await;
     engine.admit_ok(session, "hi".into()).await;
     let agent = support::agent_spec("build", "anthropic/claude", dir.path());
-    assert_eq!(
-        engine.run_turn_ok(session, &agent).await,
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     assert!(
         support::assistant_text(&engine, session)
             .await
@@ -1755,10 +1731,7 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
         support::create_root_session(&engine2, "build", "anthropic/claude", dir2.path()).await;
     engine2.admit_ok(session2, "hi".into()).await;
     let agent2 = support::agent_spec("build", "anthropic/claude", dir2.path());
-    assert_eq!(
-        engine2.run_turn_ok(session2, &agent2).await,
-        FinishReason::Stop
-    );
+    engine2.expect_stop(session2, &agent2).await;
     assert!(
         support::assistant_text(&engine2, session2)
             .await
@@ -1803,10 +1776,7 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
         support::create_root_session(&engine3, "build", "anthropic/claude", dir3.path()).await;
     engine3.admit_ok(session3, "hi".into()).await;
     let agent3 = support::agent_spec("build", "anthropic/claude", dir3.path());
-    assert_eq!(
-        engine3.run_turn_ok(session3, &agent3).await,
-        FinishReason::Stop
-    );
+    engine3.expect_stop(session3, &agent3).await;
     assert!(
         support::assistant_text(&engine3, session3)
             .await
@@ -2031,7 +2001,7 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
     let s1 = support::create_root_session(&engine1, "build", "anthropic/claude", dir1.path()).await;
     engine1.admit_user_prompt(s1, "hi".into()).await.unwrap();
     let a1 = support::agent_spec("build", "anthropic/claude", dir1.path());
-    assert_eq!(engine1.run_turn_ok(s1, &a1).await, FinishReason::Stop);
+    engine1.expect_stop(s1, &a1).await;
     {
         let sels = select_inputs.lock().unwrap();
         let anthropic_sels: Vec<_> = sels.iter().filter(|s| s.provider == "anthropic").collect();
@@ -2098,7 +2068,7 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
     let s2 = support::create_root_session(&engine2, "build", "anthropic/claude", dir2.path()).await;
     engine2.admit_user_prompt(s2, "hi".into()).await.unwrap();
     let a2 = support::agent_spec("build", "anthropic/claude", dir2.path());
-    assert_eq!(engine2.run_turn_ok(s2, &a2).await, FinishReason::Stop);
+    engine2.expect_stop(s2, &a2).await;
     assert!(
         support::assistant_text(&engine2, s2)
             .await

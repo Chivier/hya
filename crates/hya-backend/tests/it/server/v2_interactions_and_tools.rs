@@ -627,15 +627,13 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     let other = create_session(&app, &dir).await;
 
     for invalid in ["strict", "acme/approver/careful", "careful"] {
-        assert_err(
+        assert_bad(
             patch(
                 &app,
                 &format!("/v2/sessions/{root}"),
                 json!({"permissionMode": invalid}),
             )
             .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
         );
     }
 
@@ -1527,15 +1525,13 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
         json!({"text": "t", "attachments": [{"name": "", "mime": "image/png", "data": b64_encode(PNG)}]}),
         json!({"text": "t", "attachments": [{"name": "huge.png", "mime": "image/png", "data": b64_encode(&eleven)}]}),
     ] {
-        assert_err(
+        assert_bad(
             post(
                 &app,
                 &format!("/v2/sessions/{s3}/turns"),
                 json!({"prompt": bad}),
             )
             .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
         );
     }
     assert!(
@@ -1559,7 +1555,7 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
         .build(),
     );
     let nv_s = create_session(&nv_app, &dir).await;
-    assert_err(post(&nv_app, &format!("/v2/sessions/{nv_s}/turns"), json!({"prompt": {"text": "t", "attachments": [{"name": "a.png", "mime": "image/png", "data": b64_encode(PNG)}]}})).await, StatusCode::BAD_REQUEST, "invalid_argument");
+    assert_bad(post(&nv_app, &format!("/v2/sessions/{nv_s}/turns"), json!({"prompt": {"text": "t", "attachments": [{"name": "a.png", "mime": "image/png", "data": b64_encode(PNG)}]}})).await);
     assert!(nv_requests.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

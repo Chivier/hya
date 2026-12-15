@@ -1016,10 +1016,7 @@ async fn session_workdir_wins_over_agent_workdir_for_skills() {
     let mut agent = support::agent_spec("hya-main", "fake", agent_dir.path());
     agent.system_prompt = "base prompt".into();
 
-    assert_eq!(
-        engine.run_turn_ok(session, &agent).await,
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let requests = requests.lock().unwrap();
     let system = requests[0].system.as_deref().unwrap();
     assert_eq!(
@@ -1061,15 +1058,12 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
     let session =
         support::create_root_session(&engine, "hya-main", "fake", session_dir.path()).await;
     engine.admit_ok(session, "pwd please".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(
-                session,
-                &support::agent_spec("hya-main", "fake", agent_dir.path())
-            )
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(
+            session,
+            &support::agent_spec("hya-main", "fake", agent_dir.path()),
+        )
+        .await;
     let projection = engine.store().read_projection(session).await.unwrap();
     let out = projection
         .session

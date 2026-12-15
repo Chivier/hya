@@ -19,8 +19,8 @@ use tower::ServiceExt;
 
 use crate::server::harness::patch as patch_json;
 use crate::server::harness::{
-    assert_err, b64_decode, b64_encode, create_session, enc, get_json, id_str, ok_del, ok_get,
-    ok_patch, ok_post, post, run_prompt, send_raw, serve_server, state_with_provider,
+    assert_bad, assert_err, b64_decode, b64_encode, create_session, enc, get_json, id_str, ok_del,
+    ok_get, ok_patch, ok_post, post, run_prompt, send_raw, serve_server, state_with_provider,
 };
 use crate::server::support;
 
@@ -118,36 +118,22 @@ async fn session_crud_defaults_and_error_model() {
     );
 
     // Invalid requests render the stable error envelope.
-    assert_err(
+    assert_bad(
         post(
             &app,
             "/v2/sessions/not-a-session/turns",
             json!({"prompt": {"text": "x"}}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
-    assert_err(
-        post(&app, "/v2/sessions", json!({"agent": "build"})).await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(post(&app, "/v2/sessions", json!({"agent": "build"})).await);
     // Positional JSON arrays and null non-optional fields are rejected.
     for body in [json!([]), json!(["build"]), json!({"agent": null})] {
-        assert_err(
-            post(&app, "/v2/sessions", body).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(post(&app, "/v2/sessions", body).await);
     }
     // Unknown field diagnostics list accepted fields rather than "there are no fields".
     let (unknown_status, unknown_body) = post(&app, "/v2/sessions", json!({"agnt": "build"})).await;
-    assert_err(
-        (unknown_status, unknown_body.clone()),
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad((unknown_status, unknown_body.clone()));
     assert!(
         unknown_body["error"]["message"]
             .as_str()
@@ -173,11 +159,7 @@ async fn session_crud_defaults_and_error_model() {
             .to_bytes(),
     )
     .unwrap();
-    assert_err(
-        (status, body.clone()),
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad((status, body.clone()));
     assert!(
         body["error"]["message"]
             .as_str()
@@ -1140,7 +1122,7 @@ async fn settings_read_and_edit_user_files() {
         json!({"path":["mcp","bad name"],"value":{"url":"https://example.invalid/mcp"}}),
         json!({"path":["permission_preset"],"value":"missing"}),
     ] {
-        assert_err(
+        assert_bad(
             patch_json(
                 &app,
                 "/v2/settings",
@@ -1150,8 +1132,6 @@ async fn settings_read_and_edit_user_files() {
                 }),
             )
             .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
         );
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
     }

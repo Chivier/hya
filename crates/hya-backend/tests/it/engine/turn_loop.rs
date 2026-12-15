@@ -59,12 +59,9 @@ async fn text_tool_result_text_round_trip_and_order() {
             .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine.admit_ok(session, "read foo.txt".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
 
     let events = engine.store().replay(session).await.unwrap();
     assert!(events.iter().any(|res| {
@@ -116,12 +113,9 @@ async fn turn_continues_past_twenty_five_tool_rounds() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     assert_eq!(
         support::assistant_text(&engine, session).await,
         "continued after twenty-five tool rounds"
@@ -449,12 +443,9 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
         support::engine_with_provider(Arc::new(route), crate::common::policy(&["Read"], &[])).await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine.admit_ok(session, "work".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     assert!(rewrite_count(&engine.replay(session).await.unwrap()) > 0);
 }
 
@@ -528,12 +519,9 @@ async fn invalid_tool_argument_json_fails_without_running() {
     .await;
     let session = support::create_root_session(&engine, "general", "fake", dir.path()).await;
     engine.admit_ok(session, "call".into()).await;
-    assert_eq!(
-        engine
-            .run_turn_ok(session, &support::agent_spec("general", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("general", "fake", dir.path()))
+        .await;
     assert_eq!(optional.0.load(Ordering::SeqCst), 0);
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);

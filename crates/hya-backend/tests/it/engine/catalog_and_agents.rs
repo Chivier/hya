@@ -1516,12 +1516,9 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     let sess_a = create_root_session(&eng_a, "hya-main", "fake/model", &work_a).await;
     eng_a.admit_ok(sess_a, "stall".into()).await;
     store_a.read_projection(sess_a).await.unwrap();
-    assert_eq!(
-        eng_a
-            .run_turn_ok(sess_a, &agent_spec("hya-main", "fake/model", &work_a))
-            .await,
-        FinishReason::Stop
-    );
+    eng_a
+        .expect_stop(sess_a, &agent_spec("hya-main", "fake/model", &work_a))
+        .await;
     assert_eq!(
         prov_a
             .requests()
@@ -3277,12 +3274,9 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         c_turn.clone(),
         test_catalog(&[("installed-agent", AgentRole::Main, &[])]),
     ));
-    assert_eq!(
-        eng_t
-            .run_turn_ok(s_t, &agent_spec("hya-task", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    eng_t
+        .expect_stop(s_t, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     assert_eq!(c_turn.load(Ordering::SeqCst), 1);
 
     let c_shell = Arc::new(AtomicUsize::new(0));
@@ -3404,11 +3398,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             .map_err(CoreError::runtime_refresh)?;
         Ok(true)
     }));
-    assert_eq!(
-        ea.run_turn_ok(sa, &agent_spec("hya-task", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    ea.expect_stop(sa, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     assert_eq!(ca.load(Ordering::SeqCst), 1);
     let ra = pa.requests();
     assert!(
@@ -3438,11 +3429,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             Err(CoreError::Invalid("simulated refresh failure".into()))
         }
     }));
-    assert_eq!(
-        eb.run_turn_ok(sb, &agent_spec("hya-task", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    eb.expect_stop(sb, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     let rb = pb.requests();
     assert_eq!(
         (cb.load(Ordering::SeqCst), rb.len(), req_tools(&rb[1])),
@@ -3476,11 +3464,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             .map_err(CoreError::runtime_refresh)?;
         Ok(true)
     }));
-    assert_eq!(
-        ec.run_turn_ok(sc, &agent_spec("hya-task", "fake", dir.path()))
-            .await,
-        FinishReason::Stop
-    );
+    ec.expect_stop(sc, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     let rc = pc.requests();
     assert_eq!((cc.load(Ordering::SeqCst), rc.len()), (1, 2));
     assert!(

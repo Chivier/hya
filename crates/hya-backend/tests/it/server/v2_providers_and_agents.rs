@@ -30,9 +30,9 @@ use hya_native_v3_wire::domain::{
 use serde_json::{Value, json};
 
 use crate::server::harness::{
-    assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel, grpc_code, grpc_json,
-    id_str, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send, state_of,
-    state_with_provider,
+    assert_bad, assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel,
+    grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send,
+    state_of, state_with_provider,
 };
 use crate::server::support;
 
@@ -269,11 +269,7 @@ async fn providers_models_validation_and_test_probe() {
         (Method::PUT, "/v2/auth/bad..id", json!({"apiKey": "x"})),
         (Method::PUT, "/v2/auth/acme", json!({"apiKey": "  "})),
     ] {
-        assert_err(
-            send(&app, method, uri, body).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(send(&app, method, uri, body).await);
     }
     for (method, uri, body) in [
         (Method::PUT, "/v2/auth/acme", json!({"apiKey": "k"})),
@@ -453,25 +449,21 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     );
 
     // Scope read from PUT body, not query string.
-    assert_err(
+    assert_bad(
         put(
             &app,
             "/v2/agent-models/general",
             json!({"directory": "relative/dir", "preference": offline}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
-    assert_err(
+    assert_bad(
         put(
             &app,
             "/v2/agent-models/general",
             json!({"session": "not-a-session", "preference": offline}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
     let _ = ok_put(
         &app,
@@ -586,11 +578,7 @@ async fn optional_bodies_reject_malformed_json_instead_of_clearing() {
 
     let effort = "/v2/model-effort-preferences/hya/offline";
     let _ = ok_put(&app, effort, json!({"effort": "high"})).await;
-    assert_err(
-        put(&app, effort, json!({"effort": 5})).await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(put(&app, effort, json!({"effort": 5})).await);
     assert_eq!(
         ok_get(&app, "/v2/model-effort-preferences").await["preferences"][0]["effort"],
         json!("high")
@@ -666,11 +654,7 @@ async fn catalog_puts_reject_non_object_json_without_clearing_state() {
 
     for (uri, _) in &settings {
         for body in [json!(["high"]), json!("high"), json!(5), json!(true)] {
-            assert_err(
-                put(&app, uri, body).await,
-                StatusCode::BAD_REQUEST,
-                "invalid_argument",
-            );
+            assert_bad(put(&app, uri, body).await);
             assert_eq!(read().await, before, "invalid PUT {uri} changed state");
         }
         // The harness sends Value::Null as an absent body, so send literal null.

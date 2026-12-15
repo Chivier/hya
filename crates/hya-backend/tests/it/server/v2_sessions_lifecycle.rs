@@ -38,10 +38,10 @@ use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 
 use crate::server::harness::{
-    GatedProvider, TextProvider, assert_err, collect_sse, create_session, create_session_id,
-    create_session_with, default_caps, engine_on, get_json, grpc_channel, id_str, ok_get, ok_patch,
-    ok_post, patch, post, run_prompt, start_turn, state_of, state_with_provider, state_with_rules,
-    text_events, wait_not_busy, wait_turn,
+    GatedProvider, TextProvider, assert_bad, assert_err, collect_sse, create_session,
+    create_session_id, create_session_with, default_caps, engine_on, get_json, grpc_channel,
+    id_str, ok_get, ok_patch, ok_post, patch, post, run_prompt, start_turn, state_of,
+    state_with_provider, state_with_rules, text_events, wait_not_busy, wait_turn,
 };
 use crate::server::support;
 
@@ -137,15 +137,13 @@ async fn session_instructions_create_update_and_clear_over_v2() {
     )
     .await;
     assert_eq!(same["lastSeq"], unchanged["lastSeq"]);
-    assert_err(
+    assert_bad(
         patch(
             &app,
             &uri,
             json!({"title": "Must not apply", "instructions": {"text": "é".repeat(32 * 1024 + 1)}}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
     assert_eq!(ok_get(&app, &uri).await["title"], "Editor session");
     let replaced = ok_patch(
@@ -197,15 +195,13 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
         ok_patch(&app, &root_uri, json!({"archived": true})).await["archivedAt"],
         stamp
     );
-    assert_err(
+    assert_bad(
         patch(
             &app,
             &format!("/v2/sessions/{child}"),
             json!({"archived": true}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
 
     let list_ids = |q: &'static str| {
@@ -1331,11 +1327,7 @@ async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
             .is_none()
     );
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "two");
-    assert_err(
-        post(&app, &rev_uri, json!({"undo": true})).await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(post(&app, &rev_uri, json!({"undo": true})).await);
 
     // Next prompt commits a pending revert.
     let _ = ok_post(&app, &rev_uri, json!({})).await;
