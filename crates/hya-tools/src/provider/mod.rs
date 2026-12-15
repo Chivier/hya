@@ -2945,6 +2945,31 @@ pub mod openai {
     }
 
     impl OpenAiChatDecoder {
+        fn record_usage(
+            &mut self,
+            prompt: Option<u64>,
+            completion: Option<u64>,
+            cache_read: u64,
+            cache_write: u64,
+            reasoning: Option<u64>,
+        ) {
+            // Chat streams report an inclusive prompt count. Cache details can
+            // arrive later, so only the total is cumulative. Uncached input
+            // can shrink even when every wire counter grows.
+            let total = self.usage.prompt().max(prompt.unwrap_or(0));
+            self.usage.merge(TokenUsage {
+                input: 0,
+                output: completion.unwrap_or(0),
+                cache_read,
+                cache_write,
+                reasoning: reasoning.unwrap_or(0),
+                reasoning_unknown: reasoning.is_none(),
+            });
+            self.usage.input = total
+                .saturating_sub(self.usage.cache_read)
+                .saturating_sub(self.usage.cache_write);
+        }
+
         fn push_value(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
             let v: Value = serde_json::from_slice(data.as_bytes())?;
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
@@ -2954,17 +2979,13 @@ pub mod openai {
                 let cr = u64_at(pd, "cached_tokens").unwrap_or(0);
                 let cw = u64_at(pd, "cache_creation_tokens").unwrap_or(0);
                 let r = u64_at(u.get("completion_tokens_details"), "reasoning_tokens");
-                self.usage.merge(TokenUsage {
-                    input: u64_at(Some(u), "prompt_tokens")
-                        .unwrap_or(0)
-                        .saturating_sub(cr)
-                        .saturating_sub(cw),
-                    output: u64_at(Some(u), "completion_tokens").unwrap_or(0),
-                    reasoning: r.unwrap_or(0),
-                    cache_read: cr,
-                    cache_write: cw,
-                    reasoning_unknown: r.is_none(),
-                });
+                self.record_usage(
+                    u64_at(Some(u), "prompt_tokens"),
+                    u64_at(Some(u), "completion_tokens"),
+                    cr,
+                    cw,
+                    r,
+                );
             }
             let Some(choice) = v
                 .get("choices")
@@ -3125,18 +3146,7 @@ pub mod openai {
                     .completion_tokens_details
                     .as_ref()
                     .and_then(|d| d.0.reasoning_tokens);
-                self.usage.merge(TokenUsage {
-                    input: u
-                        .prompt_tokens
-                        .unwrap_or(0)
-                        .saturating_sub(cr)
-                        .saturating_sub(cw),
-                    output: u.completion_tokens.unwrap_or(0),
-                    reasoning: r.unwrap_or(0),
-                    cache_read: cr,
-                    cache_write: cw,
-                    reasoning_unknown: r.is_none(),
-                });
+                self.record_usage(u.prompt_tokens, u.completion_tokens, cr, cw, r);
             }
             let Some(choice) = frame.choices.0 else {
                 return Ok(Vec::new());
