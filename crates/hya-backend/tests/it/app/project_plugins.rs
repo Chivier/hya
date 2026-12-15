@@ -208,15 +208,10 @@ async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decisio
 
 #[tokio::test]
 async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
-    crate::common::run_isolated_subproc(
-        "app_project_plugins_isolation",
-        "app::project_plugins::project_plugins_isolation_hooks_first_root_and_config_precedence",
-        project_plugins_isolation_hooks_first_root_and_config_precedence_inner,
-    )
-    .await;
-}
-
-async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner() {
+    crate::common::isolate!(
+        project_plugins_isolation_hooks_first_root_and_config_precedence,
+        Some("app_project_plugins_isolation")
+    );
     let _lock = crate::app::support::env_lock().await;
     let mut env = crate::app::support::EnvVarGuard::new();
     let state = temp_path("iso-state");
@@ -555,15 +550,10 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
 
 #[tokio::test]
 async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement() {
-    crate::common::run_isolated_subproc(
-        "app_project_plugins_config_override",
-        "app::project_plugins::project_plugin_config_override_keeps_manifest_command_and_applies_enablement",
-        project_plugin_config_override_keeps_manifest_command_and_applies_enablement_inner,
-    )
-    .await;
-}
-
-async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement_inner() {
+    crate::common::isolate!(
+        project_plugin_config_override_keeps_manifest_command_and_applies_enablement,
+        Some("app_project_plugins_config_override")
+    );
     let _lock = crate::app::support::env_lock().await;
     let mut env = crate::app::support::EnvVarGuard::new();
     let state = temp_path("config-override-state");

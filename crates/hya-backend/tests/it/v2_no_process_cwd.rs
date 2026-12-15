@@ -69,94 +69,90 @@ fn scratch(label: &str) -> PathBuf {
 
 #[tokio::test]
 async fn nothing_reads_the_server_process_working_directory() {
-    crate::common::run_isolated_subproc(
-        "v2_no_process_cwd",
-        "v2_no_process_cwd::nothing_reads_the_server_process_working_directory",
-        || async {
-            // The process cwd holds a command named like the session's one.
-            let cwd = scratch("cwd");
-            std::fs::write(cwd.join(".hya/commands/greet.md"), "from the process cwd").unwrap();
-            std::fs::write(cwd.join(".hya/commands/cwd-only.md"), "cwd only").unwrap();
-            let workdir = scratch("session");
-            std::fs::write(
-                workdir.join(".hya/commands/greet.md"),
-                "from the session workdir",
-            )
-            .unwrap();
-            std::env::set_current_dir(&cwd).unwrap();
+    crate::common::isolate!(
+        nothing_reads_the_server_process_working_directory,
+        Some("v2_no_process_cwd")
+    );
+    // The process cwd holds a command named like the session's one.
+    let cwd = scratch("cwd");
+    std::fs::write(cwd.join(".hya/commands/greet.md"), "from the process cwd").unwrap();
+    std::fs::write(cwd.join(".hya/commands/cwd-only.md"), "cwd only").unwrap();
+    let workdir = scratch("session");
+    std::fs::write(
+        workdir.join(".hya/commands/greet.md"),
+        "from the session workdir",
+    )
+    .unwrap();
+    std::env::set_current_dir(&cwd).unwrap();
 
-            let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
-            let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-            let tools = Arc::new(hya_backend::tool::ToolRegistry::default());
-            let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
-            let store = SessionStore::connect_memory().await.unwrap();
-            let engine = SessionEngine::new(
-                store,
-                providers,
-                support::test_runtime(tools),
-                perm,
-                EventBus::default(),
-            );
-            let app = router(
-                AppState::builder(
-                    Arc::new(engine),
-                    Arc::new(AgentSpec {
-                        name: AgentName::new("build"),
-                        model: ModelRef::new("fake"),
-                        system_prompt: "x".to_string(),
-                        workdir: PathBuf::from("."),
-                        reasoning: None,
-                    }),
-                )
-                .build(),
-            );
+    let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
+    let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
+    let tools = Arc::new(hya_backend::tool::ToolRegistry::default());
+    let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
+    let engine = SessionEngine::new(
+        store,
+        providers,
+        support::test_runtime(tools),
+        perm,
+        EventBus::default(),
+    );
+    let app = router(
+        AppState::builder(
+            Arc::new(engine),
+            Arc::new(AgentSpec {
+                name: AgentName::new("build"),
+                model: ModelRef::new("fake"),
+                system_prompt: "x".to_string(),
+                workdir: PathBuf::from("."),
+                reasoning: None,
+            }),
+        )
+        .build(),
+    );
 
-            // An unscoped listing is global: the cwd's project commands are absent.
-            let (status, commands) =
-                send(app.clone(), Method::GET, "/v2/commands", Value::Null).await;
-            assert_eq!(status, StatusCode::OK, "{commands}");
-            assert!(!commands.to_string().contains("cwd-only"), "{commands}");
-            let (status, boot) = send(app.clone(), Method::GET, "/v2/bootstrap", Value::Null).await;
-            assert_eq!(status, StatusCode::OK, "{boot}");
-            assert!(!boot.to_string().contains("cwd-only"), "{boot}");
+    // An unscoped listing is global: the cwd's project commands are absent.
+    let (status, commands) = send(app.clone(), Method::GET, "/v2/commands", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{commands}");
+    assert!(!commands.to_string().contains("cwd-only"), "{commands}");
+    let (status, boot) = send(app.clone(), Method::GET, "/v2/bootstrap", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{boot}");
+    assert!(!boot.to_string().contains("cwd-only"), "{boot}");
 
-            // A session-scoped rpc expands commands from the session's workdir.
-            let (status, created) = send(
-                app.clone(),
-                Method::POST,
-                "/v2/sessions",
-                json!({"agent": "build", "model": "fake", "workdir": workdir.to_string_lossy()}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{created}");
-            let session = created["session"]["id"].as_str().unwrap().to_owned();
-            let (status, turn) = send(
-                app.clone(),
-                Method::POST,
-                &format!("/v2/sessions/{session}/turns"),
-                json!({"command": {"command": "greet", "arguments": ""}}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{turn}");
-            let mut text = String::new();
-            for _ in 0..100 {
-                let (status, messages) = send(
-                    app.clone(),
-                    Method::GET,
-                    &format!("/v2/sessions/{session}/messages"),
-                    Value::Null,
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{messages}");
-                text = messages.to_string();
-                if text.contains("from the") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            assert!(text.contains("from the session workdir"), "{text}");
-            assert!(!text.contains("from the process cwd"), "{text}");
-        },
+    // A session-scoped rpc expands commands from the session's workdir.
+    let (status, created) = send(
+        app.clone(),
+        Method::POST,
+        "/v2/sessions",
+        json!({"agent": "build", "model": "fake", "workdir": workdir.to_string_lossy()}),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let session = created["session"]["id"].as_str().unwrap().to_owned();
+    let (status, turn) = send(
+        app.clone(),
+        Method::POST,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"command": {"command": "greet", "arguments": ""}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let mut text = String::new();
+    for _ in 0..100 {
+        let (status, messages) = send(
+            app.clone(),
+            Method::GET,
+            &format!("/v2/sessions/{session}/messages"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{messages}");
+        text = messages.to_string();
+        if text.contains("from the") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(text.contains("from the session workdir"), "{text}");
+    assert!(!text.contains("from the process cwd"), "{text}");
 }

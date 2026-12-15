@@ -1082,130 +1082,162 @@ async fn tui_hydrate_and_tail_before_message_pagination() {
 /// needing a restart.
 #[tokio::test]
 async fn settings_read_and_edit_user_files() {
-    crate::common::run_isolated_subproc(
-        "server::v2_api_core::settings_read_and_edit_user_files",
-        "server::v2_api_core::settings_read_and_edit_user_files",
-        || async {
-            let dir = tempfile::tempdir().unwrap();
-            let (cfg, perms) = (dir.path().join("config.toml"), dir.path().join("permissions.toml"));
-            std::fs::write(
+    crate::common::isolate!(settings_read_and_edit_user_files);
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, perms) = (
+        dir.path().join("config.toml"),
+        dir.path().join("permissions.toml"),
+    );
+    std::fs::write(
                 &cfg,
                 "schema_version = 3\n# keep me\nreasoning = \"low\"\n\n[tools.code.judge]\napi_key = \"sk-live\"\n",
             )
             .unwrap();
-            // SAFETY: this body runs alone in its own test process.
-            unsafe {
-                std::env::set_var("HYA_CONFIG", &cfg);
-                std::env::set_var("HYA_PERMISSIONS_CONFIG", &perms);
-                std::env::remove_var("HYA_PROFILE");
-            }
-            let app = router(hello_state().await.build());
+    // SAFETY: this body runs alone in its own test process.
+    unsafe {
+        std::env::set_var("HYA_CONFIG", &cfg);
+        std::env::set_var("HYA_PERMISSIONS_CONFIG", &perms);
+        std::env::remove_var("HYA_PROFILE");
+    }
+    let app = router(hello_state().await.build());
 
-            let s = ok_get(&app, "/v2/settings").await;
-            assert_eq!(s["config"]["path"], json!(cfg.to_string_lossy()));
-            assert!(s["overrides"].as_array().unwrap().iter().any(|o|
-                o["path"] == json!(["permissions_file"])
-                    && o["source"] == "env:HYA_PERMISSIONS_CONFIG"
-                    && o["value"] == json!(perms)
-            ), "{s}");
-            assert_eq!(s["config"]["values"]["reasoning"], json!("low"));
-            assert_eq!(
-                s["config"]["values"]["tools"]["code"]["judge"]["apiKey"],
-                json!(null),
-                "protojson keeps TOML keys as written: {s}"
-            );
-            assert_eq!(
-                s["config"]["values"]["tools"]["code"]["judge"]["api_key"],
-                json!("<redacted>")
-            );
-            // Protojson leaves out false fields.
-            assert!(s["permissions"].get("exists").is_none(), "{s}");
-            assert_eq!(s["profile"], json!("default"));
-            assert!(s.get("restartRequired").is_none_or(|v| v == &json!(false)), "{s}");
+    let s = ok_get(&app, "/v2/settings").await;
+    assert_eq!(s["config"]["path"], json!(cfg.to_string_lossy()));
+    assert!(
+        s["overrides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["path"] == json!(["permissions_file"])
+                && o["source"] == "env:HYA_PERMISSIONS_CONFIG"
+                && o["value"] == json!(perms)),
+        "{s}"
+    );
+    assert_eq!(s["config"]["values"]["reasoning"], json!("low"));
+    assert_eq!(
+        s["config"]["values"]["tools"]["code"]["judge"]["apiKey"],
+        json!(null),
+        "protojson keeps TOML keys as written: {s}"
+    );
+    assert_eq!(
+        s["config"]["values"]["tools"]["code"]["judge"]["api_key"],
+        json!("<redacted>")
+    );
+    // Protojson leaves out false fields.
+    assert!(s["permissions"].get("exists").is_none(), "{s}");
+    assert_eq!(s["profile"], json!("default"));
+    assert!(
+        s.get("restartRequired").is_none_or(|v| v == &json!(false)),
+        "{s}"
+    );
 
-            let original = std::fs::read_to_string(&cfg).unwrap();
-            for invalid in [
-                json!({"path":["projection_cache_budget_bytes"],"value":9_007_199_254_740_992.0}),
-                json!({"path":["agents","general","reasoning"],"value":"bogus"}),
-                json!({"path":["agents","general","model"],"value":"@missing"}),
-                json!({"path":["profile"],"value":"missing"}),
-                json!({"path":["mcp","bad name"],"value":{"url":"https://example.invalid/mcp"}}),
-                json!({"path":["permission_preset"],"value":"missing"}),
-            ] {
-                assert_err(
-                    patch_json(&app, "/v2/settings", json!({
-                        "file": "SETTINGS_FILE_CONFIG",
-                        "edits": [{"path":["reasoning"],"value":"high"}, invalid],
-                    })).await,
-                    StatusCode::BAD_REQUEST,
-                    "invalid_argument",
-                );
-                assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
-            }
-            let s = ok_get(&app, "/v2/settings").await;
-            assert!(s.get("restartRequired").is_none(), "{s}");
-            let s = ok_patch(
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    for invalid in [
+        json!({"path":["projection_cache_budget_bytes"],"value":9_007_199_254_740_992.0}),
+        json!({"path":["agents","general","reasoning"],"value":"bogus"}),
+        json!({"path":["agents","general","model"],"value":"@missing"}),
+        json!({"path":["profile"],"value":"missing"}),
+        json!({"path":["mcp","bad name"],"value":{"url":"https://example.invalid/mcp"}}),
+        json!({"path":["permission_preset"],"value":"missing"}),
+    ] {
+        assert_err(
+            patch_json(
                 &app,
                 "/v2/settings",
-                json!({"file": "SETTINGS_FILE_CONFIG", "edits": [
-                    {"path": ["reasoning"], "value": "high"},
-                    {"path": ["context", "compact_max_context"], "value": 200000},
-                ]}),
+                json!({
+                    "file": "SETTINGS_FILE_CONFIG",
+                    "edits": [{"path":["reasoning"],"value":"high"}, invalid],
+                }),
             )
-            .await;
-            assert_eq!(s["config"]["values"]["context"]["compact_max_context"], json!(200000.0));
-            assert_eq!(s["restartRequired"], json!(true));
-            let raw = std::fs::read_to_string(&cfg).unwrap();
-            assert!(raw.contains("# keep me\nreasoning = \"high\""), "{raw}");
-            assert!(raw.contains("api_key = \"sk-live\""), "{raw}");
-
-            // An invalid result is refused and leaves the file untouched.
-            let (status, body) = patch_json(
-                &app,
-                "/v2/settings",
-                json!({"file": "SETTINGS_FILE_CONFIG", "edits": [
-                    {"path": ["context", "token_accounting"], "value": "guess"},
-                ]}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(std::fs::read_to_string(&cfg).unwrap(), raw);
-
-            let s = ok_patch(
-                &app,
-                "/v2/settings",
-                json!({"file": "SETTINGS_FILE_PERMISSIONS", "edits": [
-                    {"path": ["deny"], "value": ["Read(.env)"]},
-                ]}),
-            )
-            .await;
-            assert_eq!(s["permissions"]["values"]["deny"], json!(["Read(.env)"]));
-            assert!(std::fs::read_to_string(&perms).unwrap().contains("deny = [\"Read(.env)\"]"));
-
-            let s = ok_patch(
-                &app,
-                "/v2/settings",
-                json!({"file": "SETTINGS_FILE_CONFIG", "edits": [{"path": ["reasoning"]}]}),
-            )
-            .await;
-            assert!(s["config"]["values"].get("reasoning").is_none(), "{s}");
-
-            std::fs::write(&cfg, "schema_version = 3\nprojection_cache_budget_bytes = 9007199254740993\n").unwrap();
-            let s = ok_get(&app, "/v2/settings").await;
-            assert_eq!(s["config"]["values"], json!({}));
-            assert!(s["config"]["error"].as_str().unwrap().contains("out of range"), "{s}");
-
-            std::fs::write(&cfg, "").unwrap();
-            let s = ok_get(&app, "/v2/settings").await;
-            assert!(s["config"]["error"].as_str().unwrap().contains("schema_version"));
-            assert!(s["permissions"].get("error").is_none(), "{s}");
-            std::fs::remove_file(&cfg).unwrap();
-            let s = ok_get(&app, "/v2/settings").await;
-            assert!(s["config"].get("error").is_none(), "{s}");
-            assert_eq!(s["config"]["values"], json!({}));
-        },
+            .await,
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        );
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
+    }
+    let s = ok_get(&app, "/v2/settings").await;
+    assert!(s.get("restartRequired").is_none(), "{s}");
+    let s = ok_patch(
+        &app,
+        "/v2/settings",
+        json!({"file": "SETTINGS_FILE_CONFIG", "edits": [
+            {"path": ["reasoning"], "value": "high"},
+            {"path": ["context", "compact_max_context"], "value": 200000},
+        ]}),
     )
     .await;
+    assert_eq!(
+        s["config"]["values"]["context"]["compact_max_context"],
+        json!(200000.0)
+    );
+    assert_eq!(s["restartRequired"], json!(true));
+    let raw = std::fs::read_to_string(&cfg).unwrap();
+    assert!(raw.contains("# keep me\nreasoning = \"high\""), "{raw}");
+    assert!(raw.contains("api_key = \"sk-live\""), "{raw}");
+
+    // An invalid result is refused and leaves the file untouched.
+    let (status, body) = patch_json(
+        &app,
+        "/v2/settings",
+        json!({"file": "SETTINGS_FILE_CONFIG", "edits": [
+            {"path": ["context", "token_accounting"], "value": "guess"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), raw);
+
+    let s = ok_patch(
+        &app,
+        "/v2/settings",
+        json!({"file": "SETTINGS_FILE_PERMISSIONS", "edits": [
+            {"path": ["deny"], "value": ["Read(.env)"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(s["permissions"]["values"]["deny"], json!(["Read(.env)"]));
+    assert!(
+        std::fs::read_to_string(&perms)
+            .unwrap()
+            .contains("deny = [\"Read(.env)\"]")
+    );
+
+    let s = ok_patch(
+        &app,
+        "/v2/settings",
+        json!({"file": "SETTINGS_FILE_CONFIG", "edits": [{"path": ["reasoning"]}]}),
+    )
+    .await;
+    assert!(s["config"]["values"].get("reasoning").is_none(), "{s}");
+
+    std::fs::write(
+        &cfg,
+        "schema_version = 3\nprojection_cache_budget_bytes = 9007199254740993\n",
+    )
+    .unwrap();
+    let s = ok_get(&app, "/v2/settings").await;
+    assert_eq!(s["config"]["values"], json!({}));
+    assert!(
+        s["config"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("out of range"),
+        "{s}"
+    );
+
+    std::fs::write(&cfg, "").unwrap();
+    let s = ok_get(&app, "/v2/settings").await;
+    assert!(
+        s["config"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("schema_version")
+    );
+    assert!(s["permissions"].get("error").is_none(), "{s}");
+    std::fs::remove_file(&cfg).unwrap();
+    let s = ok_get(&app, "/v2/settings").await;
+    assert!(s["config"].get("error").is_none(), "{s}");
+    assert_eq!(s["config"]["values"], json!({}));
 }
 
 #[tokio::test]

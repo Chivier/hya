@@ -270,15 +270,10 @@ impl hya_backend::provider::ProviderAuthFlow for NoLoginFlow {
 
 #[tokio::test]
 async fn provider_list_carries_registered_kinds_without_aliases() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_list_kinds",
-        "app::provider_control::provider_list_carries_registered_kinds_without_aliases",
-        provider_list_carries_registered_kinds_without_aliases_inner,
-    )
-    .await;
-}
-
-async fn provider_list_carries_registered_kinds_without_aliases_inner() {
+    crate::common::isolate!(
+        provider_list_carries_registered_kinds_without_aliases,
+        Some("app_provider_control_list_kinds")
+    );
     let _lock = env_lock().await;
     let _env = env("protocols", None);
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
@@ -317,15 +312,10 @@ async fn provider_list_carries_registered_kinds_without_aliases_inner() {
 
 #[tokio::test]
 async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_upsert_live",
-        "app::provider_control::upsert_fetches_models_saves_keys_and_edits_models_live",
-        upsert_fetches_models_saves_keys_and_edits_models_live_inner,
-    )
-    .await;
-}
-
-async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
+    crate::common::isolate!(
+        upsert_fetches_models_saves_keys_and_edits_models_live,
+        Some("app_provider_control_upsert_live")
+    );
     let _lock = env_lock().await;
     let env = env("upsert", None);
     let (base_url, fake) = fake_provider().await;
@@ -610,15 +600,10 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
 
 #[tokio::test]
 async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_failed_fetches",
-        "app::provider_control::failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected",
-        failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner,
-    )
-    .await;
-}
-
-async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
+    crate::common::isolate!(
+        failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected,
+        Some("app_provider_control_failed_fetches")
+    );
     let _lock = env_lock().await;
     let env = env(
         "failures",
@@ -699,15 +684,10 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
 
 #[tokio::test]
 async fn deferred_discovery_publishes_one_global_catalog_notice() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_deferred_discovery",
-        "app::provider_control::deferred_discovery_publishes_one_global_catalog_notice",
-        deferred_discovery_publishes_one_global_catalog_notice_inner,
-    )
-    .await;
-}
-
-async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
+    crate::common::isolate!(
+        deferred_discovery_publishes_one_global_catalog_notice,
+        Some("app_provider_control_deferred_discovery")
+    );
     let _lock = env_lock().await;
     let (base_url, endpoint) = fake_provider().await;
     let files = env(
@@ -785,15 +765,10 @@ fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
 
 #[tokio::test]
 async fn offline_account_switch_uses_the_active_accounts_catalog() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_offline_account_switch",
-        "app::provider_control::offline_account_switch_uses_the_active_accounts_catalog",
-        offline_account_switch_uses_the_active_accounts_catalog_inner,
-    )
-    .await;
-}
-
-async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
+    crate::common::isolate!(
+        offline_account_switch_uses_the_active_accounts_catalog,
+        Some("app_provider_control_offline_account_switch")
+    );
     use hya_backend::app::{auth, config};
 
     let _lock = env_lock().await;
@@ -896,15 +871,10 @@ async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
 
 #[tokio::test]
 async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_model_cache",
-        "app::provider_control::model_cache_restores_metadata_merges_pinned_and_queues_miss",
-        model_cache_restores_metadata_merges_pinned_and_queues_miss_inner,
-    )
-    .await;
-}
-
-async fn model_cache_restores_metadata_merges_pinned_and_queues_miss_inner() {
+    crate::common::isolate!(
+        model_cache_restores_metadata_merges_pinned_and_queues_miss,
+        Some("app_provider_control_model_cache")
+    );
     use hya_backend::provider::ModelCatalogSource as S;
 
     let _lock = env_lock().await;
@@ -1037,15 +1007,10 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss_inner() {
 
 #[tokio::test]
 async fn listing_models_reloads_standalone_declarations_and_removals() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_listing_models",
-        "app::provider_control::listing_models_reloads_standalone_declarations_and_removals",
-        listing_models_reloads_standalone_declarations_and_removals_inner,
-    )
-    .await;
-}
-
-async fn listing_models_reloads_standalone_declarations_and_removals_inner() {
+    crate::common::isolate!(
+        listing_models_reloads_standalone_declarations_and_removals,
+        Some("app_provider_control_listing_models")
+    );
     let _lock = env_lock().await;
     let env = env("live-reload", None);
     let (offline, _) = hya_backend::app::offline_router(None);
@@ -1093,15 +1058,10 @@ api_key = "test"
 
 #[tokio::test]
 async fn provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_types_and_remove",
-        "app::provider_control::provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed",
-        provider_types_and_remove_inner,
-    )
-    .await;
-}
-
-async fn provider_types_and_remove_inner() {
+    crate::common::isolate!(
+        provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed,
+        Some("app_provider_control_types_and_remove")
+    );
     let _lock = env_lock().await;
     let env = env("types", None);
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
@@ -1242,15 +1202,10 @@ async fn provider_types_and_remove_inner() {
 
 #[tokio::test]
 async fn upsert_proxy_routes_discovery_shows_redacted_and_is_removable() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_proxy",
-        "app::provider_control::upsert_proxy_routes_discovery_shows_redacted_and_is_removable",
-        upsert_proxy_inner,
-    )
-    .await;
-}
-
-async fn upsert_proxy_inner() {
+    crate::common::isolate!(
+        upsert_proxy_routes_discovery_shows_redacted_and_is_removable,
+        Some("app_provider_control_proxy")
+    );
     let _lock = env_lock().await;
     let env = env("proxy", None);
     // The fake provider stands in for the proxy: it answers `GET /v1/models`

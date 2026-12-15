@@ -109,15 +109,10 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
 
 #[tokio::test]
 async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
-    crate::common::run_isolated_subproc(
-        "app_skill_root_fallback",
-        "app::skill::skill_tool_honors_root_fallback_precedence_and_workdir_discovery",
-        skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner,
-    )
-    .await;
-}
-
-async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner() {
+    crate::common::isolate!(
+        skill_tool_honors_root_fallback_precedence_and_workdir_discovery,
+        Some("app_skill_root_fallback")
+    );
     let first_root = tempdir();
     let second_root = tempdir();
     let second_dir = second_root.join("writer");
@@ -211,15 +206,10 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner(
 
 #[tokio::test]
 async fn skill_catalog_directory_order_uses_first_match() {
-    crate::common::run_isolated_subproc(
-        "app_skill_catalog_order",
-        "app::skill::skill_catalog_directory_order_uses_first_match",
-        skill_catalog_directory_order_uses_first_match_inner,
-    )
-    .await;
-}
-
-async fn skill_catalog_directory_order_uses_first_match_inner() {
+    crate::common::isolate!(
+        skill_catalog_directory_order_uses_first_match,
+        Some("app_skill_catalog_order")
+    );
     let _lock = env_lock().await;
     let home = tempdir();
     let workdir = tempdir();

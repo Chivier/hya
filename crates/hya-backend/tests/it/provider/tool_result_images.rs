@@ -18,15 +18,10 @@ use serde_json::{Value, json};
 
 #[tokio::test]
 async fn configured_models_replay_tool_result_images_unless_image_input_is_disabled() {
-    crate::common::run_isolated_subproc(
-        "configured_tool_result_images",
-        "provider::tool_result_images::configured_models_replay_tool_result_images_unless_image_input_is_disabled",
-        configured_model_image_requests,
-    )
-    .await;
-}
-
-async fn configured_model_image_requests() {
+    crate::common::isolate!(
+        configured_models_replay_tool_result_images_unless_image_input_is_disabled,
+        Some("configured_tool_result_images")
+    );
     let dir = crate::common::Scratch::new("tool-result-images").unwrap();
     let _lock = crate::app::support::env_lock().await;
     let mut env = crate::app::support::EnvVarGuard::new();
