@@ -3,6 +3,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { attachmentLabel, attachmentName, chipRow, chipRows, ChipTable, createQuitGuard, defaultPasteOptions, editorCommand, editText, escapeAction, fileHistory, historyMaxEntryBytes, historyTailBytes, promptHistoryPath, exceedsTurnBudget, findPattern, firstLine, foldAttachments, foldedAttachments, foldsPaste, formatBytes, imageMentionPaths, initialVimState, InputHistory, insertMention, isImagePath, isShellInput, looksLikeText, mentionAt, mentionPaths, mimeForPath, pastedImagePath, pastedPaths, prepareImage, quoteMentionPath, rankPaths, sanitizePaste, shellWords, sniffImage, spacedImageMentions, validateAttachmentBytes, vimKey } from "../src/composer/input"
+import { graphemeSteps, limitGraphemes } from "../src/composer/text"
 import { promptHistoryStateDir } from "../src/app/run"
 import { hyaProfileStateDir } from "../src/paths"
 import type { KeyLike } from "../src/keys"
@@ -299,6 +300,19 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     expect(q.press(true)).toBe("quit")
     now = 5000
     expect(q.press(true)).toBe("hint")
+  })
+
+  test("grapheme boundaries agree on both halves of consecutive surrogate pairs", () => {
+    const text = "中🌕👩🏽‍💻é"
+    const { start, previous, next } = graphemeSteps(text)
+    for (const at of [1, 2]) expect(start(at)).toBe(1)
+    for (let at = 3; at < 10; at++) {
+      expect(start(at)).toBe(3)
+      expect(next(at)).toBe(10)
+      expect(limitGraphemes(text, at)).toBe("中🌕")
+    }
+    expect(previous(10)).toBe(3)
+    expect(previous(3)).toBe(1)
   })
 
   test("vim motions, deletion and put preserve whole graphemes", () => {

@@ -12,10 +12,13 @@ export function printable(key: KeyLike) {
 // graphemes even for surrogate pairs, combining marks and ZWJ sequences.
 export function graphemeSteps(text: string) {
   const segments = graphemes.segment(text)
-  const previous = (at: number) => segments.containing(at - 1)?.index ?? 0
-  const start = (at: number) => segments.containing(at)?.index ?? text.length
+  // Bun 1.4.2 can include the preceding grapheme when queried on a high
+  // surrogate. Both units belong to the same grapheme, so query the low one.
+  const containing = (at: number) => segments.containing((text.codePointAt(at) ?? 0) > 0xffff ? at + 1 : at)
+  const previous = (at: number) => containing(at - 1)?.index ?? 0
+  const start = (at: number) => containing(at)?.index ?? text.length
   const next = (at: number) => {
-    const part = segments.containing(at)
+    const part = containing(at)
     return part ? part.index + part.segment.length : text.length
   }
   return { previous, start, next }
@@ -33,5 +36,5 @@ export function moveGraphemes(text: string, at: number, count: number) {
 export const dropLastGrapheme = (text: string) => text.slice(0, moveGraphemes(text, text.length, -1))
 export function limitGraphemes(text: string, maxUnits: number) {
   if (text.length <= maxUnits) return text
-  return text.slice(0, graphemes.segment(text).containing(maxUnits)!.index)
+  return text.slice(0, graphemeSteps(text).start(maxUnits))
 }
