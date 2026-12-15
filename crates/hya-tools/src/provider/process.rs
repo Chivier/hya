@@ -1,7 +1,7 @@
 //! Multi-language process model providers over JSON-RPC 2.0 stdio.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
+use super::route::{RouteModel, RouteModels};
 use crate::plugin::messages::{
     ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
     ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
@@ -24,11 +25,11 @@ use crate::plugin::messages::{
     ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
 };
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
-use crate::provider::http::{
+use crate::provider::login::{LoginPrompt, LoginWait};
+use crate::provider::route::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, CredentialResolver,
     ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, retry_delay,
 };
-use crate::provider::login::{LoginPrompt, LoginWait};
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
     AuthPresence, Capabilities, CatalogFailure, CompletionRequest, Decoder, DiscoveredModel,
@@ -688,21 +689,8 @@ impl Decoder for ProcessFactsOnlyDecoder {
     }
 }
 
-#[derive(Default)]
-struct ProcessRouteModel {
-    served: bool,
-    metadata: ModelMetadata,
-    reasoning_variants: Option<Vec<String>>,
-    reasoning_default: Option<ReasoningEffort>,
-    limit: Option<ModelLimitOverride>,
-    reasoning_declared: Option<bool>,
-    image_input: Option<bool>,
-    display_name: Option<String>,
-    source: Option<ModelCatalogSource>,
-}
-
 pub struct ProcessProvider {
-    id: String,
+    route: RouteModels,
     kind: Arc<ProcessProviderKind>,
     route_kind: String,
     base_url: String,
@@ -716,19 +704,6 @@ pub struct ProcessProvider {
     stream_idle_timeout: Duration,
     retry: RetryConfig,
     proxy: Option<String>,
-    models: HashMap<String, ProcessRouteModel>,
-    has_reasoning_variants: bool,
-    prompt_caching: bool,
-    caps: Capabilities,
-    catalog_source: ModelCatalogSource,
-}
-
-macro_rules! process_setters {
-    (opt { $($fn:ident -> $field:ident : $ty:ty;)* } val { $($vfn:ident -> $vfield:ident : $vty:ty;)* } map { $($mfn:ident -> $mfield:ident : $mty:ty;)* }) => {
-        $(#[must_use] pub fn $fn(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
-        $(#[must_use] pub fn $vfn(mut self, v: $vty) -> Self { self.$vfield = v; self })*
-        $(#[must_use] pub fn $mfn(self, i: impl IntoIterator<Item = (String, $mty)>) -> Self { self.set_m(i, |r, v| r.$mfield = v) })*
-    };
 }
 
 impl ProcessProvider {
@@ -743,7 +718,7 @@ impl ProcessProvider {
     ) -> Self {
         let prompt_caching = kind.info.prompt_cache;
         Self {
-            id: id.into(),
+            route: RouteModels::new(id.into(), models, prompt_caching),
             route_kind: route_kind.unwrap_or(kind.kind()).to_owned(),
             kind,
             base_url: base_url.trim_end_matches('/').to_owned(),
@@ -757,59 +732,10 @@ impl ProcessProvider {
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             retry: RetryConfig::default(),
             proxy: None,
-            models: models
-                .into_iter()
-                .map(|m| {
-                    (
-                        m,
-                        ProcessRouteModel {
-                            served: true,
-                            ..ProcessRouteModel::default()
-                        },
-                    )
-                })
-                .collect(),
-            has_reasoning_variants: false,
-            prompt_caching,
-            caps: Capabilities {
-                streaming_tool_calls: true,
-                usage_reporting: true,
-                reasoning_request: true,
-                prompt_caching,
-                max_context: 200_000,
-                max_output: 0,
-                ..Capabilities::default()
-            },
-            catalog_source: ModelCatalogSource::Configured,
         }
     }
 
-    process_setters! {
-        opt {
-            with_credential_resolver -> credential_resolver: CredentialResolver;
-            with_auth_refresher -> auth_refresher: AuthRefresher;
-            with_account_resolver -> account_resolver: AccountResolver;
-            with_account_refresher -> account_refresher: AccountRefresher;
-            with_account_lister -> account_lister: AccountLister;
-        }
-        val {
-            with_catalog_source -> catalog_source: ModelCatalogSource;
-            with_response_header_timeout -> response_header_timeout: Duration;
-            with_idle_timeout -> stream_idle_timeout: Duration;
-        }
-        map {
-            with_model_reasoning_declared -> reasoning_declared: bool;
-            with_model_limits -> limit: ModelLimitOverride;
-            with_model_image_input -> image_input: bool;
-            with_model_sources -> source: ModelCatalogSource;
-        }
-    }
-
-    #[must_use]
-    pub fn with_retry(mut self, v: RetryConfig) -> Self {
-        self.retry = v.normalized();
-        self
-    }
+    super::route::route_builders! {}
 
     /// Tells the bundle process to send this route's requests through an
     /// `http(s)://` proxy (the process does its own HTTP).
@@ -821,66 +747,7 @@ impl ProcessProvider {
 
     #[must_use]
     pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
-        self.prompt_caching = enabled && self.kind.info.prompt_cache;
-        self.caps.prompt_caching = self.prompt_caching;
-        self
-    }
-
-    #[must_use]
-    pub fn with_model_metadata(
-        mut self,
-        entries: impl IntoIterator<Item = (String, ModelMetadata)>,
-    ) -> Self {
-        for (id, m) in entries {
-            self.models.entry(id).or_default().metadata = m;
-        }
-        self
-    }
-
-    #[must_use]
-    pub fn with_model_reasoning_variants(
-        self,
-        i: impl IntoIterator<Item = (String, Vec<String>)>,
-    ) -> Self {
-        let mut any = false;
-        let mut me = self.set_m(i, |r, v| {
-            any |= v.is_some();
-            r.reasoning_variants = v;
-        });
-        me.has_reasoning_variants = any;
-        me
-    }
-
-    #[must_use]
-    pub fn with_model_reasoning_defaults(
-        self,
-        i: impl IntoIterator<Item = (String, Option<ReasoningEffort>)>,
-    ) -> Self {
-        self.set_m(
-            i.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))),
-            |r, v| r.reasoning_default = v,
-        )
-    }
-
-    #[must_use]
-    pub fn with_model_display_names(self, i: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.set_m(
-            i.into_iter().filter(|(_, v)| !v.trim().is_empty()),
-            |r, v| r.display_name = v,
-        )
-    }
-
-    fn set_m<T>(
-        mut self,
-        items: impl IntoIterator<Item = (String, T)>,
-        mut f: impl FnMut(&mut ProcessRouteModel, Option<T>),
-    ) -> Self {
-        for r in self.models.values_mut() {
-            f(r, None);
-        }
-        for (id, v) in items {
-            f(self.models.entry(id).or_default(), Some(v));
-        }
+        self.route.prompt_caching = enabled && self.kind.info.prompt_cache;
         self
     }
 
@@ -889,92 +756,16 @@ impl ProcessProvider {
         self.kind.kind()
     }
 
-    fn served_model_name<'a>(&'a self, model: &'a ModelRef) -> Option<&'a str> {
-        let base = match model.as_str().rsplit_once('#') {
-            Some((h, v)) if !v.is_empty() => h,
-            _ => model.as_str(),
-        };
-        if self.models.get(base).is_some_and(|r| r.served) {
-            return Some(base);
-        }
-        base.split_once('/').and_then(|(p, m)| {
-            (p == self.id && self.models.get(m).is_some_and(|r| r.served)).then_some(m)
-        })
-    }
-
-    fn caps_for_model(&self, row: Option<&ProcessRouteModel>) -> Capabilities {
-        let mut c = self.caps.clone();
-        if let Some(r) = row {
-            if let Some(l) = &r.limit {
-                if l.context > 0 {
-                    c.max_context = l.context;
-                }
-                c.max_output = l.output;
-            }
-            c.cost = r.metadata.cost;
-            c.modalities_input.clone_from(&r.metadata.modalities_input);
-            c.modalities_output
-                .clone_from(&r.metadata.modalities_output);
-            if let Some(t) = r.metadata.tools {
-                c.streaming_tool_calls = t;
-            }
-            if let Some(pc) = r.metadata.prompt_cache {
-                c.prompt_caching = pc;
-            }
-            if let Some(img) = r.image_input {
-                c.image_input = Some(img);
-            }
-        }
-        if self.has_reasoning_variants || row.is_some_and(|r| r.reasoning_default.is_some()) {
-            c.reasoning_request = true;
-        }
-        c
-    }
-
-    fn resolve_model(
-        &self,
-        model: &ModelRef,
-        max_out: Option<u32>,
-    ) -> (
-        Option<&ProcessRouteModel>,
-        ModelRef,
-        Option<u32>,
-        Option<u32>,
-        bool,
-    ) {
-        let served = self.served_model_name(model);
-        let row = served.and_then(|id| self.models.get(id));
-        let caps = row.map(|r| self.caps_for_model(Some(r)));
-        let limit = caps.as_ref().map(|c| c.max_output).filter(|n| *n > 0);
-        let capped = limit.map_or(max_out, |l| Some(max_out.map_or(l, |m| m.min(l))));
-        let images = caps.is_some_and(|c| self.sends_tool_images(&c));
-        (
-            row,
-            served.map_or_else(|| model.clone(), ModelRef::new),
-            limit,
-            capped,
-            images,
-        )
-    }
-
     fn apply_compat(
         &self,
         model: &ModelRef,
         headers: &mut BTreeMap<String, String>,
-        row: Option<&ProcessRouteModel>,
+        row: Option<&RouteModel>,
     ) -> ModelCompat {
         let Some(row) = row else {
             return ModelCompat::default();
         };
-        let reg = crate::provider::registry::embedded_registry();
-        let mut compat = reg
-            .get(self.kind.kind(), model.as_str())
-            .or_else(|| reg.get("deepseek", model.as_str()))
-            .map_or_else(ModelCompat::default, |m| m.compat.clone());
-        compat.overlay(&row.metadata.compat);
-        let orig = std::mem::take(headers);
-        *headers = compat.headers.clone();
-        headers.extend(orig);
+        let mut compat = row.apply_compat(self.kind.kind(), model, headers);
         compat.headers.clear();
         compat
     }
@@ -1013,15 +804,18 @@ impl ProcessProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        let (row, served_model, output_limit, max_output_tokens, images) =
-            self.resolve_model(&req.model, req.max_output_tokens);
+        let (row, served_model, output_limit, max_output_tokens, images) = self
+            .route
+            .resolve_model(&req.model, req.max_output_tokens, |c| {
+                self.sends_tool_images(c)
+            });
         let mut headers = req.headers;
         let compat = self.apply_compat(&served_model, &mut headers, row);
         let compat_json =
             serde_json::to_value(&compat).map_err(|e| ProviderError::Http(e.to_string()))?;
         let prompt_cache = row
             .and_then(|r| r.metadata.prompt_cache)
-            .unwrap_or(self.prompt_caching);
+            .unwrap_or(self.route.prompt_caching);
         let reasoning_effort = req.reasoning.map(|e| e.as_str().to_owned());
 
         // Pin resolved account, effective base_url, and bound headers ONCE for this attempt.
@@ -1046,7 +840,7 @@ impl ProcessProvider {
         let mut params = ProviderStreamStartParams {
             stream_id: String::new(),
             kind: self.route_kind.clone(),
-            provider_id: self.id.clone(),
+            provider_id: self.route.id.clone(),
             base_url: pinned_base_url,
             credential: None,
             session,
@@ -1092,7 +886,7 @@ impl ProcessProvider {
                 .conn
                 .start_provider_stream_ref(&params, self.response_header_timeout)
                 .await
-                .map_err(|e| map_plugin_error(&self.id, e));
+                .map_err(|e| map_plugin_error(&self.route.id, e));
 
             let error = match start_result {
                 Ok(mut handle) => {
@@ -1102,14 +896,14 @@ impl ProcessProvider {
                                 handle,
                                 first,
                                 self.stream_idle_timeout,
-                                self.id.clone(),
+                                self.route.id.clone(),
                             ));
                         }
                         Ok(Some(ProviderStreamFrame::End(None))) => {
                             return Ok(Box::pin(stream::empty()));
                         }
                         Ok(Some(ProviderStreamFrame::End(Some(wire_err)))) => {
-                            map_wire_error(&self.id, wire_err)
+                            map_wire_error(&self.route.id, wire_err)
                         }
                         Ok(Some(ProviderStreamFrame::Closed(reason))) => {
                             ProviderError::Transport(format!("provider process closed: {reason}"))
@@ -1217,11 +1011,11 @@ impl ProcessProvider {
 #[async_trait]
 impl Provider for ProcessProvider {
     fn id(&self) -> &str {
-        &self.id
+        &self.route.id
     }
 
     fn capabilities(&self, m: &ModelRef) -> Option<Capabilities> {
-        Some(self.caps_for_model(self.models.get(self.served_model_name(m)?)))
+        self.route.capabilities(m)
     }
 
     fn sends_tool_images(&self, c: &Capabilities) -> bool {
@@ -1233,55 +1027,17 @@ impl Provider for ProcessProvider {
     }
 
     fn reasoning_default(&self, m: &ModelRef) -> Option<ReasoningEffort> {
-        self.models
-            .get(self.served_model_name(m)?)?
-            .reasoning_default
+        self.route.reasoning_default(m)
     }
 
     fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
-        let s = self.served_model_name(m)?;
-        if e == ReasoningEffort::Off {
-            return Some(true);
-        }
-        if !self.caps.reasoning_request {
-            return Some(false);
-        }
-        let ok = |v: &str| ReasoningEffort::parse(v) == Some(e);
-        Some(
-            self.models
-                .get(s)
-                .and_then(|r| r.reasoning_variants.as_ref())
-                .map_or_else(
-                    || self.kind.reasoning_variant_labels().iter().any(|v| ok(v)),
-                    |vs| vs.iter().any(|v| ok(v)),
-                ),
-        )
+        self.route
+            .supports_reasoning_effort(m, e, || self.kind.reasoning_variant_labels())
     }
 
     fn catalog(&self) -> Vec<ProviderModel> {
-        let def: Vec<String> = if self.caps.reasoning_request {
-            self.kind.reasoning_variant_labels().to_vec()
-        } else {
-            Vec::new()
-        };
-        let mut rows: Vec<_> = self.models.iter().filter(|(_, r)| r.served).collect();
-        rows.sort_unstable_by_key(|(id, _)| *id);
-        rows.into_iter()
-            .map(|(id, r)| {
-                let mut capabilities = self.caps_for_model(Some(r));
-                capabilities.max_context = r.limit.as_ref().map_or(0, |l| l.context);
-                ProviderModel {
-                    provider_id: self.id.clone(),
-                    model_id: id.clone(),
-                    capabilities,
-                    reasoning_variants: r.reasoning_variants.clone().unwrap_or_else(|| def.clone()),
-                    reasoning_default: r.reasoning_default,
-                    reasoning: r.reasoning_declared,
-                    display_name: r.display_name.clone(),
-                    source: r.source.unwrap_or(self.catalog_source),
-                }
-            })
-            .collect()
+        self.route
+            .catalog(|| self.kind.reasoning_variant_labels().to_vec())
     }
 
     fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {

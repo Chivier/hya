@@ -1353,15 +1353,30 @@ fn build_route(
     cred: &ProviderCred,
     pr: Arc<dyn Protocol>,
     kinds: &ProviderKinds,
-    ms: &[ModelEntry],
+    ms: Vec<ModelEntry>,
     sh: bool,
 ) -> anyhow::Result<PlannedRoute> {
     // A model can override the provider's default protocol.
     require_endpoint(kinds, &p.id, pr.kind(), &p.base_url).map_err(anyhow::Error::msg)?;
-    let (pc, ids) = (
-        p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache()),
-        ms.iter().map(|m| m.id.clone()),
-    );
+    let pc = p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache());
+    // merge_models guarantees one row per ID. Transfer each row into its route
+    // without cloning the model or traversing the catalog for each column.
+    let models = ms.into_iter().map(|m| {
+        let limited = m.limit.context > 0 || m.limit.output > 0;
+        (
+            m.id,
+            crate::provider::RouteModel {
+                metadata: m.meta,
+                source: Some(m.source),
+                reasoning_variants: Some(m.variants),
+                reasoning_default: m.default_effort,
+                limit: limited.then_some(m.limit),
+                display_name: m.display_name.filter(|n| !n.trim().is_empty()),
+                image_input: m.image_input,
+                reasoning_declared: m.reasoning_declared,
+            },
+        )
+    });
     let live_auth = |proto_kind: &str| -> Option<Arc<LiveAuth>> {
         let auth_path = crate::app::auth::auth_file_path();
         if auth_path.is_none() && p.accounts.is_empty() {
@@ -1410,108 +1425,55 @@ fn build_route(
             proto: proto_kind.into(),
         }))
     };
+    macro_rules! finish {
+        ($route:expr, $variant:ident) => {{
+            let mut r = $route
+                .with_models(models)
+                .with_prompt_cache(pc)
+                .with_retry(p.retry)
+                .with_proxy(p.proxy.clone());
+            if let Some(live) = live_auth(r.kind()) {
+                let l2 = Arc::clone(&live);
+                let l3 = Arc::clone(&live);
+                r = r
+                    .with_account_resolver(Arc::new(move |sel| {
+                        let l = Arc::clone(&l2);
+                        Box::pin(async move { l.resolve_account(sel.as_deref()).await })
+                    }))
+                    .with_account_refresher(Arc::new(move |sel, s| {
+                        let l = Arc::clone(&l3);
+                        Box::pin(async move { l.refresh_account(sel.as_deref(), s).await })
+                    }))
+                    .with_account_lister(Arc::new(move || live.list_candidates()));
+            }
+            Ok(PlannedRoute::$variant(Arc::new(r)))
+        }};
+    }
+
     if let Some(pk) = kinds.process_provider(pr.kind()) {
-        let mut r = crate::provider::ProcessProvider::new(
+        let r = crate::provider::ProcessProvider::new(
             p.id.clone(),
             Arc::clone(pk),
             Some(&p.kind),
             &p.base_url,
             cred.route(),
-            ids,
-        )
-        .with_model_metadata(ms.iter().map(|m| (m.id.clone(), m.meta.clone())))
-        .with_prompt_cache(pc)
-        .with_catalog_source(MCS::Configured)
-        .with_retry(p.retry)
-        .with_proxy(p.proxy.clone())
-        .with_model_sources(ms.iter().map(|m| (m.id.clone(), m.source)))
-        .with_model_reasoning_variants(ms.iter().map(|m| (m.id.clone(), m.variants.clone())))
-        .with_model_reasoning_defaults(ms.iter().map(|m| (m.id.clone(), m.default_effort)))
-        .with_model_limits(
-            ms.iter()
-                .filter(|m| m.limit.context > 0 || m.limit.output > 0)
-                .map(|m| (m.id.clone(), m.limit.clone())),
-        )
-        .with_model_display_names(
-            ms.iter()
-                .filter_map(|m| m.display_name.clone().map(|n| (m.id.clone(), n))),
-        )
-        .with_model_image_input(
-            ms.iter()
-                .filter_map(|m| m.image_input.map(|i| (m.id.clone(), i))),
-        )
-        .with_model_reasoning_declared(
-            ms.iter()
-                .filter_map(|m| m.reasoning_declared.map(|d| (m.id.clone(), d))),
+            [],
         );
-        if let Some(live) = live_auth(r.kind()) {
-            let l2 = Arc::clone(&live);
-            let l3 = Arc::clone(&live);
-            r = r
-                .with_account_resolver(Arc::new(move |sel| {
-                    let l = Arc::clone(&l2);
-                    Box::pin(async move { l.resolve_account(sel.as_deref()).await })
-                }))
-                .with_account_refresher(Arc::new(move |sel, s| {
-                    let l = Arc::clone(&l3);
-                    Box::pin(async move { l.refresh_account(sel.as_deref(), s).await })
-                }))
-                .with_account_lister(Arc::new(move || live.list_candidates()));
-        }
-        return Ok(PlannedRoute::Process(Arc::new(r)));
+        return finish!(r, Process);
     }
     let mut r = if kinds
         .protocol("openai")
         .is_some_and(|b| Arc::ptr_eq(b, &pr))
     {
-        HttpProvider::new_openai_chat(p.id.clone(), &p.base_url, cred.route(), ids)
+        HttpProvider::new_openai_chat(p.id.clone(), &p.base_url, cred.route(), [])
     } else {
-        HttpProvider::new(p.id.clone(), pr, &p.base_url, cred.route(), ids)
+        HttpProvider::new(p.id.clone(), pr, &p.base_url, cred.route(), [])
     }?
-    .with_model_metadata(ms.iter().map(|m| (m.id.clone(), m.meta.clone())))
-    .with_prompt_cache(pc)
-    .with_session_headers(sh)
-    .with_catalog_source(MCS::Configured)
-    .with_retry(p.retry)
-    .with_proxy(p.proxy.clone())
-    .with_model_sources(ms.iter().map(|m| (m.id.clone(), m.source)))
-    .with_model_reasoning_variants(ms.iter().map(|m| (m.id.clone(), m.variants.clone())))
-    .with_model_reasoning_defaults(ms.iter().map(|m| (m.id.clone(), m.default_effort)))
-    .with_model_limits(
-        ms.iter()
-            .filter(|m| m.limit.context > 0 || m.limit.output > 0)
-            .map(|m| (m.id.clone(), m.limit.clone())),
-    )
-    .with_model_display_names(
-        ms.iter()
-            .filter_map(|m| m.display_name.clone().map(|n| (m.id.clone(), n))),
-    )
-    .with_model_image_input(
-        ms.iter()
-            .filter_map(|m| m.image_input.map(|i| (m.id.clone(), i))),
-    )
-    .with_model_reasoning_declared(
-        ms.iter()
-            .filter_map(|m| m.reasoning_declared.map(|d| (m.id.clone(), d))),
-    );
+    .with_session_headers(sh);
     if let Some(c) = kinds.host_codec(r.kind()) {
         r = r.with_host_codec(c.clone());
     }
-    if let Some(live) = live_auth(r.kind()) {
-        let l2 = Arc::clone(&live);
-        let l3 = Arc::clone(&live);
-        r = r
-            .with_account_resolver(Arc::new(move |sel| {
-                let l = Arc::clone(&l2);
-                Box::pin(async move { l.resolve_account(sel.as_deref()).await })
-            }))
-            .with_account_refresher(Arc::new(move |sel, s| {
-                let l = Arc::clone(&l3);
-                Box::pin(async move { l.refresh_account(sel.as_deref(), s).await })
-            }))
-            .with_account_lister(Arc::new(move || live.list_candidates()));
-    }
-    Ok(PlannedRoute::Http(Arc::new(r)))
+    finish!(r, Http)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1911,11 +1873,11 @@ fn plan_one(
             state,
         });
     }
-    let mut parts: Vec<(&str, Vec<ModelEntry>)> = Vec::new();
-    for m in &merged {
+    let mut parts: Vec<(String, Vec<ModelEntry>)> = Vec::new();
+    for m in merged {
         match parts.iter_mut().find(|(k, _)| *k == m.kind) {
-            Some((_, v)) => v.push(m.clone()),
-            None => parts.push((&m.kind, vec![m.clone()])),
+            Some((_, v)) => v.push(m),
+            None => parts.push((m.kind.clone(), vec![m])),
         }
     }
     parts.sort_by_key(|(k, _)| usize::from(*k != pr.kind()));
@@ -1924,9 +1886,9 @@ fn plan_one(
         let route = build_route(
             &p,
             cred,
-            kind_proto(kinds, &p.id, kind)?,
+            kind_proto(kinds, &p.id, &kind)?,
             kinds,
-            &part,
+            part,
             kind == pr.kind(),
         )?;
         models.extend(route.catalog());
