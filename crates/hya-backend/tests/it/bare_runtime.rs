@@ -31,12 +31,13 @@ impl Drop for RecordingProvider {
 
 impl RecordingProvider {
     async fn start(reply_text: &'static str) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::scripted(reply_text, false).await
+        Self::scripted(reply_text, false, "stop").await
     }
 
     async fn scripted(
         reply_text: &'static str,
         request_write: bool,
+        finish_reason: &'static str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}/v1", listener.local_addr()?);
@@ -79,7 +80,7 @@ impl RecordingProvider {
                         "choices": [{
                             "index": 0,
                             "delta": {},
-                            "finish_reason": if first { "tool_calls" } else { "stop" }
+                            "finish_reason": if first { "tool_calls" } else { finish_reason }
                         }],
                         "usage": {
                             "prompt_tokens": 12,
@@ -183,7 +184,7 @@ async fn headless_write_uses_a_process_local_fallback_and_respects_policy() -> T
     let scratch = Scratch::new("hya-headless-permissions")?;
     let work = scratch.0.join("work");
     fs::create_dir_all(&work)?;
-    let provider = RecordingProvider::scripted("finished", true).await?;
+    let provider = RecordingProvider::scripted("finished", true, "stop").await?;
     write_fake_provider_config(&scratch, &provider.base_url)?;
     let path = scratch.0.join("config/hya/permissions.toml");
     for (policy, yolo, expected) in [
@@ -229,6 +230,35 @@ async fn headless_write_uses_a_process_local_fallback_and_respects_policy() -> T
         }
         assert_eq!(fs::read_to_string(&path)?, config);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_flushes_finish_events_before_failing_on_provider_error() -> TestResult {
+    let scratch = Scratch::new("hya-exec-provider-error")?;
+    let provider = RecordingProvider::scripted("partial answer", false, "error").await?;
+    write_fake_provider_config(&scratch, &provider.base_url)?;
+
+    let mut cmd = scratch.hya();
+    cmd.args(["--bare", "--pure", "exec", "--ephemeral", "--json", "test"]);
+    let output = run_bounded(&mut cmd, Duration::from_secs(20))?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let events = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    for kind in ["step_finished", "message_finished"] {
+        assert!(
+            events.iter().any(|row| {
+                let event = &row["event"];
+                event["type"] == kind
+                    && event["finish"] == "error"
+                    && (kind != "message_finished" || event["role"] == "assistant")
+            }),
+            "{stdout}"
+        );
+    }
+    assert_eq!(output.status.code(), Some(1));
     Ok(())
 }
 
