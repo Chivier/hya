@@ -2736,6 +2736,48 @@ async fn durable_barrier_retries_lock_contention_on_first_write() {
     assert_eq!(event_log_rows(&mut external).await, 1);
 }
 
+async fn check_durable_barrier_deadlines(
+    store: &SessionStore,
+    session: SessionId,
+    timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    cancel_after: Duration,
+    expiry_slack: Duration,
+) {
+    let started = Instant::now();
+    let cancelled = {
+        let barrier = store.append_durable_barrier(titled(session, "cancelled"), cancel);
+        let cancel_soon = async {
+            tokio::time::sleep(cancel_after).await;
+            cancel.cancel();
+        };
+        tokio::join!(barrier, cancel_soon).0
+    };
+    assert!(
+        matches!(cancelled, Err(StoreError::StoreDegraded { .. })),
+        "{cancelled:?}"
+    );
+    assert!(started.elapsed() < 3 * timeout, "{:?}", started.elapsed());
+
+    let bound = timeout * DURABLE_BARRIER_WAIT_FACTOR;
+    let started = Instant::now();
+    let expired = store
+        .append_durable_barrier(
+            titled(session, "expired"),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    let waited = started.elapsed();
+    assert!(
+        matches!(expired, Err(StoreError::StoreDegraded { .. })),
+        "{expired:?}"
+    );
+    assert!(
+        waited >= bound && waited < bound + expiry_slack,
+        "{waited:?}"
+    );
+}
+
 #[tokio::test]
 async fn durable_barrier_fails_on_cancel_and_after_its_bound() {
     let timeout = Duration::from_millis(100);
@@ -2752,32 +2794,15 @@ async fn durable_barrier_fails_on_cancel_and_after_its_bound() {
     assert!(store.write_queue_metrics().unwrap().degraded);
 
     let cancel = tokio_util::sync::CancellationToken::new();
-    let started = Instant::now();
-    let cancelled = {
-        let barrier = store.append_durable_barrier(titled(session, "cancelled"), &cancel);
-        let cancel_soon = async {
-            tokio::time::sleep(timeout / 2).await;
-            cancel.cancel();
-        };
-        tokio::join!(barrier, cancel_soon).0
-    };
-    assert!(matches!(cancelled, Err(StoreError::StoreDegraded { .. })));
-    assert!(started.elapsed() < 3 * timeout, "{:?}", started.elapsed());
-
-    let bound = timeout * DURABLE_BARRIER_WAIT_FACTOR;
-    let started = Instant::now();
-    let expired = store
-        .append_durable_barrier(
-            titled(session, "expired"),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-    let waited = started.elapsed();
-    assert!(matches!(expired, Err(StoreError::StoreDegraded { .. })));
-    assert!(
-        waited >= bound && waited < bound + Duration::from_secs(2),
-        "{waited:?}"
-    );
+    check_durable_barrier_deadlines(
+        &store,
+        session,
+        timeout,
+        &cancel,
+        timeout / 2,
+        Duration::from_secs(2),
+    )
+    .await;
 
     unlock(&mut external).await;
     assert!(matches!(
@@ -2834,32 +2859,8 @@ async fn durable_barrier_bound_and_cancel_hold_while_admission_is_full() {
     assert_eq!(inner.bulk_budget.ops.available_permits(), 0);
 
     let cancel = tokio_util::sync::CancellationToken::new();
-    let started = Instant::now();
-    let cancelled = {
-        let barrier = store.append_durable_barrier(titled(session, "cancelled"), &cancel);
-        let cancel_soon = async {
-            tokio::time::sleep(timeout / 2).await;
-            cancel.cancel();
-        };
-        tokio::join!(barrier, cancel_soon).0
-    };
-    assert!(matches!(cancelled, Err(StoreError::StoreDegraded { .. })));
-    assert!(started.elapsed() < 3 * timeout, "{:?}", started.elapsed());
-
-    let bound = timeout * DURABLE_BARRIER_WAIT_FACTOR;
-    let started = Instant::now();
-    let expired = store
-        .append_durable_barrier(
-            titled(session, "expired"),
-            &tokio_util::sync::CancellationToken::new(),
-        )
+    check_durable_barrier_deadlines(&store, session, timeout, &cancel, timeout / 2, 3 * timeout)
         .await;
-    let waited = started.elapsed();
-    assert!(matches!(expired, Err(StoreError::StoreDegraded { .. })));
-    assert!(
-        waited >= bound && waited < bound + 3 * timeout,
-        "{waited:?}"
-    );
 
     unlock(&mut external).await;
     assert!(matches!(
@@ -2875,41 +2876,11 @@ async fn durable_barrier_first_write_lock_fails_degraded_within_one_attempt_of_i
     let (_db, store, mut external) = Db::open(timeout).await;
     lock(&mut external).await;
     let session = SessionId::new();
-    let bound = timeout * DURABLE_BARRIER_WAIT_FACTOR;
 
     // Cancelling during the first attempt takes effect when that attempt returns.
     let cancel = tokio_util::sync::CancellationToken::new();
-    let started = Instant::now();
-    let cancelled = {
-        let barrier = store.append_durable_barrier(titled(session, "cancelled"), &cancel);
-        let cancel_soon = async {
-            tokio::time::sleep(timeout / 20).await;
-            cancel.cancel();
-        };
-        tokio::join!(barrier, cancel_soon).0
-    };
-    assert!(
-        matches!(cancelled, Err(StoreError::StoreDegraded { .. })),
-        "{cancelled:?}"
-    );
-    assert!(started.elapsed() < 3 * timeout, "{:?}", started.elapsed());
-
-    let started = Instant::now();
-    let expired = store
-        .append_durable_barrier(
-            titled(session, "expired"),
-            &tokio_util::sync::CancellationToken::new(),
-        )
+    check_durable_barrier_deadlines(&store, session, timeout, &cancel, timeout / 20, 3 * timeout)
         .await;
-    let waited = started.elapsed();
-    assert!(
-        matches!(expired, Err(StoreError::StoreDegraded { .. })),
-        "{expired:?}"
-    );
-    assert!(
-        waited >= bound && waited < bound + 3 * timeout,
-        "{waited:?}"
-    );
 
     unlock(&mut external).await;
     assert_eq!(event_log_rows(&mut external).await, 0);
