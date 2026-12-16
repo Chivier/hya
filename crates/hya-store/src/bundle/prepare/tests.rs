@@ -2,7 +2,7 @@
 
 #[path = "../../../../../tests/fixtures/bundle_source.rs"]
 mod bundle_source;
-use bundle_source::bundle_source;
+use bundle_source::{assert_invalid_manifest, bundle_source};
 
 use crate::bundle::{
     AgentRole, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
@@ -53,11 +53,10 @@ resources:
   ]
 }"#,
     );
-    assert!(matches!(
+    assert_invalid_manifest!(
         prepare_package(source),
-        Err(BundleError::InvalidManifest { detail, .. })
-            if detail.contains("`chat_params_scope` requires the `chat.params` resource ID")
-    ));
+        "`chat_params_scope` requires the `chat.params` resource ID"
+    );
 }
 
 fn standardized_v2_js_process_bundle_prepares_and_round_trips() -> Result<(), BundleError> {
@@ -390,10 +389,7 @@ runtime:
 "#,
         "src/index.ts" => "export {};\n",
     );
-    assert!(matches!(
-        prepare_package(managed_bad),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("mode: process")
-    ));
+    assert_invalid_manifest!(prepare_package(managed_bad), "mode: process");
 
     // Reject capabilities on claude JS mode.
     let claude_bad = bundle_source!("js-claude-prov",
@@ -407,10 +403,7 @@ runtime:
   capabilities: [providers]
 "#,
     );
-    assert!(matches!(
-        prepare_package(claude_bad),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("mode: process")
-    ));
+    assert_invalid_manifest!(prepare_package(claude_bad), "mode: process");
 
     // Reject non-provider capabilities on kind: js.
     for cap in ["tools", "hooks", "services", "drivers"] {
@@ -432,19 +425,13 @@ runtime:
     let dup_cap = bundle_source!("js-dup-cap",
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-dup-cap, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [providers, providers]\n",
     );
-    assert!(matches!(
-        prepare_package(dup_cap),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("duplicate capability")
-    ));
+    assert_invalid_manifest!(prepare_package(dup_cap), "duplicate capability");
 
     // Reject native-only fields on kind: js.
     let native_field = bundle_source!("js-abi",
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-abi, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  abi_version: 3\n  command: [bun, run, index.ts]\n  capabilities: [providers]\n",
     );
-    assert!(matches!(
-        prepare_package(native_field),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("native fields")
-    ));
+    assert_invalid_manifest!(prepare_package(native_field), "native fields");
     Ok(())
 }
 
@@ -459,36 +446,27 @@ extensions:
   process: { kind: bun, command: [bun, run, index.ts] }
 "#,
     );
-    assert!(matches!(
+    assert_invalid_manifest!(
         prepare_package(legacy_extensions),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("unknown field `extensions`")
-    ));
+        "unknown field `extensions`"
+    );
 
     // 2. Missing schema_version and schema_version: 1 both rejected
     let missing_schema = bundle_source!("missing-schema",
         "bundle.yaml" => "kind: Bundle\nidentity: { id: acme/missing, version: 1.0.0, publisher: acme }\n",
     );
-    assert!(matches!(
-        prepare_package(missing_schema),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("schema_version: 2")
-    ));
+    assert_invalid_manifest!(prepare_package(missing_schema), "schema_version: 2");
 
     let v1_schema = bundle_source!("v1-schema",
         "bundle.yaml" => "kind: Bundle\nschema_version: 1\nidentity: { id: acme/v1, version: 1.0.0, publisher: acme }\n",
     );
-    assert!(matches!(
-        prepare_package(v1_schema),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("schema_version `1`")
-    ));
+    assert_invalid_manifest!(prepare_package(v1_schema), "schema_version `1`");
 
     // 3. Unsupported schema_version
     let bad_schema = bundle_source!("bad-schema",
         "bundle.yaml" => "kind: Bundle\nschema_version: 99\nidentity: { id: acme/bad, version: 1.0.0, publisher: acme }\n",
     );
-    assert!(matches!(
-        prepare_package(bad_schema),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("schema_version")
-    ));
+    assert_invalid_manifest!(prepare_package(bad_schema), "schema_version");
 
     // 4. tool.execute.before with fail_open rejected
     let bad_hook = bundle_source!("bad-hook",
@@ -503,20 +481,14 @@ assets: [{ id: index, path: index.ts }]
         "index.ts" => "export {}\n",
         "hooks/hooks.json" => r#"{"schema_version":1,"hooks":[{"event":"tool.execute.before","handler":{"kind":"rpc","method":"hook/tool.execute.before"},"failure_mode":"fail_open"}]}"#,
     );
-    assert!(matches!(
-        prepare_package(bad_hook),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("fail_closed")
-    ));
+    assert_invalid_manifest!(prepare_package(bad_hook), "fail_closed");
 
     // 5. MCP declaring both command and url rejected
     let bad_mcp = bundle_source!("bad-mcp",
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-mcp, version: 1.0.0, publisher: acme }\nresources:\n  mcp: [{ id: both, path: mcp/both.json }]\n",
         "mcp/both.json" => r#"{"command":["node","srv.js"],"url":"https://example.com"}"#,
     );
-    assert!(matches!(
-        prepare_package(bad_mcp),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("not both")
-    ));
+    assert_invalid_manifest!(prepare_package(bad_mcp), "not both");
 
     // 6. Tool descriptor name mismatch rejected
     let bad_tool = bundle_source!("bad-tool",
@@ -530,10 +502,7 @@ resources:
         "src/index.ts" => "export {}\n",
         "tools/search.json" => r#"{"schema_version":1,"name":"other","description":"Mismatch"}"#,
     );
-    assert!(matches!(
-        prepare_package(bad_tool),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("declares name")
-    ));
+    assert_invalid_manifest!(prepare_package(bad_tool), "declares name");
 }
 
 fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
@@ -545,22 +514,18 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad, version: 1.0.0, publisher: acme }\n",
         "exposure.yaml" => exposure_yaml.as_slice(),
     );
-    assert!(matches!(
+    assert_invalid_manifest!(
         prepare_package(undeclared),
-        Err(BundleError::InvalidManifest { detail, .. })
-            if detail.contains("exposure.yaml") && detail.contains("schema_version 2")
-    ));
+        "exposure.yaml",
+        "schema_version 2"
+    );
 
     // 2. Undeclared nested `sub/exposure.yaml` rejected.
     let nested = bundle_source!("nested-exposure",
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-nested, version: 1.0.0, publisher: acme }\n",
         "sub/exposure.yaml" => exposure_yaml.as_slice(),
     );
-    assert!(matches!(
-        prepare_package(nested),
-        Err(BundleError::InvalidManifest { detail, .. })
-            if detail.contains("exposure.yaml") && detail.contains("schema_version 2")
-    ));
+    assert_invalid_manifest!(prepare_package(nested), "exposure.yaml", "schema_version 2");
 
     // 3. `exposure.yaml` declared under `assets:` rejected (with `id: exposure` or any id).
     for asset_id in ["exposure", "legacy-policy"] {
@@ -571,11 +536,11 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
             "bundle.yaml" => yaml,
             "exposure.yaml" => exposure_yaml.as_slice(),
         );
-        assert!(matches!(
+        assert_invalid_manifest!(
             prepare_package(declared),
-            Err(BundleError::InvalidManifest { detail, .. })
-                if detail.contains("exposure.yaml") && detail.contains("schema_version 2")
-        ));
+            "exposure.yaml",
+            "schema_version 2"
+        );
     }
 
     // 4. `assets:` declaring `id: exposure` or alias `exposure` on another filename rejected.
@@ -583,21 +548,13 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-id, version: 1.0.0, publisher: acme }\nassets:\n  - { id: exposure, path: policy.yaml }\n",
         "policy.yaml" => exposure_yaml.as_slice(),
     );
-    assert!(matches!(
-        prepare_package(by_id),
-        Err(BundleError::InvalidManifest { detail, .. })
-            if detail.contains("exposure") && detail.contains("schema_version 2")
-    ));
+    assert_invalid_manifest!(prepare_package(by_id), "exposure", "schema_version 2");
 
     let by_alias = bundle_source!("exposure-asset-alias",
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/bad-alias, version: 1.0.0, publisher: acme }\nassets:\n  - { id: policy, path: policy.yaml, aliases: [exposure] }\n",
         "policy.yaml" => exposure_yaml.as_slice(),
     );
-    assert!(matches!(
-        prepare_package(by_alias),
-        Err(BundleError::InvalidManifest { detail, .. })
-            if detail.contains("exposure") && detail.contains("schema_version 2")
-    ));
+    assert_invalid_manifest!(prepare_package(by_alias), "exposure", "schema_version 2");
 
     // 5. All first-party built-in bundles now use schema_version 2 `resources.tools`;
     // `exposure.yaml` is rejected universally, including for first-party ids.
@@ -607,14 +564,14 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
     );
     let policy =
         format!("schema_version: 1\nidentity: {former_id}\nprotected_names: []\ntools: []\n");
-    assert!(matches!(
+    assert_invalid_manifest!(
         prepare_package(bundle_source!(former_id,
             "bundle.yaml" => manifest,
             "exposure.yaml" => policy,
         )),
-        Err(BundleError::InvalidManifest { detail, .. })
-            if detail.contains("exposure.yaml") && detail.contains("schema_version 2")
-    ));
+        "exposure.yaml",
+        "schema_version 2"
+    );
     Ok(())
 }
 

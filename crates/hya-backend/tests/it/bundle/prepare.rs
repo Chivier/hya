@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::bundle_source::bundle_source;
+use crate::bundle_source::{assert_invalid_manifest, bundle_source};
 use hya_backend::bundle::prepare::{package_closure, prepare_package};
 use hya_backend::bundle::{
     BundleCatalog, BundleError, BundleSource, HandoffPolicy, PreparedCatalog, SourceFile,
@@ -192,10 +192,7 @@ fn old_agent_bundle_kind_agentless_multi_agent_and_mixed_catalog() {
     let rust_ext = prepare_package(bundle_source!("plugin-rust",
         "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugins-rust, version: 1.0.0, publisher: hya }\nextensions:\n  rust: [{ id: runtime, path: runtime.rs }]\n",
     ));
-    assert!(matches!(
-        rust_ext,
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("unknown field `extensions`")
-    ));
+    assert_invalid_manifest!(rust_ext, "unknown field `extensions`");
 }
 
 fn static_skill_round_trips_and_malformed_declarations_are_rejected() {
@@ -504,12 +501,12 @@ fn manifest_schemas_prepare_round_trip_and_reject_invalid() {
                 if source_name == "hya/schema-demo" && detail.contains(scheme)
         ));
     }
-    assert!(matches!(
+    assert_invalid_manifest!(
         prepare_package(schema_bundle(Some(
             "schemas:\n  - scheme: db\n    tool: query\n  - scheme: db\n    tool: query\n    writable: true\n"
         ))),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("more than once")
-    ));
+        "more than once"
+    );
 }
 
 fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
@@ -534,10 +531,7 @@ fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
 
     for command in ["[]", "[\"\"]", "[\"bun\", \"\"]"] {
         let block = format!("  kind: js\n  mode: process\n  command: {command}\n");
-        assert!(matches!(
-            prepare_package(process_bundle(Some(&block))),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("command")
-        ));
+        assert_invalid_manifest!(prepare_package(process_bundle(Some(&block))), "command");
     }
     assert!(matches!(
         prepare_package(process_bundle(Some(
@@ -610,13 +604,13 @@ fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
         r#"{"command": ["x"], "args": [1]}"#,
         r#"{"command": "python3"}"#,
     ] {
-        assert!(matches!(
+        assert_invalid_manifest!(
             prepare_package(mcp_bundle(
                 "    - id: vecdb\n      path: mcp/vecdb.json\n",
                 &[("mcp/vecdb.json", content)],
             )),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("mcp/vecdb.json")
-        ));
+            "mcp/vecdb.json"
+        );
     }
 }
 
@@ -635,10 +629,7 @@ fn manifest_self_check_prepares_with_default_timeout_and_rejects_invalid() {
                 "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/check, version: 1.0.0, publisher: acme }}\ncheck: {check}\n"
             ),
         );
-        assert!(matches!(
-            prepare_package(src),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("check.")
-        ));
+        assert_invalid_manifest!(prepare_package(src), "check.");
     }
 }
 
@@ -659,10 +650,13 @@ fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
         md(markers, "agent.md"),
         Err(BundleError::UnsupportedSource { .. })
     ));
-    assert!(matches!(
-        md(&format!("api_version: hya.agent-bundle/v1\n{markers}"), "bundle.hya.md"),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("api_version")
-    ));
+    assert_invalid_manifest!(
+        md(
+            &format!("api_version: hya.agent-bundle/v1\n{markers}"),
+            "bundle.hya.md"
+        ),
+        "api_version"
+    );
     assert!(matches!(
         md(
             &markers.replace("kind: Bundle\nschema_version: 2\n", ""),
@@ -1117,10 +1111,7 @@ fn tui_manifest_validation_canonicalization_and_compatibility() {
             "tui.permissions",
         ),
     ] {
-        assert!(matches!(
-            prepare_package(tui_src(&tui, file)),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains(needle)
-        ));
+        assert_invalid_manifest!(prepare_package(tui_src(&tui, file)), needle);
     }
 }
 

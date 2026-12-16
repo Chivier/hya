@@ -722,6 +722,41 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
 
+    fn model_window(max_context: u32, usage_reporting: bool) -> ModelWindow {
+        ModelWindow {
+            max_context,
+            usage_reporting,
+            reasoning_replay: ReasoningReplayPolicy::None,
+            sends_tool_images: false,
+        }
+    }
+
+    fn context<'a>(
+        session: SessionId,
+        message: MessageId,
+        model: &'a ModelRef,
+        projection: &'a Projection,
+        log: &'a dyn SessionLog,
+        transcript: &'a dyn Transcript,
+    ) -> RewriteCtx<'a> {
+        RewriteCtx {
+            session,
+            message,
+            model,
+            projection,
+            log,
+            transcript,
+            token_accounting: TokenAccountingMode::Estimate,
+            workdir: Path::new("/w"),
+            pressure: None,
+            window: None,
+            overhead_tokens: 0,
+            hooks: None,
+            models: None,
+            todo_offered: false,
+        }
+    }
+
     struct MemLog(Mutex<Projection>);
     impl MemLog {
         fn push_user(&self, session: SessionId, text: String) {
@@ -1000,25 +1035,10 @@ mod tests {
             let (stalled, summarizer) = (StalledSummarizer, FakeSummarizer(None));
             let models: &dyn ModelHost = if aborted { &stalled } else { &summarizer };
             let cx = RewriteCtx {
-                session,
-                message,
-                model: &model,
-                projection: &proj,
-                window: Some(ModelWindow {
-                    max_context: 100,
-                    usage_reporting: false,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                pressure: None,
-                overhead_tokens: 0,
-                token_accounting: TokenAccountingMode::Estimate,
-                log: &failing,
-                transcript: &transcript,
+                window: Some(model_window(100, false)),
                 models: Some(models),
                 hooks: Some(&engine),
-                todo_offered: false,
-                workdir: Path::new("/w"),
+                ..context(session, message, &model, &proj, &failing, &transcript)
             };
             // A stream client other than the caller of the compaction.
             let mut stream = engine.bus().subscribe_session_arc(session);
@@ -1080,25 +1100,10 @@ mod tests {
             log.append(session, events).await.unwrap();
             let proj = log.projection(session).await.unwrap();
             let cx = RewriteCtx {
-                session,
-                message,
-                model: &model,
-                projection: &proj,
-                window: Some(ModelWindow {
-                    max_context: 100,
-                    usage_reporting: false,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                pressure: None,
-                overhead_tokens: 0,
-                token_accounting: TokenAccountingMode::Estimate,
-                log: &log,
-                transcript: &transcript,
+                window: Some(model_window(100, false)),
                 models: Some(&summarizer),
                 hooks: Some(&engine),
-                todo_offered: false,
-                workdir: Path::new("/w"),
+                ..context(session, message, &model, &proj, &log, &transcript)
             };
             let mut stream = engine.bus().subscribe_session_arc(session);
             let mut durable = engine.bus().subscribe();
@@ -1186,25 +1191,12 @@ mod tests {
 
         let proj = log.snap();
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message: a2,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &proj,
-            pressure: None,
-            window: Some(ModelWindow {
-                max_context: 500,
-                usage_reporting: false,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
+            window: Some(model_window(500, false)),
             overhead_tokens: 180,
-            token_accounting: TokenAccountingMode::Estimate,
             hooks: Some(&hooks),
             models: Some(&summarizer),
             todo_offered: true,
+            ..context(session, a2, &model, &proj, &log, &transcript)
         };
         assert!(before_round(cx, &[]).await.unwrap());
         assert!(
@@ -1219,12 +1211,7 @@ mod tests {
         let proj = log.snap();
         let cx_over = RewriteCtx {
             projection: &proj,
-            window: Some(ModelWindow {
-                max_context: 100,
-                usage_reporting: false,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
+            window: Some(model_window(100, false)),
             ..cx
         };
         assert!(before_round(cx_over, &[]).await.unwrap());
@@ -1392,20 +1379,8 @@ mod tests {
         let first_sum = FakeSummarizer(Some("handoff v1".into()));
         let proj = log.snap();
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message: a2,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &proj,
-            pressure: None,
-            window: None,
-            overhead_tokens: 0,
-            token_accounting: TokenAccountingMode::Estimate,
-            hooks: None,
             models: Some(&first_sum),
-            todo_offered: false,
+            ..context(session, a2, &model, &proj, &log, &transcript)
         };
         assert!(rewrite_now(cx, &[]).await.unwrap());
 
@@ -1529,25 +1504,9 @@ mod tests {
                     .unwrap();
                 let forked = engine.read_projection(fork).await.unwrap();
                 let cx = RewriteCtx {
-                    log: &log,
-                    transcript: &transcript,
-                    session: fork,
-                    message: retained,
-                    model: &model,
-                    workdir: Path::new("/w"),
-                    projection: &forked,
-                    pressure: None,
-                    window: Some(ModelWindow {
-                        max_context: 10_000,
-                        usage_reporting: true,
-                        reasoning_replay: ReasoningReplayPolicy::None,
-                        sends_tool_images: false,
-                    }),
-                    overhead_tokens: 0,
+                    window: Some(model_window(10_000, true)),
                     token_accounting: TokenAccountingMode::Provider,
-                    hooks: None,
-                    models: None,
-                    todo_offered: false,
+                    ..context(fork, retained, &model, &forked, &log, &transcript)
                 };
                 let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
                 assert_eq!(pressure.used, expected as u64);
@@ -1666,25 +1625,16 @@ mod tests {
         let forked = engine.read_projection(fork).await.unwrap();
         let transcript = MemTranscript(model.clone());
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session: fork,
-            message: forked.session.messages.last().unwrap().id,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &forked,
-            pressure: None,
-            window: Some(ModelWindow {
-                max_context: 10_000,
-                usage_reporting: true,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
-            overhead_tokens: 0,
+            window: Some(model_window(10_000, true)),
             token_accounting: TokenAccountingMode::Provider,
-            hooks: None,
-            models: None,
-            todo_offered: false,
+            ..context(
+                fork,
+                forked.session.messages.last().unwrap().id,
+                &model,
+                &forked,
+                &log,
+                &transcript,
+            )
         };
         let messages = transcript.messages(&forked).await.unwrap();
         let resends_folded = messages.iter().any(|message| {
@@ -1762,25 +1712,10 @@ mod tests {
         let summarizer = FakeSummarizer(Some("handoff".into()));
         let before = log.snap();
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &before,
-            pressure: None,
-            window: Some(ModelWindow {
-                max_context: 10_000,
-                usage_reporting: true,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
-            overhead_tokens: 0,
+            window: Some(model_window(10_000, true)),
             token_accounting: TokenAccountingMode::Provider,
-            hooks: None,
             models: Some(&summarizer),
-            todo_offered: false,
+            ..context(session, message, &model, &before, &log, &transcript)
         };
         assert!(rewrite_now(cx, &[]).await.unwrap());
         let part = PartId::new();
@@ -1865,27 +1800,11 @@ mod tests {
             let transcript = MemTranscript(model.clone());
             let summarizer = FakeSummarizer(Some("handoff".into()));
             let proj = log.snap();
-            let window = ModelWindow {
-                max_context: 10_000,
-                usage_reporting: true,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            };
             let cx = RewriteCtx {
-                log: &log,
-                transcript: &transcript,
-                session,
-                message: a2,
-                model: &model,
-                workdir: Path::new("/w"),
-                projection: &proj,
-                pressure: None,
-                window: Some(window),
-                overhead_tokens: 0,
+                window: Some(model_window(10_000, true)),
                 token_accounting: TokenAccountingMode::Auto,
-                hooks: None,
                 models: Some(&summarizer),
-                todo_offered: false,
+                ..context(session, a2, &model, &proj, &log, &transcript)
             };
             assert!(
                 measure(&cx, &proj, false, None)
@@ -1952,25 +1871,9 @@ mod tests {
             let after = log.snap();
             let transcript = MemTranscript(model.clone());
             let cx = RewriteCtx {
-                log: &log,
-                transcript: &transcript,
-                session,
-                message,
-                model: &model,
-                workdir: Path::new("/w"),
-                projection: &after,
-                pressure: None,
-                window: Some(ModelWindow {
-                    max_context: 10_000,
-                    usage_reporting: true,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                overhead_tokens: 0,
+                window: Some(model_window(10_000, true)),
                 token_accounting: TokenAccountingMode::Provider,
-                hooks: None,
-                models: None,
-                todo_offered: false,
+                ..context(session, message, &model, &after, &log, &transcript)
             };
             assert!(recorded_pressure(&after, Some(10_000)).is_none());
             let pressure = measure(&cx, &after, false, None).await.unwrap().unwrap();

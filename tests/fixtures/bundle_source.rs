@@ -6,4 +6,14 @@ macro_rules! bundle_source {
     };
 }
 
-pub(crate) use bundle_source;
+// Match both the error variant and every required fragment of its detail.
+macro_rules! assert_invalid_manifest {
+    ($result:expr, $($fragment:expr),+ $(,)?) => {
+        assert!(matches!(
+            $result,
+            Err(BundleError::InvalidManifest { detail, .. }) if $(detail.contains($fragment))&&+
+        ))
+    };
+}
+
+pub(crate) use {assert_invalid_manifest, bundle_source};
