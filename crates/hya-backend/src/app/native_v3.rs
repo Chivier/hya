@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::host_runtime::AppHostRuntime;
 
-pub(crate) mod hooks;
+mod hooks;
 pub(crate) mod model_provider;
 mod rewrite;
 
@@ -565,65 +565,53 @@ fn require(bundle: &Bundle, cap: Cap) -> Result<(), HostError> {
     )))
 }
 
-#[derive(Clone)]
-enum PeerTarget {
-    Eager(V3Client, u32),
-    Lazy(Arc<LazyLoaded>),
+#[derive(Clone, Copy)]
+pub(crate) enum PeerSource<'a> {
+    Eager(&'a LoadedV3),
+    Lazy(&'a Arc<LazyLoaded>),
 }
 
-pub(crate) trait PeerSource {
-    fn into_peer(self) -> Peer;
-    fn description_ref(&self) -> &w::handshake::DescribeResponse;
-}
+impl<'a> PeerSource<'a> {
+    fn desc(self) -> &'a w::handshake::DescribeResponse {
+        match self {
+            Self::Eager(l) => &l.description,
+            Self::Lazy(l) => &l.description,
+        }
+    }
 
-impl PeerSource for &LoadedV3 {
-    fn into_peer(self) -> Peer {
-        Peer {
-            target: PeerTarget::Eager(self.client(), self.encoding as u32),
-            bundle: self.description.bundle_id.clone(),
+    fn peer(self) -> Peer {
+        match self {
+            Self::Eager(l) => Peer::Eager(
+                l.client(),
+                l.encoding as u32,
+                l.description.bundle_id.clone(),
+            ),
+            Self::Lazy(l) => Peer::Lazy(Arc::clone(l)),
         }
-    }
-    fn description_ref(&self) -> &w::handshake::DescribeResponse {
-        &self.description
-    }
-}
-impl PeerSource for &Arc<LoadedV3> {
-    fn into_peer(self) -> Peer {
-        self.as_ref().into_peer()
-    }
-    fn description_ref(&self) -> &w::handshake::DescribeResponse {
-        &self.description
-    }
-}
-impl PeerSource for &Arc<LazyLoaded> {
-    fn into_peer(self) -> Peer {
-        Peer {
-            target: PeerTarget::Lazy(Arc::clone(self)),
-            bundle: self.description.bundle_id.clone(),
-        }
-    }
-    fn description_ref(&self) -> &w::handshake::DescribeResponse {
-        &self.description
     }
 }
 
 pub(super) type StageBinding<I> = (Arc<EventStager>, fn(&mut I, u64));
 
+/// The lazy peer itself pins the generation, including during asynchronous cleanup.
 #[derive(Clone)]
-pub(crate) struct Peer {
-    target: PeerTarget,
-    bundle: String,
+pub(crate) enum Peer {
+    Eager(V3Client, u32, String),
+    Lazy(Arc<LazyLoaded>),
 }
 
 impl Peer {
-    fn new(source: impl PeerSource) -> Self {
-        source.into_peer()
+    fn bundle(&self) -> &str {
+        match self {
+            Self::Eager(_, _, id) => id,
+            Self::Lazy(l) => &l.description.bundle_id,
+        }
     }
 
     async fn resolve(&self, wait_services: bool) -> Result<(V3Client, u32), HostError> {
-        match &self.target {
-            PeerTarget::Eager(c, e) => Ok((c.clone(), *e)),
-            PeerTarget::Lazy(lazy) => {
+        match self {
+            Self::Eager(c, e, _) => Ok((c.clone(), *e)),
+            Self::Lazy(lazy) => {
                 if wait_services {
                     lazy.wait_services_ready().await;
                 }
@@ -637,9 +625,9 @@ impl Peer {
     }
 
     fn try_resolved(&self) -> Option<(V3Client, u32)> {
-        match &self.target {
-            PeerTarget::Eager(c, e) => Some((c.clone(), *e)),
-            PeerTarget::Lazy(l) => l.get_if_loaded().map(|x| (x.client(), x.encoding as u32)),
+        match self {
+            Self::Eager(c, e, _) => Some((c.clone(), *e)),
+            Self::Lazy(l) => l.get_if_loaded().map(|x| (x.client(), x.encoding as u32)),
         }
     }
 
@@ -1000,72 +988,70 @@ struct Provider {
 }
 type BundleApis = (Vec<SourceApi>, Arc<dyn BundleApiProvider>);
 
-pub(crate) fn apis(
-    bundle: &Bundle,
-    loaded: impl PeerSource,
-) -> Result<Option<BundleApis>, CoreError> {
-    let declares = bundle
-        .runtime()
-        .is_some_and(|r| r.capabilities.contains(&Cap::Apis));
-    let id = &bundle.identity().id;
-    let inv = |m: String| CoreError::Invalid(format!("bundle `{id}` native API: {m}"));
-    let (mut apis, mut handles) = (Vec::<SourceApi>::new(), BTreeMap::new());
-    for reg in &loaded.description_ref().registrations {
-        let Some(w::handshake::registration::Descriptor::Api(desc)) = &reg.descriptor else {
-            continue;
-        };
-        for ep in &desc.endpoints {
-            if handles.insert(ep.id.clone(), reg.handle).is_some() || ep.id.is_empty() {
-                return Err(inv(format!("duplicate or empty endpoint id {:?}", ep.id)));
-            }
-            let method = match w::HttpMethod::try_from(ep.method) {
-                Ok(w::HttpMethod::Get) => ApiMethod::Get,
-                Ok(w::HttpMethod::Post) => ApiMethod::Post,
-                Ok(w::HttpMethod::Put) => ApiMethod::Put,
-                Ok(w::HttpMethod::Patch) => ApiMethod::Patch,
-                Ok(w::HttpMethod::Delete) => ApiMethod::Delete,
-                _ => return Err(inv(format!("unsupported method for {}", ep.id))),
+impl PeerSource<'_> {
+    pub(crate) fn apis(self, bundle: &Bundle) -> Result<Option<BundleApis>, CoreError> {
+        let declares = bundle
+            .runtime()
+            .is_some_and(|r| r.capabilities.contains(&Cap::Apis));
+        let id = &bundle.identity().id;
+        let inv = |m: String| CoreError::Invalid(format!("bundle `{id}` native API: {m}"));
+        let (mut apis, mut handles) = (Vec::<SourceApi>::new(), BTreeMap::new());
+        for reg in &self.desc().registrations {
+            let Some(w::handshake::registration::Descriptor::Api(desc)) = &reg.descriptor else {
+                continue;
             };
-            let scope = match b::ApiScope::try_from(ep.scope) {
-                Ok(b::ApiScope::Session) => ApiScope::Session,
-                Ok(b::ApiScope::Global) => ApiScope::Global,
-                _ => return Err(inv(format!("missing scope for {}", ep.id))),
-            };
-            let path = ApiPathTemplate::parse(&ep.path).map_err(|r| inv(r.to_string()))?;
-            if apis
-                .iter()
-                .any(|e| e.scope == scope && e.method == method && e.path.overlaps(&path))
-            {
-                return Err(inv(format!("overlapping endpoint path {}", ep.path)));
+            for ep in &desc.endpoints {
+                if handles.insert(ep.id.clone(), reg.handle).is_some() || ep.id.is_empty() {
+                    return Err(inv(format!("duplicate or empty endpoint id {:?}", ep.id)));
+                }
+                let method = match w::HttpMethod::try_from(ep.method) {
+                    Ok(w::HttpMethod::Get) => ApiMethod::Get,
+                    Ok(w::HttpMethod::Post) => ApiMethod::Post,
+                    Ok(w::HttpMethod::Put) => ApiMethod::Put,
+                    Ok(w::HttpMethod::Patch) => ApiMethod::Patch,
+                    Ok(w::HttpMethod::Delete) => ApiMethod::Delete,
+                    _ => return Err(inv(format!("unsupported method for {}", ep.id))),
+                };
+                let scope = match b::ApiScope::try_from(ep.scope) {
+                    Ok(b::ApiScope::Session) => ApiScope::Session,
+                    Ok(b::ApiScope::Global) => ApiScope::Global,
+                    _ => return Err(inv(format!("missing scope for {}", ep.id))),
+                };
+                let path = ApiPathTemplate::parse(&ep.path).map_err(|r| inv(r.to_string()))?;
+                if apis
+                    .iter()
+                    .any(|e| e.scope == scope && e.method == method && e.path.overlaps(&path))
+                {
+                    return Err(inv(format!("overlapping endpoint path {}", ep.path)));
+                }
+                apis.push(SourceApi {
+                    id: ep.id.clone(),
+                    method,
+                    scope,
+                    path,
+                    description: ep.description.clone(),
+                    request_schema: None,
+                    response_schema: None,
+                });
             }
-            apis.push(SourceApi {
-                id: ep.id.clone(),
-                method,
-                scope,
-                path,
-                description: ep.description.clone(),
-                request_schema: None,
-                response_schema: None,
-            });
         }
+        if apis.is_empty() {
+            return Ok(None);
+        }
+        if !declares {
+            return Err(inv("registration requires the apis capability".into()));
+        }
+        apis.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Some((
+            apis,
+            Arc::new(Provider {
+                bundle: id.clone(),
+                peer: self.peer(),
+                handles,
+            }),
+        )))
     }
-    if apis.is_empty() {
-        return Ok(None);
-    }
-    if !declares {
-        return Err(inv("registration requires the apis capability".into()));
-    }
-    apis.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(Some((
-        apis,
-        Arc::new(Provider {
-            bundle: id.clone(),
-            peer: Peer::new(loaded),
-            handles,
-        }),
-    )))
 }
-
 impl BundleApiProvider for Provider {
     box_async! { self;
         request(req: BundleApiRequest) -> Result<BundleApiReply, String> { self.request_with_offers(req).await.map(|(r, _)| r) }
@@ -1297,7 +1283,7 @@ impl DynamicUriHandler for Uri {
     }
     box_async! { self;
         read(ctx: DynamicUriCtx<'a>, uri: &'a str) -> Result<DynamicUriContent, HandleError> {
-            let req = Packet::new(b::UriReadRequest { handle: self.handle, context: Some(uri_ctx(&ctx, &self.peer.bundle)), uri: uri.into() });
+            let req = Packet::new(b::UriReadRequest { handle: self.handle, context: Some(uri_ctx(&ctx, self.peer.bundle())), uri: uri.into() });
             let r = self.peer.call(uri_handler::READ, req, ctx.session, None).await.map_err(handle_err)?;
             let bref = r.message.body.as_ref().ok_or_else(|| HandleError::MalformedPath("missing URI body".into()))?;
             let (_, data) = attachment(&r, bref, rpc_error).map_err(handle_err)?;
@@ -1306,7 +1292,7 @@ impl DynamicUriHandler for Uri {
         }
         write(ctx: DynamicUriCtx<'a>, uri: &'a str, content: &'a str) -> Result<Value, HandleError> {
             if !self.desc.writable { return Err(HandleError::PermissionDenied(format!("{uri} is read-only"))); }
-            let mut pkt = Packet::new(b::WriteRequest { handle: self.handle, context: Some(uri_ctx(&ctx, &self.peer.bundle)), uri: uri.into(), content: None });
+            let mut pkt = Packet::new(b::WriteRequest { handle: self.handle, context: Some(uri_ctx(&ctx, self.peer.bundle())), uri: uri.into(), content: None });
             pkt.message.content = Some(pkt.attach(Attachment::Bytes { media: MEDIA_TEXT, data: content.as_bytes().to_vec() }).map_err(|e| handle_err(rpc_error(e)))?);
             let r = self.peer.call(uri_handler::WRITE, pkt, ctx.session, None).await.map_err(handle_err)?;
             Ok(decode_json(&r, r.message.result.as_ref()).map_err(handle_err)?.unwrap_or(Value::Null))
@@ -1325,7 +1311,7 @@ fn collect_exports(
         Registrations::default(),
         Vec::new(),
         HashSet::new(),
-        Peer::new(loaded),
+        Peer::Lazy(Arc::clone(loaded)),
     );
     for exp in &loaded.description.exports {
         let (iface, cap) = match exp.interface.as_str() {

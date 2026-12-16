@@ -285,7 +285,9 @@ async fn invoke_v3_global(
             b.identity().id
         )
     });
-    let (apis, prov) = crate::app::native_v3::apis(b, loaded)?.with_context(missing)?;
+    let (apis, prov) = crate::app::native_v3::PeerSource::Eager(loaded)
+        .apis(b)?
+        .with_context(missing)?;
     let src = crate::engine::SourceApis::from_provider(apis, prov);
     let ep = src
         .apis()

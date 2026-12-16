@@ -688,7 +688,7 @@ async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
         .unwrap(),
     );
     let normalizer = crate::app::native_v3::rewrite::Normalizer {
-        peer: Peer::new(&loaded),
+        peer: crate::app::native_v3::PeerSource::Eager(&loaded).peer(),
         handle: 4,
     };
     let dir = tempfile::tempdir().unwrap();

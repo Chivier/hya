@@ -196,7 +196,9 @@ impl Fixture {
         if install_hooks {
             let loaded = loaded.as_ref().unwrap();
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
-                super::hooks::entries(bundle, loaded, &host, false).unwrap(),
+                PeerSource::Eager(loaded)
+                    .hook_entries(bundle, &host, false)
+                    .unwrap(),
             ));
         }
         if let Some(hook) = extra_hook {
@@ -206,7 +208,7 @@ impl Fixture {
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
         if let Some(loaded) = &loaded {
-            let (apis, provider) = super::apis(bundle, loaded).unwrap().unwrap();
+            let (apis, provider) = PeerSource::Eager(loaded).apis(bundle).unwrap().unwrap();
             engine
                 .runtime_registry()
                 .refresh(|c| {
@@ -899,7 +901,9 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap(),
+        PeerSource::Eager(f.loaded())
+            .hook_entries(&prepared().bundles()[0], &f.host, false)
+            .unwrap(),
     );
     for point in HookPoint::ALL {
         assert!(chain.handles(point), "{}", point.name());
@@ -1551,8 +1555,9 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
     use crate::tool::permission::{Action, Resource};
     let f = Fixture::build(vec![], false).await;
-    let entries =
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
     let ask = |agent| {
@@ -1574,8 +1579,10 @@ async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_
 /// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
 async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
     let bundle = &prepared().bundles()[0];
-    let hooks = super::hooks::entries(bundle, f.loaded(), &f.host, false).unwrap();
-    let (apis, provider) = super::apis(bundle, f.loaded()).unwrap().unwrap();
+    let hooks = PeerSource::Eager(f.loaded())
+        .hook_entries(bundle, &f.host, false)
+        .unwrap();
+    let (apis, provider) = PeerSource::Eager(f.loaded()).apis(bundle).unwrap().unwrap();
     f.engine
         .runtime_registry()
         .refresh(|c| {
@@ -1668,8 +1675,9 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries =
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .unwrap();
     let hook = entries[0].hook();
     let path = Resource::Path("notes.md".into());
     let huge = "x".repeat(64 * 1024);

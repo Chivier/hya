@@ -654,6 +654,7 @@ pub(crate) async fn prepare_source(
     #[cfg(unix)]
     let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
+            use crate::app::native_v3::PeerSource;
             let host = parts.host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
@@ -677,7 +678,7 @@ pub(crate) async fn prepare_source(
                 (
                     crate::tool_loader::prepare_v3_tools(bundle, raw)
                         .map_err(CoreError::Invalid)?,
-                    crate::app::native_v3::hooks::entries(bundle, raw, host, has_modes)?,
+                    PeerSource::Eager(raw).hook_entries(bundle, host, has_modes)?,
                     raw.stateful_reducer_with_digest(bundle_digest)?,
                 )
             } else {
@@ -689,7 +690,7 @@ pub(crate) async fn prepare_source(
                         lazy.clone(),
                     )
                     .map_err(CoreError::Invalid)?,
-                    crate::app::native_v3::hooks::entries_lazy(bundle, &loaded, host, has_modes)?,
+                    PeerSource::Lazy(&loaded).hook_entries(bundle, host, has_modes)?,
                     crate::tool_loader::stateful_reducer_lazy_with_digest(
                         &loaded.description,
                         lazy,
@@ -697,7 +698,7 @@ pub(crate) async fn prepare_source(
                     )?,
                 )
             };
-            let native_apis = crate::app::native_v3::apis(bundle, &loaded)?;
+            let native_apis = PeerSource::Lazy(&loaded).apis(bundle)?;
             let governor = regs.governor.take();
             let drivers = std::mem::take(&mut regs.drivers);
             let native_gen = Arc::new(NativeGeneration {
