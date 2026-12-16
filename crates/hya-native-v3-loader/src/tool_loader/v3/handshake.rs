@@ -337,6 +337,7 @@ fn load_entry_with_library(
         neg.call,
         gen_id,
         &neg.registrations,
+        &neg.description.exports,
         &neg.request,
         library_handle,
     );
@@ -466,7 +467,7 @@ unsafe fn enter(
     macro_rules! opt {
         ($($f:ident : $t:ty),+) => { $(if (table.struct_size as usize) < offset_of!(ffi::BundleTable, $f) + size_of::<Option<$t>>() { table.$f = None; })+ };
     }
-    opt!(grant: ffi::GrantFn, release_handles: ffi::ReleaseHandlesFn, finish: ffi::FinishFn, invoke: ffi::InvokeFn, cancel_call: ffi::CancelCallFn);
+    opt!(grant: ffi::GrantFn, release_handles: ffi::ReleaseHandlesFn, finish: ffi::FinishFn, invoke: ffi::InvokeFn, cancel_call: ffi::CancelCallFn, binary_driver: ffi::BinaryDriverFn);
     Ok(table)
 }
 

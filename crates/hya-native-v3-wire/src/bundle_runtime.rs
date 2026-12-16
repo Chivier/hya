@@ -1,5 +1,8 @@
 //! Isolated Rust executor with terminal-once C ABI v3 wrappers.
 
+mod binary;
+pub use binary::{BinaryDriver, BinaryStep};
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
@@ -552,6 +555,7 @@ struct Bundle {
     active: Arc<Mutex<HashMap<u64, Arc<Call>>>>,
     dispatch: Option<Arc<Dispatch>>,
     callbacks: Option<Callbacks>,
+    binary: Option<Arc<dyn BinaryDriver>>,
 }
 
 /// Build a Rust bundle generation and publish its C table atomically.
@@ -574,6 +578,25 @@ pub unsafe fn enter_managed(
     host: *const HostTable,
     output: *mut BundleTable,
     configure: impl FnOnce() -> (Config, Option<Callbacks>),
+) -> StatusCode {
+    // SAFETY: Identical table contract, no synchronous driver extension.
+    unsafe {
+        enter_managed_with_binary(bundle_id, host, output, || {
+            let (cfg, cb) = configure();
+            (cfg, cb, None)
+        })
+    }
+}
+
+/// Like [`enter_managed`] with optional synchronous binary Driver transforms.
+/// # Safety
+/// Table pointers must satisfy [`enter`]. The host must hold the generation
+/// live for each step and may only read fields covered by both table sizes.
+pub unsafe fn enter_managed_with_binary(
+    bundle_id: &'static str,
+    host: *const HostTable,
+    output: *mut BundleTable,
+    configure: impl FnOnce() -> (Config, Option<Callbacks>, Option<Arc<dyn BinaryDriver>>),
 ) -> StatusCode {
     if host.is_null()
         || output.is_null()
@@ -604,7 +627,8 @@ pub unsafe fn enter_managed(
         bundle_id,
     };
     let res = contain(bundle_id, || {
-        let (cfg, callbacks) = configure();
+        let (cfg, callbacks, binary) = configure();
+        let has_binary = binary.is_some();
         let managed = callbacks.is_some();
         let cpus = std::thread::available_parallelism()
             .map(usize::from)
@@ -629,6 +653,7 @@ pub unsafe fn enter_managed(
             active: Arc::default(),
             dispatch: Some(cfg.dispatch.into()),
             callbacks,
+            binary,
         });
         let size = osz.min(size_of::<BundleTable>());
         let slot = size_of::<Option<FinishFn>>();
@@ -646,6 +671,7 @@ pub unsafe fn enter_managed(
             finish: Some(finish),
             invoke: Some(invoke),
             cancel_call: Some(cancel),
+            binary_driver: has_binary.then_some(binary::step),
         };
         unsafe {
             ptr::copy_nonoverlapping((&raw const tbl).cast::<u8>(), output.cast(), written);

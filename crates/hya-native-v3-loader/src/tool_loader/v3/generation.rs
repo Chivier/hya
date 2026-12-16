@@ -294,7 +294,35 @@ struct ClientBindings {
     generation: u64,
     encodings: Box<[u32]>,
     services: Box<[u64]>,
+    // Only explicit Driver exports in a generation granted the directory.
+    binary_drivers: Option<Box<[u64]>>,
     managed_services: Mutex<Option<HashSet<u64>>>,
+}
+
+fn binary_drivers(
+    declared: &[wire::handshake::Export],
+    neg: &wire::handshake::NegotiateRequest,
+) -> Option<Box<[u64]>> {
+    let (name, id, revision) = super::BUS_INTERFACE;
+    if !neg
+        .granted
+        .iter()
+        .any(|g| g.interface == name && g.interface_id == id && g.revision >= revision)
+    {
+        return None;
+    }
+    let mut drivers: Vec<_> = declared
+        .iter()
+        .filter(|e| {
+            e.interface == "hya.native.v3.bundle.Driver"
+                && (e.interface_id == 0 || e.interface_id == dispatch::bundle::driver::ID)
+                && e.revision >= dispatch::bundle::driver::REVISION
+                && e.handle != 0
+        })
+        .map(|e| e.handle)
+        .collect();
+    drivers.sort_unstable();
+    Some(drivers.into_boxed_slice())
 }
 
 /// A cloneable caller bound to a negotiated generation.
@@ -389,6 +417,30 @@ impl V3Client {
         self.outbound
             .invoke(opts, payload, frame, Some(session), false)
     }
+    /// Run an explicitly requested unary binary driver. The host supplies both
+    /// the session and the directory authenticated for this generation. Neither
+    /// authority can be assigned by the native transformation.
+    pub async fn run_binary_driver(
+        &self,
+        handle: u64,
+        ctx: super::BusContext,
+        schema: [u8; 32],
+        payload: Vec<u8>,
+        directory: Arc<dyn super::BusHost>,
+    ) -> Result<wire::host::InvokeCapabilityResponse, CallError> {
+        let drivers = self
+            .bindings
+            .binary_drivers
+            .as_deref()
+            .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        if drivers.binary_search(&handle).is_err() {
+            return Err(ffi::STATUS_NOT_FOUND.into());
+        }
+        self.outbound
+            .run_binary_driver(handle, ctx, schema, payload, directory)
+            .await
+    }
+
     /// Record whether an application-managed service needs Stop during loader teardown.
     pub fn record_service_running(&self, handle: u64, running: bool) {
         let mut managed = lock(&self.bindings.managed_services);
@@ -487,6 +539,7 @@ impl Lifecycle {
         call: ffi::CallFn,
         generation: u64,
         regs: &[(u32, u64)],
+        declared: &[wire::handshake::Export],
         neg: &wire::handshake::NegotiateRequest,
         library: Option<Arc<super::platform::NativeLibraryHandle>>,
     ) -> Arc<Self> {
@@ -505,6 +558,7 @@ impl Lifecycle {
                 bindings: Arc::new(ClientBindings {
                     generation,
                     services: services.into_boxed_slice(),
+                    binary_drivers: binary_drivers(declared, neg),
                     managed_services: Mutex::default(),
                     encodings: neg.encodings.iter().map(|&e| e as u32).collect(),
                 }),

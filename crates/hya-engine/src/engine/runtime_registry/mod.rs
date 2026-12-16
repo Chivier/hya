@@ -30,7 +30,10 @@ use crate::tool::{
         DynamicUriHandler, SchemeBinding, SchemeDispatch, SchemeHandler, SchemeReadTool,
         SchemeRegistry, SchemeWriteTool, UriSchemaPlane,
     },
-    host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver},
+    host_runtime::{
+        BinaryDriverReport, BinaryDriverRequest, DriverReport, DriverRequest, HostError,
+        NativeDriver,
+    },
     rewrite::Rewriter,
 };
 use futures::future::BoxFuture;
@@ -1604,6 +1607,13 @@ impl RuntimeRegistry {
                 c: tokio_util::sync::CancellationToken,
             ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
                 Box::pin(async move { self.d.run(r, c).await })
+            }
+            fn run_binary(
+                &self,
+                request: BinaryDriverRequest,
+                cancel: tokio_util::sync::CancellationToken,
+            ) -> BoxFuture<'_, Result<BinaryDriverReport, HostError>> {
+                self.d.run_binary(request, cancel)
             }
         }
         Some(Arc::new(Bound {

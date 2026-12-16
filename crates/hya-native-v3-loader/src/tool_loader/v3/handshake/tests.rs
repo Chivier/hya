@@ -196,6 +196,7 @@ fn handshake_negotiates_encodings_tables_and_revisions() {
             finish: None,
             invoke: None,
             cancel_call: None,
+            binary_driver: None,
         },
         tail: 42,
     };
@@ -375,6 +376,8 @@ mod isolated;
 #[path = "tests/rpc.rs"]
 mod rpc;
 
+#[path = "tests/binary.rs"]
+mod binary;
 #[path = "tests/conduit.rs"]
 mod conduit;
 #[path = "tests/sdk.rs"]

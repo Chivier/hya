@@ -340,6 +340,28 @@ pub trait TurnAdmission: Send + Sync {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Option<MessageId>, HostError>>;
 }
+/// A single unary driver operation over an exact business schema. This
+/// request has no JSON or command-line representation. The host chooses
+/// the session and keeps authority over all provider selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryDriverRequest {
+    pub session: SessionId,
+    /// SHA-256 of the agreed request and reply contract.
+    pub schema_sha256: [u8; 32],
+    pub payload: Vec<u8>,
+    /// Absolute CLOCK_MONOTONIC deadline in nanoseconds. Zero inherits
+    /// the current run's deadline, if any.
+    pub deadline_mono_ns: u64,
+}
+
+/// Identity comes from host selection, never from consumer-supplied text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryDriverReport {
+    pub provider: String,
+    pub revision: u32,
+    pub payload: Vec<u8>,
+}
+
 pub trait NativeDriver: Send + Sync {
     fn name(&self) -> &str;
     fn run<'a>(
@@ -347,6 +369,16 @@ pub trait NativeDriver: Send + Sync {
         r: DriverRequest,
         c: CancellationToken,
     ) -> BoxFuture<'a, Result<DriverReport, HostError>>;
+
+    /// Explicit opt-in. Never automatically retry through Run after an
+    /// unsuccessful call, since the provider may already have executed.
+    fn run_binary(
+        &self,
+        _request: BinaryDriverRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<BinaryDriverReport, HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("binary driver unavailable".into())) })
+    }
 }
 
 define_hook_points! {

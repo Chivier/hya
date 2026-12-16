@@ -139,6 +139,7 @@ impl Driver {
             finish: None,
             invoke: None,
             cancel_call: None,
+            binary_driver: None,
         };
         let out = Arc::new(Outbound::new(table, run, ep));
         let opts = call_opts(driver::ID, driver::RUN.id.method, encoding);

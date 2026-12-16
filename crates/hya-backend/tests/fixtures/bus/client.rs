@@ -33,6 +33,19 @@ impl BundleAuthor for Client {
     }
     fn route(router: &mut Router<Self>) {
         hya_bus::register_interface!(router, driver);
+        router.binary_driver(
+            1,
+            spec(1),
+            None,
+            |input| {
+                std::str::from_utf8(input).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                Ok(input.into())
+            },
+            |_provider, output| {
+                std::str::from_utf8(output).map_err(|_| STATUS_DATA_LOSS)?;
+                Ok(output.into())
+            },
+        );
     }
 }
 

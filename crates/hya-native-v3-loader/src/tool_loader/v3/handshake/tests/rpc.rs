@@ -945,6 +945,7 @@ async fn cancel_call_runs_outside_the_outbound_state_lock() {
         finish: None,
         invoke: Some(invoke),
         cancel_call: Some(cancel_call),
+        binary_driver: None,
     };
     let out = Arc::new(Outbound::new(table, call, &inbound));
     let pending = out

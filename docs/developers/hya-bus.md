@@ -101,7 +101,47 @@ A session driver can make multiple calls during its existing run. Keep each call
 
 The host checks the current project roots and pins the work view for each invocation. It skips skill enumeration for capability calls, since Execute cannot access skills. Lookup walks only the operation bucket, with at most eight accepted revisions per row. It retains the first match inline and continues checking for ties and overflow. A loaded provider without services still passes the retirement, policy, deadline and cancellation checks before Execute. Service providers keep their START barrier.
 
-### Costs of a driver call
+### Call one exact capability with binary input and output
+
+A native session driver can opt in when it knows the exact business contract and needs only one provider operation. Keep the regular Driver export, its Run handler and the optional directory requirement. In the consumer's `BundleAuthor::route`, register the same nonzero handle and the agreed spec. For example, this driver handles a UTF-8 contract.
+
+```rust
+hya_bus::register_interface!(router, driver);
+router.binary_driver(
+    1,
+    spec(1),
+    None,
+    |input| {
+        std::str::from_utf8(input).map_err(|_| hya_bus::status::STATUS_INVALID_ARGUMENT)?;
+        Ok(input.into())
+    },
+    |_provider, output| {
+        std::str::from_utf8(output).map_err(|_| hya_bus::status::STATUS_DATA_LOSS)?;
+        Ok(output.into())
+    },
+);
+```
+
+The third argument optionally pins a provider by name. The two functions run synchronously on the host task. They must be bounded, stateless and free of side effects. They can overlap across requests. Do not block, do I/O, use a runtime, or retain a borrowed slice. Return the entire original slice to keep its allocation, or supply an owned value for a transformation. Each direction accepts up to 24 KiB. The contract chooses the codec. Raw binary data need not be UTF-8.
+
+A Rust host that holds the session and driver binding opts in explicitly.
+
+```rust
+let request = BinaryDriverRequest {
+    session,
+    schema_sha256, // 32-byte digest of the shared contract
+    payload: input,
+    deadline_mono_ns: 0,
+};
+let report = driver.run_binary(request, cancel).await?;
+let output = report.payload;
+```
+
+The session, deadline and cancellation come from the host. A zero deadline inherits the current run budget. The consumer's first step supplies an exact invocation and its payload. The host checks the schema digest and uses the same authenticated directory, session binding, provider selection and Execute operation as ordinary Invoke. Only a successful response reaches the consumer's second step. The host returns the actual provider and revision alongside the output bytes. The consumer cannot substitute its own identity for either participant.
+
+Existing CLI commands continue to use Run. A peer without the optional binary slot or registered handle rejects an explicit binary request. Never retry through Run on an arbitrary error. Use Run for workflows that need discovery, chained calls, I/O or access to a CallContext. A provider can keep its existing Execute implementation. See the [consumer fixture](../../crates/hya-backend/tests/fixtures/bus/client.rs) and [host integration test](../../crates/hya-backend/tests/fixtures/bus/roundtrip.rs).
+
+### Costs of a JSON driver call
 
 A single Run crosses the native boundary twice for a cross-plugin operation. The host enters the consumer driver and then invokes the provider through Execute. The driver also makes a reverse directory request. A driver that takes JSON arguments and returns JSON on stdout pays for both conversions on every Run. Measure that entire path when estimating request latency. Time calls inside a long-lived driver separately to measure repeated operations.
 
@@ -118,7 +158,7 @@ Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_cha
 1. **Catalog**. The engine indexes active source slots in each effective snapshot, including composite session views. It preserves source order and only inspects the requested operation bucket for discovery.
 2. **Selection**. The backend applies the current policy. The engine filters by provider and exact accepted contract, using the same session binding throughout each operation.
 3. **Execution**. The native adapter shares an activation attempt, checks service readiness, retirement, policy and cancellation, and targets one physical instance. A per-host wait graph rejects cyclic dependencies. The loader checks the negotiated revision and live parent scope. A retiring generation accepts no new executions and drains its current calls before stopping its services. If a plugin fails to acknowledge cancellation within the teardown budget, cleanup waits in the background while the generation stays alive.
-4. **Compatibility**. Handshake 100 revision 2 adds field 12 to DescribeResponse. Host CapabilityDirectory 16 revision 1 provides Discover and Invoke. Bundle CapabilityProvider 112 revision 1 provides Execute. ExtensionRegistry 7 remains at revision 1. The C tables are unchanged.
+4. **Compatibility**. Handshake 100 revision 2 adds field 12 to DescribeResponse. Host CapabilityDirectory 16 revision 1 provides Discover and Invoke. Bundle CapabilityProvider 112 revision 1 provides Execute. ExtensionRegistry 7 remains at revision 1. The optional binary driver slot extends the bundle table after the existing v3 fields. The host table and existing method IDs are unchanged.
 
 A cached service linked by a Hook registration's `health_service_handle` to an Observe interest loads during preparation. Its normal START runs before publication so that its conduit can receive the first event. Unbound observers and unrelated services keep their existing lazy loading behavior.
 

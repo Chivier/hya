@@ -335,12 +335,16 @@ fn check_c_layout(include_dir: &Path, compiler: &str, lang: &str, std: &str) -> 
         ConduitPushBatchResult => hya_v3_conduit_push_batch_result_t { consumed, dropped, conflated };
         ConduitRead => hya_v3_conduit_read_t { header, payload };
         HostTable => hya_v3_host_table_t { abi_major, struct_size, ctx, call, cancel, alloc_batch_buf, release_batch_buf, conduit_open, conduit_push, conduit_drain, conduit_close, log, grant, release_handles, release_batch_bufs, invoke, cancel_call, conduit_open_batch, conduit_push_batch, conduit_drain_batch };
-        BundleTable => hya_v3_bundle_table_t { abi_major, struct_size, ctx, bootstrap_encoding, call, cancel, conduit_notify, grant, release_handles, finish, invoke, cancel_call };
+        BundleTable => hya_v3_bundle_table_t { abi_major, struct_size, ctx, bootstrap_encoding, call, cancel, conduit_notify, grant, release_handles, finish, invoke, cancel_call, binary_driver };
     }
     for (n, v) in [
         ("HOST_TABLE_V3_0_SIZE", HOST_TABLE_V3_0_SIZE),
         ("BUNDLE_TABLE_V3_0_SIZE", BUNDLE_TABLE_V3_0_SIZE),
         ("CALL_HEADER_V3_0_SIZE", CALL_HEADER_V3_0_SIZE),
+        ("BINARY_BEGIN", BINARY_BEGIN as usize),
+        ("BINARY_FINISH", BINARY_FINISH as usize),
+        ("BINARY_MAX_ROUTE", BINARY_MAX_ROUTE),
+        ("BINARY_MAX_PAYLOAD", BINARY_MAX_PAYLOAD),
     ] {
         writeln!(src, "ASSERT(HYA_V3_{n} == {v});")?;
     }

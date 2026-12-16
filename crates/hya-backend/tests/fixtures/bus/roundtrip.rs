@@ -76,9 +76,25 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     let runtime = f.engine.runtime_registry();
     // Preserve the session's original agent while replacing independent peers.
     install_host_peer(&registry, prepared(), 1).await;
-    install_host_peer(&registry, &prepare("client", "drivers"), 2).await;
+    // The first binary call must activate a cached consumer. Its descriptor
+    // records exports, not a live directory grant.
+    let consumer = prepare("client", "drivers");
+    cache_host_peer_descriptor(&consumer).await;
+    install_host_peer(&registry, &consumer, 2).await;
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
     let client = runtime.native_driver("test/bus-client:normalize").unwrap();
+    let typed = BinaryDriverRequest {
+        session: f.root,
+        schema_sha256: contract::spec(1).schema_sha256.try_into().unwrap(),
+        payload: "  café  ".as_bytes().to_vec(),
+        deadline_mono_ns: 0,
+    };
+    let binary = || client.run_binary(typed.clone(), CancellationToken::new());
+    let normalized = BinaryDriverReport {
+        provider: "test/bus-a".into(),
+        revision: 1,
+        payload: "café".as_bytes().to_vec(),
+    };
     let run = async |args: Value| {
         let call = client.run(
             DriverRequest {
@@ -102,6 +118,10 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     let b = json!({"provider":"test/bus-b","revision":2,"value":"café"});
     let missing = json!({"error":STATUS_NOT_FOUND});
     // A globally installed driver must not use a session from before its installation.
+    assert!(matches!(
+        binary().await,
+        Err(HostError::PermissionDenied(_))
+    ));
     assert_eq!(
         run(req.clone()).await,
         json!({"error":STATUS_PERMISSION_DENIED})
@@ -111,8 +131,12 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     install_host_peer(&registry, &prepare("a", "apis, hooks"), 3).await;
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
     // Global publication must not switch an already pinned session.
+    assert!(matches!(binary().await, Err(HostError::NotFound(_))));
     assert_eq!(run(req.clone()).await, missing);
     f.engine.refresh_session_bundles(f.root).await.unwrap();
+    let typed_replies = futures::future::join_all((0..32).map(|_| binary())).await;
+    assert_eq!(typed_replies, vec![Ok(normalized.clone()); 32]);
+    check_binary_inputs(client.as_ref(), &typed).await;
     let replies = futures::future::join_all((0..32).map(|_| run(req.clone()))).await;
     assert_eq!(replies, vec![a.clone(); 32]);
     install_host_peer(&registry, &prepare("b", "apis, services"), 4).await;
@@ -130,6 +154,10 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     std::fs::write(&policy_path, read_only.to_string()).unwrap();
     refresh.refresh_explicit(&runtime).await.unwrap();
     // Discovery still selects B, but invocation is closed.
+    assert!(matches!(
+        binary().await,
+        Err(HostError::PermissionDenied(_))
+    ));
     assert_eq!(
         run(req.clone()).await,
         json!({"error":STATUS_PERMISSION_DENIED})
@@ -138,8 +166,10 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     refresh.refresh_explicit(&runtime).await.unwrap();
     assert_eq!(run(req.clone()).await, missing);
     assert_eq!(run(exact.clone()).await, missing);
+    assert!(matches!(binary().await, Err(HostError::NotFound(_))));
     std::fs::write(&policy_path, policy()).unwrap();
     refresh.refresh_explicit(&runtime).await.unwrap();
+    assert_eq!(binary().await.unwrap(), normalized);
     assert_eq!(run(req.clone()).await, b);
     registry
         .set_bundle_enabled("default", "test/bus-b", false)
@@ -164,8 +194,41 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
         json!({"error":STATUS_FAILED_PRECONDITION})
     );
     assert_eq!(run(req).await, b);
+    assert!(binary().await.is_err(), "no fallback to another schema");
     drop(client);
     runtime.shutdown_sources().await;
+}
+
+async fn check_binary_inputs(client: &dyn NativeDriver, input: &BinaryDriverRequest) {
+    let run = |request| client.run_binary(request, CancellationToken::new());
+    let mut mismatch = input.clone();
+    mismatch.schema_sha256[0] ^= 1;
+    assert!(run(mismatch).await.is_err());
+    let mut expired = input.clone();
+    expired.deadline_mono_ns = 1;
+    assert!(matches!(run(expired).await, Err(HostError::Unavailable(_))));
+    let token = CancellationToken::new();
+    token.cancel();
+    assert_eq!(
+        client.run_binary(input.clone(), token).await,
+        Err(HostError::Cancelled)
+    );
+    let mut request = input.clone();
+    for bytes in [vec![], b" a\0b ".to_vec(), vec![b'x'; 24 * 1024]] {
+        request.payload = bytes;
+        let expected = std::str::from_utf8(&request.payload)
+            .unwrap()
+            .trim()
+            .as_bytes();
+        assert_eq!(run(request.clone()).await.unwrap().payload, expected);
+    }
+    for bytes in [vec![0xff], vec![0; 24 * 1024 + 1]] {
+        request.payload = bytes;
+        assert!(matches!(
+            run(request.clone()).await,
+            Err(HostError::InvalidInput(_))
+        ));
+    }
 }
 
 #[path = "activation.rs"]

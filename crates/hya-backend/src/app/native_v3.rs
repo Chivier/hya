@@ -13,7 +13,9 @@ use crate::engine::{
     PushService, ServiceLease, SourceApi,
 };
 use crate::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
-use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+use crate::tool::host_runtime::{
+    BinaryDriverReport, BinaryDriverRequest, DriverReport, DriverRequest, HostError, NativeDriver,
+};
 use crate::tool_loader::{
     Attachment, Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3,
     Payload, RUNTIME_HOST_INTERFACES, Reply, Slab, V3Client, V3LoadError, wire_finish_cause,
@@ -593,22 +595,22 @@ fn attach_generation(
                 .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0),
         "required hya-bus interface is disabled"
     );
-    let rpc = if gen_
+    let directory = (gen_
         .loaded
         .description
         .requires
         .iter()
         .chain(&gen_.loaded.description.optional)
         .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0)
-        && host.bus_enabled()
-    {
-        crate::tool_loader::with_bus(
-            rpc,
-            Arc::new(bus::Directory {
-                host: host.clone(),
-                caller: Arc::downgrade(&gen_.loaded),
-            }),
-        )
+        && host.bus_enabled())
+    .then(|| {
+        Arc::new(bus::Directory {
+            host: host.clone(),
+            caller: Arc::downgrade(&gen_.loaded),
+        })
+    });
+    let rpc = if let Some(directory) = &directory {
+        crate::tool_loader::with_bus(rpc, directory.clone())
     } else {
         rpc
     };
@@ -625,8 +627,14 @@ fn attach_generation(
     } else {
         (rpc, None)
     };
-    let (mut regs, svcs) =
-        collect_exports(bundle, &gen_.loaded, &leases, &rewrites, skip_services)?;
+    let (mut regs, svcs) = collect_exports(
+        bundle,
+        &gen_.loaded,
+        &leases,
+        &rewrites,
+        skip_services,
+        directory.as_ref(),
+    )?;
     gen_.runtime
         .set(rpc)
         .map_err(|_| anyhow::anyhow!("runtime already attached for {}", bundle.identity().id))?;
@@ -1337,6 +1345,7 @@ impl PushService for Service {
 }
 
 struct Driver {
+    directory: Option<Arc<bus::Directory>>,
     peer: Peer,
     handle: u64,
     name: String,
@@ -1346,6 +1355,10 @@ impl NativeDriver for Driver {
         &self.name
     }
     box_async! { self;
+        run_binary(req: BinaryDriverRequest, cancel: CancellationToken) -> Result<BinaryDriverReport, HostError> {
+            let directory = self.directory.as_ref().ok_or_else(|| HostError::Unavailable("hya-bus disabled".into()))?;
+            directory.run_binary(&self.peer, self.handle, req, cancel).await
+        }
         run(req: DriverRequest, cancel: CancellationToken) -> Result<DriverReport, HostError> {
             let model = req.model.as_ref().map(|m| {
                 let (p, n) = m.as_str().split_once('/').filter(|(p, n)| !p.is_empty() && !n.is_empty())
@@ -1417,6 +1430,7 @@ fn collect_exports(
     leases: &Arc<Leases>,
     rewrites: &Arc<rewrite::Scopes>,
     skip_services: bool,
+    directory: Option<&Arc<bus::Directory>>,
 ) -> Result<(Registrations, Vec<Arc<Service>>), HostError> {
     let (mut regs, mut svcs, mut names, peer) = (
         Registrations::default(),
@@ -1460,6 +1474,7 @@ fn collect_exports(
                     handle: exp.handle,
                 })),
             _ => regs.drivers.push(Arc::new(Driver {
+                directory: directory.cloned(),
                 peer: peer.clone(),
                 handle: exp.handle,
                 name: exp.name.clone(),

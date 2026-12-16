@@ -1,4 +1,5 @@
 //! hya-bus transport boundary. No directory or business codec lives here.
+mod binary;
 mod policy;
 mod provider;
 mod waits;
@@ -74,10 +75,17 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    fn authorize(&self, ctx: &BusContext) -> Result<Arc<LazyLoaded>, CallError> {
+    fn live_caller(&self, ctx: &BusContext) -> Result<Arc<LazyLoaded>, CallError> {
         ctx.check()?;
-        let caller = self.caller.upgrade().ok_or(STATUS_UNAVAILABLE)?;
-        if caller.bus.closed() || !caller.granted(crate::tool_loader::BUS_INTERFACE.1) {
+        self.caller
+            .upgrade()
+            .filter(|caller| !caller.bus.closed())
+            .ok_or_else(|| STATUS_UNAVAILABLE.into())
+    }
+
+    fn authorize(&self, ctx: &BusContext) -> Result<Arc<LazyLoaded>, CallError> {
+        let caller = self.live_caller(ctx)?;
+        if !caller.granted(crate::tool_loader::BUS_INTERFACE.1) {
             return Err(STATUS_UNAVAILABLE.into());
         }
         Ok(caller)

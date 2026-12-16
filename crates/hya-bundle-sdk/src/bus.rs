@@ -15,14 +15,16 @@ use crate::wire::handshake::{CapabilityOffer, DescribeResponse, Export, Interfac
 use crate::wire::host::{CapabilityMatch, DiscoverCapabilitiesRequest, InvokeCapabilityRequest};
 use crate::{CallContext, EXHAUSTED, INVALID, Packet, Res, UNIMPL, ok};
 
+pub(crate) mod binary;
 mod watch;
 pub use crate::dispatch::bundle::capability_provider as provider;
 pub use crate::wire::CapabilitySpec as Spec;
 pub use crate::wire::bundle::{ExecuteCapabilityRequest, ExecuteCapabilityResponse};
+pub use binary::{BinaryBegin, BinaryFinish};
 pub use watch::{Availability, Watch, watch};
 
 /// Maximum inline request or response in bytes. Attachments are not supported.
-pub const MAX_PAYLOAD: usize = 24 * 1024;
+pub const MAX_PAYLOAD: usize = crate::ffi::BINARY_MAX_PAYLOAD;
 
 /// The reverse RPC requirement for the initial version of hya-bus.
 #[must_use]

@@ -40,6 +40,45 @@ pub struct BusContext {
 }
 
 impl BusContext {
+    /// Apply the current run budget without extending an explicit deadline.
+    pub fn inherit_deadline(&mut self) {
+        let mut opts = super::CallOptions::default();
+        super::control::apply_run(&mut opts, super::control::current_run());
+        if opts.deadline_mono_ns != 0
+            && (self.deadline_mono_ns == 0 || opts.deadline_mono_ns < self.deadline_mono_ns)
+        {
+            self.deadline_mono_ns = opts.deadline_mono_ns;
+        }
+    }
+
+    /// Time left on the monotonic clock, or None for an unbounded call.
+    pub fn remaining(&self) -> Option<Duration> {
+        (self.deadline_mono_ns != 0)
+            .then(|| Duration::from_nanos(self.deadline_mono_ns.saturating_sub(monotonic_ns())))
+    }
+
+    /// Both native transports retain the provider's lease through a timeout.
+    pub(super) async fn dispatch_until_deadline<T>(
+        &self,
+        run: impl Future<Output = Result<T, CallError>>,
+    ) -> Result<T, CallError> {
+        tokio::pin!(run);
+        let reply = if let Some(remaining) = self.remaining() {
+            tokio::select! {
+                result = &mut run => result,
+                () = tokio::time::sleep(remaining) => {
+                    self.cancel.cancel();
+                    let _ = run.await;
+                    return Err(STATUS_DEADLINE_EXCEEDED.into());
+                }
+            }
+        } else {
+            run.await
+        };
+        self.check()?;
+        reply
+    }
+
     /// Recheck immediately before registering an in-flight dispatch.
     pub fn check(&self) -> Result<(), CallError> {
         if self.deadline_mono_ns != 0 && monotonic_ns() >= self.deadline_mono_ns {
@@ -117,24 +156,7 @@ impl Directory {
             call.options.encoding,
             req,
         );
-        tokio::pin!(run);
-        let reply = if ctx.deadline_mono_ns == 0 {
-            run.await
-        } else {
-            let remaining = ctx.deadline_mono_ns.saturating_sub(monotonic_ns());
-            tokio::select! {
-                result = &mut run => result,
-                () = tokio::time::sleep(Duration::from_nanos(remaining)) => {
-                    // Notify the provider, but don't drop the future that owns
-                    // its lease before native terminal completion.
-                    ctx.cancel.cancel();
-                    let _ = run.await;
-                    return Err(STATUS_DEADLINE_EXCEEDED.into());
-                }
-            }
-        };
-        ctx.check()?;
-        let reply = reply?;
+        let reply = ctx.dispatch_until_deadline(run).await?;
         if reply.message.len() > HOST_MESSAGE_BYTES {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }

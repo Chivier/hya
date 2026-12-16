@@ -440,7 +440,34 @@ pub struct BundleTable {
     pub invoke: Option<InvokeFn>,
     /// Request advisory cancellation by call ID.
     pub cancel_call: Option<CancelCallFn>,
+    /// Optional synchronous, bounded driver transforms. Check struct_size first.
+    pub binary_driver: Option<BinaryDriverFn>,
 }
+
+/// Request the driver's exact route and transform input bytes.
+pub const BINARY_BEGIN: u32 = 1;
+/// Transform the selected provider's reply.
+pub const BINARY_FINISH: u32 = 2;
+/// Maximum encoded routing header, excluding the payload.
+pub const BINARY_MAX_ROUTE: usize = 4096;
+/// Maximum input or output of a binary driver step.
+pub const BINARY_MAX_PAYLOAD: usize = 24 * 1024;
+
+/// C function pointer `hya_v3_binary_emit_fn`. Both slices expire on return.
+pub type BinaryEmitFn = unsafe extern "C" fn(user: *mut c_void, route: Bytes, payload: Bytes);
+
+/// C function pointer `hya_v3_binary_driver_fn`. A successful step emits once
+/// before returning. The host owns the session and performs the invocation.
+pub type BinaryDriverFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    handle: Handle,
+    phase: u32,
+    schema: Bytes,
+    provider: Bytes,
+    payload: Bytes,
+    emit: BinaryEmitFn,
+    user: *mut c_void,
+) -> StatusCode;
 
 /// C function pointer `hya_v3_frame_fn`.
 pub type FrameFn = unsafe extern "C" fn(
