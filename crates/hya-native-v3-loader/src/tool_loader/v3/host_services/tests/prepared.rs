@@ -216,12 +216,15 @@ async fn batch_price_ceiling_is_checked_before_storage_in_both_encodings() {
                 tokens: p::TokenUsage::default(),
                 cost: None,
             };
-            let priced = dry_envelope(
-                &event,
-                i64::MAX as u64,
-                1_700_000_000_000,
-                Some(0.01234567890123456),
-            );
+            let mut priced_event = event.clone();
+            if let p::Event::UsageRecorded { cost, .. } = &mut priced_event {
+                *cost = Some(0.01234567890123456);
+            }
+            let priced = p::Envelope {
+                seq: p::EventSeq(i64::MAX as u64),
+                ts_millis: 1_700_000_000_000,
+                event: priced_event,
+            };
             let mut dry = Request::<h::AppendBatchResponse>::default();
             let item = bounded_envelope(&mut dry, &priced, encoding).unwrap();
             assert!(dry.attachments.is_empty());
