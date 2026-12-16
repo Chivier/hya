@@ -172,6 +172,31 @@ struct CatalogReader {
     catalog: Arc<dyn ports::OfflineCatalogRead>,
     agents: Arc<dyn ports::AgentCatalog>,
     authorization: Arc<dyn ports::Authorization>,
+    served: std::sync::Mutex<ServedCatalogs>,
+}
+// A bundle reads a scope catalog's descriptors, then fetches each bundle by id
+// on the same call context and checks the digest. A session's catalog follows
+// its pinned bundle generation while `get_bundle` alone reads the current one,
+// so answer from the snapshot already served to that context. Only host-minted
+// call scopes qualify: token 0 is shared by every unscoped call.
+#[derive(Default)]
+struct ServedCatalogs(VecDeque<(u64, Arc<[p::bundle::Bundle]>)>);
+impl ServedCatalogs {
+    const CAPACITY: usize = 64;
+    fn record(&mut self, token: u64, bundles: Arc<[p::bundle::Bundle]>) {
+        if token == 0 {
+            return;
+        }
+        self.0.retain(|(t, _)| *t != token);
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back((token, bundles));
+    }
+    fn find(&self, token: u64, id: &str) -> Option<p::bundle::Bundle> {
+        let (_, bundles) = self.0.iter().find(|(t, _)| token != 0 && *t == token)?;
+        bundles.iter().find(|b| b.identity().id == id).cloned()
+    }
 }
 struct ExtensionRegistry {
     prepared_commit: Arc<std::sync::Mutex<()>>,
@@ -288,6 +313,7 @@ pub fn runtime_host_rpc_with_ports(
             catalog: ports.catalog,
             agents: ports.agents,
             authorization: ports.authorization,
+            served: Default::default(),
         },
         extension_registry: ExtensionRegistry {
             prepared_commit,
