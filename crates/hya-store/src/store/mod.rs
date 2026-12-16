@@ -245,7 +245,12 @@ impl SessionStore {
 
     /// Begin a writer transaction for composing event appends with auxiliary rows.
     /// Publish appended envelopes only after committing the returned transaction.
+    /// A draining predecessor returns [`StoreError::WriterDelegated`]. For
+    /// atomic event batches that must follow the writer use [`Self::append_guarded`].
     pub async fn begin_transaction(&self) -> Result<StoreTransaction<'_>, StoreError> {
+        if self.handoff.delegated_or_wait().await.is_some() {
+            return Err(StoreError::WriterDelegated);
+        }
         let (tx, guard, memory_guard) = if let Some(queue) = &self.write_queue {
             let (tx, guard) = queue.acquire_raw_transaction().await?;
             (tx, Some(guard), None)

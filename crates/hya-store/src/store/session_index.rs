@@ -60,6 +60,11 @@ impl SessionSummaryIndex {
     /// failure so reads fall back to SQLite instead of serving stale state.
     pub(crate) fn disable(&self) {
         self.permanently_disabled.store(true, Ordering::Release);
+        self.invalidate();
+    }
+
+    /// A later list can seed a fresh index under the writer barrier.
+    pub(super) fn invalidate(&self) {
         self.enabled.store(false, Ordering::Release);
         self.entries
             .write()

@@ -104,6 +104,9 @@ pub enum StoreError {
     /// Event failed pre-append validation.
     #[error("invalid event: {0}")]
     InvalidEvent(String),
+    /// Raw SQLite transactions cannot cross a committed writer handoff.
+    #[error("writer delegated to successor; use a guarded append for durable events")]
+    WriterDelegated,
     /// Another runtime/store handle owns the exclusive runtime-owner lock.
     #[error("RUNTIME_OWNER_BUSY: runtime owner lock is already held")]
     RuntimeOwnerBusy,
