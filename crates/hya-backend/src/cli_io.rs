@@ -1,11 +1,34 @@
 //! Terminal and stdout operations shared by CLI entry points.
-#[cfg(unix)]
-use std::io::BufRead as _;
-use std::io::Write as _;
+use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 #[cfg(unix)]
 pub(crate) use hidden_terminal::EchoOff;
+
+pub(crate) fn ask(q: &str, hidden: bool) -> Result<Option<String>> {
+    let (stdin, mut stderr) = (std::io::stdin(), std::io::stderr());
+    let mut line = String::new();
+    let n = if hidden && stdin.is_terminal() {
+        read_secret_prompt(q, &mut line)?
+    } else {
+        write!(stderr, "{q}")?;
+        stderr.flush()?;
+        stdin.lock().read_line(&mut line)?
+    };
+    if n == 0 {
+        eprintln!();
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_owned()))
+}
+
+pub(crate) fn read_stdin_key(non_empty: bool) -> Result<String> {
+    let mut b = String::new();
+    std::io::stdin().read_to_string(&mut b)?;
+    let t = b.trim().to_owned();
+    ensure!(!non_empty || !t.is_empty(), "empty API key on stdin");
+    Ok(t)
+}
 
 pub(crate) fn print_json(v: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);

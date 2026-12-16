@@ -94,19 +94,19 @@ pub(crate) fn suggested_oauth_id(oauth_type: &str) -> String {
     suggested_provider_id(vendor.unwrap_or(oauth_type))
 }
 
+pub(crate) fn provider_id_chars(label: &str) -> impl Iterator<Item = char> {
+    label.chars().map(|c| {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            c
+        } else {
+            '-'
+        }
+    })
+}
+
 /// Bundle kind and OAuth names allow more characters than provider ids.
 pub(crate) fn suggested_provider_id(label: &str) -> String {
-    let mut suggested: String = label
-        .chars()
-        .take(64)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let mut suggested: String = provider_id_chars(label).take(64).collect();
     if suggested == "hya" {
         suggested.push_str("-provider");
     }
@@ -187,6 +187,14 @@ impl ProviderKinds {
 
     pub(crate) fn protocol(&self, l: &str) -> Option<&Arc<dyn Protocol>> {
         self.kinds.protocol(self.canon(l))
+    }
+
+    /// Offered once under the protocol's own name, in menu order.
+    pub(crate) fn protocols(&self) -> impl Iterator<Item = (&str, &dyn Protocol)> {
+        self.labels().filter_map(|label| {
+            let protocol = self.protocol(label)?;
+            (protocol.kind() == label).then_some((label, protocol.as_ref()))
+        })
     }
 
     pub(crate) fn host_codec(&self, l: &str) -> Option<&Arc<dyn HostProtocol>> {

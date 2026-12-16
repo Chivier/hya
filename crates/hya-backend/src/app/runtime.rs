@@ -175,6 +175,19 @@ pub struct RuntimeFlags {
     pub bundles: Option<String>,
     pub pure: bool,
 }
+
+impl RuntimeFlags {
+    pub(crate) fn load_provider_kinds(
+        &self,
+    ) -> impl Future<Output = anyhow::Result<Arc<ProviderKinds>>> {
+        crate::app::provider_loader::load_for_selection(
+            self.bare,
+            self.bundles.as_deref(),
+            self.pure,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EngineBuild {
     pub process_kind: HostProcessKind,
