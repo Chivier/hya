@@ -38,6 +38,7 @@ Hya supports two-tier online hot-reload with strict **session generation isolati
 - **Strict generation isolation & full-stack frontend reload**:
   - Currently running sessions stay pinned to their old generation (and old server process during Tier 2 upgrades) — **including any subagents they spawn after the update**.
   - ACP clients can keep using the same server address. If an editor reconnects with `session/load`, the server routes turn status, live session events, and pending permission and question requests to the process running that session. Wait for the current prompt to finish before submitting another. A competing turn returns HTTP 409 with `session_busy`.
+  - One ACP prompt can span consecutive upgrades. ACP retries interrupted reads from the same turn and event position. It never resubmits a prompt or approval on a lost connection. If the intermediate daemon predates support for reconnecting polls, Hya waits up to 30 seconds for an inherited turn to finish before switching again. If the upgrade times out, the existing daemon keeps serving the turn. Retry the upgrade once the reply arrives.
   - An older daemon that has already closed its database writer may be unable to record a temporary permission grant. In that case, Hya applies approval to just the current tool call. You may see another prompt for a later call until you reload the session.
   - New behavior applies only to:
     1. **Newly created sessions** (`/new`, which connect directly to the new generation with zero proxy hop),

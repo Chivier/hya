@@ -372,12 +372,14 @@ impl StreamShutdown {
 pub struct Server {
     router: Router,
     grpc: GrpcHostGuard<V2Grpc>,
+    draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
 }
 
 #[must_use]
 pub fn build(app: AppState) -> Server {
     Server {
         router: crate::server::router(app.clone()),
+        draining_peers: Arc::clone(&app.draining_peers),
         grpc: GrpcHostLayer(app.hosts.clone()).layer(V2Grpc::new(app)),
     }
 }
@@ -393,9 +395,49 @@ impl Server {
             let Ok(r) = self.grpc.clone().oneshot(req).await;
             return r.map(Body::new);
         }
-        let Ok(r) = self.router.clone().oneshot(req).await;
+        let close = self.is_local_pinned_poll(&req);
+        let Ok(mut r) = self.router.clone().oneshot(req).await;
+        if close {
+            r.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         r
     }
+
+    // Older ACP processes cancel the turn on a single lost poll. When a
+    // session spans two upgrades, don't let them race the intermediate
+    // server's FIN by reusing an idle HTTP/1 connection for the next poll.
+    fn is_local_pinned_poll(&self, req: &hyper::Request<Incoming>) -> bool {
+        if self.draining_peers.pinned_session_count() == 0
+            || req.version() != hyper::Version::HTTP_11
+            || !req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .is_some_and(|addr| addr.0.ip().is_loopback())
+        {
+            return false;
+        }
+        let path = req.uri().path();
+        // Interaction polling includes descendants across all generations.
+        if req.method() == hyper::Method::GET && path == "/v2/interactions" {
+            return true;
+        }
+        let Some((id, route)) = path
+            .strip_prefix("/v2/sessions/")
+            .and_then(|p| p.split_once('/'))
+        else {
+            return false;
+        };
+        let poll = match *req.method() {
+            hyper::Method::GET => route == "events",
+            hyper::Method::POST => route.starts_with("turns/") && route.ends_with("/wait"),
+            _ => false,
+        };
+        poll && id
+            .parse()
+            .is_ok_and(|id| self.draining_peers.peer_for_session(id).is_some())
+    }
+
     pub(crate) async fn serve_io<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &self,
         io: I,

@@ -1464,14 +1464,26 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     let r_id = s_r["session"]["id"].as_str().ok_or("no R id")?.to_owned();
     let mut r_sse = open_session_sse(&url, &r_id)?;
 
-    // Start a turn that blocks inside the gated mock LLM, pinning R to G0.
-    let (st, turn_resp) = http_json(
-        &url,
-        "POST",
-        &format!("/v2/sessions/{r_id}/turns"),
-        Some(&json!({ "prompt": { "text": "hello mid-turn" } })),
+    // Keep one real ACP prompt in flight through both listener handoffs.
+    let mut acp = crate::acp_cli::Acp::start(&scratch, &db)?;
+    let load = acp.call(
+        "session/load",
+        json!({"sessionId": r_id, "cwd": scratch.0, "mcpServers": []}),
     )?;
-    assert_eq!(st, 200, "start turn R: {turn_resp}");
+    assert!(load["result"].is_object(), "{load}");
+    let prompt = json!({"sessionId": r_id, "prompt": [{"type": "text", "text": "hello mid-turn"}]});
+    let pending = std::thread::spawn(move || {
+        let mut reply = String::new();
+        let result = acp
+            .call_observing("session/prompt", prompt, |frame| {
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    reply.push_str(update["content"]["text"].as_str().unwrap_or_default());
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((result, reply))
+    });
     hit_rx
         .recv_timeout(Duration::from_secs(15))
         .map_err(|_| "mock LLM never received turn R request")?;
@@ -1491,6 +1503,38 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
         alive(pid0),
         "G0 must keep draining R after the first upgrade"
     );
+
+    // Old ACP clients pool HTTP/1. Only their pinned reads should ask for
+    // a new socket, so they cannot race G1's FIN on the second handoff.
+    let (st, messages) = http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)?;
+    assert_eq!(st, 200);
+    let turn = messages["messages"][0]["id"].as_str().ok_or("no R turn")?;
+    let wait = format!("/v2/sessions/{r_id}/turns/{turn}/wait?timeoutMs=20");
+    for (method, path, close) in [
+        ("GET", "/v2/health", false),
+        ("GET", "/v2/interactions", true),
+        ("POST", wait.as_str(), true),
+    ] {
+        let mut conn = TcpStream::connect(authority(&url)?)?;
+        conn.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            conn,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        )?;
+        let headers = BufReader::new(conn)
+            .lines()
+            .map_while(Result::ok)
+            .take_while(|l| !l.is_empty())
+            .collect::<Vec<_>>();
+        assert!(headers[0].starts_with("HTTP/1.1 200"), "{headers:?}");
+        assert_eq!(
+            headers
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("connection: close")),
+            close,
+            "{path} {headers:?}"
+        );
+    }
 
     // Upgrade #2: G1 -> G2 while R is STILL mid-turn on G0.
     let up2 = run(&scratch, &db, &["upgrade", "--json"])?;
@@ -1527,13 +1571,13 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     assert_eq!(st, 200);
     assert_eq!(r_info["reloadPending"], Value::Bool(true), "{r_info}");
     assert_eq!(r_info["busy"], true, "{r_info}");
-    let turn = turn_resp["turn"]["id"].as_str().ok_or("no R turn")?;
-    let (status, running) = http_json(
-        &url,
-        "POST",
-        &format!("/v2/sessions/{r_id}/turns/{turn}/wait?timeoutMs=20"),
-        None,
-    )?;
+    assert!(
+        !pending.is_finished(),
+        "ACP ended the prompt before the model replied"
+    );
+    let (st, msgs_mid) = http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)?;
+    assert_eq!(st, 200);
+    let (status, running) = http_json(&url, "POST", &wait, None)?;
     assert_eq!(status, 200, "{running}");
     assert_eq!(running["state"], "TURN_STATE_RUNNING", "{running}");
     assert_eq!(
@@ -1541,8 +1585,6 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
         Some(inst0.as_str()),
         "R must remain pinned to G0 across the chained upgrade: {r_info}"
     );
-    let (st, msgs_mid) = http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)?;
-    assert_eq!(st, 200);
     assert!(
         !msgs_mid.to_string().contains("hello from gated mock"),
         "turn R finished early; the gate did not hold it mid-turn: {msgs_mid}"
@@ -1557,6 +1599,9 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     {
         let _ = tx.send(());
     }
+    let (result, reply) = pending.join().map_err(|_| "ACP reader panicked")??;
+    assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+    assert_eq!(reply, "hello from gated mock");
     wait_until(
         "G2 observes R's completion delegated by G0",
         Duration::from_secs(15),

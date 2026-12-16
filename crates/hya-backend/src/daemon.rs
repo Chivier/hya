@@ -29,10 +29,11 @@ use crate::cli_args::{RelayFlags, ServerCommand};
 use crate::daemon_handoff::{
     ControlReloadSummary, ControlRequest, ControlResponse, DrainClient, DrainControlHandler,
     DrainingPeers, HANDOFF_MAX_PROTOCOL_VERSION, HANDOFF_MIN_PROTOCOL_VERSION,
-    HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, MAX_HANDOFF_FDS, ReloadUnpinResult,
-    SuspendedPeers, advertised_capabilities, bind_control_socket, negotiate_capabilities,
-    negotiate_protocol_version, owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request,
-    send_json_with_fds, verify_peer_uid,
+    HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, MAX_HANDOFF_FDS,
+    PINNED_POLL_RECONNECT, ReloadUnpinResult, SuspendedPeers, advertised_capabilities,
+    bind_control_socket, negotiate_capabilities, negotiate_protocol_version,
+    owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request, send_json_with_fds,
+    verify_peer_uid,
 };
 use crate::headless::HangupSignals;
 use crate::relay;
@@ -848,6 +849,31 @@ struct AdoptedHandoff {
     new_generation: u64,
 }
 
+// A pre-reconnect intermediate daemon can report an inherited session
+// idle while its original owner is still running the turn. Only that owner
+// can tell us whether closing a legacy ACP's polling socket is safe.
+async fn legacy_active_turn(
+    payload: &HandoffPayload,
+    capabilities: &[String],
+) -> Result<Option<(hya_api::sdk::Sdk, String)>> {
+    if capabilities.iter().any(|c| c == PINNED_POLL_RECONNECT) {
+        return Ok(None);
+    }
+    for peer in &payload.inherited_peers {
+        if peer.pinned_sessions.is_empty() {
+            continue;
+        }
+        let client = hya_api::sdk::Sdk::for_local_daemon(&peer.drain_url, "")?;
+        for session in &peer.pinned_sessions {
+            let id = session.to_string();
+            if client.get_session(&id).await?.busy {
+                return Ok(Some((client, id)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 async fn perform_successor_handoff_prepare(
     ctl_sock: &Path,
     db: &str,
@@ -855,10 +881,6 @@ async fn perform_successor_handoff_prepare(
     tui_build_id: &str,
     tui_web_build_id: &str,
 ) -> Result<AdoptedHandoff> {
-    let mut stream = UnixStream::connect(ctl_sock)
-        .await
-        .with_context(|| format!("connect predecessor control socket {}", ctl_sock.display()))?;
-    verify_peer_uid(&stream).context("verify predecessor uid")?;
     let schema_version = SessionStore::compiled_schema_version();
     let disk_schema = SessionStore::schema_version_read_only(db)
         .await
@@ -889,17 +911,52 @@ async fn perform_successor_handoff_prepare(
         successor_tui_web_build_id: tui_web_build_id.to_owned(),
         capabilities: advertised_capabilities(),
     };
-    send_json_with_fds(&mut stream, &prepare, &[]).await?;
-    let (resp, fds): (ControlResponse, Vec<OwnedFd>) =
-        recv_json_with_fds(&mut stream, MAX_HANDOFF_FDS).await?;
-    let (fd_kinds, mut payload) = match resp {
-        ControlResponse::HandoffAccepted {
-            fd_kinds, payload, ..
-        } => (fd_kinds, *payload),
-        ControlResponse::Error { code, message } => {
-            bail!("predecessor rejected handoff ({code}): {message}");
-        }
-        other => bail!("unexpected HandoffPrepare reply: {other:?}"),
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (stream, fds, fd_kinds, mut payload) = loop {
+        let mut stream = UnixStream::connect(ctl_sock).await.with_context(|| {
+            format!("connect predecessor control socket {}", ctl_sock.display())
+        })?;
+        verify_peer_uid(&stream).context("verify predecessor uid")?;
+        send_json_with_fds(&mut stream, &prepare, &[]).await?;
+        let (resp, fds): (ControlResponse, Vec<OwnedFd>) =
+            recv_json_with_fds(&mut stream, MAX_HANDOFF_FDS).await?;
+        let (fd_kinds, payload, capabilities) = match resp {
+            ControlResponse::HandoffAccepted {
+                fd_kinds,
+                payload,
+                negotiated_capabilities,
+                ..
+            } => (fd_kinds, *payload, negotiated_capabilities),
+            ControlResponse::Error { code, message } => {
+                bail!("predecessor rejected handoff ({code}): {message}");
+            }
+            other => bail!("unexpected HandoffPrepare reply: {other:?}"),
+        };
+        let active = tokio::time::timeout(
+            Duration::from_secs(2),
+            legacy_active_turn(&payload, &capabilities),
+        )
+        .await
+        .context("timed out checking inherited turns")??;
+        let Some((client, id)) = active else {
+            break (stream, fds, fd_kinds, payload);
+        };
+        // Only the prepare response enumerates every inherited pin. Abort
+        // BEFORE waiting so the predecessor can accept connections and service
+        // the very writes needed to finish the turn. Recheck the next offer.
+        drop(fds);
+        abort_successor_handoff(stream, "waiting for an inherited turn on a legacy server").await;
+        eprintln!("hya server: waiting for a turn on an older daemon before handing off again");
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !client.get_session(&id).await.is_ok_and(|s| s.busy) {
+                    break;
+                }
+            }
+        })
+        .await
+        .context("an older server is still running a turn, retry the upgrade when it finishes")?;
     };
     ensure!(
         fd_kinds.len() == fds.len(),
@@ -1897,7 +1954,6 @@ pub(crate) async fn cmd_serve(
                             l.published = false;
                             l.owns_control_socket = false;
                         }
-                        draining_peers.commit_handoff_drop(suspended);
                         ctl_stop.cancel();
                         rh.stop_remote().await;
                         rh.disconnect_control_keep_streams().await;
@@ -1909,6 +1965,9 @@ pub(crate) async fn cmd_serve(
                             c.graceful.cancel();
                         }
                         tokio::task::yield_now().await;
+                        // Keep the routing table available until the retiring
+                        // connections have been told to stop accepting polls.
+                        draining_peers.commit_handoff_drop(suspended);
                         let _ =
                             send_json_with_fds(&mut stream, &ControlResponse::Committed, &[]).await;
                         // Drop our copy of the transferred listeners now that $G_{new}$ holds them.
@@ -2384,6 +2443,78 @@ mod tests {
                 log.write_all(b"new entry\n").unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_poll_resumes_legacy_writer_before_waiting_for_an_inherited_turn() {
+        use crate::daemon_handoff::InheritedDrainPeer;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let ctl = root.path().join("ctl");
+        let listener = tokio::net::UnixListener::bind(&ctl).unwrap();
+        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drain_url = connect_url(owner.local_addr().unwrap());
+        let busy = Arc::new(AtomicBool::new(true));
+        let running = Arc::clone(&busy);
+        let session = SessionId::new();
+        let app = axum::Router::new().route(
+            &format!("/v2/sessions/{session}"),
+            axum::routing::get(move || async move {
+                axum::Json(json!({"busy": running.load(Ordering::SeqCst)}))
+            }),
+        );
+        let http = tokio::spawn(async move { axum::serve(owner, app).await.unwrap() });
+        let predecessor = async {
+            let main = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (peer, _other) = UnixStream::pair().unwrap();
+            let payload = HandoffPayload {
+                inherited_peers: vec![InheritedDrainPeer {
+                    instance_id: "g0".into(),
+                    drain_url,
+                    pinned_sessions: vec![session],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let offer = ControlResponse::HandoffAccepted {
+                payload: Box::new(payload),
+                fd_kinds: vec![
+                    HandoffFdKind::MainListener,
+                    HandoffFdKind::DrainPeer {
+                        instance_id: "g0".into(),
+                    },
+                ],
+                negotiated_protocol_version: HANDOFF_PROTOCOL_VERSION,
+                negotiated_capabilities: vec!["rehome_peers".into()],
+            };
+            for first in [true, false] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (req, _) = recv_json_with_fds::<ControlRequest>(&mut stream, 0)
+                    .await
+                    .unwrap();
+                assert!(matches!(req, ControlRequest::HandoffPrepare { .. }));
+                send_json_with_fds(&mut stream, &offer, &[main.as_raw_fd(), peer.as_raw_fd()])
+                    .await
+                    .unwrap();
+                if first {
+                    let (req, _) = recv_json_with_fds::<ControlRequest>(&mut stream, 0)
+                        .await
+                        .unwrap();
+                    assert!(matches!(req, ControlRequest::HandoffAbort { .. }));
+                    // G0's final delegated write can only complete after abort.
+                    busy.store(false, Ordering::SeqCst);
+                }
+            }
+        };
+        let successor = perform_successor_handoff_prepare(&ctl, ":memory:", "g2", "", "");
+        let (adopted, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(successor, predecessor)
+        })
+        .await
+        .unwrap();
+        assert_eq!(adopted.unwrap().inherited[0].0.pinned_sessions, [session]);
+        http.abort();
     }
 
     #[tokio::test]
