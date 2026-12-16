@@ -48,6 +48,7 @@ fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
         "hya-backend",
         "hya-daemon",
+        "hya-domain",
         "hya-engine",
         "hya-relay-net",
         "hya-store",
@@ -83,6 +84,33 @@ fn normal_tree(package: &str) -> String {
     let tree = String::from_utf8(out.stdout).unwrap();
     assert_eq!(tree.split_whitespace().next(), Some(package));
     tree
+}
+
+fn normal_dependencies(package: &str) -> BTreeSet<String> {
+    normal_tree(package)
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn domain_is_independent_of_host_and_transport() {
+    for name in normal_dependencies("hya-domain") {
+        assert!(
+            !name.starts_with("hya-")
+                && !name.starts_with("prost")
+                && !name.starts_with("sqlx")
+                && !matches!(name.as_str(), "tokio" | "tokio-util" | "libloading"),
+            "unexpected domain dependency {name}"
+        );
+    }
+    let wire = normal_dependencies("hya-native-v3-wire");
+    assert!(wire.contains("hya-domain"));
+    assert!(
+        wire.iter()
+            .all(|p| !p.starts_with("hya-") || p == "hya-domain")
+    );
 }
 
 // Check the standalone bundle graph, not a workspace build unified with the host.

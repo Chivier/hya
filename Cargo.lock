@@ -1729,6 +1729,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-domain"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [
@@ -1811,13 +1823,13 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "heck",
+ "hya-domain",
  "indexmap 2.14.2",
  "libc",
  "memchr",
  "prost",
  "prost-build",
  "prost-types",
- "rand_core 0.9.5",
  "serde",
  "serde_core",
  "serde_json",

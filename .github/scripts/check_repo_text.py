@@ -34,7 +34,7 @@ STALE = {
     "crates/hya-backend/src/migration",
     "crates/hya-backend/tests/it/engine/perf_fanout.rs",
     "crates/hya-backend/tests/perf_request.rs",
-    "crates/hya-native-v3-wire/src/domain/bench.rs",
+    "crates/hya-domain/src/domain/bench.rs",
     "crates/hya-store/tests/it/perf_store.rs",
     "crates/xtask/perf-gate-baseline.json",
 }

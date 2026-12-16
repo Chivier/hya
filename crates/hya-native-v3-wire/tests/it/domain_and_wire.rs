@@ -804,3 +804,20 @@ fn codec_packet_inline_budget_spills_short_parts_and_round_trips() {
         multi_part
     );
 }
+
+#[test]
+fn legacy_paths_keep_domain_type_identity_through_replay() {
+    use hya_domain::domain::{Envelope, EventSeq, Projection};
+    let session = SessionId::new();
+    let event: hya_domain::domain::Event = Event::SessionTitled {
+        session,
+        title: "shared".into(),
+    };
+    let entry: hya_native_v3_wire::domain::Envelope = Envelope {
+        event,
+        seq: EventSeq(1),
+        ts_millis: 42,
+    };
+    let replayed: hya_native_v3_wire::domain::Projection = Projection::from_events(&[entry]);
+    assert_eq!(replayed.last_seq, 1);
+}

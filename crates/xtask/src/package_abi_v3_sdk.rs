@@ -10,7 +10,7 @@ use toml::{Table, Value};
 
 const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
 const TARGET: &str = env!("HYA_TARGET_TRIPLE");
-const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
+const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire", "hya-domain"];
 
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let [flag, out] = args.as_slice() else {
@@ -141,7 +141,7 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
         "resolve ABI SDK lockfile",
     )?;
     fs::rename(sdk.join("Cargo.lock"), sdk.join("Cargo.lock.abi"))?;
-    let info = serde_json::json!({"abi_major": 3, "sdk_version": sdk_ver, "target": TARGET});
+    let info = serde_json::json!({"abi_major": 3, "sdk_layout": 2, "sdk_version": sdk_ver, "target": TARGET});
     let mut json = serde_json::to_vec_pretty(&info)?;
     json.push(b'\n');
     crate::write_file(&sdk.join("abi-manifest.json"), &json)?;
@@ -159,7 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v3_sdk_contains_only_the_two_v3_crates() -> Result<()> {
+    fn v3_sdk_contains_only_the_declared_layout() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let archive = package(&crate::root(), scratch.path())?;
         let sdk = tempfile::tempdir()?;
@@ -167,7 +167,12 @@ mod tests {
         let info: serde_json::Value =
             serde_json::from_slice(&fs::read(sdk.path().join("abi-manifest.json"))?)?;
         assert_eq!(info["abi_major"], 3);
-        assert_eq!(sorted_entries(&sdk.path().join("crates"))?.len(), 2);
+        assert_eq!(info["sdk_layout"], 2);
+        assert_eq!(info["target"], TARGET);
+        assert_eq!(
+            sorted_entries(&sdk.path().join("crates"))?.len(),
+            V3_CRATES.len()
+        );
         for name in V3_CRATES {
             assert!(
                 sdk.path()

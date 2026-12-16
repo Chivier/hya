@@ -13,7 +13,7 @@ Design principles:
      backend behavioral breaks are always caught, while skipping mock-backend
      `frontend` unit tests unless a cross-boundary contract/adapter path changed.
    - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, the
-     `hya-native-v3-wire` domain, `hya-backend` server/plugin/frontend/permission
+     `hya-domain`, `hya-backend` server/plugin/frontend/permission
      seams, `hya-plugin*`, `versions.toml`, generated contract files, or any
      new unmapped `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
@@ -119,7 +119,6 @@ CONTRACT_PREFIXES = (
     "crates/hya-backend/tests/fixtures/plugin/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
-    "crates/hya-native-v3-wire/src/domain/",
     "crates/hya-domain/src/",
     ".github/actions/setup-bun/",
 )

@@ -243,7 +243,7 @@ impl Gen {
             root.join("crates/hya-tools/src/tool/permission/mod.rs"),
         ];
         paths.extend(crate::files_with_ext(
-            &root.join("crates/hya-native-v3-wire/src/domain"),
+            &root.join("crates/hya-domain/src/domain"),
             "rs",
         )?);
         paths.sort();

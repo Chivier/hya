@@ -113,7 +113,6 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-api/src/lib.rs",
             "crates/hya-native-v3-wire/src/protojson.rs",
             "crates/hya-native-v3-wire/src/protojson_gen.rs",
-            "crates/hya-native-v3-wire/src/domain/event.rs",
             "crates/hya-domain/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
             "crates/hya-tools/src/plugin/messages.rs",
