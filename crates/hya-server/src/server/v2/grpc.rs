@@ -57,7 +57,7 @@ impl V2Grpc {
         Self(Arc::new(Binding {
             hosts: (*app.hosts).clone(),
             state: app.server_state(),
-            router: super::router(app),
+            router: super::routes::router(app),
         }))
     }
 }

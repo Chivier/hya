@@ -6,11 +6,11 @@ pub(crate) mod convert;
 pub(crate) mod core;
 mod drain;
 pub(crate) mod extra;
-mod grpc;
+pub(super) mod grpc;
 mod logins;
 mod mcp;
 pub(crate) mod remote;
-mod routes;
+pub(super) mod routes;
 mod settings;
 mod updates;
 mod visitor_sandbox;
@@ -35,9 +35,6 @@ use serde_json::{Value, json};
 
 use crate::app::commands::CatalogPlace;
 use crate::server::ServerState;
-
-pub use grpc::V2Grpc;
-pub use routes::router;
 
 pub(crate) type V2Res<T> = Result<Json<T>, V2Error>;
 pub(crate) type QMap = BTreeMap<String, String>;

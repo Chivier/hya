@@ -328,7 +328,7 @@ fn implementations_are_imported_via_cargo() {
             }
         }
         assert!(
-            !source.contains("hya-native-v3-wire/src/codec.rs"),
+            !source.contains("hya-native-v3-wire/src/codec"),
             "{path} must use the wire crate, not compile a private copy of its codec"
         );
     }

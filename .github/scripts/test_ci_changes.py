@@ -686,6 +686,9 @@ class WorkflowTests(unittest.TestCase):
             },
             "crates/hya-native-v3-loader/tests/fixtures/v3_rpc.c": {"hya-native-v3-loader"},
             "crates/hya-domain/src/domain/event.rs": {"hya-domain", "hya-native-v3-wire", "xtask"},
+            "crates/hya-native-v3-wire/src/codec/values/views.rs": {
+                "hya-native-v3-wire", "hya-native-v3-loader", "hya-abi-v3-conformance",
+            },
             "crates/hya-native-v3-wire/src/codec.rs": {
                 "hya-native-v3-wire", "hya-native-v3-loader", "hya-abi-v3-conformance",
             },

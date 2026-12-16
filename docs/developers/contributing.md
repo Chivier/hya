@@ -126,7 +126,7 @@ a fresh grant for a retry.
 
 | If you are changing... | Edit here |
 | --- | --- |
-| Domain `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-domain/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
+| Domain `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-domain/src/domain` and `crates/hya-native-v3-wire/src/codec/` |
 | `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-server/src/server` |
 | Handoff frames, discovery, or release leases | `crates/hya-daemon/src` and `crates/hya-install-layout/src`. Run `cargo test -p hya-daemon -p hya-install-layout` for the protocol and layout tests. |
 | Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |

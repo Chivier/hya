@@ -25,20 +25,20 @@ mod scoped_grants;
 mod session_hooks;
 #[cfg(test)]
 mod session_instructions_tests;
-mod session_state;
+pub(super) mod session_state;
 mod sidecars;
 pub use handle::SessionEngine;
 pub use sidecars::{DrivenTurnEnd, FencedSidecars};
-mod shell;
+pub(super) mod shell;
 mod stream_governor;
 mod stream_round;
 mod summary;
 mod tool_completion;
 mod tool_error;
-mod turn;
+pub(super) mod turn;
 mod turn_cache;
 mod turn_control;
-mod turn_end;
+pub(super) mod turn_end;
 mod turn_failure;
 mod turn_gate;
 mod workspace;
@@ -90,14 +90,7 @@ pub use {
     permission_state::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
     scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
-    session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
-    shell::{ClaimedUserTool, ShellTurnOutcome},
     stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
-    turn::{
-        DrivenTurn, DrivenTurnAdmission, ExplicitModelRoute, ExplicitModelRouteCandidate,
-        ExplicitTurnRoute,
-    },
-    turn_end::{DRAIN_DEADLINE, TurnDrainReport},
     turn_gate::{TurnLease, TurnOutcome, TurnOutcomeWatch},
 };
 

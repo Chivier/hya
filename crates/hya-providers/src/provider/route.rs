@@ -6,10 +6,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hya_domain::domain::ModelRef;
 use secrecy::ExposeSecret as _;
 
 use super::{
-    Capabilities, ModelCatalogSource, ModelCompat, ModelCost, ModelRef, ProviderAccountCandidate,
+    Capabilities, ModelCatalogSource, ModelCompat, ModelCost, ProviderAccountCandidate,
     ProviderError, ProviderModel, ReasoningEffort, RouteCredential, SecretString,
 };
 

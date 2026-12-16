@@ -16,7 +16,7 @@ use tokio_util::task::TaskTracker;
 
 use super::super::locks::lock;
 use super::super::stream_governor::Permit;
-use super::super::{AgentSpec, CreateSession, authorize_tool_call};
+use super::super::{AgentSpec, authorize_tool_call, session_state::CreateSession};
 use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use crate::core_kernel::CoreError;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};

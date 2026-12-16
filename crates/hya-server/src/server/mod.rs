@@ -29,7 +29,7 @@ pub use runtime::{ServerState, compute_tui_build_id};
 pub use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
-pub use v2::{V2Grpc, router};
+pub use v2::{grpc::V2Grpc, routes::router};
 
 mod limits;
 pub use limits::MAX_TURN_GRPC_MESSAGE_BYTES;

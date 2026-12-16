@@ -40,7 +40,7 @@ CONSUMERS = {
     NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
     "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-app", "hya-backend", "hya-engine", "hya-runtime-catalog"),
-    "crates/hya-native-v3-wire/src/codec.rs": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
+    "crates/hya-native-v3-wire/src/codec*": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/bundle_source.rs": ("hya-backend", "hya-bundle-package"),

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
-use super::{CreateSession, SessionEngine};
 use crate::core_kernel::CoreError;
+use crate::engine::{CreateSession, SessionEngine};
 use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
 use crate::fixtures::TestTurn as _;
 use crate::provider::ProviderRouter;
