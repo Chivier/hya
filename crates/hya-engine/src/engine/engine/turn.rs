@@ -15,10 +15,10 @@ use hya_domain::domain::{
 use tokio_util::sync::CancellationToken;
 
 use super::admission::AdmittedTurn;
-use super::sidecars::{DrivenTurnEnd, FencedSidecars, start_sidecar};
+use super::locks::lock;
+use super::sidecars::{DrivenTurnEnd, FencedSidecars, SidecarHost, start_sidecar};
 use super::stream_governor::{Permit, StepReservation};
 use super::stream_round::TurnEmit;
-use super::tool_completion::lock;
 use super::turn_end::unstarted_answer;
 use super::turn_gate::{TurnLease, scope_held_turn};
 use super::{
@@ -618,7 +618,7 @@ pub(super) mod rewrite_host {
     };
     use tokio_util::sync::CancellationToken;
 
-    use super::super::tool_completion::lock;
+    use super::super::locks::lock;
     use super::super::{AgentSpec, SessionEngine};
     use super::messages::AttachmentData;
     use super::messages::summary_messages;
@@ -1219,8 +1219,12 @@ impl SessionEngine {
         self.validate_actor_claim(Some(&claim)).await?;
         let (ap, caller_cancel) = (admitted_prompt.is_some(), cancel);
         let cancel = lease.bind_cancel(&caller_cancel);
-        let (tools, hooks, loss) = match self
-            .ensure_fenced_sidecar(session, &binding, &agent, claim, sidecars, &cancel)
+        let host = SidecarHost {
+            environment: self.sidecar_environment.as_ref(),
+            claims: self.store.as_ref(),
+        };
+        let (tools, hooks, loss) = match host
+            .ensure_fenced_sidecar(session, &binding, &agent.name, claim, sidecars, &cancel)
             .await
         {
             Ok(kept) => kept.unwrap_or_else(|| (Arc::from([]), None, None)),

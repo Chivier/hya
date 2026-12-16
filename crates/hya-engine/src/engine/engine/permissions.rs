@@ -1,4 +1,5 @@
 use super::SessionEngine;
+use super::locks::{lock as mlock, rlock, wlock};
 use super::scoped_grants::LiveParentRoots;
 use crate::core_kernel::CoreError;
 use crate::engine::TurnBinding;
@@ -26,7 +27,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -39,16 +40,6 @@ fn with_builtin_modes(extra: Vec<PublishedPermissionMode>) -> Vec<PublishedPermi
     modes.extend(extra);
     modes
 }
-fn mlock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    m.read().unwrap_or_else(PoisonError::into_inner)
-}
-fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    m.write().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[derive(Default)]
 pub(super) struct SessionPermissions {
     pub(super) recorded: super::recorded_modes::RecordedModes,

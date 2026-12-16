@@ -7,7 +7,7 @@ use hya_domain::domain::{
     TokenUsage, ToolPartState,
 };
 
-use super::{SessionEngine, tool_completion::lock};
+use super::{SessionEngine, locks::lock};
 use crate::core_kernel::CoreError;
 use crate::engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput, NativeTurnStopInput};
 

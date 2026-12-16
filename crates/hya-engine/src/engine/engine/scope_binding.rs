@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
 
-use super::{SessionEngine, turn_gate::TurnLease};
+use super::{SessionEngine, locks::lock as mlock, turn_gate::TurnLease};
 use crate::core_kernel::CoreError as E;
 use crate::engine::bundle_apis::{BundleApiCall, BundleApiOutcome, PublishedBundleApis};
 pub use crate::engine::catalog_scope::CatalogScopeCacheConfig;
@@ -83,9 +83,6 @@ struct ServiceWork {
 }
 pub(super) struct ServiceScopeHandoff(Option<(ServiceWork, Sid, ScopePin)>);
 
-fn mlock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 fn proj_scope(id: ProjectId, roots: Vec<String>) -> CatalogScope {
     CatalogScope::Project {
         id,

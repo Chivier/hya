@@ -8,11 +8,11 @@ use tokio::sync::Notify;
 use tokio::time::Instant as Deadline;
 use tokio_util::sync::CancellationToken;
 
-use super::{SessionEngine, tool_completion::lock};
+use super::locks::lock;
 use crate::core_kernel::CoreError;
 use crate::tool::{ResolvedTool, ToolError, ToolPermission};
 
-const DEPTH_COUNT: usize = 3;
+pub(super) const DEPTH_COUNT: usize = 3;
 const HASHLINE_READERS: u32 = 32;
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -496,70 +496,33 @@ impl Drop for Waiter {
     }
 }
 
-impl SessionEngine {
-    pub(in crate::engine::engine) async fn admit_model_stream(
-        &self,
+impl StreamGovernor {
+    pub(super) async fn admit_unbound(
+        self: &Arc<Self>,
         d: u32,
         c: &CancellationToken,
-    ) -> Result<Permit, CoreError> {
-        self.stream_governor
-            .admit_turn_resource(Resource::Stream, d, c)
-            .await
-    }
-
-    pub(super) async fn admit_step(
-        &self,
-        res: Option<StepReservation>,
-        d: u32,
-        c: &CancellationToken,
-    ) -> Result<Permit, CoreError> {
-        match res {
-            Some(s) => self.stream_governor.redeem_step(s, c).await,
-            None => {
-                self.stream_governor
-                    .admit_turn_resource(Resource::Step, d, c)
-                    .await
-            }
-        }
-    }
-}
-
-impl SessionEngine {
-    pub async fn admit_unbound_stream(
-        &self,
-        c: &CancellationToken,
-    ) -> Result<impl Drop + Send + use<>, ToolError> {
-        let d = match super::turn_gate::held_session() {
-            Some(s) => {
-                self.session_lineage(s)
-                    .await
-                    .map_err(|e| ToolError::Other(e.to_string()))?
-                    .1
-            }
-            None => 0,
-        };
+    ) -> Result<Permit, ToolError> {
         if d == 0 {
             // Unbound calls use the depth-1 stream pool without inheriting descendant waits.
-            let gov = &self.stream_governor;
+            let gov = self;
             if c.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
             let dl = lock(&gov.0).policy.deadline(0);
             return gov.redeem(gov.enter((1, Resource::Stream))?, dl, c).await;
         }
-        self.stream_governor.acquire(Resource::Stream, d, c).await
+        self.acquire(Resource::Stream, d, c).await
     }
 
-    pub async fn reserve_turn_step(&self, s: SessionId) -> Result<StepReservation, CoreError> {
-        let d = self.session_lineage(s).await?.1;
-        let dl = lock(&self.stream_governor.0).policy.deadline(d);
+    pub(super) fn reserve_step(self: &Arc<Self>, d: u32) -> Result<StepReservation, CoreError> {
+        let dl = lock(&self.0).policy.deadline(d);
         Ok(StepReservation {
-            entry: self.stream_governor.enter(pool_key(Resource::Step, d)?)?,
+            entry: self.enter(pool_key(Resource::Step, d)?)?,
             deadline: dl,
         })
     }
 
-    pub fn configure_stream_governor(&self, policy: StreamGovernorPolicy) -> Result<(), CoreError> {
+    pub(super) fn configure(&self, policy: StreamGovernorPolicy) -> Result<(), CoreError> {
         if policy
             .depths
             .iter()
@@ -573,7 +536,7 @@ impl SessionEngine {
             ));
         }
         {
-            let mut st = lock(&self.stream_governor.0);
+            let mut st = lock(&self.0);
             st.policy = policy;
             for p in st.pools.iter().flatten() {
                 if let Some(w) = p.waiting.front() {
@@ -581,12 +544,12 @@ impl SessionEngine {
                 }
             }
         }
-        self.stream_governor.1.notify_waiters();
+        self.1.notify_waiters();
         Ok(())
     }
 
-    pub fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
-        lock(&self.stream_governor.0).pools.each_ref().map(|p| {
+    pub(super) fn metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
+        lock(&self.0).pools.each_ref().map(|p| {
             let r = |x: Resource| AdmissionMetrics {
                 queue_depth: p[x as usize].waiting.len() + p[x as usize].leaf_waiters,
                 ..p[x as usize].metrics

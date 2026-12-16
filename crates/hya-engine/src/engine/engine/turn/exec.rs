@@ -21,7 +21,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::tool_completion::{StagedEventsGuard, lock};
+use super::super::locks::lock;
+use super::super::tool_completion::StagedEventsGuard;
 use super::super::tool_error::{plugin_blocked, unknown_tool};
 use super::super::{permissions::ToolPermission, scoped_grants::LiveParentRoots};
 use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_capture};

@@ -5,6 +5,7 @@ pub(crate) mod bundle_sessions;
 mod events;
 mod host_runtime;
 mod lineage;
+mod locks;
 mod permissions;
 mod pinned;
 #[cfg(test)]
@@ -30,6 +31,7 @@ mod tool_completion;
 mod tool_error;
 mod turn;
 mod turn_cache;
+mod turn_control;
 mod turn_end;
 mod turn_failure;
 mod turn_gate;

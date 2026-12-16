@@ -14,8 +14,8 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::super::locks::lock;
 use super::super::stream_governor::Permit;
-use super::super::tool_completion::lock;
 use super::super::{AgentSpec, CreateSession, authorize_tool_call};
 use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use crate::core_kernel::CoreError;

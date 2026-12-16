@@ -1,7 +1,8 @@
+use super::locks::lock;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use hya_domain::domain::{MessageId, SessionId, ToolCallId};
 use serde_json::Value;
@@ -16,10 +17,6 @@ use crate::engine::hooks::{
     NativeToolBeforeOutcome as BeforeOut, NativeToolResult as Res, TurnHookGrants,
 };
 use crate::tool::{ToolError, effects::EffectClass};
-
-pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 impl SessionEngine {
     pub(super) fn open_staged_events(

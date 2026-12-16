@@ -10,8 +10,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::super::locks::lock;
 use super::super::roots::SessionWorkspace;
-use super::super::tool_completion::{ToolHookContext, lock};
+use super::super::tool_completion::ToolHookContext;
 use super::super::{AgentSpec, SessionEngine, permissions::ToolPermission};
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::FileCapture;

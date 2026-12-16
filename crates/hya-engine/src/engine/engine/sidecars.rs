@@ -1,6 +1,7 @@
 //! Per-session sidecar ownership, cancellation and replacement.
-use super::{AgentSpec, SessionEngine, tool_completion::lock};
+use super::locks::lock;
 use crate::core_kernel::CoreError;
+use crate::engine::store_bridge::claim_to_bundle;
 use crate::engine::{
     TurnBinding,
     bundle_hooks::restricted_sidecar_hooks,
@@ -8,6 +9,7 @@ use crate::engine::{
     runtime_registry::BundleSourceIdentity,
     sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart},
 };
+use crate::store::ports::ClaimFence;
 use crate::tool::ResolvedTool;
 use hya_domain::domain::{ActorClaim, AgentName, FinishReason, SessionId};
 use std::{
@@ -195,22 +197,25 @@ pub(super) async fn start_sidecar(
     Ok(Some(handle))
 }
 
-impl SessionEngine {
+/// Only the factory and the right to recheck ownership cross the startup boundary.
+pub(super) struct SidecarHost<'a> {
+    pub(super) environment: Option<&'a Arc<dyn SidecarEnvironment>>,
+    pub(super) claims: &'a dyn ClaimFence,
+}
+
+impl SidecarHost<'_> {
     pub(super) async fn ensure_fenced_sidecar(
         &self,
         session: SessionId,
         binding: &TurnBinding,
-        agent: &AgentSpec,
+        agent: &AgentName,
         claim: ActorClaim,
         sidecars: &FencedSidecars,
         cancel: &CancellationToken,
     ) -> Result<Option<SharedSidecar>, CoreError> {
-        let source = binding.sidecar_source_identity(agent.name.as_str());
+        let source = binding.sidecar_source_identity(agent.as_str());
         if let Some(mut stale) = sidecars.take_if(session, |k| {
-            k.claim != claim
-                || k.agent != agent.name
-                || k.source != source
-                || !k.handle.is_healthy()
+            k.claim != claim || &k.agent != agent || k.source != source || !k.handle.is_healthy()
         }) {
             let _ = stale.handle.terminate().await;
         }
@@ -238,9 +243,9 @@ impl SessionEngine {
             armed: true,
         };
         let Some(handle) = start_sidecar(
-            self.sidecar_environment.as_ref(),
+            self.environment,
             binding,
-            agent.name.as_str(),
+            agent.as_str(),
             SidecarStart::persistent(),
             false,
             &sc_cancel,
@@ -252,7 +257,7 @@ impl SessionEngine {
         };
         let sc = FencedSidecar {
             claim,
-            agent: agent.name.clone(),
+            agent: agent.clone(),
             source,
             tools: handle.tool_bindings(),
             hooks: handle.hook_dispatcher().map(restricted_sidecar_hooks),
@@ -284,11 +289,15 @@ impl SessionEngine {
                 return Err(CoreError::Cancelled);
             }
         };
-        if let Err(e) = self.validate_actor_claim(Some(&claim)).await {
+        if let Err(e) = self
+            .claims
+            .validate_bundle_claim(&claim_to_bundle(&claim))
+            .await
+        {
             if let Some(mut o) = sidecars.take_if(claim.actor_id, |k| k.claim == claim) {
                 let _ = o.handle.terminate().await;
             }
-            return Err(e);
+            return Err(e.into());
         }
         Ok(Some(shared))
     }

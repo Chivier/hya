@@ -7,8 +7,8 @@ use hya_domain::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::locks::lock;
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
-use super::{SessionEngine, tool_completion::lock};
 use crate::core_kernel::CoreError;
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver, TurnBinding};
 use crate::store::ports::{ProjectionPin, ProjectionRetention};
@@ -397,51 +397,18 @@ pub(super) fn held_session() -> Option<SessionId> {
     HELD_TURNS.try_with(|h| h.last().copied()).ok().flatten()
 }
 
-impl SessionEngine {
-    pub fn watch_turn_outcomes(&self, s: SessionId) -> TurnOutcomeWatch {
-        let rx = lock(&self.turn_gate.state)
+impl TurnGate {
+    pub(super) fn watch(self: &Arc<Self>, s: SessionId) -> TurnOutcomeWatch {
+        let rx = lock(&self.state)
             .outcomes
             .entry(s)
             .or_insert_with(|| (0, watch::channel(None).0))
             .1
             .subscribe();
         TurnOutcomeWatch {
-            gate: self.turn_gate.clone(),
+            gate: self.clone(),
             session: s,
             outcomes: Some(rx),
         }
-    }
-    pub fn try_begin_turn(&self, s: SessionId) -> Result<TurnLease, CoreError> {
-        self.turn_gate.try_acquire(s)
-    }
-    pub async fn try_begin_session_turn(&self, s: SessionId) -> Result<TurnLease, CoreError> {
-        self.bundle_root(s).await?;
-        self.try_begin_turn(s)
-    }
-    pub fn turn_active(&self, s: SessionId) -> bool {
-        lock(&self.turn_gate.state).active.contains_key(&s)
-    }
-    pub fn active_turn_identity(&self, s: SessionId) -> Option<u64> {
-        lock(&self.turn_gate.state).active.get(&s).map(|t| t.id)
-    }
-    pub fn active_turn_id(&self, s: SessionId) -> Option<TurnId> {
-        lock(&self.turn_gate.state)
-            .active
-            .get(&s)
-            .map(|t| t.turn_id)
-    }
-    pub fn active_turn_binding(&self, s: SessionId) -> Option<TurnBinding> {
-        lock(&self.turn_gate.state)
-            .active
-            .get(&s)
-            .and_then(|t| t.binding.clone())
-    }
-    pub async fn begin_turn(
-        &self,
-        s: SessionId,
-        c: &CancellationToken,
-    ) -> Result<Option<TurnLease>, CoreError> {
-        self.bundle_root(s).await?;
-        self.turn_gate.acquire(s, c).await
     }
 }
