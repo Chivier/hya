@@ -728,6 +728,7 @@ async fn search_tools_and_describe_namespace_and_register_effects() {
     let reg = crate::tool::ToolRegistry::default();
     register(&reg, Arc::new(f.tool.clone())).unwrap();
     let resolved = reg.resolve(TOOL_NAME).unwrap();
+    assert!(resolved.orchestrates());
     assert_eq!(
         resolved
             .call_effects(&json!({}), Path::new("."))

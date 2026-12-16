@@ -255,7 +255,9 @@ pub fn register(
         ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
     });
     registry.register_resolved(
-        ResolvedTool::new(tool, ToolPermission::Tool).with_effects(fx),
+        ResolvedTool::new(tool, ToolPermission::Tool)
+            .with_nested_execution()
+            .with_effects(fx),
         &[],
         None,
     )

@@ -259,6 +259,14 @@ pub(crate) fn register_native_tools(
         } else {
             resolved.with_effect_selector(tool.effects)
         };
+        // The v3 descriptors of these two built-ins predate the host's
+        // admission metadata. Never infer it from a bare tool name.
+        if matches!(
+            (identity, tool.name.as_str()),
+            ("hya/multi-agent", "wait") | ("hya/workflow", "workflow")
+        ) {
+            resolved = resolved.with_nested_execution();
+        }
         resolved.effect_query = queries.remove(&tool.name);
         resolved.bundle_slots = bundle_slots.clone();
         registry.register_resolved_builtin(
@@ -340,6 +348,32 @@ mod tests {
             vec![declared(r#"{"name":"wait"}"#, overrides)],
             vec![Arc::new(Named("wait"))],
         )
+    }
+
+    #[test]
+    fn nested_execution_is_bound_to_the_builtin_and_its_export() {
+        for (id, name, expected) in [
+            ("hya/multi-agent", "wait", true),
+            ("hya/workflow", "workflow", true),
+            ("hya/workflow", "wait", false),
+            ("acme/example", "workflow", false),
+            ("acme/example", "wait", false),
+        ] {
+            let reg = ToolRegistry::default();
+            let descriptor = serde_json::json!({"name": name}).to_string();
+            register(
+                &reg,
+                id,
+                vec![declared(&descriptor, None)],
+                vec![Arc::new(Named(name))],
+            )
+            .unwrap();
+            assert_eq!(
+                reg.snapshot().resolve(name).unwrap().orchestrates(),
+                expected,
+                "{id} / {name}"
+            );
+        }
     }
 
     #[test]

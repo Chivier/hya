@@ -83,6 +83,12 @@ pub struct NamedTool {
     mcp_permission_name: Option<String>,
     inner: Arc<dyn Tool>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolAdmission {
+    Leaf,
+    HashlineReader,
+    Coordinator,
+}
 #[derive(Clone)]
 pub struct ResolvedTool {
     pub tool: Arc<dyn Tool>,
@@ -90,7 +96,7 @@ pub struct ResolvedTool {
     effects: Option<EffectsFn>,
     pub effect_query: Option<Arc<dyn EffectQuery>>,
     pub bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
-    hashline_reader: bool,
+    admission: ToolAdmission,
     code_only: bool,
     namespace: Option<Arc<crate::tool::ToolNamespace>>,
 }
@@ -294,7 +300,7 @@ impl ResolvedTool {
             effects: None,
             effect_query: None,
             bundle_slots: None,
-            hashline_reader: false,
+            admission: ToolAdmission::Leaf,
             code_only: false,
             namespace: None,
         }
@@ -303,7 +309,7 @@ impl ResolvedTool {
     getters! {
         pub fn has_declared_effects -> bool: |s| s.effects.is_some();
         pub fn is_code_only -> bool: |s| s.code_only;
-        pub fn is_hashline_reader -> bool: |s| s.hashline_reader;
+        pub fn is_hashline_reader -> bool: |s| s.admission == ToolAdmission::HashlineReader;
         pub fn namespace -> Option<&Arc<crate::tool::ToolNamespace>>: |s| s.namespace.as_ref();
     }
     pub fn with_effects(mut self, e: EffectsFn) -> Self {
@@ -318,9 +324,24 @@ impl ResolvedTool {
             None => self,
         }
     }
+    /// Set by host adapters for tools that wait for nested work. Holding a
+    /// leaf permit while waiting could starve the children they depend on.
+    pub fn with_nested_execution(mut self) -> Self {
+        if !self.is_hashline_reader() {
+            self.admission = ToolAdmission::Coordinator;
+        }
+        self
+    }
+    pub fn orchestrates(&self) -> bool {
+        match self.admission {
+            ToolAdmission::Leaf => self.permission == ToolPermission::Task,
+            ToolAdmission::HashlineReader => false,
+            ToolAdmission::Coordinator => true,
+        }
+    }
     #[doc(hidden)]
     pub fn with_hashline_reader(mut self) -> Self {
-        self.hashline_reader = true;
+        self.admission = ToolAdmission::HashlineReader;
         self
     }
     pub fn call_effects(&self, input: &Value, wd: &Path) -> ToolCallEffects {
@@ -401,7 +422,7 @@ impl ToolRegistry {
                     r.get(k).is_some_and(|rv| {
                         lv.permission == rv.permission
                             && Arc::ptr_eq(&lv.tool, &rv.tool)
-                            && lv.hashline_reader == rv.hashline_reader
+                            && lv.admission == rv.admission
                             && match (&lv.effects, &rv.effects) {
                                 (None, None) => true,
                                 (Some(x), Some(y)) => Arc::ptr_eq(x, y),

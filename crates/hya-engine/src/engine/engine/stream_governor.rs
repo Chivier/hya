@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::locks::lock;
 use crate::core_kernel::CoreError;
-use crate::tool::{ResolvedTool, ToolError, ToolPermission};
+use crate::tool::{ResolvedTool, ToolError};
 
 pub(super) const DEPTH_COUNT: usize = 3;
 const HASHLINE_READERS: u32 = 32;
@@ -242,12 +242,6 @@ impl StreamGovernor {
         (if hr { c.min(HASHLINE_READERS) } else { c }) as usize
     }
 
-    pub(super) fn orchestrates(t: &ResolvedTool) -> bool {
-        !t.is_hashline_reader()
-            && (t.permission == ToolPermission::Task
-                || matches!(t.tool.name(), "wait" | "workflow" | "code-mode__run"))
-    }
-
     pub(super) fn leaf(
         self: &Arc<Self>,
         tool: &ResolvedTool,
@@ -255,7 +249,7 @@ impl StreamGovernor {
         d: u32,
         take: bool,
     ) -> Result<Option<Permit>, ToolError> {
-        if Self::orchestrates(tool) {
+        if tool.orchestrates() {
             return Ok(None);
         }
         let (key, hr) = (pool_key(Resource::Tool, d)?, tool.is_hashline_reader());
@@ -296,7 +290,7 @@ impl StreamGovernor {
         d: u32,
         cancel: &CancellationToken,
     ) -> Result<Option<Permit>, ToolError> {
-        if Self::orchestrates(tool) {
+        if tool.orchestrates() {
             return Ok(None);
         }
         if cancel.is_cancelled() {
@@ -567,6 +561,7 @@ impl StreamGovernor {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::tool::{NamedTool, ToolPermission};
     use hya_builtins::tools::bash_tool;
 
     #[tokio::test]
@@ -626,6 +621,45 @@ mod tests {
             let pool = state.pool((1, resource));
             assert!(pool.waiting.is_empty());
             assert_eq!(pool.metrics.timed_out, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_coordinators_can_wait_for_children_without_a_leaf_permit() {
+        let gov = Arc::new(StreamGovernor::default());
+        lock(&gov.0).policy.depths[1].tools = 1;
+        let session = SessionId::new();
+        let cancel = CancellationToken::new();
+        let first = ResolvedTool::new(bash_tool(), ToolPermission::Command);
+        let _active = gov.leaf(&first, session, 1, true).unwrap().unwrap();
+        for name in ["wait", "workflow", "code-mode__run"] {
+            let named = Arc::new(NamedTool::new(name, bash_tool()));
+            let ordinary = ResolvedTool::new(named, ToolPermission::Tool);
+            assert!(matches!(
+                gov.leaf(&ordinary, session, 1, true),
+                Err(ToolError::Overloaded(_))
+            ));
+            let mut queued = std::pin::pin!(gov.acquire_leaf(&ordinary, session, 1, &cancel));
+            assert!(futures::poll!(&mut queued).is_pending());
+        }
+        for coordinator in [
+            first.with_nested_execution(),
+            ResolvedTool::new(bash_tool(), ToolPermission::Task),
+        ] {
+            assert!(gov.leaf(&coordinator, session, 1, true).unwrap().is_none());
+            let mut nested = std::pin::pin!(gov.acquire_leaf(&coordinator, session, 1, &cancel));
+            assert!(matches!(
+                futures::poll!(&mut nested),
+                std::task::Poll::Ready(Ok(None))
+            ));
+            let reader = coordinator
+                .clone()
+                .with_hashline_reader()
+                .with_nested_execution();
+            assert!(matches!(
+                gov.leaf(&reader, session, 1, true),
+                Err(ToolError::Overloaded(_))
+            ));
         }
     }
 
