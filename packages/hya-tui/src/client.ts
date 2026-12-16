@@ -113,6 +113,7 @@ export class HyaClient {
   constructor(baseUrl: string, directory: string, private readonly fetcher: FetchLike = fetch, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.scope = directory; this.bridgeToken = token || undefined }
   get directory() { return this.scope }; setDirectory(d: string) { this.scope = d }
   get baseUrl() { return this.base }; get token() { return this.bridgeToken }
+  get revision() { return this.backendRevision }
   get drainUrl() { return this.drainBase }
   setBaseUrl(baseUrl: string, token?: string, _opts?: { forceReconnect?: boolean }) { this.backendRevision++; this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.drainBase = undefined; this.drainSessionPrefix = undefined; this.workspaceFilesMissing = false; this.etags.clear() }
   setDrainTarget(sessionId: string | undefined, drainUrl: string | undefined) {

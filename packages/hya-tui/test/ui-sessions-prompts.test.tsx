@@ -35,6 +35,38 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     ] },
   }
 
+  for (const [input, change, draft] of [
+    ["for-a", "session", ""],
+    ["!pwd", "session", ""],
+    ["for-a", "backend", "new draft"],
+    ["for-a", "reopen", ""],
+  ] as const) test(`binds ${input} to its destination during replay (${change})`, async () => {
+    const gate = Promise.withResolvers<void>()
+    app = await renderApp({
+      startup: { session: "a", continue: false },
+      seed: {
+        sessions: ["a", "b"].map(id => ({ ...promptSession, id })),
+        onRequest: async (_, path) => { if (path.startsWith("/v2/sessions/a/events?")) await gate.promise; return undefined },
+      },
+    })
+    const { backend, client, controller, store } = app
+    const turns = () => backend.calls.filter(c => c.path.endsWith("/turns"))
+    try {
+      await app.submit(input)
+      expect(turns()).toHaveLength(0)
+      if (draft) await app.type(draft)
+      if (change === "backend") client.setBaseUrl(client.baseUrl, "replacement")
+      else await controller.submit(change === "reopen" ? "/open a" : "/open b")
+    } finally { gate.resolve() }
+    await app.waitFor(() => turns().length > 0 || store.state.status.startsWith("Not sent"))
+    if (change === "reopen") {
+      expect(turns().map(c => c.path)).toEqual(["/v2/sessions/a/turns"])
+    } else {
+      expect(turns()).toHaveLength(0)
+      expect(controller.ui.composerInput?.text).toBe(draft || input)
+    }
+  })
+
   test("a projected reply finishes the turn even when CreateTurn returns late", async () => {
     const gate = Promise.withResolvers<void>()
     const prompts: string[] = []
