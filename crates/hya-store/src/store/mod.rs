@@ -39,6 +39,7 @@ mod reducer_pins;
 mod runtime_owner;
 mod session_index;
 mod session_placement;
+mod successor;
 mod wal;
 mod write_queue;
 mod writer_handoff;
