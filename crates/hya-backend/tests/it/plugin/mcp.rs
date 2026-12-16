@@ -418,10 +418,18 @@ async fn streamable_http_rejects_redirect_at_another_origin() {
 
 /// Answers one HTTP request with `status_and_headers` and `body`.
 async fn respond_once(listener: &tokio::net::TcpListener, status_and_headers: &str, body: &[u8]) {
+    respond_and_capture(listener, status_and_headers, body).await;
+}
+
+async fn respond_and_capture(
+    listener: &tokio::net::TcpListener,
+    status_and_headers: &str,
+    body: &[u8],
+) -> String {
     use tokio::io::AsyncWriteExt;
 
     let (mut socket, _) = listener.accept().await.unwrap();
-    read_http_head(&mut socket).await;
+    let request = read_http_head(&mut socket).await;
     let head = format!(
         "HTTP/1.1 {status_and_headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -429,6 +437,52 @@ async fn respond_once(listener: &tokio::net::TcpListener, status_and_headers: &s
     socket.write_all(head.as_bytes()).await.unwrap();
     // The client may stop reading once it has seen enough.
     let _ = socket.write_all(body).await;
+    request.to_ascii_lowercase()
+}
+
+#[tokio::test]
+async fn streamable_http_uses_negotiated_version_for_notifications_and_calls() {
+    for sse in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = async {
+            let init = json!({"jsonrpc":"2.0", "id":1, "result":{"protocolVersion":"2025-03-26"}});
+            let (mime, body) = if sse {
+                ("text/event-stream", format!("data: {init}\n\n"))
+            } else {
+                ("application/json", init.to_string())
+            };
+            let headers = format!("200 OK\r\nContent-Type: {mime}\r\nMcp-Session-Id: abc");
+            let first = respond_and_capture(&listener, &headers, body.as_bytes()).await;
+            let notify = respond_and_capture(&listener, "202 Accepted", b"").await;
+            let list = respond_and_capture(
+                &listener,
+                "200 OK\r\nContent-Type: application/json",
+                br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+            )
+            .await;
+            assert!(!first.contains("mcp-protocol-version:"));
+            for head in [notify, list] {
+                assert!(head.contains("mcp-session-id: abc"), "{head}");
+                assert!(head.contains("mcp-protocol-version: 2025-03-26"), "{head}");
+            }
+        };
+        let client = async {
+            let c = hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &[]).unwrap();
+            c.initialize(Duration::from_secs(3)).await.unwrap();
+            c.notify("notifications/initialized", json!({}))
+                .await
+                .unwrap();
+            c.call("tools/list", json!({}), Duration::from_secs(3))
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+    }
 }
 
 /// Server notifications and requests ahead of the response; the last request

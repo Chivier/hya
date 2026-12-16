@@ -809,6 +809,32 @@ fn walk_dir(
     Ok(())
 }
 
+/// Read a single logical line, counting CRLF as one separator even across
+/// buffers. Keep only enough bytes to detect a line over the size limit.
+fn read_logical_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<usize> {
+    line.clear();
+    let mut consumed = 0;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(consumed);
+        }
+        let end = memchr::memchr2(b'\r', b'\n', buf).unwrap_or(buf.len());
+        let separator = buf.get(end).copied();
+        line.extend_from_slice(&buf[..end.min(MAX_LINE + 1 - line.len())]);
+        let count = end + usize::from(separator.is_some());
+        reader.consume(count);
+        consumed += count;
+        if let Some(sep) = separator {
+            if sep == b'\r' && reader.fill_buf()?.first() == Some(&b'\n') {
+                reader.consume(1);
+                consumed += 1;
+            }
+            return Ok(consumed);
+        }
+    }
+}
+
 fn scan_file(
     path: &Path,
     canon: &Path,
@@ -837,10 +863,9 @@ fn scan_file(
         return Ok(());
     }
     let (mut matches, mut rows, mut before) = (vec![], vec![], VecDeque::new());
-    let (mut ln, mut dln, mut rb, rem) = (0usize, 0usize, 0usize, req.limit - res.total);
+    let (mut ln, mut rb, rem) = (0usize, 0usize, req.limit - res.total);
     let (mut extra, mut omitted, mut warned, mut raw) = (false, false, false, vec![]);
     let mut checked = 0usize;
-    let mut first_relevant = 0;
     let mut push = |l: usize, t: Option<String>| {
         if !omitted {
             if let Some(s) = t
@@ -862,9 +887,8 @@ fn scan_file(
         // lines for a match in the next block. A bare CR changes logical
         // numbering and invalid UTF-8 needs the lossy line decoder.
         if checked == 0
-            && ln == dln
             && (extra || req.block_search)
-            && matches.last().is_none_or(|&m| m + req.context <= dln)
+            && matches.last().is_none_or(|&m| m + req.context <= ln)
         {
             let buf = rdr.buffer();
             checked = buf.len();
@@ -879,86 +903,51 @@ fn scan_file(
             {
                 let lines = memchr::memchr_iter(b'\n', &buf[..=last]).count();
                 ln += lines;
-                dln += lines;
                 rdr.consume(last + 1);
                 checked -= last + 1;
             }
         }
-        raw.clear();
-        if (&mut rdr)
-            .take(MAX_LINE as u64 + 2)
-            .read_until(b'\n', &mut raw)
-            .unwrap_or(0)
-            == 0
-        {
+        let Ok(consumed) = read_logical_line(&mut rdr, &mut raw) else {
+            break;
+        };
+        if consumed == 0 {
             break;
         }
-        checked = checked.saturating_sub(raw.len());
-        let mut trunc_line = false;
-        if raw.len() > MAX_LINE + 1 && raw.last() != Some(&b'\n') {
-            trunc_line = true;
-            while let Ok(av) = rdr.fill_buf()
-                && !av.is_empty()
-            {
-                if let Some(p) = memchr::memchr(b'\n', av) {
-                    rdr.consume(p + 1);
-                    break;
-                }
-                let n = av.len();
-                rdr.consume(n);
+        checked = checked.saturating_sub(consumed);
+        ln += 1;
+        if raw.len() > MAX_LINE {
+            if !warned {
+                warned = true;
+                res.warnings.push((
+                    path.into(),
+                    canon.into(),
+                    explicit,
+                    format!(
+                        "Skipping oversized logical line in {} (limit {MAX_LINE} bytes)",
+                        display_path(path)
+                    ),
+                ));
             }
-        }
-        let mut disp = raw.strip_suffix(b"\n").unwrap_or(&raw);
-        disp = disp.strip_suffix(b"\r").unwrap_or(disp);
-        dln += 1;
-        for seg in disp.split(|&b| b == b'\r') {
-            ln += 1;
-            if trunc_line || seg.len() > MAX_LINE {
-                if !warned {
-                    warned = true;
-                    res.warnings.push((
-                        path.into(),
-                        canon.into(),
-                        explicit,
-                        format!(
-                            "Skipping oversized logical line in {} (limit {MAX_LINE} bytes)",
-                            display_path(path)
-                        ),
-                    ));
-                }
-            } else if !extra && req.matcher.is_match(&String::from_utf8_lossy(seg)) {
-                if matches.len() < rem {
-                    matches.push(ln);
-                    for (bl, bt) in before.drain(..) {
-                        if bl + req.context >= ln {
-                            push(bl, bt);
-                        }
+        } else if !extra && req.matcher.is_match(&String::from_utf8_lossy(&raw)) {
+            if matches.len() < rem {
+                matches.push(ln);
+                for (bl, bt) in before.drain(..) {
+                    if bl + req.context >= ln {
+                        push(bl, bt);
                     }
-                } else {
-                    extra = true;
                 }
+            } else {
+                extra = true;
             }
         }
-        let owned = || {
-            (!trunc_line && disp.len() <= MAX_OUT)
-                .then(|| String::from_utf8_lossy(disp).into_owned())
-        };
-        while matches
-            .get(first_relevant)
-            .is_some_and(|&m| m + req.context < dln)
-        {
-            first_relevant += 1;
-        }
-        if matches
-            .get(first_relevant)
-            .is_some_and(|&m| m <= dln + req.context)
-        {
-            push(dln, owned());
-        } else if !extra && req.context > 0 && dln + req.context > ln {
+        let owned = || (raw.len() <= MAX_OUT).then(|| String::from_utf8_lossy(&raw).into_owned());
+        if matches.last().is_some_and(|&m| ln <= m + req.context) {
+            push(ln, owned());
+        } else if !extra && req.context > 0 {
             if before.len() == req.context {
                 before.pop_front();
             }
-            before.push_back((dln, owned()));
+            before.push_back((ln, owned()));
         }
     }
     res.total += matches.len();
@@ -1153,6 +1142,54 @@ mod tests {
             assert!(text.contains(path), "{text}");
         }
         assert!(!text.contains("src/build/a.rs"));
+    }
+
+    #[tokio::test]
+    async fn bare_cr_matches_and_context_use_the_same_logical_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
+        let ctx = ToolCtx::new(dir.path().to_path_buf(), plane, CancellationToken::new());
+        let log = dir.path().join("log");
+        fs::write(
+            &log,
+            "10%\r100%\nneedle here\nunrelated\r\nneedle two\rneedle last",
+        )
+        .unwrap();
+        for pattern in ["needle", "^needle"] {
+            let out = exec(&ctx, json!({"pattern":pattern,"path":"log","context":1}))
+                .await
+                .unwrap();
+            assert_eq!(out["total"], 3);
+            assert_eq!(
+                out["matches"],
+                json!([
+                    {"file":"log","line":3,"text":"needle here"},
+                    {"file":"log","line":5,"text":"needle two"},
+                    {"file":"log","line":6,"text":"needle last"},
+                ])
+            );
+            assert!(
+                out["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("2-100%\n3:needle here\n4-unrelated\n5:needle two\n6:needle last")
+            );
+        }
+
+        // CRLF across the buffer boundary and an oversized progress update.
+        let mut bytes = vec![b'x'; 65535];
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(&vec![b'y'; MAX_LINE + 1]);
+        bytes.extend_from_slice(b"\rneedle");
+        fs::write(&log, bytes).unwrap();
+        let out = exec(&ctx, json!({"pattern":"needle","path":"log"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            out["matches"],
+            json!([{"file":"log","line":3,"text":"needle"}])
+        );
+        assert!(out.to_string().contains("oversized logical line"));
     }
 
     #[tokio::test]
