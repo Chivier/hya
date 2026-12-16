@@ -1,6 +1,6 @@
 use super::{Emit, file_snapshot};
 use crate::{core_kernel::error::CoreError, store::SessionStore};
-use hya_native_v3_wire::domain::{Projection, SessionId, event::FileStamp};
+use hya_domain::domain::{Projection, SessionId, event::FileStamp};
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {

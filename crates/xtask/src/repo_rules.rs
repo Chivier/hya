@@ -50,6 +50,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-daemon",
         "hya-domain",
         "hya-engine",
+        "hya-native-v3-loader",
         "hya-relay-net",
         "hya-store",
         "hya-tools",
@@ -115,7 +116,7 @@ fn domain_is_independent_of_host_and_transport() {
 
 #[test]
 fn core_crates_do_not_build_the_native_transport() {
-    for package in ["hya-store", "hya-tools", "hya-daemon"] {
+    for package in ["hya-store", "hya-tools", "hya-daemon", "hya-engine"] {
         let dependencies = normal_dependencies(package);
         assert!(
             dependencies.contains("hya-domain"),
@@ -133,6 +134,25 @@ fn core_crates_do_not_build_the_native_transport() {
                             | "hya-backend"
                     ),
                 "{package} depends on {name} through its normal dependency graph"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_loader_is_assembled_outside_the_engine() {
+    for (name, imports) in [
+        (
+            "hya-native-v3-loader",
+            &["hya-native-v3-wire", "hya-engine"][..],
+        ),
+        ("hya-backend", &["hya-native-v3-loader"][..]),
+    ] {
+        let manifest = toml_file(&format!("crates/{name}/Cargo.toml"));
+        for import in imports {
+            assert!(
+                get(&manifest, &format!("dependencies.{import}")).is_some(),
+                "{name} must depend on {import}"
             );
         }
     }

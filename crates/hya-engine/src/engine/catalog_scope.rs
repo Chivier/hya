@@ -1,6 +1,6 @@
 use crate::engine::{agent_catalog::AgentCatalog, runtime_registry::RuntimeSource};
 use hashlink::LinkedHashMap;
-use hya_native_v3_wire::domain::{ModelRef, ProjectId};
+use hya_domain::domain::{ModelRef, ProjectId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};

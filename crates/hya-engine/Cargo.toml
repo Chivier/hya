@@ -20,22 +20,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 futures = { workspace = true }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 hashlink = "0.10"
-hex = "0.4"
-hya-abi-v3-conformance = { workspace = true }
-hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
+hya-domain.workspace = true
 hya-store = { workspace = true }
 hya-tools = { workspace = true }
 hya-version = { workspace = true }
 image-webp = "0.2"
 libc = { workspace = true }
-log = { workspace = true }
 memchr = { workspace = true }
 png = "0.18"
-prost = { workspace = true }
 regex = { workspace = true }
 regex-syntax = "0.8"
 rustix = { version = "1", features = ["fs"] }
-ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
@@ -49,6 +44,4 @@ uuid = { workspace = true }
 zune-jpeg = "0.5"
 
 [dev-dependencies]
-hya-domain.workspace = true
 async-trait = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

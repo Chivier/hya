@@ -16,8 +16,8 @@ use crate::{
     tool::{ToolError, rewrite::SessionLog},
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::{
     Event as E, EventSeq, FinishReason as FR, Message, MessageId, ModelRef, PartProjection,
     Projection, SessionId, TokenUsage, ToolCallId,
     context::{
@@ -172,7 +172,7 @@ pub trait ToolGate: Send {
     ) -> Res<'a>;
 }
 pub trait Harness: ToolGate {
-    fn offered_tools(&self) -> &[hya_native_v3_wire::domain::ToolSchema] {
+    fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema] {
         &[]
     }
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
@@ -594,7 +594,7 @@ mod tests {
         };
         assert!(
             deadline_cut_notice(&cut, None)
-                .starts_with(hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX)
+                .starts_with(hya_domain::domain::context::REASONING_DEADLINE_NOTICE_PREFIX)
         );
     }
 }

@@ -3,7 +3,7 @@ use super::{
     FileState, MessageProjection, Path, PathBuf, SessionId, SessionStore, verify_restore_snapshot,
 };
 use crate::tool::project_scope::resolve_path;
-use hya_native_v3_wire::domain::FileChangeRecord;
+use hya_domain::domain::FileChangeRecord;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
     collections::{HashMap, hash_map::Entry},

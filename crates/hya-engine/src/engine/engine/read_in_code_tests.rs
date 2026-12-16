@@ -19,7 +19,7 @@ pub(crate) async fn engine() -> SessionEngine {
 #[tokio::test]
 async fn undo_preserves_editor_saves_after_preflight() {
     use crate::core_kernel::kernel::file_snapshot::BatchBlobBudget;
-    use hya_native_v3_wire::domain::{FileState, SessionId};
+    use hya_domain::domain::{FileState, SessionId};
 
     let engine = engine().await;
     let session = SessionId::new();
@@ -73,7 +73,7 @@ async fn undo_preserves_editor_saves_after_preflight() {
 #[tokio::test]
 async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
     use crate::core_kernel::kernel::file_snapshot::BatchBlobBudget;
-    use hya_native_v3_wire::domain::SessionId;
+    use hya_domain::domain::SessionId;
 
     const CHILD: &str = "HYA_TEST_UNDO_FILE_LIMIT";
     if std::env::var_os(CHILD).is_none() {
@@ -124,7 +124,7 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
                 name: file.to_str().unwrap().into(),
                 pinned: true,
             },
-            hya_native_v3_wire::domain::FileState::Stored {
+            hya_domain::domain::FileState::Stored {
                 hash,
                 size: bytes.len() as u64,
             },
@@ -141,7 +141,7 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
 #[tokio::test]
 async fn undo_keeps_a_replacement_directory_unchanged_during_snapshot_load() {
     use crate::core_kernel::kernel::file_snapshot::BatchBlobBudget;
-    use hya_native_v3_wire::domain::SessionId;
+    use hya_domain::domain::SessionId;
 
     let engine = engine().await;
     let session = SessionId::new();

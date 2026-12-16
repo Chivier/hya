@@ -2404,7 +2404,20 @@ mod tests {
     async fn bundle_event_subscription_never_sees_compaction_progress() {
         use crate::tool::rewrite::CompactionHooks;
 
-        let engine = crate::engine::engine::read_in_code_tests::engine().await;
+        use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry, SessionEngine};
+        use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+
+        let agents = AgentCatalog::new(Arc::new(crate::bundle::BundleCatalog::default())).unwrap();
+        let engine = SessionEngine::new(
+            crate::store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(hya_tools::provider::ProviderRouter::new()),
+            Arc::new(RuntimeRegistry::new(
+                ToolRegistry::default(),
+                Arc::new(agents),
+            )),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        );
         let session = SessionId::new();
         // `event_bus.subscribe` without `event_kinds`, fed as the backend feeds it.
         let filter = Arc::new(Filter {
@@ -2430,14 +2443,14 @@ mod tests {
 
         // One compaction: its start frame, then its end frame.
         drop(CompactionHooks::before(&engine, session, 0, false).await);
-        engine.publish_envelope(p::Envelope {
+        engine.publish_envelopes(vec![p::Envelope {
             seq: p::EventSeq(1),
             ts_millis: 0,
             event: p::Event::SessionTitled {
                 session,
                 title: "after compaction".into(),
             },
-        });
+        }]);
 
         let mut frames = 0;
         while stream.try_recv().is_ok() {

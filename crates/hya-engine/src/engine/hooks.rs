@@ -17,8 +17,8 @@ use crate::tool::{
     project_scope::resolve_path,
 };
 use futures::future::BoxFuture;
-pub use hya_native_v3_wire::domain::hook_matcher::{HookMatcher, HookMode};
-use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
+pub use hya_domain::domain::hook_matcher::{HookMatcher, HookMode};
+use hya_domain::domain::{Envelope, ModelRef, SessionId};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -143,9 +143,7 @@ pub(crate) mod chat_params {
     use crate::provider::{CompletionRequest, ReasoningEffort};
     use crate::tool::host_runtime::HostError;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{
-        AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema,
-    };
+    use hya_domain::domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
     use serde::Serialize;
     use serde_json::{Map, Value, json};
     use std::collections::BTreeMap;
@@ -1215,7 +1213,7 @@ pub(crate) mod publish_counts {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{Message, MessageId};
+    use hya_domain::domain::{Message, MessageId};
     use serde_json::json;
 
     struct TestHook {
@@ -1457,7 +1455,7 @@ mod tests {
         assert!(
             lc.turn_stop(NativeTurnStopInput {
                 session,
-                cause: hya_native_v3_wire::domain::FinishCause::UserCancel
+                cause: hya_domain::domain::FinishCause::UserCancel
             })
             .await
         );
@@ -1566,7 +1564,7 @@ mod tests {
         let base_in = NativeToolBeforeInput {
             session: SessionId::new(),
             message: MessageId::new(),
-            call: hya_native_v3_wire::domain::ToolCallId::new(),
+            call: hya_domain::domain::ToolCallId::new(),
             tool: "read".into(),
             input: json!({"path": "note.txt"}),
         };
@@ -1673,7 +1671,7 @@ mod tests {
                 .tool_execute_before(NativeToolBeforeInput {
                     session: SessionId::new(),
                     message: MessageId::new(),
-                    call: hya_native_v3_wire::domain::ToolCallId::new(),
+                    call: hya_domain::domain::ToolCallId::new(),
                     tool: "bash".into(),
                     input: json!({"command": "echo hello"}),
                 })

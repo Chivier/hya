@@ -41,7 +41,8 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-store` | Host (`entry`) | SQLite WAL v2 `store`, `.hyabundle` preparation (`bundle`), and Sigstore verification (`bundle_trust`). |
 | `crates/hya-tools` | Host (`entry`) | LLM `provider` codecs/router, `tool` permissions & `ProjectScope`, `plugin` (MCP & JSON-RPC), and `code_mode` (QuickJS-NG). |
 | `crates/hya-daemon` | Host (`entry`) | Daemon discovery records, cross-version handoff, release layout and lease-aware cleanup. |
-| `crates/hya-engine` | Host (`entry`) | Three-primitive `core_kernel`, turn orchestration `engine`, and Native ABI v3 `tool_loader`. |
+| `crates/hya-engine` | Host (`entry`) | Three-primitive `core_kernel` and turn orchestration `engine`. |
+| `crates/hya-native-v3-loader` | Host (`entry`) | Native library loading, RPC adapters, generation lifetimes and native test peers. |
 | `crates/hya-backend` | Host (`entry`) | Unified `hya` binary, CLI, daemon, `acp`, `app`, `bundle_tooling`, `migrate`, and `/v2` `server` (re-exporting the split host crates). |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
 | `crates/hya-e2e` | Tooling | Process-level E2E suite driving the real `hya` binary against a scripted `FakeLlm` (`crates/hya-e2e/matrix.toml`). |
@@ -53,6 +54,12 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 
 ### Where should my change go?
 
+Import shared values from `hya_domain::domain` in the engine, store, tools and daemon.
+The loader depends on the engine. For native integration, migrate direct
+`hya_engine::tool_loader` imports to `hya_native_v3_loader::tool_loader`.
+The backend still re-exports `hya_backend::tool_loader`. Its composition code
+binds a bundle identity, host services and lifetime to each loaded generation.
+
 | If you are changing... | Edit here |
 | --- | --- |
 | Domain `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-domain/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
@@ -62,7 +69,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | Pending permissions or user questions | `crates/hya-backend/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine` and `crates/hya-backend/src/app` |
-| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tools/src/tool` and `crates/hya-engine/src/tool_loader` |
+| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tools/src/tool` and `crates/hya-native-v3-loader/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-tools/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-tools/src/provider` and `crates/hya-tools/src/code_mode` |

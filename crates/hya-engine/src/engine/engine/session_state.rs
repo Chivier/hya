@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::{AgentSpec, SessionEngine};
 use crate::core_kernel::CoreError;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
 };
 
@@ -137,7 +137,7 @@ impl SessionEngine {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let Some(ev) = hya_native_v3_wire::domain::session_archive_event(&proj, archived, now)
+        let Some(ev) = hya_domain::domain::session_archive_event(&proj, archived, now)
             .map_err(|e| CoreError::Invalid(e.to_string()))?
         else {
             return Ok(false);

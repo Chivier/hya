@@ -3,11 +3,11 @@ use crate::tool::ProjectScope;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
 };
-use hya_native_v3_wire::domain::permission::{
+use hya_domain::domain::permission::{
     PermissionGrant, PermissionGrantBinding, PermissionGrantRef, PermissionGrantScope,
     PermissionRevocation, PermissionSource,
 };
-use hya_native_v3_wire::domain::{Event, PermissionRequestId, ProjectId, SessionId, ToolCallId};
+use hya_domain::domain::{Event, PermissionRequestId, ProjectId, SessionId, ToolCallId};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};

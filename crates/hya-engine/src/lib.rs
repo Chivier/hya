@@ -1,11 +1,10 @@
-//! Session engine, core kernel tools, and native tool loader for `hya`.
+//! Session engine and core kernel tools for `hya`.
 #![recursion_limit = "256"]
 
 extern crate self as hya_engine;
 
 pub mod core_kernel;
 pub mod engine;
-pub mod tool_loader;
 
 pub(crate) use hya_store::{bundle, store};
 pub(crate) use hya_tools::{provider, tool};

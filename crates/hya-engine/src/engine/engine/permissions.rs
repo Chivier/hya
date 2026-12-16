@@ -16,7 +16,7 @@ use crate::tool::{
     PermissionModel, PermissionPlane, PermissionToolCall, ProjectScope, Resource,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, AgentName, Event, ProjectId, Role, SessionId, ToolCallId,
     permission::{PermissionGrantRef, PermissionRevocation},
 };
@@ -1004,8 +1004,8 @@ impl SessionEngine {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use hya_native_v3_wire::domain::PermissionRequestId;
-    use hya_native_v3_wire::domain::permission::{
+    use hya_domain::domain::PermissionRequestId;
+    use hya_domain::domain::permission::{
         PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
     };
     use std::sync::atomic::AtomicUsize;

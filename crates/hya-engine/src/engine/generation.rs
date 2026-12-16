@@ -21,7 +21,7 @@ use crate::engine::runtime_registry::{BundleCommandTemplate, RuntimeSnapshot};
 use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::store::ReducerRegistry;
 use crate::tool::ToolRegistrySnapshot;
-use hya_native_v3_wire::domain::{ConfigGeneration, ModelRef, ToolSchema};
+use hya_domain::domain::{ConfigGeneration, ModelRef, ToolSchema};
 use std::time::Duration;
 
 /// Monotonic identifier of a published [`RuntimeGeneration`].

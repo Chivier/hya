@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{FinishReason, MessageId, ModelRef, SessionId};
 use serde_json::json;
 
 use super::SessionEngine;

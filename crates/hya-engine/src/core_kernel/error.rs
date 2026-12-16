@@ -1,7 +1,7 @@
 use std::{error::Error as StdError, sync::Arc};
 
 use crate::{provider::ProviderError, store::StoreError, tool::ToolError};
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use thiserror::Error;
 
 type DynErr = Arc<dyn StdError + Send + Sync>;

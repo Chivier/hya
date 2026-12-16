@@ -9,7 +9,7 @@ use crate::{
     core_kernel::error::CoreError,
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, CompactionStrategy, Event, FinishReason, Message, MessageId, MessageProjection,
     PartProjection, Projection, Role, SessionId, StepCut, ToolPartState, UsagePurpose,
     context::{
@@ -713,8 +713,8 @@ mod tests {
         CompactionEnd, CompactionHooks, ModelHost, SessionLog, Summary, Transcript,
     };
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::domain::context::ReasoningReplayPolicy;
+    use hya_domain::domain::{
         AgentName, EventSeq, ModelRef, Part, PartId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
         ToolName,
     };
@@ -1306,9 +1306,9 @@ mod tests {
             session,
             message: refused,
             call: None,
-            files: vec![hya_native_v3_wire::domain::FileChange {
+            files: vec![hya_domain::domain::FileChange {
                 path: "src/edited.rs".into(),
-                before: hya_native_v3_wire::domain::FileState::Absent,
+                before: hya_domain::domain::FileState::Absent,
                 observed: false,
                 pinned: false,
             }],
@@ -1425,7 +1425,7 @@ mod tests {
     #[tokio::test]
     async fn fork_compaction_and_step_cut_preserve_only_valid_provider_usage() {
         use crate::engine::engine::read_in_code_tests::engine;
-        use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
+        use hya_domain::domain::{FinishReason, context_tokens::TokenSource};
 
         let engine = engine().await;
 
@@ -1539,7 +1539,7 @@ mod tests {
         engine: &crate::engine::SessionEngine,
         full_compaction: bool,
     ) {
-        use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
+        use hya_domain::domain::{FinishReason, context_tokens::TokenSource};
 
         let session = SessionId::new();
         let log = MemLog(Mutex::new(Projection::default()));
@@ -1672,7 +1672,7 @@ mod tests {
         record_rounds: bool,
         step_fold: bool,
     ) {
-        use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
+        use hya_domain::domain::{FinishReason, context_tokens::TokenSource};
 
         let session = SessionId::new();
         let log = MemLog(Mutex::new(Projection::default()));
@@ -1887,7 +1887,7 @@ mod tests {
                 session,
                 message,
                 Role::Assistant,
-                hya_native_v3_wire::domain::FinishReason::Cancelled,
+                hya_domain::domain::FinishReason::Cancelled,
             ));
             let cancelled = log.snap();
             let pressure = measure(&cx, &cancelled, false, None)

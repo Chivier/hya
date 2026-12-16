@@ -10,7 +10,7 @@ use crate::engine::store_bridge::{
     SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,
 };
 use crate::store::StoreHealth;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis,
 };
 use tokio::runtime::{Builder, Handle, Id};

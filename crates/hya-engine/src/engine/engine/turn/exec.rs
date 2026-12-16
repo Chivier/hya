@@ -10,12 +10,12 @@ use std::sync::{Arc, OnceLock};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt as _};
-use hya_native_v3_wire::domain::event::FileStamp;
-use hya_native_v3_wire::domain::permission::{
+use hya_domain::domain::event::FileStamp;
+use hya_domain::domain::permission::{
     PermissionAttribution, PermissionBatch, PermissionGrantRef, PermissionGroup,
     PermissionOrdinalRun, PermissionOutcome as AuditOutcome, PermissionSource, ToolAuthorization,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolPartState, ToolSchema,
 };
 use serde_json::Value;
@@ -54,7 +54,7 @@ use crate::tool::{
     PermissionToolCall, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation,
     ToolResultPolicy, deadline, path as tpath, project_scope, tool_host as th,
 };
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 
 #[derive(Clone)]
 pub(crate) struct TurnContext {

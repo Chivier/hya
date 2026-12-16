@@ -1,9 +1,7 @@
 //! Optional workspace revisions supplied by a native driver in the session binding.
 use std::collections::{HashMap, HashSet};
 
-use hya_native_v3_wire::domain::{
-    Event, FileState, MessageId, MessageProjection, Projection, SessionId,
-};
+use hya_domain::domain::{Event, FileState, MessageId, MessageProjection, Projection, SessionId};
 use serde_json::{Value, json};
 
 use tokio_util::sync::CancellationToken;

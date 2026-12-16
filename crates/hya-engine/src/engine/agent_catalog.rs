@@ -1,6 +1,6 @@
 use crate::bundle::{AgentRole, BundleCatalog, BundleError as E, ModelPolicy, SPAWN_ANY_AGENT};
 use crate::engine::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
-use hya_native_v3_wire::domain::AgentName;
+use hya_domain::domain::AgentName;
 use std::{borrow::Cow, sync::Arc};
 
 const ID_DOMAIN: &[u8] = b"hya.core.agent-catalog.semantic-identity/v1";

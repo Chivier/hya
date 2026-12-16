@@ -3,7 +3,7 @@ use crate::tool::{
     Action, AskOutcome, Decision, PermissionInterceptor, PermissionToolCall, Resource,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use std::sync::Arc;
 
 pub(crate) fn restricted_sidecar_hooks(entry: HookEntry) -> Arc<HookChain> {

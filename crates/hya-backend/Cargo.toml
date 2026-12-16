@@ -46,6 +46,7 @@ http-body-util = { workspace = true }
 hya-api = { workspace = true, features = ["client", "server"] }
 hya-daemon = { workspace = true }
 hya-engine = { workspace = true }
+hya-native-v3-loader.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 hya-relay-net = { workspace = true }
 hya-store = { workspace = true }

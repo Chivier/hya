@@ -1,5 +1,5 @@
 use crate::provider::ReasoningEffort as E;
-use hya_native_v3_wire::domain::ModelRef as M;
+use hya_domain::domain::ModelRef as M;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EffortSource {

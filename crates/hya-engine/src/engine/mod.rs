@@ -55,7 +55,7 @@ pub use {
         SessionRebindError,
     },
     hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook},
-    hya_native_v3_wire::domain::context_tokens as tokens,
+    hya_domain::domain::context_tokens as tokens,
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode},
     prompt::context_file_entries,
     runtime_registry::{
@@ -75,19 +75,17 @@ pub use {
     },
 };
 
-pub fn render_transcript(projection: &hya_native_v3_wire::domain::Projection) -> String {
+pub fn render_transcript(projection: &hya_domain::domain::Projection) -> String {
     let mut s = String::new();
     for m in &projection.session.messages {
         let mut text = String::new();
         for p in &m.parts {
             match p {
-                hya_native_v3_wire::domain::PartProjection::Text { text: t, .. } => {
-                    text.push_str(t)
-                }
-                hya_native_v3_wire::domain::PartProjection::Tool { name, state, .. } => {
+                hya_domain::domain::PartProjection::Text { text: t, .. } => text.push_str(t),
+                hya_domain::domain::PartProjection::Tool { name, state, .. } => {
                     text.push_str(&format!("[tool:{name}:{state:?}]"))
                 }
-                hya_native_v3_wire::domain::PartProjection::Reasoning { .. } => {}
+                hya_domain::domain::PartProjection::Reasoning { .. } => {}
             }
         }
         s.push_str(&format!("[{:?}] {}\n", m.role, text));
