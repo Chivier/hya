@@ -3,6 +3,7 @@
 pub(crate) mod catalog;
 pub(crate) mod convert;
 pub(crate) mod core;
+mod drain;
 pub(crate) mod extra;
 mod grpc;
 mod logins;

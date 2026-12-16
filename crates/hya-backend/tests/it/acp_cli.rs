@@ -1,4 +1,4 @@
-//! `hya acp` over stdio: MCP peers that cannot start in `session/new`.
+//! `hya acp` over stdio and MCP startup errors.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, Stdio};
@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::common::Scratch;
+use crate::common::{ForegroundServer, Scratch};
 use crate::plugin::mcp::{STREAMABLE_FIXTURE, spawn_fixture};
 
-struct Acp {
+pub(super) struct Acp {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
@@ -18,12 +18,14 @@ struct Acp {
 }
 
 impl Acp {
-    fn start(scratch: &Scratch) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = scratch.0.join("acp.sqlite");
+    pub(super) fn start(
+        scratch: &Scratch,
+        db: &std::path::Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut child = scratch
-            .hya()
+            .hya_with_runtime()
             .args(["acp", "--db"])
-            .arg(&db)
+            .arg(db)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -51,7 +53,20 @@ impl Acp {
         Ok(acp)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn std::error::Error>> {
+    pub(super) fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        self.call_observing(method, params, |_| {})
+    }
+
+    pub(super) fn call_observing(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut observe: impl FnMut(&Value),
+    ) -> Result<Value, Box<dyn std::error::Error>> {
         self.next += 1;
         let id = self.next;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -60,9 +75,10 @@ impl Acp {
         loop {
             let line = self.lines.recv_timeout(Duration::from_secs(60))?;
             let msg: Value = serde_json::from_str(&line)?;
-            if msg["id"] == id {
+            if msg["id"] == id && msg.get("method").is_none() {
                 return Ok(msg);
             }
+            observe(&msg);
         }
     }
 
@@ -88,7 +104,17 @@ fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
     let work = scratch.0.join("work");
     std::fs::create_dir_all(&work)?;
     let cwd = work.to_str().ok_or("utf-8 workdir")?;
-    let mut acp = Acp::start(&scratch)?;
+    let db = scratch.0.join("acp.sqlite");
+    // Keep the server owned by the test, even on assertion failure.
+    let mut cmd = scratch.hya_with_runtime();
+    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+        .arg(&db);
+    let _server = ForegroundServer::start(
+        cmd,
+        "hya server listening on ",
+        Some(&scratch.0.join("acp.sqlite.server.json")),
+    )?;
+    let mut acp = Acp::start(&scratch, &db)?;
 
     let ok = acp.new_session(cwd, json!([]))?;
     assert!(ok["result"]["sessionId"].is_string(), "{ok}");

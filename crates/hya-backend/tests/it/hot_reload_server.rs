@@ -14,14 +14,7 @@ use serde_json::{Value, json};
 use crate::common::{Daemons, Scratch, TestResult, assert_success, run_bounded, wait_until};
 
 fn serve(scratch: &Scratch, db: &Path, args: &[&str]) -> Command {
-    let mut cmd = scratch.hya();
-    // Scratch clears the environment. Keep the daemon and the test using
-    // the same runtime root when a long DB path relocates the socket.
-    for key in ["XDG_RUNTIME_DIR", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
+    let mut cmd = scratch.hya_with_runtime();
     cmd.arg("server").args(args).arg("--db").arg(db);
     cmd
 }
@@ -597,6 +590,29 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
         Some(inst1.as_str())
     );
 
+    // Only G1 has a completion receiver. G2 must not infer completion from
+    // the finished user message or return ADMITTED while G1 is running.
+    let turns = format!("/v2/sessions/{r_id}/turns");
+    let turn_id = turn_resp["turn"]["id"].as_str().ok_or("no turn id")?;
+    let turn = format!("{turns}/{turn_id}");
+    let (status, current) = http_json(&url2, "GET", &turn, None)?;
+    assert_eq!(status, 200, "{current}");
+    assert_eq!(current["state"], "TURN_STATE_RUNNING", "{current}");
+    let (status, waiting) = http_json(&url2, "POST", &format!("{turn}/wait?timeoutMs=25"), None)?;
+    assert_eq!(status, 200, "{waiting}");
+    assert_eq!(waiting, current);
+    assert_eq!(r_info["busy"], true, "{r_info}");
+
+    // A queued ACP prompt relies on the original v2 error to retry admission.
+    let (status, busy) = http_json(
+        &url2,
+        "POST",
+        &turns,
+        Some(&json!({"prompt": {"text": "must not run"}})),
+    )?;
+    assert_eq!(status, 409, "{busy}");
+    assert_eq!(busy["error"]["code"], "session_busy", "{busy}");
+
     // A brand-new session N created on url1 lands natively on G2 with reloadPending=false!
     let (st, s_n) = http_json(
         &url1,
@@ -625,6 +641,11 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
         let _ = tx.send(());
     }
 
+    let (status, finished) = http_json(&url2, "POST", &format!("{turn}/wait"), None)?;
+    assert_eq!(status, 200, "{finished}");
+    assert_eq!(finished["state"], "TURN_STATE_FINISHED", "{finished}");
+    assert_eq!(finished["id"], turn_id);
+
     // Wait for G2 to see R's completed assistant message from SQLite AND for R's turn to settle!
     wait_until(
         "G2 observes delegated completion of R",
@@ -646,6 +667,29 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
             true
         },
     )?;
+
+    // An editor can reconnect through the unchanged URL while G1 still
+    // owns R. The reply must be delivered exactly once before end_turn.
+    let mut acp = crate::acp_cli::Acp::start(&scratch, &db)?;
+    let load = acp.call(
+        "session/load",
+        json!({"sessionId": r_id, "cwd": scratch.0, "mcpServers": []}),
+    )?;
+    assert!(load["result"].is_object(), "{load}");
+    let mut reply = String::new();
+    let result = acp.call_observing(
+        "session/prompt",
+        json!({"sessionId": r_id, "prompt": [{"type": "text", "text": "after upgrade"}]}),
+        |frame| {
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                reply.push_str(update["content"]["text"].as_str().unwrap_or_default());
+            }
+        },
+    )?;
+    assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+    assert_eq!(reply, "hello from gated mock");
+    drop(acp);
 
     // Explicitly reload session R via POST /v2/sessions/{R}/reload on G2 -> unpins R from G1!
     let mut rel_r = Value::Null;
@@ -763,6 +807,20 @@ fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestRes
     let (_, h2) = http_json(&url1, "GET", "/v2/health", None)?;
     let inst2 = h2["instanceId"].as_str().ok_or("no inst2")?.to_owned();
     assert!(alive(pid1), "G1 must stay alive while R is pinned");
+
+    // ACP cleans up using onlyIfCurrent. A stale request must not interrupt
+    // the current turn or unpin the session on a draining predecessor.
+    let turns = format!("/v2/sessions/{r_id}/turns");
+    let (status, stale) = http_json(
+        &url1,
+        "POST",
+        &format!("{turns}/00000000-0000-0000-0000-000000000001/cancel"),
+        Some(&json!({"onlyIfCurrent": true})),
+    )?;
+    assert_eq!(status, 200, "{stale}");
+    assert_ne!(stale["state"], "TURN_STATE_CANCELLED", "{stale}");
+    let (_, current) = http_json(&url1, "GET", &format!("{turns}/{turn_id}"), None)?;
+    assert_eq!(current["state"], "TURN_STATE_RUNNING", "{current}");
 
     // Cancel R via G2's main URL -> forwards to G1, cancels, and unpins R!
     let (st, cancel_resp) = http_json(
@@ -965,8 +1023,9 @@ fn tier1_reload_session_refreshes_initial_context_when_requested() -> TestResult
     Ok(())
 }
 
-#[test]
-fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> TestResult {
+    use hya_api::v2::{self as pb, stream_event::Payload, stream_frame::Frame};
     let scratch = Scratch::new("hya-hr-t2-multi")?;
     let mut daemons = Daemons(Vec::new());
     let db = scratch.db();
@@ -1013,9 +1072,8 @@ fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> Tes
                     body_text = String::from_utf8_lossy(&body).into_owned();
                 }
 
-                let sse = if body_text.contains("ask-perm")
-                    && !body_text.contains("\"role\":\"tool\"")
-                {
+                // An earlier turn may already have a tool result in its history.
+                let sse = if body_text.rfind("ask-perm") > body_text.rfind("\"role\":\"tool\"") {
                     concat!(
                         "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_perm_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo perm_ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
                         "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
@@ -1133,21 +1191,17 @@ fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> Tes
         .recv_timeout(Duration::from_secs(15))
         .map_err(|_| "s3 never hit mock LLM")?;
 
-    // Wait for SP's pending permission interaction on G0.
-    let mut perm_id = String::new();
-    wait_until("pending permission on SP", Duration::from_secs(15), || {
-        if let Ok((200, body)) =
-            http_json(&url, "GET", &format!("/v2/interactions?session={sp}"), None)
-            && let Some(id) = body["interactions"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|v| v["id"].as_str())
-        {
-            perm_id = id.to_owned();
-            return true;
-        }
-        false
-    })?;
+    let pending_permission = || -> Result<String, Box<dyn std::error::Error>> {
+        let mut pending = None;
+        wait_until("pending permission on SP", Duration::from_secs(15), || {
+            pending = http_json(&url, "GET", &format!("/v2/interactions?session={sp}"), None)
+                .ok()
+                .and_then(|(_, body)| body["interactions"][0]["id"].as_str().map(str::to_owned));
+            pending.is_some()
+        })?;
+        pending.ok_or_else(|| "no pending permission".into())
+    };
+    let perm_id = pending_permission()?;
 
     // Upgrade G0 -> G1 while S1, S3, and SP are all pinned!
     let upgraded = run(&scratch, &db, &["upgrade", "--json"])?;
@@ -1180,16 +1234,76 @@ fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> Tes
         "G0 must still be alive because S3 and SP remain pinned"
     );
 
+    // A reconnect needs both the pending snapshot and subsequent live-only
+    // events. Neither permission payload is part of the delegated event log.
+    let mut reconnected = open_session_sse(&url, &sp)?;
+    let mut grpc = pb::events_client::EventsClient::connect(url.clone())
+        .await?
+        .stream_session_events(pb::StreamSessionEventsRequest {
+            session: sp.clone(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    for path in [
+        "/v2/interactions".to_owned(),
+        format!("/v2/interactions?session={sp}"),
+    ] {
+        let (status, pending) = http_json(&url, "GET", &path, None)?;
+        assert_eq!(status, 200, "{pending}");
+        assert_eq!(pending["interactions"][0]["id"], perm_id, "{pending}");
+        assert!(pending["interactions"][0]["group"].is_object(), "{pending}");
+    }
+    for path in [
+        format!("/v2/interactions?session={s3}"),
+        format!("/v2/interactions?session={sp}&type=INTERACTION_TYPE_QUESTION"),
+    ] {
+        let (status, unrelated) = http_json(&url, "GET", &path, None)?;
+        assert_eq!(status, 200, "{unrelated}");
+        assert!(
+            unrelated["interactions"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+    }
+
+    let (status, members) = http_json(
+        &url,
+        "GET",
+        &format!("/v2/interactions/{perm_id}/members"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{members}");
+    assert_eq!(members["members"][0]["id"], perm_id, "{members}");
+
     // 2. Finding #2: Responding to SP's permission prompt via G1's main URL
     //    MUST forward cleanly to G0's `/v2/interactions/{id}/respond` (200 OK) and unblock SP!
     let (st, perm_resp) = http_json(
         &url,
         "POST",
         &format!("/v2/interactions/{perm_id}/respond"),
-        Some(&json!({ "permission": { "allowed": true, "persist": false } })),
+        Some(&json!({ "permissionGroup": {
+            "decision": "PERMISSION_GROUP_DECISION_ALLOW", "scope": "APPROVAL_SCOPE_SESSION"
+        }})),
     )?;
     assert_eq!(st, 200, "forwarded respond_interaction failed: {perm_resp}");
     assert_eq!(perm_resp["applied"], Value::Bool(true));
+    let frames = read_sse_until(&mut reconnected, &perm_id, Duration::from_secs(5))?;
+    assert!(frames.contains("interactionResolved"), "{frames}");
+    drop(reconnected);
+    let resolved = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = grpc.message().await? {
+            if let Some(Frame::Event(event)) = frame.frame
+                && let Some(Payload::InteractionResolved(resolved)) = event.payload
+            {
+                return Ok::<_, tonic::Status>(Some(resolved.request));
+            }
+        }
+        Ok(None)
+    })
+    .await??;
+    assert_eq!(resolved.as_deref(), Some(perm_id.as_str()));
+    drop(grpc);
 
     wait_until(
         "SP finishes after forwarded permission approval",
@@ -1205,6 +1319,64 @@ fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() -> Tes
                 })
         },
     )?;
+
+    // Revoke via G1 and check G0's live ledger, not just the replicated log.
+    let (_, location) = http_json(&url, "GET", "/v2/location", None)?;
+    let owner = location["drainUrl"].as_str().ok_or("missing drain URL")?;
+    let grants_path = format!("/v2/permissions/grants?session={sp}");
+    let (status, grants) = http_json(&url, "GET", &grants_path, None)?;
+    assert_eq!(status, 200, "{grants}");
+    assert_eq!(
+        grants["grants"][0]["scope"], "APPROVAL_SCOPE_SESSION",
+        "{grants}"
+    );
+    let grant = grants["grants"][0]["id"].as_str().ok_or("missing grant")?;
+    let (status, revoked) = http_json(
+        &url,
+        "DELETE",
+        &format!("/v2/permissions/grants/{grant}?session={sp}"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{revoked}");
+    assert_eq!(revoked["revoked"], true, "{revoked}");
+    for endpoint in [owner, url.as_str()] {
+        let (status, after) = http_json(endpoint, "GET", &grants_path, None)?;
+        assert_eq!(status, 200, "{after}");
+        assert!(
+            after["grants"].as_array().is_none_or(Vec::is_empty),
+            "{after}"
+        );
+    }
+
+    // Revocation must take effect for the next call on the pinned session.
+    // A client that only supports single-call responses can still answer it.
+    let (status, next) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{sp}/turns"),
+        Some(&json!({"prompt": {"text": "ask-perm again"}})),
+    )?;
+    assert_eq!(status, 200, "{next}");
+    let second = pending_permission()?;
+    assert_ne!(second, perm_id);
+    let (status, applied) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/interactions/{second}/respond"),
+        Some(&json!({"permission": {"allowed": true, "persist": false}})),
+    )?;
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["applied"], true, "{applied}");
+    let turn = next["turn"]["id"]
+        .as_str()
+        .ok_or("missing follow-up turn")?;
+    let (_, done) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{sp}/turns/{turn}/wait?timeoutMs=5000"),
+        None,
+    )?;
+    assert_eq!(done["state"], "TURN_STATE_FINISHED", "{done}");
 
     // Release S3 and reload both S3 and SP so G0 drains cleanly to exit!
     let _ = s3_rel_tx.send(());
@@ -1346,6 +1518,16 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     let (st, r_info) = http_json(&url, "GET", &format!("/v2/sessions/{r_id}"), None)?;
     assert_eq!(st, 200);
     assert_eq!(r_info["reloadPending"], Value::Bool(true), "{r_info}");
+    assert_eq!(r_info["busy"], true, "{r_info}");
+    let turn = turn_resp["turn"]["id"].as_str().ok_or("no R turn")?;
+    let (status, running) = http_json(
+        &url,
+        "POST",
+        &format!("/v2/sessions/{r_id}/turns/{turn}/wait?timeoutMs=20"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{running}");
+    assert_eq!(running["state"], "TURN_STATE_RUNNING", "{running}");
     assert_eq!(
         r_info["pinnedServerInstance"].as_str(),
         Some(inst0.as_str()),

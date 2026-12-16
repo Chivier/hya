@@ -37,6 +37,8 @@ Hya supports two-tier online hot-reload with strict **session generation isolati
   - Once a draining daemon finishes its last pinned session (`DrainComplete`) and exits, the kernel releases its lease automatically and unreferenced releases older than `current` and `previous` are garbage-collected.
 - **Strict generation isolation & full-stack frontend reload**:
   - Currently running sessions stay pinned to their old generation (and old server process during Tier 2 upgrades) — **including any subagents they spawn after the update**.
+  - ACP clients can keep using the same server address. If an editor reconnects with `session/load`, the server routes turn status, live session events, and pending permission and question requests to the process running that session. Wait for the current prompt to finish before submitting another. A competing turn returns HTTP 409 with `session_busy`.
+  - An older daemon that has already closed its database writer may be unable to record a temporary permission grant. In that case, Hya applies approval to just the current tool call. You may see another prompt for a later call until you reload the session.
   - New behavior applies only to:
     1. **Newly created sessions** (`/new`, which connect directly to the new generation with zero proxy hop),
     2. **An existing session after it is interrupted (`Esc` / `/cancel`) and restarted** (its next turn rebinds cleanly, and a draining server silently hands the session stream off to the new binary), or
