@@ -1,4 +1,4 @@
-use super::Emit;
+use super::emit::Emit;
 use crate::{
     core_kernel::error::CoreError,
     provider::{EventStream, ProviderError, router::BatchEventStream},

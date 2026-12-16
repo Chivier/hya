@@ -28,6 +28,12 @@ fn revision() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Default)]
+pub(super) struct Registry {
+    pub(super) sessions: HashMap<(PathBuf, SessionId), Reader>,
+    pub(super) roots: HashMap<PathBuf, Watch>,
+}
+
 type Children = HashMap<OsString, u64>;
 pub(super) struct Snapshot {
     pub rev: u64,
@@ -102,7 +108,7 @@ impl Watch {
             let meta = meta?;
             if meta.is_file()
                 && p.to_str().is_some()
-                && let Some(s) = file_snapshot::stamp_metadata(&remap(p, root, dir), Ok(meta))
+                && let Some(s) = file_stamp::stamp_metadata(&remap(p, root, dir), Ok(meta))
             {
                 files.push(s);
             }

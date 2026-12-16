@@ -302,7 +302,7 @@ pub(super) fn notice(
     message: MessageId,
     tools: &[ToolSchema],
 ) -> Option<String> {
-    let rows = super::request::compacted_messages(proj);
+    let rows = super::transcript::compacted_messages(proj);
     let at = rows.iter().rposition(|m| m.id == message)?;
     let m = &rows[at];
     if m.role != Role::Assistant

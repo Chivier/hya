@@ -1,7 +1,9 @@
-use super::{View, rewrite::CRITERIA_CHECKPOINT};
+use super::transcript::{
+    AGENT, CRITERIA_CHECKPOINT, View, is_completion_check, is_empty_turn_notice,
+};
 use crate::{
     core_kernel::CoreError,
-    provider::{COMPACT_CONTEXT_MARKER, CompletionRequest, ReasoningEffort},
+    provider::{CompletionRequest, ReasoningEffort},
     store::TranscriptChange,
     tool::rewrite::ModelWindow,
 };
@@ -94,8 +96,7 @@ fn render_projection(
     let latest_a = proj.session.messages.iter().rfind(is_a);
     let vis_a = msgs.iter().rfind(is_a).map(|r| r.id);
     let marker = head_marker(msgs);
-    let bare =
-        agent.as_str() == super::AGENT && latest_a.is_some_and(|r| r.config_generation.is_none());
+    let bare = agent.as_str() == AGENT && latest_a.is_some_and(|r| r.config_generation.is_none());
     let a_floor = latest_a.map(|a| {
         sent_parts(a)
             .iter()
@@ -104,7 +105,7 @@ fn render_projection(
     let mut last_sup = None;
     for l in msgs.iter().filter(|l| l.role == Role::System) {
         let t = collect_text(&l.parts);
-        if super::is_empty_turn_notice(&t) || super::is_completion_check(&t) {
+        if is_empty_turn_notice(&t) || is_completion_check(&t) {
             last_sup = Some(last_sup.map_or(l.id, |m| l.id.max(m)));
         }
     }
@@ -224,10 +225,10 @@ fn is_bare_transient(t: &str) -> bool {
             .iter()
             .any(|k| r.starts_with(k))
     });
-    headless || super::is_completion_check(t)
+    headless || is_completion_check(t)
 }
 fn is_kernel_notice(t: &str) -> bool {
-    super::is_empty_turn_notice(t)
+    is_empty_turn_notice(t)
         || t.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
         || t.starts_with("[hya] Reasoning replay notice:")
         || t.starts_with(REASONING_DEADLINE_NOTICE_PREFIX)
@@ -265,34 +266,9 @@ pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
     }
     out
 }
-pub(super) fn sent_parts(m: &MessageProjection) -> &[PP] {
-    &m.parts[m.folded_parts..]
-}
-pub fn compacted_messages(p: &Projection) -> &[MessageProjection] {
-    let i = p.session.messages.iter().rposition(is_marker).unwrap_or(0);
-    &p.session.messages[i..]
-}
-pub(crate) fn is_marker(m: &MessageProjection) -> bool {
-    m.role == Role::System && collect_text(&m.parts).starts_with(COMPACT_CONTEXT_MARKER)
-}
-pub(super) fn head_marker(msgs: &[MessageProjection]) -> Option<&MessageProjection> {
-    msgs.first().filter(|r| is_marker(r))
-}
-pub(crate) fn usage_in_current_context(
-    message: &MessageProjection,
-    marker: Option<&MessageProjection>,
-) -> bool {
-    marker.is_none_or(|marker| message.context_seq > marker.context_seq)
-}
-pub(super) fn collect_text(parts: &[PP]) -> String {
-    let mut out = String::new();
-    for p in parts {
-        if let PP::Text { text, .. } = p {
-            out.push_str(text);
-        }
-    }
-    out
-}
+pub use super::transcript::compacted_messages;
+pub(super) use super::transcript::{collect_text, head_marker, sent_parts};
+pub(crate) use super::transcript::{is_marker, usage_in_current_context};
 fn str_k<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
@@ -739,6 +715,7 @@ impl RequestTokenEstimate {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use hya_domain::domain::context::COMPACT_CONTEXT_MARKER;
     use hya_domain::domain::{
         AgentName, CompactionStrategy, Event, EventSeq, FinishReason, MessageId, Part, SessionId,
         TokenUsage, ToolCallId, ToolName,

@@ -6,6 +6,10 @@ use std::{
     sync::LazyLock,
 };
 
+#[derive(Default)]
+pub(super) struct Registry {
+    pub(super) sessions: HashMap<(PathBuf, SessionId), Reader>,
+}
 const SELF_EV: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 const TOPO_EV: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
 // When the workspace includes TMPDIR, the anonymous fence file can also

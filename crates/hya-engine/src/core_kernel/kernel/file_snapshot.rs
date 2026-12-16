@@ -1,4 +1,5 @@
-use super::ToolFileCheckpoint;
+pub use super::file_stamp::observation;
+use super::{file_stamp::stamp, workspace::ToolFileCheckpoint};
 use crate::tool::{
     effects::{ResourceKey, ToolCallEffects},
     path::resolve_file,
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
@@ -331,61 +332,6 @@ impl FileCapture {
 fn txt<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
-async fn stamp(p: &Path) -> Option<FileStamp> {
-    let abs = std::path::absolute(p).ok()?;
-    stamp_metadata(&abs, tokio::fs::metadata(&abs).await)
-}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn stamp_sync(p: &Path) -> Option<FileStamp> {
-    stamp_metadata(p, std::fs::metadata(p))
-}
-pub(super) fn stamp_metadata(
-    p: &Path,
-    meta: std::io::Result<std::fs::Metadata>,
-) -> Option<FileStamp> {
-    let (mtime_ns, size) = match meta {
-        Ok(m) if m.is_file() => {
-            let ns = match m.modified().ok()?.duration_since(UNIX_EPOCH) {
-                Ok(d) => d.as_nanos() as i128,
-                Err(e) => -(e.duration().as_nanos() as i128),
-            };
-            (Some(i64::try_from(ns).ok()?), Some(m.len()))
-        }
-        Ok(_) => (None, None),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            (None, None)
-        }
-        Err(_) => return None,
-    };
-    Some(FileStamp {
-        path: p.to_string_lossy().into_owned(),
-        mtime_ns,
-        size,
-    })
-}
-pub(super) async fn external_changes(known: &BTreeMap<String, FileStamp>) -> Vec<FileStamp> {
-    let mut out = vec![];
-    for (p, b) in known {
-        if let Some(a) = stamp(Path::new(p)).await
-            && a != *b
-        {
-            out.push(a);
-        }
-    }
-    out
-}
-pub fn observation(session: SessionId, external: bool, files: Vec<FileStamp>) -> Option<Event> {
-    (!files.is_empty()).then_some(Event::FilesObserved {
-        session,
-        external,
-        files,
-    })
-}
 async fn read_prior(p: &Path, limit: u64) -> Prior {
     let m = match tokio::fs::metadata(p).await {
         Ok(m) => m,
@@ -678,7 +624,10 @@ mod tests {
             .await
             .unwrap();
         known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
-        assert_eq!(external_changes(&known).await, vec![]);
+        assert_eq!(
+            crate::core_kernel::kernel::file_stamp::external_changes(&known).await,
+            vec![]
+        );
         let Some(Event::FilesChanged { files, .. }) = event else {
             panic!()
         };
@@ -732,7 +681,10 @@ mod tests {
                 .await
                 .unwrap();
             known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
-            assert_eq!(external_changes(&known).await, vec![]);
+            assert_eq!(
+                crate::core_kernel::kernel::file_stamp::external_changes(&known).await,
+                vec![]
+            );
             let Some(Event::FilesChanged { files, .. }) = event else {
                 panic!()
             };
