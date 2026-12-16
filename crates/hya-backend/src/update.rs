@@ -1618,8 +1618,14 @@ async fn preflight_plan(
             .collect();
         for (i, l) in incompatible_native.into_iter().enumerate() {
             let out_path = staging_dir.join(format!("native-{i}.hyabundle"));
-            match stage_native_replacement(&clients, &l.record, &opts, args.from_source, &out_path)
-                .await
+            match stage_native_replacement(
+                &clients,
+                (&l.record).into(),
+                &opts,
+                args.from_source,
+                &out_path,
+            )
+            .await
             {
                 Ok((_, prov)) => {
                     planned_ids.insert(l.record.bundle_id.clone());
@@ -1972,7 +1978,7 @@ async fn prepare_native_legacy(
     for (i, l) in native.into_iter().enumerate() {
         match stage_native_replacement(
             &clients,
-            &l.record,
+            (&l.record).into(),
             &opts,
             args.from_source,
             &staging.path().join(format!("{i}.hyabundle")),

@@ -65,7 +65,7 @@ impl HeadlessRt {
                 (rt, flags.yolo, true)
             };
             if matches!(launch, Launch::FreshRun) {
-                rt.settings.permission_mode = crate::app::config::RuntimePermissionMode::Headless;
+                rt.settings.set_headless();
             }
             let rt = rt.with_yolo(yolo);
             let agent = crate::app::agent_for_runtime(&rt, None)?;

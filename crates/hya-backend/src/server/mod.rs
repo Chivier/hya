@@ -2,6 +2,8 @@
 
 pub(crate) mod assembly;
 mod display;
+mod error;
+pub use error::ApiError;
 mod pty;
 pub mod relay_host;
 mod runtime;
@@ -17,9 +19,7 @@ use std::sync::Arc;
 
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
-pub use crate::app::control::{
-    ApiError, McpControl, PermissionsControl, ProjectTrustView, StoredRuleView,
-};
+pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
 pub use crate::bundle_tooling::admin::{BundleControlError, BundleListing};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 pub use runtime::{

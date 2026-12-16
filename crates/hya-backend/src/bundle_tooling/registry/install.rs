@@ -68,9 +68,31 @@ impl SelectedBundle {
     }
 }
 
+/// Compatibility and provenance constraints for a replacement. No registry
+/// handle or archive is needed once these inputs have been captured.
+pub(crate) struct ReplacementSource<'a> {
+    pub(super) bundle_id: &'a str,
+    pub(super) version: &'a str,
+    pub(super) publisher: &'a str,
+    pub(super) prepared_bytes: &'a [u8],
+    pub(super) trust_tier: TrustTier,
+}
+
+impl<'a> From<&'a BundleRegistryRecord> for ReplacementSource<'a> {
+    fn from(record: &'a BundleRegistryRecord) -> Self {
+        Self {
+            bundle_id: &record.bundle_id,
+            version: &record.version,
+            publisher: &record.publisher,
+            prepared_bytes: &record.prepared_bytes,
+            trust_tier: record.trust_tier,
+        }
+    }
+}
+
 pub(crate) async fn stage_native_replacement(
     clients: &[RegistryClient],
-    inst: &BundleRegistryRecord,
+    inst: ReplacementSource<'_>,
     opts: &source_build::BuildOptions<'_>,
     from_src: bool,
     path: &Path,
@@ -86,7 +108,7 @@ pub(crate) async fn stage_native_replacement(
         ),
         None => None,
     };
-    let (registry, manifest) = find_bundle(clients, &inst.bundle_id).await?;
+    let (registry, manifest) = find_bundle(clients, inst.bundle_id).await?;
     let (version, artifact) = select_for_install(&manifest, None, opts.target, from_src)?;
     ensure!(
         matches!(version.runtime_kind.as_str(), "native" | "js")
@@ -101,7 +123,7 @@ pub(crate) async fn stage_native_replacement(
         &version.version,
         &version.requires,
         inst_vers.as_ref(),
-        &inst.prepared_bytes,
+        inst.prepared_bytes,
     )?;
     let b = SelectedBundle {
         registry,
@@ -129,7 +151,7 @@ pub(crate) async fn stage_native_replacement(
         &repl.identity().version,
         repl.requires(),
         inst_vers.as_ref(),
-        &inst.prepared_bytes,
+        inst.prepared_bytes,
     )?;
     Ok((
         crate::bundle_tooling::admin::install_candidate(&public),

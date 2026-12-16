@@ -46,6 +46,7 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 #[test]
 fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
+        "hya-app",
         "hya-backend",
         "hya-database-paths",
         "hya-daemon",
@@ -309,6 +310,25 @@ fn implementations_are_imported_via_cargo() {
             !source.contains("hya-native-v3-wire/src/codec.rs"),
             "{path} must use the wire crate, not compile a private copy of its codec"
         );
+    }
+}
+
+#[test]
+fn application_bootstrap_does_not_pull_in_a_transport() {
+    let tree = normal_tree("hya-app");
+    for row in tree.lines() {
+        let name = row.split_whitespace().next().unwrap();
+        assert!(
+            !matches!(name, "hya-backend" | "hya-relay-net" | "axum"),
+            "application bootstrap must not require {name}"
+        );
+        if name == "hya-api" {
+            assert!(
+                !row.split([',', ' '])
+                    .any(|f| matches!(f, "client" | "server")),
+                "application bootstrap must use transport-independent API types: {row}"
+            );
+        }
     }
 }
 

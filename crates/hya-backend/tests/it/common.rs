@@ -34,22 +34,8 @@ pub(crate) use fixture_path;
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Runs before `main` in this test binary, so no test fetches the remote model
-/// catalogs (models.dev, LiteLLM) by default: in-process config resolution and
-/// every child that inherits the environment see `HYA_DISABLE_MODELS_FETCH=1`.
-#[used]
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
-#[cfg_attr(
-    target_vendor = "apple",
-    unsafe(link_section = "__DATA,__mod_init_func")
-)]
-static DISABLE_MODELS_FETCH: extern "C" fn() = {
-    extern "C" fn init() {
-        // SAFETY: no other thread exists before `main`.
-        unsafe { std::env::set_var("HYA_DISABLE_MODELS_FETCH", "1") };
-    }
-    init
-};
+#[path = "../../../../tests/fixtures/offline_catalogs.rs"]
+mod offline_catalogs;
 
 #[tokio::test]
 async fn test_process_disables_remote_catalogs_by_default() {

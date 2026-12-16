@@ -2228,12 +2228,13 @@ runtime:
             url: Url::from_directory_path(root).unwrap().into(),
         })
         .unwrap();
-        let installed = crate::app::bundle_registry::BundleRegistryRecord::test_record(
-            "acme/provider-demo",
-            "0.2.0",
-            "acme",
-            TrustTier::Local,
-        );
+        let installed = install::ReplacementSource {
+            bundle_id: "acme/provider-demo",
+            version: "0.2.0",
+            publisher: "acme",
+            prepared_bytes: &[],
+            trust_tier: TrustTier::Local,
+        };
         let target = ArtifactTarget::current().unwrap();
         let opts = source_build::BuildOptions {
             target: &target,
@@ -2244,7 +2245,7 @@ runtime:
         };
         let staged_archive = root.join("staged.hyabundle");
         let (candidate, _) =
-            stage_native_replacement(&[client], &installed, &opts, false, &staged_archive)
+            stage_native_replacement(&[client], installed, &opts, false, &staged_archive)
                 .await
                 .unwrap();
         assert!(staged_archive.is_file());

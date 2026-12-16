@@ -62,7 +62,7 @@ binds a bundle identity, host services and lifetime to each loaded generation.
 
 For host operations, define the narrow capability in
 `crates/hya-tools/src/tool/host_runtime/ports.rs`. Implement it under
-`crates/hya-backend/src/app/host_runtime/` and pass only the required ports to
+`crates/hya-app/src/app/host_runtime/` and pass only the required ports to
 the matching RPC handler under `crates/hya-native-v3-loader/src/tool_loader/v3/host_services/`.
 The full host retains a weak engine reference. Choose the existing execution
 context for each method so that polling and cancellation still run on the
@@ -89,9 +89,9 @@ a fresh grant for a retry.
 | `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-backend/src/server` |
 | Handoff frames, discovery, or release leases | `crates/hya-daemon/src`. Run `cargo test -p hya-daemon` for the protocol and layout tests. |
 | Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
-| Pending permissions or user questions | `crates/hya-backend/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
+| Pending permissions or user questions | `crates/hya-app/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` |
-| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine` and `crates/hya-backend/src/app` |
+| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine` and `crates/hya-app/src/app` |
 | Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tools/src/tool` and `crates/hya-native-v3-loader/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-tools/src/provider/route.rs` |

@@ -157,8 +157,12 @@ ABI_V3_PREFIXES = (
     "crates/hya-native-v3-loader/",
     "crates/hya-abi-v3-conformance/",
     "crates/hya-bundle-sdk/",
-    "crates/hya-backend/src/app/native_v3",
-    "crates/hya-backend/src/app/host_runtime",
+    "crates/hya-app/src/app/native_rpc",
+    "crates/hya-app/src/app/native_generation",
+    "crates/hya-app/tests/fixtures/test_v3_host_peer",
+    "crates/hya-app/tests/fixtures/test_v3_provider_peer",
+    "crates/hya-app/src/app/native_v3",
+    "crates/hya-app/src/app/host_runtime",
     "crates/hya-tool-runtime/src/tool/host_runtime",
     "crates/hya-backend/src/bundle_tooling/registry/",
     "crates/hya-backend/tests/fixtures/cli-driver-example/",
@@ -245,7 +249,7 @@ def classify_paths(paths: list[str]) -> ScopeResult:
             continue
 
         # 3. GitHub Pages site (`public/` landing page + `docs/` Starlight site).
-        # `public/schema/` is embedded into `hya-backend` via `include_str!`,
+        # `public/schema/` is embedded into `hya-app` via `include_str!`,
         # so schema edits must trigger both Rust and Docs.
         if path == "scripts/hya-install.sh":
             docs = True  # Also run the normal code checks below.

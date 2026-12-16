@@ -34,12 +34,12 @@ BUN_TEST_DEPS = {
 NATIVE_HEADER = "crates/hya-native-v3-wire/include/hya_bundle.h"
 CONSUMERS = {
     "packages/hya-plugin-protocol/*": ("xtask",),
-    "public/schema/v3/*.json": ("hya-backend",),
+    "public/schema/v3/*.json": ("hya-app", "hya-backend",),
     "scripts/hya-install.sh": ("hya-backend", "xtask"),
     "versions.toml": ("hya-version", "xtask"),
     NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
-    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-backend", "hya-engine"),
+    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-app", "hya-backend", "hya-engine"),
     "crates/hya-native-v3-wire/src/codec.rs": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
@@ -48,12 +48,15 @@ CONSUMERS = {
     "tests/fixtures/hook-wire.json": ("hya-backend",),
     "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
     "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine"),
-    "tests/fixtures/engine.rs": ("hya-backend", "hya-engine", "hya-native-v3-loader"),
+    "tests/fixtures/sigstore.rs": ("hya-app", "hya-backend"),
+    "tests/fixtures/offline_catalogs.rs": ("hya-app", "hya-backend"),
+    "tests/fixtures/native_package.rs": ("hya-app", "hya-backend", "hya-bundle-package"),
+    "tests/fixtures/engine.rs": ("hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader"),
     "tests/fixtures/events.rs": ("hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"),
     "tests/fixtures/store.rs": ("hya-backend", "hya-store"),
-    "tests/fixtures/provider_test_support.rs": ("hya-backend",),
-    "tests/fixtures/fake_provider.rs": ("hya-backend", "hya-engine"),
-    "tests/fixtures/native_library.rs": ("hya-backend", "hya-e2e"),
+    "tests/fixtures/provider_test_support.rs": ("hya-app", "hya-backend",),
+    "tests/fixtures/fake_provider.rs": ("hya-app", "hya-backend", "hya-engine"),
+    "tests/fixtures/native_library.rs": ("hya-app", "hya-backend", "hya-e2e"),
     "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-store"),
 }
 
@@ -114,8 +117,8 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
             continue
         if crate == "hya-native-v3-wire":
             out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
-        if crate == "hya-backend":
-            out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer"))
+        if crate == "hya-app":
+            out.append((".", "cargo build -p hya-app --example test_v3_host_peer --example test_v3_provider_peer"))
         features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")

@@ -18,10 +18,10 @@ use futures::{SinkExt, StreamExt};
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
 use hya_native_v3_wire::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::app::pending::{PermissionReply, PermissionRequestView, QuestionRequestView};
+use crate::app::pending::PermissionReply;
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
 };
@@ -31,7 +31,7 @@ use crate::server::{ServerState, SharedState};
 use crate::tool::permission_batch::GrantId;
 
 use super::access::require_local_owner;
-use super::convert::{message as msg_info, session_grant, to_pb_value, to_struct, todo_list};
+use super::convert::{message as msg_info, session_grant, to_pb_value, todo_list};
 use super::visitor_sandbox::Sandbox;
 use super::{
     Json, QMap, V2Error, V2Res, drain, enum_i32, ep, paginate, parse_session, scope_directory,
@@ -41,8 +41,8 @@ use super::{
 
 pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
     let (p, q) = (
-        st.controls.permissions.list().await,
-        st.controls.questions.list().await,
+        st.controls.permissions().list().await,
+        st.controls.questions().list().await,
     );
     let mut items: Vec<_> = p
         .into_iter()
@@ -70,7 +70,7 @@ ep!(list_interactions(st, query req: pb::ListInteractionsRequest) -> pb::ListInt
     if want_t.is_none_or(|k| k == pb::InteractionType::Permission) {
         items.extend(
             st.controls
-                .permissions
+                .permissions()
                 .list()
                 .await
                 .into_iter()
@@ -81,7 +81,7 @@ ep!(list_interactions(st, query req: pb::ListInteractionsRequest) -> pb::ListInt
     if want_t.is_none_or(|k| k == pb::InteractionType::Question) {
         items.extend(
             st.controls
-                .questions
+                .questions()
                 .list()
                 .await
                 .into_iter()
@@ -136,7 +136,11 @@ pub(super) async fn respond_local_interaction(
         let nf = || V2Error::not_found(format!("interaction not found: {id}"));
         let (applied, notify) = match req.response.clone() {
             Some(R::Permission(p)) => {
-                let s = controls.permissions.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls
+                    .permissions()
+                    .session_for(&id)
+                    .await
+                    .ok_or_else(nf)?;
                 let r = match (p.allowed, p.persist) {
                     (true, true) => PermissionReply::Always,
                     (true, false) => PermissionReply::Once,
@@ -145,8 +149,8 @@ pub(super) async fn respond_local_interaction(
                 };
                 (
                     controls
-                        .permissions
-                        .reply(s, &id, r, None, controls.rules.as_deref())
+                        .permissions()
+                        .reply(s, &id, r, None, controls.rules())
                         .await?,
                     p.allowed && p.persist,
                 )
@@ -155,14 +159,14 @@ pub(super) async fn respond_local_interaction(
                 let persists = g.scope == pb::ApprovalScope::Always as i32;
                 (
                     controls
-                        .permissions
-                        .reply_group(&st.engine, &id, g, controls.rules.as_deref())
+                        .permissions()
+                        .reply_group(&st.engine, &id, g, controls.rules())
                         .await?,
                     persists,
                 )
             }
             Some(R::Question(q)) => {
-                let s = controls.questions.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls.questions().session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
                     if !q.answer.is_empty() {
                         return Err(V2Error::invalid_argument(
@@ -170,10 +174,10 @@ pub(super) async fn respond_local_interaction(
                         ));
                     }
                     if q.unsupported_reason.is_empty() {
-                        controls.questions.reject(s, &id).await?
+                        controls.questions().reject(s, &id).await?
                     } else {
                         controls
-                            .questions
+                            .questions()
                             .fail_unsupported(s, &id, q.unsupported_reason)
                             .await?
                     }
@@ -184,20 +188,20 @@ pub(super) async fn respond_local_interaction(
                         ));
                     }
                     controls
-                        .questions
+                        .questions()
                         .reply(s, &id, vec![vec![q.answer]])
                         .await?
                 };
                 (ok, false)
             }
             Some(R::QuestionBatch(batch)) => {
-                let s = controls.questions.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls.questions().session_for(&id).await.ok_or_else(nf)?;
                 let answers = batch.answers.into_iter().map(|a| a.labels).collect();
-                (controls.questions.reply(s, &id, answers).await?, false)
+                (controls.questions().reply(s, &id, answers).await?, false)
             }
             None => return Err(V2Error::invalid_argument("missing interaction response")),
         };
-        if applied && notify && controls.rules.is_some() {
+        if applied && notify && controls.rules().is_some() {
             st.notify_catalog_updated();
         }
         Ok(Json(pb::RespondInteractionResponse { applied }))
@@ -205,68 +209,11 @@ pub(super) async fn respond_local_interaction(
     .await
 }
 
-impl From<PermissionRequestView> for pb::Interaction {
-    fn from(v: PermissionRequestView) -> Self {
-        let title = format!("{} {}", v.action, v.resource).trim().to_owned();
-        let mut p = serde_json::Map::from_iter([
-            ("action".into(), Value::String(v.action)),
-            ("resource".into(), Value::String(v.resource)),
-            ("always".into(), json!(v.always)),
-        ]);
-        if let Some(m) = v.message_id {
-            p.insert("messageId".into(), m.to_string().into());
-        }
-        if let Some(c) = v.call_id {
-            p.insert("callId".into(), c.to_string().into());
-        }
-        if let Some(t) = v.tool {
-            if !t.name.is_empty() {
-                p.insert("tool".into(), t.name.into());
-            }
-            p.insert("input".into(), t.input);
-        }
-        Self {
-            id: v.id,
-            session: v.session.map(|s| s.to_string()).unwrap_or_default(),
-            r#type: pb::InteractionType::Permission as i32,
-            title,
-            payload: Some(to_struct(Value::Object(p))),
-            group: v.group,
-            ..Default::default()
-        }
-    }
-}
-impl From<QuestionRequestView> for pb::Interaction {
-    fn from(v: QuestionRequestView) -> Self {
-        let (title, detail, options) = v
-            .questions
-            .first()
-            .map(|f| {
-                (
-                    f.question.clone(),
-                    f.header.clone(),
-                    f.options.iter().map(|o| o.label.clone()).collect(),
-                )
-            })
-            .unwrap_or_default();
-        Self {
-            id: v.id,
-            session: v.session.to_string(),
-            r#type: pb::InteractionType::Question as i32,
-            title,
-            detail,
-            options,
-            payload: Some(to_struct(json!({"questions": v.questions}))),
-            ..Default::default()
-        }
-    }
-}
-
 ep!(list_interaction_members(st, path id as "request", query req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
-    match st.controls.permissions.list_members(&id, &req.page).await {
-        Err(e) if e.code == Code::NotFound => {
+    match st.controls.permissions().list_members(&id, &req.page).await {
+        Err(e) if e.code() == Code::NotFound => {
             let Some((client, _)) = drain::interaction_owner(&st, &id).await? else {
-                return Err(e);
+                return Err(e.into());
             };
             client.list_interaction_members(&req).await.map_err(drain::error)?
         }
@@ -781,7 +728,7 @@ async fn start_pty(
     };
     // Keep the private working copy alive through process exit. The drain
     // client can change during handoff, so look it up only at exit.
-    let client = st.controls.drain_client.clone();
+    let client = st.controls.drain_lookup();
     st.pty
         .register(
             child,
@@ -791,7 +738,7 @@ async fn start_pty(
             st.streams.closed(),
             move |id| async move {
                 drop(workspace);
-                let dc = crate::server::lock(&client).clone();
+                let dc = client();
                 if let Some(dc) = dc {
                     dc.unpin_pty(id).await;
                 }

@@ -27,8 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::app::config::user_settings::SettingsContext;
-use crate::app::control::{publish_catalog_updated, publish_catalog_updated_gen};
-use crate::app::tasks::{TaskGroup, cancel_and_join, spawn_cancellable};
+use crate::app::tasks::{TaskGroup, spawn_cancellable};
 use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager};
 use crate::bundle_tooling::manager::BundleManager;
 use crate::core_kernel::CoreError;
@@ -1169,8 +1168,7 @@ fn spawn_background_drivers(
 ) {
     spawn_busy_tracker(state, busy_updates);
     let mut inv = state.engine.subscribe_catalog_scope_invalidations();
-    let notices = state.controls.catalog_updates.clone();
-    let meta_epoch = state.controls.metadata_epoch.clone();
+    let catalog = state.controls.catalog().clone();
     state.spawn_background(async move {
         use tokio::sync::broadcast::error::RecvError;
         loop {
@@ -1179,8 +1177,7 @@ fn spawn_background_drivers(
                 Ok(_) | Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             };
-            meta_epoch.fetch_add(1, Ordering::AcqRel);
-            publish_catalog_updated(&notices, project);
+            catalog.publish(project, 0, false);
         }
     });
     spawn_reaper(state.clone());
@@ -1210,7 +1207,7 @@ pub struct ServerState {
     pub agent: Arc<AgentSpec>,
     pub(crate) runs: RunRegistry,
     interactive: Arc<Semaphore>,
-    pub(crate) controls: HostControls,
+    pub(crate) controls: Arc<HostControls>,
     pub(crate) config: Arc<RwLock<Value>>,
     pub(crate) user_settings: Arc<OnceLock<SettingsContext>>,
     /// `config.toml` was edited through `/v2/settings` since start.
@@ -1284,7 +1281,7 @@ impl AppState {
         if !self.runs.wait_idle(until).await {
             tracing::warn!("server runs did not settle before the drain deadline");
         }
-        cancel_and_join(&self.handlers.stop, &self.handlers.tasks).await;
+        self.handlers.shutdown().await;
         report
     }
     pub fn builder(
@@ -1297,12 +1294,12 @@ impl AppState {
         AppStateBuilder {
             state: ServerState {
                 store: store.clone(),
-                tasks: handlers.tasks.clone(),
-                stop: handlers.stop.clone(),
+                tasks: handlers.tracker(),
+                stop: handlers.stop_token(),
                 parents: SessionParents::default(),
                 cache: Arc::default(),
                 runs: RunRegistry::default(),
-                controls: HostControls::new(store),
+                controls: Arc::new(HostControls::new(store)),
                 interactive: Arc::new(Semaphore::new(128)),
                 config: Arc::new(RwLock::new(json!({}))),
                 user_settings: Arc::default(),
@@ -1351,16 +1348,16 @@ impl AppState {
     }
     pub async fn restore_saved_permissions(&self) -> Result<usize, StoreError> {
         self.controls
-            .permissions
+            .permissions()
             .restore_saved(
                 self.engine.permission_plane(),
-                self.controls.rules.is_some(),
+                self.controls.rules().is_some(),
             )
             .await
     }
     #[must_use]
     pub fn subscribe_catalog_updates(&self) -> broadcast::Receiver<Value> {
-        self.controls.catalog_updates.subscribe()
+        self.controls.catalog().subscribe()
     }
     #[must_use]
     pub fn streams(&self) -> StreamShutdown {
@@ -1400,15 +1397,15 @@ impl AppStateBuilder {
     }
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
         let s = &mut self.state;
-        s.controls.permissions.bind(rx, &s.engine, &self.handlers);
+        Arc::make_mut(&mut s.controls).bind_permissions(rx, &s.engine, &self.handlers);
         self
     }
     pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
-        self.state.controls.questions.bind(rx, &self.handlers);
+        Arc::make_mut(&mut self.state.controls).bind_questions(rx, &self.handlers);
         self
     }
     pub fn with_permissions_control(mut self, control: Arc<dyn PermissionsControl>) -> Self {
-        self.state.controls.rules = Some(control);
+        Arc::make_mut(&mut self.state.controls).set_rules(control);
         self
     }
 }
@@ -1466,12 +1463,12 @@ impl ServerState {
     }
     pub(crate) fn metadata_epoch(&self) -> (u64, u64) {
         (
-            self.controls.metadata_epoch.load(Ordering::Acquire),
+            self.controls.catalog().epoch(),
             self.engine.runtime_registry().binding_revision(),
         )
     }
     pub(crate) fn bump_metadata_epoch(&self) {
-        self.controls.metadata_epoch.fetch_add(1, Ordering::AcqRel);
+        self.controls.catalog().invalidate();
     }
     pub(crate) async fn interactive<T>(
         &self,
@@ -1487,13 +1484,9 @@ impl ServerState {
         spawn_cancellable(&self.tasks, &self.stop, fut);
     }
     pub fn notify_catalog_updated(&self) {
-        self.bump_metadata_epoch();
-        publish_catalog_updated_gen(
-            &self.controls.catalog_updates,
-            None,
-            self.server_generation(),
-            false,
-        );
+        self.controls
+            .catalog()
+            .publish(None, self.server_generation(), false);
     }
     pub(crate) fn notify_catalog_updated_with_generation(
         &self,
@@ -1501,13 +1494,9 @@ impl ServerState {
         generation: u64,
         bundles_changed: bool,
     ) {
-        self.bump_metadata_epoch();
-        publish_catalog_updated_gen(
-            &self.controls.catalog_updates,
-            project,
-            generation,
-            bundles_changed,
-        );
+        self.controls
+            .catalog()
+            .publish(project, generation, bundles_changed);
     }
     #[must_use]
     pub(crate) fn server_generation(&self) -> u64 {
@@ -1531,7 +1520,7 @@ impl ServerState {
     ) {
         *lock(&self.drain_url) = Some(drain_url);
         *lock(&self.replacement_url) = Some(replacement_url);
-        *lock(&self.controls.drain_client) = Some(client);
+        self.controls.set_drain_client(client);
         self.draining.store(true, Ordering::Release);
         // Wake reload-related background work (config file watcher, SIGUSR1
         // listener) so a draining predecessor stops reloading configs.
@@ -1554,7 +1543,7 @@ impl ServerState {
     }
     #[must_use]
     pub(crate) fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
-        lock(&self.controls.drain_client).clone()
+        self.controls.drain_client()
     }
     #[must_use]
     pub(crate) fn drain_url(&self) -> Option<String> {

@@ -18,14 +18,15 @@ mod visitor_sandbox;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::app::control::ApiError;
 use crate::core_kernel::CoreError;
+use crate::server::ApiError;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, OptionalFromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 pub(crate) use hya_api::cursor::paginate;
+#[cfg(test)]
 use hya_api::error::Code;
 use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
 use serde::Serialize;
@@ -180,13 +181,6 @@ pub(crate) fn json_bytes_etag<T: Serialize>(
 }
 
 pub(crate) type V2Error = ApiError;
-
-crate::app::control::err_from!(crate::server::relay_host::RelayHostError as E => {
-    E::InvalidArgument(_) => Code::InvalidArgument,
-    E::FailedPrecondition(_) => Code::FailedPrecondition,
-    E::Identity(_) => Code::Internal,
-    E::Stopping => Code::Unavailable,
-});
 
 impl IntoResponse for V2Error {
     fn into_response(self) -> Response {

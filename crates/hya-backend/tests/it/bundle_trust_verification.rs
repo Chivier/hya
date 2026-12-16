@@ -1,7 +1,7 @@
 //! Offline Fulcio, Rekor and advisory fixtures.
 #![allow(clippy::unwrap_used)]
 
-#[path = "../fixtures/sigstore.rs"]
+#[path = "../../../../tests/fixtures/sigstore.rs"]
 mod sigstore;
 
 use hya_backend::bundle_trust::{

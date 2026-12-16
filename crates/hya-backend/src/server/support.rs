@@ -122,7 +122,7 @@ impl CatalogPlace {
     fn trusted(st: &ServerState, b: &TurnBinding) -> Option<Vec<PathBuf>> {
         b.trusted_skill_roots()
             .map(<[PathBuf]>::to_vec)
-            .or_else(|| st.controls.rules.is_some().then(Vec::new))
+            .or_else(|| st.controls.rules().is_some().then(Vec::new))
     }
     pub(crate) fn scope(&self) -> &CatalogScope {
         &self.scope

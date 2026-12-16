@@ -6,6 +6,9 @@ extern crate self as hya_backend;
 pub mod app;
 pub mod bundle_tooling;
 #[cfg(test)]
+#[path = "../../../tests/fixtures/offline_catalogs.rs"]
+mod offline_catalogs;
+#[cfg(test)]
 #[path = "../../../tests/fixtures/native_package.rs"]
 mod package_fixture;
 pub use hya_daemon::install_layout;
@@ -18,7 +21,7 @@ pub mod migrate;
 pub(crate) mod provider_test_support;
 pub mod server;
 #[cfg(test)]
-#[path = "../tests/fixtures/sigstore.rs"]
+#[path = "../../../tests/fixtures/sigstore.rs"]
 #[allow(clippy::unwrap_used)]
 mod sigstore_fixture;
 

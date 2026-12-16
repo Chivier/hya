@@ -5,6 +5,8 @@
 pub mod binding;
 pub mod cursor;
 pub mod error;
+#[cfg(feature = "json")]
+pub mod json;
 pub mod protobuf;
 #[cfg(feature = "client")]
 #[allow(missing_docs)]

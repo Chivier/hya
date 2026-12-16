@@ -14,7 +14,8 @@ use hya_api::v2 as pb;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::app::control::{ApiError as V2Error, McpMap};
+use crate::app::control::McpMap;
+use crate::server::ApiError as V2Error;
 
 use super::launch::{DaemonSpec, upgrade_with_relay};
 use crate::app::RunFlags;
@@ -136,7 +137,7 @@ impl ServerReloader {
         let mode = settings.code_mode();
         let update = crate::engine::RuntimeConfigUpdate {
             base_hooks: None,
-            model_fallbacks: Some(crate::app::runtime::category_model_fallbacks(&cats)),
+            model_fallbacks: Some(hya_app::app::runtime::category_model_fallbacks(&cats)),
             model_categories: Some(Arc::new(cats)),
             global_reasoning: Some(settings.reasoning()),
             compact_max_context: Some(settings.compact_max_context()),
