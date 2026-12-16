@@ -49,7 +49,7 @@ impl Host {
             Handoff => matches!(dependency, Base | Support),
             Transport => matches!(
                 dependency,
-                Base | Contracts | Package | Engine | Adapters | Support | Handoff | Application
+                Base | Contracts | Engine | Support | Handoff | Application
             ),
             Services => matches!(dependency, Base | Support | Package),
             Application => matches!(dependency, Base | Contracts | Package | Engine | Adapters),
@@ -364,6 +364,22 @@ mod tests {
                     ],
                 ),
                 (Host::Services, vec![manifest("sqlite", "")]),
+                (Host::Package, vec![manifest("archive", "")]),
+                (
+                    Host::Transport,
+                    vec![manifest(
+                        "http",
+                        r#"
+                    [dependencies]
+                    app="1"
+                    backend_adapter={package="network",path="../network"}
+                    [build-dependencies]
+                    archive="1"
+                    [dev-dependencies]
+                    native="1"
+                "#,
+                    )],
+                ),
                 (
                     Host::Application,
                     vec![manifest(
@@ -389,6 +405,10 @@ mod tests {
         assert_eq!(
             found,
             BTreeMap::from([
+                (
+                    "crates/http".into(),
+                    BTreeSet::from(["archive".into(), "network".into()])
+                ),
                 ("crates/turns".into(), BTreeSet::from(["sqlite".into()])),
                 ("crates/network".into(), BTreeSet::from(["native".into()])),
                 ("crates/cli".into(), BTreeSet::from(["xtask".into()])),

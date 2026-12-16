@@ -86,7 +86,6 @@ hya-domain.workspace = true
 sevenz-rust2 = { workspace = true }
 hya-model.workspace = true
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
-png = "0.18"
 rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

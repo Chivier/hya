@@ -39,10 +39,7 @@ prost-types.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
-futures.workspace = true
-libc.workspace = true
 prost-types.workspace = true
-tempfile = "3"
 
 [features]
 bundle-runtime = ["dep:tokio", "dep:tokio-util"]

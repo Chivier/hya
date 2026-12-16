@@ -1710,7 +1710,6 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "log",
- "png",
  "prost",
  "qrcode",
  "rcgen",
@@ -1784,7 +1783,6 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2",
- "tempfile",
  "thiserror",
 ]
 
@@ -2068,19 +2066,16 @@ name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "futures",
  "hya-domain",
  "hya-proto-build",
  "hya-protojson",
  "indexmap 2.14.2",
- "libc",
  "memchr",
  "prost",
  "prost-types",
  "serde",
  "serde_core",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -2232,7 +2227,6 @@ name = "hya-runtime-catalog"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
- "async-trait",
  "futures",
  "hashlink",
  "hya-builtins",
@@ -2272,7 +2266,7 @@ dependencies = [
  "hya-domain",
  "hya-engine",
  "hya-install-layout",
- "hya-providers",
+ "hya-model",
  "hya-relay-net",
  "hya-session",
  "hya-tool-runtime",
@@ -2286,7 +2280,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "serde_norway",
  "sha2",
  "tempfile",
  "tokio",

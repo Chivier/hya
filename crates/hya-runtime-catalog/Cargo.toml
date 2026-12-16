@@ -32,4 +32,3 @@ tracing = { workspace = true }
 hya-builtins.workspace = true
 hya-bundle-package.workspace = true
 tempfile = "3"
-async-trait = { workspace = true }

@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 use crate::app::oauth::{self, OAuthLoginOptions};
 use crate::app::provider_kinds::ProviderKinds;
 use crate::provider::OAuthError;
-use crate::provider::login::{LoginInteraction, LoginPrompt, LoginWait};
+pub use crate::provider::login::LoginWait;
+use crate::provider::login::{LoginInteraction, LoginPrompt};
 
 /// Key of the single field a "paste the code" step asks for.
 pub const CODE_FIELD: &str = "code";
@@ -127,6 +128,24 @@ pub enum LoginError {
     /// The sign-in is not waiting for an answer.
     #[error("{0}")]
     Conflict(String),
+}
+
+impl From<hya_api::v2::StartProviderLoginRequest> for LoginStart {
+    fn from(req: hya_api::v2::StartProviderLoginRequest) -> Self {
+        LoginStart {
+            provider: req.provider_id,
+            oauth_type: req.oauth_type,
+            local: req.local,
+            label: Some(req.label),
+            new_account: req.new_account,
+            account: req.account,
+            base_url: Some(req.base_url),
+            proxy: req
+                .proxy
+                .filter(|p| !p.trim().is_empty())
+                .map(crate::provider::SecretString::new),
+        }
+    }
 }
 
 /// Runs once a sign-in has saved its account, with the provider id.
@@ -674,7 +693,10 @@ mod tests {
         drop(app);
         // The answer never arrives. The refresh callback must be dropped, never invoked.
         assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(3), rx).await, Ok(Err(_))),
+            matches!(
+                tokio::time::timeout(Duration::from_secs(3), rx).await,
+                Ok(Err(_))
+            ),
             "pending login kept its host alive or issued an unexpected refresh"
         );
         assert!(engine.upgrade().is_none());

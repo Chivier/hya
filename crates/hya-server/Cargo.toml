@@ -24,12 +24,11 @@ hashlink = "0.10"
 hex = "0.4"
 hya-api = { workspace = true, features = ["client", "server"] }
 hya-app.workspace = true
-hya-bundle-package.workspace = true
 hya-daemon = { workspace = true }
 hya-domain.workspace = true
 hya-engine = { workspace = true }
 hya-install-layout.workspace = true
-hya-providers.workspace = true
+hya-model.workspace = true
 hya-relay-net = { workspace = true }
 hya-session.workspace = true
 hya-tool-runtime.workspace = true
@@ -43,7 +42,6 @@ reqwest = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_norway = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }
@@ -56,4 +54,5 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+hya-bundle-package.workspace = true
 async-trait.workspace = true

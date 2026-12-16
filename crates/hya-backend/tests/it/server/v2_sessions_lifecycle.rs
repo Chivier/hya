@@ -1181,7 +1181,9 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
         while has_peer_tool().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("stream closure must release session tools");
+    })
+    .await
+    .expect("stream closure must release session tools");
 
     // Admission with only a directory creates a new, independently scoped session.
     let mut created = mcp

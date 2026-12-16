@@ -9,9 +9,8 @@ use crate::app::config;
 use crate::app::provider_control::ProviderManager;
 use crate::app::provider_kinds::ProviderKinds;
 use crate::app::provider_login::{
-    CODE_FIELD, LoginError, LoginPhase, LoginSnapshot, LoginStart, LoginStep,
+    CODE_FIELD, LoginError, LoginPhase, LoginSnapshot, LoginStart, LoginStep, LoginWait,
 };
-use crate::provider::login::LoginWait;
 use crate::server::ServerState;
 use crate::server::v2::{V2Error, ep};
 
@@ -400,19 +399,7 @@ ep!(start_provider_login(st, json req: pb::StartProviderLoginRequest) -> pb::Pro
     let notify = std::sync::Arc::downgrade(&st);
     let snap = m
         .start_login(
-            LoginStart {
-                provider: req.provider_id,
-                oauth_type: req.oauth_type,
-                local: req.local,
-                label: Some(req.label),
-                new_account: req.new_account,
-                account: req.account,
-                base_url: Some(req.base_url),
-                proxy: req
-                    .proxy
-                    .filter(|p| !p.trim().is_empty())
-                    .map(crate::provider::SecretString::new),
-            },
+            LoginStart::from(req),
             move || {
                 if let Some(st) = notify.upgrade() {
                     st.notify_catalog_updated();

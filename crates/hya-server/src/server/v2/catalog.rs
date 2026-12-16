@@ -396,7 +396,7 @@ pub(crate) async fn tui_extension_rows(
         .collect())
 }
 
-fn tui_files(b: &crate::bundle::Bundle) -> Vec<pb::TuiExtensionFile> {
+fn tui_files(b: &hya_domain::domain::bundle::Bundle) -> Vec<pb::TuiExtensionFile> {
     // The TUI gets UTF-8 sources only. The catalog strips the native library's
     // payload, so that binary is found by its `library` stable id, not `binary_base64`.
     let lib = format!("bundle:{}/library/", b.identity().id);
@@ -1289,7 +1289,7 @@ pub(super) async fn set_agent_effort(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use crate::bundle::{
+    use hya_bundle_package::bundle::{
         BundleSource, SourceFile, prepare::prepare_package, without_native_library_payload,
     };
 
