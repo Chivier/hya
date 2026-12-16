@@ -687,6 +687,15 @@ async fn indexed_project_queries_ignore_non_file_event_volume() {
         let writer = SessionStore::connect(path).await.unwrap();
         let migrated = SessionStore::connect_read_only(path).await.unwrap();
         let after = measure_project_queries(&migrated, project).await;
+
+        // All 40 timestamps tie. The writer's in-memory page must match SQLite's top two keys.
+        let page = async |s: &SessionStore| {
+            s.list_sessions_in_since(project, 100, 2, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(page(&writer).await, page(&migrated).await);
+        assert!(writer.session_index.is_enabled());
         println!(
             "non_file_events={} legacy_vm_steps={before:?} indexed_vm_steps={after:?}",
             40 * events_per_session

@@ -5,6 +5,7 @@
 //! Eliminates full `event_log` `GROUP BY` scans for `list_sessions*`,
 //! `session_info`, `session_exists`, and `cached_parent_fast`.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
@@ -22,6 +23,17 @@ struct Entry {
     has_session_created: bool,
     parent: Option<SessionId>,
     project: Option<ProjectId>,
+}
+
+impl Entry {
+    fn info(&self, session: SessionId) -> SessionInfo {
+        SessionInfo {
+            session,
+            started_millis: self.started_millis,
+            updated_millis: self.updated_millis,
+            events: self.events,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -211,38 +223,13 @@ impl SessionSummaryIndex {
             return None;
         }
         let guard = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-        Some(guard.get(&session).map(|entry| SessionInfo {
-            session,
-            started_millis: entry.started_millis,
-            updated_millis: entry.updated_millis,
-            events: entry.events,
-        }))
+        Some(guard.get(&session).map(|entry| entry.info(session)))
     }
 
     pub(crate) fn list_sessions(&self, project: Option<ProjectId>) -> Option<Vec<SessionInfo>> {
-        if !self.is_enabled() {
-            return None;
-        }
-        let guard = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-        let mut out: Vec<SessionInfo> = guard
-            .iter()
-            .filter(|(_, entry)| match project {
-                None => true,
-                Some(project) => entry.has_session_created && entry.project == Some(project),
-            })
-            .map(|(&session, entry)| SessionInfo {
-                session,
-                started_millis: entry.started_millis,
-                updated_millis: entry.updated_millis,
-                events: entry.events,
-            })
-            .collect();
-        out.sort_unstable_by(|a, b| {
-            b.updated_millis
-                .cmp(&a.updated_millis)
-                .then_with(|| b.session.storage_key().cmp(&a.session.storage_key()))
-        });
-        Some(out)
+        self.list_matching(usize::MAX, |_, entry| {
+            project.is_none() || entry.has_session_created && entry.project == project
+        })
     }
 
     pub(crate) fn list_sessions_in_since(
@@ -252,31 +239,37 @@ impl SessionSummaryIndex {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Option<Vec<SessionInfo>> {
+        self.list_matching(limit.clamp(1, 200), |session, entry| {
+            entry.has_session_created
+                && entry.project == Some(project)
+                && entry.updated_millis >= since_millis
+                && exclude.as_ref() != Some(session)
+        })
+    }
+
+    fn list_matching(
+        &self,
+        limit: usize,
+        include: impl Fn(&SessionId, &Entry) -> bool,
+    ) -> Option<Vec<SessionInfo>> {
         if !self.is_enabled() {
             return None;
         }
-        let limit = limit.clamp(1, 200);
         let guard = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-        let mut out: Vec<SessionInfo> = guard
-            .iter()
-            .filter(|(session, entry)| {
-                entry.has_session_created
-                    && entry.project == Some(project)
-                    && entry.updated_millis >= since_millis
-                    && exclude != Some(**session)
-            })
-            .map(|(&session, entry)| SessionInfo {
-                session,
-                started_millis: entry.started_millis,
-                updated_millis: entry.updated_millis,
-                events: entry.events,
-            })
-            .collect();
-        out.sort_unstable_by(|a, b| {
-            b.updated_millis
-                .cmp(&a.updated_millis)
-                .then_with(|| b.session.storage_key().cmp(&a.session.storage_key()))
-        });
+        let mut out = Vec::new();
+        for (session, entry) in guard.iter() {
+            if include(session, entry) {
+                out.push(entry.info(*session));
+            }
+        }
+        // Sort by the integer key first. Storage keys share a fixed prefix, so
+        // SessionId order matches SQLite BLOB order within each timestamp.
+        out.sort_unstable_by_key(|row| Reverse(row.updated_millis));
+        for tied in out.chunk_by_mut(|a, b| a.updated_millis == b.updated_millis) {
+            if tied.len() > 1 {
+                tied.sort_unstable_by_key(|a| Reverse(a.session));
+            }
+        }
         out.truncate(limit);
         Some(out)
     }
