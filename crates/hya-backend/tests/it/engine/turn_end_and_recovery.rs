@@ -558,6 +558,10 @@ async fn restore_prompt_count(engine: &SessionEngine, session: SessionId) -> usi
         .count()
 }
 
+async fn pending_resumes(engine: &SessionEngine) -> Vec<hya_backend::store::PendingResume> {
+    engine.store().list_pending_resumes().await.unwrap()
+}
+
 async fn pending_prompt(engine: &SessionEngine, session: SessionId) -> String {
     engine
         .store()
@@ -686,14 +690,7 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     );
     assert_eq!(engine.replay(answered).await.unwrap(), before);
     assert_eq!(engine.replay(unowned).await.unwrap(), unowned_before);
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 
     // Finished turn still holding its lease does not enqueue a restore on stop.
     let (engine, _, _) = engine_with_script().await;
@@ -708,14 +705,7 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     }
     engine.stop_for_restart(Duration::ZERO).await.unwrap();
     drop(lease);
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 }
 
 async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
@@ -726,7 +716,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     let gate = Arc::new(BindGate::default());
     let gated = Arc::new(next_engine(&engine, provider.clone()).with_catalog_refresh(gate.clone()));
     stop_during_bind(gated.clone(), agent.clone(), session, prompt, gate).await;
-    assert_eq!(gated.store().list_pending_resumes().await.unwrap().len(), 1);
+    assert_eq!(pending_resumes(&gated).await.len(), 1);
     let next = next_engine(&gated, provider.clone());
     let restore = next.inject_restart_prompt(session).await.unwrap().unwrap();
     assert_eq!(
@@ -762,14 +752,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
         FinishReason::Stop
     );
     assert_eq!(restore_prompt_count(&third, session).await, 2);
-    assert!(
-        third
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&third).await.is_empty());
 
     // 3. Crash after injection reuses the injected prompt without injecting a second.
     let (engine, agent, provider) = engine_with_script().await;
@@ -793,14 +776,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
         run_prompt(&third, session, &agent, injected).await.unwrap(),
         FinishReason::Stop
     );
-    assert!(
-        third
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&third).await.is_empty());
 
     // 4. Ordinary turn discards an uninjected restore.
     let (engine, agent, provider) = engine_with_script().await;
@@ -810,14 +786,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     let ordinary = next_engine(&engine, provider.clone());
     ordinary.admit_ok(session, "continue directly".into()).await;
     ordinary.run_turn_ok(session, &agent).await;
-    assert!(
-        ordinary
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&ordinary).await.is_empty());
     let next = next_engine(&ordinary, provider);
     assert!(next.inject_restart_prompt(session).await.unwrap().is_none());
 }
@@ -855,7 +824,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             sidecar.release_cleanup.notify_one();
         }
         assert_eq!(turn.await.unwrap().unwrap(), FinishReason::Cancelled);
-        let pending = engine.store().list_pending_resumes().await.unwrap();
+        let pending = pending_resumes(&engine).await;
         assert_eq!(pending.len(), 1);
         assert_eq!(
             assistant_finishes(&engine.replay(session).await.unwrap(), session),
@@ -897,10 +866,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .is_empty()
     );
     assert_eq!(turn.await.unwrap().unwrap().1, FinishReason::Cancelled);
-    assert_eq!(
-        engine.store().list_pending_resumes().await.unwrap().len(),
-        1
-    );
+    assert_eq!(pending_resumes(&engine).await.len(), 1);
 
     // 3. User cancel during binding keeps UserCancel finish without queueing restore.
     let (engine, agent, provider) = engine_with_script().await;
@@ -922,14 +888,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
         assistant_finishes(&engine.replay(session).await.unwrap(), session)[0].1,
         vec![(FinishReason::Cancelled, Some(FinishCause::UserCancel))]
     );
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 
     // 4. A prompt whose claim is drained while queued behind an active lease
     // is never admitted, so nothing is interrupted.
@@ -957,14 +916,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .messages
             .is_empty()
     );
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 }
 
 /// A caller cancel before the prompt's claim (a server run cancelled before
@@ -1001,14 +953,7 @@ async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_a
             Some(FinishCause::UserCancel)
         )
     );
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 }
 
 async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {

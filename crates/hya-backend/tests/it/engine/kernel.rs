@@ -60,6 +60,10 @@ struct Fixture {
     tools: Vec<Arc<dyn Tool>>,
 }
 
+fn scripted(name: &str, turns: Vec<Vec<FakeStep>>) -> impl Future<Output = Fixture> {
+    fixture(name, FakeProvider::scripted_turns(turns))
+}
+
 async fn fixture(name: &str, provider: FakeProvider) -> Fixture {
     let dir = super::support::TestDir::new(name);
     let store = SessionStore::connect_memory().await.unwrap();
@@ -103,8 +107,12 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
 }
 
 impl Fixture {
+    async fn finish(&self, prompt: &str) -> FinishReason {
+        self.turn(prompt, &CancellationToken::new()).await.unwrap()
+    }
+
     async fn expect_stop(&self, prompt: &str) {
-        let finish = self.turn(prompt, &CancellationToken::new()).await.unwrap();
+        let finish = self.finish(prompt).await;
         assert_eq!(finish, FinishReason::Stop, "{prompt}");
     }
 
@@ -213,12 +221,6 @@ fn text(body: &str) -> Vec<FakeStep> {
     vec![FakeStep::Text(body.to_string())]
 }
 
-fn tool_round(name: &str, input: serde_json::Value) -> Vec<FakeStep> {
-    let mut steps = call(name, input);
-    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
-    steps
-}
-
 fn thinking_only(thought: &str, output: Option<u64>) -> Vec<FakeStep> {
     let mut steps = vec![FakeStep::Reasoning(thought.into())];
     if let Some(output) = output {
@@ -275,6 +277,13 @@ fn tool_event_order(log: &[Event]) -> Vec<&Event> {
             )
         })
         .collect()
+}
+
+fn tool_outputs(log: &[Event]) -> impl Iterator<Item = &Value> {
+    log.iter().filter_map(|event| match event {
+        Event::ToolResult { output, .. } => Some(output),
+        _ => None,
+    })
 }
 
 fn tool_errors(log: &[Event]) -> Vec<&str> {
@@ -383,14 +392,14 @@ async fn engine_deadline_notices() {
             assert_eq!(2 * deadline.final_window(), cutoff, "{case}");
             continue;
         };
-        let fx = fixture(
+        let fx = scripted(
             &format!("deadline-{case}"),
-            FakeProvider::scripted_turns(vec![
+            vec![
                 call("bash", json!({"command": "true"})),
                 call("bash", json!({"command": "true"})),
                 text("done"),
                 text("unreached"),
-            ]),
+            ],
         )
         .await;
         let deadline = deadline::install_scoped(Duration::from_secs(budget));
@@ -446,12 +455,8 @@ async fn engine_deadline_notices() {
             );
         }
         assert!(requests.iter().all(|req| req.system == requests[0].system));
-        let logged: Vec<_> = log
-            .iter()
-            .filter_map(|event| {
-                let Event::ToolResult { output, .. } = event else {
-                    return None;
-                };
+        let logged: Vec<_> = tool_outputs(&log)
+            .filter_map(|output| {
                 output["output"]
                     .as_str()?
                     .split_once(prefix)
@@ -463,16 +468,16 @@ async fn engine_deadline_notices() {
 }
 
 async fn engine_deadline_clock() {
-    let fx = fixture(
+    let fx = scripted(
         "deadline-clock",
-        FakeProvider::scripted_turns(vec![
+        vec![
             text("ready"),
             call("bash", json!({"command": "true"})),
             call("todo", json!({"ops": []})),
             text("first update"),
             call("bash", json!({"command": "true"})),
             text("second update"),
-        ]),
+        ],
     )
     .await;
     let tenth = Duration::from_secs(90);
@@ -514,12 +519,8 @@ async fn engine_deadline_clock() {
     )));
     assert!(requests.iter().all(|req| req.system == requests[0].system));
     let log = fx.log().await;
-    let logged: Vec<_> = log
-        .iter()
-        .filter_map(|event| {
-            let Event::ToolResult { output, .. } = event else {
-                return None;
-            };
+    let logged: Vec<_> = tool_outputs(&log)
+        .filter_map(|output| {
             output["output"]
                 .as_str()?
                 .lines()
@@ -530,13 +531,13 @@ async fn engine_deadline_clock() {
 }
 
 async fn empty_turn_in_final_stage_stops_without_continuation() {
-    let fx = fixture(
+    let fx = scripted(
         "empty-turn-final",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             thinking_only("out of time", None),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let deadline = deadline::install_scoped(Duration::from_secs(40));
@@ -557,8 +558,8 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
     let fx = fixture(
         "a1",
         FakeProvider::scripted_turns(vec![
-            tool_round("write", json!({"path": "out/a.txt", "content": "hello"})),
-            tool_round("bash", json!({"command": "cat out/a.txt"})),
+            FakeStep::tool_round("write", json!({"path": "out/a.txt", "content": "hello"})),
+            FakeStep::tool_round("bash", json!({"command": "cat out/a.txt"})),
             text("done"),
         ])
         .with_reasoning_default(ReasoningEffort::Max),
@@ -587,13 +588,7 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
             if first == first_request && first == first_result
                 && second == second_request && second == second_result
     ));
-    let outputs: Vec<_> = log
-        .iter()
-        .filter_map(|event| match event {
-            Event::ToolResult { output, .. } => Some(output.clone()),
-            _ => None,
-        })
-        .collect();
+    let outputs: Vec<_> = tool_outputs(&log).collect();
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0]["bytes"], 5);
     assert_eq!(outputs[0]["ok"], true);
@@ -602,9 +597,9 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
 }
 
 async fn structured_tool_failures_reach_the_model() {
-    let fx = fixture(
+    let fx = scripted(
         "tool-failures",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({})),
             call("rewrite", json!({})),
             call("read", json!({"path":"a.txt","offset":4})),
@@ -612,13 +607,11 @@ async fn structured_tool_failures_reach_the_model() {
             call("edit", json!({"path":"a.txt","old":"absent","new":"new"})),
             call("bash", json!({"command":"exit 7"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     std::fs::write(fx.dir.join("a.txt"), "same\nsame").unwrap();
-    fx.turn("check errors", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("check errors").await;
     let log = fx.log().await;
     assert_paired(&log);
     let failures: Vec<_> = log
@@ -679,15 +672,15 @@ async fn structured_tool_failures_reach_the_model() {
 }
 
 async fn a2_failures_are_observations() {
-    let fx = fixture(
+    let fx = scripted(
         "a2",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("no_such_tool", json!({})),
             call("edit", json!({"path": "a.txt", "new": "x"})),
             call("read", json!({"path": "missing.txt"})),
             text("next"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     fx.expect_stop("fail three ways").await;
@@ -770,13 +763,13 @@ impl Tool for Optional {
 }
 
 async fn invalid_argument_json_fails_without_running() {
-    let mut fx = fixture(
+    let mut fx = scripted(
         "invalid-args",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("bash", decoded_input(r#"{"command":"ec"#)),
             call("optional", decoded_input(r#"{"note":"a"}}"#)),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let optional = Arc::new(Optional::default());
@@ -820,15 +813,15 @@ async fn invalid_argument_json_fails_without_running() {
 }
 
 async fn completion_check_belongs_to_headless_driver() {
-    let fx = fixture(
+    let fx = scripted(
         "completion-check",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             text("draft"),
             call("todo", json!({"ops": []})),
             text("final"),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
     fx.expect_stop("do it").await;
@@ -850,9 +843,7 @@ async fn completion_check_belongs_to_headless_driver() {
             "test beyond sample values."
         ))
     );
-    fx.turn("explicit follow-up", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("explicit follow-up").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 4);
     assert!(!requests[3].messages.iter().any(is_check));
@@ -896,28 +887,20 @@ async fn completion_check_skips_ineligible_runs() {
             2,
         ),
     ] {
-        let fx = fixture(
-            &format!("no-check-{case}"),
-            FakeProvider::scripted_turns(script),
-        )
-        .await;
-        assert_eq!(
-            fx.turn("go", &CancellationToken::new()).await.unwrap(),
-            expected_finish,
-            "{case}"
-        );
+        let fx = scripted(&format!("no-check-{case}"), script).await;
+        assert_eq!(fx.finish("go").await, expected_finish, "{case}");
         assert_eq!(fx.provider.requests().len(), expected_reqs, "{case}");
         assert_eq!(checks_logged(&fx.log().await), 0, "{case}");
     }
 
     // Cancel as the answer ends logs no check.
-    let fx = fixture(
+    let fx = scripted(
         "cancel-no-check",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             text("done"),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
     let cancel = CancellationToken::new();
@@ -935,13 +918,13 @@ async fn completion_check_skips_ineligible_runs() {
 }
 
 async fn logged_completion_check_survives_wording_change() {
-    let fx = fixture(
+    let fx = scripted(
         "check-replay",
-        FakeProvider::scripted_turns(vec![
+        vec![
             text("draft"),
             call("todo", json!({"ops": []})),
             text("final"),
-        ]),
+        ],
     )
     .await;
     let cancel = CancellationToken::new();
@@ -1031,9 +1014,7 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
             Event::StepStarted { step: 2, .. },
         ] if delta.starts_with(EMPTY_TURN)
     ));
-    fx.turn("next task", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("next task").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 4);
     assert!(matches!(
@@ -1054,21 +1035,18 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
     }
 
     // Whitespace with a length-limited finish is recovered as an empty turn.
-    let ws = fixture(
+    let ws = scripted(
         "empty-turn-whitespace",
-        FakeProvider::scripted_turns(vec![
+        vec![
             vec![
                 FakeStep::Text(" \n\t ".into()),
                 FakeStep::Finish(FinishReason::Length),
             ],
             text("done"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        ws.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(ws.finish("do it").await, FinishReason::Stop);
     assert_eq!(ws.provider.requests().len(), 2);
     assert_eq!(notices_logged(&ws.log().await).len(), 1);
     assert_eq!(last_answer(&ws).await.as_deref(), Some("done"));
@@ -1076,23 +1054,17 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
 
 async fn empty_turn_limit_reset_and_post_check_behavior() {
     // Third consecutive empty turn ends the run with 2 notices (no token sentence without usage).
-    let limit = fixture(
+    let limit = scripted(
         "empty-turn-limit",
-        FakeProvider::scripted_turns(vec![
+        vec![
             thinking_only("one", None),
             thinking_only("two", None),
             thinking_only("three", None),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        limit
-            .turn("do it", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(limit.finish("do it").await, FinishReason::Stop);
     assert_eq!(limit.provider.requests().len(), 3);
     let log = limit.log().await;
     let notices = notices_logged(&log);
@@ -1101,9 +1073,9 @@ async fn empty_turn_limit_reset_and_post_check_behavior() {
     assert_eq!(last_answer(&limit).await, None);
 
     // A tool call resets the consecutive empty-turn count.
-    let reset = fixture(
+    let reset = scripted(
         "empty-turn-reset",
-        FakeProvider::scripted_turns(vec![
+        vec![
             thinking_only("one", None),
             thinking_only("two", None),
             call("todo", json!({"ops": []})),
@@ -1111,16 +1083,10 @@ async fn empty_turn_limit_reset_and_post_check_behavior() {
             thinking_only("four", None),
             text("draft"),
             text("final"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        reset
-            .turn("do it", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(reset.finish("do it").await, FinishReason::Stop);
     assert_eq!(reset.provider.requests().len(), 6);
     let reset_log = reset.log().await;
     assert_eq!(notices_logged(&reset_log).len(), 4);
@@ -1128,37 +1094,25 @@ async fn empty_turn_limit_reset_and_post_check_behavior() {
     assert_eq!(last_answer(&reset).await.as_deref(), Some("draft"));
 
     // An empty turn after the completion check gets no second check.
-    let after = fixture(
+    let after = scripted(
         "empty-turn-after-check",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             text("draft"),
             thinking_only("checking", Some(12)),
             text("final"),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        after
-            .turn("do it", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(after.finish("do it").await, FinishReason::Stop);
     after
         .engine()
         .await
         .inject_system_message(after.session, kernel::COMPLETION_CHECK.into())
         .await
         .unwrap();
-    assert_eq!(
-        after
-            .turn("follow-up", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(after.finish("follow-up").await, FinishReason::Stop);
     assert_eq!(after.provider.requests().len(), 4);
     let after_log = after.log().await;
     assert_eq!(checks_logged(&after_log), 1);
@@ -1253,7 +1207,7 @@ async fn flaky_fixture(
 ) -> (Fixture, Arc<Flaky>) {
     static RETRY_SUBSCRIBER: std::sync::Once = std::sync::Once::new();
     RETRY_SUBSCRIBER.call_once(|| tracing::subscriber::set_global_default(RetryEvents).unwrap());
-    let mut fx = fixture(name, FakeProvider::scripted_turns(Vec::new())).await;
+    let mut fx = scripted(name, Vec::new()).await;
     let flaky = Arc::new(Flaky {
         fake: FakeProvider::scripted_turns(fake),
         failures: Mutex::new(failures.into()),
@@ -1417,7 +1371,7 @@ async fn transient_open_stream_and_interrupted_failures_retry_same_request() {
     let (fx, flaky) = flaky_fixture(
         "retry-open",
         vec![
-            tool_round("todo", json!({"ops": []})),
+            FakeStep::tool_round("todo", json!({"ops": []})),
             text("done"),
             text("checked"),
         ],
@@ -1737,7 +1691,10 @@ async fn stream_cut_during_or_after_tool_call_never_executes_uncommitted_tool() 
     let (fx, flaky) = flaky_fixture(
         "retry-after-tool-call",
         vec![call("bash", command.clone()), text("done"), text("checked")],
-        vec![Attempt::Stream(tool_round("bash", command), body_break())],
+        vec![Attempt::Stream(
+            FakeStep::tool_round("bash", command),
+            body_break(),
+        )],
     )
     .await;
     assert!(matches!(
@@ -1819,7 +1776,7 @@ async fn stream_break_after_final_frame_completes_text_and_tool_rounds() {
         "break-after-tool",
         vec![text("done"), text("checked")],
         vec![Attempt::Break(
-            tool_round("bash", json!({"command": "echo ran >> count.txt"})),
+            FakeStep::tool_round("bash", json!({"command": "echo ran >> count.txt"})),
             body_break(),
         )],
     )
@@ -1886,14 +1843,14 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
 
     let mut looked = text("A board.");
     looked.extend(call("todo", json!({"ops": []})));
-    let fx = fixture(
+    let fx = scripted(
         "read-image",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("read", json!({"path": "board.data"})),
             call("todo", json!({"ops": []})),
             looked,
             text("done"),
-        ]),
+        ],
     )
     .await;
     std::fs::write(
@@ -1957,18 +1914,15 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
     }
 
     // Oversized image returns resize guidance without attachment.
-    let over = fixture(
+    let over = scripted(
         "read-oversized-image",
-        FakeProvider::scripted_turns(vec![call("read", json!({"path": "big.png"})), text("done")]),
+        vec![call("read", json!({"path": "big.png"})), text("done")],
     )
     .await;
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
     big.resize(1_572_814, 0);
     std::fs::write(over.dir.join("big.png"), big).unwrap();
-    assert_eq!(
-        over.turn("look", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(over.finish("look").await, FinishReason::Stop);
     let reqs = over.provider.requests();
     let output = assistant_parts(&reqs[1])
         .find_map(|p| match p {
@@ -2625,8 +2579,11 @@ fn assert_bash_timeout(result: &Value, waited: &str, budget_capped: bool) {
 
 async fn a3_cancel_is_an_observation() {
     let mut round = call("bash", json!({"command": "sleep 30 & echo $! > pid; wait"}));
-    round.extend(tool_round("bash", json!({"command": "touch unrun"})));
-    let fx = fixture("a3", FakeProvider::scripted_turns(vec![round])).await;
+    round.extend(FakeStep::tool_round(
+        "bash",
+        json!({"command": "touch unrun"}),
+    ));
+    let fx = scripted("a3", vec![round]).await;
     let cancel = CancellationToken::new();
     let pid_file = fx.dir.join("pid");
     let _sleep = PidFile(pid_file.clone());
@@ -2727,16 +2684,16 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
 
 async fn bash_background_and_timeout_validation() {
     // A plain `&` job outlives its shell, and timeout=0 is rejected as an input error.
-    let fx = fixture(
+    let fx = scripted(
         "bash-job",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({"command": "(while [ ! -e go ]; do sleep 0.01; done; echo done > marker) & echo $! > job; echo started; exit 3"}),
             ),
             call("bash", json!({"command": "true", "timeout": 0})),
             text("ok"),
-        ]),
+        ],
     )
     .await;
     let job = PidFile(fx.dir.join("job"));
@@ -2903,9 +2860,9 @@ fn job_events(log: &[Event]) -> Vec<&Event> {
 async fn bash_background_job_list_wait_and_notice() {
     // A background job returns at once, `job` lists and waits for it, and a
     // finished job's notice is spliced into the next tool result exactly once.
-    let fx = fixture(
+    let fx = scripted(
         "bash-bg-job",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({"command": "echo started; sleep 0.4; echo finished; exit 4", "background": true}),
@@ -2916,7 +2873,7 @@ async fn bash_background_job_list_wait_and_notice() {
             call("bash", json!({"command": "sleep 1; echo next"})),
             call("bash", json!({"command": "echo again"})),
             text("ok"),
-        ]),
+        ],
     )
     .await;
     let wakes = Arc::new(Mutex::new(Vec::new()));
@@ -3340,9 +3297,9 @@ async fn bash_background_job_wait_returns_on_match() {
 }
 
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
-    let fx = fixture(
+    let fx = scripted(
         "bash-bg-daemon",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({
@@ -3353,7 +3310,7 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
             call("read", json!({"path": "note.txt"})),
             call("bash", json!({"command": "echo followup"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let _daemon = PidFile(fx.dir.join("daemon.pid"));
@@ -3432,15 +3389,15 @@ async fn bash_wait_cap_respects_run_budget() {
 }
 
 async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
-    let fx = fixture(
+    let fx = scripted(
         "bash-budget-cap",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({"command": "sleep 30 & echo $! > pid; echo started; wait"}),
             ),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let job = PidFile(fx.dir.join("pid"));
@@ -3848,16 +3805,16 @@ async fn bash_output_limits_and_large_timeout() {
 
 async fn a4_a5_model_rewrite_and_nothing_to_remove() {
     // A4: model rewrite removes prior turns while preserving summary & log.
-    let fx = fixture(
+    let fx = scripted(
         "a4",
-        FakeProvider::scripted_turns(vec![
+        vec![
             text("hi"),
             call("bash", json!({"command": "echo one"})),
             call("bash", json!({"command": "echo two"})),
             call("rewrite", json!({"summary": "ran two echoes"})),
             text("done"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     let cancel = CancellationToken::new();
@@ -3905,12 +3862,12 @@ async fn a4_a5_model_rewrite_and_nothing_to_remove() {
     )));
 
     // A5: rewrite with nothing to remove fails cleanly without compaction.
-    let fx2 = fixture(
+    let fx2 = scripted(
         "a5",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("rewrite", json!({"summary": "nothing yet"})),
             text("ok"),
-        ]),
+        ],
     )
     .await;
     assert_eq!(
@@ -3997,10 +3954,7 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
         .with_max_context(20_000),
     )
     .await;
-    assert_eq!(
-        fx2.turn("go", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(fx2.finish("go").await, FinishReason::Stop);
     let reqs = fx2.provider.requests();
     let turn_reqs: Vec<_> = reqs.iter().filter(|r| !r.tools.is_empty()).collect();
     assert_eq!(
@@ -4106,13 +4060,7 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         .with_max_context(0),
     )
     .await;
-    assert_eq!(
-        fx_zero
-            .turn("work", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(fx_zero.finish("work").await, FinishReason::Stop);
     let zero_compacted: Vec<_> = fx_zero
         .log()
         .await
@@ -4226,12 +4174,8 @@ impl Transcript for KernelTranscript {
 
 async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite() {
     for (name, fold) in [("extension-enough", true), ("extension-short", false)] {
-        let fx = fixture(
-            name,
-            FakeProvider::scripted_turns(vec![text(&"earlier detail ".repeat(5_000))]),
-        )
-        .await;
-        fx.turn("first", &CancellationToken::new()).await.unwrap();
+        let fx = scripted(name, vec![text(&"earlier detail ".repeat(5_000))]).await;
+        fx.finish("first").await;
         let message = fx.begin("second").await;
         let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
         let log = StoreLog(&fx.store);
@@ -4407,9 +4351,9 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     let cancel = CancellationToken::new();
 
     // 1. Rewrite carries latest todo result verbatim.
-    let fx = fixture(
+    let fx = scripted(
         "rewrite-todos",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "todo",
                 json!({"ops": [
@@ -4421,7 +4365,7 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
             call("rewrite", json!({"summary": "continue checking"})),
             text("done"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     fx.turn("check", &cancel).await.unwrap();
@@ -4445,9 +4389,9 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     )));
 
     // 2. Invalid batch rolls back atomically without TodosUpdated.
-    let fx2 = fixture(
+    let fx2 = scripted(
         "invalid-todos",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "todo",
                 json!({"ops": [{"op": "add", "content": "keep me"}]}),
@@ -4462,7 +4406,7 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
             ),
             call("todo", json!({"ops": []})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     fx2.turn("edit", &cancel).await.unwrap();
@@ -4484,9 +4428,9 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     assert_eq!(results, ["Current todos:\n- #1 [pending] keep me"; 2]);
 
     // 3. Removed IDs stay allocated monotonically.
-    let fx3 = fixture(
+    let fx3 = scripted(
         "removed-todos",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "todo",
                 json!({"ops": [
@@ -4496,7 +4440,7 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
             ),
             call("todo", json!({"ops": [{"op": "add", "content": "keep"}]})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     fx3.turn("replace", &cancel).await.unwrap();
@@ -4522,9 +4466,9 @@ fn init_git(dir: &Path) {
 
 async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     // 1. In a Git worktree, only structured edits have prior blobs.
-    let fx = fixture(
+    let fx = scripted(
         "file-mutations",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("write", json!({"path": "a.txt", "content": "hello\n"})),
             call(
                 "edit",
@@ -4533,11 +4477,11 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
             call("bash", json!({"command": "printf 'shell\n' >> a.txt"})),
             call("write", json!({"path": "a.txt", "content": "bye\nshell\n"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     init_git(&fx.dir);
-    fx.turn("edits", &CancellationToken::new()).await.unwrap();
+    fx.finish("edits").await;
     let log = fx.log().await;
     let mut changes = Vec::new();
     let mut sizes = Vec::new();
@@ -4583,20 +4527,17 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     );
 
     // 2. Outside Git, the next round observes the change to the known file.
-    let nogit = fixture(
+    let nogit = scripted(
         "file-shell-no-git",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("write", json!({"path": "a.txt", "content": "hello\n"})),
             call("bash", json!({"command": "printf 'shell\\n' >> a.txt"})),
             call("read", json!({"path": "a.txt"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
-    nogit
-        .turn("write, append, read", &CancellationToken::new())
-        .await
-        .unwrap();
+    nogit.finish("write, append, read").await;
     let a = nogit.dir.join("a.txt");
     let log2 = nogit.log().await;
     assert!(log2.iter().any(|e| matches!(
@@ -4654,14 +4595,14 @@ impl Tool for ShellWithConcurrentEdit {
 
 async fn outside_edits_between_rounds_and_during_shell() {
     // 1. Outside edit between rounds is logged before the next request.
-    let fx = fixture(
+    let fx = scripted(
         "file-between-rounds",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("read", json!({"path": "a.txt"})),
             call("read", json!({"path": "a.txt"})),
             text("done"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     let a = fx.dir.join("a.txt");
@@ -4706,21 +4647,21 @@ async fn outside_edits_between_rounds_and_during_shell() {
     );
 
     // 2. Watches observe known files changed during a shell call.
-    let mut fx2 = fixture(
+    let mut fx2 = scripted(
         "file-sleep",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("write", json!({"path": "a.txt", "content": "hello\n"})),
             call("bash", json!({"command": "printf 'shell\\n' >> a.txt"})),
             call("bash", json!({"command": "sleep 0.05"})),
             call("read", json!({"path": "a.txt"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     init_git(&fx2.dir);
     let bash = fx2.tools.iter_mut().find(|t| t.name() == "bash").unwrap();
     *bash = Arc::new(ShellWithConcurrentEdit(Arc::clone(bash)));
-    fx2.turn("work", &CancellationToken::new()).await.unwrap();
+    fx2.finish("work").await;
     let a2 = fx2.dir.join("a.txt");
     let log2 = fx2.log().await;
     let changed: Vec<Vec<&Path>> = log2
@@ -4769,16 +4710,14 @@ async fn file_stamps_survive_reopening_the_database() {
         SessionStore::connect(db).await.unwrap(),
     )
     .await;
-    fx.turn("read before restart", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("read before restart").await;
     let session = fx.session;
     fx.engine = Default::default();
     drop(fx.store);
     fx.store = SessionStore::connect(db).await.unwrap();
     std::fs::remove_file(&a).unwrap();
 
-    fx.turn("resume", &CancellationToken::new()).await.unwrap();
+    fx.finish("resume").await;
     let log = fx.log().await;
     let observed: Vec<_> = log
         .iter()
@@ -4821,11 +4760,7 @@ async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart
     use std::fs::{self, FileTimes};
     use std::os::unix::fs::symlink;
 
-    let mut a = fixture(
-        "notify-readers",
-        FakeProvider::scripted_turns(vec![text("ok"); 7]),
-    )
-    .await;
+    let mut a = scripted("notify-readers", vec![text("ok"); 7]).await;
     let mut b = fixture_with_store(
         a.dir.clone(),
         FakeProvider::scripted_turns(vec![text("ok"); 3]),
@@ -5156,7 +5091,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
             provider_data,
         )
         .await;
-        fx.turn("work", &CancellationToken::new()).await.unwrap();
+        fx.finish("work").await;
         assert_eq!(fx.provider.requests().len(), 3, "{case}");
         assert!(reasoning_notice_requests(&fx).is_empty(), "{case}");
     }
@@ -5190,7 +5125,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         )
         .await;
         write_board(&fx.dir);
-        fx.turn("look", &CancellationToken::new()).await.unwrap();
+        fx.finish("look").await;
         let reqs = fx.provider.requests();
         assert!(
             attaches_board(&reqs[1]) && !attaches_board(&reqs[2]),
@@ -5214,7 +5149,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         ]),
     )
     .await;
-    rw.turn("work", &CancellationToken::new()).await.unwrap();
+    rw.finish("work").await;
     assert!(reasoning_notice_requests(&rw).is_empty());
 
     let cp = replaying_fixture(
@@ -5229,7 +5164,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         .with_max_context(20_000),
     )
     .await;
-    cp.turn("work", &CancellationToken::new()).await.unwrap();
+    cp.finish("work").await;
     assert_eq!(goal_checkpoints(&cp.provider.requests()[1]), 1);
     assert!(reasoning_notice_requests(&cp).is_empty());
 }
@@ -5250,7 +5185,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
         .with_max_context(20_000),
     )
     .await;
-    fx.turn("work", &CancellationToken::new()).await.unwrap();
+    fx.finish("work").await;
     assert_eq!(reasoning_notice_requests(&fx), vec![5]);
     let logged = fx
         .log()
@@ -5274,7 +5209,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
         ]),
     )
     .await;
-    fx2.turn("work", &CancellationToken::new()).await.unwrap();
+    fx2.finish("work").await;
     let reqs = fx2.provider.requests();
     assert!(matches!(
         reqs[3].messages.last(),
@@ -5398,14 +5333,14 @@ async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
         "todo",
         json!({"ops": [{"op": "add", "content": "skipped after submit"}]}),
     ));
-    let mut fx = fixture(
+    let mut fx = scripted(
         "delivery-tool",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("bash", json!({"command": "true"})),
             call("submit", json!({})),
             submitted,
             text("unreached"),
-        ]),
+        ],
     )
     .await;
     fx.tools.push(Arc::new(Submit));
