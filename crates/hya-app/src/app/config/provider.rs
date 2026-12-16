@@ -2544,6 +2544,8 @@ mod tests {
     use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
     use crate::provider::{OAuthHttpClient, OAuthLoginRequest, ReqwestOAuthHttpClient};
 
+    // Start each mock in a private test process. Parallel native-loader
+    // fixtures and provider startup must not depend on one another's lifetime.
     /// Loads two mock process providers: `cli-proc` declares
     /// `endpoint: none`, `http-proc` declares nothing.
     async fn endpoint_kinds() -> Arc<ProviderKinds> {
@@ -2601,7 +2603,13 @@ assets:
     }
 
     #[tokio::test]
-    async fn a_provider_whose_kind_declares_no_endpoint_needs_no_base_url() {
+    async fn a_provider_whose_kind_declares_no_endpoint_needs_no_base_url() -> anyhow::Result<()> {
+        let Some(_home) = crate::app::test_env::isolated_home(
+            a_provider_whose_kind_declares_no_endpoint_needs_no_base_url,
+        )?
+        else {
+            return Ok(());
+        };
         let kinds = endpoint_kinds().await;
         assert!(kinds.endpoint_optional("cli-proc"));
         assert!(!kinds.endpoint_optional("http-proc"));
@@ -2645,10 +2653,18 @@ assets:
         )
         .unwrap();
         assert!(resolve_providers_filtered(&bad, None, None, false).is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn removing_the_endpoint_preserves_models_that_override_the_protocol() {
+    async fn removing_the_endpoint_preserves_models_that_override_the_protocol()
+    -> anyhow::Result<()> {
+        let Some(_home) = crate::app::test_env::isolated_home(
+            removing_the_endpoint_preserves_models_that_override_the_protocol,
+        )?
+        else {
+            return Ok(());
+        };
         use crate::app::provider_control::persist_provider_upsert;
         let kinds = endpoint_kinds().await;
         let dir = tempfile::tempdir().unwrap();
@@ -2672,6 +2688,7 @@ assets:
         assert!(
             matches!(result, Err(ConfigEditError::Invalid(e)) if e.contains("requires base_url"))
         );
+        Ok(())
     }
 
     async fn mock_oauth_kinds(redirect_file: &Path) -> Arc<ProviderKinds> {
