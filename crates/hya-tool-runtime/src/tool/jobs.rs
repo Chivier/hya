@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -179,19 +179,11 @@ struct SessionJobs {
     jobs: BTreeMap<String, Job>,
 }
 
-/// Process-wide registry of background jobs, keyed by session.
+/// One registry per engine, shared with its tool contexts and turn guards.
+/// Only the process supervisor and output watcher retain it after a turn.
 pub struct JobHub {
     sessions: Mutex<HashMap<SessionId, SessionJobs>>,
-    next: AtomicU64,
     changed: watch::Sender<u64>,
-}
-
-static HUB: LazyLock<JobHub> = LazyLock::new(JobHub::new);
-
-/// The process-wide job registry.
-#[must_use]
-pub fn hub() -> &'static JobHub {
-    &HUB
 }
 
 /// How a job ended: the shell's exit code (`128 + signal` for a signal), if
@@ -219,15 +211,16 @@ pub struct NewJob {
     pub notify: Option<regex::Regex>,
 }
 
-impl JobHub {
-    fn new() -> Self {
+impl Default for JobHub {
+    fn default() -> Self {
         Self {
             sessions: Mutex::default(),
-            next: AtomicU64::new(0),
             changed: watch::channel(0).0,
         }
     }
+}
 
+impl JobHub {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionJobs>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -247,11 +240,13 @@ impl JobHub {
                 "this session already has {running} running background jobs (the limit is {MAX_RUNNING_PER_SESSION}); stop one with `job` before starting another"
             ));
         }
+        // Different engines can share an output directory. Allocate file names
+        // from one process sequence, without sharing handles or session state.
+        static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+            AtomicU64::new(now_millis() as u64 ^ (u64::from(std::process::id()) << 7))
+        });
         loop {
-            let n = self.next.fetch_add(1, Ordering::Relaxed);
-            let mix = (now_millis() as u64 ^ (u64::from(std::process::id()) << 7))
-                .wrapping_add(n.wrapping_mul(0x9E37_79B9))
-                & 0xff_ffff;
+            let mix = NEXT.fetch_add(0x9E37_79B9, Ordering::Relaxed) & 0xff_ffff;
             let id = format!("j{mix:06x}");
             if !map.values().any(|s| s.jobs.contains_key(&id)) {
                 return Ok(id);
@@ -260,7 +255,7 @@ impl JobHub {
     }
 
     /// Register a spawned job, record `JobStarted`, and supervise its end.
-    pub async fn register(&'static self, job: NewJob) -> JobInfo {
+    pub async fn register(self: &Arc<Self>, job: NewJob) -> JobInfo {
         let NewJob {
             session,
             root,
@@ -330,17 +325,21 @@ impl JobHub {
             .await;
         }
         if let Some(re) = notify {
-            tokio::spawn(self.watch_output(session, id.clone(), output_path, re));
+            tokio::spawn(
+                self.clone()
+                    .watch_output(session, id.clone(), output_path, re),
+            );
         }
+        let hub = self.clone();
         tokio::spawn(async move {
             let end = done.await.unwrap_or((None, JobEndReason::Lost));
-            self.finish(session, &id, end).await;
+            hub.finish(session, &id, end).await;
         });
         self.changed.send_modify(|g| *g += 1);
         info
     }
 
-    async fn finish(&'static self, session: SessionId, id: &str, (code, reason): JobEnd) {
+    async fn finish(self: Arc<Self>, session: SessionId, id: &str, (code, reason): JobEnd) {
         let (reason, wake) = {
             let mut map = self.lock();
             let Some(s) = map.get_mut(&session) else {
@@ -384,7 +383,7 @@ impl JobHub {
         }
         self.changed.send_modify(|g| *g += 1);
         if wake {
-            tokio::spawn(self.wake_loop(session));
+            tokio::spawn(self.clone().wake_loop(session));
         }
     }
 
@@ -400,7 +399,7 @@ impl JobHub {
 
     /// Scan the output of job `id` for lines matching `re` until it ends.
     async fn watch_output(
-        &'static self,
+        self: Arc<Self>,
         session: SessionId,
         id: String,
         path: PathBuf,
@@ -464,7 +463,7 @@ impl JobHub {
                 };
                 self.changed.send_modify(|g| *g += 1);
                 if wake {
-                    tokio::spawn(self.wake_loop(session));
+                    tokio::spawn(self.clone().wake_loop(session));
                 }
             }
             if ended && !full {
@@ -476,7 +475,7 @@ impl JobHub {
         }
     }
 
-    async fn wake_loop(&'static self, session: SessionId) {
+    async fn wake_loop(self: Arc<Self>, session: SessionId) {
         let Some(sink) = self.sink(session) else {
             self.end_wake(session);
             return;
@@ -767,20 +766,15 @@ impl JobHub {
         }
     }
 
-    /// Stop every running job of the sessions whose events go to `sink`,
-    /// that is, the sessions of one engine.
-    pub async fn stop_for_sink(&self, sink: &Arc<dyn JobSink>, reason: JobEndReason) {
-        let sessions: Vec<SessionId> = self
-            .lock()
-            .iter()
-            .filter(|(_, s)| {
-                s.sink
-                    .as_ref()
-                    .is_some_and(|k| std::ptr::addr_eq(Arc::as_ptr(k), Arc::as_ptr(sink)))
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        futures::future::join_all(sessions.into_iter().map(|s| self.stop(s, None, reason))).await;
+    /// Stop this engine's jobs, including sessions without a notification sink.
+    pub async fn shutdown(&self) {
+        let sessions: Vec<_> = self.lock().keys().copied().collect();
+        futures::future::join_all(
+            sessions
+                .into_iter()
+                .map(|s| self.stop(s, None, JobEndReason::Shutdown)),
+        )
+        .await;
     }
 
     /// Wait for the named jobs of `session` (by default, finite jobs, services
@@ -878,25 +872,27 @@ impl JobHub {
             }
         }
     }
-}
 
-/// A turn of `session` ended. A subagent's finite jobs end with its turn.
-pub fn turn_released(session: SessionId) {
-    let child = hub()
-        .lock()
-        .get(&session)
-        .is_some_and(|s| !s.root && s.jobs.values().any(|j| j.end.is_none()));
-    if child && let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(hub().turn_ended(session));
+    /// A turn of `session` ended. A subagent's finite jobs end with its turn.
+    pub fn turn_released(self: &Arc<Self>, session: SessionId) {
+        let child = self
+            .lock()
+            .get(&session)
+            .is_some_and(|s| !s.root && s.jobs.values().any(|j| j.end.is_none()));
+        if child && let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let hub = self.clone();
+            rt.spawn(async move { hub.turn_ended(session).await });
+        }
     }
-}
 
-/// Stop the jobs of an archived session in the background.
-pub fn stop_archived(session: SessionId) {
-    if hub().running(session) > 0
-        && let Ok(rt) = tokio::runtime::Handle::try_current()
-    {
-        rt.spawn(hub().stop(session, None, JobEndReason::Shutdown));
+    /// Stop the jobs of an archived session in the background.
+    pub fn stop_archived(self: &Arc<Self>, session: SessionId) {
+        if self.running(session) > 0
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let hub = self.clone();
+            rt.spawn(async move { hub.stop(session, None, JobEndReason::Shutdown).await });
+        }
     }
 }
 
@@ -1012,38 +1008,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn independent_hubs_do_not_share_cancellation_notices_or_waiters() {
+        let left = Arc::new(JobHub::default());
+        let right = Arc::new(JobHub::default());
+        let session = SessionId::new();
+        assert_ne!(left.reserve_id(session), right.reserve_id(session));
+        let register = |stop, done| NewJob {
+            session,
+            root: true,
+            service: false,
+            id: "same-id".into(),
+            call: None,
+            command: "test".into(),
+            cwd: String::new(),
+            pgid: 0,
+            output_path: PathBuf::new(),
+            stop,
+            done,
+            sink: None,
+            input: None,
+            notify: None,
+        };
+        let (left_done, a) = oneshot::channel();
+        let (right_done, b) = oneshot::channel();
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        left.register(register(first.clone(), a)).await;
+        right.register(register(second.clone(), b)).await;
+        let mut changed = std::pin::pin!(right.changed(Duration::from_secs(60)));
+        assert!(futures::poll!(&mut changed).is_pending());
+        let stop_left = async {
+            first.cancelled().await;
+            assert!(left_done.send((None, JobEndReason::Stopped)).is_ok());
+        };
+        tokio::join!(left.shutdown(), stop_left);
+        assert!(futures::poll!(&mut changed).is_pending());
+        assert!(!second.is_cancelled());
+        assert_eq!(left.running(session), 0);
+        assert_eq!(right.running(session), 1);
+        assert!(right_done.send((Some(0), JobEndReason::Exited)).is_ok());
+        changed.await;
+        assert!(left.take_notices(session).await.is_none());
+        assert!(right.take_notices(session).await.is_some());
+        assert!(right.take_notices(session).await.is_none());
+    }
+
+    #[tokio::test]
     async fn deletion_waits_for_both_job_writes() {
+        let hub = Arc::new(JobHub::default());
         let session = SessionId::new();
         let sink = Arc::new(GatedSink::default());
         let (finish, done) = oneshot::channel();
-        hub()
-            .register(NewJob {
-                session,
-                root: true,
-                service: false,
-                id: "job".into(),
-                call: None,
-                command: "test".into(),
-                cwd: String::new(),
-                pgid: 0,
-                output_path: PathBuf::new(),
-                stop: CancellationToken::new(),
-                done,
-                sink: Some(sink.clone()),
-                input: None,
-                notify: None,
-            })
-            .await;
+        hub.register(NewJob {
+            session,
+            root: true,
+            service: false,
+            id: "job".into(),
+            call: None,
+            command: "test".into(),
+            cwd: String::new(),
+            pgid: 0,
+            output_path: PathBuf::new(),
+            stop: CancellationToken::new(),
+            done,
+            sink: Some(sink.clone()),
+            input: None,
+            notify: None,
+        })
+        .await;
         assert!(finish.send((Some(0), JobEndReason::Exited)).is_ok());
         sink.finishing.notified().await;
-        assert_eq!(hub().running(session), 0);
-        let mut drain = std::pin::pin!(hub().drain_for_delete(session));
+        assert_eq!(hub.running(session), 0);
+        let mut drain = std::pin::pin!(hub.drain_for_delete(session));
         assert!(futures::poll!(&mut drain).is_pending());
         sink.finish.cancel();
         sink.notifying.notified().await;
         assert!(futures::poll!(&mut drain).is_pending());
         sink.notify.cancel();
         drain.await;
-        assert!(!hub().lock().contains_key(&session));
+        assert!(!hub.lock().contains_key(&session));
     }
 }

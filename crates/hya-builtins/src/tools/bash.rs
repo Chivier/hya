@@ -307,7 +307,7 @@ async fn start_background(
     let session = ctx.session.ok_or_else(|| {
         ToolError::Input("background jobs need a session; run the command in the foreground".into())
     })?;
-    let hub = jobs::hub();
+    let hub = &ctx.job_hub;
     let id = hub.reserve_id(session).map_err(ToolError::Input)?;
     let (log, file) = {
         let (wd, name) = (wd.to_path_buf(), format!("{id}.log"));

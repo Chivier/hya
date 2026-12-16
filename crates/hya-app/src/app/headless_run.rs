@@ -68,11 +68,11 @@ pub async fn run_headless_lead(
 /// Deliver pending notices and wait for the lead's finite jobs until they
 /// finish, the run is cancelled, or the budget's final window begins.
 async fn await_root_jobs(
+    hub: &crate::tool::jobs::JobHub,
     session: SessionId,
     deadline: Option<&RunDeadline>,
     cancel: &CancellationToken,
 ) -> Option<String> {
-    let hub = crate::tool::jobs::hub();
     loop {
         // Check before taking notices so an exit between the two cannot
         // leave a finite job's completion notice behind.
@@ -143,7 +143,7 @@ async fn run_lead(
         });
         if work.is_empty()
             && narr.is_none()
-            && let Some(n) = await_root_jobs(session, deadline, &cancel).await
+            && let Some(n) = await_root_jobs(engine.job_hub(), session, deadline, &cancel).await
         {
             engine.inject_system_message(session, n).await?;
             ignored = 0;
@@ -195,7 +195,8 @@ async fn run_lead(
             notices_exhausted |= ignored >= limit;
         }
         if notices_exhausted {
-            let Some(n) = await_root_jobs(session, deadline, &cancel).await else {
+            let Some(n) = await_root_jobs(engine.job_hub(), session, deadline, &cancel).await
+            else {
                 return Ok(finish);
             };
             engine.inject_system_message(session, n).await?;
@@ -548,11 +549,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
-        use crate::tool::jobs::{NewJob, hub};
+        use crate::tool::jobs::{JobHub, NewJob};
         use hya_native_v3_wire::domain::JobEndReason;
 
         let session = SessionId::new();
-        let hub = hub();
+        let hub = std::sync::Arc::new(JobHub::default());
         let id = hub.reserve_id(session).unwrap();
         let (finish, done) = tokio::sync::oneshot::channel();
         let dir = tempfile::tempdir().unwrap();
@@ -578,11 +579,14 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let budget = RunDeadline::new(tokio::time::Instant::now(), Duration::from_secs(93));
-        assert_eq!(await_root_jobs(session, Some(&budget), &cancel).await, None);
+        assert_eq!(
+            await_root_jobs(&hub, session, Some(&budget), &cancel).await,
+            None
+        );
         assert_eq!(budget.remaining(), budget.final_window());
         assert!(hub.has_running_finite(session));
 
-        let waiting = await_root_jobs(session, None, &cancel);
+        let waiting = await_root_jobs(&hub, session, None, &cancel);
         tokio::pin!(waiting);
         assert!(futures::poll!(&mut waiting).is_pending());
         tokio::time::advance(Duration::from_secs(605)).await;

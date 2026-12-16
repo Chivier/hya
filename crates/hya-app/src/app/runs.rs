@@ -426,7 +426,7 @@ impl SessionRuns<'_> {
             }
             // Idle turns can no longer start jobs. Drain the whole tree under
             // the same deadline before removing any session's event log.
-            let jobs = crate::tool::jobs::hub();
+            let jobs = self.engine.job_hub();
             futures::future::join_all(sessions.iter().map(|&s| jobs.drain_for_delete(s))).await;
             Ok(())
         };

@@ -1626,7 +1626,7 @@ impl SessionEngine {
             .session
             .jobs
             .values()
-            .filter(|j| j.running() && !crate::tool::jobs::hub().owns(session, &j.id))
+            .filter(|j| j.running() && !self.job_hub().owns(session, &j.id))
             .map(|j| Event::JobFinished {
                 session,
                 id: j.id.clone(),

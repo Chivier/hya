@@ -546,7 +546,18 @@ async fn delete_session_stops_background_job() {
     let keep = create_session(&app, &dir).await;
     run_prompt(&app, &id, "start job").await;
     let session = id.parse().unwrap();
-    let hub = hya_backend::tool::jobs::hub();
+    let hub = engine.job_hub();
+    assert_eq!(hub.running(session), 1);
+    // An independently assembled engine in the same process and working
+    // directory cannot see, wait on, or stop the first engine's job.
+    let (_other_state, _, other) = crate::server::harness::state_with_rules(
+        FakeProvider::scripted_turns(vec![]),
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    assert!(other.job_hub().list(session).is_empty());
+    other.job_hub().shutdown().await;
     assert_eq!(hub.running(session), 1);
     public_delete(state, session, false).await.unwrap();
     assert!(hub.list(session).is_empty());

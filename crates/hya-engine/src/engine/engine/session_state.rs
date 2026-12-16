@@ -170,7 +170,7 @@ impl SessionEngine {
         };
         self.emit_interactive(session, ev).await?;
         if archived {
-            crate::tool::jobs::stop_archived(session);
+            self.job_hub().stop_archived(session);
         }
         Ok(true)
     }

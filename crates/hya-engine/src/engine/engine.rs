@@ -473,6 +473,10 @@ impl SessionEngine {
     pub fn attach_job_sink(&self, sink: Arc<dyn crate::tool::jobs::JobSink>) {
         let _ = self.job_sink.set(sink);
     }
+    /// Engine clones, including scoped visitors, share the owner of the turn gate.
+    pub fn job_hub(&self) -> &Arc<crate::tool::jobs::JobHub> {
+        &self.turn_gate.jobs
+    }
     pub fn job_sink(&self) -> Option<Arc<dyn crate::tool::jobs::JobSink>> {
         self.job_sink.get().cloned()
     }

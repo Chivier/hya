@@ -1,7 +1,7 @@
 //! Standard `job` tool: list, wait for, and stop background `bash` jobs.
 
 use super::arguments::{args, cap, check_cancel, ensure};
-use crate::tool::jobs::{self, JobInfo, fmt_elapsed};
+use crate::tool::jobs::{JobInfo, fmt_elapsed};
 use crate::tool::{ToolCtx, ToolError, deadline, path::display_path};
 use hya_domain::domain::JobEndReason;
 use serde::Deserialize;
@@ -83,7 +83,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": "job", "output": "No background jobs: this call has no session.", "metadata": {"jobs": []}}),
         );
     };
-    let hub = jobs::hub();
+    let hub = &ctx.job_hub;
     let ids = ids.filter(|v| !v.is_empty());
     if let Some(ids) = &ids {
         let unknown: Vec<&str> = ids

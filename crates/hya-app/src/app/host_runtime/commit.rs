@@ -38,12 +38,15 @@ impl AppHostRuntime {
     }
 
     async fn publish_and_close_archived(&self, appended: &[Envelope]) {
-        if let Ok(e) = self.engine() {
+        let engine = self.engine().ok();
+        if let Some(e) = &engine {
             e.publish_envelopes(appended.to_vec());
         }
         for env in appended {
             if let Event::SessionArchived { session, .. } = &env.event {
-                crate::tool::jobs::stop_archived(*session);
+                if let Some(e) = &engine {
+                    e.job_hub().stop_archived(*session);
+                }
                 self.fenced_sidecars.close_session(*session).await;
             }
         }

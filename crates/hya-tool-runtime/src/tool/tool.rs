@@ -45,6 +45,8 @@ pub struct ToolCtx {
     pub agents: Option<Arc<[crate::tool::AgentDef]>>,
     pub post_write: Option<crate::tool::PostWritePlane>,
     pub guidance: Option<Arc<str>>,
+    /// Cloned contexts share live jobs. Independent contexts start isolated.
+    pub job_hub: Arc<crate::tool::jobs::JobHub>,
     pub jobs: Option<Arc<dyn crate::tool::jobs::JobSink>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +155,7 @@ impl ToolCtx {
             agents: None,
             post_write: None,
             guidance: None,
+            job_hub: Arc::default(),
             jobs: None,
         }
     }

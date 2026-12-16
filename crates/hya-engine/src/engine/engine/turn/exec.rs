@@ -1525,6 +1525,7 @@ impl TurnToolGate<'_> {
                         post_write: (!ctx.binding.post_write().is_empty())
                             .then(|| ctx.binding.post_write().clone()),
                         guidance: ctx.guidance.clone(),
+                        job_hub: ctx.engine.job_hub().clone(),
                         jobs: ctx.engine.job_sink(),
                     };
                     let vis = if ctx.own_call {
@@ -1964,7 +1965,7 @@ impl TurnToolGate<'_> {
             ),
             (None, Ok(mut o)) => {
                 if !state.done
-                    && let Some(n) = crate::tool::jobs::hub().take_notices(ctx.session).await
+                    && let Some(n) = ctx.engine.job_hub().take_notices(ctx.session).await
                 {
                     append_steer_notice(&mut o, &format!("\n\n{n}"));
                 }

@@ -116,6 +116,7 @@ impl Drop for TurnOutcomeWatch {
 }
 
 pub(crate) struct TurnGate {
+    pub(super) jobs: Arc<crate::tool::jobs::JobHub>,
     pub(super) bundle_sessions: Arc<super::bundle_sessions::BundleSessions>,
     pub(super) state: Mutex<GateState>,
     store: Arc<dyn ProjectionRetention>,
@@ -132,6 +133,7 @@ impl TurnGate {
         bus: EventBus,
     ) -> Self {
         Self {
+            jobs: Arc::default(),
             bundle_sessions: Arc::default(),
             state: Mutex::default(),
             store,
@@ -315,7 +317,7 @@ pub(super) struct TurnHold {
 impl Drop for TurnHold {
     fn drop(&mut self) {
         self.gate.release(self.session, self.id);
-        crate::tool::jobs::turn_released(self.session);
+        self.gate.jobs.turn_released(self.session);
     }
 }
 
