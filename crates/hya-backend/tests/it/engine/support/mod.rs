@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
-};
+use hya_backend::bundle::{AgentRole, Bundle, BundleCatalog, PreparedAgent};
 use hya_backend::engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
 use hya_backend::engine::{
     AgentCatalog, AgentSpec, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
@@ -80,56 +78,20 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
     let mut bundles = agents
         .iter()
         .filter(|(stable_id, _, _)| !is_core_agent(stable_id))
-        .map(|(stable_id, role, can_spawn)| Bundle {
-            profile: None,
-            services: None,
-            check: None,
-            format_version: 5,
-            identity: BundleIdentity {
-                id: format!("hya/test-{stable_id}"),
-                version: "0.0.0".to_string(),
-                publisher: "hya-tests".to_string(),
-            },
-            namespace: None,
-            digest: format!("test-only-{stable_id}"),
-            agents: vec![PreparedAgent {
-                private: false,
-                id: AgentName::new(*stable_id),
-                description: None,
-                role: *role,
-                color: None,
-                prompt: Some(format!("{stable_id} prompt")),
-                prompt_source: None,
-                prompt_digest: None,
-                model_policy: ModelPolicy::default(),
-                workdir: None,
-                resource_view: ResourceView::default(),
-                can_spawn: can_spawn
-                    .iter()
-                    .map(|agent| AgentName::new(*agent))
-                    .collect(),
-                hook_refs: Vec::new(),
-                advertise: Vec::new(),
-                handoff: hya_backend::bundle::HandoffPolicy::Model,
-            }],
-            tools: Vec::new(),
-            skills: Vec::new(),
-            mcp: Vec::new(),
-            hooks: Vec::new(),
-            extensions: Vec::new(),
-            tui: None,
-
-            schemas: vec![],
-            process: None,
-            apis: vec![],
-            commands: Vec::new(),
-            runtime: None,
-            permission_modes: vec![],
-            cli: Vec::new(),
-            requires: Vec::new(),
-            default_agent: None,
-            overrides: None,
-            tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
+        .map(|(stable_id, role, can_spawn)| {
+            crate::fixtures::agent_bundle(
+                format!("hya/test-{stable_id}"),
+                "0.0.0",
+                format!("test-only-{stable_id}"),
+                PreparedAgent {
+                    prompt: Some(format!("{stable_id} prompt")),
+                    can_spawn: can_spawn
+                        .iter()
+                        .map(|agent| AgentName::new(*agent))
+                        .collect(),
+                    ..crate::fixtures::prepared_agent(stable_id, *role)
+                },
+            )
         })
         .collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =

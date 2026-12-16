@@ -30,9 +30,8 @@ use futures::future::BoxFuture;
 use futures::stream;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
-    HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
-    SourceFile,
+    AgentRole, Bundle, BundleCatalog, BundleError, BundleSource, ExportKind, ModelPolicy,
+    PreparedAgent, PreparedCatalog, PreparedResource, ResourceView, SourceFile,
 };
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::hooks::{
@@ -77,55 +76,20 @@ use tokio_util::sync::CancellationToken;
 
 fn prep_agent(id: &str) -> PreparedAgent {
     PreparedAgent {
-        private: false,
-        id: AgentName::new(id),
         description: Some(format!("{id} description")),
-        role: AgentRole::Main,
-        color: None,
-        prompt: None,
-        prompt_source: None,
-        prompt_digest: None,
-        model_policy: ModelPolicy::default(),
-        workdir: None,
-        resource_view: ResourceView::default(),
-        can_spawn: Vec::new(),
-        hook_refs: Vec::new(),
-        advertise: Vec::new(),
-        handoff: HandoffPolicy::Model,
+        ..crate::fixtures::prepared_agent(id, AgentRole::Main)
     }
 }
 
 fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResource>) -> Bundle {
     Bundle {
-        profile: None,
-        services: None,
-        check: None,
-        format_version: 5,
-        identity: BundleIdentity {
-            id: bundle_id.to_string(),
-            version: "1.0.0".to_string(),
-            publisher: "hya-tests".to_string(),
-        },
-        namespace: None,
-        digest: format!("digest-{bundle_id}"),
-        agents: vec![agent],
-        tools: Vec::new(),
         skills,
-        mcp: Vec::new(),
-        hooks: Vec::new(),
-        extensions: Vec::new(),
-        tui: None,
-        schemas: vec![],
-        process: None,
-        apis: vec![],
-        commands: Vec::new(),
-        runtime: None,
-        permission_modes: vec![],
-        cli: Vec::new(),
-        requires: Vec::new(),
-        default_agent: None,
-        overrides: None,
-        tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
+        ..crate::fixtures::agent_bundle(
+            bundle_id.to_string(),
+            "1.0.0",
+            format!("digest-{bundle_id}"),
+            agent,
+        )
     }
 }
 

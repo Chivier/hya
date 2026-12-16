@@ -18,8 +18,7 @@ use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
-    ResourceView, SourceFile,
+    AgentRole, BundleCatalog, BundleSource, PreparedAgent, ResourceView, SourceFile,
 };
 use hya_backend::code_mode::{self, CodeModeConfig, CodeModeTool};
 use hya_backend::engine::hooks::NativePermissionApproveInput;
@@ -42,8 +41,8 @@ use hya_backend::tool::{
     PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId,
-    ToolPartState, ToolSchema,
+    Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolPartState,
+    ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -851,29 +850,12 @@ impl Tool for Stater {
 }
 
 fn nested_catalog() -> Arc<AgentCatalog> {
-    let bundle = Bundle {
-        profile: None,
-        services: None,
-        check: None,
-        format_version: 5,
-        identity: BundleIdentity {
-            id: "hya/nested-test".into(),
-            version: "0.0.0".into(),
-            publisher: "hya-tests".into(),
-        },
-        namespace: None,
-        digest: "test-only".into(),
-        agents: vec![PreparedAgent {
-            private: false,
-            id: AgentName::new("nesting-agent"),
-            description: None,
-            role: AgentRole::Main,
-            color: None,
+    let bundle = crate::fixtures::agent_bundle(
+        "hya/nested-test".into(),
+        "0.0.0",
+        "test-only".into(),
+        PreparedAgent {
             prompt: Some("nesting prompt".into()),
-            prompt_source: None,
-            prompt_digest: None,
-            model_policy: ModelPolicy::default(),
-            workdir: None,
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
@@ -890,29 +872,9 @@ fn nested_catalog() -> Arc<AgentCatalog> {
                 aliases: BTreeMap::new(),
                 namespace: None,
             },
-            can_spawn: Vec::new(),
-            hook_refs: Vec::new(),
-            advertise: Vec::new(),
-            handoff: hya_backend::bundle::HandoffPolicy::Model,
-        }],
-        tools: Vec::new(),
-        skills: Vec::new(),
-        mcp: Vec::new(),
-        hooks: Vec::new(),
-        extensions: Vec::new(),
-        tui: None,
-        schemas: vec![],
-        process: None,
-        apis: vec![],
-        commands: Vec::new(),
-        runtime: None,
-        permission_modes: vec![],
-        cli: Vec::new(),
-        requires: Vec::new(),
-        default_agent: None,
-        overrides: None,
-        tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
-    };
+            ..crate::fixtures::prepared_agent("nesting-agent", AgentRole::Main)
+        },
+    );
     let bundles = BundleCatalog::from_prepared(&[bundle]).unwrap();
     Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap())
 }
