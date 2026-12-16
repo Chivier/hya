@@ -1,3 +1,5 @@
+pub(super) mod driver_wait;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
@@ -722,7 +724,7 @@ impl Inbound {
             unsafe { out_cancel.write(id) };
         }
         let ep = Arc::clone(self);
-        self.runtime.spawn(async move {
+        let work = async move {
             let call = Incoming {
                 options: opts,
                 grant_revision,
@@ -751,7 +753,14 @@ impl Inbound {
             call.complete(reply, &ep).await;
             lock(&ep.state).active.remove(&id);
             ep.changed.notify_waiters();
-        });
+        };
+        if opts.interface_id == super::BUS_INTERFACE.1 && opts.context_token != 0 {
+            self.controls
+                .drivers
+                .schedule(opts.context_token, Box::pin(work), &self.runtime);
+        } else {
+            self.runtime.spawn(work);
+        }
     }
 }
 
@@ -813,6 +822,7 @@ unsafe impl Sync for Outbound {}
 
 /// A started invocation. Dropping the waiter leaves request storage with the terminal callback.
 pub struct Call {
+    driver: bool,
     id: u64,
     result: oneshot::Receiver<Reply>,
     owner: Arc<Outbound>,
@@ -836,7 +846,26 @@ impl Call {
     /// Signal cancellation and wait for the peer to release call-local work.
     pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
         let (owner, id) = (self.owner.clone(), self.id);
-        let wait = self.wait();
+        let mut assist = (self.driver
+            && tokio::runtime::Handle::try_current()
+                .is_ok_and(|current| current.id() == owner.runtime.id()))
+        .then(|| driver_wait::DriverWait {
+            parent: id,
+            waiters: Arc::clone(&owner.controls.drivers),
+            runtime: owner.runtime.clone(),
+            running: None,
+        });
+        let terminal = self.wait();
+        tokio::pin!(terminal);
+        let wait = std::future::poll_fn(|cx| {
+            let reply = terminal.as_mut().poll(cx);
+            if reply.is_pending()
+                && let Some(waiting) = &mut assist
+            {
+                waiting.poll(cx);
+            }
+            reply
+        });
         tokio::pin!(wait);
         tokio::select! {
             biased;
@@ -1067,6 +1096,8 @@ impl Outbound {
         }
         self.cancel_calls(st, deferred.into_iter().collect());
         Ok(Call {
+            driver: scope.is_some()
+                && opts.interface_id == hya_native_v3_wire::dispatch::bundle::driver::ID,
             id,
             result,
             owner: self.clone(),

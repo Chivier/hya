@@ -308,3 +308,85 @@ async fn close_before_dispatch_and_rejection_reclaim_borrowed_slabs() {
         }
     }
 }
+
+#[tokio::test]
+async fn driver_wait_hands_off_queued_and_running_calls_even_on_early_terminal() {
+    for enc in [ffi::ENCODING_PROTOBUF, ffi::ENCODING_PROTOJSON] {
+        for poll_first in [false, true] {
+            for terminal_first in [false, true] {
+                let held = Arc::new(Held {
+                    entered: Semaphore::new(0),
+                    cancelled: Semaphore::new(0),
+                    release: Semaphore::new(0),
+                });
+                let ep = Incoming::for_test(CallOptions::default()).endpoint;
+                ep.activate(
+                    with_bus(HostRpc::default(), held.clone()).dispatch,
+                    [(bus::ID, 1)].into_iter().collect(),
+                    vec![enc as i32],
+                );
+                let driver = Driver::default();
+                let (out, parent) = driver.start(&ep, enc);
+                let token = parent.id();
+                let cancel = CancellationToken::new();
+                let mut wait = Box::pin(parent.wait_cancellable(&cancel));
+                assert!(futures::poll!(&mut wait).is_pending());
+                // A cancelled child must release the slot for the next
+                // request without terminating its live driver.
+                for id in [3, 4] {
+                    let mut child = reverse(&ep, token, id, enc, None);
+                    assert!(futures::poll!(&mut wait).is_pending());
+                    held.entered.try_acquire().unwrap().forget();
+                    ep.cancel(id);
+                    held.release.add_permits(1);
+                    assert!(futures::poll!(&mut wait).is_pending());
+                    held.cancelled.try_acquire().unwrap().forget();
+                    assert_eq!(child.try_recv().unwrap(), (id, ffi::STATUS_CANCELLED));
+                }
+                let first = reverse(&ep, token, 1, enc, None);
+                assert_eq!(held.entered.available_permits(), 0);
+                if poll_first {
+                    assert!(futures::poll!(&mut wait).is_pending());
+                    assert_eq!(held.entered.available_permits(), 1);
+                    held.entered.acquire().await.unwrap().forget();
+                }
+                // The second request must make independent progress even
+                // though the first is queued or holding the driver's slot.
+                let sibling = reverse(&ep, token, 2, enc, None);
+                held.entered.acquire().await.unwrap().forget();
+                assert_eq!(held.entered.available_permits(), 0);
+                if terminal_first {
+                    driver.finish(&ep);
+                    assert_eq!(wait.await.code, ffi::STATUS_UNAVAILABLE);
+                } else {
+                    drop(wait);
+                    if !poll_first {
+                        held.entered.acquire().await.unwrap().forget();
+                    }
+                    driver.finish(&ep);
+                }
+                // Work whose parent expired before dispatch is denied;
+                // the already running sibling still needs to drain.
+                let count = if !poll_first && terminal_first { 1 } else { 2 };
+                held.cancelled.acquire_many(count).await.unwrap().forget();
+                held.release.add_permits(count as usize);
+                assert_eq!(
+                    first.await.unwrap(),
+                    (
+                        1,
+                        if count == 1 {
+                            ffi::STATUS_PERMISSION_DENIED
+                        } else {
+                            ffi::STATUS_CANCELLED
+                        }
+                    )
+                );
+                assert_eq!(sibling.await.unwrap(), (2, ffi::STATUS_CANCELLED));
+                ep.drained().await;
+                out.drained().await;
+                assert!(lock(&ep.controls.scopes).is_empty());
+                assert!(lock(&ep.state).active.is_empty());
+            }
+        }
+    }
+}

@@ -83,6 +83,7 @@ pub(super) struct Scope {
 
 #[derive(Default)]
 pub(super) struct Controls {
+    pub(super) drivers: Arc<super::rpc::driver_wait::Waiters>,
     pub scopes: Mutex<HashMap<u64, Scope>>,
     jobs: Mutex<Jobs>,
     shutdown: CancellationToken,
