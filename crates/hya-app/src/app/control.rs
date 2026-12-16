@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, RulePermission};
-use hya_native_v3_wire::domain::ProjectId;
+use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -41,6 +41,12 @@ impl ApiError {
     pub fn into_parts(self) -> (Code, String) {
         (self.code, self.message)
     }
+    pub fn session_not_found(s: &str) -> Self {
+        Self::new(Code::SessionNotFound, format!("session not found: {s}"))
+    }
+    pub fn session_busy() -> Self {
+        Self::new(Code::SessionBusy, "session busy")
+    }
     pub fn unavailable(m: impl Into<String>) -> Self {
         Self::new(Code::Unavailable, m)
     }
@@ -50,6 +56,19 @@ impl ApiError {
     pub fn internal(m: impl Into<String>) -> Self {
         Self::new(Code::Internal, m)
     }
+}
+
+pub fn parse_session(id: &str) -> Result<SessionId, ApiError> {
+    id.parse()
+        .map_err(|_| ApiError::invalid_argument(format!("invalid session id: {id}")))
+}
+pub fn parse_project(id: &str) -> Result<ProjectId, ApiError> {
+    id.parse()
+        .map_err(|_| ApiError::invalid_argument(format!("invalid project id: {id}")))
+}
+pub fn parse_msg(id: &str) -> Result<MessageId, ApiError> {
+    id.parse()
+        .map_err(|_| ApiError::invalid_argument(format!("invalid message id: {id}")))
 }
 
 /// Optional host updater. A running operation owns only its progress sender.

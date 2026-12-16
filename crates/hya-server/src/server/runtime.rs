@@ -543,11 +543,7 @@ where
 
 // --- Ephemeral Reaper ---
 
-pub(crate) const TEMP_CHAT: &str = "tempChat";
-pub(crate) fn is_temp_chat(meta: Option<&Value>) -> bool {
-    meta.and_then(|m| m.get(TEMP_CHAT)) == Some(&Value::Bool(true))
-}
-
+pub(crate) use crate::app::sessions::is_temp_chat;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EphemeralGrace {
     pub unwatched: Duration,
@@ -995,7 +991,7 @@ pub struct ServerState {
     pub(crate) bundle_control: Option<Arc<dyn BundleControl>>,
     pub(crate) registry_control: Option<Arc<dyn RegistryControl>>,
     pub(crate) pty: super::pty::PtyState,
-    default_agent: Arc<Mutex<Option<String>>>,
+    default_agent: crate::app::sessions::DefaultAgent,
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
@@ -1097,7 +1093,7 @@ impl AppState {
                 bundle_control: None,
                 registry_control: None,
                 pty: super::pty::PtyState::default(),
-                default_agent: Arc::new(Mutex::new(None)),
+                default_agent: Default::default(),
                 scratch_root: crate::version::paths::cache_dir().map(|d| d.join("scratch")),
                 streams: StreamShutdown::default(),
                 pure_guidance: false,
@@ -1173,7 +1169,7 @@ impl AppStateBuilder {
         pub fn with_ephemeral_grace(g: EphemeralGrace) => ephemeral_grace = g;
         pub fn with_user_settings(ctx: SettingsContext) => user_settings = Arc::new(OnceLock::from(ctx));
         pub(crate) fn with_pure_guidance(p: bool) => pure_guidance = p;
-        pub(crate) fn with_default_agent(a: Option<String>) => default_agent = Arc::new(Mutex::new(a));
+        pub(crate) fn with_default_agent(a: Option<String>) => default_agent = crate::app::sessions::DefaultAgent::new(a);
         pub fn with_mcp_control(c: Arc<dyn McpControl>) => mcp_control = c;
         pub fn with_agent_model_control(c: PersistentAgentModelControl) => agent_model_control = Some(Arc::new(c));
         pub fn with_provider_control(c: Arc<ProviderManager>) => provider_control = Some(c);
@@ -1200,12 +1196,12 @@ impl AppStateBuilder {
 
 impl ServerState {
     pub(crate) fn default_agent(&self) -> Option<String> {
-        lock(&self.default_agent).clone()
+        self.default_agent.current()
     }
 
     /// Set the default for future sessions; existing sessions retain their stored agent.
     pub fn set_default_agent(&self, agent: Option<String>) {
-        *lock(&self.default_agent) = agent;
+        self.default_agent.set(agent);
     }
 
     fn forget_sessions(&self, sessions: &[SessionId]) {
@@ -1215,6 +1211,22 @@ impl ServerState {
 
     pub(super) fn store(&self) -> &dyn SessionQueries {
         self.storage.sessions()
+    }
+    pub(super) fn sessions(&self) -> crate::app::sessions::Sessions<'_> {
+        crate::app::sessions::Sessions {
+            engine: &self.engine,
+            storage: &self.storage,
+            controls: &self.controls,
+            runs: &self.runs,
+        }
+    }
+    pub(super) fn session_defaults(&self) -> crate::app::sessions::SessionDefaults<'_> {
+        crate::app::sessions::SessionDefaults {
+            fallback: &self.agent,
+            preferred: &self.default_agent,
+            models: self.agent_model_control.as_deref(),
+            scratch_root: self.scratch_root.as_deref(),
+        }
     }
     pub(super) fn projects(&self) -> Projects<'_> {
         Projects::new(&self.storage, &self.controls, &self.engine)
@@ -1226,11 +1238,7 @@ impl ServerState {
         Ok(self.store().read_projection_core(s).await?)
     }
     pub(crate) async fn require_session(&self, s: SessionId) -> Result<(), ApiError> {
-        if self.engine.session_exists(s).await? {
-            Ok(())
-        } else {
-            Err(ApiError::session_not_found(&s.to_string()))
-        }
+        Ok(self.sessions().require(s).await?)
     }
     pub(crate) async fn require_proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
         let p = self.proj(s).await?;

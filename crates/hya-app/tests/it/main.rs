@@ -260,3 +260,92 @@ async fn two_applications_keep_profiles_providers_and_permissions_separate() -> 
     tokio::try_join!(a.built.shutdown(), b.built.shutdown())?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_commands_work_without_a_transport_or_database() -> anyhow::Result<()> {
+    use hya_api::{error::Code, v2 as pb};
+    use hya_app::app::{
+        HostControls,
+        runs::RunRegistry,
+        service_storage::ServiceStorage,
+        sessions::{DefaultAgent, SessionDefaults, Sessions, is_temp_chat},
+    };
+
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let services = ServiceStorage::from(journal.clone());
+    let runs = RunRegistry::default();
+    let scratch = tempfile::tempdir()?;
+    let defaults = SessionDefaults {
+        fallback: &app.agent,
+        preferred: &DefaultAgent::default(),
+        models: None,
+        scratch_root: Some(scratch.path()),
+    };
+    let commands = Sessions {
+        engine: &engine,
+        controls: &HostControls::new(services.clone()),
+        runs: &runs,
+        storage: &services,
+    };
+    let mut scheduled = vec![];
+    let s = commands
+        .create(
+            pb::CreateSessionRequest {
+                kind: pb::SessionKind::Temporary as i32,
+                temp_chat: true,
+                ..Default::default()
+            },
+            &defaults,
+            |id| scheduled.push(id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scheduled, [s]);
+    let before = journal.replay(s).await?;
+    let err = commands
+        .update(
+            s,
+            pb::UpdateSessionRequest {
+                title: Some("rejected".into()),
+                permission_mode: Some("invalid-mode".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(before.len(), journal.replay(s).await?.len());
+
+    commands
+        .update(
+            s,
+            pb::UpdateSessionRequest {
+                title: Some("First".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let held = runs.for_engine(&engine).start_run(s).unwrap();
+    let err = commands.refresh_context(s).await.unwrap_err();
+    assert_eq!(err.code(), Code::SessionBusy);
+    drop(held);
+    let (target, prompt) = commands
+        .fork(s, pb::ForkSessionRequest::default(), &app.agent)
+        .await
+        .unwrap();
+    assert_ne!(s, target);
+    assert!(prompt.is_empty());
+    let replay = |rows: &[_]| hya_domain::domain::Projection::from_events(rows);
+    let first = replay(&journal.replay(s).await?);
+    let second = replay(&journal.replay(target).await?);
+    assert_eq!(first.session.title.as_deref(), Some("First"));
+    assert_eq!(second.session.title.as_deref(), Some("First (fork)"));
+    assert!(is_temp_chat(first.session.metadata.as_ref()));
+    assert!(!is_temp_chat(second.session.metadata.as_ref()));
+    assert_eq!(engine.store().read_projection(target).await?, second);
+    app.built.shutdown().await?;
+    Ok(())
+}

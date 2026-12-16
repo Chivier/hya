@@ -534,7 +534,7 @@ pub(super) async fn invoke_session_bundle(
 ) -> Response {
     match parse_session(&id) {
         Ok(s) => serve_bundle_http(&st, b, Some(s), m, &u, 6, body).await,
-        Err(e) => e.into_response(),
+        Err(e) => V2Error::from(e).into_response(),
     }
 }
 pub(super) async fn invoke_global_bundle(

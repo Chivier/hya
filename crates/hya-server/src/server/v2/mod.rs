@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 pub(crate) use hya_api::cursor::paginate;
 #[cfg(test)]
 use hya_api::error::Code;
-use hya_domain::domain::{MessageId, ProjectId, SessionId};
+use hya_domain::domain::SessionId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -194,18 +194,7 @@ impl IntoResponse for V2Error {
     }
 }
 
-pub(crate) fn parse_session(id: &str) -> Result<SessionId, V2Error> {
-    id.parse()
-        .map_err(|_| V2Error::invalid_argument(format!("invalid session id: {id}")))
-}
-pub(crate) fn parse_project(id: &str) -> Result<ProjectId, V2Error> {
-    id.parse()
-        .map_err(|_| V2Error::invalid_argument(format!("invalid project id: {id}")))
-}
-pub(crate) fn parse_msg(id: &str) -> Result<MessageId, V2Error> {
-    id.parse()
-        .map_err(|_| V2Error::invalid_argument(format!("invalid message id: {id}")))
-}
+pub(crate) use crate::app::control::{parse_project, parse_session};
 
 pub(crate) fn request_scope(requested: &str) -> Result<Option<PathBuf>, V2Error> {
     let named = requested.trim();

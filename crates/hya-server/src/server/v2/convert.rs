@@ -241,15 +241,7 @@ pub(crate) fn background_jobs(s: &hya_domain::domain::SessionProjection) -> Vec<
     jobs
 }
 
-pub(crate) fn message_text(parts: &[PartProjection]) -> String {
-    parts
-        .iter()
-        .filter_map(|p| match p {
-            PartProjection::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
+use crate::app::sessions::message_text;
 pub(crate) fn reverted_file(f: &FileRestore, redo: bool) -> pb::RevertedFile {
     let (action, reason) = match (&f.error, &f.restored) {
         (Some(e), _) => ("failed", e.clone()),

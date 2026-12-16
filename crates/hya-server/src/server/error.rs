@@ -25,10 +25,10 @@ impl ApiError {
         &self.message
     }
     pub(crate) fn session_not_found(s: &str) -> Self {
-        Self::new(Code::SessionNotFound, format!("session not found: {s}"))
+        crate::app::control::ApiError::session_not_found(s).into()
     }
     pub(crate) fn session_busy() -> Self {
-        Self::new(Code::SessionBusy, "session busy")
+        crate::app::control::ApiError::session_busy().into()
     }
     pub(crate) fn unavailable(m: impl Into<String>) -> Self {
         Self::new(Code::Unavailable, m)

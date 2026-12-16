@@ -68,6 +68,7 @@ pub mod runs;
 /// Runtime assembly for storage, the engine and native bundles.
 pub mod runtime;
 pub mod service_storage;
+pub mod sessions;
 pub use options::RunFlags;
 mod runtime_reconcile;
 mod runtime_source;

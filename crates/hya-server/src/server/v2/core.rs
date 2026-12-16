@@ -15,21 +15,17 @@ use futures::stream::StreamExt as _;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, create_turn_request::Kind};
 use hya_domain::domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, ProjectId, Projection, Role,
-    SessionArchiveError, SessionId, SessionKind, title::is_default_or_fallback_title,
+    AgentName, FinishReason, MessageId, ModelRef, ProjectId, Projection, Role, SessionId,
 };
 use serde_json::Value;
 
 use crate::core_kernel::CoreError;
 use crate::engine::attachments::{PromptAttachment, validate_prompt_attachments};
-use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::{
-    AgentSpec, CatalogScope, CreateSession, EffortSource, ForkAt, ForkError, RevertError,
-    RevertTarget, SessionEngine, SessionPermissionMode, TurnBinding, TurnOutcomeWatch,
-    context_file_entries, fork_cut,
+    AgentSpec, CatalogScope, EffortSource, TurnBinding, TurnOutcomeWatch, context_file_entries,
 };
 use crate::provider::ReasoningEffort;
-use crate::server::runtime::{TEMP_CHAT, Wait};
+use crate::server::runtime::Wait;
 use crate::server::session_cache::{
     CachedRootMeta, EffortPrefs, MetadataEpoch, ScannedRow, SessionEntry,
 };
@@ -43,8 +39,8 @@ use hya_session::store::{Project, normalize_project_path};
 
 use super::{
     Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, enum_i32,
-    ep, extra, paginate, parse_msg, parse_project, parse_session, query_request,
-    query_request_pairs, request_scope, scope_directory,
+    ep, extra, paginate, parse_project, parse_session, query_request, query_request_pairs,
+    request_scope, scope_directory,
 };
 
 // --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
@@ -1142,12 +1138,14 @@ pub(super) async fn acp_session_defaults(
             roots: vec![workdir.clone().into()],
         }
     } else {
-        checked_scope(&st, &workdir, project)?
+        st.sessions().checked_scope(&workdir, project)?
     };
     let workdir = Path::new(&workdir);
     let binding = st.engine.bind_scope_runtime(&scope, workdir).await?;
     let model = (!req.model.trim().is_empty()).then(|| ModelRef::new(req.model.trim()));
-    let (_, model) = catalog::resolve_agent_model(&st, &binding, None, model)?;
+    let (_, model) = st
+        .session_defaults()
+        .resolve_agent_model(&binding, None, model)?;
     let permission_mode = binding
         .scoped_permission()
         .unwrap_or_else(|| st.engine.permission_plane())
@@ -1170,208 +1168,15 @@ pub(super) async fn create_session(
     State(st): State<SharedState>,
     Json(req): Json<pb::CreateSessionRequest>,
 ) -> V2Res<pb::CreateSessionResponse> {
-    SessionEngine::validate_session_instructions(req.instructions.as_deref())?;
-    let (session_id, parent, workdir, scope, kind) = placement(&st, &req).await?;
-    let requested = Some(req.agent.trim()).filter(|a| !a.is_empty());
-    let explicit = Some(req.model.trim())
-        .filter(|m| !m.is_empty())
-        .map(ModelRef::new);
-    let (agent, model) = catalog::resolve_new_session_agent_model(
-        &st,
-        &scope,
-        Path::new(&workdir),
-        requested,
-        explicit,
-    )
-    .await?;
-    let (temp_chat, ephemeral) = (
-        req.temp_chat && parent.is_none(),
-        req.title.is_empty() && req.ephemeral && parent.is_none(),
-    );
     let session = st
-        .engine
-        .create_with_instructions(
-            Some(session_id),
-            CreateSession {
-                parent,
-                agent,
-                model,
-                workdir,
-                project: scope.project_id(),
-                kind,
-                additional_roots: req.additional_roots,
-            },
-            temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
-            ephemeral,
-            None,
-            req.instructions,
-        )
+        .sessions()
+        .create(req, &st.session_defaults(), |id| {
+            st.watchers.schedule(id, Wait::Unclaimed)
+        })
         .await?;
-    if temp_chat || ephemeral {
-        st.watchers.schedule(session, Wait::Unclaimed);
-    }
-    if !req.title.is_empty() {
-        st.engine.set_title(session, req.title).await?;
-    }
-    if parent.is_none() && scope.project_id().is_some() {
-        st.notify_projects_updated();
-    }
     Ok(Json(pb::CreateSessionResponse {
         session: Some(projection_info(&st, session).await?),
     }))
-}
-
-async fn placement(
-    st: &ServerState,
-    req: &pb::CreateSessionRequest,
-) -> Result<
-    (
-        SessionId,
-        Option<SessionId>,
-        String,
-        CatalogScope,
-        SessionKind,
-    ),
-    V2Error,
-> {
-    let session = SessionId::new();
-    let kind = pb::SessionKind::try_from(req.kind)
-        .map_err(|_| V2Error::invalid_argument(format!("unknown session kind: {}", req.kind)))?;
-    let workdir = req
-        .workdir
-        .as_deref()
-        .map(str::trim)
-        .filter(|w| !w.is_empty());
-    let project_id = req.project_id.trim();
-    if !req.parent.trim().is_empty() {
-        let parent = parse_session(req.parent.trim())?;
-        if !project_id.is_empty() || kind != pb::SessionKind::Unspecified {
-            return Err(V2Error::invalid_argument(
-                "a child session joins its parent's project: leave projectId and kind unset",
-            ));
-        }
-        let p = st.proj_core(parent).await?;
-        let raw = workdir
-            .or(p.session.workdir.as_deref())
-            .ok_or_else(|| V2Error::session_not_found(&parent.to_string()))?;
-        let w = canonical_workdir(raw)?;
-        let proj = match p.session.project {
-            Some(id) => st.projects().get(id).await?,
-            None => None,
-        };
-        return Ok((
-            session,
-            Some(parent),
-            w.clone(),
-            checked_scope(st, &w, proj)?,
-            p.session.kind,
-        ));
-    }
-    if kind == pb::SessionKind::Temporary {
-        if !project_id.is_empty() || workdir.is_some() {
-            return Err(V2Error::invalid_argument(
-                "a temporary session has no project and no workdir: the server creates its scratch directory",
-            ));
-        }
-        st.engine.validate_additional_roots(&req.additional_roots)?;
-        let w = create_scratch_dir(st, session)?;
-        return Ok((
-            session,
-            None,
-            w.clone(),
-            CatalogScope::Directory(w.into()),
-            SessionKind::Temporary,
-        ));
-    }
-    if !project_id.is_empty() {
-        let proj = st.projects().require(parse_project(project_id)?).await?;
-        let raw = workdir
-            .or_else(|| proj.roots.first().map(String::as_str))
-            .ok_or_else(|| V2Error::internal("project has no roots"))?;
-        let w = canonical_workdir(raw)?;
-        if !proj.roots.iter().any(|r| {
-            canonical_project_path(Path::new(r)).is_ok_and(|c| Path::new(&w).starts_with(c))
-        }) {
-            return Err(V2Error::invalid_argument(format!(
-                "workdir {w} is outside the roots of project {}",
-                proj.id
-            )));
-        }
-        return Ok((
-            session,
-            None,
-            w.clone(),
-            checked_scope(st, &w, Some(proj))?,
-            SessionKind::Project,
-        ));
-    }
-    let Some(workdir) = workdir else {
-        return Err(V2Error::invalid_argument(
-            "a session needs a projectId, a workdir, or kind SESSION_KIND_TEMPORARY",
-        ));
-    };
-    let w = canonical_workdir(workdir)?;
-    if req.temp_chat {
-        st.projects().check_trust(&w)?;
-        let proj = st.projects().resolve(Path::new(&w)).await?;
-        let kind = if proj.is_some() {
-            SessionKind::Project
-        } else {
-            SessionKind::Temporary
-        };
-        return Ok((session, None, w.clone(), checked_scope(st, &w, proj)?, kind));
-    }
-    // Reject bad roots before implicit Project registration writes durable state.
-    st.engine.validate_additional_roots(&req.additional_roots)?;
-    let (proj, _) = st.projects().ensure_for_path(&w).await?;
-    let scope = CatalogScope::Project {
-        id: proj.id,
-        roots: proj.roots.into_iter().map(Into::into).collect(),
-    };
-    Ok((session, None, w, scope, SessionKind::Project))
-}
-
-fn checked_scope(
-    st: &ServerState,
-    workdir: &str,
-    project: Option<Project>,
-) -> Result<CatalogScope, V2Error> {
-    st.projects()
-        .check_placement(workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
-    Ok(match project {
-        Some(p) => CatalogScope::Project {
-            id: p.id,
-            roots: p.roots.into_iter().map(Into::into).collect(),
-        },
-        None => CatalogScope::Directory(workdir.into()),
-    })
-}
-fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2Error> {
-    let root = st.scratch_root.as_ref().ok_or_else(|| {
-        V2Error::unavailable(
-            "temporary sessions need XDG_CACHE_HOME or HOME for their scratch directory",
-        )
-    })?;
-    let dir = root.join(session.to_string());
-    let s = dir.to_str().ok_or_else(|| {
-        V2Error::internal(format!(
-            "scratch directory {} is not valid UTF-8",
-            dir.display()
-        ))
-    })?;
-    let workdir = canonical_workdir(s)?;
-    st.projects().check_trust(&workdir)?;
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        b.mode(0o700);
-    }
-    b.create(&dir).map_err(|e| {
-        V2Error::internal(format!("create scratch directory {}: {e}", dir.display()))
-    })?;
-    Ok(workdir)
 }
 
 async fn load_effort_prefs(
@@ -1855,73 +1660,7 @@ pub(super) async fn update_session(
         && req.instructions.is_none();
     let op = async {
         let s = parse_session(&id)?;
-        st.require_session(s).await?;
-        let instructions = req
-            .instructions
-            .map(|patch| (!patch.text.is_empty()).then_some(patch.text));
-        if let Some(text) = &instructions {
-            SessionEngine::validate_session_instructions(text.as_deref())?;
-        }
-        let touches_meta = req.model.as_deref().is_some_and(|m| !m.is_empty())
-            || req.agent.as_deref().is_some_and(|a| !a.is_empty())
-            || req.permission_mode.is_some();
-        if req.model.as_deref().is_some_and(|m| !m.is_empty())
-            || req.agent.as_deref().is_some_and(|a| !a.is_empty())
-        {
-            st.engine.ensure_external_turn_allowed(s).await?;
-        }
-        if let Some(m) = req.permission_mode.as_deref()
-            && SessionPermissionMode::parse(m).is_none()
-        {
-            return Err(V2Error::invalid_argument(format!(
-                "unknown permission mode: {m:?}"
-            )));
-        }
-        if req.archived == Some(true) && st.proj_core(s).await?.session.parent.is_some() {
-            return Err(V2Error::invalid_argument(
-                SessionArchiveError::NotRoot.to_string(),
-            ));
-        }
-        if let Some(roots) = req.additional_roots {
-            st.engine.set_additional_roots(s, roots.roots).await?;
-        }
-        if let Some(t) = req.title.filter(|t| !t.is_empty()) {
-            st.engine.set_title(s, t).await?;
-        }
-        let model = req.model.filter(|m| !m.is_empty()).map(ModelRef::new);
-        if let Some(m) = &model {
-            st.engine.switch_model(s, m.clone()).await?;
-        }
-        if let Some(a) = req.agent.filter(|a| !a.is_empty()) {
-            st.engine.switch_agent(s, AgentName::new(a)).await?;
-        }
-        if let Some(m) = model
-            && let Some(a) = st.proj_core(s).await?.session.agent.clone()
-        {
-            st.engine.set_agent_model_override(s, a, Some(m)).await?;
-        }
-        if let Some(mode) = req.permission_mode {
-            let root = st.engine.set_permission_mode(s, &mode).await?;
-            st.controls
-                .permissions()
-                .reevaluate_tree(&st.engine, root)
-                .await;
-        }
-        if touches_meta {
-            st.bump_metadata_epoch();
-        }
-        match req.archived {
-            Some(true) => {
-                st.engine.archive_session(s).await?;
-            }
-            Some(false) => {
-                st.engine.unarchive_session(s).await?;
-            }
-            None => {}
-        }
-        if let Some(text) = instructions {
-            st.engine.set_session_instructions(s, text).await?;
-        }
+        st.sessions().update(s, req).await?;
         Ok(Json(projection_info(&st, s).await?))
     };
     if only_perm {
@@ -1940,124 +1679,7 @@ pub(super) async fn fork_session(
     Json(req): Json<pb::ForkSessionRequest>,
 ) -> V2Res<pb::ForkSessionResponse> {
     let src = parse_session(&id)?;
-    let envs = st.engine.replay(src).await?;
-    if envs.is_empty() {
-        return Err(V2Error::session_not_found(&id));
-    }
-    let mut proj = Projection::from_events(&envs);
-    let workdir = canonical_workdir(
-        proj.session
-            .workdir
-            .as_deref()
-            .ok_or_else(|| V2Error::session_not_found(&id))?,
-    )?;
-    let project = match proj.session.project {
-        Some(pid) => st.projects().get(pid).await?,
-        None => None,
-    };
-    checked_scope(&st, &workdir, project)?;
-    let at = if !req.message_id.is_empty() {
-        ForkAt::Message(parse_msg(&req.message_id)?)
-    } else if req.until_seq > 0 {
-        ForkAt::UntilSeq(req.until_seq)
-    } else {
-        ForkAt::Head
-    };
-    let before = fork_cut(&envs, &mut proj, at).map_err(|e| match e {
-        ForkError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
-        ForkError::NotUserMessage(_) => V2Error::invalid_argument(e.to_string()),
-    })?;
-    // A fork has no writer to finish an open reply. Check the exact snapshot we copy.
-    if proj
-        .session
-        .messages
-        .iter()
-        .take_while(|m| Some(m.id) != before)
-        .any(|m| m.role == Role::Assistant && m.finish.is_none())
-    {
-        return Err(V2Error::session_busy());
-    }
-    let prompt_text = match at {
-        ForkAt::Message(cut) => proj
-            .session
-            .messages
-            .iter()
-            .find(|m| m.id == cut)
-            .map(|m| convert::message_text(&m.parts))
-            .unwrap_or_default(),
-        _ => String::new(),
-    };
-    // A source root that is gone, replaced, or no longer trusted is not copied.
-    let additional_roots = proj
-        .session
-        .additional_roots
-        .iter()
-        .filter(|root| {
-            st.engine
-                .validate_additional_roots(std::slice::from_ref(*root))
-                .is_ok_and(|valid| valid.as_slice() == std::slice::from_ref(*root))
-        })
-        .cloned()
-        .collect();
-    let target = st
-        .engine
-        .create_with_instructions(
-            None,
-            CreateSession {
-                parent: None,
-                agent: proj
-                    .session
-                    .agent
-                    .clone()
-                    .unwrap_or_else(|| st.agent.name.clone()),
-                model: proj
-                    .session
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| st.agent.model.clone()),
-                workdir,
-                project: proj.session.project,
-                kind: proj.session.kind,
-                additional_roots,
-            },
-            None,
-            false,
-            None,
-            proj.session.instructions.clone(),
-        )
-        .await?;
-    st.engine.set_session_ephemeral(src, false).await?;
-    st.engine.record_session_forked(target, src, before).await?;
-    let base = proj
-        .session
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && !is_default_or_fallback_title(t));
-    let title = match base {
-        Some(t) if t.ends_with(" (fork)") => t.to_owned(),
-        Some(t) => format!("{t} (fork)"),
-        None => format!("{src} (fork)"),
-    };
-    st.engine.set_title(target, title).await?;
-    if let Some(mut meta) = proj.session.metadata.clone() {
-        if let Some(obj) = meta.as_object_mut() {
-            use hya_domain::domain::projection::{
-                INTERACTION_METADATA_KEY, INTERACTION_STARTERS_KEY,
-            };
-            obj.remove(TEMP_CHAT);
-            obj.remove(INTERACTION_STARTERS_KEY);
-            if let Some(original) = obj.remove(INTERACTION_METADATA_KEY) {
-                meta = original;
-            }
-        }
-        if meta.as_object().is_none_or(|o| !o.is_empty()) {
-            st.engine.set_metadata(target, meta).await?;
-        }
-    }
-    st.engine
-        .copy_messages_to_session(target, &proj, before)
-        .await?;
+    let (target, prompt_text) = st.sessions().fork(src, req, &st.agent).await?;
     Ok(Json(pb::ForkSessionResponse {
         session: Some(projection_info(&st, target).await?),
         prompt_text,
@@ -2065,34 +1687,15 @@ pub(super) async fn fork_session(
 }
 
 fn map_session_err(id: &str, err: CoreError) -> V2Error {
-    match err {
-        CoreError::Invalid(m) if m == "session not found" => V2Error::session_not_found(id),
-        CoreError::Invalid(m) if m == "session busy" => V2Error::session_busy(),
-        other => V2Error::from(other),
-    }
+    crate::app::sessions::map_session_err(id, err).into()
 }
 ep!(compact_session(st, path id, json _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
     let s = parse_session(&id)?;
-    let marker = st.engine.summarize_session(s).await.map_err(|e| map_session_err(&id, e))?;
-    let strategy = st
-        .engine
-        .replay(s)
-        .await?
-        .iter()
-        .rev()
-        .find_map(|e| match &e.event {
-            Event::ContextCompacted { message, strategy, .. } if *message == marker => Some(*strategy),
-            _ => None,
-        })
-        .ok_or_else(|| V2Error::invalid_argument("compaction record missing"))?;
-    pb::CompactSessionResponse { compacted_until_seq: st.proj(s).await?.last_seq, strategy: strategy.as_str().into() }
+    st.sessions().compact(s).await?
 });
 ep!(refresh_session_context(st, path id, json _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
     let s = parse_session(&id)?;
-    st.require_session(s).await?;
-    if st.session_runs().is_busy(s) { return Err(V2Error::session_busy()); }
-    let _run = st.session_runs().start_run(s).ok_or_else(V2Error::session_busy)?;
-    pb::RefreshSessionContextResponse { pending: st.engine.refresh_initial_context(s).await.map_err(|e| map_session_err(&id, e))? }
+    st.sessions().refresh_context(s).await?
 });
 pub(super) async fn revert_session(
     State(st): State<SharedState>,
@@ -2100,44 +1703,13 @@ pub(super) async fn revert_session(
     Json(req): Json<pb::RevertSessionRequest>,
 ) -> V2Res<pb::RevertSessionResponse> {
     let s = parse_session(&id)?;
-    st.require_session(s).await?;
-    st.engine.ensure_external_turn_allowed(s).await?;
-    if !req.undo && req.until_seq != 0 {
-        return Err(V2Error::invalid_argument(
-            "untilSeq is not supported by RevertSession; pass messageId",
-        ));
-    }
-    let target = if req.message_id.is_empty() {
-        RevertTarget::LastUserMessage
-    } else {
-        RevertTarget::Message(parse_msg(&req.message_id)?)
-    };
-    if st.session_runs().is_busy(s) {
-        return Err(V2Error::session_busy());
-    }
-    let run = st
-        .session_runs()
-        .start_run(s)
-        .ok_or_else(V2Error::session_busy)?;
-    let res = if req.undo {
-        st.engine.unrevert_session(s).await
-    } else {
-        st.engine.revert_session(s, target).await.map(|o| o.files)
-    };
-    let files = res.map_err(|e| match e {
-        RevertError::SessionNotFound => V2Error::new(Code::SessionNotFound, e.to_string()),
-        RevertError::Busy => V2Error::session_busy(),
-        RevertError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
-        RevertError::Workspace(_) => V2Error::failed_precondition(e.to_string()),
-        RevertError::Core(c) => V2Error::from(c),
-        _ => V2Error::invalid_argument(e.to_string()),
-    })?;
-    drop(run);
+    let undo = req.undo;
+    let files = st.sessions().revert(s, req).await?;
     Ok(Json(pb::RevertSessionResponse {
         session: Some(projection_info(&st, s).await?),
         files: files
             .iter()
-            .map(|f| convert::reverted_file(f, req.undo))
+            .map(|f| convert::reverted_file(f, undo))
             .collect(),
     }))
 }

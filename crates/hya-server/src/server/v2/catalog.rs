@@ -8,14 +8,13 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::IntoResponse as _;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
-use hya_domain::domain::{AgentName, FinishReason, ModelRef, SessionId};
+use hya_domain::domain::{FinishReason, ModelRef, SessionId};
 use serde_json::{Map, Value, json};
 
 use crate::app::bundle_control::{self, BundleControl, RegistryControl};
 use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
-use crate::bundle::BundleError;
 use crate::core_kernel::CoreError;
 use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mode};
 use crate::provider::{
@@ -34,57 +33,6 @@ use super::{
     Json, QMap, V2Error, V2Res, catalog_scope, enum_i32, ep, paginate, parse_session,
     query_request, request_scope, scope_session,
 };
-
-pub(crate) async fn resolve_new_session_agent_model(
-    st: &ServerState,
-    scope: &CatalogScope,
-    workdir: &Path,
-    requested: Option<&str>,
-    explicit: Option<ModelRef>,
-) -> Result<(AgentName, ModelRef), V2Error> {
-    let binding = st.engine.bind_scope_runtime(scope, workdir).await?;
-    resolve_agent_model(st, &binding, requested, explicit)
-}
-
-pub(super) fn resolve_agent_model(
-    st: &ServerState,
-    binding: &TurnBinding,
-    requested: Option<&str>,
-    explicit: Option<ModelRef>,
-) -> Result<(AgentName, ModelRef), V2Error> {
-    let cand = requested
-        .map(str::to_owned)
-        .or_else(|| st.default_agent())
-        .unwrap_or_else(|| binding.agent_catalog().default_agent_id().to_owned());
-    let def = binding.resolve_agent(&cand).ok_or_else(|| {
-        V2Error::from(CoreError::bundle(BundleError::UnknownAgentId {
-            agent_id: cand,
-        }))
-    })?;
-    let agent = AgentName::new(def.stable_id);
-    let model = match (explicit, &st.agent_model_control) {
-        (Some(m), _) => m,
-        (None, None) => st.agent.model.clone(),
-        (None, Some(ctrl)) => {
-            let row = ctrl
-                .states(binding, &st.agent.model)
-                .into_iter()
-                .find(|s| s.agent_id == agent.as_str())
-                .ok_or_else(|| {
-                    V2Error::unavailable(
-                        "Agent model control returned no state for the resolved Agent",
-                    )
-                })?;
-            let id = row.effective.unwrap_or_default();
-            ModelRef::new(if id.provider_id == "hya" && id.model_id != "offline" {
-                id.model_id
-            } else {
-                format!("{}/{}", id.provider_id, id.model_id)
-            })
-        }
-    };
-    Ok((agent, model))
-}
 
 pub(crate) async fn agent_rows(
     st: &ServerState,
