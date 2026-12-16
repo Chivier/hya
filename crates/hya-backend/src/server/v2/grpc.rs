@@ -28,8 +28,9 @@ use tower::ServiceExt as _;
 
 use super::V2Error;
 use super::convert::{StreamScope, frame_stream, to_pb_value};
-use super::extra::{self, PtyEvent};
+use super::extra;
 use crate::engine::{ApiMethod, BundleApiCall, BundleApiError};
+use crate::server::pty::PtyEvent;
 use crate::server::runtime::{
     GrpcAuthority, REMOVED_DIRECTORY_HEADER, WatchGuard, admit, percent_encode,
     removed_directory_header,

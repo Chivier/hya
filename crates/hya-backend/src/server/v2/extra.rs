@@ -1,13 +1,12 @@
 //! `/v2` interactions, messages, bundle APIs, PTY runtime+WS, and relay control.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::hash::{Hash as _, Hasher as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
+use crate::server::pty::{ConnectError, Owner, PtyEvent};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
@@ -20,9 +19,7 @@ use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
 use hya_native_v3_wire::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::sync::broadcast;
 
 use crate::app::pending::{PermissionReply, PermissionRequestView, QuestionRequestView};
 use crate::engine::{
@@ -677,171 +674,6 @@ async fn serve_bundle_http(
 
 // --- PTY Runtime & Routes ---
 
-#[derive(Clone)]
-pub(crate) enum PtyEvent {
-    Data(String),
-    End,
-}
-#[derive(Clone, Default)]
-pub(crate) struct PtyState(Arc<RwLock<PtyRuntime>>);
-impl PtyState {
-    pub(crate) async fn active_ids(&self) -> Vec<String> {
-        self.0
-            .read()
-            .await
-            .sessions
-            .values()
-            .filter(|s| s.running)
-            .map(|s| s.id.clone())
-            .collect()
-    }
-}
-#[derive(Default)]
-struct PtyRuntime {
-    next: u64,
-    sessions: BTreeMap<String, PtySession>,
-    exited: VecDeque<String>,
-    tickets: BTreeMap<String, (String, Instant)>,
-}
-struct VisitorPty {
-    grant: String,
-    revision: u64,
-    session: String,
-    revoked: tokio_util::sync::CancellationToken,
-    sandbox: Sandbox,
-}
-struct PtySession {
-    owner: Option<(String, u64, String)>,
-    id: String,
-    command: String,
-    cwd: String,
-    running: bool,
-    delete: oneshot::Sender<()>,
-    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
-    buf: String,
-    buf_cursor: u64,
-    cursor: u64,
-    output: broadcast::Sender<PtyEvent>,
-}
-
-struct PtyChild(Child);
-
-impl PtyChild {
-    fn signal_group(&self, signal: libc::c_int) {
-        // Only the wait task owns the child, and id() is None after it is reaped.
-        if let Some(pgid) = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
-            // SAFETY: the unreaped child leads its own process group.
-            unsafe { libc::killpg(pgid, signal) };
-        }
-    }
-}
-
-impl Drop for PtyChild {
-    fn drop(&mut self) {
-        self.signal_group(libc::SIGKILL);
-    }
-}
-
-impl PtySession {
-    fn pb(&self) -> pb::PtySession {
-        pb::PtySession {
-            id: self.id.clone(),
-            shell: self.command.clone(),
-            cols: 80,
-            rows: 24,
-            cwd: self.cwd.clone(),
-        }
-    }
-}
-impl PtyState {
-    pub(super) async fn visitor_session(
-        &self,
-        id: &str,
-        p: &super::remote::Principal,
-        ticket: Option<&str>,
-    ) -> Option<String> {
-        if !p.valid() || !p.grant.allow_shell {
-            return None;
-        }
-        let mut rt = self.0.write().await;
-        let (grant, revision, session) = rt.sessions.get(id)?.owner.as_ref()?;
-        if *grant != p.grant.id || *revision != p.grant.revision {
-            return None;
-        }
-        let out = session.clone();
-        if let Some(token) = ticket
-            && !rt
-                .tickets
-                .remove(token)
-                .is_some_and(|(tid, exp)| tid == id && exp > Instant::now())
-        {
-            return None;
-        }
-        Some(out)
-    }
-    pub(super) async fn attach(
-        &self,
-        id: &str,
-        cursor: Option<i64>,
-    ) -> Option<(String, broadcast::Receiver<PtyEvent>)> {
-        let rt = self.0.read().await;
-        let s = rt.sessions.get(id).filter(|s| s.running)?;
-        let from = match cursor {
-            Some(-1) => s.cursor,
-            Some(v) if v >= 0 => u64::try_from(v).unwrap_or(0),
-            _ => 0,
-        };
-        let replay = if s.buf.is_empty() || from >= s.cursor {
-            String::new()
-        } else {
-            usize::try_from(from.saturating_sub(s.buf_cursor))
-                .ok()
-                .filter(|&o| o < s.buf.len())
-                .map_or_else(String::new, |o| {
-                    s.buf[s.buf.ceil_char_boundary(o)..].to_owned()
-                })
-        };
-        Some((replay, s.output.subscribe()))
-    }
-    pub(super) async fn write(&self, id: &str, data: &str) -> bool {
-        let stdin = {
-            let rt = self.0.read().await;
-            let Some(s) = rt.sessions.get(id) else {
-                return false;
-            };
-            s.stdin.clone()
-        };
-        stdin.lock().await.write_all(data.as_bytes()).await.is_ok()
-    }
-}
-fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
-    rt: Weak<RwLock<PtyRuntime>>,
-    id: String,
-    mut r: R,
-) {
-    tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = r.read(&mut buf).await
-            && n > 0
-        {
-            let Some(rt) = rt.upgrade() else {
-                break;
-            };
-            let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let mut st = rt.write().await;
-            if let Some(s) = st.sessions.get_mut(&id) {
-                s.cursor = s.cursor.saturating_add(chunk.len() as u64);
-                s.buf.push_str(&chunk);
-                if s.buf.len() > 2 * 1024 * 1024 {
-                    let ex = s.buf.ceil_char_boundary(s.buf.len() - 2 * 1024 * 1024);
-                    s.buf.drain(..ex);
-                    s.buf_cursor = s.buf_cursor.saturating_add(ex as u64);
-                }
-                let _ = s.output.send(PtyEvent::Data(chunk));
-            }
-        }
-    });
-}
 pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
     let mut cands: BTreeSet<String> = [
         "/bin/bash",
@@ -916,6 +748,13 @@ pub(super) async fn visitor_pty(
     )
     .await
 }
+struct VisitorPty {
+    grant: String,
+    revision: u64,
+    session: String,
+    revoked: tokio_util::sync::CancellationToken,
+    sandbox: Sandbox,
+}
 async fn start_pty(
     st: SharedState,
     command: String,
@@ -925,113 +764,48 @@ async fn start_pty(
     let result = if let Some(v) = visitor.as_mut() {
         v.sandbox.command.spawn()
     } else {
-        Command::new(&command)
-            .current_dir(&cwd)
-            .env("TERM", "xterm-256color")
-            .env("HYA_TERMINAL", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
+        crate::server::pty::spawn_local(&command, &cwd)
     };
-    let mut child = PtyChild(result.map_err(|e| V2Error::internal(e.to_string()))?);
-    let (Some(stdin), Some(stdout), Some(stderr)) = (
-        child.0.stdin.take(),
-        child.0.stdout.take(),
-        child.0.stderr.take(),
-    ) else {
-        return Err(V2Error::internal("pty pipes unavailable"));
+    let child = result.map_err(|e| V2Error::internal(e.to_string()))?;
+    let (owner, workspace) = match visitor {
+        Some(v) => (
+            Some(Owner {
+                grant: v.grant,
+                revision: v.revision,
+                session: v.session,
+                revoked: v.revoked,
+            }),
+            Some(v.sandbox),
+        ),
+        None => (None, None),
     };
-    let (delete, deleted) = oneshot::channel();
-    let mut rt = st.pty.0.write().await;
-    rt.next += 1;
-    let id = format!("pty_{:x}", rt.next);
-    let sess = PtySession {
-        owner: visitor
-            .as_ref()
-            .map(|v| (v.grant.clone(), v.revision, v.session.clone())),
-        id: id.clone(),
-        command,
-        cwd,
-        running: true,
-        delete,
-        stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
-        buf: String::new(),
-        buf_cursor: 0,
-        cursor: 0,
-        output: broadcast::channel(256).0,
-    };
-    let pb_sess = sess.pb();
-    rt.sessions.insert(id.clone(), sess);
-    drop(rt);
-    let rt = Arc::downgrade(&st.pty.0);
-    let drain_state = st.clone();
-    spawn_pty_reader(rt.clone(), id.clone(), stdout);
-    spawn_pty_reader(rt.clone(), id.clone(), stderr);
-    let closed = st.streams.closed();
-    tokio::spawn(async move {
-        // Keep the private working copy alive until the whole process group exits.
-        let revoked = async {
-            match visitor.as_ref() {
-                Some(v) => v.revoked.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let wait = async {
-            tokio::select! {
-                biased;
-                result = deleted => {
-                    // Explicit DELETE is graceful. Dropping the runtime must stop the group.
-                    child.signal_group(if result.is_ok() && visitor.is_none() { libc::SIGTERM } else { libc::SIGKILL });
-                },
-                _ = child.0.wait() => return,
-            }
-            let _ = child.0.wait().await;
-        };
-        tokio::select! {
-            biased;
-            () = closed => {
-                child.signal_group(libc::SIGKILL);
-                let _ = child.0.wait().await;
-            }
-            () = revoked => {
-                child.signal_group(libc::SIGKILL);
-                let _ = child.0.wait().await;
-            }
-            () = wait => {}
-        }
-        drop(visitor);
-        if let Some(dc) = drain_state.drain_client() {
-            dc.unpin_pty(id.clone()).await;
-        }
-        let Some(rt) = rt.upgrade() else {
-            return;
-        };
-        let mut st = rt.write().await;
-        let Some(s) = st.sessions.get_mut(&id) else {
-            return;
-        };
-        s.running = false;
-        let _ = s.output.send(PtyEvent::End);
-        st.exited.push_back(id);
-        while st.exited.len() > 25 {
-            if let Some(old) = st.exited.pop_front() {
-                st.tickets.retain(|_, (pid, _)| pid != &old);
-                if let Some(s) = st.sessions.remove(&old) {
-                    let _ = s.output.send(PtyEvent::End);
+    // Keep the private working copy alive through process exit. The drain
+    // client can change during handoff, so look it up only at exit.
+    let client = st.controls.drain_client.clone();
+    st.pty
+        .register(
+            child,
+            command,
+            cwd,
+            owner,
+            st.streams.closed(),
+            move |id| async move {
+                drop(workspace);
+                let dc = crate::server::lock(&client).clone();
+                if let Some(dc) = dc {
+                    dc.unpin_pty(id).await;
                 }
-            }
-        }
-    });
-    Ok(Json(pb_sess))
+            },
+        )
+        .await
+        .map(Json)
+        .map_err(V2Error::internal)
 }
 fn pty_nf(id: &str) -> V2Error {
     V2Error::not_found(format!("pty session not found: {id}"))
 }
 ep!(get_pty(st, path id) -> pb::PtySession {
-    st.pty.0.read().await.sessions.get(&id).map(PtySession::pb).ok_or_else(|| pty_nf(&id))?
+    st.pty.get(&id).await.ok_or_else(|| pty_nf(&id))?
 });
 pub(super) async fn update_pty(
     st: State<SharedState>,
@@ -1041,21 +815,11 @@ pub(super) async fn update_pty(
     get_pty(st, id).await
 }
 ep!(delete_pty(st, path id) -> pb::DeletePtyResponse {
-    let mut rt = st.pty.0.write().await;
-    rt.tickets.retain(|_, (p, _)| p != &id);
-    rt.exited.retain(|e| e != &id);
-    let s = rt.sessions.remove(&id).ok_or_else(|| pty_nf(&id))?;
-    let _ = s.output.send(PtyEvent::End);
-    let _ = s.delete.send(());
+    st.pty.delete(&id).await.ok_or_else(|| pty_nf(&id))?;
     pb::DeletePtyResponse {}
 });
 ep!(pty_connect_token(st, path id) -> pb::CreateConnectTokenResponse {
-    let mut rt = st.pty.0.write().await;
-    if !rt.sessions.get(&id).is_some_and(|s| s.running) { return Err(pty_nf(&id)); }
-    let now = Instant::now();
-    rt.tickets.retain(|_, (_, exp)| *exp > now);
-    let token = uuid::Uuid::new_v4().to_string();
-    rt.tickets.insert(token.clone(), (id.clone(), now + Duration::from_secs(60)));
+    let token = st.pty.issue_ticket(&id).await.ok_or_else(|| pty_nf(&id))?;
     pb::CreateConnectTokenResponse { url: format!("/v2/pty/{id}/connect?ticket={token}"), token }
 });
 pub(super) async fn pty_handle_frame(st: &ServerState, id: &str, frame: CF) -> Option<SF> {
@@ -1077,21 +841,14 @@ pub(super) async fn pty_connect_ws(
     Query(q): Query<QMap>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    match st
+        .pty
+        .connect(&id, q.get("ticket").map(String::as_str))
+        .await
     {
-        let mut rt = st.pty.0.write().await;
-        if !rt.sessions.get(&id).is_some_and(|s| s.running) {
-            return pty_nf(&id).into_response();
-        }
-        let Some(ticket) = q.get("ticket") else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        if !rt
-            .tickets
-            .remove(ticket)
-            .is_some_and(|(p, exp)| p == id && exp > Instant::now())
-        {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+        Ok(()) => {}
+        Err(ConnectError::Missing) => return pty_nf(&id).into_response(),
+        Err(ConnectError::Forbidden) => return StatusCode::FORBIDDEN.into_response(),
     }
     let Ok(ws) = ws else {
         return StatusCode::BAD_REQUEST.into_response();

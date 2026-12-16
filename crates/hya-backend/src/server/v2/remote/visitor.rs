@@ -202,9 +202,12 @@ pub(in crate::server::v2) async fn authorize_pty(
     ticket: Option<&str>,
 ) -> Result<(), V2Error> {
     let scope = Scope::load(st, p).await?;
+    if !p.valid() || !p.grant.allow_shell {
+        return Err(missing());
+    }
     let sid = st
         .pty
-        .visitor_session(id, p, ticket)
+        .visitor_session(id, &p.grant.id, p.grant.revision, ticket)
         .await
         .ok_or_else(missing)?;
     scope.check(st, &sid).await

@@ -2,6 +2,7 @@
 
 pub(crate) mod assembly;
 mod display;
+mod pty;
 pub mod relay_host;
 mod runtime;
 mod transport;

@@ -38,7 +38,7 @@ use crate::engine::{
 };
 use crate::server::relay_host::RelayHost;
 use crate::server::{
-    ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, v2, with_lock,
+    ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, with_lock,
 };
 use crate::store::{SessionPlacementChange, SessionPlacementObserver, SessionStore, StoreError};
 use crate::tool::{AskRequest, QuestionRequest};
@@ -1219,7 +1219,7 @@ pub struct ServerState {
     pub(crate) agent_model_control: Option<Arc<PersistentAgentModelControl>>,
     pub(crate) provider_control: Option<Arc<ProviderManager>>,
     pub(crate) bundle_control: Option<Arc<BundleManager>>,
-    pub(crate) pty: v2::extra::PtyState,
+    pub(crate) pty: super::pty::PtyState,
     default_agent: Arc<Mutex<Option<String>>>,
     pub(crate) projects_updates: broadcast::Sender<()>,
     pub(crate) scratch_root: Option<PathBuf>,
@@ -1318,7 +1318,7 @@ impl AppState {
                 agent_model_control: None,
                 provider_control: None,
                 bundle_control: None,
-                pty: v2::extra::PtyState::default(),
+                pty: super::pty::PtyState::default(),
                 default_agent: Arc::new(Mutex::new(None)),
                 projects_updates: broadcast::channel(64).0,
                 scratch_root: crate::store::user_cache_dir().map(|d| d.join("scratch")),
