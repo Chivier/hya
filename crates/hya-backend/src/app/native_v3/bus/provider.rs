@@ -134,7 +134,10 @@ impl Instance {
 
     // Every waiter observes exactly its attempt, including a load failure.
     // The weak reference cannot retain a retired generation or cache a failure.
-    async fn load(&self, lazy: &Arc<LazyLoaded>) -> Result<Arc<LoadedV3>, Error> {
+    pub(in crate::app::native_v3) async fn load(
+        &self,
+        lazy: &Arc<LazyLoaded>,
+    ) -> Result<Arc<LoadedV3>, Error> {
         if self.closed() {
             return Err(Error::Unavailable);
         }

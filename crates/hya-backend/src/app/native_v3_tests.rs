@@ -81,6 +81,9 @@ pub(in crate::app) fn prepared() -> &'static PreparedCatalog {
 #[path = "../../../../tests/fixtures/native_library.rs"]
 pub(super) mod native_library;
 
+#[path = "../../tests/fixtures/bus/adoption.rs"]
+mod bus_adoption;
+
 #[path = "../../tests/fixtures/bus/roundtrip.rs"]
 mod bus_roundtrip;
 
@@ -836,6 +839,54 @@ async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
         if let Some(raw) = primed.loaded.get_if_loaded() {
             raw.shutdown().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn cached_service_observer_is_loaded_before_the_first_event() {
+    use w::handshake::registration::Descriptor;
+
+    let _env = crate::app::test_env::StableEnvGuard::new();
+    let f = Fixture::build_without_direct_load().await;
+    cache_host_peer_descriptor(prepared()).await;
+    let bundle = &prepared().bundles()[0];
+    for bound in [false, true] {
+        let mut generation = Negotiated::try_load_cached(bundle, false).unwrap().unwrap();
+        let lazy = Arc::get_mut(&mut generation.loaded).unwrap();
+        let desc = Arc::make_mut(&mut lazy.description);
+        let service = desc
+            .exports
+            .iter()
+            .find(|e| e.interface == "hya.native.v3.bundle.Service")
+            .unwrap()
+            .handle;
+        let hook = desc
+            .registrations
+            .iter_mut()
+            .find_map(|r| match &mut r.descriptor {
+                Some(Descriptor::Hook(h))
+                    if h.interests.iter().any(|i| !i.observe_conduit.is_empty()) =>
+                {
+                    Some(h)
+                }
+                _ => None,
+            })
+            .unwrap();
+        hook.health_service_handle = bound.then_some(service);
+        assert!(lazy.get_if_loaded().is_none());
+        let (generation, _, services) = load_generation_async(
+            bundle,
+            &f.host,
+            false,
+            Some(Arc::new(generation)),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!services.is_empty());
+        assert_eq!(generation.loaded.get_if_loaded().is_some(), bound);
+        generation.loaded.shutdown().await;
     }
 }
 

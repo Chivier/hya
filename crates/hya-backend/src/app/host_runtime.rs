@@ -144,7 +144,7 @@ impl AppHostRuntime {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(unix)]
     pub(crate) fn with_bus_policy(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.bus_policy = Arc::new(super::native_v3::bus::Policy::from_path(path));
         self

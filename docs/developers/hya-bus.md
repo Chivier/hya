@@ -41,6 +41,18 @@ Set `"discover_only": true` next to `"rules"` to allow discovery without executi
 
 Installing, disabling or replacing a plugin updates the global catalog. An existing session keeps its pinned view until a session reload (for example, `/reload`) can take effect. New sessions see the published view. Revoking access in the policy applies to pinned sessions too. A retired provider rejects fresh execution even when its metadata remains pinned.
 
+### Opt in a headless driver
+
+A bundle command that launches a session driver can opt in with its own absolute `HYA_BUS_DRIVER_POLICY` path. Use the same JSON format as the server policy. For example, after installing a trusted evaluator and a bus-aware Goal consumer, run the command with a policy file that authorizes that exact pair.
+
+```sh
+HYA_BUS_DRIVER_POLICY="$PWD/goal-policy.json" hya goal "Check the release notes"
+```
+
+The scope is the driver launch. Set this variable for the intended command only. The server reads `HYA_BUS_POLICY` independently. A server policy alone never grants access to a CLI driver. A relative path, an unset variable or pure mode leaves the driver without a directory grant. An invalid file at an absolute path grants no routes. Offline database commands and ordinary CLI operations retain their previous interfaces. CLI service startup rules still apply, so a server-only service cannot supply a driver process.
+
+To roll back a driver, omit the variable at the next launch. A consumer that requires the directory must be downgraded or removed before running on a host without that interface. Optional consumers should exercise the legacy path on an older host before deployment.
+
 ## Publish
 
 Include `apis` in `runtime.capabilities` alongside your existing roles. In `BundleAuthor::describe` call `hya_bus::offer(&mut description, 42, "normalize", false, [spec])`. The arguments select the export handle, name, service startup requirement and supported exact revisions. Register `hya_bus::register_interface!(router, provider)` after importing `hya_bus::provider`. Implement `provider::Handler` for your bundle. Check the handle and contract in `ExecuteCapabilityRequest`, decode the payload, and return the same exact contract and the encoded response in `ExecuteCapabilityResponse`.
@@ -85,6 +97,8 @@ Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_cha
 2. **Selection**. The backend applies the current policy. The engine filters by provider and exact accepted contract, using the same session binding throughout each operation.
 3. **Execution**. The native adapter shares an activation attempt, checks service readiness, retirement, policy and cancellation, and targets one physical instance. A per-host wait graph rejects cyclic dependencies. The loader checks the negotiated revision and live parent scope. A retiring generation accepts no new executions and drains its current calls before stopping its services. If a plugin fails to acknowledge cancellation within the teardown budget, cleanup waits in the background while the generation stays alive.
 4. **Compatibility**. Handshake 100 revision 2 adds field 12 to DescribeResponse. Host CapabilityDirectory 16 revision 1 provides Discover and Invoke. Bundle CapabilityProvider 112 revision 1 provides Execute. ExtensionRegistry 7 remains at revision 1. The C tables are unchanged.
+
+A cached service linked by a Hook registration's `health_service_handle` to an Observe interest loads during preparation. Its normal START runs before publication so that its conduit can receive the first event. Unbound observers and unrelated services keep their existing lazy loading behavior.
 
 The repository contains working examples in `crates/hya-backend/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
 

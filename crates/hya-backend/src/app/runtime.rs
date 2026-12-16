@@ -339,6 +339,22 @@ pub(crate) async fn resolve_for_process(
     flags: RuntimeFlags,
     kind: HostProcessKind,
 ) -> anyhow::Result<RuntimeConfig> {
+    #[cfg(unix)]
+    let offer_bus =
+        matches!(kind, HostProcessKind::Server) && super::native_v3::bus::Policy::configured();
+    #[cfg(not(unix))]
+    let offer_bus = {
+        let _ = kind;
+        false
+    };
+    resolve_with_bus(model_override, flags, offer_bus).await
+}
+
+pub(crate) async fn resolve_with_bus(
+    model_override: Option<String>,
+    flags: RuntimeFlags,
+    offer_bus: bool,
+) -> anyhow::Result<RuntimeConfig> {
     let (overridden, parsed) = (
         config::selection_override(flags.bare, flags.bundles.as_deref())?,
         config::parse()?,
@@ -349,11 +365,9 @@ pub(crate) async fn resolve_for_process(
             .map_or_else(Default::default, |p| p.builtin_bundles().clone())
     });
     let active_bundles = resolve_active_bundles(&selection, flags.pure).await?;
-    let kinds = crate::app::provider_loader::load_for_host(
-        &active_bundles,
-        !flags.pure && matches!(kind, HostProcessKind::Server),
-    )
-    .await?;
+    let kinds =
+        crate::app::provider_loader::load_for_host(&active_bundles, !flags.pure && offer_bus)
+            .await?;
     let perm_settings = parsed
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
@@ -682,7 +696,7 @@ pub async fn build_session_engine(
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine> {
-    build_session_engine_inner(
+    build_session_engine_with_driver_policy(
         store,
         router,
         agent,
@@ -696,7 +710,7 @@ pub async fn build_session_engine(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_session_engine_inner(
+pub(crate) async fn build_session_engine_with_driver_policy(
     store: SessionStore,
     router: ProviderRouter,
     agent: &AgentSpec,
@@ -704,7 +718,7 @@ async fn build_session_engine_inner(
     plugins: Vec<PluginSpec>,
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
-    preloaded_bundles: Option<PreloadedRegistry>,
+    driver_policy: Option<PathBuf>,
 ) -> anyhow::Result<BuiltSessionEngine> {
     build_session_engine_inner_excluding(
         store,
@@ -714,8 +728,9 @@ async fn build_session_engine_inner(
         plugins,
         tool_config,
         options,
-        preloaded_bundles,
+        None,
         &HashSet::new(),
+        driver_policy,
     )
     .await
 }
@@ -731,6 +746,7 @@ async fn build_session_engine_inner_excluding(
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
     exclude_recovery: &HashSet<SessionId>,
+    driver_policy: Option<PathBuf>,
 ) -> anyhow::Result<BuiltSessionEngine> {
     let (process_model, mut settings) = tool_config;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
@@ -782,6 +798,17 @@ async fn build_session_engine_inner_excluding(
             options.process_kind,
         )?);
     }
+    // Only a real session driver can opt in. Keep CLI identity and service
+    // startup rules unchanged. Offline and server builds pass no driver policy.
+    #[cfg(unix)]
+    if !options.pure
+        && matches!(options.process_kind, HostProcessKind::Cli)
+        && let Some(path) = driver_policy
+    {
+        app_host_runtime = app_host_runtime.with_bus_policy(Some(path));
+    }
+    #[cfg(not(unix))]
+    let _ = driver_policy;
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(app_host_runtime.ports());
     let project_plugins = if options.pure || !options.project_plugins {
@@ -1127,6 +1154,7 @@ impl ServerEngine {
             options,
             preloaded,
             exclude_recovery,
+            None,
         )
         .await?;
         Ok(Self {

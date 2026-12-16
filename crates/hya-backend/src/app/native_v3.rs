@@ -552,9 +552,10 @@ pub(crate) async fn load_generation_async(
         },
     };
     let (gen_, regs, svcs) = attach_generation(bundle, host, official, gen_, skip_services)?;
-    if (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID))
-        && !(defer_cached_services && gen_.loaded.get_if_loaded().is_none())
-    {
+    let deferred = defer_cached_services
+        && gen_.loaded.get_if_loaded().is_none()
+        && !hooks::needs_eager_start(&gen_.loaded.description, &svcs);
+    if !deferred && (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID)) {
         gen_.loaded
             .get_or_load_async()
             .await

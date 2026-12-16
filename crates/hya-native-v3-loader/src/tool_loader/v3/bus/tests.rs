@@ -4,6 +4,7 @@ use crate::tool_loader::{
     CallOptions,
     v3::{control::Scope, rpc::call_opts},
 };
+use hya_native_v3_wire::{rpc::WireMessage, wire::host::CapabilityMatch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
@@ -11,6 +12,8 @@ use tokio::sync::Notify;
 struct Peer {
     received: AtomicUsize,
     entered: Notify,
+    discovery: Option<DiscoverCapabilitiesResponse>,
+    invocation: Option<InvokeCapabilityResponse>,
 }
 
 impl BusHost for Peer {
@@ -22,10 +25,13 @@ impl BusHost for Peer {
         self.received.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             ctx.check()?;
-            Ok(DiscoverCapabilitiesResponse {
-                selected_index: Some(0),
-                ..Default::default()
-            })
+            Ok(self
+                .discovery
+                .clone()
+                .unwrap_or(DiscoverCapabilitiesResponse {
+                    selected_index: Some(0),
+                    ..Default::default()
+                }))
         })
     }
 
@@ -41,10 +47,10 @@ impl BusHost for Peer {
                 ctx.cancel.cancelled().await;
                 ctx.check()?;
             }
-            Ok(InvokeCapabilityResponse {
+            Ok(self.invocation.clone().unwrap_or(InvokeCapabilityResponse {
                 payload: req.payload,
                 ..Default::default()
-            })
+            }))
         })
     }
 }
@@ -195,4 +201,172 @@ async fn parent_expiry_interrupts_a_running_child_without_extending_deadline() {
         .unwrap();
     assert_eq!(res.code, STATUS_CANCELLED);
     assert_eq!(peer.received.load(Ordering::SeqCst), 1);
+}
+
+fn encoded(enc: u32, message: impl WireMessage) -> Payload {
+    Packet::new(message).encode(enc).unwrap()
+}
+
+// Adjust only an ASCII string in an otherwise decodable message. In this
+// range both protobuf length prefixes and JSON field names have fixed cost.
+fn sized<T: WireMessage + Clone>(enc: u32, bytes: usize, build: impl Fn(String) -> T) -> T {
+    let trial = encoded(enc, build("x".repeat(bytes)));
+    let overhead = trial.message.len() - bytes;
+    let message = build("x".repeat(bytes - overhead));
+    assert_eq!(encoded(enc, message.clone()).message.len(), bytes);
+    message
+}
+
+async fn check_limits(
+    enc: u32,
+    method: u32,
+    peer: Peer,
+    request: Payload,
+    admit: bool,
+    expected: Option<Payload>,
+) {
+    let peer = Arc::new(peer);
+    let dispatch = with_bus(HostRpc::default(), peer.clone()).dispatch.unwrap();
+    let reply = dispatch(incoming(method, enc), request).await;
+    assert_eq!(peer.received.load(Ordering::SeqCst), usize::from(admit));
+    assert!(reply.payload.attachments.is_empty());
+    assert!(reply.detail.is_empty());
+    if let Some(expected) = expected {
+        assert_eq!(reply.code, STATUS_OK);
+        assert_eq!(reply.payload.message, expected.message);
+    } else {
+        assert_eq!(reply.code, STATUS_RESOURCE_EXHAUSTED);
+        assert!(reply.payload.message.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn decoded_payload_limits_are_independent_in_both_directions() {
+    const MAX: usize = 24 * 1024;
+    for enc in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
+        for input in [MAX - 1, MAX, MAX + 1] {
+            for output in [MAX - 1, MAX, MAX + 1] {
+                let request = InvokeCapabilityRequest {
+                    payload: vec![0xff; input],
+                    ..Default::default()
+                };
+                let response = InvokeCapabilityResponse {
+                    payload: vec![0xfe; output],
+                    ..Default::default()
+                };
+                let expected =
+                    (input <= MAX && output <= MAX).then(|| encoded(enc, response.clone()));
+                let peer = Peer {
+                    invocation: Some(response),
+                    ..Default::default()
+                };
+                check_limits(
+                    enc,
+                    directory::INVOKE.id.method,
+                    peer,
+                    encoded(enc, request),
+                    input <= MAX,
+                    expected,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn encoded_control_limits_apply_to_discover_and_invoke_in_both_directions() {
+    const MAX: usize = 64 * 1024;
+    for enc in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
+        for input in [MAX - 1, MAX, MAX + 1] {
+            for output in [MAX - 1, MAX, MAX + 1] {
+                let request = sized(enc, input, |id| DiscoverCapabilitiesRequest {
+                    preferred_provider: Some(id),
+                    ..Default::default()
+                });
+                let response = sized(enc, output, |provider| DiscoverCapabilitiesResponse {
+                    matches: vec![CapabilityMatch {
+                        provider,
+                        spec: None,
+                    }],
+                    selected_index: Some(0),
+                });
+                let expected =
+                    (input <= MAX && output <= MAX).then(|| encoded(enc, response.clone()));
+                let peer = Peer {
+                    discovery: Some(response),
+                    ..Default::default()
+                };
+                check_limits(
+                    enc,
+                    directory::DISCOVER.id.method,
+                    peer,
+                    encoded(enc, request),
+                    input <= MAX,
+                    expected,
+                )
+                .await;
+
+                let request = sized(enc, input, |id| InvokeCapabilityRequest {
+                    preferred_provider: Some(id),
+                    payload: vec![1],
+                    ..Default::default()
+                });
+                let response = sized(enc, output, |provider| InvokeCapabilityResponse {
+                    served_by: Some(CapabilityMatch {
+                        provider,
+                        spec: None,
+                    }),
+                    payload: vec![2],
+                });
+                let expected =
+                    (input <= MAX && output <= MAX).then(|| encoded(enc, response.clone()));
+                let peer = Peer {
+                    invocation: Some(response),
+                    ..Default::default()
+                };
+                check_limits(
+                    enc,
+                    directory::INVOKE.id.method,
+                    peer,
+                    encoded(enc, request),
+                    input <= MAX,
+                    expected,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn even_an_empty_attachment_rejects_an_otherwise_valid_frame_before_dispatch() {
+    for enc in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
+        for data in [vec![], vec![1]] {
+            for (method, mut request) in [
+                (
+                    directory::DISCOVER.id.method,
+                    encoded(enc, DiscoverCapabilitiesRequest::default()),
+                ),
+                (
+                    directory::INVOKE.id.method,
+                    encoded(
+                        enc,
+                        InvokeCapabilityRequest {
+                            payload: vec![1],
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            ] {
+                request
+                    .attach(Attachment::Bytes {
+                        media: 0,
+                        data: data.clone(),
+                    })
+                    .unwrap();
+                check_limits(enc, method, Peer::default(), request, false, None).await;
+            }
+        }
+    }
 }

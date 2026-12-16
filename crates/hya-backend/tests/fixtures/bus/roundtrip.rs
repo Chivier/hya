@@ -167,3 +167,6 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     drop(client);
     runtime.shutdown_sources().await;
 }
+
+#[path = "activation.rs"]
+mod activation;
