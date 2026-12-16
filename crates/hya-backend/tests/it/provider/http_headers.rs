@@ -18,8 +18,9 @@ use crate::provider::helpers::{
 use crate::provider_test_support::{request as req, start_scripted_server};
 use futures::StreamExt as _;
 use hya_backend::provider::{
-    CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
-    Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
+    CatalogDiscoveryRequest, CompletionRequest, EventStream, HttpProvider, OpenAiChatProtocol,
+    Protocol, Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig,
+    discover_models,
 };
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId,
@@ -47,6 +48,20 @@ fn route(
         key.and_then(|key| credential(&key, None)),
         models,
     )
+}
+
+fn openai_route(base: &str, key: &str) -> HttpProvider {
+    route("openai", "openai", base, Some(key.into()), ["gpt-5".into()]).unwrap()
+}
+
+fn gpt5_stream(
+    provider: &HttpProvider,
+) -> impl Future<Output = Result<EventStream, ProviderError>> + '_ {
+    provider.stream(req("gpt-5"), SessionId::new(), MessageId::new())
+}
+
+async fn collect_gpt5(provider: &HttpProvider) -> Vec<Result<Event, ProviderError>> {
+    gpt5_stream(provider).await.unwrap().collect().await
 }
 
 #[tokio::test]
@@ -81,64 +96,26 @@ async fn http_retry_status_header_timeout_and_budget_contracts() {
 
     // 1. Retries transient 503 before stream establishment.
     let (url1, conns1, _) = start_scripted_server(vec![busy.into(), ok.clone()]).await;
-    let p1 = route(
-        "openai",
-        "openai",
-        &url1,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_retry(fast_retry(3));
-    let evs: Vec<_> = p1
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let p1 = openai_route(&url1, "t").with_retry(fast_retry(3));
+    let evs: Vec<_> = collect_gpt5(&p1).await;
     assert!(evs.iter().all(Result::is_ok));
     assert_eq!(conns1.load(Ordering::SeqCst), 2);
 
     // 2. Stalled response headers hit response_header_timeout and retry onto attempt 2.
     let (url2, conns2) = start_stalled_header_server().await;
-    let p2 = route(
-        "openai",
-        "openai",
-        &url2,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_response_header_timeout(Duration::from_millis(50))
-    .with_retry(fast_retry(3));
-    let evs = timeout(Duration::from_secs(5), async {
-        p2.stream(req("gpt-5"), SessionId::new(), MessageId::new())
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await
-    })
-    .await
-    .unwrap();
+    let p2 = openai_route(&url2, "t")
+        .with_response_header_timeout(Duration::from_millis(50))
+        .with_retry(fast_retry(3));
+    let evs = timeout(Duration::from_secs(5), async { collect_gpt5(&p2).await })
+        .await
+        .unwrap();
     assert_eq!(conns2.load(Ordering::SeqCst), 2);
     assert!(evs.iter().all(Result::is_ok));
 
     // 3. max_attempts=1 fails fast without a second request.
     let (url3, conns3, _) = start_scripted_server(vec![busy.into(), ok]).await;
-    let p3 = route(
-        "openai",
-        "openai",
-        &url3,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_retry(fast_retry(1));
-    let err3 = p3
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .err()
-        .unwrap();
+    let p3 = openai_route(&url3, "t").with_retry(fast_retry(1));
+    let err3 = gpt5_stream(&p3).await.err().unwrap();
     assert!(matches!(
         err3,
         ProviderError::HttpStatus { status: 503, .. }
@@ -149,20 +126,8 @@ async fn http_retry_status_header_timeout_and_budget_contracts() {
     let busy_no_ra =
         "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy";
     let (url4, conns4, _) = start_scripted_server(vec![busy_no_ra.into(); 3]).await;
-    let p4 = route(
-        "openai",
-        "openai",
-        &url4,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_retry(fast_retry(3));
-    let err4 = p4
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .err()
-        .unwrap();
+    let p4 = openai_route(&url4, "t").with_retry(fast_retry(3));
+    let err4 = gpt5_stream(&p4).await.err().unwrap();
     assert!(matches!(
         &err4,
         ProviderError::HttpStatus { status: 503, .. }
@@ -176,21 +141,8 @@ async fn http_retry_status_header_timeout_and_budget_contracts() {
 async fn http_stream_interruption_idle_stall_body_truncation_and_drop_abort() {
     // 1. Post-header idle stall surfaces once without replay.
     let (idle_url, idle_conns) = start_stalled_mid_stream_server().await;
-    let p_idle = route(
-        "openai",
-        "openai",
-        &idle_url,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_idle_timeout(Duration::from_millis(50));
-    let idle_evs: Vec<_> = p_idle
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let p_idle = openai_route(&idle_url, "t").with_idle_timeout(Duration::from_millis(50));
+    let idle_evs: Vec<_> = collect_gpt5(&p_idle).await;
     assert_eq!(idle_conns.load(Ordering::SeqCst), 1);
     let [Err(err @ ProviderError::StreamInterrupted(_))] = idle_evs.as_slice() else {
         panic!("expected single idle-stall error, got {idle_evs:?}");
@@ -205,20 +157,8 @@ async fn http_stream_interruption_idle_stall_body_truncation_and_drop_abort() {
     let truncated = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 500\r\nconnection: close\r\n\r\n";
     let (z_url, z_conns, _) =
         start_scripted_server(vec![truncated.into(), sse_ok(&["data: [DONE]"])]).await;
-    let p_z = route(
-        "openai",
-        "openai",
-        &z_url,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap();
-    let z_evs: Vec<_> = p_z
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let p_z = openai_route(&z_url, "t");
+    let z_evs: Vec<_> = collect_gpt5(&p_z).await;
     assert_eq!(z_conns.load(Ordering::SeqCst), 1);
     assert!(matches!(
         z_evs.as_slice(),
@@ -231,20 +171,8 @@ async fn http_stream_interruption_idle_stall_body_truncation_and_drop_abort() {
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 900\r\nconnection: close\r\n\r\n{chunk}\n\n"
     );
     let (p_url, p_conns, _) = start_scripted_server(vec![partial]).await;
-    let p_part = route(
-        "openai",
-        "openai",
-        &p_url,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap();
-    let p_evs: Vec<_> = p_part
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let p_part = openai_route(&p_url, "t");
+    let p_evs: Vec<_> = collect_gpt5(&p_part).await;
     assert_eq!(p_conns.load(Ordering::SeqCst), 1);
     assert_eq!(p_evs.len(), 3);
     assert!(p_evs[0].is_ok() && p_evs[1].is_ok());
@@ -252,19 +180,8 @@ async fn http_stream_interruption_idle_stall_body_truncation_and_drop_abort() {
 
     // 4. Dropping EventStream aborts the HTTP body immediately.
     let (ka_url, disconnected) = start_keepalive_sse_server().await;
-    let p_ka = route(
-        "openai",
-        "openai",
-        &ka_url,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_idle_timeout(Duration::from_secs(30));
-    let stream = p_ka
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap();
+    let p_ka = openai_route(&ka_url, "t").with_idle_timeout(Duration::from_secs(30));
+    let stream = gpt5_stream(&p_ka).await.unwrap();
     drop(stream);
     timeout(Duration::from_millis(500), disconnected)
         .await
@@ -312,12 +229,7 @@ async fn in_stream_error_frames_surface_once_without_replay() {
     let provider = route("p", "openai", &url, Some("t".into()), ["gpt-5".into()])
         .unwrap()
         .with_retry(fast_retry(5));
-    let events: Vec<_> = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let events: Vec<_> = collect_gpt5(&provider).await;
     assert_eq!(conns.load(Ordering::SeqCst), 1);
     assert!(matches!(events.as_slice(), [Err(_)]), "{events:?}");
 
@@ -330,12 +242,7 @@ async fn in_stream_error_frames_surface_once_without_replay() {
     let provider = route("p", "openai", &url, Some("t".into()), ["gpt-5".into()])
         .unwrap()
         .with_retry(fast_retry(5));
-    let events: Vec<_> = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let events: Vec<_> = collect_gpt5(&provider).await;
     assert_eq!(conns.load(Ordering::SeqCst), 1);
     let text: String = events
         .iter()
@@ -375,11 +282,7 @@ async fn http_200_json_content_type_streams_sse_and_classifies_bounded_json_erro
         .unwrap()
         .with_retry(fast_retry(1));
 
-    let ok_events: Vec<_> = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect::<Vec<_>>()
+    let ok_events: Vec<_> = collect_gpt5(&provider)
         .await
         .into_iter()
         .collect::<Result<_, _>>()
@@ -397,34 +300,19 @@ async fn http_200_json_content_type_streams_sse_and_classifies_bounded_json_erro
         "{ok_events:?}"
     );
 
-    let err1: Vec<_> = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let err1: Vec<_> = collect_gpt5(&provider).await;
     assert!(
         matches!(err1.as_slice(), [Err(error)] if error.to_string().contains("quota exceeded")),
         "{err1:?}"
     );
 
-    let err2: Vec<_> = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let err2: Vec<_> = collect_gpt5(&provider).await;
     assert!(
         matches!(err2.as_slice(), [Err(ProviderError::Http(message))] if message == "quota exceeded"),
         "{err2:?}"
     );
 
-    let err3: Vec<_> = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let err3: Vec<_> = collect_gpt5(&provider).await;
     assert!(
         matches!(err3.as_slice(), [Err(ProviderError::Http(message))] if message == "JSON response body exceeds 1048576 bytes"),
         "{err3:?}"
@@ -492,12 +380,7 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
                 .unwrap();
             assert_eq!(window.items, [json!({"x": 1})]);
         } else {
-            let evs: Vec<_> = provider
-                .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-                .await
-                .unwrap()
-                .collect()
-                .await;
+            let evs: Vec<_> = collect_gpt5(&provider).await;
             assert!(evs.iter().all(Result::is_ok));
         }
         assert_eq!(conns.load(Ordering::SeqCst), budget + 1);
@@ -529,55 +412,45 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
             Arc::clone(&refreshes),
         );
         let provider = Arc::new(
-            route(
-                "openai",
-                "openai",
-                &url,
-                Some("unused".into()),
-                ["gpt-5".into()],
-            )
-            .unwrap()
-            .with_bearer_resolver(Arc::new(move || {
-                let rg = Arc::clone(&rg);
-                Box::pin(async move {
-                    let g = rg.load(Ordering::SeqCst);
-                    Ok(hya_backend::provider::SecretString::new(if g == 0 {
-                        "expired-token".into()
-                    } else {
-                        format!("fresh-token-{g}")
-                    }))
-                })
-            }))
-            .with_auth_refresher(Arc::new(move |failed| {
-                let fg = Arc::clone(&fg);
-                let rc = Arc::clone(&rc);
-                let first_rotation = Arc::clone(&first_rotation);
-                Box::pin(async move {
-                    use hya_backend::provider::ExposeSecret as _;
-                    let failed = failed.expose_secret();
-                    let expected = if failed == "expired-token" {
-                        Some(0)
-                    } else {
-                        failed
-                            .strip_prefix("fresh-token-")
-                            .and_then(|v| v.parse().ok())
-                    };
-                    if let Some(exp) = expected
-                        && fg
-                            .compare_exchange(exp, exp + 1, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        && rc.fetch_add(1, Ordering::SeqCst) == 0
-                    {
-                        first_rotation.notify_one();
-                    }
-                    Ok(())
-                })
-            })),
+            openai_route(&url, "unused")
+                .with_bearer_resolver(Arc::new(move || {
+                    let rg = Arc::clone(&rg);
+                    Box::pin(async move {
+                        let g = rg.load(Ordering::SeqCst);
+                        Ok(hya_backend::provider::SecretString::new(if g == 0 {
+                            "expired-token".into()
+                        } else {
+                            format!("fresh-token-{g}")
+                        }))
+                    })
+                }))
+                .with_auth_refresher(Arc::new(move |failed| {
+                    let fg = Arc::clone(&fg);
+                    let rc = Arc::clone(&rc);
+                    let first_rotation = Arc::clone(&first_rotation);
+                    Box::pin(async move {
+                        use hya_backend::provider::ExposeSecret as _;
+                        let failed = failed.expose_secret();
+                        let expected = if failed == "expired-token" {
+                            Some(0)
+                        } else {
+                            failed
+                                .strip_prefix("fresh-token-")
+                                .and_then(|v| v.parse().ok())
+                        };
+                        if let Some(exp) = expected
+                            && fg
+                                .compare_exchange(exp, exp + 1, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            && rc.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            first_rotation.notify_one();
+                        }
+                        Ok(())
+                    })
+                })),
         );
-        let (a, b) = tokio::join!(
-            provider.stream(req("gpt-5"), SessionId::new(), MessageId::new()),
-            provider.stream(req("gpt-5"), SessionId::new(), MessageId::new()),
-        );
+        let (a, b) = tokio::join!(gpt5_stream(&provider), gpt5_stream(&provider),);
         assert!(
             a.unwrap()
                 .collect::<Vec<_>>()
@@ -606,35 +479,26 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
             Arc::clone(&token),
             Arc::clone(&refreshes),
         );
-        let provider = route(
-            "openai",
-            "openai",
-            &url,
-            Some("unused".into()),
-            ["gpt-5".into()],
-        )
-        .unwrap()
-        .with_bearer_resolver(Arc::new(move || {
-            let rt = Arc::clone(&rt);
-            Box::pin(async move {
-                Ok(hya_backend::provider::SecretString::new(
-                    rt.lock().unwrap().clone(),
-                ))
-            })
-        }))
-        .with_auth_refresher(Arc::new(move |_| {
-            let ft = Arc::clone(&ft);
-            let rc = Arc::clone(&rc);
-            Box::pin(async move {
-                *ft.lock().unwrap() = "fresh".to_string();
-                rc.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
-        }));
+        let provider = openai_route(&url, "unused")
+            .with_bearer_resolver(Arc::new(move || {
+                let rt = Arc::clone(&rt);
+                Box::pin(async move {
+                    Ok(hya_backend::provider::SecretString::new(
+                        rt.lock().unwrap().clone(),
+                    ))
+                })
+            }))
+            .with_auth_refresher(Arc::new(move |_| {
+                let ft = Arc::clone(&ft);
+                let rc = Arc::clone(&rc);
+                Box::pin(async move {
+                    *ft.lock().unwrap() = "fresh".to_string();
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }));
         assert!(matches!(
-            provider
-                .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-                .await,
+            gpt5_stream(&provider).await,
             Err(ProviderError::HttpStatus { status: 401, .. })
         ));
         assert_eq!(conns.load(Ordering::SeqCst), 2);
@@ -642,11 +506,9 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
     }
     {
         let (url, conns, _) = start_scripted_server(vec![unauth.into()]).await;
-        let provider = route("openai", "openai", &url, Some("t".into()), ["gpt-5".into()]).unwrap();
+        let provider = openai_route(&url, "t");
         assert!(matches!(
-            provider
-                .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-                .await,
+            gpt5_stream(&provider).await,
             Err(ProviderError::HttpStatus { status: 401, .. })
         ));
         assert_eq!(conns.load(Ordering::SeqCst), 1);
@@ -660,14 +522,7 @@ async fn http_provider_routes_request_headers_and_chat_body() {
         "data: {\"choices\":[{\"delta\":{\"content\":\"mock openai delta\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n".into(),
     )
     .await;
-    let provider = route(
-        "openai",
-        "openai",
-        &url,
-        Some("test-token".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap();
+    let provider = openai_route(&url, "test-token");
     let mut headers = BTreeMap::new();
     headers.insert("x-hya-session".into(), "session-headers".into());
     let chat_req = CompletionRequest {
@@ -1155,10 +1010,7 @@ async fn custom_openai_kind_uses_its_own_decoder() {
         ["gpt-5".into()],
     )
     .unwrap();
-    let mut events = provider
-        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
-        .await
-        .unwrap();
+    let mut events = gpt5_stream(&provider).await.unwrap();
     assert!(matches!(
         events.next().await.unwrap().unwrap(),
         Event::TextStart { .. }
