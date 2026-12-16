@@ -6,9 +6,7 @@ use hya_domain::domain::bundle::{
     AgentRole, Bundle, BundleIdentity, BundleToolPlane, HandoffPolicy, ModelPolicy, PreparedAgent,
     ResourceView,
 };
-use hya_domain::domain::{
-    AgentName, FinishReason, MessageId, ModelRef, SessionId, SessionKind, ToolName, ToolSchema,
-};
+use hya_domain::domain::{AgentName, FinishReason, MessageId, ModelRef, SessionId, SessionKind};
 use hya_engine::engine::{AgentSpec, CreateSession, SessionEngine};
 use std::path::PathBuf;
 
@@ -102,22 +100,10 @@ pub(crate) fn project(
     }
 }
 
-pub(crate) fn tool(
-    name: impl Into<ToolName>,
-    description: impl Into<String>,
-    input_schema: serde_json::Value,
-) -> ToolSchema {
-    ToolSchema {
-        name: name.into(),
-        description: description.into(),
-        input_schema,
-        output_schema: None,
-    }
-}
-
-pub(crate) fn object_tool(name: impl Into<ToolName>, description: impl Into<String>) -> ToolSchema {
-    tool(name, description, serde_json::json!({"type": "object"}))
-}
+#[path = "tool_schema.rs"]
+mod tool_schema;
+#[allow(unused_imports)]
+pub(crate) use tool_schema::{object_tool, tool};
 
 /// Successful admission and completion. Tests of cancellation or failure use the full API.
 pub(crate) trait TestTurn {

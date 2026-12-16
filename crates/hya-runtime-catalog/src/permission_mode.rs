@@ -1,4 +1,4 @@
-use crate::engine::hooks::{HookChain, NativePermissionApproveInput};
+use crate::hooks::{HookChain, NativePermissionApproveInput};
 use crate::tool::{
     Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionToolCall,
     Resource,
@@ -57,7 +57,7 @@ pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
 /// The built-in model a session runs on. A bundle mode keeps the process
 /// model, except that `bypass` drops to `default` so actions that need
 /// approval still reach the bundle approver.
-pub(crate) fn effective_model(
+pub fn effective_model(
     process: PermissionModel,
     mode: Option<&SessionPermissionMode>,
 ) -> PermissionModel {
@@ -71,7 +71,7 @@ pub(crate) fn effective_model(
 }
 
 /// Apply a session mode to a process plane.
-pub(crate) fn derive_plane(
+pub fn derive_plane(
     process: &PermissionPlane,
     mode: &SessionPermissionMode,
     approver: Option<Arc<dyn PermissionInterceptor>>,
@@ -80,7 +80,7 @@ pub(crate) fn derive_plane(
     approver.map_or(p.clone(), |a| p.append_interceptor(a))
 }
 
-pub(crate) struct ModeApprover {
+pub struct ModeApprover {
     hooks: Arc<HookChain>,
     root: SessionId,
     agent: Option<AgentName>,
@@ -88,7 +88,7 @@ pub(crate) struct ModeApprover {
     mode: String,
 }
 impl ModeApprover {
-    pub(crate) fn new(
+    pub fn new(
         hooks: Arc<HookChain>,
         root: SessionId,
         agent: Option<AgentName>,

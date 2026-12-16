@@ -156,6 +156,7 @@ fn core_crates_do_not_build_the_native_transport() {
         "hya-tools",
         "hya-daemon",
         "hya-engine",
+        "hya-runtime-catalog",
     ] {
         let dependencies = normal_dependencies(package);
         assert!(
@@ -185,6 +186,7 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
         "hya-model",
         "hya-tool-runtime",
         "hya-engine",
+        "hya-runtime-catalog",
         "hya-native-v3-loader",
     ] {
         for dependency in normal_dependencies(package) {
@@ -212,10 +214,24 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
 }
 
 #[test]
+fn catalog_binding_has_no_turn_or_session_dependencies() {
+    for dependency in normal_dependencies("hya-runtime-catalog") {
+        assert!(
+            !matches!(
+                dependency.as_str(),
+                "hya-session" | "hya-engine" | "hya-app" | "hya-backend"
+            ),
+            "hya-runtime-catalog pulled in {dependency}"
+        );
+    }
+}
+
+#[test]
 fn session_contracts_and_runtime_build_without_sqlite() {
     for package in [
         "hya-database-paths",
         "hya-engine",
+        "hya-runtime-catalog",
         "hya-session",
         "hya-native-v3-loader",
         "hya-daemon",
@@ -246,6 +262,7 @@ fn packages_and_catalogs_are_separate_from_the_database() {
     for package in [
         "hya-store",
         "hya-engine",
+        "hya-runtime-catalog",
         "hya-native-v3-loader",
         "hya-bundle-catalog",
     ] {

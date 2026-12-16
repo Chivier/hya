@@ -1,38 +1,33 @@
-pub mod agent_catalog;
+pub use hya_runtime_catalog::{
+    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks,
+    permission_mode, runtime_registry,
+};
 pub mod attachments;
-pub(crate) mod builtin_agents;
 pub mod bundle_apis;
 mod bundle_hooks;
 pub mod bus;
 pub mod catalog_scope;
 pub(crate) mod category;
-pub(crate) mod chat_params;
 pub(crate) mod effort;
 #[allow(clippy::module_inception)]
 pub(crate) mod engine;
 pub mod generation;
 #[cfg(test)]
 mod generation_tests;
-pub mod hooks;
 mod model_binding;
-pub mod permission_mode;
 pub(crate) mod prompt;
-pub mod runtime_registry;
 mod service_activity;
 pub mod sidecar;
 pub mod skill_catalog;
-mod source;
 #[cfg(test)]
 mod storage_tests;
 pub(crate) mod store_bridge;
 #[cfg(test)]
 mod test_support;
-mod tool_hooks;
 
 pub(crate) use effort::{agent_effort, resolve_effort};
 pub use {
     agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin},
-    builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID},
     bundle_apis::{
         ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiError, BundleApiOutcome,
         BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads,
@@ -71,11 +66,9 @@ pub use {
         RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
         RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema, TurnBinding,
     },
-    service_activity::PushService,
     sidecar::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
     },
-    source::RuntimeSourceOwner,
     store_bridge::SessionStoreExt,
     tokens::{
         CalibratedTokenizer, TokenAccounting, TokenAccountingMode, TokenCount, TokenSource,

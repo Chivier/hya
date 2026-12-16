@@ -39,7 +39,7 @@ CONSUMERS = {
     "versions.toml": ("hya-version", "xtask"),
     NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
-    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-app", "hya-backend", "hya-engine"),
+    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-app", "hya-backend", "hya-engine", "hya-runtime-catalog"),
     "crates/hya-native-v3-wire/src/codec.rs": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
@@ -47,17 +47,20 @@ CONSUMERS = {
     "tests/fixtures/counting_allocator.rs": ("hya-builtins", "hya-store"),
     "tests/fixtures/hook-wire.json": ("hya-backend",),
     "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
-    "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine"),
+    "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine", "hya-runtime-catalog"),
     "tests/fixtures/sigstore.rs": ("hya-app", "hya-backend"),
     "tests/fixtures/offline_catalogs.rs": ("hya-app", "hya-backend"),
     "tests/fixtures/native_package.rs": ("hya-app", "hya-backend", "hya-bundle-package"),
+    "tests/fixtures/tool_schema.rs": (
+        "hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader", "hya-runtime-catalog",
+    ),
     "tests/fixtures/engine.rs": ("hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader"),
     "tests/fixtures/events.rs": ("hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"),
     "tests/fixtures/store.rs": ("hya-backend", "hya-store"),
     "tests/fixtures/provider_test_support.rs": ("hya-app", "hya-backend",),
     "tests/fixtures/fake_provider.rs": ("hya-app", "hya-backend", "hya-engine"),
     "tests/fixtures/native_library.rs": ("hya-app", "hya-backend", "hya-e2e"),
-    "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-store"),
+    "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-runtime-catalog", "hya-store"),
 }
 
 

@@ -79,14 +79,14 @@ struct ActivationCtx {
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 tokio::task_local! { static ACTIVATION: ActivationCtx; }
 
-pub(crate) fn scope_activation_hooks<F: Future<Output = T>, T>(
+pub fn scope_activation_hooks<F: Future<Output = T>, T>(
     s: SessionId,
     h: Arc<HookChain>,
     f: F,
 ) -> impl Future<Output = T> {
     scope_optional_activation_hooks(s, Some(h), f)
 }
-pub(crate) async fn scope_optional_activation_hooks<F: Future<Output = T>, T>(
+pub async fn scope_optional_activation_hooks<F: Future<Output = T>, T>(
     session: SessionId,
     hooks: Option<Arc<HookChain>>,
     f: F,
@@ -102,7 +102,7 @@ pub(crate) async fn scope_optional_activation_hooks<F: Future<Output = T>, T>(
         )
         .await
 }
-pub(crate) fn activation_hook_generation(s: SessionId) -> u64 {
+pub fn activation_hook_generation(s: SessionId) -> u64 {
     ACTIVATION
         .try_with(|c| {
             if c.session == s {
@@ -113,7 +113,7 @@ pub(crate) fn activation_hook_generation(s: SessionId) -> u64 {
         })
         .unwrap_or(0)
 }
-pub(crate) fn activation_hook_for(s: SessionId) -> Option<Arc<HookChain>> {
+pub fn activation_hook_for(s: SessionId) -> Option<Arc<HookChain>> {
     ACTIVATION
         .try_with(|c| {
             (c.session == s).then(|| {
@@ -129,7 +129,7 @@ pub(crate) fn activation_hook_for(s: SessionId) -> Option<Arc<HookChain>> {
         .flatten()
         .flatten()
 }
-pub(crate) fn replace_activation_hooks(s: SessionId, h: Option<Arc<HookChain>>) {
+pub fn replace_activation_hooks(s: SessionId, h: Option<Arc<HookChain>>) {
     let _ = ACTIVATION.try_with(|c| {
         if c.session == s {
             *c.hooks.write().unwrap_or_else(PoisonError::into_inner) = h;
@@ -138,9 +138,9 @@ pub(crate) fn replace_activation_hooks(s: SessionId, h: Option<Arc<HookChain>>) 
     });
 }
 
-pub(crate) use super::chat_params;
+pub use super::chat_params;
 
-pub(crate) use super::tool_hooks::TurnHookGrants;
+pub use super::tool_hooks::TurnHookGrants;
 use super::tool_hooks::warn_id;
 pub use super::tool_hooks::{BeforeHookOutcome, GUARD_FAILED_SAFE, HostHook, HostToolHook};
 
@@ -175,7 +175,7 @@ pub struct HookEntry {
     admits: Option<Arc<BTreeSet<String>>>,
     events: bool,
     live_events: bool,
-    _owner: Option<Arc<dyn crate::engine::RuntimeSourceOwner>>,
+    _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
     chat_params_scope: ChatParamsScope,
     chat_params_hook: Option<Arc<dyn ChatParamsHook>>,
     tool_hooks: Option<Arc<[HostToolHook]>>,
@@ -205,17 +205,14 @@ impl HookEntry {
             ..Self::new(hook)
         }
     }
-    pub fn retaining(
-        hook: Arc<dyn NativeHook>,
-        owner: Arc<dyn crate::engine::RuntimeSourceOwner>,
-    ) -> Self {
+    pub fn retaining(hook: Arc<dyn NativeHook>, owner: Arc<dyn crate::RuntimeSourceOwner>) -> Self {
         Self {
             tool_hooks: owner.tool_hooks(),
             _owner: Some(owner),
             ..Self::new(hook)
         }
     }
-    pub(crate) fn restrict(self, refs: &[String]) -> Self {
+    pub fn restrict(self, refs: &[String]) -> Self {
         let narrowed =
             Self::scoped(Arc::clone(&self.hook), refs)
                 .admits
@@ -232,7 +229,7 @@ impl HookEntry {
         &self.hook
     }
     entry_setters! {
-        pub fn retain_owner(v: Arc<dyn crate::engine::RuntimeSourceOwner>) { _owner = Some(v) }
+        pub fn retain_owner(v: Arc<dyn crate::RuntimeSourceOwner>) { _owner = Some(v) }
         pub(crate) fn with_live_events() { live_events = true }
         pub(crate) fn without_events() { events = false }
         pub fn with_chat_params_hook(v: Arc<dyn ChatParamsHook>) { chat_params_hook = Some(v) }
@@ -261,7 +258,7 @@ impl HookEntry {
 #[derive(Clone, Default)]
 pub struct HookChain {
     entries: Vec<HookEntry>,
-    scope_pin: Option<crate::engine::catalog_scope::ScopePin>,
+    scope_pin: Option<crate::catalog_scope::ScopePin>,
 }
 enum AfterEntry<'a> {
     Host(&'a HostToolHook),
@@ -286,7 +283,7 @@ macro_rules! chain_dispatch {
 }
 
 impl HookChain {
-    pub(crate) async fn observe_pending_interaction(
+    pub async fn observe_pending_interaction(
         &self,
         session: SessionId,
         point: &str,
@@ -307,20 +304,17 @@ impl HookChain {
             scope_pin: None,
         }
     }
-    pub(crate) fn with_scope_pin(
-        mut self,
-        pin: Option<crate::engine::catalog_scope::ScopePin>,
-    ) -> Self {
+    pub fn with_scope_pin(mut self, pin: Option<crate::catalog_scope::ScopePin>) -> Self {
         self.scope_pin = pin;
         self
     }
-    pub(crate) fn scope_pin(&self) -> Option<crate::engine::catalog_scope::ScopePin> {
+    pub fn scope_pin(&self) -> Option<crate::catalog_scope::ScopePin> {
         self.scope_pin.clone()
     }
     pub fn of_hooks(hooks: impl IntoIterator<Item = Arc<dyn NativeHook>>) -> Self {
         Self::new(hooks.into_iter().map(HookEntry::new).collect())
     }
-    pub(crate) fn concat<'a>(chains: impl IntoIterator<Item = &'a HookChain>) -> Self {
+    pub fn concat<'a>(chains: impl IntoIterator<Item = &'a HookChain>) -> Self {
         Self::new(
             chains
                 .into_iter()
@@ -346,14 +340,14 @@ impl HookChain {
     pub fn handles(&self, pt: HookPoint) -> bool {
         self.matching(pt).next().is_some()
     }
-    pub(crate) fn observes(&self, live: bool) -> bool {
+    pub fn observes(&self, live: bool) -> bool {
         self.entries.iter().any(|e| e.observes(live))
     }
     pub fn dispatch_event(&self, env: &Envelope) {
         self.enqueue_scoped_events(env);
         self.dispatch_legacy_event(env);
     }
-    pub(crate) fn enqueue_scoped_events(&self, env: &Envelope) -> bool {
+    pub fn enqueue_scoped_events(&self, env: &Envelope) -> bool {
         let mut legacy = false;
         for e in self.entries.iter().filter(|e| e.observes(env.seq.0 == 0)) {
             if let Some(h) = &e.scoped_hook {
@@ -364,7 +358,7 @@ impl HookChain {
         }
         legacy
     }
-    pub(crate) fn dispatch_legacy_event(&self, env: &Envelope) {
+    pub fn dispatch_legacy_event(&self, env: &Envelope) {
         for e in self
             .entries
             .iter()
@@ -387,7 +381,7 @@ impl HookChain {
         }
         Some(Sha256::digest(b).into())
     }
-    pub(crate) async fn permission_ask_with_expiry(
+    pub async fn permission_ask_with_expiry(
         &self,
         session: Option<SessionId>,
         agent: Option<&str>,
@@ -504,7 +498,7 @@ impl HookChain {
     ) {
         self.chat_params_with_edits(ctx, req).await;
     }
-    pub(crate) async fn chat_params_with_edits(
+    pub async fn chat_params_with_edits(
         &self,
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
@@ -551,7 +545,7 @@ impl HookChain {
         self.dispatch_tool_before(input, None, &TurnHookGrants::default(), Path::new("."))
             .await
     }
-    pub(crate) async fn dispatch_tool_before(
+    pub async fn dispatch_tool_before(
         &self,
         input: NativeToolBeforeInput,
         eff: Option<EffectClass>,
@@ -598,7 +592,7 @@ impl HookChain {
             input: Arc::unwrap_or_clone(shared).input,
         }
     }
-    pub(crate) fn needs_before_effects(&self, n: &str, par: bool) -> bool {
+    pub fn needs_before_effects(&self, n: &str, par: bool) -> bool {
         self.entries.iter().any(|e| {
             e.handles(HookPoint::ToolExecuteBefore)
                 && e.tool_hooks
@@ -606,10 +600,10 @@ impl HookChain {
                     .map_or(par, |hs| hs.iter().any(|h| h.needs_before_effects(n, par)))
         })
     }
-    pub(crate) fn has_tool_after(&self, n: &str, eff: Option<EffectClass>) -> bool {
+    pub fn has_tool_after(&self, n: &str, eff: Option<EffectClass>) -> bool {
         self.after_entries(n, eff, None).next().is_some()
     }
-    pub(crate) fn needs_ordered_tool_after(&self, n: &str, eff: Option<EffectClass>) -> bool {
+    pub fn needs_ordered_tool_after(&self, n: &str, eff: Option<EffectClass>) -> bool {
         self.after_entries(n, eff, None).any(|e| match e {
             AfterEntry::Host(h) => h.requires_ordered_completion(),
             AfterEntry::Native(_) => true,
@@ -646,7 +640,7 @@ impl HookChain {
             .await
             .unwrap_or(input.result)
     }
-    pub(crate) async fn dispatch_tool_after(
+    pub async fn dispatch_tool_after(
         &self,
         input: NativeToolAfterInput,
         eff: Option<EffectClass>,
@@ -745,7 +739,6 @@ pub(crate) mod publish_counts {
     thread_local! {
         pub(crate) static PLUGIN_LOCKS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static ACTIVATION_LOCKS: Cell<usize> = const { Cell::new(0) };
-        pub(crate) static CAPTURE_LOCKS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static CHAIN_BUILDS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static LIVE_CLOCKS: Cell<usize> = const { Cell::new(0) };
     }
@@ -1233,13 +1226,18 @@ mod tests {
         };
         let original = vec![msg("prefix"), msg("last")];
         let tools = vec![crate::fixtures::object_tool("read", "Read")];
-        let mut req = crate::core_kernel::kernel::request::request_with_messages(
-            "sys",
+        let mut req = crate::provider::CompletionRequest {
             tools,
-            &ModelRef::new("test/model"),
-            original.clone(),
-            None,
-        );
+            model: ModelRef::new("test/model"),
+            system: Some("sys".into()),
+            messages: original.clone(),
+            temperature: None,
+            max_output_tokens: None,
+            reasoning: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
         let (tools_ptr, msgs_ptr) = (req.tools.as_ptr(), req.messages.as_ptr());
         let mut state = ChatParamsState::new(&mut req);
         state.replace_messages(ChatParamsScope::LastMessage, vec![]);

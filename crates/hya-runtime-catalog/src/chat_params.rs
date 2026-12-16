@@ -28,18 +28,18 @@ pub struct ChatParamsState<'a> {
     edits: ChatParamsEdits,
 }
 #[derive(Default)]
-pub(crate) struct ChatParamsEdits {
+pub struct ChatParamsEdits {
     history: Option<Vec<Message>>,
     last: Vec<(usize, Option<Message>)>,
-    pub(crate) tools: Option<Vec<ToolSchema>>,
-    pub(crate) untracked: bool,
+    pub tools: Option<Vec<ToolSchema>>,
+    pub untracked: bool,
 }
 impl ChatParamsEdits {
-    pub(crate) fn unchanged_messages(&self, len: usize) -> Option<usize> {
+    pub fn unchanged_messages(&self, len: usize) -> Option<usize> {
         (!(self.untracked || self.history.is_some()))
             .then(|| self.last.iter().map(|(p, _)| *p).min().unwrap_or(len))
     }
-    pub(crate) fn restore_messages(self, patched: Vec<Message>) -> Vec<Message> {
+    pub fn restore_messages(self, patched: Vec<Message>) -> Vec<Message> {
         let mut msgs = self.history.unwrap_or(patched);
         for (prefix, last) in self.last.into_iter().rev() {
             msgs.truncate(prefix);

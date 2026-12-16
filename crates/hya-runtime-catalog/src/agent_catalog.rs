@@ -1,5 +1,5 @@
+use crate::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
 use crate::bundle::{AgentRole, BundleCatalog, BundleError as E, ModelPolicy, SPAWN_ANY_AGENT};
-use crate::engine::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
 use hya_domain::domain::AgentName;
 use std::{borrow::Cow, sync::Arc};
 

@@ -223,7 +223,7 @@ impl SessionEngine {
     }
     delegate! {
         pub fn subscribe_catalog_scope_invalidations() -> broadcast::Receiver<ScopeKey> => scope_invalidations.invalidated::subscribe();
-        pub fn set_catalog_scope_cache_config(c: CatalogScopeCacheConfig) => runtime.scope_cache::set_config(c);
+        pub fn set_catalog_scope_cache_config(c: CatalogScopeCacheConfig) => runtime::set_catalog_scope_cache_config(c);
         pub fn tool_schemas() -> Vec<ToolSchema> => runtime::tool_schemas();
         pub fn runtime_registry() -> Arc<RuntimeRegistry> => runtime::clone();
     }
@@ -547,7 +547,7 @@ impl SessionEngine {
             .map(Some)
     }
     fn evict_catalog_scopes(&self) {
-        let detached = self.runtime.scope_cache.evict(|vs, _| {
+        let detached = self.runtime.scope_cache().evict(|vs, _| {
             vs.into_iter()
                 .map(|k| {
                     tracing::debug!(scope = %k, "evicting cached catalog scope");
@@ -859,7 +859,7 @@ async fn service_scope_waiter_releases_storage_before_service_completion() {
     let work = engine.service_work();
     let session = Sid::new();
     let lease = engine.service_leases.acquire(engine.bus.clone(), session);
-    let cache = &engine.runtime.scope_cache;
+    let cache = engine.runtime.scope_cache();
     let key = ScopeKey::Directory(PathBuf::from("/service-scope"));
     let waiters = work.scope_invalidations.service_waiters.clone();
     for _ in 0..2 {

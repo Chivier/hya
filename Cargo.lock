@@ -1962,6 +1962,7 @@ dependencies = [
  "hya-bundle-package",
  "hya-domain",
  "hya-model",
+ "hya-runtime-catalog",
  "hya-session",
  "hya-store",
  "hya-tool-runtime",
@@ -2189,6 +2190,30 @@ dependencies = [
  "tower",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "hya-runtime-catalog"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "futures",
+ "hashlink",
+ "hya-builtins",
+ "hya-bundle-catalog",
+ "hya-bundle-package",
+ "hya-domain",
+ "hya-model",
+ "hya-tool-runtime",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

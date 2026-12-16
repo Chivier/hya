@@ -12,13 +12,6 @@ use crate::bundle::{
     BundleCatalog, BundleCatalogEntry, BundleError as BE, ExportKind, PreparedResource,
     PreparedRuntimeKind, ResourceView,
 };
-use crate::engine::{
-    agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin},
-    bundle_apis::{BundleApiProvider, PublishedBundleApis, SourceApi, SourceApis},
-    catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopePin},
-    hooks::{HookChain, HookEntry, NativeHook},
-    permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
-};
 use crate::provider::ReasoningEffort;
 use crate::tool::{
     DuplicateName, NamedTool, PermissionPlane, PostWriteNormalizer, PostWritePlane, ResolvedTool,
@@ -32,6 +25,13 @@ use crate::tool::{
     },
     host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver},
     rewrite::Rewriter,
+};
+use crate::{
+    agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin},
+    bundle_apis::{BundleApiProvider, PublishedBundleApis, SourceApi, SourceApis},
+    catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopePin},
+    hooks::{HookChain, HookEntry, NativeHook},
+    permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{ConfigGeneration, ModelRef, SessionId, ToolName, ToolSchema};
@@ -293,26 +293,26 @@ impl RuntimeSnapshot {
     pub fn tools(&self) -> &ToolRegistrySnapshot {
         &self.tools
     }
-    pub(crate) fn published_bundle_apis(&self) -> Vec<PublishedBundleApis> {
+    pub fn published_bundle_apis(&self) -> Vec<PublishedBundleApis> {
         snap_published_apis(self)
     }
-    pub(crate) fn published_permission_modes(&self) -> Vec<PublishedPermissionMode> {
+    pub fn published_permission_modes(&self) -> Vec<PublishedPermissionMode> {
         snap_permission_modes(self)
     }
-    pub(crate) fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
+    pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
         self.sources
             .values()
             .flat_map(|s| s.commands.iter().cloned())
             .collect()
     }
     #[allow(dead_code)]
-    pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+    pub fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
         self.sources
             .values()
             .flat_map(|s| s.owner.push_services())
             .collect()
     }
-    pub(crate) fn stateful_hooks(&self) -> Option<Arc<HookChain>> {
+    pub fn stateful_hooks(&self) -> Option<Arc<HookChain>> {
         self.stateful_hooks.clone()
     }
 }
@@ -355,7 +355,7 @@ impl<C: CatalogPublisher + 'static> RuntimeInput for C {
     }
 }
 
-pub(crate) type SnapshotObserver = dyn Fn(&RuntimeRegistry) + Send + Sync;
+pub type SnapshotObserver = dyn Fn(&RuntimeRegistry) + Send + Sync;
 
 pub struct RuntimeRegistry {
     publication: Mutex<ConfigGeneration>,
@@ -364,7 +364,7 @@ pub struct RuntimeRegistry {
     publish_observers: Mutex<Vec<Weak<SnapshotObserver>>>,
     plugin_hook_generation: AtomicU64,
     scopes: Mutex<HashMap<ScopeKey, ScopeEntry>>,
-    pub(crate) scope_cache: Arc<ScopeCache>,
+    scope_cache: Arc<ScopeCache>,
     agent_model_preferences: watch::Sender<Arc<BTreeMap<String, ModelRef>>>,
     agent_model_configuration: watch::Sender<ModelCfg>,
     agent_effort_configuration: watch::Sender<Arc<BTreeMap<String, ReasoningEffort>>>,
@@ -405,13 +405,13 @@ pub struct AgentResourcePolicy {
     canonical_hook_ids: Arc<[String]>,
 }
 #[derive(Clone)]
-pub(crate) struct BoundAgentHook {
-    pub(crate) dispatcher: HookEntry,
-    pub(crate) source: Arc<dyn NativeHook>,
-    pub(crate) hook_ids: Option<Arc<[String]>>,
+pub struct BoundAgentHook {
+    pub dispatcher: HookEntry,
+    pub source: Arc<dyn NativeHook>,
+    pub hook_ids: Option<Arc<[String]>>,
 }
 #[derive(PartialEq, Eq)]
-pub(crate) enum BundleSourceIdentity {
+pub enum BundleSourceIdentity {
     Runtime([u8; 32]),
     Prepared(String),
 }
@@ -436,7 +436,7 @@ struct Place {
     scope_pin: Option<ScopePin>,
     skills_suppressed: bool,
 }
-pub(crate) struct CompiledResourceView {
+pub struct CompiledResourceView {
     tools: BTreeMap<String, ResolvedTool>,
     schemas: Vec<ToolSchema>,
     advertise: BTreeSet<String>,
@@ -1146,7 +1146,7 @@ impl RuntimeRegistry {
         registry
     }
     // Holding a registry must never extend the lifetime of a detached engine.
-    pub(crate) fn observe_publications(
+    pub fn observe_publications(
         &self,
         initial: &Arc<RuntimeSnapshot>,
         observer: impl Fn(&Self) + Send + Sync + 'static,
@@ -1172,10 +1172,10 @@ impl RuntimeRegistry {
             observer(self);
         }
     }
-    pub(crate) fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
+    pub fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.publisher.load()
     }
-    pub(crate) fn known_bundle_tools_snapshot(&self) -> Arc<BTreeSet<String>> {
+    pub fn known_bundle_tools_snapshot(&self) -> Arc<BTreeSet<String>> {
         self.known_bundle_tools.load_full()
     }
     pub fn with_pure_skills(mut self, pure: bool) -> Self {
@@ -1213,7 +1213,7 @@ impl RuntimeRegistry {
     pub fn bind_scoped(&self, s: &CatalogScope, w: &Path) -> RefRes<TurnBinding> {
         self.bind_for_engine(s, w, false, self.pin_catalog_scope(s.key()), true)
     }
-    pub(crate) fn bind_scoped_with_skills(
+    pub fn bind_scoped_with_skills(
         &self,
         s: &CatalogScope,
         w: &Path,
@@ -1221,7 +1221,7 @@ impl RuntimeRegistry {
     ) -> RefRes<TurnBinding> {
         self.bind_inner(s, w, false, true, Some(d), self.pin_catalog_scope(s.key()))
     }
-    pub(crate) fn bind_for_engine(
+    pub fn bind_for_engine(
         &self,
         s: &CatalogScope,
         w: &Path,
@@ -1254,7 +1254,16 @@ impl RuntimeRegistry {
     pub fn scope_overlay(&self, k: &ScopeKey) -> Option<Arc<ScopeOverlay>> {
         lock(&self.scopes).get(k).map(|e| Arc::clone(&e.overlay))
     }
-    pub(crate) fn pin_catalog_scope(&self, k: ScopeKey) -> Option<ScopePin> {
+    pub fn set_catalog_scope_cache_config(
+        &self,
+        config: crate::catalog_scope::CatalogScopeCacheConfig,
+    ) {
+        self.scope_cache.set_config(config);
+    }
+    pub fn scope_cache(&self) -> &Arc<ScopeCache> {
+        &self.scope_cache
+    }
+    pub fn pin_catalog_scope(&self, k: ScopeKey) -> Option<ScopePin> {
         (k != ScopeKey::Global)
             .then(|| self.scope_cache.pin(k, &self.scope_cache.admit()))
             .flatten()
@@ -1262,7 +1271,7 @@ impl RuntimeRegistry {
     pub fn publish_agent_effort_configuration(&self, e: BTreeMap<String, ReasoningEffort>) {
         self.agent_effort_configuration.send_replace(Arc::new(e));
     }
-    pub(crate) fn agent_effort_configuration(&self) -> Arc<BTreeMap<String, ReasoningEffort>> {
+    pub fn agent_effort_configuration(&self) -> Arc<BTreeMap<String, ReasoningEffort>> {
         Arc::clone(&self.agent_effort_configuration.borrow())
     }
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
@@ -1280,7 +1289,7 @@ impl RuntimeRegistry {
     pub fn published_permission_modes(&self) -> Vec<PublishedPermissionMode> {
         snap_permission_modes(&self.active())
     }
-    pub(crate) fn publication_generation(&self) -> ConfigGeneration {
+    pub fn publication_generation(&self) -> ConfigGeneration {
         *lock(&self.publication)
     }
     pub fn base_catalog(&self) -> Arc<AgentCatalog> {
@@ -1290,7 +1299,7 @@ impl RuntimeRegistry {
         self.global_plugin_chain()
             .map_or_else(Vec::new, |h| h.entries().to_vec())
     }
-    pub(crate) fn native_hook_chain(&self, stateful: bool) -> Option<Arc<HookChain>> {
+    pub fn native_hook_chain(&self, stateful: bool) -> Option<Arc<HookChain>> {
         let a = self.active();
         if stateful {
             a.stateful_hooks.clone()
@@ -1299,14 +1308,14 @@ impl RuntimeRegistry {
         }
     }
     #[allow(dead_code)]
-    pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+    pub fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
         self.active()
             .sources
             .values()
             .flat_map(|s| s.owner.push_services())
             .collect()
     }
-    pub(crate) fn plugin_hook_generation(&self) -> u64 {
+    pub fn plugin_hook_generation(&self) -> u64 {
         self.plugin_hook_generation.load(Ordering::Acquire)
     }
     fn active(&self) -> Arc<RuntimeSnapshot> {
@@ -1369,10 +1378,10 @@ impl RuntimeRegistry {
         b.snapshot = Arc::new(cand.into_snapshot(g, b.snapshot.base_tools.clone())?);
         Ok(())
     }
-    pub(crate) fn set_session_sources(&self, session: SessionId, sources: Vec<RuntimeSource>) {
+    pub fn set_session_sources(&self, session: SessionId, sources: Vec<RuntimeSource>) {
         self.replace_session_sources(session, SessionEntry::new(sources, None), None);
     }
-    pub(crate) fn lease_session_sources(
+    pub fn lease_session_sources(
         self: &Arc<Self>,
         session: SessionId,
         sources: Vec<RuntimeSource>,
@@ -1497,11 +1506,7 @@ impl RuntimeRegistry {
         self.notify_publish_observers();
         Ok(next)
     }
-    pub(crate) fn bind_session_sources(
-        &self,
-        s: SessionId,
-        mut b: TurnBinding,
-    ) -> RefRes<TurnBinding> {
+    pub fn bind_session_sources(&self, s: SessionId, mut b: TurnBinding) -> RefRes<TurnBinding> {
         let mut c = lock(&self.session_sources);
         let Some(SessionEntry {
             sources, composed, ..
@@ -1559,10 +1564,8 @@ impl RuntimeRegistry {
                 let dir = (!w.as_os_str().is_empty()).then_some(w);
                 let (dir, rs) = match br {
                     Some(rs) => (
-                        dir.filter(|d| {
-                            crate::engine::catalog_scope::trusted_workdir(d, scope.roots(), rs)
-                        })
-                        .or_else(|| rs.first().map(PathBuf::as_path)),
+                        dir.filter(|d| crate::catalog_scope::trusted_workdir(d, scope.roots(), rs))
+                            .or_else(|| rs.first().map(PathBuf::as_path)),
                         rs,
                     ),
                     None if managed => (None, &[] as &[PathBuf]),
@@ -1753,7 +1756,7 @@ impl RuntimeRegistry {
         self.notify_publish_observers();
         Ok(snap)
     }
-    pub(crate) fn bundles_outdated(&self, key: &ScopeKey, pin: &BundleSelection) -> bool {
+    pub fn bundles_outdated(&self, key: &ScopeKey, pin: &BundleSelection) -> bool {
         let (_p, scopes) = (lock(&self.publication), lock(&self.scopes));
         if let Some(e) = scopes.get(key).filter(|e| !e.inherits_base_catalog) {
             !pin.matches(
@@ -1775,7 +1778,7 @@ impl RuntimeRegistry {
             )
         }
     }
-    pub(crate) fn bind_bundle_selection(
+    pub fn bind_bundle_selection(
         &self,
         mut b: TurnBinding,
         sel: &BundleSelection,
@@ -1838,9 +1841,9 @@ impl RuntimeRegistry {
         self.compose_binding(&mut b, cand)?;
         Ok(b)
     }
-    pub(crate) fn global_plugin_chain(&self) -> Option<Arc<HookChain>> {
+    pub fn global_plugin_chain(&self) -> Option<Arc<HookChain>> {
         #[cfg(test)]
-        crate::engine::hooks::publish_counts::PLUGIN_LOCKS.with(|n| n.set(n.get() + 1));
+        crate::hooks::publish_counts::PLUGIN_LOCKS.with(|n| n.set(n.get() + 1));
         self.active().global_plugin_hooks.clone()
     }
 }
@@ -1872,7 +1875,7 @@ impl AgentResourcePolicy {
     }
 }
 #[derive(Default)]
-pub(crate) struct BundleSelection(BTreeMap<String, SelectedBundle>);
+pub struct BundleSelection(BTreeMap<String, SelectedBundle>);
 struct SelectedBundle(BundleCatalogEntry, Option<RuntimeSource>, Option<PathBuf>);
 impl SelectedBundle {
     fn matches(&self, src: Option<&RuntimeSource>, digest: &str) -> bool {
@@ -1891,7 +1894,7 @@ impl SelectedBundle {
     }
 }
 impl BundleSelection {
-    pub(crate) fn retains_hook(&self, hook: &Arc<dyn NativeHook>) -> bool {
+    pub fn retains_hook(&self, hook: &Arc<dyn NativeHook>) -> bool {
         self.0
             .values()
             .filter_map(|b| b.1.as_ref())
@@ -1920,7 +1923,7 @@ impl BundleSelection {
 }
 
 impl TurnBinding {
-    pub(crate) fn drivers_named<'a>(
+    pub fn drivers_named<'a>(
         &'a self,
         name: &'a str,
     ) -> impl Iterator<Item = (&'a str, &'a dyn NativeDriver)> {
@@ -1934,19 +1937,19 @@ impl TurnBinding {
     }
 
     getters! {
-        pub(crate) rewriters -> &[Arc<dyn Rewriter>] : snapshot.rewriters;
-        pub(crate) post_write -> &PostWritePlane : snapshot.post_write;
-        pub(crate) uri_plane -> &UriSchemaPlane : snapshot.uri_plane;
+        pub rewriters -> &[Arc<dyn Rewriter>] : snapshot.rewriters;
+        pub post_write -> &PostWritePlane : snapshot.post_write;
+        pub uri_plane -> &UriSchemaPlane : snapshot.uri_plane;
         pub workdir -> &Path : place.workdir;
         pub scope -> &CatalogScope : place.scope;
         pub project_bundle_dirs -> &BTreeMap<String, PathBuf> : place.project_bundle_dirs;
         pub agent_catalog -> &AgentCatalog : snapshot.catalog;
         pub masks -> &SMap : snapshot.masks;
         pub schemes -> &BTreeMap<String, SchemeBinding> : snapshot.schemes;
-        pub(crate) tools -> &ToolRegistrySnapshot : snapshot.tools;
+        pub tools -> &ToolRegistrySnapshot : snapshot.tools;
     }
     getters!(val
-        pub(crate) binding_revision -> u64 : place.binding_revision;
+        pub binding_revision -> u64 : place.binding_revision;
         pub generation -> ConfigGeneration : snapshot.generation;
     );
     getters!(deref pub trusted_skill_roots -> Option<&[PathBuf]> : place.trusted_skill_roots;);
@@ -1954,7 +1957,7 @@ impl TurnBinding {
     pub(crate) fn snapshot_arc(&self) -> Arc<RuntimeSnapshot> {
         Arc::clone(&self.snapshot)
     }
-    pub(crate) fn with_workdir(&self, workdir: PathBuf) -> Self {
+    pub fn with_workdir(&self, workdir: PathBuf) -> Self {
         if self.place.workdir == workdir {
             return self.clone();
         }
@@ -1978,7 +1981,7 @@ impl TurnBinding {
             }),
         }
     }
-    pub(crate) fn scope_pin(&self) -> Option<ScopePin> {
+    pub fn scope_pin(&self) -> Option<ScopePin> {
         self.place.scope_pin.clone()
     }
     pub fn scoped_permission(&self) -> Option<&PermissionPlane> {
@@ -2065,7 +2068,7 @@ impl TurnBinding {
             .map(|h| h.dispatcher)
             .collect()
     }
-    pub(crate) fn compile_agent_resources(
+    pub fn compile_agent_resources(
         &self,
         p: &AgentResourcePolicy,
     ) -> BRes<Arc<CompiledResourceView>> {
@@ -2119,7 +2122,7 @@ impl TurnBinding {
             },
         )
     }
-    pub(crate) fn project_agent_effort(&self, id: &str) -> Option<Option<ReasoningEffort>> {
+    pub fn project_agent_effort(&self, id: &str) -> Option<Option<ReasoningEffort>> {
         let def = self.agent_catalog().resolve(id)?;
         let bid = def.origin.bundle_id()?;
         self.project_bundle_dirs().contains_key(bid).then(|| {
@@ -2151,7 +2154,7 @@ impl TurnBinding {
             .filter(|s| s.stateful && !pdirs.contains_key(&s.id.configured_id))
             .flat_map(|s| &s.native_hooks)
     }
-    pub(crate) fn stateful_native_hook_chain(&self) -> Option<Arc<HookChain>> {
+    pub fn stateful_native_hook_chain(&self) -> Option<Arc<HookChain>> {
         if self.project_bundle_dirs().is_empty() {
             return self.snapshot.stateful_hooks.clone();
         }
@@ -2183,7 +2186,7 @@ impl TurnBinding {
                 }
             })
     }
-    pub(crate) fn scope_hooks_for_agent(&self, agent: &str) -> Vec<BoundAgentHook> {
+    pub fn scope_hooks_for_agent(&self, agent: &str) -> Vec<BoundAgentHook> {
         let (global, stateful) = (
             self.global_plugin_hooks(),
             self.installed_stateful_hooks().collect::<Vec<_>>(),
@@ -2236,7 +2239,7 @@ impl TurnBinding {
         };
         (!hs.is_empty()).then(|| Arc::new(HookChain::new(hs)))
     }
-    pub(crate) fn bundle_selection(&self, stateless: bool) -> BundleSelection {
+    pub fn bundle_selection(&self, stateless: bool) -> BundleSelection {
         let mut map = BTreeMap::new();
         for entry in self.bundle_catalog().entries() {
             let id = entry.bundle().identity().id.clone();
@@ -2255,10 +2258,7 @@ impl TurnBinding {
         }
         BundleSelection(map)
     }
-    pub(crate) fn sidecar_source_identity(
-        &self,
-        agent: &str,
-    ) -> Option<(String, BundleSourceIdentity)> {
+    pub fn sidecar_source_identity(&self, agent: &str) -> Option<(String, BundleSourceIdentity)> {
         let def = self.resolve_agent(agent)?;
         let id = def.origin.bundle_id()?;
         let ident = match self.snapshot.sources.get(&RuntimeSourceId::bundle(id)) {
@@ -2422,7 +2422,7 @@ impl TurnBinding {
         cache.insert(sid.into(), Arc::new((policy.clone(), by_kind, ids)));
         Ok(policy)
     }
-    pub(crate) fn compile_agent_resources_with_sidecar_tools(
+    pub fn compile_agent_resources_with_sidecar_tools(
         &self,
         policy: &AgentResourcePolicy,
         sidecar_tools: &[ResolvedTool],
@@ -2944,7 +2944,7 @@ impl TurnBinding {
 }
 
 impl CompiledResourceView {
-    pub(crate) fn visitor(tools: Vec<ResolvedTool>) -> Self {
+    pub fn visitor(tools: Vec<ResolvedTool>) -> Self {
         let tools: BTreeMap<_, _> = tools
             .into_iter()
             .map(|r| (r.tool.name().to_owned(), r))
@@ -2958,23 +2958,23 @@ impl CompiledResourceView {
             skill_facade_selected: false,
         }
     }
-    getters!(pub(crate) skills -> &[SkillCatalogEntry] : skills;);
-    pub(crate) fn advertises(&self, n: &str) -> bool {
+    getters!(pub skills -> &[SkillCatalogEntry] : skills;);
+    pub fn advertises(&self, n: &str) -> bool {
         self.advertise.is_empty() || self.advertise.contains(n) || self.undeniable.contains(n)
     }
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.schemas.clone()
     }
-    pub(crate) fn has_tool_permission(&self, p: ToolPermission) -> bool {
+    pub fn has_tool_permission(&self, p: ToolPermission) -> bool {
         self.tools.values().any(|r| r.permission == p)
     }
-    pub(crate) fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
+    pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
         self.tools.get(n).cloned()
     }
-    pub(crate) fn skill_plane(&self) -> SkillPlane {
+    pub fn skill_plane(&self) -> SkillPlane {
         SkillPlane::from_snapshot(self.skills.clone())
     }
-    pub(crate) fn directory_skills_prompt_section(&self) -> Option<String> {
+    pub fn directory_skills_prompt_section(&self) -> Option<String> {
         skill_index(
             "Skills found at session start; use the skill tool to load a current skill:",
             self.skills
@@ -2982,7 +2982,7 @@ impl CompiledResourceView {
                 .filter(|e| e.origin != SkillCatalogOrigin::Virtual && !e.disable_model_invocation),
         )
     }
-    pub(crate) fn skills_prompt_section(&self) -> Option<String> {
+    pub fn skills_prompt_section(&self) -> Option<String> {
         let sks: Vec<_> = self
             .skills
             .iter()
@@ -3641,12 +3641,7 @@ fn assign_kind(
             }
             continue;
         }
-        if [
-            crate::core_kernel::kernel::tools::REWRITE,
-            crate::core_kernel::kernel::tools::TODO,
-        ]
-        .contains(&pn.as_str())
-        {
+        if crate::tool::is_reserved_kernel_tool(pn) {
             return Err(invalid(
                 bid,
                 format!(
@@ -3693,12 +3688,12 @@ mod tests {
     }
 
     fn registry() -> RuntimeRegistry {
-        let tools = crate::engine::test_support::standard_with_stand_ins(&["read", "edit"]);
+        let tools = crate::test_support::standard_with_stand_ins(&["read", "edit"]);
         let cat = Arc::new(
             AgentCatalog::new(Arc::new(BundleCatalog::from_entries([]).unwrap())).unwrap(),
         );
         let reg = RuntimeRegistry::new(tools, cat);
-        reg.set_known_bundle_tools(crate::engine::test_support::first_party_declared_tools());
+        reg.set_known_bundle_tools(crate::test_support::first_party_declared_tools());
         reg
     }
 
@@ -3857,9 +3852,7 @@ mod tests {
         let reg = registry();
         let perm = PermissionPlane::new(crate::tool::PermissionPolicy::default()).0;
         let b1 = reg.bind_turn(Path::new(".")).unwrap();
-        let p = b1
-            .agent_resource_policy(crate::engine::BARE_AGENT_ID)
-            .unwrap();
+        let p = b1.agent_resource_policy(crate::BARE_AGENT_ID).unwrap();
         let view = b1.compile_agent_resources(&p).unwrap();
         assert!(view.resolve_tool("read").is_some() && view.resolve_tool("edit").is_some());
         let fp1 = b1.semantic_fingerprint_v1(&perm);
@@ -3871,7 +3864,7 @@ mod tests {
                 .semantic_fingerprint_v1(&perm)
         );
         reg.publish_agent_model_configuration(AgentModelConfiguration {
-            builtin: BTreeMap::from([(crate::engine::BARE_AGENT_ID.into(), ModelRef::new("p/m"))]),
+            builtin: BTreeMap::from([(crate::BARE_AGENT_ID.into(), ModelRef::new("p/m"))]),
             bundles: BTreeMap::new(),
         });
         assert_ne!(

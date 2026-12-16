@@ -1,8 +1,18 @@
 //! Interfaces retained by a published source for its entire lifetime.
-use super::{chat_params::ChatParamsHook, service_activity::PushService, tool_hooks::HostToolHook};
-use crate::tool::{ToolRegistry, ToolRegistrySnapshot, host_runtime::NativeDriver};
+use super::{chat_params::ChatParamsHook, tool_hooks::HostToolHook};
+use crate::tool::{
+    ToolRegistry, ToolRegistrySnapshot,
+    host_runtime::{HostError, NativeDriver},
+};
 use futures::future::BoxFuture;
 use std::sync::Arc;
+
+use hya_domain::domain::SessionId;
+
+pub trait PushService: Send + Sync {
+    fn cancel_session<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<bool, HostError>>;
+    fn wait_session_idle<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<(), HostError>>;
+}
 
 pub trait RuntimeSourceOwner: Send + Sync {
     fn chat_params_hook(&self) -> Option<&dyn ChatParamsHook> {

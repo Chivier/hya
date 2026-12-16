@@ -1,15 +1,8 @@
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
-use crate::tool::host_runtime::HostError;
-use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio_util::sync::CancellationToken;
-
-pub trait PushService: Send + Sync {
-    fn cancel_session<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<bool, HostError>>;
-    fn wait_session_idle<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<(), HostError>>;
-}
 
 #[derive(Default)]
 pub(crate) struct ServiceActivity(Mutex<HashMap<SessionId, (usize, CancellationToken)>>);

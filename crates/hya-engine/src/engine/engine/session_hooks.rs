@@ -84,8 +84,11 @@ impl SessionEngine {
         s: SessionId,
     ) -> Option<(Arc<HookChain>, Option<ScopePin>)> {
         #[cfg(test)]
-        crate::engine::hooks::publish_counts::CAPTURE_LOCKS.with(|n| n.set(n.get() + 1));
-        let (cache, adm) = (&self.runtime.scope_cache, self.runtime.scope_cache.admit());
+        CAPTURE_LOCKS.with(|n| n.set(n.get() + 1));
+        let (cache, adm) = (
+            self.runtime.scope_cache(),
+            self.runtime.scope_cache().admit(),
+        );
         let cap = self.session_bundle_hooks.read();
         let c = cap.entries.get(&s)?;
         Some((c.chain.clone()?, cache.pin(c.scope.clone(), &adm)))
@@ -259,8 +262,8 @@ impl SessionEngine {
         }
         let bundle = if remove {
             let (cache, adm, map) = (
-                &self.runtime.scope_cache,
-                self.runtime.scope_cache.admit(),
+                self.runtime.scope_cache(),
+                self.runtime.scope_cache().admit(),
                 &self.session_bundle_hooks,
             );
             let edit = map.edits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -316,12 +319,14 @@ impl SessionEngine {
 }
 
 #[cfg(test)]
+thread_local! { static CAPTURE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::core_kernel::kernel::Emit;
     use crate::engine::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
-    use crate::engine::hooks::publish_counts::CAPTURE_LOCKS;
     use hya_domain::domain::Event;
     use std::time::Duration;
 

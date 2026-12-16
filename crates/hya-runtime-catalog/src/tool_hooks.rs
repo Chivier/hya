@@ -72,7 +72,7 @@ enum Observation {
 }
 type HookGrants = Arc<AsyncMutex<Vec<CachedGrant>>>;
 #[derive(Clone, Default)]
-pub(crate) struct TurnHookGrants(Arc<Mutex<HashMap<u64, HookGrants>>>);
+pub struct TurnHookGrants(Arc<Mutex<HashMap<u64, HookGrants>>>);
 struct CachedGrant(String, Option<EffectClass>, Option<PathBuf>);
 impl CachedGrant {
     fn matches(&self, inp: &NativeToolBeforeInput, eff: Option<EffectClass>, wd: &Path) -> bool {
