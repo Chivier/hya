@@ -1276,6 +1276,22 @@ pub struct ProviderOAuthRevokeResult {
     pub error: Option<ProviderOAuthErrorWire>,
 }
 
+impl From<&Resource> for WireResource {
+    fn from(r: &Resource) -> Self {
+        match r {
+            Resource::Tool(s) => Self::Tool { value: s.clone() },
+            Resource::Path(s) => Self::Path { value: s.clone() },
+            Resource::Glob(s) => Self::Glob { value: s.clone() },
+            Resource::Command(s) => Self::Command { value: s.clone() },
+            Resource::Agent(s) => Self::Agent { value: s.clone() },
+            Resource::Url(s) => Self::Url { value: s.clone() },
+            Resource::WebSearch(s) => Self::WebSearch { value: s.clone() },
+            Resource::Skill(s) => Self::Skill { value: s.clone() },
+            Resource::Any => Self::Any,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -1471,22 +1487,6 @@ mod tests {
             ] {
                 assert!(!output.contains(secret));
             }
-        }
-    }
-}
-
-impl From<&Resource> for WireResource {
-    fn from(r: &Resource) -> Self {
-        match r {
-            Resource::Tool(s) => Self::Tool { value: s.clone() },
-            Resource::Path(s) => Self::Path { value: s.clone() },
-            Resource::Glob(s) => Self::Glob { value: s.clone() },
-            Resource::Command(s) => Self::Command { value: s.clone() },
-            Resource::Agent(s) => Self::Agent { value: s.clone() },
-            Resource::Url(s) => Self::Url { value: s.clone() },
-            Resource::WebSearch(s) => Self::WebSearch { value: s.clone() },
-            Resource::Skill(s) => Self::Skill { value: s.clone() },
-            Resource::Any => Self::Any,
         }
     }
 }
