@@ -563,6 +563,8 @@ async fn open_peers(
 struct Backend {
     spec: Option<daemon::DaemonSpec>,
     url: Mutex<String>,
+    /// The daemon at `url` predates `CreateTurnRequest.await_background_work`.
+    no_follow: AtomicBool,
 }
 impl Backend {
     /// The URL of the daemon now serving the database. With `start`, launch one when none
@@ -587,6 +589,9 @@ impl Backend {
                 .ok_or_else(|| Error::internal_error().data("the hya daemon is not running"))?
                 .url
         };
+        if *lock(&self.url) != url {
+            self.no_follow.store(false, Relaxed);
+        }
         lock(&self.url).clone_from(&url);
         Ok(url)
     }
@@ -1641,7 +1646,7 @@ async fn run_turn(
             if cancel.is_cancelled() {
                 return cancelled();
             }
-            match sdk.create_turn(sid, kind.clone()).await {
+            match create_turn(session, &sdk, kind.clone()).await {
                 Ok(t) => break 'admit t,
                 Err(SdkError::Api { code, .. }) if code == "session_busy" => {}
                 Err(e) => return Err(api(e)),
@@ -1681,6 +1686,7 @@ async fn run_turn(
         }
     };
     let mut out = Output::new(session, client, turn.id.clone(), wm, wants);
+    out.16 = !session.backend.no_follow.load(Relaxed);
     let res = async {
         // Backfill only pre-turn events here; applying this turn's durable
         // events before its live stream could put Applied ahead of Progress.
@@ -1700,6 +1706,26 @@ async fn run_turn(
         let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
     }
     res.map(|reason| PromptResponse::new(reason).usage(out.10))
+}
+
+/// Admit `kind` as a turn that stays open until the background jobs and
+/// subagents it starts have finished and their results have been reported
+/// (`await_background_work`), so `session/prompt` ends with the real end of
+/// the work. A daemon that predates that field gets a plain turn.
+async fn create_turn(
+    session: &Session,
+    sdk: &Sdk,
+    kind: pb::create_turn_request::Kind,
+) -> SdkRes<pb::TurnInfo> {
+    if !session.backend.no_follow.load(Relaxed) {
+        if let Some(t) =
+            crate::headless::create_turn_awaiting_work(sdk, &session.id, kind.clone()).await?
+        {
+            return Ok(t);
+        }
+        session.backend.no_follow.store(true, Relaxed);
+    }
+    sdk.create_turn(&session.id, kind).await
 }
 
 async fn run_compact(
@@ -1805,10 +1831,12 @@ struct Output<'a>(
     HashMap<String, BoxFuture<'a, Result<()>>>,
     crate::headless::Asks,
     Option<Usage>,
-    Option<String>,       // Assistant message that owns this turn’s usage.
+    Option<String>,       // Latest assistant message of this turn.
     Option<CompactionId>, // Active ACP compaction, if any.
     bool,                 // A compaction ended without a fold; its outcome is still open.
     Option<UsageUpdate>,  // Latest context usage sent this turn; refreshed with cost at the end.
+    HashSet<String>,      // Assistant messages of this turn, wake-up turns included.
+    bool,                 // The turn awaits background work: wake-up turns belong to this prompt.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -1828,6 +1856,8 @@ impl<'a> Output<'a> {
             None,
             false,
             None,
+            HashSet::new(),
+            false,
         )
     }
 
@@ -2034,13 +2064,20 @@ impl<'a> Output<'a> {
                 }
             }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
-            Some(P::MessageStarted(m)) if own && !manual && m.role == Role::User as i32 => {
+            // A later user message starts another turn. With `await_background_work`
+            // the session admits no other prompt until this one ends, so it is a
+            // wake-up turn reporting background work (a job notice, subagent mail):
+            // its output belongs to this prompt.
+            Some(P::MessageStarted(m))
+                if own && !manual && !self.16 && m.role == Role::User as i32 =>
+            {
                 self.3 = false
             }
-            // Turn IDs identify user messages; usage belongs to the first assistant
-            // message that follows. The kernel reuses it across tool-call rounds.
+            // Turn IDs identify user messages; usage belongs to the assistant messages
+            // that follow. The kernel reuses one across a turn's tool-call rounds.
             Some(P::MessageStarted(m)) if own && self.3 && m.role == Role::Assistant as i32 => {
-                self.11.get_or_insert_with(|| m.message.clone());
+                self.11 = Some(m.message.clone());
+                self.15.insert(m.message.clone());
             }
             Some(P::PermissionRequested(p)) if self.3 => {
                 if let Some(a) = &p.interaction {
@@ -2072,8 +2109,8 @@ impl<'a> Output<'a> {
             && own
             && !t.message.is_empty()
         {
-            if let Some(message) = self.11.as_deref() {
-                record_turn_usage(&mut self.10, message, t);
+            if self.15.contains(&t.message) {
+                record_turn_usage(&mut self.10, &t.message, t);
             }
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
@@ -2715,6 +2752,7 @@ pub(super) async fn run(db: String, flags: crate::app::RunFlags, temp: bool) -> 
         backend: Arc::new(Backend {
             spec: Some(spec),
             url: Mutex::new(url),
+            no_follow: AtomicBool::default(),
         }),
         model,
         temp,
@@ -3389,6 +3427,7 @@ mod tests {
             backend: Arc::new(Backend {
                 url: Mutex::new(url.clone()),
                 spec: None,
+                no_follow: AtomicBool::default(),
             }),
             ..Default::default()
         };

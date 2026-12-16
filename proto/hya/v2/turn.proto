@@ -107,6 +107,17 @@ message CreateTurnRequest {
     // Admit a direct shell execution.
     ShellTurn shell = 4;
   }
+  // Prompt and command turns only. Keep the turn open after its last model
+  // round until the background work it leaves behind has finished and been
+  // reported: finite background jobs of the session (not `service` jobs),
+  // turns of its subagent sessions, and the wake-up turns that deliver their
+  // results to this session. `WaitTurn` then reports the outcome of the last
+  // of those turns, and the session stays busy for new turns until then.
+  // Cancelling the turn also cancels that work: it stops the session's
+  // finite jobs and subagent turns and cancels session service work such as
+  // title generation. Servers that predate the field reject it with
+  // `invalid_argument`.
+  bool await_background_work = 5;
 }
 
 message CreateTurnResponse {

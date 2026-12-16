@@ -211,6 +211,9 @@ The environment variable `HYA_JOB_ID` holds the job id.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
   segment), and `/jobs` lists the session's jobs, tagging services, terminal jobs, and
   `notify` patterns.
+- **ACP.** Under `hya acp`, `session/prompt` stays open while a finite job runs and ends
+  after the turn that reports it; cancelling the prompt stops the job. See
+  [Background work in editors](../guide/editor-integration.md#background-work-and-the-end-of-a-prompt).
 
 ### When the hya process dies
 
