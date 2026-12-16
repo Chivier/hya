@@ -897,11 +897,25 @@ async fn ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped() {
     assert_ne!(pre_obj["ephemeral"], true);
     let pretitled = id_str(&pre_obj["id"]);
 
+    let parent = create_session_id(&app, json!({"workdir": wd, "ephemeral": true})).await;
+    let parent_watch = watch_session(&app, &parent).await;
+    let kept = create_session_id(&app, json!({"parent": parent, "title": "Keep"})).await;
+    let _child_watch = watch_session(&app, &kept).await;
+    run_prompt(&app, &kept, "keep").await;
+    let messages = format!("/v2/sessions/{kept}/messages");
+    let history = ok_get(&app, &messages).await["messages"].clone();
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    drop(parent_watch);
     drop(watchers);
     for s in [&plain, &child, &pretitled] {
         drop(watch_session(&app, s).await);
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_ne!(
+        ok_get(&app, &format!("/v2/sessions/{parent}")).await["ephemeral"],
+        true
+    );
+    assert_eq!(ok_get(&app, &messages).await["messages"], history);
     for s in [
         &prompted, &titled, &archived, &forked, &plain, &child, &pretitled,
     ] {
@@ -1179,18 +1193,18 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
 async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewatched() {
     let dir = support::tempdir("ephemeral-sweep");
     let db = dir.join("sessions.db").to_string_lossy().into_owned();
-    let (abandoned, rewatched, used, plain) = {
+    let (abandoned, rewatched, used, plain, parent, child) = {
         let (engine, _) = engine_on(
             SessionStore::connect(&db).await.unwrap(),
             TextProvider,
             PermissionPolicy::default(),
         );
         let mut ids = Vec::new();
-        for _ in 0..4 {
+        for i in 0..6 {
             ids.push(
                 engine
                     .create(crate::fixtures::project(
-                        None,
+                        (i == 5).then(|| ids[4]),
                         "build",
                         "fake",
                         std::env::temp_dir().to_string_lossy().into_owned(),
@@ -1203,7 +1217,9 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
             engine.set_session_ephemeral(id, true).await.unwrap();
         }
         engine.set_title(ids[2], "Used".into()).await.unwrap();
-        (ids[0], ids[1], ids[2], ids[3])
+        // Older databases can still mark a parent with a child as ephemeral.
+        engine.set_session_ephemeral(ids[4], true).await.unwrap();
+        (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5])
     };
     let app = router(
         ephemeral_state(
@@ -1219,7 +1235,7 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
     let viewer = watch_session(&app, &rewatched.to_string()).await;
     assert!(gone_within(&app, &abandoned.to_string(), Duration::from_secs(2)).await);
     tokio::time::sleep(Duration::from_millis(60)).await;
-    for s in [rewatched, used, plain] {
+    for s in [rewatched, used, plain, parent, child] {
         assert!(session_exists(&app, &s.to_string()).await);
     }
     drop(viewer);

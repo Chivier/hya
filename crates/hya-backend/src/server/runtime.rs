@@ -953,6 +953,24 @@ async fn reap(st: &ServerState, c: Check) {
         if !p.session.ephemeral {
             return;
         }
+        // Older databases can contain ephemeral roots with persistent children.
+        match st.store().list_child_sessions(c.session).await {
+            Ok(children) if children.is_empty() => {}
+            Ok(_) => {
+                if let Err(error) = st.engine.set_session_ephemeral(c.session, false).await {
+                    tracing::warn!(session = %c.session, %error, "failed to retain ephemeral parent");
+                    st.watchers.schedule(c.session, Wait::Unwatched);
+                } else {
+                    st.watchers.forget(&c);
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a child lookup failure");
+                st.watchers.schedule(c.session, Wait::Unwatched);
+                return;
+            }
+        }
         let Some(mut r) = st.watchers.begin_reap(&c) else {
             return;
         };
