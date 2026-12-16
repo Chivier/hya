@@ -1817,7 +1817,7 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
     );
     assert!(
         store
-            .get_bundle_claim_at("test", "active", hya_native_v3_wire::domain::now_millis())
+            .get_bundle_claim_at("test", "active", hya_domain::domain::now_millis())
             .await
             .unwrap()
             .is_none()
@@ -2146,7 +2146,7 @@ mod projection_contention {
     use super::*;
     #[tokio::test]
     async fn projection_mutation_allocations() {
-        use hya_native_v3_wire::domain::{MessageId, PartId, Role};
+        use hya_domain::domain::{MessageId, PartId, Role};
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
         let queue = store.write_queue.as_ref().unwrap();
         for messages in [16, 256] {

@@ -1,12 +1,12 @@
 use std::{path::Path, sync::Arc};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Event, Message, MessageId, ModelRef, Projection, SessionId, TokenUsage,
     context::ReasoningReplayPolicy, context_tokens::TokenAccountingMode,
 };
 
-pub use hya_native_v3_wire::domain::tool_error::ToolError;
+pub use hya_domain::domain::tool_error::ToolError;
 
 pub const DEFAULT_COMPACT_MAX_CONTEXT: u32 = 400_000;
 

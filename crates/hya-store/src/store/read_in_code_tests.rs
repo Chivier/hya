@@ -4,7 +4,7 @@ use super::*;
 use crate::store::SessionStore;
 use crate::test_alloc::ALLOCATED;
 use crate::test_store::TestLog as _;
-use hya_native_v3_wire::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
+use hya_domain::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
 use std::cell::RefCell;
 use std::hint::black_box;
 use std::sync::Mutex;
@@ -438,12 +438,12 @@ fn changed(session: SessionId, paths: &[(&str, bool)]) -> Event {
         call: None,
         files: paths
             .iter()
-            .map(|(path, created)| hya_native_v3_wire::domain::FileChange {
+            .map(|(path, created)| hya_domain::domain::FileChange {
                 path: (*path).into(),
                 before: if *created {
-                    hya_native_v3_wire::domain::FileState::Absent
+                    hya_domain::domain::FileState::Absent
                 } else {
-                    hya_native_v3_wire::domain::FileState::Stored {
+                    hya_domain::domain::FileState::Stored {
                         hash: "hash".into(),
                         size: 1,
                     }
@@ -499,8 +499,8 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
         store: &SessionStore,
         project: ProjectId,
         exclude: Option<SessionId>,
-    ) -> hya_native_v3_wire::domain::ProjectChanges {
-        hya_native_v3_wire::domain::ProjectChanges {
+    ) -> hya_domain::domain::ProjectChanges {
+        hya_domain::domain::ProjectChanges {
             sessions: store
                 .project_session_changes(project, 30, 200, exclude)
                 .await
@@ -581,7 +581,7 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
     writer.delete_session(a).await.unwrap();
     assert_eq!(
         results(&reader, project, None).await,
-        hya_native_v3_wire::domain::ProjectChanges::default()
+        hya_domain::domain::ProjectChanges::default()
     );
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM session_file_change")
         .fetch_one(&reader.read_pool)
@@ -924,9 +924,9 @@ async fn read_in_code_project_changes() {
                                 session,
                                 message,
                                 call: None,
-                                files: vec![hya_native_v3_wire::domain::revert::FileChange {
+                                files: vec![hya_domain::domain::revert::FileChange {
                                     path: format!("/bench/{index}/{event}"),
-                                    before: hya_native_v3_wire::domain::revert::FileState::Absent,
+                                    before: hya_domain::domain::revert::FileState::Absent,
                                     observed: false,
                                     pinned: false,
                                 }],
@@ -1330,7 +1330,7 @@ async fn read_in_code_writer_fanout() {
 #[test]
 fn projection_estimator_matches_heap_through_growth_and_pruning() {
     use crate::store::projection_size;
-    use hya_native_v3_wire::domain::{TodoItem, TodoStatus};
+    use hya_domain::domain::{TodoItem, TodoStatus};
     use serde_json::json;
 
     let session = SessionId::new();

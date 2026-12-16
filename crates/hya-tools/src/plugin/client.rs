@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId, ToolCallId};
+use hya_domain::domain::{Event, MessageId, Role, SessionId, ToolCallId};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -864,8 +864,8 @@ mod tests {
             entered: tokio::sync::Notify::new(),
             dropped: std::sync::Mutex::new(Some(dropped)),
         });
-        let session = hya_native_v3_wire::domain::SessionId::new();
-        let call = hya_native_v3_wire::domain::ToolCallId::new();
+        let session = hya_domain::domain::SessionId::new();
+        let call = hya_domain::domain::ToolCallId::new();
         let _lease = client
             .register_capability(Some(session), call, capability.clone())
             .unwrap();
@@ -925,8 +925,8 @@ mod tests {
             let client = PluginClient::new(client_reader, client_writer);
             let mut lines = BufReader::new(server_reader).lines();
 
-            let session = hya_native_v3_wire::domain::SessionId::new();
-            let call = hya_native_v3_wire::domain::ToolCallId::new();
+            let session = hya_domain::domain::SessionId::new();
+            let call = hya_domain::domain::ToolCallId::new();
             let outer = tokio::spawn({
                 let client = client.clone();
                 async move {
@@ -1115,8 +1115,8 @@ for line in sys.stdin:
         });
         let slow = client.call_tool(
             "slow",
-            hya_native_v3_wire::domain::SessionId::new(),
-            hya_native_v3_wire::domain::ToolCallId::new(),
+            hya_domain::domain::SessionId::new(),
+            hya_domain::domain::ToolCallId::new(),
             json!({}),
             Some(capability.clone()),
             Duration::from_millis(500),
@@ -1178,8 +1178,8 @@ for line in sys.stdin:
                                 client
                                     .call_tool(
                                         "outer",
-                                        hya_native_v3_wire::domain::SessionId::new(),
-                                        hya_native_v3_wire::domain::ToolCallId::new(),
+                                        hya_domain::domain::SessionId::new(),
+                                        hya_domain::domain::ToolCallId::new(),
                                         json!({}),
                                         Some(handler),
                                         super::DEFAULT_CALL_TIMEOUT,
@@ -1364,7 +1364,7 @@ for line in sys.stdin:
 
     use super::ProviderStreamFrame;
     use crate::plugin::messages::ProviderStreamStartParams;
-    use hya_native_v3_wire::domain::{Event, MessageId, PartId, SessionId};
+    use hya_domain::domain::{Event, MessageId, PartId, SessionId};
     use std::collections::BTreeMap;
     use std::time::Duration;
 

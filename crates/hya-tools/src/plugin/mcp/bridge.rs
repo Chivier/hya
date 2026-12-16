@@ -1,10 +1,10 @@
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 

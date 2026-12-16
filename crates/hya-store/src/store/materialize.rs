@@ -3,7 +3,7 @@
 //! Migration 0005 adds SQLite insert triggers for Project activity so bulk
 //! inserts derive the same indexes as appends through this module.
 
-use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId};
+use hya_domain::domain::{Event, MessageId, Role, SessionId};
 use sqlx::Sqlite;
 
 use crate::store::StoreError;
@@ -157,7 +157,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::store::SessionStore;
-    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
+    use hya_domain::domain::{AgentName, Event, ModelRef};
     use sqlx::Row;
 
     #[tokio::test]
@@ -182,7 +182,7 @@ mod tests {
                         session,
                         message,
                         Role::Assistant,
-                        hya_native_v3_wire::domain::FinishReason::Stop,
+                        hya_domain::domain::FinishReason::Stop,
                     ),
                 ],
             )
@@ -201,7 +201,7 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let root = SessionId::new();
         let child = SessionId::new();
-        let project = hya_native_v3_wire::domain::ProjectId::new();
+        let project = hya_domain::domain::ProjectId::new();
         store
             .append_event(
                 root,
@@ -226,12 +226,8 @@ mod tests {
             "extension events must not create placeholder sessions"
         );
         for (session, parent, kind) in [
-            (root, None, hya_native_v3_wire::domain::SessionKind::Project),
-            (
-                child,
-                Some(root),
-                hya_native_v3_wire::domain::SessionKind::Project,
-            ),
+            (root, None, hya_domain::domain::SessionKind::Project),
+            (child, Some(root), hya_domain::domain::SessionKind::Project),
         ] {
             store
                 .append_event(
@@ -260,7 +256,7 @@ mod tests {
                     model: ModelRef::new("fake"),
                     workdir: "/scratch".into(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+                    kind: hya_domain::domain::SessionKind::Temporary,
                 },
             )
             .await
@@ -291,8 +287,8 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let (root, child) = (SessionId::new(), SessionId::new());
         let (p1, p2) = (
-            hya_native_v3_wire::domain::ProjectId::new(),
-            hya_native_v3_wire::domain::ProjectId::new(),
+            hya_domain::domain::ProjectId::new(),
+            hya_domain::domain::ProjectId::new(),
         );
         let created = |session, parent, workdir: &str, project| Event::SessionCreated {
             session,
@@ -301,7 +297,7 @@ mod tests {
             model: ModelRef::new("fake"),
             workdir: workdir.into(),
             project: Some(project),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::domain::SessionKind::Project,
         };
         store
             .append_event(root, &created(root, None, "/repo", p1))

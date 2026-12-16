@@ -165,8 +165,8 @@ async fn deletion_removes_every_session_owned_table() {
                 session,
                 &crate::events::started(
                     session,
-                    hya_native_v3_wire::domain::MessageId::new(),
-                    hya_native_v3_wire::domain::Role::Assistant,
+                    hya_domain::domain::MessageId::new(),
+                    hya_domain::domain::Role::Assistant,
                 ),
             )
             .await;

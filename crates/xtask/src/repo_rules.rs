@@ -113,6 +113,31 @@ fn domain_is_independent_of_host_and_transport() {
     );
 }
 
+#[test]
+fn core_crates_do_not_build_the_native_transport() {
+    for package in ["hya-store", "hya-tools", "hya-daemon"] {
+        let dependencies = normal_dependencies(package);
+        assert!(
+            dependencies.contains("hya-domain"),
+            "{package} must use the shared domain"
+        );
+        for name in dependencies {
+            assert!(
+                !name.starts_with("prost")
+                    && !matches!(
+                        name.as_str(),
+                        "hya-native-v3-wire"
+                            | "hya-native-v3-loader"
+                            | "hya-abi-v3-conformance"
+                            | "hya-bundle-sdk"
+                            | "hya-backend"
+                    ),
+                "{package} depends on {name} through its normal dependency graph"
+            );
+        }
+    }
+}
+
 // Check the standalone bundle graph, not a workspace build unified with the host.
 // Either feature makes enable_io retain a signal socketpair per resident cdylib.
 #[test]

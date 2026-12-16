@@ -49,5 +49,6 @@ uuid = { workspace = true }
 zune-jpeg = "0.5"
 
 [dev-dependencies]
+hya-domain.workspace = true
 async-trait = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

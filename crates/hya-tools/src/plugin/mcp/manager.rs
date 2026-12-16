@@ -555,7 +555,7 @@ for line in sys.stdin:
     async fn bundle_server_uses_private_cwd_and_minimal_environment() {
         let root = std::env::temp_dir().join(format!(
             "hya-mcp-bundle-{}",
-            hya_native_v3_wire::domain::SessionId::new()
+            hya_domain::domain::SessionId::new()
         ));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("sibling.txt"), "PACKAGED_SIBLING").unwrap();

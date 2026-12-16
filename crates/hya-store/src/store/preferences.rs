@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::{PoisonError, RwLock};
 
-use hya_native_v3_wire::domain::{AgentName, OwnerRunId};
+use hya_domain::domain::{AgentName, OwnerRunId};
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
 use crate::store::durable_write::MutationKind;
@@ -639,7 +639,7 @@ fn decode_model_effort_preference(row: SqliteRow) -> Result<ModelEffortPreferenc
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::SessionId;
+    use hya_domain::domain::SessionId;
 
     #[tokio::test]
     async fn preference_cache_backfill_race_does_not_overwrite_concurrent_write() {

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::tool::Action;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Envelope, Event, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId,
     ToolSchema,
 };
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 pub use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
 use crate::plugin::error::PluginError;
-pub use hya_native_v3_wire::domain::hook_matcher::HookMode;
+pub use hya_domain::domain::hook_matcher::HookMode;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const METHOD_EVENT: &str = "event";
@@ -384,7 +384,7 @@ pub struct HookRegistration {
 impl HookRegistration {
     pub fn tool_matcher(
         &self,
-    ) -> Result<Option<hya_native_v3_wire::domain::hook_matcher::HookMatcher>, &'static str> {
+    ) -> Result<Option<hya_domain::domain::hook_matcher::HookMatcher>, &'static str> {
         let (b, a) = (
             self.name == HookName::ToolExecuteBefore.into(),
             self.name == HookName::ToolExecuteAfter.into(),
@@ -408,7 +408,7 @@ impl HookRegistration {
                 Ok(None)
             };
         }
-        hya_native_v3_wire::domain::hook_matcher::HookMatcher::parse(
+        hya_domain::domain::hook_matcher::HookMatcher::parse(
             self.matcher.as_deref().unwrap_or("*"),
             a,
         )

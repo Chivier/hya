@@ -10,7 +10,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{FutureExt as _, Stream, StreamExt as _};
-use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{Event, Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
@@ -1023,7 +1023,7 @@ pub mod host_codec {
     };
     use bytes::Bytes;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
+    use hya_domain::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::BTreeMap;
 
@@ -1772,7 +1772,7 @@ async fn pump_decoder(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod stream_tests {
     use super::*;
-    use hya_native_v3_wire::domain::{MessageId, PartId, SessionId};
+    use hya_domain::domain::{MessageId, PartId, SessionId};
 
     #[test]
     fn error_text_and_error_keys_remain_distinct() {
@@ -1801,7 +1801,7 @@ mod stream_tests {
 
     #[test]
     fn chat_http_bytes_preserve_wire_order_media_headers_and_custom_hooks() {
-        use hya_native_v3_wire::domain::{AgentName, Part, ToolCallId, ToolPartState};
+        use hya_domain::domain::{AgentName, Part, ToolCallId, ToolPartState};
         use serde_json::json;
 
         let endpoint = "https://example.test";

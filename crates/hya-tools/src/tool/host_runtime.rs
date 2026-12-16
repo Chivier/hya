@@ -5,8 +5,8 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-pub use hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS;
-use hya_native_v3_wire::domain::{
+pub use hya_domain::domain::SESSION_FENCE_CLAIMS;
+use hya_domain::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, PartId, ProjectChanges, ProjectId, Projection, SessionId,
     TokenUsage, ToolCallId, ToolName, ToolSchema, TurnId, UsagePurpose,
@@ -176,7 +176,7 @@ impl From<ToolError> for HostError {
             ToolError::Io(e) => Self::Storage(e.to_string()),
             ToolError::Json(e) => Self::InvalidInput(e.to_string()),
             ToolError::Diagnostic(failure) => {
-                use hya_native_v3_wire::domain::tool_error::FailureKind as K;
+                use hya_domain::domain::tool_error::FailureKind as K;
                 match failure.kind() {
                     K::Input => Self::InvalidInput(failure.to_string()),
                     K::Io => Self::Storage(failure.to_string()),
@@ -594,7 +594,7 @@ pub trait NativeHook: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::tool_error::{FailureKind as K, ToolFailure};
+    use hya_domain::domain::tool_error::{FailureKind as K, ToolFailure};
 
     #[test]
     fn diagnostic_categories_survive_host_conversion() {

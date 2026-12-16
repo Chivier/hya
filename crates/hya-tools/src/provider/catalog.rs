@@ -1,5 +1,5 @@
 use crate::provider::{Capabilities, ProviderModel};
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::domain::ModelRef;
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

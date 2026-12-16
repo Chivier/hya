@@ -42,9 +42,7 @@ use arc_swap::ArcSwap;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream::FuturesUnordered};
 use hashlink::LinkedHashMap;
-use hya_native_v3_wire::domain::{
-    Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, SessionId,
-};
+use hya_domain::domain::{Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, SessionId};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row as _, SqliteConnection};
 
@@ -1582,12 +1580,9 @@ impl ProjectionCache {
                 .unwrap_or_else(|| unreachable!("checked entry exists"));
             (entry, tail, base_seq)
         } else if !committed
-            && envelopes.iter().any(|env| {
-                matches!(
-                    env.event,
-                    hya_native_v3_wire::domain::Event::SessionCreated { .. }
-                )
-            })
+            && envelopes
+                .iter()
+                .any(|env| matches!(env.event, hya_domain::domain::Event::SessionCreated { .. }))
         {
             let projection = Arc::new(Projection::default());
             let bytes = projection_size::projection_bytes(&projection);
@@ -2282,7 +2277,7 @@ impl<'a, S: RouteSource> Reduction<'a, S> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_native_v3_wire::domain::{Projection, SessionId};
+    use hya_domain::domain::{Projection, SessionId};
 
     use crate::store::{SessionStore, append_event_in_transaction, replay_projection};
 
@@ -2345,7 +2340,7 @@ mod tests {
 
     #[test]
     fn cache_accounting_lru_eviction_and_oversized_pin_spill() {
-        use hya_native_v3_wire::domain::{Envelope, EventSeq, MessageId, PartId, Role};
+        use hya_domain::domain::{Envelope, EventSeq, MessageId, PartId, Role};
         use std::sync::Arc;
 
         // 1. Core batches charge only current projection bytes.
@@ -2749,7 +2744,7 @@ mod tests {
         let update = move |seq, title: &str| Envelope {
             seq: EventSeq(seq),
             ts_millis: 1,
-            event: hya_native_v3_wire::domain::Event::SessionTitled {
+            event: hya_domain::domain::Event::SessionTitled {
                 session: dirty,
                 title: title.into(),
             },

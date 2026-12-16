@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{Event, MessageId, PartId, SessionId};
+use hya_domain::domain::{Event, MessageId, PartId, SessionId};
 
 use super::ProjectionCache;
 
@@ -129,7 +129,7 @@ impl Drop for TranscriptChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::Role;
+    use hya_domain::domain::Role;
 
     #[tokio::test]
     async fn changes_cover_in_memory_projection_cuts_and_leave_newer_parts_pending()

@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fmt::Write as _};
 
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::domain::ToolSchema;
 use serde_json::{Map, Value};
 
 pub fn identifier(name: &str) -> String {

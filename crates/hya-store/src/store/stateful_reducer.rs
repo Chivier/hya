@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, Event, PartId, PartProjection, Projection, SessionId};
+use hya_domain::domain::{Envelope, Event, PartId, PartProjection, Projection, SessionId};
 use serde_json::value::RawValue as RawJson;
 
 use crate::store::StoreError;
@@ -743,9 +743,8 @@ mod tests {
         assert_eq!(old.last_seq, n);
         assert!(old.extensions.values().all(|value| value == n));
         // A matching watermark alone doesn't establish that the same reducers ran.
-        let base = hya_native_v3_wire::domain::Projection::from_events(
-            &store.replay(session).await.unwrap(),
-        );
+        let base =
+            hya_domain::domain::Projection::from_events(&store.replay(session).await.unwrap());
         assert_eq!(base.last_seq, old.last_seq);
         assert_eq!(base.extensions.len(), 1);
         let items = base.extensions.values().next().unwrap().as_array().unwrap();

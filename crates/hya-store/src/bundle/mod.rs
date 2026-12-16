@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{AgentName, Message, ToolSchema};
+use hya_domain::domain::{AgentName, Message, ToolSchema};
 use serde::{Deserialize, Serialize};
 use sevenz_rust2::{
     ArchiveReader, ArchiveReaderOptions, EncoderMethod, Error as ArchiveError, Password,
@@ -17,7 +17,7 @@ use thiserror::Error;
 mod native_archive;
 mod native_payload;
 pub mod prepare;
-pub use hya_native_v3_wire::domain::bundle::*;
+pub use hya_domain::domain::bundle::*;
 
 macro_rules! bail_manifest {
     ($src:expr, $($arg:tt)*) => { return Err(crate::bundle::invalid_manifest($src, format!($($arg)*))) };

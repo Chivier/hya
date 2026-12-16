@@ -2,7 +2,7 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::AtomicUsize;
 
-use hya_native_v3_wire::domain::{MessageId, OwnerRunId, Role, SessionKind};
+use hya_domain::domain::{MessageId, OwnerRunId, Role, SessionKind};
 use hya_store::store::MigrationCompat;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
