@@ -365,7 +365,11 @@ impl AppHostRuntime {
     }
 
     pub(super) fn ports(self: &Arc<Self>) -> ports::HostPorts {
-        ports::HostPorts::from_runtime(self.clone())
+        ports::HostPorts {
+            sessions: self.clone(),
+            feed: self.clone(),
+            ..ports::HostPorts::from_runtime(self.clone())
+        }
     }
 
     pub(crate) fn attach_interactions(
@@ -428,7 +432,10 @@ impl AppHostRuntime {
         let mut current = Some(session);
         let mut active_agent = None;
         while let Some(id) = current.filter(|id| seen.insert(*id)) {
-            let meta = self.session_metadata(id).await.ok().flatten()?;
+            let meta = ports::SessionRead::session_metadata(self, id)
+                .await
+                .ok()
+                .flatten()?;
             if id == session {
                 active_agent.clone_from(&meta.agent);
             }
@@ -599,7 +606,7 @@ impl AppHostRuntime {
             let engine = self.engine()?;
             let (wd, agent) = match session {
                 Some(id) => {
-                    let s = &self.read_projection(id).await?.session;
+                    let s = &ports::SessionRead::read_projection(self, id).await?.session;
                     let wd = s
                         .workdir
                         .as_deref()
@@ -666,7 +673,7 @@ impl AppHostRuntime {
     }
 
     async fn session_workdir_strict(&self, session: SessionId) -> Result<PathBuf, HostError> {
-        let p = self.read_projection(session).await?;
+        let p = ports::SessionRead::read_projection(self, session).await?;
         match (p.session.id, p.session.workdir.as_deref()) {
             (Some(_), Some(wd)) => Ok(PathBuf::from(wd)),
             _ => Err(HostError::NotFound(format!(
@@ -748,7 +755,10 @@ impl AppHostRuntime {
         }
         let engine = self.engine()?;
         let pm = match req.parent {
-            Some(p) => self.session_metadata(p).await.ok().flatten(),
+            Some(p) => ports::SessionRead::session_metadata(self, p)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         let wd = req
@@ -849,7 +859,7 @@ impl AppHostRuntime {
             return Err(HostError::Cancelled);
         }
         let (engine, session) = (self.engine()?, req.session);
-        let meta = self.session_metadata(session).await?;
+        let meta = ports::SessionRead::session_metadata(self, session).await?;
         let wd = meta
             .as_ref()
             .and_then(|m| m.workdir.as_deref())
@@ -1118,7 +1128,7 @@ impl super::job_sink::JobHost for AppHostRuntime {
     }
     fn can_wake(&self, session: SessionId) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            matches!(self.session_metadata(session).await, Ok(Some(m)) if !m.archived)
+            matches!(ports::SessionRead::session_metadata(self, session).await, Ok(Some(m)) if !m.archived)
         })
     }
     fn try_start(&self, request: TurnStartRequest) -> BoxFuture<'_, Result<(), HostError>> {
@@ -1157,14 +1167,10 @@ macro_rules! host_async {
     };
 }
 
+mod sessions;
+
 impl HostRuntime for AppHostRuntime {
     host_storage! {
-        session_exists(s: SessionId) -> bool => (s);
-        read_events(s: SessionId, a: Option<EventSeq>, l: Option<usize>) -> Vec<Envelope> => (s, a, l);
-        session_metadata(s: SessionId) -> Option<SessionSummaryMeta> => (s);
-        project_changes(p: ProjectId, t: i64, l: usize, x: Option<SessionId>) -> ProjectChanges => (p, t, l, x);
-        find_sessions_with_extension(b: &'a str, k: &'a str) -> Vec<SessionId> => (&b, &k);
-        allowed_workspace_roots() -> Vec<PathBuf> => ();
         get_state(b: &'a str, s: &'a str, k: &'a str) -> Option<BundleStateEntry> => (&b, &s, &k);
         put_state(b: &'a str, s: &'a str, k: &'a str, v: Value, ev: Option<u64>) -> BundleStateEntry => (&b, &s, &k, v, ev);
         acquire_claim(r: BundleClaimRequest) -> BundleClaimLease => (r);
@@ -1172,15 +1178,11 @@ impl HostRuntime for AppHostRuntime {
         read_claim(b: &'a str, k: &'a str) -> Option<BundleClaimLease> => (&b, &k);
         list_claims(b: &'a str) -> Vec<BundleClaimLease> => (&b);
     }
-
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         Some(self.storage.runtime_owner())
     }
     fn drain_cause(&self) -> Option<FinishCause> {
         self.engine().ok()?.drain_cause()
-    }
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
-        Ok(self.engine()?.bus().subscribe())
     }
     fn get_transient_state(
         &self,
@@ -1208,9 +1210,7 @@ impl HostRuntime for AppHostRuntime {
     ) -> Result<watch::Receiver<Option<Value>>, HostError> {
         Ok(self.engine()?.subscribe_transient_state(b, s, k))
     }
-
     host_on! { self;
-        read_projection(session: SessionId) -> Arc<Projection> { let _p = self.pin_proj(session); self.storage.read_projection(session).await }
         append_events(session: SessionId, claim: Option<ActorClaim>, events: Vec<Event>) -> Vec<Envelope> {
             let _p = self.pin_proj(session);
             let mut events = events;
@@ -1405,7 +1405,6 @@ impl HostRuntime for AppHostRuntime {
             Ok(self.declared_hook_chain(session, point).await?.invoke_declared_in(session, point, input).await)
         }
     }
-
     host_async! { self;
         append_extension_event(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value, claim: Option<ActorClaim>) -> Envelope {
             let ev = Event::Extension { session, bundle: bundle.into(), kind: kind.into(), payload };
@@ -1654,6 +1653,48 @@ impl HostRuntime for AppHostRuntime {
             })
             .await
         }
+    }
+    fn session_exists<'a>(&'a self, session: SessionId) -> ports::Call<'a, bool> {
+        ports::SessionRead::session_exists(self, session)
+    }
+    fn read_events<'a>(
+        &'a self,
+        session: SessionId,
+        after: Option<EventSeq>,
+        limit: Option<usize>,
+    ) -> ports::Call<'a, Vec<Envelope>> {
+        ports::SessionRead::read_events(self, session, after, limit)
+    }
+    fn read_projection<'a>(&'a self, session: SessionId) -> ports::Call<'a, Arc<Projection>> {
+        ports::SessionRead::read_projection(self, session)
+    }
+    fn session_metadata<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> ports::Call<'a, Option<SessionSummaryMeta>> {
+        ports::SessionRead::session_metadata(self, session)
+    }
+    fn find_sessions_with_extension<'a>(
+        &'a self,
+        bundle: &'a str,
+        kind: &'a str,
+    ) -> ports::Call<'a, Vec<SessionId>> {
+        ports::SessionRead::find_sessions_with_extension(self, bundle, kind)
+    }
+    fn project_changes<'a>(
+        &'a self,
+        project: ProjectId,
+        since: i64,
+        limit: usize,
+        exclude: Option<SessionId>,
+    ) -> ports::Call<'a, ProjectChanges> {
+        ports::SessionRead::project_changes(self, project, since, limit, exclude)
+    }
+    fn allowed_workspace_roots<'a>(&'a self) -> ports::Call<'a, Vec<PathBuf>> {
+        ports::SessionRead::allowed_workspace_roots(self)
+    }
+    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
+        ports::EventFeed::subscribe(self)
     }
 }
 
