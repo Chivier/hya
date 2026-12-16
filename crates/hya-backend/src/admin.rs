@@ -85,7 +85,12 @@ pub(crate) fn cmd_profile(cmd: ProfileCommand) -> Result<()> {
 pub(crate) async fn cmd_agent(cmd: AgentCommand, rt: &crate::app::RuntimeFlags) -> Result<()> {
     let AgentCommand::List(jf) = cmd;
     let sel = crate::app::builtin_selection_for(rt.bare, rt.bundles.as_deref())?;
-    let cat = crate::app::installed_agent_catalog(&sel, rt.pure).await?;
+    let cat = crate::app::installed_agent_catalog(
+        &sel,
+        rt.pure,
+        &crate::app::bundle_registry::installed(),
+    )
+    .await?;
     let mut list = cat.selectable();
     if rt.pure {
         list.retain(|a| matches!(a.origin, crate::engine::AgentOrigin::Builtin));
@@ -1173,7 +1178,9 @@ pub(crate) async fn cmd_acp_login(
             .into_iter()
             .find(|d| d.id == provider);
         if let Some(d) = declaration {
-            let kinds = flags.load_provider_kinds().await?;
+            let kinds = flags
+                .load_provider_kinds(&crate::app::bundle_registry::installed())
+                .await?;
             if let Some(protocol) = kinds.protocol(&d.kind) {
                 oauth_type = kinds
                     .oauth_types()
@@ -1283,7 +1290,9 @@ pub(crate) async fn cmd_auth(
             base_url,
             ..
         } => {
-            let kinds = flags.load_provider_kinds().await?;
+            let kinds = flags
+                .load_provider_kinds(&crate::app::bundle_registry::installed())
+                .await?;
             let (provider, ot, loopback, browser) = if let Some(id) = provider {
                 (
                     id,
@@ -1383,7 +1392,10 @@ pub(crate) async fn cmd_auth(
             })?;
             let lbl = cred_label(logout.credential());
             let kinds = if logout.credential().oauth().is_some() {
-                flags.load_provider_kinds().await.ok()
+                flags
+                    .load_provider_kinds(&crate::app::bundle_registry::installed())
+                    .await
+                    .ok()
             } else {
                 None
             };

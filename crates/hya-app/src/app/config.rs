@@ -147,6 +147,7 @@ pub(crate) struct AgentFileSettings {
 
 #[derive(Debug, Default)]
 pub struct EngineSettings {
+    pub(crate) installed_source: super::InstalledSource,
     pub(crate) startup_provider_kinds: Option<Arc<ProviderKinds>>,
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
@@ -313,6 +314,15 @@ fn agent_configuration(
 }
 
 impl EngineSettings {
+    #[must_use]
+    pub fn with_installed_source(mut self, source: super::InstalledSource) -> Self {
+        self.installed_source = source;
+        self.startup_provider_kinds = None;
+        self
+    }
+}
+
+impl EngineSettings {
     pub fn permissions_store(&self) -> Option<&Arc<PermissionsStore>> {
         self.permissions_store.as_ref()
     }
@@ -422,7 +432,7 @@ fn builtin_bundle_spec() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-pub(super) fn selection_override(
+pub fn selection_override(
     bare: bool,
     bundles: Option<&str>,
 ) -> anyhow::Result<Option<BuiltinBundleSelection>> {
@@ -452,14 +462,14 @@ pub fn builtin_selection_for(
     selection_override(bare, bundles)?.map_or_else(configured_builtin_bundles, Ok)
 }
 
-pub(crate) fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
+pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
     Ok(EngineSettings::load_at(&active_config_path())?
         .file
         .bundles
         .builtin)
 }
 
-pub(crate) fn configured_builtin_bundles_for_profile(
+pub fn configured_builtin_bundles_for_profile(
     cfg: &Path,
     profile: &str,
 ) -> anyhow::Result<BuiltinBundleSelection> {
@@ -630,7 +640,7 @@ pub fn profile_path(cfg: &Path, name: &str) -> anyhow::Result<PathBuf> {
     Ok(cfg.with_file_name("profiles").join(format!("{name}.toml")))
 }
 
-pub(crate) fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
+pub fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
     let dir = cfg.with_file_name("profiles");
     let es = match std::fs::read_dir(&dir) {
         Ok(e) => e,

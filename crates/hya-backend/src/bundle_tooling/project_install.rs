@@ -14,6 +14,26 @@ use crate::app::project_bundles::{ProjectBundleError, directory_source, list_pro
 use crate::bundle::prepare::prepare_package;
 use crate::bundle::{Bundle, BundleError, BundleSource, PreparedCatalog, SourceFile};
 
+/// Installing may conflict with the registry or an occupied target. Reading
+/// a local bundle directory does not require either of these operations.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectInstallError {
+    #[error(transparent)]
+    Registry(#[from] BundleRegistryError),
+    #[error(transparent)]
+    Source(#[from] ProjectBundleError),
+    #[error(
+        "PROJECT_BUNDLE_DIRECTORY_OCCUPIED: {path} exists and is not a project bundle for {bundle_id}; move or remove it first"
+    )]
+    DirectoryOccupied { path: PathBuf, bundle_id: String },
+}
+
+impl From<BundleError> for ProjectInstallError {
+    fn from(error: BundleError) -> Self {
+        Self::Source(error.into())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectBundle {
     dir: PathBuf,
@@ -109,7 +129,7 @@ pub fn plan_project_install(
     files: &[SourceFile],
     reserved: &[&str],
     policy: NamespaceInstallPolicy,
-) -> Result<ProjectInstallPlan, ProjectBundleError> {
+) -> Result<ProjectInstallPlan, ProjectInstallError> {
     let mut plans = plan_project_batch(dir, &[files], reserved, policy)?;
     Ok(plans.remove(0))
 }
@@ -119,7 +139,7 @@ pub(crate) fn plan_project_batch(
     packages: &[&[SourceFile]],
     reserved: &[&str],
     policy: NamespaceInstallPolicy,
-) -> Result<Vec<ProjectInstallPlan>, ProjectBundleError> {
+) -> Result<Vec<ProjectInstallPlan>, ProjectInstallError> {
     let mut installed: Vec<_> = try_project_bundles(dir)?
         .into_iter()
         .filter_map(Result::ok)
@@ -174,7 +194,7 @@ pub(crate) fn plan_project_batch(
                 let path = dir.join(id.replace('/', "__"));
                 if fs::symlink_metadata(&path).is_ok() || installed.iter().any(|b| b.dir() == path)
                 {
-                    return Err(ProjectBundleError::DirectoryOccupied {
+                    return Err(ProjectInstallError::DirectoryOccupied {
                         path,
                         bundle_id: id,
                     });
@@ -222,7 +242,7 @@ pub fn install_project_bundle(
     files: Vec<SourceFile>,
     reserved: &[&str],
     policy: NamespaceInstallPolicy,
-) -> Result<ProjectInstallPlan, ProjectBundleError> {
+) -> Result<ProjectInstallPlan, ProjectInstallError> {
     let mut plans = install_project_batch(dir, &[&files], reserved, policy)?;
     Ok(plans.remove(0))
 }
@@ -232,7 +252,7 @@ pub(crate) fn install_project_batch(
     packages: &[&[SourceFile]],
     reserved: &[&str],
     policy: NamespaceInstallPolicy,
-) -> Result<Vec<ProjectInstallPlan>, ProjectBundleError> {
+) -> Result<Vec<ProjectInstallPlan>, ProjectInstallError> {
     pio(dir, fs::create_dir_all(dir))?;
     let _lock = lock_installs(dir)?;
     let mut plans = plan_project_batch(dir, packages, reserved, policy)?;
@@ -294,13 +314,14 @@ pub(crate) fn install_project_batch(
             })
             .collect();
         if failed.is_empty() {
-            return Err(error);
+            return Err(error.into());
         }
         let path = staging.keep();
         return Err(ProjectBundleError::Io {
             detail: format!("{error}; rollback failed: {}", failed.join("; ")),
             path,
-        });
+        }
+        .into());
     }
     let path = staging.path().to_path_buf();
     if let Err(error) = staging.close() {
@@ -313,7 +334,7 @@ pub(crate) fn install_project_batch(
 pub(crate) fn find_project_bundle(
     dir: &Path,
     id: &str,
-) -> Result<ProjectBundle, ProjectBundleError> {
+) -> Result<ProjectBundle, ProjectInstallError> {
     try_project_bundles(dir)?
         .into_iter()
         .filter_map(Result::ok)
@@ -325,7 +346,7 @@ pub(crate) fn find_project_bundle(
             .into()
         })
 }
-pub fn remove_project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, ProjectBundleError> {
+pub fn remove_project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, ProjectInstallError> {
     let _lock = dir.is_dir().then(|| lock_installs(dir)).transpose()?;
     let b = find_project_bundle(dir, id)?;
     pio(b.dir(), fs::remove_dir_all(b.dir()))?;

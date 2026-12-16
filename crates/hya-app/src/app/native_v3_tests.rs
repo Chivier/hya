@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
+use crate::app::installed_source::test_registry;
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
     AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
@@ -22,6 +22,7 @@ use crate::tool::host_runtime::{
 };
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
+use hya_bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, EventSeq, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
@@ -391,10 +392,10 @@ async fn service_calls(peer: &V3Client) -> (u64, u64) {
 async fn shutdown_sources_bounds_hanging_native_service_stop() {
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
+    let registry = test_registry::connect(path.to_str().unwrap())
         .await
         .unwrap();
-    let refresh = InstalledBundleRefresh::new(path)
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
@@ -702,10 +703,10 @@ fn child_created(f: &Fixture) -> w::Event {
 async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable() {
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
+    let registry = test_registry::connect(path.to_str().unwrap())
         .await
         .unwrap();
-    let refresh = InstalledBundleRefresh::new(path)
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
@@ -764,13 +765,13 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
 async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
+    let registry = test_registry::connect(path.to_str().unwrap())
         .await
         .unwrap();
     install_host_peer(&registry, prepared(), 1).await;
     // This peer requires host interfaces unavailable without a host runtime.
-    let refresh =
-        InstalledBundleRefresh::new(path).with_config_file(f._dir.path().join("config.toml"));
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
+        .with_config_file(f._dir.path().join("config.toml"));
     let runtime = f.engine.runtime_registry();
     assert!(refresh.refresh_watched(&runtime).await.is_err());
     let failed = refresh.base_catalogs();
@@ -801,10 +802,10 @@ async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
 async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
+    let registry = test_registry::connect(path.to_str().unwrap())
         .await
         .unwrap();
-    let mut refresh = InstalledBundleRefresh::new(path)
+    let mut refresh = InstalledBundleRefresh::new(test_registry::source(path))
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
@@ -860,12 +861,12 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
     {
         let f = Fixture::build_without_direct_load().await;
         let path = f._dir.path().join("registry.sqlite3");
-        let registry = BundleRegistry::connect(path.to_str().unwrap())
+        let registry = test_registry::connect(path.to_str().unwrap())
             .await
             .unwrap();
         let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
         let refresh = Arc::new(
-            InstalledBundleRefresh::new(path)
+            InstalledBundleRefresh::new(test_registry::source(path))
                 .with_config_file(f._dir.path().join("config.toml"))
                 .with_host_runtime(f.host.clone())
                 .with_defer_cached_services(true)
@@ -915,11 +916,11 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
     {
         let f = Fixture::build_without_direct_load().await;
         let path = f._dir.path().join("registry.sqlite3");
-        let registry = BundleRegistry::connect(path.to_str().unwrap())
+        let registry = test_registry::connect(path.to_str().unwrap())
             .await
             .unwrap();
         let refresh = Arc::new(
-            InstalledBundleRefresh::new(path)
+            InstalledBundleRefresh::new(test_registry::source(path))
                 .with_config_file(f._dir.path().join("config.toml"))
                 .with_host_runtime(f.host.clone())
                 .with_defer_cached_services(true),
@@ -974,10 +975,10 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
     {
         let f = Fixture::build_without_direct_load().await;
         let path = f._dir.path().join("registry.sqlite3");
-        let registry = BundleRegistry::connect(path.to_str().unwrap())
+        let registry = test_registry::connect(path.to_str().unwrap())
             .await
             .unwrap();
-        let refresh = InstalledBundleRefresh::new(path)
+        let refresh = InstalledBundleRefresh::new(test_registry::source(path))
             .with_config_file(f._dir.path().join("config.toml"))
             .with_host_runtime(f.host.clone())
             .with_defer_cached_services(true);
@@ -1015,10 +1016,10 @@ async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
     cache_host_peer_descriptor(prepared()).await;
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
+    let registry = test_registry::connect(path.to_str().unwrap())
         .await
         .unwrap();
-    let refresh = InstalledBundleRefresh::new(path)
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone())
         .with_defer_cached_services(true);

@@ -1005,9 +1005,7 @@ fn strip_native_payload(b: &mut Bundle) {
     }
 }
 pub fn default_native_cache_dir() -> PathBuf {
-    crate::version::paths::data_dir()
-        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
-        .join("bundles/native")
+    crate::version::paths::bundle_dir().join("native")
 }
 pub fn native_library_path_in(dir: &Path, sha: &str) -> Option<PathBuf> {
     (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {

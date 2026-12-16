@@ -1,6 +1,38 @@
 //! Bind the package database to the current configuration and CLI notices.
 pub use hya_bundle_registry::*;
 
+use hya_app::app::{InstalledSource, RegistryRead};
+use std::{path::PathBuf, sync::Arc};
+
+/// The SQLite adapter owns its location, WAL watching and connection policy.
+pub fn source(path: PathBuf) -> InstalledSource {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    InstalledSource::file(path, [PathBuf::from(wal)], |path| {
+        Box::pin(async move {
+            let name = path.to_str().ok_or_else(|| {
+                BundleRegistryError::BundleRegistryData("registry path is not UTF-8".into())
+            })?;
+            Ok(Arc::new(BundleRegistry::connect(name).await?) as Arc<dyn RegistryRead>)
+        })
+    })
+}
+
+pub fn installed() -> InstalledSource {
+    source(bundle_registry_path())
+}
+
+#[async_trait::async_trait]
+impl RegistryRead for BundleRegistry {
+    async fn generation(&self) -> anyhow::Result<u64> {
+        Ok(self.0.generation().await?)
+    }
+
+    async fn verified_profile(&self, profile: &str) -> anyhow::Result<VerifiedRegistrySnapshot> {
+        Ok(self.0.verified_profile(profile).await?)
+    }
+}
+
 tokio::task_local! {
     static DISPLAY_NOTICES: ();
 }

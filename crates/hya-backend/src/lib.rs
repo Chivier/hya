@@ -245,9 +245,8 @@ async fn run_bundle_command(
                 &api,
                 body,
                 cwd,
-                rt.bare,
-                rt.bundles.as_deref(),
-                rt.pure,
+                rt,
+                &app::bundle_registry::installed(),
             )
             .await?
             {

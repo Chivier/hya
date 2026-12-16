@@ -23,7 +23,7 @@ use crate::app::provider_kinds::ProviderKinds;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeMcpControl, RuntimeReconciler};
 use crate::app::runtime_source::SourceId;
 use crate::app::{
-    InstalledBundleRefresh, ProjectScopeRefresh, ProviderManager, bundle_registry_path, code_mode,
+    InstalledBundleRefresh, InstalledSource, ProjectScopeRefresh, ProviderManager, code_mode,
     plugins, startup_trace,
 };
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, BundleError, PreparedCatalog};
@@ -64,8 +64,9 @@ fn catalog_from_prepared(prepared: &[&PreparedCatalog]) -> anyhow::Result<Arc<Ag
 pub async fn installed_agent_catalog(
     selection: &BuiltinBundleSelection,
     pure: bool,
+    source: &InstalledSource,
 ) -> anyhow::Result<Arc<AgentCatalog>> {
-    let active = resolve_active_bundles(selection, pure).await?;
+    let active = resolve_active_bundles(selection, pure, source).await?;
     catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())
 }
 
@@ -167,12 +168,17 @@ pub struct RuntimeConfig {
 pub use super::options::RuntimeFlags;
 
 impl RuntimeFlags {
-    pub fn load_provider_kinds(&self) -> impl Future<Output = anyhow::Result<Arc<ProviderKinds>>> {
+    pub async fn load_provider_kinds(
+        &self,
+        source: &InstalledSource,
+    ) -> anyhow::Result<Arc<ProviderKinds>> {
         crate::app::provider_loader::load_for_selection(
             self.bare,
             self.bundles.as_deref(),
             self.pure,
+            source,
         )
+        .await
     }
 }
 
@@ -310,7 +316,11 @@ impl RuntimeConfig {
     }
 }
 
-pub fn offline_runtime(model_override: Option<String>, kinds: Arc<ProviderKinds>) -> RuntimeConfig {
+pub fn offline_runtime(
+    model_override: Option<String>,
+    kinds: Arc<ProviderKinds>,
+    source: InstalledSource,
+) -> RuntimeConfig {
     let (router, model) = offline_router(model_override);
     let catalog = Arc::new(ProviderCatalogSnapshot::build(
         Vec::new(),
@@ -330,7 +340,7 @@ pub fn offline_runtime(model_override: Option<String>, kinds: Arc<ProviderKinds>
         }),
         permission: PermissionModel::Default,
         pending_discovery: Vec::new(),
-        settings: config::EngineSettings::default(),
+        settings: config::EngineSettings::default().with_installed_source(source),
         pure: false,
         active_bundles: None,
     }
@@ -339,6 +349,7 @@ pub fn offline_runtime(model_override: Option<String>, kinds: Arc<ProviderKinds>
 pub async fn resolve_runtime(
     model_override: Option<String>,
     flags: RuntimeFlags,
+    source: InstalledSource,
 ) -> anyhow::Result<RuntimeConfig> {
     let (overridden, parsed) = (
         config::selection_override(flags.bare, flags.bundles.as_deref())?,
@@ -349,18 +360,18 @@ pub async fn resolve_runtime(
             .as_ref()
             .map_or_else(Default::default, |p| p.builtin_bundles().clone())
     });
-    let active_bundles = resolve_active_bundles(&selection, flags.pure).await?;
+    let active_bundles = resolve_active_bundles(&selection, flags.pure, &source).await?;
     let kinds = crate::app::provider_loader::load_from_active(&active_bundles).await?;
     let perm_settings = parsed
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
     let mut runtime = match parsed {
-        None => offline_runtime(model_override, kinds),
+        None => offline_runtime(model_override, kinds, source.clone()),
         Some(p) => match configured_runtime(model_override.clone(), p, Arc::clone(&kinds)).await {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("hya: config error ({e:#}); using the offline provider");
-                offline_runtime(model_override, kinds)
+                offline_runtime(model_override, kinds, source.clone())
             }
         },
     };
@@ -382,6 +393,7 @@ pub async fn resolve_runtime(
     }
     runtime.settings.startup_provider_kinds = Some(Arc::clone(&runtime.kinds));
     let mut runtime = runtime.with_flags(flags);
+    runtime.settings.installed_source = source;
     runtime.active_bundles = Some(active_bundles);
     Ok(runtime)
 }
@@ -799,7 +811,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         .as_ref()
         .map_or(permission, |p| p.global().clone());
     let installed_refresh = Arc::new(
-        InstalledBundleRefresh::new(bundle_registry_path())
+        InstalledBundleRefresh::new(settings.installed_source.clone())
             .with_builtin_selection(if options.pure {
                 BuiltinBundleSelection::bare()
             } else {
@@ -1043,16 +1055,15 @@ impl<S: ApplicationStorage> PreparedServer<S> {
         exclude_recovery: &HashSet<SessionId>,
     ) -> anyhow::Result<Self> {
         let selection = runtime.settings.builtin_bundles().clone();
-        let (catalog, preloaded) = match runtime.active_bundles.take() {
-            Some(a) => (
-                catalog_from_prepared(&a.installed.iter().collect::<Vec<_>>())?,
-                a.preloaded,
-            ),
-            None => (
-                installed_agent_catalog(&selection, runtime.pure).await?,
-                None,
-            ),
+        let active = match runtime.active_bundles.take() {
+            Some(active) => active,
+            None => {
+                resolve_active_bundles(&selection, runtime.pure, &runtime.settings.installed_source)
+                    .await?
+            }
         };
+        let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
+        let preloaded = active.preloaded;
         let agent = Arc::new(AgentSpec {
             name: AgentName::new(catalog.default_agent_id()),
             ..agent_base_with_model(&runtime.model, None)

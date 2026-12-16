@@ -1690,6 +1690,7 @@ dependencies = [
  "hya-app",
  "hya-builtins",
  "hya-bundle-package",
+ "hya-bundle-registry",
  "hya-bundle-trust",
  "hya-cli-driver-example",
  "hya-code-mode",

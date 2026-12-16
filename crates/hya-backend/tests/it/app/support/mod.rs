@@ -7,9 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::provider_test_support::FakeProvider;
-use hya_backend::app::{
-    InstalledBundleRefresh, ProjectScopeRefresh, builtin_agent_catalog, config,
-};
+use hya_backend::app::{ProjectScopeRefresh, builtin_agent_catalog, config};
 use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_backend::engine::{CatalogScope, EventBus, RuntimeRegistry, SessionEngine, TurnBinding};
 use hya_backend::provider::{
@@ -216,8 +214,10 @@ pub(super) async fn project_harness(
         config::set_project_trust(&config, root, config::ProjectTrust::All)
             .expect("trust project root");
     }
-    let installed =
-        Arc::new(InstalledBundleRefresh::new(state.join("registry.db")).with_config_file(config));
+    let installed = Arc::new(
+        hya_backend::app::installed_bundle_refresh(state.join("registry.db"))
+            .with_config_file(config),
+    );
     let refresh = Arc::new(ProjectScopeRefresh::new(installed));
     let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let store = SessionStore::connect_memory()

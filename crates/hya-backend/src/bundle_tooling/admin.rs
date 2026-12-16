@@ -20,7 +20,7 @@ use crate::app::project_bundles::ProjectBundleError;
 use crate::bundle::{BuiltinBundleSelection, Bundle, PreparedCatalog};
 use crate::bundle_tooling::package::inspect_public_package_bytes_with_digest;
 use crate::bundle_tooling::project_install::{
-    ProjectBundle, find_project_bundle, project_bundles, remove_project_bundle,
+    ProjectBundle, ProjectInstallError, find_project_bundle, project_bundles, remove_project_bundle,
 };
 use crate::bundle_tooling::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -152,9 +152,9 @@ pub(crate) fn store_error(e: BundleRegistryError) -> BundleControlError {
         e => failure(e),
     }
 }
-pub(crate) fn project_error(e: ProjectBundleError) -> BundleControlError {
-    match e {
-        ProjectBundleError::Registry(BundleRegistryError::BundleContentConflict {
+pub(crate) fn project_error(e: impl Into<ProjectInstallError>) -> BundleControlError {
+    match e.into() {
+        ProjectInstallError::Registry(BundleRegistryError::BundleContentConflict {
             bundle_id,
             version,
         }) => err(
@@ -163,9 +163,9 @@ pub(crate) fn project_error(e: ProjectBundleError) -> BundleControlError {
                 "BUNDLE_CONTENT_CONFLICT: {bundle_id} {version} differs; bump the version or use --overwrite"
             ),
         ),
-        ProjectBundleError::Registry(e) => store_error(e),
-        ProjectBundleError::Bundle(e) => invalid(e),
-        e @ ProjectBundleError::DirectoryOccupied { .. } => err(BUNDLE_CONFLICT, e),
+        ProjectInstallError::Registry(e) => store_error(e),
+        ProjectInstallError::Source(ProjectBundleError::Bundle(e)) => invalid(e),
+        e @ ProjectInstallError::DirectoryOccupied { .. } => err(BUNDLE_CONFLICT, e),
         e => failure(e),
     }
 }
@@ -730,7 +730,7 @@ mod tests {
         let user = store_error(conflict()).to_string();
         assert!(user.contains("hya bundle remove acme/same"), "{user}");
         assert!(!user.contains("--overwrite"), "{user}");
-        let project = project_error(ProjectBundleError::Registry(conflict())).to_string();
+        let project = project_error(ProjectInstallError::Registry(conflict())).to_string();
         assert!(project.contains("use --overwrite"), "{project}");
     }
 

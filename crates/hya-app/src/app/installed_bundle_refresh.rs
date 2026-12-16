@@ -6,17 +6,14 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use crate::tool::host_runtime::HostProcessKind;
 
+use super::installed_source::{InstalledSource, RegistryRead, Target};
 use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
-use crate::app::bundle_registry::{
-    BundleProfileOverrides, BundleRegistry, BundleRegistryError, VerifiedRegistrySnapshot,
-    bundle_registry_path,
-};
 use crate::app::bundle_runtime::{
     BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource, NativeGeneration,
 };
-use crate::app::file_changes::FileIdentity;
 use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
 use crate::app::{ProviderManager, lock_unpoison};
+use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
 use crate::bundle::{BuiltinBundleSelection, Bundle, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::{
@@ -28,27 +25,18 @@ use tokio::sync::Mutex;
 /// The startup provider pass hands its verified snapshot to one refresh owner.
 /// Other engines cannot pin or reuse this owner's catalog after it is dropped.
 pub(crate) struct PreloadedRegistry {
-    path: PathBuf,
-    identity: FileIdentity,
+    target: Target,
     profile: String,
-    registry: BundleRegistry,
+    registry: Arc<dyn RegistryRead>,
     loaded: Arc<VerifiedRegistrySnapshot>,
 }
 
 impl PreloadedRegistry {
-    async fn read(
-        path: &Path,
-        identity: FileIdentity,
-        profile: &str,
-    ) -> Result<Self, BundleRegistryError> {
-        let filename = path.to_str().ok_or_else(|| {
-            BundleRegistryError::BundleRegistryData("registry path is not UTF-8".into())
-        })?;
-        let registry = BundleRegistry::connect(filename).await?;
+    async fn read(target: Target, profile: &str) -> anyhow::Result<Self> {
+        let registry = target.open().await?;
         let loaded = Arc::new(registry.verified_profile(profile).await?);
         Ok(Self {
-            path: path.to_owned(),
-            identity,
+            target,
             profile: profile.to_owned(),
             registry,
             loaded,
@@ -91,7 +79,7 @@ pub(crate) struct Composition {
 }
 pub struct InstalledBundleRefresh {
     io_tasks: Option<tokio_util::task::TaskTracker>,
-    registry_path: PathBuf,
+    source: InstalledSource,
     config_file: PathBuf,
     state: Mutex<RefreshState>,
     #[cfg(unix)]
@@ -195,7 +183,7 @@ impl std::fmt::Display for UnmetPrerequisites {
 
 // Install resolution follows these same capability edges, but can acquire
 // missing leaves and treats disabled providers as installed.
-pub(crate) type Requirements<'a> = (&'a str, Option<&'a str>, &'a [String]);
+pub type Requirements<'a> = (&'a str, Option<&'a str>, &'a [String]);
 
 pub fn capabilities((id, overrides, _): Requirements<'_>) -> impl Iterator<Item = &str> {
     [Some(id), overrides].into_iter().flatten()
@@ -335,31 +323,23 @@ pub(crate) fn retain_satisfied<'a>(
 pub(crate) async fn resolve_active_bundles(
     selection: &BuiltinBundleSelection,
     pure: bool,
+    source: &InstalledSource,
 ) -> anyhow::Result<ActiveBundles> {
-    let profile = crate::app::config::state_profile()?;
-    resolve_active_bundles_at(selection, pure, &bundle_registry_path(), &profile).await
-}
-
-pub(crate) async fn resolve_active_bundles_at(
-    selection: &BuiltinBundleSelection,
-    pure: bool,
-    path: &Path,
-    profile: &str,
-) -> anyhow::Result<ActiveBundles> {
-    let identity = if pure || selection.is_bare() || !path.is_file() {
+    let profile = &crate::app::config::state_profile()?;
+    let target = if pure || selection.is_bare() {
         None
     } else {
-        FileIdentity::read(path)?
+        source.target()?
     };
-    let (all_installed, profile_overrides, unreadable, preloaded) = match identity {
+    let (all_installed, profile_overrides, unreadable, preloaded) = match target {
         None => (
             Vec::new(),
             BundleProfileOverrides::default(),
             Vec::new(),
             None,
         ),
-        Some(identity) => {
-            let pre = PreloadedRegistry::read(path, identity, profile)
+        Some(target) => {
+            let pre = PreloadedRegistry::read(target, profile)
                 .await
                 .map_err(|e| anyhow::anyhow!("read installed bundles: {e}"))?;
             let loaded = &pre.loaded;
@@ -666,20 +646,18 @@ struct RefreshState {
 impl RefreshState {
     async fn snapshot(
         &mut self,
-        path: &Path,
-        identity: Option<FileIdentity>,
+        target: Option<Target>,
         profile: &str,
         reverify: bool,
-    ) -> Result<Option<Arc<VerifiedRegistrySnapshot>>, BundleRegistryError> {
-        let Some(identity) = identity else {
+    ) -> anyhow::Result<Option<Arc<VerifiedRegistrySnapshot>>> {
+        let Some(target) = target else {
             if self.current.take().is_some() {
                 self.applied = None;
             }
             return Ok(None);
         };
         if let Some(current) = &mut self.current
-            && current.identity == identity
-            && current.path == path
+            && current.target.same_source(&target)
             && current.profile == profile
         {
             if reverify || current.registry.generation().await? != current.loaded.generation {
@@ -689,7 +667,7 @@ impl RefreshState {
         }
         // A different file or profile can legitimately have the same generation.
         self.applied = None;
-        let current = PreloadedRegistry::read(path, identity, profile).await?;
+        let current = PreloadedRegistry::read(target, profile).await?;
         let loaded = Arc::clone(&current.loaded);
         self.current = Some(current);
         Ok(Some(loaded))
@@ -738,9 +716,9 @@ impl WatchedConfigs {
 
 impl InstalledBundleRefresh {
     #[must_use]
-    pub fn new(registry_path: PathBuf) -> Self {
+    pub fn new(source: InstalledSource) -> Self {
         Self {
-            registry_path,
+            source,
             io_tasks: None,
             config_file: crate::app::config::active_config_path(),
             state: Mutex::default(),
@@ -777,7 +755,7 @@ impl InstalledBundleRefresh {
     ref_getters! {
         pub(crate) fn io_tasks(&self) -> Option<tokio_util::task::TaskTracker> => self.io_tasks.clone();
         pub(crate) fn builtin_selection(&self) -> &BuiltinBundleSelection => &self.builtin_selection;
-        pub(crate) fn registry_path(&self) -> &Path => &self.registry_path;
+        pub(crate) fn registry_files(&self) -> &[PathBuf] => self.source.watch_files();
         pub(crate) fn profile(&self) -> &str => &self.profile;
         pub(crate) fn config_file(&self) -> &Path => &self.config_file;
         pub(crate) fn source_cache(&self) -> &Arc<SourceCache> => &self.sources;
@@ -891,17 +869,17 @@ impl InstalledBundleRefresh {
         if self.retry_pending.swap(false, Ordering::AcqRel) {
             state.applied = None;
         }
-        let identity = if self.builtin_selection.is_bare() {
+        let target = if self.builtin_selection.is_bare() {
             None
         } else {
-            FileIdentity::read(&self.registry_path).map_err(|e| {
+            self.source.target().map_err(|e| {
                 CoreError::Invalid(format!("inspect installed Bundle registry path: {e}"))
             })?
         };
         let loaded = state
-            .snapshot(&self.registry_path, identity, &self.profile, reverify)
+            .snapshot(target, &self.profile, reverify)
             .await
-            .map_err(CoreError::bundle)?;
+            .map_err(|e| CoreError::Bundle(e.into_boxed_dyn_error().into()))?;
         let generation = loaded.as_ref().map_or(0, |l| l.generation);
         let cfg_dirty = inspect_configs && state.watched.dirty(&self.config_file);
         if state.applied == Some(generation) && !cfg_dirty {
@@ -1357,6 +1335,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+    use crate::app::installed_source::test_registry;
 
     async fn snapshot(
         state: &mut RefreshState,
@@ -1365,7 +1344,11 @@ mod snapshot_tests {
         reverify: bool,
     ) -> anyhow::Result<Arc<VerifiedRegistrySnapshot>> {
         state
-            .snapshot(path, FileIdentity::read(path)?, profile, reverify)
+            .snapshot(
+                test_registry::source(path.to_owned()).target()?,
+                profile,
+                reverify,
+            )
             .await?
             .ok_or_else(|| anyhow::anyhow!("expected a registry"))
     }
@@ -1374,7 +1357,7 @@ mod snapshot_tests {
     async fn only_the_owning_refresh_reuses_and_retains_a_verified_view() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("registry.sqlite3");
-        let _registry = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let _registry = test_registry::connect(&path.to_string_lossy()).await?;
         let mut first = RefreshState::default();
         let mut second = RefreshState::default();
         let initial = snapshot(&mut first, &path, "default", false).await?;
@@ -1398,7 +1381,7 @@ mod snapshot_tests {
         assert!(!Arc::ptr_eq(&switched, &reverified));
         assert!(second.applied.is_none());
         second.applied = Some(switched.generation);
-        assert!(second.snapshot(&path, None, "work", false).await?.is_none());
+        assert!(second.snapshot(None, "work", false).await?.is_none());
         assert!(second.current.is_none() && second.applied.is_none());
         Ok(())
     }
@@ -1413,7 +1396,7 @@ mod snapshot_tests {
         let b = temp.path().join("b");
         for dir in [&a, &b] {
             std::fs::create_dir(dir)?;
-            BundleRegistry::connect(&dir.join("registry.sqlite3").to_string_lossy()).await?;
+            test_registry::connect(&dir.join("registry.sqlite3").to_string_lossy()).await?;
         }
         let alias = temp.path().join("installed");
         let path = alias.join("registry.sqlite3");

@@ -913,9 +913,8 @@ pub(crate) async fn cmd_database_api(
             body,
             cwd.clone(),
             roots,
-            r.bare,
-            r.bundles.as_deref(),
-            r.pure,
+            r,
+            &crate::app::bundle_registry::installed(),
         )
         .await?
         {

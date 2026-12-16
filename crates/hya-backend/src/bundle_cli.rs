@@ -399,6 +399,7 @@ pub(crate) async fn parse_bundled(
             choice.bare,
             choice.bundles.as_deref(),
             choice.pure,
+            &crate::app::bundle_registry::installed(),
         )
         .await
         {

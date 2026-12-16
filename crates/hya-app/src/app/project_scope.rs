@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_registry::BundleProfileOverrides;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
@@ -21,6 +20,7 @@ use crate::app::project_bundles::{
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
+use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
@@ -280,16 +280,19 @@ impl ProjectScopeRefresh {
         &self.installed
     }
     fn global_paths(&self) -> Vec<(PathBuf, WatchPath)> {
-        let (cfg, reg) = (self.installed.config_file(), self.installed.registry_path());
-        let mut wal = reg.as_os_str().to_os_string();
-        wal.push("-wal");
+        let cfg = self.installed.config_file();
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
             (cfg.with_file_name("profiles"), WatchPath::Tree),
             (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
-            (reg.to_owned(), WatchPath::File),
-            (PathBuf::from(wal), WatchPath::File),
         ];
+        global.extend(
+            self.installed
+                .registry_files()
+                .iter()
+                .cloned()
+                .map(|p| (p, WatchPath::File)),
+        );
         if let Ok(p) = path_for_config(cfg) {
             global.push((p, WatchPath::File));
         }
@@ -834,7 +837,7 @@ impl ProjectScopeRefresh {
     async fn prepare_bundle(
         &self,
         dir: &Path,
-        overrides: &super::bundle_registry::BundleProfileOverrides,
+        overrides: &BundleProfileOverrides,
         inline: &BTreeMap<String, toml::Table>,
     ) -> Result<PublishedBundle, CoreError> {
         let catalog =
@@ -1208,7 +1211,7 @@ fn unchanged_scope_watches_preserve_input_generation() -> anyhow::Result<()> {
         Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
     );
     let refresh = ProjectScopeRefresh::new(Arc::new(
-        InstalledBundleRefresh::new(dir.join("registry.sqlite3"))
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
             .with_config_file(dir.join("config.toml")),
     ));
     for scope in [

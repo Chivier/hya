@@ -135,15 +135,16 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     Ok(Arc::new(kinds))
 }
 
-pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
-    load_for_selection(false, None, false).await
+pub async fn configured(source: &super::InstalledSource) -> anyhow::Result<Arc<ProviderKinds>> {
+    load_for_selection(false, None, false, source).await
 }
 
 pub async fn load_for_selection(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
+    source: &super::InstalledSource,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
     let selection = crate::app::builtin_selection_for(bare, bundles)?;
-    load_from_active(&resolve_active_bundles(&selection, pure).await?).await
+    load_from_active(&resolve_active_bundles(&selection, pure, source).await?).await
 }

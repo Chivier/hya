@@ -1066,7 +1066,7 @@ pub(crate) mod sidecar {
     use super::{DirGuard, adapt_prepared_bundle_skills, invalid, validate_rel_path};
     use crate::app::host_info;
     use crate::app::plugin_adapter::PluginHostAdapter;
-    use crate::app::{bundle_registry_path, plugins};
+    use crate::app::plugins;
     use crate::bundle::{ExportKind, PreparedResource};
     use crate::core_kernel::CoreError;
     use crate::engine::{
@@ -1107,9 +1107,7 @@ pub(crate) mod sidecar {
 
     impl BundleSidecarEnvironment {
         pub(crate) fn production(io_tasks: tokio_util::task::TaskTracker) -> Self {
-            let staging_root = bundle_registry_path()
-                .parent()
-                .map_or_else(|| PathBuf::from("activations"), |p| p.join("activations"));
+            let staging_root = crate::version::paths::bundle_dir().join("activations");
             Self {
                 io_tasks: Some(io_tasks),
                 command: plugins::bundle_sidecar_command(),

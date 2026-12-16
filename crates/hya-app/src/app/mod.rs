@@ -15,8 +15,6 @@ pub mod auth;
 mod bundle_cli;
 /// Per-bundle `config.toml` location, environment contract, and scope resolver.
 pub mod bundle_config;
-/// SQLite registry and install types for user bundles.
-pub mod bundle_registry;
 pub mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 pub(crate) mod code_mode;
@@ -30,6 +28,8 @@ mod governor;
 mod headless;
 mod headless_run;
 mod host_runtime;
+/// SQLite registry and install types for user bundles.
+pub mod installed_source;
 pub use host_runtime::HostControls;
 pub mod installed_bundle_refresh;
 mod job_sink;
@@ -81,15 +81,12 @@ mod test_env;
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };
-pub use bundle_cli::{
-    CliContribution, cli_contributions_for, cli_resolution_for, invoke_read_only_bundle_api_for,
-    invoke_stateless_bundle_api_for,
-};
-pub use bundle_registry::bundle_registry_path;
+pub use bundle_cli::{invoke_read_only_bundle_api_for, invoke_stateless_bundle_api_for};
 pub use config::builtin_selection_for;
 pub use headless::prepare_driver;
 pub use headless_run::run_headless_lead;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
+pub use installed_source::{InstalledSource, RegistryRead};
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::{

@@ -376,12 +376,24 @@ fn release_layout_is_independent_of_daemon_and_database() {
 }
 
 #[test]
-fn application_bootstrap_is_independent_of_transport_and_session_driver() {
+fn application_bootstrap_is_independent_of_transport_daemon_and_databases() {
     let tree = normal_tree("hya-app");
     for row in tree.lines() {
         let name = row.split_whitespace().next().unwrap();
         assert!(
-            !matches!(name, "hya-backend" | "hya-relay-net" | "axum" | "hya-store" | "hya-daemon"),
+            !matches!(
+                name,
+                "hya-backend"
+                    | "hya-relay-net"
+                    | "axum"
+                    | "hya-store"
+                    | "hya-daemon"
+                    | "hya-bundle-registry"
+                    | "hya-sqlite-migrations"
+                    | "hya-database-paths"
+                    | "libsqlite3-sys"
+                    | "rusqlite"
+            ) && !name.starts_with("sqlx"),
             "application bootstrap must not require {name}"
         );
         if name == "hya-api" {

@@ -67,7 +67,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
         .await
         .unwrap();
-    let refresh = Arc::new(hya_backend::app::InstalledBundleRefresh::new(registry_path));
+    let refresh = Arc::new(hya_backend::app::installed_bundle_refresh(registry_path));
     let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
@@ -194,7 +194,7 @@ async fn process_tools_and_retained_hooks_survive_uninstall() {
         hya_backend::app::bare_tool_registry(),
         hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
-    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path);
+    let refresh = hya_backend::app::installed_bundle_refresh(registry_path);
     let script = r#"import json,sys
 for line in sys.stdin:
  r=json.loads(line)
@@ -265,7 +265,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         hya_backend::app::bare_tool_registry(),
         hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
-    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path.clone());
+    let refresh = hya_backend::app::installed_bundle_refresh(registry_path.clone());
     let good_source = || {
         bundle_source!("old-process",
             "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/old-process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
@@ -384,7 +384,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         hya_backend::app::bare_tool_registry(),
         hya_backend::app::builtin_agent_catalog().unwrap(),
     );
-    let rf2 = hya_backend::app::InstalledBundleRefresh::new(old_reg_path);
+    let rf2 = hya_backend::app::installed_bundle_refresh(old_reg_path);
     let err = rf2.refresh_if_changed(&rt2).await.unwrap_err().to_string();
     assert!(
         err.contains("please reinstall") && err.contains("hya/old-fmt"),
@@ -413,7 +413,7 @@ async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
         hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
     let config_file = root.join("config-home/hya/config.toml");
-    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path)
+    let refresh = hya_backend::app::installed_bundle_refresh(registry_path)
         .with_config_file(config_file.clone());
     let script = r#"import json,os,sys
 path = os.environ.get('HYA_BUNDLE_CONFIG_FILE', '')

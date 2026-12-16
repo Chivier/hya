@@ -18,11 +18,13 @@ use journal::{Journal, Step};
 use std::{collections::HashSet, sync::Arc};
 
 fn runtime() -> RuntimeConfig {
-    offline_runtime(None, Arc::new(ProviderKinds::core())).with_flags(RuntimeFlags {
-        pure: true,
-        bare: true,
-        ..Default::default()
-    })
+    offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default()).with_flags(
+        RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        },
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -75,6 +77,63 @@ async fn recover_and_release_a_driver_free_application() {
             Step::Release(owner)
         ]
     );
+}
+
+#[derive(Default)]
+struct Profiles {
+    generation: std::sync::atomic::AtomicU64,
+    reads: std::sync::atomic::AtomicUsize,
+    fail_once: std::sync::atomic::AtomicBool,
+}
+
+use hya_app::app::{InstalledSource, RegistryRead, installed_source::VerifiedRegistrySnapshot};
+use std::sync::atomic::Ordering::SeqCst;
+
+#[async_trait]
+impl RegistryRead for Profiles {
+    async fn generation(&self) -> anyhow::Result<u64> {
+        Ok(self.generation.load(SeqCst))
+    }
+    async fn verified_profile(&self, _profile: &str) -> anyhow::Result<VerifiedRegistrySnapshot> {
+        self.reads.fetch_add(1, SeqCst);
+        if self.fail_once.swap(false, SeqCst) {
+            anyhow::bail!("failed verification");
+        }
+        Ok(VerifiedRegistrySnapshot {
+            generation: self.generation.load(SeqCst),
+            bundles: vec![],
+            unreadable: vec![],
+            profile_overrides: Default::default(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_injects_both_log_and_installed_catalog_and_retries_failed_verification()
+-> anyhow::Result<()> {
+    let profiles = Arc::<Profiles>::default();
+    profiles.generation.store(1, SeqCst);
+    let config = offline_runtime(
+        None,
+        Arc::new(ProviderKinds::core()),
+        InstalledSource::reader(profiles.clone()),
+    );
+    let mut app = PreparedServer::build(Journal::default(), config).await?;
+    let runtime = app.built.engine().runtime_registry();
+    let refresh = app.built.catalog_refresh();
+    let installed = refresh.installed();
+    assert_eq!(profiles.reads.load(SeqCst), 1);
+    assert!(!installed.refresh_if_changed(&runtime).await?);
+    assert_eq!(profiles.reads.load(SeqCst), 1);
+    profiles.generation.store(2, SeqCst);
+    profiles.fail_once.store(true, SeqCst);
+    let err = installed.refresh_if_changed(&runtime).await.unwrap_err();
+    assert!(err.to_string().contains("failed verification"));
+    assert!(installed.refresh_if_changed(&runtime).await?);
+    assert!(!installed.refresh_if_changed(&runtime).await?);
+    assert_eq!(profiles.reads.load(SeqCst), 3);
+    app.built.shutdown().await?;
+    Ok(())
 }
 
 // This host has no installed extensions or persisted preferences. Fail writes

@@ -4,20 +4,15 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use crate::app::bundle_registry::BundleRegistryError;
 use crate::bundle::{BundleError, BundleSource, PreparedCatalog, SourceFile};
 use sha2::Digest as _;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectBundleError {
-    #[error(transparent)]
-    Registry(#[from] BundleRegistryError),
+    #[error("bundle registry data: project bundle {0} has no bundle.yaml or bundle.hya.md")]
+    MissingManifest(PathBuf),
     #[error(transparent)]
     Bundle(#[from] BundleError),
-    #[error(
-        "PROJECT_BUNDLE_DIRECTORY_OCCUPIED: {path} exists and is not a project bundle for {bundle_id}; move or remove it first"
-    )]
-    DirectoryOccupied { path: PathBuf, bundle_id: String },
     #[error("project bundle {path}: {detail}")]
     Io { path: PathBuf, detail: String },
 }
@@ -58,12 +53,8 @@ pub fn load_project_bundles(dir: &Path) -> Result<(Vec<PreparedCatalog>, u64), P
 pub(crate) fn prepare_project_bundle_dir(
     dir: &Path,
 ) -> Result<PreparedCatalog, ProjectBundleError> {
-    let src = directory_source(dir)?.ok_or_else(|| {
-        BundleRegistryError::BundleRegistryData(format!(
-            "project bundle {} has no bundle.yaml or bundle.hya.md",
-            dir.display()
-        ))
-    })?;
+    let src = directory_source(dir)?
+        .ok_or_else(|| ProjectBundleError::MissingManifest(dir.to_owned()))?;
     Ok(crate::bundle::prepare::prepare_package(src)?)
 }
 pub(crate) fn load_project_bundle_dirs(
