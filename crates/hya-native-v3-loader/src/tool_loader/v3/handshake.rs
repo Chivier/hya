@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_void};
 use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::mem::{offset_of, size_of};
@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use hya_native_v3_wire::{
@@ -19,44 +19,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::control;
 use super::generation::{Anchor, Lifecycle};
+use super::library_cache::{NativeLibraryHandle, get_or_load_library};
 use super::payload::{bytes, slice};
 use super::rpc::report_panic;
 use super::rpc::{HostRpc, Reply, lock, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
 use crate::tool_loader::library;
 
-/// Refcounted handle to a `dlopen`'d native ABI v3 shared library.
-///
-/// Libraries are loaded with `RTLD_NODELETE` by default because Rust/C++
-/// `cdylib`s can register TLS destructors or background threads that make
-/// `dlclose` unsound. Keeping an `Arc<NativeLibraryHandle>` inside each
-/// `LoadedV3`'s `Lifecycle` guarantees that the library handle outlives every
-/// generation's `Anchor`, `finish()` call, and slab/handle reclamation.
-#[derive(Debug)]
-pub(super) struct NativeLibraryHandle {
-    handle: usize,
-    _digest: [u8; 32],
-    /// Optional staged temp path kept alive if a platform requires it.
-    _staged: Option<tempfile::TempPath>,
-}
-
-impl PartialEq for NativeLibraryHandle {
-    fn eq(&self, other: &Self) -> bool {
-        self.handle == other.handle
-    }
-}
-impl Eq for NativeLibraryHandle {}
-
-impl NativeLibraryHandle {
-    pub(super) fn raw(&self) -> usize {
-        self.handle
-    }
-}
-
-type LibraryInitLocks = HashMap<[u8; 32], Arc<Mutex<()>>>;
-
-static LIBRARY_INIT_LOCKS: OnceLock<Mutex<LibraryInitLocks>> = OnceLock::new();
-static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], Arc<NativeLibraryHandle>>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 use hya_abi_v3_conformance::negotiate::ENCODINGS;
 
@@ -71,12 +40,6 @@ pub(super) fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32], V3Failure> {
     hex::decode_to_slice(hex_str, &mut out)
         .map_err(|_| V3Failure::Library("invalid hex character in library SHA-256".into()))?;
     Ok(out)
-}
-
-pub(super) fn cached_handle(digest: [u8; 32]) -> Option<Arc<NativeLibraryHandle>> {
-    lock(LIBRARIES_V3.get_or_init(Mutex::default))
-        .get(&digest)
-        .cloned()
 }
 
 pub(super) fn load_from_handle(
@@ -207,39 +170,6 @@ fn pinned_library_with_hex(
         snapshot.write_all(payload).map_err(stage_error)?;
         dlopen(&snapshot.into_temp_path())
     })
-}
-
-fn get_or_load_library(
-    digest: [u8; 32],
-    cold_load: impl FnOnce() -> Result<usize, V3Failure>,
-) -> Result<Arc<NativeLibraryHandle>, V3Failure> {
-    if let Some(handle) = cached_handle(digest) {
-        return Ok(handle);
-    }
-    let init_locks = LIBRARY_INIT_LOCKS.get_or_init(Mutex::default);
-    let init = Arc::clone(lock(init_locks).entry(digest).or_default());
-    let result = {
-        let _guard = lock(&init);
-        match cached_handle(digest) {
-            Some(handle) => Ok(handle),
-            None => cold_load().map(|raw| {
-                let handle = Arc::new(NativeLibraryHandle {
-                    handle: raw,
-                    _digest: digest,
-                    _staged: None,
-                });
-                lock(LIBRARIES_V3.get_or_init(Mutex::default)).insert(digest, Arc::clone(&handle));
-                handle
-            }),
-        }
-    };
-    let mut locks = lock(init_locks);
-    // Only retire the lock when no other caller holds a reference to it.
-    if Arc::strong_count(&init) == 2 {
-        locks.remove(&digest);
-    }
-    drop(init);
-    result
 }
 
 #[cfg(test)]
@@ -921,6 +851,7 @@ mod snapshot_tests {
 
     #[test]
     fn cold_loads_isolate_tmpdir_readonly_tampering_and_concurrent_dlopen() {
+        use crate::tool_loader::v3::library_cache::cached_handle;
         const ROOT_VAR: &str = "HYA_NATIVE_SNAPSHOT_TEST_ROOT";
         const CASE_VAR: &str = "HYA_NATIVE_SNAPSHOT_TEST_CASE";
         let filename = format!("bundle{}", std::env::consts::DLL_SUFFIX);

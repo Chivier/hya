@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hya_domain::domain::{Envelope, OwnerRunId, SessionId};
 use tokio::sync::Notify;
 
-use crate::store::write_queue::RawTxGuard;
+use crate::store::runtime_owner::RuntimeOwnerState;
+use crate::store::write_queue::{RawTxGuard, WriteQueue};
 use crate::store::{SessionStore, StoreError};
 
 pub use hya_session::store::DelegatedWriteTransport;
@@ -113,7 +114,10 @@ impl WriterHandoffState {
 /// Call [`Self::commit`] once the successor confirms takeover, or [`Self::abort`]
 /// (or drop) to roll back seamlessly without losing ownership.
 pub struct HandoffQuiesceGuard {
-    store: SessionStore,
+    handoff: Arc<WriterHandoffState>,
+    runtime_owner: Arc<RuntimeOwnerState>,
+    write_queue: Option<WriteQueue>,
+    writer_pool: sqlx::SqlitePool,
     owner: OwnerRunId,
     raw_guard: Option<RawTxGuard>,
     writer: Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
@@ -128,13 +132,13 @@ impl HandoffQuiesceGuard {
         if let Some(guard) = &self.raw_guard {
             guard.delegate();
         }
-        self.store.handoff.commit(transport);
+        self.handoff.commit(transport);
         drop(self.writer.take());
         drop(self.raw_guard.take());
-        if let Some(queue) = &self.store.write_queue {
+        if let Some(queue) = &self.write_queue {
             queue.stop_for_drain().await;
         }
-        self.store.writer_pool.close().await;
+        self.writer_pool.close().await;
     }
 
     /// Roll back the handoff, catching up with any recovery writes before
@@ -146,8 +150,7 @@ impl HandoffQuiesceGuard {
     fn rollback(&mut self) -> Result<(), StoreError> {
         self.settled = true;
         let result = if self.released_lock {
-            self.store
-                .runtime_owner
+            self.runtime_owner
                 .reacquire_lock_after_handoff_abort(self.owner)
                 .and_then(|()| {
                     if let (Some(guard), Some(writer)) = (&self.raw_guard, &mut self.writer) {
@@ -167,7 +170,7 @@ impl HandoffQuiesceGuard {
         }
         drop(self.writer.take());
         drop(self.raw_guard.take());
-        self.store.handoff.abort();
+        self.handoff.abort();
         result
     }
 }
@@ -214,7 +217,10 @@ impl SessionStore {
         // Install the rollback guard before awaiting the drain so cancellation
         // cannot leave callers parked in Quiescing.
         let mut guard = HandoffQuiesceGuard {
-            store: self.clone(),
+            handoff: Arc::clone(&self.handoff),
+            runtime_owner: Arc::clone(&self.runtime_owner),
+            write_queue: self.write_queue.clone(),
+            writer_pool: self.writer_pool.clone(),
             owner,
             raw_guard: None,
             writer: None,

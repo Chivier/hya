@@ -1,6 +1,7 @@
 use super::*;
 use crate::tool_loader::CallOptions;
 use hya_native_v3_wire::rpc::Packet;
+use std::collections::HashMap;
 
 #[tokio::test]
 #[ignore = "supply the independently built Rust SDK example library"]

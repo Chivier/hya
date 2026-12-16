@@ -6,8 +6,16 @@ use std::sync::Arc;
 use crate::bundle::{Bundle, PreparedRuntimeKind};
 #[cfg(unix)]
 use crate::bundle::{PreparedNativeCapability, PreparedResource};
-use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
-use thiserror::Error;
+use hya_native_v3_wire::ffi;
+mod failure;
+#[cfg(unix)]
+mod library_cache;
+mod loaded;
+pub(crate) use failure::V3Failure;
+pub use failure::V3LoadError;
+#[cfg(unix)]
+pub use loaded::LazyV3Loader;
+pub use loaded::LoadedV3;
 
 #[cfg(unix)]
 mod completions;
@@ -110,100 +118,6 @@ pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError>
     Ok(())
 }
 
-/// A successfully negotiated bundle generation.
-pub struct LoadedV3 {
-    /// The bundle's manifest, including descriptors and concurrency metadata.
-    pub description: DescribeResponse,
-    /// Preferred encoding for host calls after bootstrap.
-    pub encoding: hya_native_v3_wire::wire::Encoding,
-    /// Negotiated interface and handle pairs, in declaration order.
-    pub registrations: Vec<(u32, u64)>,
-    /// Host-to-bundle conduits granted during negotiation.
-    pub conduits: Vec<hya_native_v3_wire::wire::handshake::ConduitGrant>,
-    #[cfg(unix)]
-    grants: Vec<hya_native_v3_wire::wire::handshake::InterfaceGrant>,
-    #[cfg(unix)]
-    lifecycle: Arc<generation::Lifecycle>,
-}
-
-#[cfg(unix)]
-impl LoadedV3 {
-    /// Whether the bundle negotiated a reverse interface.
-    pub fn granted(&self, id: u32) -> bool {
-        self.grants.iter().any(|g| g.interface_id == id)
-    }
-}
-
-impl fmt::Debug for LoadedV3 {
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.debug_struct("LoadedV3")
-            .field("description", &self.description)
-            .field("encoding", &self.encoding)
-            .field("registrations", &self.registrations)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A v3 library failed to load or negotiate with this host.
-#[derive(Debug, Error)]
-#[error("load {bundle} (ABI v3): {failure}")]
-pub struct V3LoadError {
-    pub(crate) bundle: String,
-    #[source]
-    pub(crate) failure: V3Failure,
-}
-
-#[derive(Debug, Error)]
-pub(crate) enum V3Failure {
-    #[error(transparent)]
-    Interface(#[from] crate::bundle::MissingNativeV3Interface),
-    #[error("{0}")]
-    Library(String),
-    #[error("library SHA-256 mismatch: expected {expected}, got {actual}")]
-    Sha256 { expected: String, actual: String },
-    #[error("{table} abi_major {actual}, expected {ABI_VERSION_V3}")]
-    Major { table: &'static str, actual: u32 },
-    #[error("{table} struct_size {actual}, expected {minimum}..={capacity} bytes")]
-    TableSize {
-        table: &'static str,
-        actual: usize,
-        minimum: usize,
-        capacity: usize,
-    },
-    #[error("malformed {method} handshake manifest: {detail}")]
-    Manifest {
-        method: &'static str,
-        detail: String,
-    },
-    #[error("{method} returned status {code}: {message}")]
-    Status {
-        method: &'static str,
-        code: ffi::StatusCode,
-        message: String,
-    },
-    #[error("{method} handshake did not complete within {timeout:?}")]
-    Timeout {
-        method: &'static str,
-        timeout: std::time::Duration,
-    },
-    #[error(
-        "required interface {interface} revision {required} unavailable (host revision {available:?}, minimum host release {min_host_release}, status FAILED_PRECONDITION)"
-    )]
-    RequiredInterface {
-        interface: String,
-        required: u32,
-        available: Option<u32>,
-        min_host_release: String,
-    },
-}
-
-/// Deferred loader used by lazy native v3 proxies to trigger `dlopen` + handshake on first use.
-#[cfg(unix)]
-pub trait LazyV3Loader: Send + Sync {
-    /// Load and negotiate the bundle generation, caching the result inside the loader.
-    fn load_v3(&self) -> Result<Arc<LoadedV3>, String>;
-}
-
 /// Whether a prepared bundle selects the v3 loader.
 pub fn is_v3_bundle(bundle: &Bundle) -> bool {
     bundle.runtime().is_some_and(|r| {
@@ -242,7 +156,7 @@ pub fn has_v3_library_available(bundle: &Bundle) -> bool {
     res.binary_base64.is_some()
         || platform::parse_sha256_hex(sha)
             .ok()
-            .and_then(platform::cached_handle)
+            .and_then(library_cache::cached_handle)
             .is_some()
         || crate::tool_loader::library::find_cached_library_path(sha).is_some()
 }
@@ -275,7 +189,7 @@ pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV
             .map_err(|e| V3Failure::Library(e.to_string()))?;
         let (res, sha, providers) = v3_library_resource(bundle)?;
         if let Ok(d) = platform::parse_sha256_hex(sha)
-            && let Some(h) = platform::cached_handle(d)
+            && let Some(h) = library_cache::cached_handle(d)
         {
             return platform::load_from_handle(
                 h,

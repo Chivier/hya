@@ -479,7 +479,7 @@ pub(super) struct Lifecycle {
     result: watch::Sender<Option<ShutdownReport>>,
     exports: Vec<u64>,
     encoding: wire::Encoding,
-    _library: Option<Arc<super::platform::NativeLibraryHandle>>,
+    _library: Option<Arc<super::library_cache::NativeLibraryHandle>>,
     #[cfg(test)]
     teardown_deadline: Mutex<Duration>,
 }
@@ -494,7 +494,7 @@ impl Lifecycle {
         generation: u64,
         regs: &[(u32, u64)],
         neg: &wire::handshake::NegotiateRequest,
-        library: Option<Arc<super::platform::NativeLibraryHandle>>,
+        library: Option<Arc<super::library_cache::NativeLibraryHandle>>,
     ) -> Arc<Self> {
         let mut exports: Vec<u64> = regs.iter().map(|&(_, h)| h).collect();
         exports.sort_unstable();
