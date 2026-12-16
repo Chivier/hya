@@ -14,10 +14,10 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::stream_governor::Permit;
-use super::tool_completion::lock;
-use super::turn::tool_gate::{ExecutionContext, TurnContext, execute_body, prepare_capture};
-use super::{AgentSpec, CreateSession, authorize_tool_call};
+use super::super::stream_governor::Permit;
+use super::super::tool_completion::lock;
+use super::super::{AgentSpec, CreateSession, authorize_tool_call};
+use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use crate::core_kernel::CoreError;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::engine::hooks::{HookChain, ToolVisibilityOutcome, TurnHookGrants};
@@ -229,7 +229,7 @@ impl TurnNestedTools {
         let resolved = self
             .resources
             .resolve_tool(name)
-            .ok_or_else(|| super::tool_error::unknown_tool(name))?;
+            .ok_or_else(|| super::super::tool_error::unknown_tool(name))?;
         if resolved.tool.name() == self.caller {
             return Err(ToolError::Input(format!(
                 "tool `{name}` cannot call itself"
@@ -260,7 +260,7 @@ impl TurnNestedTools {
             {
                 return Err(ToolError::Cancelled);
             }
-            rw.map_err(|r| super::tool_error::plugin_blocked(&r))?
+            rw.map_err(|r| super::super::tool_error::plugin_blocked(&r))?
         } else {
             input
         };
@@ -529,14 +529,7 @@ impl TurnNestedTools {
             .map_err(core_err)?;
         let child_cancel = self.base.cancel.child_token();
         let _guard = child_cancel.clone().drop_guard();
-        let (eng, bind, rc) = (
-            self.engine.clone(),
-            self.binding.clone(),
-            child_cancel.clone(),
-        );
-        let handle = tokio::spawn(crate::tool::deadline::inherit(async move {
-            eng.run_bound_turn(child, &spec, bind, rc, None).await
-        }));
+        let handle = (self.spawn_child)(&self.tc, child, spec, child_cancel.clone());
         let out = |status: &str, report: String| NestedAgentRunOutcome {
             handle: child.to_string(),
             session: child.to_string(),
@@ -620,7 +613,7 @@ impl NestedTools for TurnNestedTools {
                     .resolve_tool(s.name.as_str())
                     .is_none_or(|r| {
                         r.tool.name() != self.caller
-                            && super::turn::messages::tool_visible_by_outcome(
+                            && super::messages::tool_visible_by_outcome(
                                 s.name.as_str(),
                                 r.tool.name(),
                                 &self.visibility,
@@ -650,11 +643,13 @@ impl NestedTools for TurnNestedTools {
 
     fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(async move {
-            let driver = super::workspace::state(&self.binding, self.session, &self.base.cancel)
-                .await
-                .map_err(core_err)?;
+            let driver =
+                super::super::workspace::state(&self.binding, self.session, &self.base.cancel)
+                    .await
+                    .map_err(core_err)?;
             let pending = self.stamps.lock().await.clone();
-            let emit = super::stream_round::TurnEmit::new(&self.engine, self.claim(), self.session);
+            let emit =
+                super::super::stream_round::TurnEmit::new(&self.engine, self.claim(), self.session);
             let rev = self
                 .engine
                 .workspace_watches

@@ -53,9 +53,26 @@ use crate::tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 use crate::tool::rewrite::RewriteCtx;
 use crate::tool::{AgentDef, ResolvedTool, ToolError};
 
-pub(super) mod exec;
-pub(super) use exec as tool_gate;
-use exec::{GateCtx, ToolState, TurnContext, TurnToolGate};
+mod exec;
+mod invocation;
+mod nested_tools;
+use exec::{GateCtx, ToolState, TurnToolGate};
+use invocation::TurnContext;
+
+fn spawn_child(
+    parent: &TurnContext,
+    child: SessionId,
+    spec: AgentSpec,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
+    let engine = parent.engine.clone();
+    let binding = parent.binding.clone();
+    tokio::spawn(deadline::inherit(async move {
+        engine
+            .run_bound_turn(child, &spec, binding, cancel, None)
+            .await
+    }))
+}
 
 const MODEL_FALLBACK_MAX_ATTEMPTS: usize = 8;
 const ACCOUNT_FAILOVER_MAX_ATTEMPTS: usize = 8;
@@ -1821,6 +1838,7 @@ impl SessionEngine {
             };
             let tc = Arc::new(TurnContext {
                 engine: self.clone(),
+                spawn_child,
                 session,
                 message,
                 binding,

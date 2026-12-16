@@ -5,7 +5,6 @@ pub(crate) mod bundle_sessions;
 mod events;
 mod host_runtime;
 mod lineage;
-mod nested_tools;
 mod permissions;
 mod pinned;
 #[cfg(test)]
