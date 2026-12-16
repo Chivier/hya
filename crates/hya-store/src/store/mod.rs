@@ -961,10 +961,10 @@ impl SessionStore {
         session: SessionId,
     ) -> Result<projection_cache::Base, StoreError> {
         loop {
-            let reg_id = self.projections.registry_for(session).id();
+            let reg_id = self.projections.registry_id(session);
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
-            if self.projections.registry_for(session).id() == reg_id {
+            if self.projections.registry_id(session) == reg_id {
                 return result;
             }
         }
