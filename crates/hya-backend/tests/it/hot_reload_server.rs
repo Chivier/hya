@@ -1176,7 +1176,7 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
     )?;
     assert_eq!(st, 200);
 
-    let (st, _) = http_json(
+    let (st, first) = http_json(
         &url,
         "POST",
         &format!("/v2/sessions/{sp}/turns"),
@@ -1320,6 +1320,23 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
         },
     )?;
 
+    // The final message can reach SQLite before G0 releases the session.
+    // Wait for that exact turn before submitting another prompt through G1.
+    let wait_for_sp_turn = |created: &Value| -> TestResult {
+        let turn = created["turn"]["id"].as_str().ok_or("missing SP turn")?;
+        let (status, done) = http_json(
+            &url,
+            "POST",
+            &format!("/v2/sessions/{sp}/turns/{turn}/wait?timeoutMs=5000"),
+            None,
+        )?;
+        assert_eq!(status, 200, "{done}");
+        assert_eq!(done["id"], turn, "{done}");
+        assert_eq!(done["state"], "TURN_STATE_FINISHED", "{done}");
+        Ok(())
+    };
+    wait_for_sp_turn(&first)?;
+
     // Revoke via G1 and check G0's live ledger, not just the replicated log.
     let (_, location) = http_json(&url, "GET", "/v2/location", None)?;
     let owner = location["drainUrl"].as_str().ok_or("missing drain URL")?;
@@ -1367,16 +1384,7 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
     )?;
     assert_eq!(status, 200, "{applied}");
     assert_eq!(applied["applied"], true, "{applied}");
-    let turn = next["turn"]["id"]
-        .as_str()
-        .ok_or("missing follow-up turn")?;
-    let (_, done) = http_json(
-        &url,
-        "POST",
-        &format!("/v2/sessions/{sp}/turns/{turn}/wait?timeoutMs=5000"),
-        None,
-    )?;
-    assert_eq!(done["state"], "TURN_STATE_FINISHED", "{done}");
+    wait_for_sp_turn(&next)?;
 
     // Release S3 and reload both S3 and SP so G0 drains cleanly to exit!
     let _ = s3_rel_tx.send(());
