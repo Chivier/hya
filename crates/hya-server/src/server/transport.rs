@@ -54,9 +54,9 @@ pub enum ServeOutcome {
 pub fn build(app: AppState) -> Server {
     let policy = app.hosts.clone();
     let draining_peers = app.draining_peers.clone();
-    let inner = V2Grpc::new(app);
+    let (router, inner) = super::v2::http_unary::endpoints(app);
     Server(Arc::new(Routes {
-        router: inner.http_router(),
+        router,
         grpc: GrpcHostGuard { inner, policy },
         draining_peers,
     }))

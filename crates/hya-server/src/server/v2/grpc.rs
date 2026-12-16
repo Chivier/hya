@@ -1,4 +1,4 @@
-//! `hya.v2` gRPC binding: dispatches unary table RPCs (`hya_api::binding`) through the HTTP router and handles streaming/passthrough RPCs directly.
+//! gRPC codecs and streams. The host supplies a dispatcher for table-driven unary calls.
 
 #![allow(clippy::result_large_err)]
 
@@ -10,12 +10,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::ConnectInfo;
-use axum::http::{self, HeaderValue};
+use axum::http;
 use futures::{FutureExt as _, Stream, StreamExt};
 use hya_api::binding::{ROUTES, Route};
-use hya_api::error::Code;
 use hya_api::protobuf::Value as PbValue;
 use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
@@ -24,7 +23,6 @@ use serde_json::{Map, Value};
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder, ProstCodec};
 use tonic::server::Grpc;
 use tonic::{Request as GrpcRequest, Response as GrpcResponse, Status};
-use tower::ServiceExt as _;
 
 use super::V2Error;
 use super::convert::{StreamScope, frame_stream, to_pb_value};
@@ -32,10 +30,9 @@ use super::extra;
 use crate::engine::{ApiMethod, BundleApiCall, BundleApiError};
 use crate::server::pty::PtyEvent;
 use crate::server::runtime::{
-    GrpcAuthority, REMOVED_DIRECTORY_HEADER, WatchGuard, admit, percent_encode,
-    removed_directory_header,
+    GrpcAuthority, REMOVED_DIRECTORY_HEADER, WatchGuard, admit, removed_directory_header,
 };
-use crate::server::{AppState, HostPolicy, Origin, SharedState};
+use crate::server::{HostPolicy, Origin, SharedState};
 
 /// `hya.v2` gRPC service over shared application state.
 #[derive(Clone)]
@@ -43,21 +40,26 @@ pub struct V2Grpc(Arc<Binding>);
 struct Binding {
     state: SharedState,
     hosts: HostPolicy,
-    router: axum::Router,
+    dispatch: Box<UnaryDispatch>,
 }
-type Fields = Map<String, Value>;
+pub(super) type Fields = Map<String, Value>;
+// Limit injection to the v2 assembly. Both local and remote clients must use
+// the same policy layers on the production path.
+pub(super) type UnaryDispatch = dyn Fn(Call, &'static Route, Fields) -> futures::future::BoxFuture<'static, Result<Bytes, Status>>
+    + Send
+    + Sync;
+
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl V2Grpc {
-    pub(in crate::server) fn http_router(&self) -> axum::Router {
-        self.0.router.clone()
-    }
-
-    #[must_use]
-    pub fn new(app: AppState) -> Self {
+    pub(super) fn bind(
+        state: SharedState,
+        hosts: HostPolicy,
+        dispatch: Box<UnaryDispatch>,
+    ) -> Self {
         Self(Arc::new(Binding {
-            hosts: (*app.hosts).clone(),
-            state: app.server_state(),
-            router: super::routes::router(app),
+            state,
+            hosts,
+            dispatch,
         }))
     }
 }
@@ -160,72 +162,7 @@ impl Binding {
         route: &'static Route,
         req: GrpcRequest<Bytes>,
     ) -> Result<GrpcResponse<Bytes>, Status> {
-        let (ctx, msg) = (Call::of(&req), req.into_inner());
-        if route.grpc.starts_with("/hya.v2.RelayControl/") {
-            super::access::check_loopback(ctx.relay, ctx.peer, None)
-                .map_err(Status::permission_denied)?;
-        }
-        let ans = self.dispatch(&ctx, route, (route.request)(&msg)?).await?;
-        (route.response)(&ans).map(GrpcResponse::new)
-    }
-
-    async fn dispatch(&self, ctx: &Call, route: &Route, fields: Fields) -> Result<Bytes, Status> {
-        let enc = |s: &str| {
-            percent_encode(s, |b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
-            })
-        };
-        let mut path_fields = Vec::new();
-        let segs: Vec<_> = route
-            .path
-            .split('/')
-            .map(
-                |seg| match seg.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-                    Some(name) => {
-                        path_fields.push(name);
-                        let val = match fields.get(name) {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(Value::Number(n)) => n.to_string(),
-                            _ => String::new(),
-                        };
-                        enc(&val)
-                    }
-                    None => seg.to_owned(),
-                },
-            )
-            .collect();
-        let mut uri = segs.join("/");
-        if matches!(route.method, "GET" | "DELETE") {
-            let qs = query_of(&fields);
-            for (i, (k, v)) in qs
-                .iter()
-                .filter(|(k, _)| !path_fields.contains(&k.as_str()))
-                .enumerate()
-            {
-                uri.push(if i == 0 { '?' } else { '&' });
-                uri.push_str(&format!("{}={}", enc(k), enc(v)));
-            }
-        }
-        let body = serde_json::to_vec(&fields).map_err(|e| {
-            Code::InvalidArgument.grpc_status(format!("invalid request fields: {e}"))
-        })?;
-        let mut hreq = http::Request::builder()
-            .method(route.method)
-            .uri(uri)
-            .header("content-type", "application/json")
-            .header("content-length", HeaderValue::from(body.len()))
-            .body(Body::from(body))
-            .map_err(|e| Status::internal(format!("build request: {e}")))?;
-        ctx.apply(&mut hreq);
-        let Ok(resp) = self.router.clone().oneshot(hreq).await;
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
-            .await
-            .map_err(|e| Status::internal(format!("read body: {e}")))?;
-        if !status.is_success() {
-            return Err(status_from_error_body(&bytes));
-        }
-        Ok(bytes)
+        dispatch_unary(self.dispatch.as_ref(), route, req).await
     }
 
     fn admit_call(&self, ctx: &Call) -> Result<(), Status> {
@@ -561,6 +498,20 @@ impl Binding {
     }
 }
 
+async fn dispatch_unary(
+    dispatch: &UnaryDispatch,
+    route: &'static Route,
+    req: GrpcRequest<Bytes>,
+) -> Result<GrpcResponse<Bytes>, Status> {
+    let (ctx, msg) = (Call::of(&req), req.into_inner());
+    if route.grpc.starts_with("/hya.v2.RelayControl/") {
+        super::access::check_loopback(ctx.relay, ctx.peer, None)
+            .map_err(Status::permission_denied)?;
+    }
+    let ans = dispatch(ctx, route, (route.request)(&msg)?).await?;
+    (route.response)(&ans).map(GrpcResponse::new)
+}
+
 #[derive(Clone, Copy, Default)]
 struct RawCodec;
 impl Codec for RawCodec {
@@ -591,23 +542,8 @@ impl Decoder for RawCodec {
     }
 }
 
-fn status_from_error_body(body: &[u8]) -> Status {
-    let v = serde_json::from_slice::<Value>(body).ok();
-    let e = v.as_ref().and_then(|v| v.get("error"));
-    let code = e
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .and_then(Code::from_wire)
-        .unwrap_or(Code::Internal);
-    let msg = e
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
-    code.grpc_status(msg)
-}
-
 #[derive(Clone, Debug, Default)]
-struct Call {
+pub(super) struct Call {
     principal: Option<super::remote::Principal>,
     relay: bool,
     peer: Option<SocketAddr>,
@@ -646,7 +582,7 @@ impl Call {
             headers,
         }
     }
-    fn apply(&self, req: &mut http::Request<Body>) {
+    pub(super) fn apply<B>(&self, req: &mut http::Request<B>) {
         for (k, v) in &self.headers {
             req.headers_mut().insert(k, v.clone());
         }
@@ -660,29 +596,6 @@ impl Call {
             req.extensions_mut().insert(super::access::GrpcPeer(p));
         }
     }
-}
-
-fn query_of(fields: &Fields) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for (k, v) in fields {
-        match v {
-            Value::String(s) if !s.is_empty() => out.push((k.clone(), s.clone())),
-            Value::Number(n) if n.as_u64() != Some(0) => out.push((k.clone(), n.to_string())),
-            Value::Bool(true) => out.push((k.clone(), "true".into())),
-            Value::Array(a) => out.extend(a.iter().filter_map(|x| {
-                x.as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (k.clone(), s.into()))
-            })),
-            Value::Object(m) => out.extend(
-                query_of(m)
-                    .into_iter()
-                    .map(|(nk, nv)| (format!("{k}.{nk}"), nv)),
-            ),
-            _ => {}
-        }
-    }
-    out
 }
 
 fn bundle_call(
@@ -720,4 +633,38 @@ fn bundle_call(
         query: query.into_iter().collect(),
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message as _;
+
+    #[tokio::test]
+    async fn unary_uses_the_injected_dispatcher_without_an_http_router() -> anyhow::Result<()> {
+        let route = ROUTES
+            .iter()
+            .find(|r| r.grpc == "/hya.v2.Catalog/GetProvider")
+            .ok_or_else(|| anyhow::anyhow!("missing GetProvider route"))?;
+        let message = pb::GetProviderRequest {
+            provider_id: "example".into(),
+            ..Default::default()
+        };
+        let mut request = GrpcRequest::new(Bytes::from(message.encode_to_vec()));
+        request
+            .metadata_mut()
+            .insert("origin", "https://local.example".parse()?);
+        let dispatch: Box<UnaryDispatch> = Box::new(|call, route, fields| {
+            async move {
+                assert_eq!(call.headers["origin"], "https://local.example");
+                assert_eq!(route.grpc, "/hya.v2.Catalog/GetProvider");
+                assert_eq!(fields["providerId"], "example");
+                Ok(Bytes::from_static(br#"{"supportsApiKey":true}"#))
+            }
+            .boxed()
+        });
+        let reply = dispatch_unary(dispatch.as_ref(), route, request).await?;
+        assert!(pb::ProviderInfo::decode(reply.into_inner())?.supports_api_key);
+        Ok(())
+    }
 }

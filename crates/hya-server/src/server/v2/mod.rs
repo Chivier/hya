@@ -7,6 +7,7 @@ pub(crate) mod core;
 mod drain;
 pub(crate) mod extra;
 pub(super) mod grpc;
+pub(super) mod http_unary;
 mod logins;
 mod mcp;
 pub(crate) mod remote;
