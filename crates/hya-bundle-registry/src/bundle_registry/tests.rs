@@ -648,6 +648,56 @@ async fn large_runtime_catalogs_stream_without_trusting_cached_files()
 }
 
 #[tokio::test]
+async fn concurrent_profile_updates_cannot_mix_switches_and_catalog_generations()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("registry.sqlite3");
+    let reader = open_registry(&path.to_string_lossy()).await?;
+    let writer = open_registry(&path.to_string_lossy()).await?;
+    let (_, candidate) =
+        native_cli_candidate("test/native", "1.0.0", "demo-fast", b"native", [1; 32]);
+    reader
+        .install(&[], NamespaceInstallPolicy::DenyConflicts, candidate)
+        .await?;
+    let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let snapshot = tokio::spawn({
+        let pause = Arc::clone(&pause);
+        let reader = reader.clone();
+        async move {
+            reader
+                .verified_snapshot(
+                    Some(reader.native_cache_dir()),
+                    Some("work"),
+                    |loaded| Arc::new(loaded.prepared),
+                    Some(&pause),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), pause.0.notified()).await?;
+    let generation = writer
+        .set_bundle_enabled("work", "test/native", false)
+        .await?;
+    pause.1.notify_one();
+    let before = tokio::time::timeout(Duration::from_secs(5), snapshot).await???;
+    let after = reader.verified_profile("work").await?;
+    assert_eq!((before.generation, after.generation), (1, generation));
+    assert_eq!(generation, 2);
+    assert_eq!(before.bundles[0].digest(), after.bundles[0].digest());
+    assert!(!before.profile_overrides.disabled.contains("test/native"));
+    assert!(after.profile_overrides.disabled.contains("test/native"));
+    assert!(
+        reader
+            .verified_profile("default")
+            .await?
+            .profile_overrides
+            .disabled
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn registry_disabled_native_extract_and_descriptors() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
@@ -1694,7 +1744,7 @@ async fn reader_holds_archive_through_verification_after_replacement()
         let reader = reader.clone();
         async move {
             reader
-                .verified_snapshot(None, std::convert::identity, Some(&pause))
+                .verified_snapshot(None, None, std::convert::identity, Some(&pause))
                 .await
         }
     });
@@ -1719,8 +1769,11 @@ async fn reader_holds_archive_through_verification_after_replacement()
     assert!(!upgrade.is_finished());
     pause.1.notify_one();
 
-    let (generation, bundles, _) =
-        tokio::time::timeout(Duration::from_secs(5), snapshot).await???;
+    let VerifiedRegistrySnapshot {
+        generation,
+        bundles,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(5), snapshot).await???;
     assert_eq!(generation, 1);
     assert_eq!(bundles[0].trust_tier, TrustTier::Official);
     tokio::time::timeout(Duration::from_secs(5), upgrade).await???;

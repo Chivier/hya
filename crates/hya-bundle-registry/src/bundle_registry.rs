@@ -222,6 +222,16 @@ reg_structs! {
     }
 }
 
+/// One consistent read of the catalog and its profile selection. The generation
+/// belongs to this snapshot, even if installation continues during verification.
+#[derive(Debug)]
+pub struct VerifiedRegistrySnapshot<T = Arc<PreparedCatalog>> {
+    pub generation: u64,
+    pub bundles: Vec<T>,
+    pub unreadable: Vec<UnreadableBundleRegistryRecord>,
+    pub profile_overrides: BundleProfileOverrides,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BundleProfileOverrides {
     enabled: BTreeSet<String>,
@@ -789,6 +799,13 @@ impl BundleRegistry {
         &self,
         profile: &str,
     ) -> Result<BundleProfileOverrides, BundleRegistryError> {
+        Self::profile_overrides_in(&self.pool, profile).await
+    }
+
+    async fn profile_overrides_in<'e>(
+        executor: impl sqlx::Executor<'e, Database = Sqlite>,
+        profile: &str,
+    ) -> Result<BundleProfileOverrides, BundleRegistryError> {
         let mut overrides = BundleProfileOverrides::default();
         for (id, enabled) in sqlx::query_as::<_, (String, bool)>(
             "SELECT bundle_id, 0 FROM bundle_profile_disabled WHERE profile = ?1
@@ -796,7 +813,7 @@ impl BundleRegistry {
              SELECT bundle_id, 1 FROM bundle_profile_enabled WHERE profile = ?1",
         )
         .bind(profile)
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await?
         {
             if enabled {
@@ -1009,8 +1026,14 @@ impl BundleRegistry {
     pub async fn snapshot_with_catalogs(
         &self,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
-        let (generation, bundles, unreadable) = self
+        let VerifiedRegistrySnapshot {
+            generation,
+            bundles,
+            unreadable,
+            ..
+        } = self
             .verified_snapshot(
+                None,
                 None,
                 std::convert::identity,
                 #[cfg(test)]
@@ -1027,12 +1050,17 @@ impl BundleRegistry {
     async fn verified_snapshot<T: Send + 'static>(
         &self,
         native_cache_dir: Option<PathBuf>,
+        profile: Option<&str>,
         keep: fn(LoadedBundleRegistryRecord) -> T,
         #[cfg(test)] after_capture: Option<&(tokio::sync::Notify, tokio::sync::Notify)>,
-    ) -> Result<(u64, Vec<T>, Vec<UnreadableBundleRegistryRecord>), BundleRegistryError> {
+    ) -> Result<VerifiedRegistrySnapshot<T>, BundleRegistryError> {
         let archive_lock = self.lock_archives(false).await?.map(Arc::new);
         let mut tx = self.pool.begin().await?;
         let generation = Self::generation_in(&mut tx).await?;
+        let profile_overrides = match profile {
+            Some(profile) => Self::profile_overrides_in(&mut *tx, profile).await?,
+            None => BundleProfileOverrides::default(),
+        };
         let (records, ready) = if let Some(dir) = &native_cache_dir {
             let (transaction, records, ready) = runtime_records(
                 tx,
@@ -1080,7 +1108,12 @@ impl BundleRegistry {
                 Err(row) => unreadable.push(row),
             }
         }
-        Ok((generation, bundles, unreadable))
+        Ok(VerifiedRegistrySnapshot {
+            generation,
+            bundles,
+            unreadable,
+            profile_overrides,
+        })
     }
 
     pub async fn install(
@@ -1779,9 +1812,26 @@ impl BundleRegistry {
         ),
         BundleRegistryError,
     > {
+        let snapshot = self
+            .verified_snapshot(
+                Some(self.native_cache_dir.clone()),
+                None,
+                |loaded| loaded.prepared,
+                #[cfg(test)]
+                None,
+            )
+            .await?;
+        Ok((snapshot.generation, snapshot.bundles, snapshot.unreadable))
+    }
+
+    pub async fn verified_profile(
+        &self,
+        profile: &str,
+    ) -> Result<VerifiedRegistrySnapshot, BundleRegistryError> {
         self.verified_snapshot(
             Some(self.native_cache_dir.clone()),
-            |loaded| loaded.prepared,
+            Some(profile),
+            |loaded| Arc::new(loaded.prepared),
             #[cfg(test)]
             None,
         )

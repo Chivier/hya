@@ -8,7 +8,7 @@ use crate::tool::host_runtime::HostProcessKind;
 
 use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
 use crate::app::bundle_registry::{
-    BundleProfileOverrides, BundleRegistry, BundleRegistryError, UnreadableBundleRegistryRecord,
+    BundleProfileOverrides, BundleRegistry, BundleRegistryError, VerifiedRegistrySnapshot,
     bundle_registry_path,
 };
 use crate::app::bundle_runtime::{
@@ -25,13 +25,37 @@ use crate::engine::{
 use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 
+/// The startup provider pass hands its verified snapshot to one refresh owner.
+/// Other engines cannot pin or reuse this owner's catalog after it is dropped.
 pub(crate) struct PreloadedRegistry {
-    pub(crate) path: PathBuf,
-    pub(crate) identity: FileIdentity,
-    pub(crate) registry: BundleRegistry,
-    pub(crate) loaded: Arc<InstalledCatalogs>,
-    pub(crate) profile_overrides: BundleProfileOverrides,
+    path: PathBuf,
+    identity: FileIdentity,
+    profile: String,
+    registry: BundleRegistry,
+    loaded: Arc<VerifiedRegistrySnapshot>,
 }
+
+impl PreloadedRegistry {
+    async fn read(
+        path: &Path,
+        identity: FileIdentity,
+        profile: &str,
+    ) -> Result<Self, BundleRegistryError> {
+        let filename = path.to_str().ok_or_else(|| {
+            BundleRegistryError::BundleRegistryData("registry path is not UTF-8".into())
+        })?;
+        let registry = BundleRegistry::connect(filename).await?;
+        let loaded = Arc::new(registry.verified_profile(profile).await?);
+        Ok(Self {
+            path: path.to_owned(),
+            identity,
+            profile: profile.to_owned(),
+            registry,
+            loaded,
+        })
+    }
+}
+
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ActiveBundles {
     pub(crate) installed: Vec<PreparedCatalog>,
@@ -41,16 +65,8 @@ pub(crate) struct ActiveBundles {
     pub(crate) prerequisite_failures: PrerequisiteFailures,
     pub(crate) preloaded: Option<PreloadedRegistry>,
 }
-pub(crate) struct InstalledCatalogs {
-    generation: u64,
-    pub(crate) catalogs: Vec<Arc<PreparedCatalog>>,
-    pub(crate) unreadable: Vec<UnreadableBundleRegistryRecord>,
-}
 pub(crate) type Unsatisfied = Vec<(String, String)>;
 pub(crate) type SourceKey = (String, [u8; 32], bool);
-static INSTALLED: std::sync::Mutex<BTreeMap<PathBuf, (FileIdentity, Arc<InstalledCatalogs>)>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
 #[derive(Default)]
 pub(crate) struct SourceCache {
     state: std::sync::Mutex<SourceCacheState>,
@@ -76,12 +92,10 @@ pub(crate) struct Composition {
 pub struct InstalledBundleRefresh {
     io_tasks: Option<tokio_util::task::TaskTracker>,
     registry_path: PathBuf,
-    registry: Mutex<Option<(FileIdentity, BundleRegistry)>>,
-    preloaded: Mutex<Option<PreloadedRegistry>>,
-    applied_generation: Mutex<u64>,
     config_file: PathBuf,
-    watched_configs: Mutex<WatchedConfigs>,
-    initialized: AtomicBool,
+    state: Mutex<RefreshState>,
+    #[cfg(unix)]
+    retry_pending: AtomicBool,
     #[cfg(unix)]
     starting_services: AtomicBool,
     #[cfg(unix)]
@@ -345,14 +359,11 @@ pub(crate) async fn resolve_active_bundles_at(
             None,
         ),
         Some(identity) => {
-            let (registry, profile_overrides, loaded) = async {
-                let registry = BundleRegistry::connect(&path.to_string_lossy()).await?;
-                let profile_overrides = registry.profile_overrides(profile).await?;
-                let loaded = installed_catalogs(&registry, path, identity.clone()).await?;
-                Ok::<_, BundleRegistryError>((registry, profile_overrides, loaded))
-            }
-            .await
-            .map_err(|e| anyhow::anyhow!("read installed bundles: {e}"))?;
+            let pre = PreloadedRegistry::read(path, identity, profile)
+                .await
+                .map_err(|e| anyhow::anyhow!("read installed bundles: {e}"))?;
+            let loaded = &pre.loaded;
+            let profile_overrides = loaded.profile_overrides.clone();
             let unreadable = loaded
                 .unreadable
                 .iter()
@@ -360,17 +371,10 @@ pub(crate) async fn resolve_active_bundles_at(
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect();
             let all = loaded
-                .catalogs
+                .bundles
                 .iter()
                 .map(|c| PreparedCatalog::clone(c))
                 .collect();
-            let pre = PreloadedRegistry {
-                path: path.to_path_buf(),
-                identity,
-                registry,
-                loaded,
-                profile_overrides: profile_overrides.clone(),
-            };
             (all, profile_overrides, unreadable, Some(pre))
         }
     };
@@ -379,28 +383,6 @@ pub(crate) async fn resolve_active_bundles_at(
     resolved.unreadable = unreadable;
     resolved.preloaded = preloaded;
     Ok(resolved)
-}
-
-async fn installed_catalogs(
-    registry: &BundleRegistry,
-    path: &Path,
-    identity: FileIdentity,
-) -> Result<Arc<InstalledCatalogs>, BundleRegistryError> {
-    let generation = registry.generation().await?;
-    if let Some((cached_id, cats)) = lock_unpoison(&INSTALLED).get(path)
-        && *cached_id == identity
-        && cats.generation == generation
-    {
-        return Ok(Arc::clone(cats));
-    }
-    let (generation, catalogs, unreadable) = registry.verified_catalogs().await?;
-    let loaded = Arc::new(InstalledCatalogs {
-        generation,
-        catalogs: catalogs.into_iter().map(Arc::new).collect(),
-        unreadable,
-    });
-    lock_unpoison(&INSTALLED).insert(path.to_path_buf(), (identity, Arc::clone(&loaded)));
-    Ok(loaded)
 }
 
 pub(crate) async fn compose(
@@ -672,6 +654,48 @@ impl Composition {
     }
 }
 
+// The connection, verified snapshot and last published generation advance
+// under the same lock. A failed publication is never marked as applied.
+#[derive(Default)]
+struct RefreshState {
+    current: Option<PreloadedRegistry>,
+    applied: Option<u64>,
+    watched: WatchedConfigs,
+}
+
+impl RefreshState {
+    async fn snapshot(
+        &mut self,
+        path: &Path,
+        identity: Option<FileIdentity>,
+        profile: &str,
+        reverify: bool,
+    ) -> Result<Option<Arc<VerifiedRegistrySnapshot>>, BundleRegistryError> {
+        let Some(identity) = identity else {
+            if self.current.take().is_some() {
+                self.applied = None;
+            }
+            return Ok(None);
+        };
+        if let Some(current) = &mut self.current
+            && current.identity == identity
+            && current.path == path
+            && current.profile == profile
+        {
+            if reverify || current.registry.generation().await? != current.loaded.generation {
+                current.loaded = Arc::new(current.registry.verified_profile(profile).await?);
+            }
+            return Ok(Some(Arc::clone(&current.loaded)));
+        }
+        // A different file or profile can legitimately have the same generation.
+        self.applied = None;
+        let current = PreloadedRegistry::read(path, identity, profile).await?;
+        let loaded = Arc::clone(&current.loaded);
+        self.current = Some(current);
+        Ok(Some(loaded))
+    }
+}
+
 #[derive(Default)]
 struct WatchedConfigs {
     locations: Vec<(BundleConfigLocation, Option<[u8; 32]>)>,
@@ -718,12 +742,10 @@ impl InstalledBundleRefresh {
         Self {
             registry_path,
             io_tasks: None,
-            registry: Mutex::new(None),
-            preloaded: Mutex::new(None),
-            applied_generation: Mutex::new(0),
             config_file: crate::app::config::active_config_path(),
-            watched_configs: Mutex::default(),
-            initialized: AtomicBool::new(false),
+            state: Mutex::default(),
+            #[cfg(unix)]
+            retry_pending: AtomicBool::new(false),
             #[cfg(unix)]
             starting_services: AtomicBool::new(false),
             #[cfg(unix)]
@@ -768,7 +790,7 @@ impl InstalledBundleRefresh {
         self
     }
     pub(crate) fn with_preloaded_registry(mut self, p: Option<PreloadedRegistry>) -> Self {
-        self.preloaded = Mutex::new(p);
+        self.state.get_mut().current = p;
         self
     }
     pub(crate) fn with_defer_cached_services(self, defer: bool) -> Self {
@@ -831,7 +853,7 @@ impl InstalledBundleRefresh {
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, CoreError> {
-        self.initialized.store(false, Ordering::Release);
+        self.retry_pending.store(true, Ordering::Release);
         self.refresh_if_changed(runtime).await
     }
     pub async fn refresh_watched(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
@@ -859,12 +881,16 @@ impl InstalledBundleRefresh {
         inspect_configs: bool,
         explicit: bool,
     ) -> Result<bool, CoreError> {
-        #[cfg(not(unix))]
-        let _ = explicit;
         let resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
-        let mut watched_configs = self.watched_configs.lock().await;
-        let mut reg_guard = self.registry.lock().await;
-        let preloaded = self.preloaded.lock().await.take();
+        let mut state = self.state.lock().await;
+        let reverify = explicit && !self.base_catalogs().unreadable_errors.is_empty();
+        if reverify {
+            state.applied = None;
+        }
+        #[cfg(unix)]
+        if self.retry_pending.swap(false, Ordering::AcqRel) {
+            state.applied = None;
+        }
         let identity = if self.builtin_selection.is_bare() {
             None
         } else {
@@ -872,58 +898,19 @@ impl InstalledBundleRefresh {
                 CoreError::Invalid(format!("inspect installed Bundle registry path: {e}"))
             })?
         };
-        let mut preloaded_snap = None;
-        if reg_guard.as_ref().map(|(i, _)| i) != identity.as_ref() {
-            *reg_guard = match identity {
-                Some(id) => match preloaded {
-                    Some(pre) if pre.path == self.registry_path && pre.identity == id => {
-                        preloaded_snap = Some((pre.loaded, pre.profile_overrides));
-                        Some((id, pre.registry))
-                    }
-                    _ => {
-                        let p = self.registry_path.to_str().ok_or_else(|| {
-                            CoreError::Invalid("registry path is not UTF-8".into())
-                        })?;
-                        let reg = BundleRegistry::connect(p)
-                            .await
-                            .map_err(CoreError::bundle)?;
-                        Some((id, reg))
-                    }
-                },
-                None => None,
-            };
-            self.initialized.store(false, Ordering::Release);
-        }
-        let reg_ref = reg_guard.as_ref();
-        let mut applied_gen = self.applied_generation.lock().await;
-        let reg_gen = match (&preloaded_snap, reg_ref) {
-            (Some((l, _)), _) => Some(l.generation),
-            (None, Some((_, r))) => Some(r.generation().await.map_err(CoreError::bundle)?),
-            (None, None) => None,
-        };
-        let cfg_dirty = inspect_configs && watched_configs.dirty(&self.config_file);
-        if self.initialized.load(Ordering::Acquire)
-            && reg_gen.unwrap_or(0) == *applied_gen
-            && !cfg_dirty
-        {
+        let loaded = state
+            .snapshot(&self.registry_path, identity, &self.profile, reverify)
+            .await
+            .map_err(CoreError::bundle)?;
+        let generation = loaded.as_ref().map_or(0, |l| l.generation);
+        let cfg_dirty = inspect_configs && state.watched.dirty(&self.config_file);
+        if state.applied == Some(generation) && !cfg_dirty {
             return Ok(false);
         }
-        let (loaded, profile_overrides) = match preloaded_snap {
-            Some((l, d)) => (Some(l), d),
-            None => match reg_ref {
-                Some((id, r)) => {
-                    let l = installed_catalogs(r, &self.registry_path, id.clone())
-                        .await
-                        .map_err(CoreError::bundle)?;
-                    let d = r
-                        .profile_overrides(&self.profile)
-                        .await
-                        .map_err(CoreError::bundle)?;
-                    (Some(l), d)
-                }
-                None => (None, BundleProfileOverrides::default()),
-            },
-        };
+        let profile_overrides = loaded
+            .as_ref()
+            .map(|l| l.profile_overrides.clone())
+            .unwrap_or_default();
         let mut errors: Vec<(String, String)> = loaded.as_ref().map_or_else(Vec::new, |l| {
             l.unreadable
                 .iter()
@@ -931,7 +918,7 @@ impl InstalledBundleRefresh {
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect()
         });
-        let installed = loaded.map_or_else(Vec::new, |l| l.catalogs.clone());
+        let installed = loaded.map_or_else(Vec::new, |l| l.bundles.clone());
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
         #[cfg(unix)]
@@ -1292,7 +1279,7 @@ impl InstalledBundleRefresh {
         if !deferred_services.is_empty() {
             lock_unpoison(&self.pending_deferred_services).extend(deferred_services);
         }
-        *watched_configs = WatchedConfigs {
+        state.watched = WatchedConfigs {
             locations: composition.watched,
             checked: None,
         };
@@ -1306,11 +1293,10 @@ impl InstalledBundleRefresh {
             });
         }
         self.sources.lock().startup_provider_kinds.take();
-        self.initialized.store(true, Ordering::Release);
-        *applied_gen = reg_gen.unwrap_or(0);
+        state.applied = Some(generation);
         #[cfg(unix)]
         {
-            drop((_owner_transfer, applied_gen, reg_guard, watched_configs));
+            drop((_owner_transfer, state));
             // Detached: the retired generations already left the base, so a dropped request
             // future must not skip stopping their daemon-level services. Their LoadedV3,
             // tools, hooks, and reducers stay alive via Arc<RuntimeGeneration> until the
@@ -1354,9 +1340,6 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         runtime: &'a RuntimeRegistry,
     ) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async move {
-            if !self.base_catalogs().unreadable_errors.is_empty() {
-                self.initialized.store(false, Ordering::Release);
-            }
             let changed = self.refresh(runtime, true, true).await?;
             let base = self.base_catalogs();
             if base.unreadable_errors.is_empty() {
@@ -1368,5 +1351,82 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
     }
     fn diagnostics<'a>(&'a self, _: &'a crate::engine::CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move { InstalledBundleRefresh::diagnostics(self) })
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    async fn snapshot(
+        state: &mut RefreshState,
+        path: &Path,
+        profile: &str,
+        reverify: bool,
+    ) -> anyhow::Result<Arc<VerifiedRegistrySnapshot>> {
+        state
+            .snapshot(path, FileIdentity::read(path)?, profile, reverify)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("expected a registry"))
+    }
+
+    #[tokio::test]
+    async fn only_the_owning_refresh_reuses_and_retains_a_verified_view() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("registry.sqlite3");
+        let _registry = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let mut first = RefreshState::default();
+        let mut second = RefreshState::default();
+        let initial = snapshot(&mut first, &path, "default", false).await?;
+        let weak = Arc::downgrade(&initial);
+        assert!(Arc::ptr_eq(
+            &initial,
+            &snapshot(&mut first, &path, "default", false).await?
+        ));
+        let other = snapshot(&mut second, &path, "default", false).await?;
+        assert!(!Arc::ptr_eq(&initial, &other));
+        drop(initial);
+        assert!(weak.upgrade().is_some());
+        drop(first);
+        assert!(weak.upgrade().is_none());
+
+        let reverified = snapshot(&mut second, &path, "default", true).await?;
+        assert!(!Arc::ptr_eq(&other, &reverified));
+        second.applied = Some(reverified.generation);
+        let switched = snapshot(&mut second, &path, "work", false).await?;
+        assert_eq!(switched.generation, reverified.generation);
+        assert!(!Arc::ptr_eq(&switched, &reverified));
+        assert!(second.applied.is_none());
+        second.applied = Some(switched.generation);
+        assert!(second.snapshot(&path, None, "work", false).await?.is_none());
+        assert!(second.current.is_none() && second.applied.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retargeted_registry_at_the_same_generation_invalidates_the_previous_view()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        for dir in [&a, &b] {
+            std::fs::create_dir(dir)?;
+            BundleRegistry::connect(&dir.join("registry.sqlite3").to_string_lossy()).await?;
+        }
+        let alias = temp.path().join("installed");
+        let path = alias.join("registry.sqlite3");
+        symlink(&a, &alias)?;
+        let mut state = RefreshState::default();
+        let initial = snapshot(&mut state, &path, "default", false).await?;
+        state.applied = Some(initial.generation);
+        std::fs::remove_file(&alias)?;
+        symlink(&b, &alias)?;
+        let replacement = snapshot(&mut state, &path, "default", false).await?;
+        assert_eq!(initial.generation, replacement.generation);
+        assert!(!Arc::ptr_eq(&initial, &replacement));
+        assert!(state.applied.is_none());
+        Ok(())
     }
 }
