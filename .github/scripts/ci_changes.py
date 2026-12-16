@@ -161,12 +161,15 @@ ABI_V3_PREFIXES = (
     "crates/hya-engine/tests/fixtures/v3_tool_fixture.c",
     "crates/hya-bundle-sdk/",
     "crates/hya-backend/src/app/native_v3",
+    "crates/hya-backend/src/bundle_tooling/registry/",
+    "crates/hya-backend/tests/fixtures/cli-driver-example/",
     "crates/hya-store/src/bundle/native_v3",
     ".github/actions/setup-rust/",
 )
 
 ABI_V3_FILES = {
     ".github/scripts/abi-v3-matrix.sh",
+    ".github/scripts/abi-v3-source.py",
     ".github/scripts/abi-v3-release-matrix.py",
     ".github/scripts/release_ci.py",
     ".github/workflows/release.yml",
