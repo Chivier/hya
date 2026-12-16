@@ -481,7 +481,7 @@ pub async fn drive(
         let had_calls = !round.tool_calls.is_empty();
         let finish_step = step_finished(session, message, step, round.finish, None);
         let notify = dropped.is_some() && !notice_sent && had_calls;
-        let terminal = matches!(round.finish, FR::Cancelled | FR::Refusal);
+        let terminal = matches!(round.finish, FR::Cancelled | FR::Refusal | FR::Error);
         if !had_calls || terminal || round.deadline_cut.is_some() {
             emit.emit(session, vec![finish_step.clone()]).await?;
         }
