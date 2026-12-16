@@ -1,3 +1,4 @@
+use crate::store::error::sqlite;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
@@ -27,10 +28,11 @@ pub(super) async fn is_unarchived_root(
     conn: &mut SqliteConnection,
     session: SessionId,
 ) -> Result<bool, StoreError> {
-    Ok(sqlx::query_scalar(&UNARCHIVED_ROOT_SQL)
+    sqlx::query_scalar(&UNARCHIVED_ROOT_SQL)
         .bind(session.storage_key())
         .fetch_one(conn)
-        .await?)
+        .await
+        .map_err(sqlite)
 }
 
 /// Session placement and latest archive state for initializing live indexes.

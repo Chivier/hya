@@ -7,6 +7,8 @@
 //! aborted `OnlineAdditive` migration or rollback without hitting sqlx
 //! `VersionMissing`.
 
+use crate::store::error::migration;
+use crate::store::error::sqlite;
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -137,7 +139,8 @@ pub(crate) async fn record_migration_compat_metadata(
             .bind(&key)
             .bind(level.as_str())
             .execute(&mut *conn)
-            .await?;
+            .await
+            .map_err(sqlite)?;
     }
     Ok(())
 }
@@ -165,15 +168,16 @@ pub(crate) async fn run_migrations_with_compat(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations')",
     )
     .fetch_one(&mut *tx)
-    .await?;
+    .await.map_err(sqlite)?;
 
     if has_migrations_table == 0 {
-        migrator.run_direct(&mut *tx).await?;
+        migrator.run_direct(&mut *tx).await.map_err(migration)?;
         record_migration_compat_metadata(&mut *tx, compat).await?;
         if compiled_max > 0 {
             sqlx::query(&format!("PRAGMA user_version = {compiled_max}"))
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         }
         return Ok(());
     }
@@ -181,7 +185,8 @@ pub(crate) async fn run_migrations_with_compat(
     let rows =
         sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
             .fetch_all(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
 
     let compiled_by_version: HashMap<i64, &[u8]> = migrator
         .migrations
@@ -194,15 +199,15 @@ pub(crate) async fn run_migrations_with_compat(
     let mut highest_applied = compiled_max;
 
     for row in rows {
-        let version: i64 = row.try_get("version")?;
-        let checksum: Vec<u8> = row.try_get("checksum")?;
-        let success: bool = row.try_get("success")?;
+        let version: i64 = row.try_get("version").map_err(sqlite)?;
+        let checksum: Vec<u8> = row.try_get("checksum").map_err(sqlite)?;
+        let success: bool = row.try_get("success").map_err(sqlite)?;
         if !success {
-            return Err(StoreError::from(MigrateError::Dirty(version)));
+            return Err(migration(MigrateError::Dirty(version)));
         }
         if let Some(expected_checksum) = compiled_by_version.get(&version) {
             if checksum.as_slice() != *expected_checksum {
-                return Err(StoreError::from(MigrateError::VersionMismatch(version)));
+                return Err(migration(MigrateError::VersionMismatch(version)));
             }
             applied_versions.insert(version);
             highest_applied = highest_applied.max(version);
@@ -214,7 +219,8 @@ pub(crate) async fn run_migrations_with_compat(
                 sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = ?")
                     .bind(&key)
                     .fetch_optional(&mut *tx)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             if recorded.as_deref().and_then(MigrationCompat::parse)
                 == Some(MigrationCompat::OnlineAdditive)
             {
@@ -223,7 +229,7 @@ pub(crate) async fn run_migrations_with_compat(
                 continue;
             }
         }
-        return Err(StoreError::from(MigrateError::VersionMissing(version)));
+        return Err(migration(MigrateError::VersionMissing(version)));
     }
 
     let all_compiled_applied = migrator
@@ -234,23 +240,25 @@ pub(crate) async fn run_migrations_with_compat(
     if has_higher_additive {
         if !all_compiled_applied {
             migrator.set_ignore_missing(true);
-            migrator.run_direct(&mut *tx).await?;
+            migrator.run_direct(&mut *tx).await.map_err(migration)?;
         }
         record_migration_compat_metadata(&mut *tx, compat).await?;
         if highest_applied > 0 {
             sqlx::query(&format!("PRAGMA user_version = {highest_applied}"))
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         }
         return Ok(());
     }
 
-    migrator.run_direct(&mut *tx).await?;
+    migrator.run_direct(&mut *tx).await.map_err(migration)?;
     record_migration_compat_metadata(&mut *tx, compat).await?;
     if compiled_max > 0 {
         sqlx::query(&format!("PRAGMA user_version = {compiled_max}"))
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
     }
     Ok(())
 }
@@ -390,7 +398,7 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    StoreError::Migrate(ref m) if matches!(m.as_ref(), MigrateError::VersionMissing(99))
+                    StoreError::Migrate(ref m) if matches!(m.downcast_ref::<MigrateError>(), Some(MigrateError::VersionMissing(99)))
                 ),
                 "{label}: expected VersionMissing(99), got {err:?}"
             );

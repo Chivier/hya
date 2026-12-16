@@ -1,5 +1,6 @@
 //! Queue submissions whose result depends on committed SQLite state.
 
+use crate::store::error::sqlite;
 use std::any::Any;
 
 use futures::future::BoxFuture;
@@ -187,7 +188,8 @@ pub(super) async fn insert_blobs(
         .bind(i64::try_from(content.len()).unwrap_or(i64::MAX))
         .bind(content.as_slice())
         .execute(&mut **tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
     }
     Ok(())
 }

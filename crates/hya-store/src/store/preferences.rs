@@ -3,6 +3,7 @@
 #[cfg(test)]
 pub(crate) use super::preference_cache::BackfillPause;
 use super::preference_cache::{PreferenceCache, VersionedCache};
+use crate::store::error::sqlite;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Arc;
@@ -33,7 +34,7 @@ impl SessionStore {
         } else {
             None
         };
-        let rows = sqlx::query(sql).fetch_all(pool).await?;
+        let rows = sqlx::query(sql).fetch_all(pool).await.map_err(sqlite)?;
         let values: Vec<_> = rows.into_iter().map(decode).collect::<Result<_, _>>()?;
         if let Some(generation) = generation {
             #[cfg(test)]
@@ -57,7 +58,7 @@ impl SessionStore {
             Ok(cached) => return Ok(cached),
             Err(generation) => generation,
         };
-        let rows = sqlx::query(sql).fetch_all(pool).await?;
+        let rows = sqlx::query(sql).fetch_all(pool).await.map_err(sqlite)?;
         let mut map = HashMap::with_capacity(rows.len());
         for row in rows {
             let pref = decode(row)?;
@@ -101,7 +102,7 @@ impl SessionStore {
                             if let Some(ms) = updated_at {
                                 query = query.bind(ms);
                             }
-                            query.execute(conn).await?;
+                            query.execute(conn).await.map_err(sqlite)?;
                             Ok(())
                         })
                     },
@@ -112,7 +113,7 @@ impl SessionStore {
         })
         .await
         .map_err(|err| {
-            StoreError::from(sqlx::Error::Protocol(format!(
+            sqlite(sqlx::Error::Protocol(format!(
                 "preference write task failed: {err}"
             )))
         })?
@@ -180,7 +181,8 @@ impl SessionStore {
         )
         .bind(agent_id)
         .fetch_optional(pool)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         row.map(decode_agent_effort_preference).transpose()
     }
 
@@ -386,7 +388,8 @@ impl SessionStore {
         .bind(provider_id)
         .bind(model_id)
         .fetch_optional(pool)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         row.map(decode_model_effort_preference).transpose()
     }
 
@@ -473,13 +476,13 @@ fn validate_non_empty_trimmed(
 }
 
 fn decode_agent_effort_preference(row: SqliteRow) -> Result<AgentEffortPreference, StoreError> {
-    let agent_id: String = row.try_get("agent_id")?;
-    let effort: String = row.try_get("effort")?;
+    let agent_id: String = row.try_get("agent_id").map_err(sqlite)?;
+    let effort: String = row.try_get("effort").map_err(sqlite)?;
     validate_agent_effort_preference(&agent_id, &effort)?;
     Ok(AgentEffortPreference {
         agent_id,
         effort,
-        updated_at: row.try_get("updated_at")?,
+        updated_at: row.try_get("updated_at").map_err(sqlite)?,
     })
 }
 
@@ -505,15 +508,15 @@ fn decode_text(row: &SqliteRow, field: &'static str) -> Result<String, StoreErro
 }
 
 fn decode_model_effort_preference(row: SqliteRow) -> Result<ModelEffortPreference, StoreError> {
-    let provider_id: String = row.try_get("provider_id")?;
-    let model_id: String = row.try_get("model_id")?;
-    let effort: String = row.try_get("effort")?;
+    let provider_id: String = row.try_get("provider_id").map_err(sqlite)?;
+    let model_id: String = row.try_get("model_id").map_err(sqlite)?;
+    let effort: String = row.try_get("effort").map_err(sqlite)?;
     validate_model_effort_preference(&provider_id, &model_id, &effort)?;
     Ok(ModelEffortPreference {
         provider_id,
         model_id,
         effort,
-        updated_at: row.try_get("updated_at")?,
+        updated_at: row.try_get("updated_at").map_err(sqlite)?,
     })
 }
 

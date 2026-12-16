@@ -26,7 +26,7 @@ where
         .spawn(move || {
             let _ = tx.send(f());
         })
-        .map_err(|err| StoreError::from(sqlx::Error::Io(err)))?;
+        .map_err(|err| crate::store::error::sqlite(sqlx::Error::Io(err)))?;
     rx.await
-        .unwrap_or_else(|_| Err(StoreError::from(sqlx::Error::WorkerCrashed)))
+        .unwrap_or_else(|_| Err(crate::store::error::sqlite(sqlx::Error::WorkerCrashed)))
 }

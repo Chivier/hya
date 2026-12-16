@@ -1,5 +1,7 @@
 //! Session store connections, migrations, and exit draining.
 
+use crate::store::error::migration;
+use crate::store::error::sqlite;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
@@ -151,8 +153,8 @@ pub(super) fn is_open_storage_fault(error: &StoreError) -> bool {
         StoreError::RuntimeOwnerLock { source, .. } => {
             source.kind() != std::io::ErrorKind::InvalidInput
         }
-        StoreError::Migrate(err) => match err.as_ref() {
-            MigrateError::Execute(sqlx_err) | MigrateError::ExecuteMigration(sqlx_err, _) => {
+        StoreError::Migrate(err) => match err.downcast_ref::<MigrateError>() {
+            Some(MigrateError::Execute(sqlx_err) | MigrateError::ExecuteMigration(sqlx_err, _)) => {
                 error::is_sqlite_storage_fault(sqlx_err)
             }
             _ => false,
@@ -405,19 +407,22 @@ impl SessionStore {
             });
         let writer_pool = writer_pool_options
             .connect_with(writer_opts.clone())
-            .await?;
+            .await
+            .map_err(sqlite)?;
         let db_display = paths.database.display().to_string();
         if defer_migration && !fresh {
             // Handoff path: validate baseline compatibility read-only without executing
             // any DDL migrations yet; caller invokes `run_pending_migrations()` right
             // before `HandoffCommit` so pre-commit failures leave `sessions.db` untouched.
-            let mut conn = writer_pool.acquire().await?;
-            let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+            let mut conn = writer_pool.acquire().await.map_err(sqlite)?;
+            let migrator = embedded_migrator(STORE_MIGRATIONS)
+                .await
+                .map_err(migration)?;
             let has_tables: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
             )
             .fetch_one(&mut *conn)
-            .await?;
+            .await.map_err(sqlite)?;
             if has_tables == 0 {
                 drop(conn);
                 Self::migrate(&writer_pool, &db_display).await?;
@@ -437,7 +442,8 @@ impl SessionStore {
             busy_timeout.as_millis()
         ))
         .execute(&writer_pool)
-        .await?;
+        .await
+        .map_err(sqlite)?;
 
         let read_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
@@ -465,7 +471,8 @@ impl SessionStore {
         let has_pending_resume: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_resume LIMIT 1)")
                 .fetch_one(&writer_pool)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         let pending_resume_nonempty = Arc::new(AtomicBool::new(has_pending_resume != 0));
         // Avoid a full-log GROUP BY scan at startup on large existing stores:
         // empty databases enable the in-memory summary index immediately in O(1),
@@ -473,7 +480,8 @@ impl SessionStore {
         // first full-listing query.
         let has_events: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_log LIMIT 1)")
             .fetch_one(&writer_pool)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         if has_events == 0 {
             session_index.enable_empty();
         }
@@ -544,7 +552,12 @@ impl SessionStore {
         else {
             return Ok(None);
         };
-        if !paths.database.try_exists().map_err(sqlx::Error::Io)? {
+        if !paths
+            .database
+            .try_exists()
+            .map_err(sqlx::Error::Io)
+            .map_err(sqlite)?
+        {
             return Ok(None);
         }
         let opts = SqliteConnectOptions::new()
@@ -552,13 +565,17 @@ impl SessionStore {
             .read_only(true)
             .busy_timeout(READ_TIMEOUT)
             .pragma("temp_store", "MEMORY");
-        let pool = Self::read_pool_options(1).connect_with(opts).await?;
+        let pool = Self::read_pool_options(1)
+            .connect_with(opts)
+            .await
+            .map_err(sqlite)?;
         let db_display = paths.database.display().to_string();
         let _ = Self::verify_read_only_schema(&pool, &db_display).await?;
         let version: Option<i64> =
             sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1")
                 .fetch_optional(&pool)
-                .await?
+                .await
+                .map_err(sqlite)?
                 .flatten();
         pool.close().await;
         Ok(version)
@@ -596,7 +613,9 @@ impl SessionStore {
             || "<memory>".to_owned(),
             |p| p.database.display().to_string(),
         );
-        let mut migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+        let mut migrator = embedded_migrator(STORE_MIGRATIONS)
+            .await
+            .map_err(migration)?;
         let expected_version = Self::compiled_schema_version();
         if expected_version > 0
             && Self::migration_fast_path(&self.read_pool, &migrator, expected_version).await
@@ -607,7 +626,7 @@ impl SessionStore {
             let (mut tx, _guard) = queue.acquire_raw_transaction().await?;
             Self::check_existing_schema(&mut tx, &migrator, &db_display).await?;
             run_migrations_with_compat(&mut tx, &mut migrator, STORE_MIGRATION_COMPAT).await?;
-            tx.commit().await?;
+            tx.commit().await.map_err(sqlite)?;
             return Ok(());
         }
         Self::migrate(&self.writer_pool, &db_display).await
@@ -668,8 +687,14 @@ impl SessionStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(paths.database.clone());
                 let lock = acquire_runtime_owner_lock_with(&paths, preserve_discovery)?;
-                let fresh = !paths.database.try_exists().map_err(sqlx::Error::Io)?;
-                restrict_database_mode(&paths.database).map_err(sqlx::Error::Io)?;
+                let fresh = !paths
+                    .database
+                    .try_exists()
+                    .map_err(sqlx::Error::Io)
+                    .map_err(sqlite)?;
+                restrict_database_mode(&paths.database)
+                    .map_err(sqlx::Error::Io)
+                    .map_err(sqlite)?;
                 Ok((paths, lock, fresh))
             })
             .await?;
@@ -841,7 +866,8 @@ impl SessionStore {
             .pragma("temp_store", "MEMORY");
         let pool = Self::read_pool_options(Self::read_pool_size())
             .connect_with(opts)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         let db_display = paths.database.display().to_string();
         let project_changes_indexed = Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {
@@ -869,13 +895,15 @@ impl SessionStore {
     pub async fn connect_memory() -> Result<Self, StoreError> {
         // sqlx names each `:memory:` database uniquely in shared-cache mode,
         // so connections from these options all reach the same database.
-        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(sqlite)?
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
-        let keeper = sqlx::ConnectOptions::connect(&opts).await?;
+        let keeper = sqlx::ConnectOptions::connect(&opts).await.map_err(sqlite)?;
         let pool = Self::writer_pool_options()
             .connect_with(opts.clone())
-            .await?;
+            .await
+            .map_err(sqlite)?;
         Self::migrate(&pool, "<memory>").await?;
         let interactive_reads = Self::writer_pool_options().connect_lazy_with(opts);
         Ok(Self {
@@ -903,14 +931,16 @@ impl SessionStore {
         pool: &sqlx::SqlitePool,
         db_path: &str,
     ) -> Result<bool, StoreError> {
-        let mut conn = pool.acquire().await?;
-        let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+        let mut conn = pool.acquire().await.map_err(sqlite)?;
+        let migrator = embedded_migrator(STORE_MIGRATIONS)
+            .await
+            .map_err(migration)?;
         Self::check_existing_schema(&mut conn, &migrator, db_path).await?;
-        Ok(sqlx::query_scalar(
+        sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_file_change')",
         )
         .fetch_one(&mut *conn)
-        .await?)
+        .await.map_err(sqlite)
     }
 
     async fn check_existing_schema(
@@ -922,7 +952,8 @@ impl SessionStore {
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         )
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         if tables.is_empty() {
             return Ok(());
         }
@@ -942,7 +973,8 @@ impl SessionStore {
             "SELECT checksum FROM _sqlx_migrations WHERE version = 1 AND success = 1",
         )
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         if checksum.as_deref() != Some(migrator.migrations[0].checksum.as_ref()) {
             return Err(unsupported("v1 baseline checksum mismatch".to_owned()));
         }
@@ -952,7 +984,8 @@ impl SessionStore {
         let format_version: Option<String> =
             sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'format_version'")
                 .fetch_optional(&mut *conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         if format_version.as_deref() != Some("2") {
             let found = format_version.unwrap_or_else(|| "missing".to_owned());
             return Err(unsupported(format!(
@@ -963,7 +996,9 @@ impl SessionStore {
     }
 
     async fn migrate(pool: &sqlx::SqlitePool, db_path: &str) -> Result<(), StoreError> {
-        let mut migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+        let mut migrator = embedded_migrator(STORE_MIGRATIONS)
+            .await
+            .map_err(migration)?;
         let expected_version = migrator
             .migrations
             .iter()
@@ -976,10 +1011,10 @@ impl SessionStore {
             return Ok(());
         }
         // Serialize baseline inspection with initialization; SQLite sqlx migration locks are a no-op.
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sqlite)?;
         Self::check_existing_schema(&mut transaction, &migrator, db_path).await?;
         run_migrations_with_compat(&mut transaction, &mut migrator, STORE_MIGRATION_COMPAT).await?;
-        transaction.commit().await?;
+        transaction.commit().await.map_err(sqlite)?;
         Ok(())
     }
 

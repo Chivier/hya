@@ -3,6 +3,7 @@ use super::{
     SessionPlacement, SessionStore, StoreError, decode_session_key,
     session_placement::ARCHIVE_EVENT,
 };
+use crate::store::error::sqlite;
 use hya_domain::domain::{Event, EventSeq, SessionId};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ impl SessionStore {
             .unwrap_or_default();
         let rows = self
             .run_read_bounded("session_placements", async |conn| {
-                Ok(sqlx::query(&format!(
+                sqlx::query(&format!(
                     "SELECT s.id, s.parent_id IS NULL AS is_root, s.project_id,
                             a.seq AS archive_seq, json_extract(a.payload, '$.type') AS archive_kind
                      FROM session s LEFT JOIN event_log a ON a.seq = (
@@ -29,14 +30,16 @@ impl SessionStore {
                      )"
                 ))
                 .fetch_all(conn)
-                .await?)
+                .await
+                .map_err(sqlite)
             })
             .await?;
         let mut placements = HashMap::with_capacity(rows.len());
         for row in rows {
-            let id = decode_session_key(row.try_get::<&[u8], _>("id")?)?;
+            let id = decode_session_key(row.try_get::<&[u8], _>("id").map_err(sqlite)?)?;
             let project = row
-                .try_get::<Option<&str>, _>("project_id")?
+                .try_get::<Option<&str>, _>("project_id")
+                .map_err(sqlite)?
                 .map(str::parse)
                 .transpose()
                 .map_err(|error| {
@@ -45,12 +48,16 @@ impl SessionStore {
             placements.insert(
                 id,
                 SessionPlacement {
-                    is_root: row.try_get("is_root")?,
+                    is_root: row.try_get("is_root").map_err(sqlite)?,
                     project,
-                    archived: row.try_get::<Option<&str>, _>("archive_kind")?
+                    archived: row
+                        .try_get::<Option<&str>, _>("archive_kind")
+                        .map_err(sqlite)?
                         == Some("session_archived"),
                     archive_seq: EventSeq(
-                        row.try_get::<Option<i64>, _>("archive_seq")?.unwrap_or(0) as u64,
+                        row.try_get::<Option<i64>, _>("archive_seq")
+                            .map_err(sqlite)?
+                            .unwrap_or(0) as u64,
                     ),
                 },
             );

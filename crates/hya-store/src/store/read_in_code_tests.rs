@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use crate::store::error::sqlite;
 
 use super::*;
 use crate::store::SessionStore;
@@ -728,15 +729,19 @@ async fn read_timeout_interrupts_only_its_own_connection() {
         let started = Notify::new();
         let long = store.run_read_with_timeout("long", Duration::from_secs(60), async |conn| {
             started.notify_one();
-            Ok(sqlx::query_scalar::<_, i64>(LONG).fetch_one(conn).await?)
+            sqlx::query_scalar::<_, i64>(LONG)
+                .fetch_one(conn)
+                .await
+                .map_err(sqlite)
         });
         let overdue = async {
             started.notified().await;
             store
                 .run_read_with_timeout("overdue", Duration::from_millis(20), async |conn| {
-                    Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                    sqlx::query_scalar::<_, i64>(RUNAWAY)
                         .fetch_one(conn)
-                        .await?)
+                        .await
+                        .map_err(sqlite)
                 })
                 .await
         };
@@ -772,9 +777,10 @@ async fn dropped_read_releases_its_interactive_connection() {
             "abandoned",
             Duration::from_secs(60),
             async |conn| {
-                Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                sqlx::query_scalar::<_, i64>(RUNAWAY)
                     .fetch_one(conn)
-                    .await?)
+                    .await
+                    .map_err(sqlite)
             },
         )));
         // Let the statement start, then drop the caller well before its bound.
@@ -790,9 +796,10 @@ async fn dropped_read_releases_its_interactive_connection() {
             "probe",
             Duration::from_secs(5),
             async |conn| {
-                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                sqlx::query_scalar::<_, i64>("SELECT 1")
                     .fetch_one(conn)
-                    .await?)
+                    .await
+                    .map_err(sqlite)
             },
         ))
         .await;
@@ -821,18 +828,18 @@ async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
         Duration::from_secs(5),
         async |conn| {
             {
-                let mut handle = conn.lock_handle().await?;
+                let mut handle = conn.lock_handle().await.map_err(sqlite)?;
                 handle.create_collation("worker_gate", move |left, right| {
                     worker_gate.notify_one();
                     if let Ok(gate) = gate.lock() {
                         let _ = gate.recv();
                     }
                     left.cmp(right)
-                })?;
+                }).map_err(sqlite)?;
                 handle.create_collation("abandoned_work", move |left, right| {
                     worker_worked.store(true, Ordering::Relaxed);
                     left.cmp(right)
-                })?;
+                }).map_err(sqlite)?;
             }
             // Occupy the worker with one statement so the next can be queued
             // but cannot start until after the caller drops the read.
@@ -854,12 +861,12 @@ async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
                 )
                 .fetch_one(conn),
             );
-            Ok(poll_fn(|cx| {
+            poll_fn(|cx| {
                 let result = query.as_mut().poll(cx);
                 dispatched.notify_one();
                 result
             })
-            .await?)
+            .await.map_err(sqlite)
         },
     )));
     tokio::select! {
@@ -874,9 +881,10 @@ async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
             "probe",
             Duration::from_secs(3),
             async |conn| {
-                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                sqlx::query_scalar::<_, i64>("SELECT 1")
                     .fetch_one(conn)
-                    .await?)
+                    .await
+                    .map_err(sqlite)
             },
         ))
         .await;

@@ -3,6 +3,7 @@
 //! Migration 0005 adds SQLite insert triggers for Project activity so bulk
 //! inserts derive the same indexes as appends through this module.
 
+use crate::store::error::sqlite;
 use hya_domain::domain::{Event, MessageId, Role, SessionId};
 use sqlx::Sqlite;
 
@@ -61,7 +62,8 @@ pub(crate) async fn materialize_event_side_tables(
             // The insert trigger ran before the session placement existed.
             .bind(session.storage_key())
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         }
         Event::MessageStarted {
             message,
@@ -75,7 +77,8 @@ pub(crate) async fn materialize_event_side_tables(
             .bind(root_key)
             .bind(open_message_key(*message)?)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         }
         Event::MessageFinished { message, .. } => {
             sqlx::query(
@@ -84,7 +87,8 @@ pub(crate) async fn materialize_event_side_tables(
             .bind(root_key)
             .bind(open_message_key(*message)?)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         }
         _ => {}
     }
@@ -113,7 +117,8 @@ pub(crate) async fn update_session_activity(
     .bind(session.storage_key())
     .bind(ts_millis)
     .execute(&mut **tx)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     Ok(())
 }
 
@@ -147,7 +152,7 @@ pub(crate) async fn update_session_activity_batch(
         for (session, ts_millis) in chunk {
             query = query.bind(session.storage_key()).bind(*ts_millis);
         }
-        query.execute(&mut **tx).await?;
+        query.execute(&mut **tx).await.map_err(sqlite)?;
     }
     Ok(())
 }

@@ -18,7 +18,7 @@ hex = "0.4"
 hya-abi-v3-conformance.workspace = true
 hya-native-v3-wire.workspace = true
 hya-bundle-catalog.workspace = true
-hya-store.workspace = true
+hya-session.workspace = true
 hya-tool-runtime.workspace = true
 hya-version.workspace = true
 libc.workspace = true
@@ -35,6 +35,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+hya-store.workspace = true
 hya-model.workspace = true
 hya-engine.workspace = true
 hya-domain.workspace = true

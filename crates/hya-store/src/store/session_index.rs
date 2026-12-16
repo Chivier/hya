@@ -5,6 +5,7 @@
 //! Eliminates full `event_log` `GROUP BY` scans for `list_sessions*`,
 //! `session_info`, `session_exists`, and `cached_parent_fast`.
 
+use crate::store::error::sqlite;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,21 +103,24 @@ impl SessionSummaryIndex {
              GROUP BY e.session_id",
         )
         .fetch_all(pool)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let mut map = HashMap::with_capacity(rows.len());
         for row in rows {
-            let key: Vec<u8> = row.try_get("session_id")?;
+            let key: Vec<u8> = row.try_get("session_id").map_err(sqlite)?;
             let session = decode_session_key(&key)?;
-            let started_millis: i64 = row.try_get("started")?;
-            let updated_millis: i64 = row.try_get("updated")?;
-            let n: i64 = row.try_get("n")?;
-            let has_session_created: bool = row.try_get("has_session")?;
+            let started_millis: i64 = row.try_get("started").map_err(sqlite)?;
+            let updated_millis: i64 = row.try_get("updated").map_err(sqlite)?;
+            let n: i64 = row.try_get("n").map_err(sqlite)?;
+            let has_session_created: bool = row.try_get("has_session").map_err(sqlite)?;
             let parent = row
-                .try_get::<Option<Vec<u8>>, _>("parent_id")?
+                .try_get::<Option<Vec<u8>>, _>("parent_id")
+                .map_err(sqlite)?
                 .map(|raw| decode_session_key(&raw))
                 .transpose()?;
             let project = row
-                .try_get::<Option<String>, _>("project_id")?
+                .try_get::<Option<String>, _>("project_id")
+                .map_err(sqlite)?
                 .map(|raw| {
                     raw.parse().map_err(|error| {
                         StoreError::SessionKeyData(format!(

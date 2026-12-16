@@ -1,5 +1,6 @@
 //! Lease validation and transaction-local claim operations. No queue submission.
 use super::{BundleClaim, SessionStore, StoreError};
+use crate::store::error::sqlite;
 use sqlx::Row;
 
 pub(super) fn validate_claim_args(
@@ -81,24 +82,24 @@ impl BundleClaim {
 }
 
 pub(super) fn decode_claim(row: sqlx::sqlite::SqliteRow) -> Result<BundleClaim, StoreError> {
-    let epoch_raw: i64 = row.try_get("epoch")?;
+    let epoch_raw: i64 = row.try_get("epoch").map_err(sqlite)?;
     let epoch = u64::try_from(epoch_raw)
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| StoreError::BundleClaimData("invalid claim epoch".to_string()))?;
-    let metadata_str: String = row.try_get("metadata")?;
+    let metadata_str: String = row.try_get("metadata").map_err(sqlite)?;
     let metadata = serde_json::from_slice(metadata_str.as_bytes()).map_err(|err| {
         StoreError::BundleClaimData(format!("invalid claim metadata JSON: {err}"))
     })?;
     Ok(BundleClaim {
-        bundle: row.try_get("bundle")?,
-        claim_key: row.try_get("claim_key")?,
-        owner: row.try_get("owner")?,
+        bundle: row.try_get("bundle").map_err(sqlite)?,
+        claim_key: row.try_get("claim_key").map_err(sqlite)?,
+        owner: row.try_get("owner").map_err(sqlite)?,
         epoch,
-        expires_at: row.try_get("expires_at")?,
+        expires_at: row.try_get("expires_at").map_err(sqlite)?,
         metadata,
-        acquired_at: row.try_get("acquired_at")?,
-        updated_at: row.try_get("updated_at")?,
+        acquired_at: row.try_get("acquired_at").map_err(sqlite)?,
+        updated_at: row.try_get("updated_at").map_err(sqlite)?,
     })
 }
 
@@ -144,7 +145,7 @@ impl SessionStore {
         .bind(now_ms)
         .bind(now_ms)
         .fetch_optional(&mut *conn)
-        .await?;
+        .await.map_err(sqlite)?;
 
         match row {
             Some(row) => decode_claim(row),
@@ -170,7 +171,8 @@ impl SessionStore {
         .bind(&claim.owner)
         .bind(epoch)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         if updated.rows_affected() == 1 {
             return Ok(());
         }
@@ -183,7 +185,8 @@ impl SessionStore {
         .bind(&claim.owner)
         .bind(epoch)
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         if state.as_deref() == Some("released") {
             return Ok(());
         }
@@ -219,7 +222,7 @@ impl SessionStore {
         .bind(bundle)
         .bind(claim_key)
         .fetch_optional(conn)
-        .await?;
+        .await.map_err(sqlite)?;
         let Some(row) = row else {
             return Err(StoreError::BundleClaimUnavailable {
                 bundle: bundle.to_owned(),
@@ -259,7 +262,7 @@ impl SessionStore {
         .bind(epoch)
         .bind(now_ms)
         .fetch_optional(conn)
-        .await?;
+        .await.map_err(sqlite)?;
         decode_claim(row.ok_or_else(|| claim.stale())?)
     }
     pub(super) async fn fence_bundle_claim_on(
@@ -270,7 +273,8 @@ impl SessionStore {
         claim
             .active_query(now_ms)?
             .fetch_optional(conn)
-            .await?
+            .await
+            .map_err(sqlite)?
             .map(|_| ())
             .ok_or_else(|| claim.stale())
     }

@@ -5,6 +5,7 @@
 //! TTL `expires_at`, and opaque JSON `metadata`.
 
 use super::claim_sql::{decode_claim, validate_bundle, validate_bundle_and_key};
+use crate::store::error::sqlite;
 use hya_domain::domain::{OwnerRunId, now_millis};
 
 use crate::store::durable_write::MutationKind;
@@ -254,7 +255,8 @@ impl SessionStore {
         claim
             .active_query(now_ms)?
             .fetch_optional(self.read_pool_checked()?)
-            .await?
+            .await
+            .map_err(sqlite)?
             .map(|_| ())
             .ok_or_else(|| claim.stale())
     }
@@ -292,7 +294,8 @@ impl SessionStore {
         .bind(claim_key)
         .bind(now_ms)
         .fetch_optional(self.read_pool_checked()?)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         row.map(decode_claim).transpose()
     }
 
@@ -316,7 +319,8 @@ impl SessionStore {
         .bind(bundle)
         .bind(now_ms)
         .fetch_all(self.read_pool_checked()?)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         rows.into_iter().map(decode_claim).collect()
     }
 }

@@ -7,6 +7,7 @@
 //! NOTE: PRAGMAs (WAL etc.) are set via connect options, NOT a migration — `WAL`
 //! cannot run inside the transaction sqlx wraps migrations in.
 
+use crate::store::error::sqlite;
 mod claim_sql;
 mod commit;
 mod event_sql;
@@ -267,7 +268,10 @@ impl SessionStore {
                 .lock_owned()
                 .await;
             (
-                self.writer_pool.begin_with("BEGIN IMMEDIATE").await?,
+                self.writer_pool
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(sqlite)?,
                 None,
                 Some(guard),
             )
@@ -294,7 +298,7 @@ impl SessionStore {
         let mut envelopes = self.append_events(session, vec![event.clone()]).await?;
         let envelope = envelopes
             .pop()
-            .ok_or_else(|| StoreError::from(sqlx::Error::RowNotFound))?;
+            .ok_or_else(|| sqlite(sqlx::Error::RowNotFound))?;
         Ok((envelope.seq, envelope.ts_millis))
     }
 
@@ -360,7 +364,7 @@ impl SessionStore {
             .unwrap_or_default();
         let (rows, mut known_sessions) = self
             .run_read_bounded("replay_tree", async |conn| {
-                let mut read = conn.begin().await?;
+                let mut read = conn.begin().await.map_err(sqlite)?;
                 let rows = sqlx::query(
                     "WITH RECURSIVE tree(id) AS (
                 SELECT ? UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id
@@ -369,7 +373,8 @@ impl SessionStore {
                 )
                 .bind(root.storage_key())
                 .fetch_all(&mut *read)
-                .await?;
+                .await
+                .map_err(sqlite)?;
                 let creates: std::collections::HashSet<_> = queued
                     .iter()
                     .flat_map(|batch| &batch.events)
@@ -393,25 +398,27 @@ impl SessionStore {
                     for key in query
                         .build_query_scalar::<Vec<u8>>()
                         .fetch_all(&mut *read)
-                        .await?
+                        .await
+                        .map_err(sqlite)?
                     {
                         known.insert(decode_session_key(&key)?);
                     }
                 }
-                read.commit().await?;
+                read.commit().await.map_err(sqlite)?;
                 Ok((rows, known))
             })
             .await?;
         let mut sessions = std::collections::HashSet::from([root]);
         let mut envelopes = Vec::with_capacity(rows.len());
         for row in rows {
-            let session = decode_session_key(row.try_get::<&[u8], _>("session_id")?)?;
-            let seq: i64 = row.try_get("seq")?;
+            let session =
+                decode_session_key(row.try_get::<&[u8], _>("session_id").map_err(sqlite)?)?;
+            let seq: i64 = row.try_get("seq").map_err(sqlite)?;
             sessions.insert(session);
             envelopes.push(Envelope {
                 seq: EventSeq(seq.max(0) as u64),
-                ts_millis: row.try_get("ts")?,
-                event: decode_event(row.try_get("payload")?, session, seq)?,
+                ts_millis: row.try_get("ts").map_err(sqlite)?,
+                event: decode_event(row.try_get("payload").map_err(sqlite)?, session, seq)?,
             });
         }
         if !queued.is_empty() {
@@ -464,16 +471,16 @@ impl SessionStore {
         .bind(if limit == 0 { -1 } else { i64::from(limit) });
         let rows = self
             .run_read_bounded("replay_page", async |conn| {
-                query.fetch_all(conn).await.map_err(StoreError::from)
+                query.fetch_all(conn).await.map_err(sqlite)
             })
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let payload: String = row.try_get("payload")?;
+            let seq: i64 = row.try_get("seq").map_err(sqlite)?;
+            let payload: String = row.try_get("payload").map_err(sqlite)?;
             out.push(Envelope {
                 seq: EventSeq(seq.max(0) as u64),
-                ts_millis: row.try_get("ts")?,
+                ts_millis: row.try_get("ts").map_err(sqlite)?,
                 event: decode_event(&payload, session, seq)?,
             });
         }
@@ -533,7 +540,8 @@ impl SessionStore {
                 )
                 .bind(session.storage_key())
                 .fetch_one(conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
                 Ok(exists != 0)
             })
             .await;
@@ -563,7 +571,7 @@ impl SessionStore {
                 .bind(parent.storage_key())
                 .fetch_all(conn)
                 .await
-                .map_err(StoreError::from)
+                .map_err(sqlite)
             })
             .await?;
         let mut children = Vec::with_capacity(rows.len());
@@ -629,23 +637,21 @@ impl SessionStore {
         // The event log goes first: its conditional delete is the check (and
         // takes the write lock), so the cascade below only goes with it.
         let result = match last_seq {
-            None => {
-                sqlx::query("DELETE FROM event_log WHERE session_id = ?")
-                    .bind(key.clone())
-                    .execute(&mut *tx)
-                    .await?
-            }
-            Some(last_seq) => {
-                sqlx::query(
-                    "DELETE FROM event_log WHERE session_id = ? \
-                     AND (SELECT MAX(seq) FROM event_log WHERE session_id = ?) = ?",
-                )
+            None => sqlx::query("DELETE FROM event_log WHERE session_id = ?")
                 .bind(key.clone())
-                .bind(key.clone())
-                .bind(i64::try_from(last_seq.0).unwrap_or(i64::MAX))
                 .execute(&mut *tx)
-                .await?
-            }
+                .await
+                .map_err(sqlite)?,
+            Some(last_seq) => sqlx::query(
+                "DELETE FROM event_log WHERE session_id = ? \
+                     AND (SELECT MAX(seq) FROM event_log WHERE session_id = ?) = ?",
+            )
+            .bind(key.clone())
+            .bind(key.clone())
+            .bind(i64::try_from(last_seq.0).unwrap_or(i64::MAX))
+            .execute(&mut *tx)
+            .await
+            .map_err(sqlite)?,
         };
         let deleted = result.rows_affected() > 0;
         if !deleted && last_seq.is_some() {
@@ -667,7 +673,8 @@ impl SessionStore {
         )
         .bind(key)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let sessions = tree_keys
             .iter()
             .map(|key| decode_session_key(key))
@@ -684,7 +691,8 @@ impl SessionStore {
                 sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
                     .bind(tree_key.as_slice())
                     .execute(&mut *tx)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             }
         }
         // Remove the complete tree in one statement to satisfy the self FK.
@@ -695,7 +703,8 @@ impl SessionStore {
         )
         .bind(session.storage_key())
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let sessions = tx.commit_inner(sessions).await?;
         if self.write_queue.is_none() {
             self.projections.remove_all(sessions.iter().copied());
@@ -781,11 +790,12 @@ impl SessionStore {
             .bind(bundle)
             .bind(kind)
             .fetch_all(&mut *conn)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             require_durable_view()?;
             rows.into_iter()
                 .map(|row| {
-                    let key: Vec<u8> = row.try_get("session_id")?;
+                    let key: Vec<u8> = row.try_get("session_id").map_err(sqlite)?;
                     decode_session_key(&key)
                 })
                 .collect()
@@ -884,8 +894,8 @@ impl SessionStore {
         let interrupt = self.write_queue.is_some() || self.read_only;
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
-            let mut conn = pool.acquire().await?;
-            let mut locked = conn.lock_handle().await?;
+            let mut conn = pool.acquire().await.map_err(sqlite)?;
+            let mut locked = conn.lock_handle().await.map_err(sqlite)?;
             let interrupt_on_drop = interrupt.then(|| {
                 let abandoned = Arc::new(AtomicBool::new(false));
                 let flag = Arc::clone(&abandoned);
@@ -1099,7 +1109,7 @@ impl SessionStore {
                             .render_async(session, &projection)
                             .await?
                             .encode_snapshot_with(&self.projections.signature())?;
-                        let mut conn = self.writer_pool.acquire().await?;
+                        let mut conn = self.writer_pool.acquire().await.map_err(sqlite)?;
                         if projection_cache::persist_snapshot(
                             &mut conn, session, last_seq, &payload,
                         )
@@ -1181,7 +1191,7 @@ impl SessionStore {
                      GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
                 ).bind(id.to_string()),
             };
-            Ok(query.fetch_all(conn).await?)
+            query.fetch_all(conn).await.map_err(sqlite)
         }).await?;
         session_infos(rows)
     }
@@ -1205,7 +1215,7 @@ impl SessionStore {
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self
             .run_read_bounded("list_sessions_in_since", async |conn| {
-                Ok(sqlx::query(
+                sqlx::query(
                 "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
                  FROM event_log e JOIN session s ON s.id = e.session_id \
                  WHERE s.project_id = ? AND e.session_id IS NOT ? \
@@ -1217,7 +1227,7 @@ impl SessionStore {
             .bind(since_millis)
             .bind(limit)
             .fetch_all(conn)
-            .await?)
+            .await.map_err(sqlite)
             })
             .await?;
         session_infos(rows)
@@ -1255,7 +1265,8 @@ impl SessionStore {
             .bind(exclude.map(|s| s.storage_key()))
             .bind(limit.clamp(1, 200) as i64)
             .fetch_all(conn)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             rows.into_iter()
                 .map(|(key, updated_ms)| {
                     Ok(hya_domain::domain::ProjectSessionChange {
@@ -1313,7 +1324,8 @@ impl SessionStore {
                 .bind(exclude.map(|s| s.storage_key()))
                 .bind(limit.clamp(1, 200) as i64)
                 .fetch_all(conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             rows.into_iter()
                 .map(|(key, changed_ms, path, created)| {
                     Ok(hya_domain::domain::ProjectFileChange {
@@ -1344,23 +1356,24 @@ impl SessionStore {
         }
         let row = self
             .run_read_bounded("session_info", async |conn| {
-                Ok(sqlx::query(
+                sqlx::query(
                     "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
              FROM event_log WHERE session_id = ?",
                 )
                 .bind(session.storage_key())
                 .fetch_one(conn)
-                .await?)
+                .await
+                .map_err(sqlite)
             })
             .await?;
-        let n: i64 = row.try_get("n")?;
+        let n: i64 = row.try_get("n").map_err(sqlite)?;
         if n == 0 {
             return Ok(None);
         }
         Ok(Some(SessionInfo {
             session,
-            started_millis: row.try_get("started")?,
-            updated_millis: row.try_get("updated")?,
+            started_millis: row.try_get("started").map_err(sqlite)?,
+            updated_millis: row.try_get("updated").map_err(sqlite)?,
             events: n.max(0) as u64,
         }))
     }
@@ -1474,7 +1487,8 @@ impl<'a> StoreTransaction<'a> {
                     .bind(env.ts_millis)
                     .bind(serde_json::to_string(&env.event)?)
                     .fetch_one(&mut *tx)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
                     if exists {
                         surviving.push((session, env));
                     }
@@ -1502,22 +1516,22 @@ impl<'a> StoreTransaction<'a> {
                         .resolve_commit(&committed_events, &deleted, raw_sql)
                         .await?
                     {
-                        return Err(StoreError::from(error));
+                        return Err(sqlite(error));
                     }
                 }
-                (Err(error), None) => return Err(StoreError::from(error)),
+                (Err(error), None) => return Err(sqlite(error)),
             }
             drop(memory_guard);
             Ok((deleted, on_commit.await))
         });
-        handle.await.map_err(|err| {
-            StoreError::from(sqlx::Error::Protocol(format!("commit task failed: {err}")))
-        })?
+        handle
+            .await
+            .map_err(|err| sqlite(sqlx::Error::Protocol(format!("commit task failed: {err}"))))?
     }
 
     /// Roll back the transaction and invalidate watermarks for sessions it touched.
     pub async fn rollback(mut self) -> Result<(), StoreError> {
-        self.tx.rollback().await?;
+        self.tx.rollback().await.map_err(sqlite)?;
         drop(self.guard.take());
         Ok(())
     }
@@ -1579,10 +1593,10 @@ pub(crate) async fn replay_projection(
 fn session_infos(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<SessionInfo>, StoreError> {
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let key: Vec<u8> = r.try_get("session_id")?;
-        let started: i64 = r.try_get("started")?;
-        let updated: i64 = r.try_get("updated")?;
-        let n: i64 = r.try_get("n")?;
+        let key: Vec<u8> = r.try_get("session_id").map_err(sqlite)?;
+        let started: i64 = r.try_get("started").map_err(sqlite)?;
+        let updated: i64 = r.try_get("updated").map_err(sqlite)?;
+        let n: i64 = r.try_get("n").map_err(sqlite)?;
         let session = decode_session_key(&key)?;
         out.push(SessionInfo {
             session,

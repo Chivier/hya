@@ -52,6 +52,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-engine",
         "hya-native-v3-loader",
         "hya-relay-net",
+        "hya-session",
         "hya-store",
         "hya-bundle-catalog",
         "hya-bundle-package",
@@ -138,6 +139,7 @@ fn protocol_helpers_are_independent() {
 #[test]
 fn core_crates_do_not_build_the_native_transport() {
     for package in [
+        "hya-session",
         "hya-store",
         "hya-bundle-catalog",
         "hya-bundle-package",
@@ -195,6 +197,18 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
                         | "oxc_parser"
                 ),
                 "{package} pulled in implementation {dependency}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_contracts_and_runtime_build_without_sqlite() {
+    for package in ["hya-session", "hya-native-v3-loader"] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !dep.starts_with("sqlx") && !matches!(dep.as_str(), "libsqlite3-sys" | "hya-store"),
+                "{package} pulled in {dep}"
             );
         }
     }

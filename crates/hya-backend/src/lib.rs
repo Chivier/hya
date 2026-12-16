@@ -19,6 +19,8 @@ pub mod server;
 #[allow(clippy::unwrap_used)]
 mod sigstore_fixture;
 
+pub use hya_bundle_package::bundle;
+pub use hya_bundle_trust::bundle_trust;
 pub use hya_code_mode::code_mode;
 pub use hya_engine::{core_kernel, engine};
 pub use hya_native_v3_loader::tool_loader;
@@ -26,8 +28,6 @@ pub use hya_plugin_host::plugin;
 pub use hya_providers::provider;
 pub use hya_relay_net::relay_net;
 pub use hya_store::store;
-pub use hya_bundle_package::bundle;
-pub use hya_bundle_trust::bundle_trust;
 pub use hya_tool_runtime::tool;
 pub use hya_version as version;
 

@@ -1,5 +1,6 @@
 //! Encode, append and decode rows inside an existing transaction.
 use super::{StoreError, materialize, session_placement};
+use crate::store::error::sqlite;
 use hya_domain::domain::{Event, EventSeq, SessionId, now_millis};
 use sqlx::Row as _;
 use std::sync::{
@@ -25,9 +26,10 @@ pub(super) fn bind_event_insert<'q>(
     ts: i64,
     payload: &'q str,
 ) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, StoreError> {
-    let seq = seq.map(i64::try_from).transpose().map_err(|_| {
-        StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
-    })?;
+    let seq = seq
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| sqlite(sqlx::Error::Protocol("sequence exceeds i64 range".into())))?;
     Ok(query
         .bind(seq)
         .bind(session.storage_key())
@@ -60,8 +62,8 @@ pub(crate) async fn insert_event_in_tx_opts(
         payload,
     )?
     .fetch_one(&mut **tx)
-    .await?
-    .try_get(0)?;
+    .await.map_err(sqlite)?
+    .try_get(0).map_err(sqlite)?;
     materialize::materialize_event_side_tables(tx, session, event, ts_millis).await?;
     if update_activity {
         materialize::update_session_activity(tx, session, ts_millis).await?;
@@ -75,7 +77,8 @@ pub(crate) async fn insert_event_in_tx_opts(
                 sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
                     .bind(session.storage_key())
                     .execute(&mut **tx)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             }
         }
         Event::MessageFinished {
@@ -94,7 +97,8 @@ pub(crate) async fn insert_event_in_tx_opts(
             .bind(message.to_string())
             .bind(ts_millis)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             if let Some(flag) = pending_resume_nonempty {
                 flag.store(true, Ordering::Release);
             }
@@ -133,7 +137,8 @@ pub(super) async fn expect_last_seqs_on(
             sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE session_id = ?")
                 .bind(session.storage_key())
                 .fetch_one(&mut *conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         let actual = u64::try_from(actual).unwrap_or_default();
         if actual != expected.0 {
             return Err(StoreError::StaleSessionSeq {

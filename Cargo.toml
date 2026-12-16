@@ -32,6 +32,7 @@ hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 hya-proto-build = { path = "crates/hya-proto-build" }
 hya-protojson = { path = "crates/hya-protojson" }
 hya-relay-net = { path = "crates/hya-relay-net" }
+hya-session = { path = "crates/hya-session" }
 hya-store = { path = "crates/hya-store" }
 hya-model = { path = "crates/hya-model" }
 hya-tool-runtime = { path = "crates/hya-tool-runtime" }

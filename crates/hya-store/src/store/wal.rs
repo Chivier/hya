@@ -1,5 +1,6 @@
 //! Off-path WAL maintenance for the single file-store writer.
 
+use crate::store::error::sqlite;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -19,7 +20,7 @@ const WAL_FULL: c_int = ffi::SQLITE_FULL | (1 << 8);
 
 pub(super) fn hit_ceiling(error: &StoreError) -> bool {
     matches!(error, StoreError::Sqlite(error)
-        if error.as_database_error().and_then(|db| db.code())
+        if error.source.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error).and_then(|db| db.code())
             .is_some_and(|code| code.parse() == Ok(WAL_FULL)))
 }
 
@@ -199,13 +200,14 @@ impl WalCheckpointer {
         slot: &'a mut Option<SqliteConnection>,
     ) -> Result<&'a mut SqliteConnection, StoreError> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err(sqlx::Error::PoolClosed.into());
+            return Err(sqlite(sqlx::Error::PoolClosed));
         }
         if slot.is_none() {
-            let mut conn = self.options.connect().await?;
+            let mut conn = self.options.connect().await.map_err(sqlite)?;
             sqlx::query("SELECT 1 FROM sqlite_schema LIMIT 1")
                 .execute(&mut conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             *slot = Some(conn);
         }
         match slot.as_mut() {
@@ -252,7 +254,8 @@ impl WalCheckpointer {
                 let (busy, _, _): (i64, i64, i64) =
                     sqlx::query_as("PRAGMA main.wal_checkpoint(TRUNCATE)")
                         .fetch_one(&mut *conn)
-                        .await?;
+                        .await
+                        .map_err(sqlite)?;
                 busy
             };
             if busy == 0 {
@@ -284,7 +287,8 @@ impl WalCheckpointer {
             let (busy, _, _): (i64, i64, i64) =
                 sqlx::query_as("PRAGMA main.wal_checkpoint(TRUNCATE)")
                     .fetch_one(&mut *conn)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             Ok::<i64, StoreError>(busy)
         }
         .await;
@@ -410,10 +414,15 @@ fn register_vfs(
         }
     });
     if rc != ffi::SQLITE_OK {
-        return Err(sqlx::Error::Protocol(format!("register WAL VFS: SQLite code {rc}")).into());
+        return Err(sqlite(sqlx::Error::Protocol(format!(
+            "register WAL VFS: SQLite code {rc}"
+        ))));
     }
-    name.to_str()
-        .map_err(|error| sqlx::Error::Protocol(format!("invalid WAL VFS name: {error}")).into())
+    name.to_str().map_err(|error| {
+        sqlite(sqlx::Error::Protocol(format!(
+            "invalid WAL VFS name: {error}"
+        )))
+    })
 }
 
 unsafe extern "C" fn open_file(

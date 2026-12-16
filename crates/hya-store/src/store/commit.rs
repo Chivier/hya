@@ -3,6 +3,7 @@ use super::{
     BundleClaim, GuardedAppend, SessionStore, StoreError,
     durable_write::{DurableWrite, Guards, Mutation, MutationKind, Value, insert_blobs},
 };
+use crate::store::error::sqlite;
 use futures::future::BoxFuture;
 use hya_domain::domain::{Envelope, Event, SessionId, now_millis};
 use sqlx::SqliteConnection;
@@ -198,9 +199,13 @@ impl SessionStore {
                 .await?
                 .into_value());
         }
-        let mut tx = self.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self
+            .writer_pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sqlite)?;
         let value = execute(&input, &mut tx).await?;
-        tx.commit().await?;
+        tx.commit().await.map_err(sqlite)?;
         Ok(value)
     }
 }

@@ -28,6 +28,7 @@
 //! - Folds inside a writer transaction may see the transaction's own
 //!   uncommitted events, so they read the cache but never write it back.
 
+use crate::store::error::sqlite;
 mod cow;
 mod transcript;
 
@@ -885,7 +886,7 @@ impl ProjectionCache {
         };
         let written = if let Some(payload) = payload {
             let result = crate::store::io::run_with_timeout("spill_projection", timeout, async {
-                let mut conn = writer.acquire().await?;
+                let mut conn = writer.acquire().await.map_err(sqlite)?;
                 persist_snapshot(&mut conn, session, last_seq, &payload).await
             })
             .await;
@@ -1972,13 +1973,13 @@ fn seq_param(seq: u64) -> i64 {
 }
 
 fn row_seq(row: &SqliteRow) -> Result<u64, StoreError> {
-    let seq: i64 = row.try_get("seq")?;
+    let seq: i64 = row.try_get("seq").map_err(sqlite)?;
     Ok(seq.max(0) as u64)
 }
 
 fn decode_row(row: &SqliteRow, session: SessionId) -> Result<Envelope, StoreError> {
-    let ts_millis: i64 = row.try_get("ts")?;
-    let payload: &str = row.try_get("payload")?;
+    let ts_millis: i64 = row.try_get("ts").map_err(sqlite)?;
+    let payload: &str = row.try_get("payload").map_err(sqlite)?;
     let event = crate::store::decode_event(payload, session, row_seq(row)? as i64)?;
     Ok(Envelope {
         seq: EventSeq(row_seq(row)?),
@@ -1999,16 +2000,17 @@ pub(crate) async fn load_snapshot(
     )
     .bind(session.storage_key())
     .fetch_optional(&mut *conn)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     let Some(row) = row else {
         return Ok(None);
     };
-    let version: i64 = row.try_get("reducer_version")?;
+    let version: i64 = row.try_get("reducer_version").map_err(sqlite)?;
     if version != i64::from(PROJECTION_REDUCER_VERSION) {
         return Ok(None);
     }
-    let last_seq: i64 = row.try_get("last_seq")?;
-    let payload: &[u8] = row.try_get("payload")?;
+    let last_seq: i64 = row.try_get("last_seq").map_err(sqlite)?;
+    let payload: &[u8] = row.try_get("payload").map_err(sqlite)?;
     match Projection::decode_snapshot_with(payload, expected_signature) {
         Ok(projection) if seq_param(projection.last_seq) == last_seq => Ok(Some(projection)),
         Ok(_) => Ok(None),
@@ -2085,7 +2087,7 @@ pub(crate) async fn fold_with_states(
             .bind(&key)
             .bind(seq_param(from))
             .fetch(&mut *conn);
-            while let Some(row) = rows.try_next().await? {
+            while let Some(row) = rows.try_next().await.map_err(sqlite)? {
                 if !anchored {
                     if row_seq(&row)? != from {
                         break;
@@ -2122,7 +2124,7 @@ pub(crate) async fn fold_with_states(
             sqlx::query("SELECT seq, ts, payload FROM event_log WHERE session_id = ? ORDER BY seq")
                 .bind(&key)
                 .fetch(&mut *conn);
-        while let Some(row) = rows.try_next().await? {
+        while let Some(row) = rows.try_next().await.map_err(sqlite)? {
             let env = decode_row(&row, session)?;
             if stateful.is_some() {
                 tail.push(env);
@@ -2218,7 +2220,8 @@ pub(crate) async fn persist_snapshot(
     .bind(last_seq)
     .bind(payload)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     Ok(result.rows_affected() != 0)
 }
 

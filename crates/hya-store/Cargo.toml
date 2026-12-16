@@ -24,6 +24,7 @@ hashbrown = { workspace = true }
 hashlink = "0.10"
 hex = "0.4"
 hya-domain.workspace = true
+hya-session.workspace = true
 hya-version = { workspace = true }
 libc = { workspace = true }
 libsqlite3-sys = { version = "=0.30.1", default-features = false }

@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::test_store::TestLog as _;
-use hya_backend::store::{SessionStore, StoreError};
+use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{
     Event, EventSeq, FinishReason, MessageId, PartId, PartProjection, Projection, Role, SessionId,
 };
@@ -166,7 +166,7 @@ async fn delete_session_at_guards_root_growth_and_cascades_children() {
 
 #[test]
 fn commit_task_panic_maps_to_non_storage_error() {
-    let err = StoreError::from(sqlx::Error::Protocol(
+    let err = hya_backend::store::error::sqlite(sqlx::Error::Protocol(
         "commit task failed: task panicked".into(),
     ));
     assert!(!err.is_storage_fault(), "{err}");

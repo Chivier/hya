@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::SessionStore;
+use crate::store::error::sqlite;
 use crate::test_store::TestLog as _;
 use futures::poll;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -742,7 +743,7 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
         let error = rejected.unwrap_err();
         if action == "IGNORE" {
             assert!(
-                matches!(error, StoreError::Sqlite(ref err) if matches!(**err, sqlx::Error::RowNotFound))
+                matches!(error, StoreError::Sqlite(ref err) if matches!(err.source.downcast_ref::<sqlx::Error>(),Some(sqlx::Error::RowNotFound)))
             );
         } else {
             assert!(
@@ -1338,7 +1339,7 @@ async fn raw_wal_ceiling_recovers_after_reader_releases_snapshot() {
             Err(error) => {
                 assert!(spill, "expected to reach COMMIT before hitting the ceiling");
                 drop(tx);
-                error.into()
+                sqlite(error)
             }
         };
         assert!(wal::hit_ceiling(&error), "{error:?}");
@@ -1574,14 +1575,14 @@ async fn healthy_read_deadline_interrupts_sqlite_and_releases_snapshot() {
         .await;
     let result = store
         .run_read_bounded("long_select", async |conn| {
-            let mut tx = conn.begin().await?;
+            let mut tx = conn.begin().await.map_err(sqlite)?;
             sqlx::query(
             "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n WHERE i < 1000000000)
              SELECT sum(i) FROM n CROSS JOIN event_log",
         )
         .fetch_one(&mut *tx)
-        .await?;
-            tx.commit().await?;
+        .await.map_err(sqlite)?;
+            tx.commit().await.map_err(sqlite)?;
             Ok(())
         })
         .await;

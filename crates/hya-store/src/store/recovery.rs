@@ -9,6 +9,7 @@
 //! turn runs. `open_assistant_message` and the temporary-grant partial
 //! indexes identify candidates without scanning historical event rows.
 
+use crate::store::error::sqlite;
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::HashSet;
 
@@ -139,10 +140,12 @@ impl SessionStore {
         self.require_runtime_owner(owner)?;
         let keys = sqlx::query(RECOVERY_SESSIONS)
             .fetch_all(self.read_pool_checked()?)
-            .await?
+            .await
+            .map_err(sqlite)?
             .into_iter()
             .map(|row| row.try_get::<Vec<u8>, _>("session_id"))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite)?;
         let mut report = InterruptedTurnRecovery::default();
         for key in keys {
             let session = match crate::store::decode_session_key(&key) {
@@ -251,7 +254,8 @@ impl SessionStore {
         sqlx::query("DELETE FROM open_assistant_message WHERE session_id = ?")
             .bind(session.storage_key())
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         tx.commit().await?;
         Ok(envelopes)
     }

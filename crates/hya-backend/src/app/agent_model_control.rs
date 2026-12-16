@@ -65,6 +65,8 @@ pub enum AgentModelControlError {
     InvalidRequest(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("Agent model preference task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
     #[error("Agent model configuration failed: {0}")]
     Configuration(#[source] anyhow::Error),
 }
@@ -75,7 +77,7 @@ super::control::err_from!(AgentModelControlError as E => {
     E::UnknownAgent { .. } => Code::NotFound,
     E::ConfiguredAgent { .. } => Code::Conflict,
     E::ModelUnavailable { .. } => Code::Unavailable,
-    E::Configuration(_) => Code::Internal,
+    E::Configuration(_) | E::Task(_) => Code::Internal,
 });
 
 async fn run_cfg_io<T: Send + 'static>(
@@ -224,12 +226,7 @@ impl PersistentAgentModelControl {
             runtime.publish_agent_model_preferences(prefs.clone());
             Ok(out)
         })
-        .await
-        .map_err(|err| {
-            StoreError::from(sqlx::Error::Protocol(format!(
-                "Agent model preference task failed: {err}"
-            )))
-        })?
+        .await?
     }
 
     pub(crate) async fn list_model_effort_preferences(

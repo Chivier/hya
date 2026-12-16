@@ -1922,6 +1922,7 @@ dependencies = [
  "hya-engine",
  "hya-model",
  "hya-native-v3-wire",
+ "hya-session",
  "hya-store",
  "hya-tool-runtime",
  "hya-version",
@@ -2101,6 +2102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-session"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hya-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "hya-store"
 version = "0.0.0"
 dependencies = [
@@ -2115,6 +2127,7 @@ dependencies = [
  "hashlink",
  "hex",
  "hya-domain",
+ "hya-session",
  "hya-version",
  "libc",
  "libsqlite3-sys",

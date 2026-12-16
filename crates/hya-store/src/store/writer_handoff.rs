@@ -7,6 +7,7 @@
 //! `WalCheckpointer`, and switches to [`DelegatedWriteTransport`] so the successor remains
 //! the sole SQLite writer while pinned sessions in the predecessor finish natively.
 
+use crate::store::error::sqlite;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -303,7 +304,7 @@ impl SessionStore {
             queue.try_checkpoint_wal().await;
             // Keep the idle worker (no transaction or SQLite lock) for the
             // synchronous rollback path, including Drop.
-            guard.writer = Some(self.writer_pool.acquire().await?);
+            guard.writer = Some(self.writer_pool.acquire().await.map_err(sqlite)?);
         }
         guard.released_lock = self.runtime_owner.release_lock_for_handoff(owner)?;
         Ok(guard)
