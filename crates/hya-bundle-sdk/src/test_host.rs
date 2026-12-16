@@ -248,7 +248,7 @@ impl LocalHost for TestHost {
         TestHost::open_conduit(self, config)
     }
 
-    fn dispatch<'a>(&'a self, ctx: &'a C<'_>, id: MethodId, packet: Disp) -> F<'a, Disp> {
+    fn dispatch<'a>(&'a self, ctx: &'a C<'_>, id: MethodId, packet: Disp) -> FutureReply<'a, Disp> {
         Box::pin(TestHost::dispatch(self, ctx, id, packet))
     }
 
@@ -265,11 +265,15 @@ impl LocalHost for TestHost {
 }
 
 impl LocalEndpoint for TestHost {
-    fn push<'a>(&'a self, id: u64, batch: &'a mut ConduitBatch) -> F<'a, ConduitPushBatchResult> {
+    fn push<'a>(
+        &'a self,
+        id: u64,
+        batch: &'a mut ConduitBatch,
+    ) -> FutureReply<'a, ConduitPushBatchResult> {
         Box::pin(self.push_dir(id, batch, BUNDLE_TO_HOST))
     }
 
-    fn read(&self, id: u64, session: u64, cap: usize) -> F<'_, ConduitBatch> {
+    fn read(&self, id: u64, session: u64, cap: usize) -> FutureReply<'_, ConduitBatch> {
         Box::pin(self.read_dir(id, session, cap, HOST_TO_BUNDLE))
     }
 

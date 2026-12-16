@@ -3,6 +3,11 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::OnceLock;
+/// Hidden subcommand: `<owner>` runs the watchdog, [`ORPHANS_ARG`] the startup sweep.
+pub const WATCHDOG_ARG: &str = "__reap-tools";
+/// Argument of [`WATCHDOG_ARG`] that runs the startup sweep.
+pub const ORPHANS_ARG: &str = "orphans";
+
 /// Environment variable that names the hya process owning a tool process.
 pub const OWNER_ENV: &str = "HYA_TOOL_OWNER";
 /// Environment variable that identifies a foreground Bash invocation.

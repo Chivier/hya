@@ -1,5 +1,11 @@
 //! Common call checks, context construction and poison recovery.
-use crate::{CallError, Mutex, Res, rt};
+use hya_native_v3_wire::{bundle_runtime as rt, rpc::CallError};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+
+pub(crate) type Res<T> = std::result::Result<T, CallError>;
+pub(crate) type FutureReply<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
 
 pub(crate) fn ok(cond: bool, code: u32) -> Res<()> {
     if cond { Ok(()) } else { Err(code.into()) }

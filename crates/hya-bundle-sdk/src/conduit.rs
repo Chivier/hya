@@ -28,8 +28,12 @@ pub type ConduitBatch = VecDeque<ConduitRecord>;
 /// The bundle side of a local conduit. Direction is fixed by the endpoint,
 /// so callers cannot use it to act as the host.
 pub(crate) trait LocalEndpoint: Send + Sync {
-    fn push<'a>(&'a self, id: u64, batch: &'a mut ConduitBatch) -> F<'a, ConduitPushBatchResult>;
-    fn read(&self, id: u64, session: u64, cap: usize) -> F<'_, ConduitBatch>;
+    fn push<'a>(
+        &'a self,
+        id: u64,
+        batch: &'a mut ConduitBatch,
+    ) -> FutureReply<'a, ConduitPushBatchResult>;
+    fn read(&self, id: u64, session: u64, cap: usize) -> FutureReply<'_, ConduitBatch>;
     fn close(&self, id: u64) -> Res<u64>;
 }
 

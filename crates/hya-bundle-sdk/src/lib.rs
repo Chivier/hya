@@ -2,8 +2,6 @@
 #![deny(missing_docs)]
 
 pub(crate) use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::OnceLock;
 pub(crate) use std::sync::{Arc, Mutex};
 
@@ -31,7 +29,7 @@ pub mod tools;
 
 use crate::conduit::{Conduit, ConduitConfig, Conduits};
 use crate::wire::handshake::{Concurrency, DescribeResponse, InterfaceGrant, NegotiateRequest};
-pub(crate) use support::{err, lock, mk_ctx, ok};
+pub(crate) use support::{FutureReply, Res, err, lock, mk_ctx, ok};
 
 /// Native terminal status codes.
 pub mod status {
@@ -131,13 +129,10 @@ pub fn decode_provider_attempt_observation(
 }
 
 pub(crate) type P<M> = Packet<M, AttachmentData>;
-pub(crate) type Res<T> = std::result::Result<T, CallError>;
 pub(crate) type R<M> = Res<P<M>>;
-pub(crate) type FutureReply<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
 pub(crate) type C<'a> = CallContext<'a>;
 type Disp = Encoded<AttachmentData>;
 type Req<'a> = Request<'a>;
-type F<'a, T> = FutureReply<'a, T>;
 type Exports = HashMap<u32, HashSet<u64>>;
 type GenLocks = (OnceLock<NegotiateRequest>, Mutex<()>, Mutex<HashSet<u64>>);
 type GrantsRef<'a> = &'a [InterfaceGrant];
@@ -328,7 +323,7 @@ pub(crate) trait LocalHost: Send + Sync {
     fn release_handles(&self, ids: &[u64]);
     fn open_conduit(&self, config: ConduitConfig) -> Res<Conduit<'_>>;
     fn conduit(&self, id: u64) -> Res<Conduit<'_>>;
-    fn dispatch<'a>(&'a self, ctx: &'a C<'_>, id: MethodId, packet: Disp) -> F<'a, Disp>;
+    fn dispatch<'a>(&'a self, ctx: &'a C<'_>, id: MethodId, packet: Disp) -> FutureReply<'a, Disp>;
 }
 
 pub(crate) enum Transport<'a> {
@@ -397,7 +392,7 @@ impl<'a> CallContext<'a> {
     /// Start generation-owned work from `Service.Start` and stop it from `Service.Stop`.
     pub fn spawn_service(
         &self,
-        work: impl for<'t> FnOnce(&'t C<'t>) -> F<'t, ()> + Send + 'static,
+        work: impl for<'t> FnOnce(&'t C<'t>) -> FutureReply<'t, ()> + Send + 'static,
     ) -> Res<ServiceTask> {
         ok(self.5, PRECOND)?;
         let h = tokio::runtime::Handle::try_current();
@@ -454,8 +449,9 @@ impl Drop for ServiceTask {
     }
 }
 
-type Route<B> =
-    dyn for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> F<'a, Disp> + Send + Sync;
+type Route<B> = dyn for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> FutureReply<'a, Disp>
+    + Send
+    + Sync;
 
 /// Map generated interfaces to their bundle handlers.
 pub struct Router<B>(HashMap<u32, Box<Route<B>>>);
@@ -466,7 +462,7 @@ impl<B> Router<B> {
     pub fn register(
         &mut self,
         id: u32,
-        f: impl for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> F<'a, Disp>
+        f: impl for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> FutureReply<'a, Disp>
         + Send
         + Sync
         + 'static,

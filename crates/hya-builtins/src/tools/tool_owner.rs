@@ -31,11 +31,7 @@
 //! owner). The kill pins the process with a pidfd (Linux) or an audit
 //! token (macOS) and rechecks its start time and marker first.
 
-pub use super::process_identity::{CAPTURE_SCOPE_ENV, OWNER_ENV};
-/// Hidden subcommand: `<owner>` runs the watchdog, [`ORPHANS_ARG`] the startup sweep.
-pub const WATCHDOG_ARG: &str = "__reap-tools";
-/// Argument of [`WATCHDOG_ARG`] that runs the startup sweep.
-pub const ORPHANS_ARG: &str = "orphans";
+pub use super::process_identity::{CAPTURE_SCOPE_ENV, ORPHANS_ARG, OWNER_ENV, WATCHDOG_ARG};
 
 /// Let this process start a watchdog and sweep orphaned tool processes.
 /// Only the `hya` binary calls this: the watchdog re-executes the current
@@ -102,9 +98,9 @@ pub(super) mod tracked {
     pub(crate) use super::super::process_identity::{Identity, Owner};
     #[cfg(target_os = "linux")]
     use super::super::process_identity::{MAX_PASSES, ProcStat, open_pidfd};
+    use super::super::process_identity::{ORPHANS_ARG, OWNER_ENV, WATCHDOG_ARG};
     #[cfg(target_os = "linux")]
     pub(crate) use super::super::process_identity::{Verdict, verdict};
-    use super::{ORPHANS_ARG, OWNER_ENV, WATCHDOG_ARG};
     #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd as _;
     #[cfg(target_os = "linux")]
