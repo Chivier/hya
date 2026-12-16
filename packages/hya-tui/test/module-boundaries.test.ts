@@ -1,10 +1,54 @@
-import { test } from "bun:test"
+import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { dirname, join, relative } from "node:path"
 import ts from "typescript"
 
-// Include type-only edges and literal dynamic imports. Deferring an import must
-// not make the same dependency cycle disappear from the test.
+// preProcessFile skips the source branch in main.ts when the other branch
+// loads a compiled bundle. Follow every statically known relative path.
+function localImports(file: string, text: string) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest)
+  const paths = new Set<string>()
+
+  function record(node?: ts.Node) {
+    if (!node) return
+    if (ts.isConditionalExpression(node)) {
+      record(node.whenTrue)
+      record(node.whenFalse)
+    } else if (ts.isParenthesizedExpression(node)) {
+      record(node.expression)
+    } else if (ts.isStringLiteralLike(node) && node.text.startsWith(".")) {
+      paths.add(node.text)
+    }
+  }
+
+  function walk(node: ts.Node) {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) record(node.moduleSpecifier)
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) record(node.argument.literal)
+    if (ts.isExternalModuleReference(node)) record(node.expression)
+    if (ts.isCallExpression(node)) {
+      const target = node.expression
+      if (target.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(target) && target.text === "require")) {
+        record(node.arguments[0])
+      }
+    }
+    ts.forEachChild(node, walk)
+  }
+  walk(source)
+  return paths
+}
+
+test("local imports include conditional fallbacks, type queries and re-exports", () => {
+  const paths = localImports("example.ts", `
+    import type { State } from "./state"
+    export * from "./shared"
+    type Model = import("./model").Model
+    import(useCompiled ? compiled : (dev ? "./source" : "./fallback"))
+    import("node:path")
+    const label = "./unrelated"
+  `)
+  expect([...paths]).toEqual(["./state", "./shared", "./model", "./source", "./fallback"])
+})
+
 test("the TUI module graph is acyclic, including types and re-exports", () => {
   const root = join(import.meta.dir, "../src")
   const visited = new Set<string>()
@@ -18,9 +62,7 @@ test("the TUI module graph is acyclic, including types and re-exports", () => {
       throw new Error("TUI import cycle: " + path.join(" → "))
     }
     active.push(file)
-    const { importedFiles } = ts.preProcessFile(readFileSync(file, "utf8"), true, true)
-    for (const { fileName } of importedFiles) {
-      if (!fileName.startsWith(".")) continue
+    for (const fileName of localImports(file, readFileSync(file, "utf8"))) {
       const dep = Bun.resolveSync(fileName, dirname(file))
       if (/\.tsx?$/.test(dep)) visit(dep)
     }
