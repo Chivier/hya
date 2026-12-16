@@ -1363,53 +1363,7 @@ impl BundleRegistry {
                     ))
                 };
                 let workers = items.len().min(parallel_verify_workers());
-                if workers <= 1 {
-                    return items.into_iter().map(validate_one).collect();
-                }
-                type InstallItem = (BundleInstallCandidate, Option<BundleInstallProvenance>);
-                let inputs: Vec<std::sync::Mutex<Option<InstallItem>>> = items
-                    .into_iter()
-                    .map(|it| std::sync::Mutex::new(Some(it)))
-                    .collect();
-                let outputs: Vec<std::sync::Mutex<Option<Result<_, BundleRegistryError>>>> = (0
-                    ..inputs.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next = &next;
-                        let inputs = &inputs;
-                        let outputs = &outputs;
-                        let validate_one = &validate_one;
-                        scope.spawn(move || {
-                            loop {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(slot) = inputs.get(idx) else {
-                                    break;
-                                };
-                                let Some(item) = slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                else {
-                                    continue;
-                                };
-                                *outputs[idx]
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(validate_one(item));
-                            }
-                        });
-                    }
-                });
-                outputs
-                    .into_iter()
-                    .filter_map(|cell| {
-                        cell.into_inner()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    })
-                    .collect()
+                map_install_items(items, workers, validate_one)
             })
             .await
             .map_err(|e| data_err(format!("bundle validation worker failed: {e}")))??;
@@ -1590,52 +1544,7 @@ impl BundleRegistry {
                     Ok((item.plan, Some((record, is_native, item.stripped))))
                 };
                 let workers = write_count.min(parallel_verify_workers());
-                if workers <= 1 {
-                    return planned.into_iter().map(prepare_one).collect();
-                }
-                let inputs: Vec<std::sync::Mutex<Option<PlannedItem>>> = planned
-                    .into_iter()
-                    .map(|it| std::sync::Mutex::new(Some(it)))
-                    .collect();
-                let outputs: Vec<std::sync::Mutex<Option<Result<_, BundleRegistryError>>>> = (0
-                    ..inputs.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next = &next;
-                        let inputs = &inputs;
-                        let outputs = &outputs;
-                        let prepare_one = &prepare_one;
-                        scope.spawn(move || {
-                            loop {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(slot) = inputs.get(idx) else {
-                                    break;
-                                };
-                                let Some(item) = slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                else {
-                                    continue;
-                                };
-                                *outputs[idx]
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(prepare_one(item));
-                            }
-                        });
-                    }
-                });
-                outputs
-                    .into_iter()
-                    .filter_map(|cell| {
-                        cell.into_inner()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    })
-                    .collect()
+                map_install_items(planned, workers, prepare_one)
             })
             .await
             .map_err(|e| data_err(format!("bundle install disk worker failed: {e}")))?;
@@ -2187,6 +2096,45 @@ fn bundle_sigstore_cache_dir() -> Option<PathBuf> {
 pub(crate) fn cached_bundle_verifier()
 -> Result<(Arc<BundleVerifier>, [u8; 32]), crate::bundle_trust::TrustError> {
     crate::bundle_trust::cached_bundle_verifier(bundle_sigstore_cache_dir().as_deref())
+}
+
+/// Run the install steps in input order on one worker, short-circuiting on error.
+/// Parallel batches finish all work before returning the first error in input order.
+fn map_install_items<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    apply: impl Fn(T) -> Result<R, BundleRegistryError> + Sync,
+) -> Result<Vec<R>, BundleRegistryError> {
+    use std::sync::{Mutex, PoisonError};
+
+    if workers <= 1 {
+        return items.into_iter().map(apply).collect();
+    }
+
+    // Each index has one owner. The lock permits moving a non-Sync input
+    // out of a shared slice and storing its result in that same slot.
+    let slots: Vec<_> = items
+        .into_iter()
+        .map(|item| Mutex::new((Some(item), None)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (input, output) = &mut *slot;
+                    if let Some(item) = input.take() {
+                        *output = Some(apply(item));
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).1)
+        .collect()
 }
 
 fn parallel_verify_workers() -> usize {
