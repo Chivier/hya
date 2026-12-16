@@ -15,10 +15,10 @@ mod session_cache;
 mod support;
 mod v2;
 
+pub use crate::app::bundle_control::{BundleControlError, BundleListing};
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
-pub use crate::bundle_tooling::admin::{BundleControlError, BundleListing};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
 pub use runtime::{

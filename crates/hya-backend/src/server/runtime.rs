@@ -23,11 +23,11 @@ use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::app::bundle_control::{BundleControl, RegistryControl};
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::control::UpdateControl;
 use crate::app::tasks::{TaskGroup, spawn_cancellable};
 use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager};
-use crate::bundle_tooling::manager::BundleManager;
 use crate::core_kernel::CoreError;
 use crate::engine::{
     AgentSpec, DRAIN_DEADLINE, SessionActivity, SessionActivityObserver, SessionEngine,
@@ -992,7 +992,8 @@ pub struct ServerState {
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Option<Arc<PersistentAgentModelControl>>,
     pub(crate) provider_control: Option<Arc<ProviderManager>>,
-    pub(crate) bundle_control: Option<Arc<BundleManager>>,
+    pub(crate) bundle_control: Option<Arc<dyn BundleControl>>,
+    pub(crate) registry_control: Option<Arc<dyn RegistryControl>>,
     pub(crate) pty: super::pty::PtyState,
     default_agent: Arc<Mutex<Option<String>>>,
     pub(crate) scratch_root: Option<PathBuf>,
@@ -1094,6 +1095,7 @@ impl AppState {
                 agent_model_control: None,
                 provider_control: None,
                 bundle_control: None,
+                registry_control: None,
                 pty: super::pty::PtyState::default(),
                 default_agent: Arc::new(Mutex::new(None)),
                 scratch_root: crate::version::paths::cache_dir().map(|d| d.join("scratch")),
@@ -1175,7 +1177,8 @@ impl AppStateBuilder {
         pub fn with_mcp_control(c: Arc<dyn McpControl>) => mcp_control = c;
         pub fn with_agent_model_control(c: PersistentAgentModelControl) => agent_model_control = Some(Arc::new(c));
         pub fn with_provider_control(c: Arc<ProviderManager>) => provider_control = Some(c);
-        pub(crate) fn with_bundle_control(c: BundleManager) => bundle_control = Some(Arc::new(c));
+        pub fn with_bundle_control(c: Arc<dyn BundleControl>) => bundle_control = Some(c);
+        pub fn with_registry_control(c: Arc<dyn RegistryControl>) => registry_control = Some(c);
         pub(crate) fn with_instance_id(id: String) => instance_id = id;
         pub(crate) fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
         pub(crate) fn with_draining_peers(p: Arc<crate::daemon_handoff::DrainingPeers>) => draining_peers = p;

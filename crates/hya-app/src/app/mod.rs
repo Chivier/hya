@@ -13,8 +13,9 @@ pub(crate) mod agent_model_control;
 /// Provider credential files under `~/.config/hya/auth/`.
 pub mod auth;
 mod bundle_cli;
-/// Per-bundle `config.toml` location, environment contract, and scope resolver.
 pub mod bundle_config;
+/// Per-bundle `config.toml` location, environment contract, and scope resolver.
+pub mod bundle_control;
 pub mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 pub(crate) mod code_mode;
@@ -28,12 +29,10 @@ mod governor;
 mod headless;
 mod headless_run;
 mod host_runtime;
-/// SQLite registry and install types for user bundles.
 pub mod installed_source;
 pub use host_runtime::HostControls;
 pub mod installed_bundle_refresh;
 mod job_sink;
-/// SQLite remote-model cache (`$XDG_CACHE_HOME/hya/model_cache.db`).
 pub mod model_cache;
 #[cfg(unix)]
 mod native_generation;

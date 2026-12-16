@@ -660,6 +660,11 @@ pub(crate) async fn cmd_serve(
             }));
         }
         let profile = crate::app::config::state_profile()?;
+        let manager = Arc::new(crate::bundle_tooling::manager::BundleManager::new(
+            sel,
+            profile,
+            db.clone(),
+        ));
         let mut rt = engine.assemble(|st| {
             st.with_user_settings(settings)
                 .with_allowed_hosts(handoff_hosts.clone())
@@ -667,11 +672,8 @@ pub(crate) async fn cmd_serve(
                 .with_instance_id(instance_id.clone())
                 .with_server_generation(server_generation)
                 .with_draining_peers(Arc::clone(&draining_peers))
-                .with_bundle_control(crate::bundle_tooling::manager::BundleManager::new(
-                    sel,
-                    profile,
-                    db.clone(),
-                ))
+                .with_bundle_control(manager.clone())
+                .with_registry_control(manager)
         })?;
         // Attach Tier 1 live reloader control to AppState and start zero-polling file watcher.
         let reloader = reload::ServerReloader::new(

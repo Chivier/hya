@@ -11,11 +11,11 @@ use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionId};
 use serde_json::{Map, Value, json};
 
+use crate::app::bundle_control::{self, BundleControl, RegistryControl};
 use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
 use crate::bundle::BundleError;
-use crate::bundle_tooling::manager::{BundleManager, RegistryView};
 use crate::core_kernel::CoreError;
 use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mode};
 use crate::provider::{
@@ -123,17 +123,13 @@ pub(crate) async fn agent_rows(
 
 fn bundle_err(e: BundleControlError) -> V2Error {
     match e.code.as_str() {
-        crate::bundle_tooling::admin::BUNDLE_INVALID_REQUEST => {
-            V2Error::invalid_argument(e.message)
-        }
-        crate::bundle_tooling::admin::BUNDLE_NOT_FOUND => V2Error::not_found(e.message),
-        crate::bundle_tooling::admin::BUNDLE_CONFLICT => {
-            V2Error::new(Code::FailedPrecondition, e.message)
-        }
+        bundle_control::BUNDLE_INVALID_REQUEST => V2Error::invalid_argument(e.message),
+        bundle_control::BUNDLE_NOT_FOUND => V2Error::not_found(e.message),
+        bundle_control::BUNDLE_CONFLICT => V2Error::new(Code::FailedPrecondition, e.message),
         _ => V2Error::internal(e.message),
     }
 }
-fn bundles_mgr(st: &ServerState) -> Result<&BundleManager, V2Error> {
+fn bundles_mgr(st: &ServerState) -> Result<&dyn BundleControl, V2Error> {
     st.bundle_control
         .as_deref()
         .ok_or_else(|| V2Error::unavailable("bundle control is unavailable"))
@@ -330,18 +326,16 @@ pub(super) async fn bundle_verb(
     .into_response())
 }
 
-fn registry_info(r: RegistryView) -> pb::BundleRegistryInfo {
-    pb::BundleRegistryInfo {
-        name: r.name,
-        url: r.url,
-        official: r.official,
-    }
+fn registries(st: &ServerState) -> Result<&dyn RegistryControl, V2Error> {
+    st.registry_control
+        .as_deref()
+        .ok_or_else(|| V2Error::unavailable("registry control is unavailable"))
 }
 
 ep!(list_bundle_registries(st) -> pb::ListBundleRegistriesResponse {
-    let registries = bundles_mgr(&st)?.registries().await.map_err(bundle_err)?;
+    let registries = registries(&st)?.registries().await.map_err(bundle_err)?;
     pb::ListBundleRegistriesResponse {
-        registries: registries.into_iter().map(registry_info).collect(),
+        registries,
     }
 });
 
@@ -352,45 +346,22 @@ ep!(add_bundle_registry(st, path name, json req: pb::AddBundleRegistryRequest) -
             req.name
         )));
     }
-    registry_info(bundles_mgr(&st)?.add_registry(name, req.url).await.map_err(bundle_err)?)
+    registries(&st)?.add_registry(name, req.url).await.map_err(bundle_err)?
 });
 
 ep!(remove_bundle_registry(st, path name) -> pb::RemoveBundleRegistryResponse {
-    let left = bundles_mgr(&st)?.remove_registry(name).await.map_err(bundle_err)?;
+    let left = registries(&st)?.remove_registry(name).await.map_err(bundle_err)?;
     pb::RemoveBundleRegistryResponse {
-        registries: left.into_iter().map(registry_info).collect(),
+        registries: left,
     }
 });
 
 ep!(search_registry_bundles(st, query req: pb::SearchRegistryBundlesRequest) -> pb::SearchRegistryBundlesResponse {
     let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
-    let found = bundles_mgr(&st)?
+    registries(&st)?
         .search_registries(&req.query, registry)
         .await
-        .map_err(bundle_err)?;
-    pb::SearchRegistryBundlesResponse {
-        bundles: found
-            .offers
-            .into_iter()
-            .map(|o| pb::RegistryBundle {
-                id: o.entry.id,
-                summary: o.entry.summary,
-                latest_version: o.entry.latest_version,
-                runtime_kind: o.entry.runtime_kind,
-                trust_tier: o.entry.trust_tier,
-                capabilities: o.entry.capabilities,
-                tags: o.entry.tags,
-                supported_targets: o.entry.supported_targets,
-                registry: o.registry,
-                installed_version: o.installed_version.unwrap_or_default(),
-            })
-            .collect(),
-        errors: found
-            .errors
-            .into_iter()
-            .map(|(registry, message)| pb::BundleRegistryError { registry, message })
-            .collect(),
-    }
+        .map_err(bundle_err)?
 });
 
 pub(crate) async fn bundle_summaries(
