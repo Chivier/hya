@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::app::config::user_settings::SettingsContext;
+use crate::app::control::UpdateControl;
 use crate::app::tasks::{TaskGroup, spawn_cancellable};
 use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager};
 use crate::bundle_tooling::manager::BundleManager;
@@ -958,22 +959,6 @@ impl DrainSlot {
     }
 }
 
-/// Host-specific information needed by the updater travels with the server,
-/// outside the session and application storage contracts.
-pub struct ServerStorage {
-    pub(super) service: ServiceStorage,
-    pub(super) update_database: Option<PathBuf>,
-}
-
-impl From<ServiceStorage> for ServerStorage {
-    fn from(service: ServiceStorage) -> Self {
-        Self {
-            service,
-            update_database: None,
-        }
-    }
-}
-
 // --- AppState, AppStateBuilder, ServerState ---
 
 #[derive(Clone)]
@@ -990,7 +975,7 @@ pub struct AppStateBuilder {
 #[derive(Clone)]
 pub struct ServerState {
     pub(super) storage: ServiceStorage,
-    pub(super) update_database: Option<PathBuf>,
+    pub(super) update_control: Option<Arc<dyn UpdateControl>>,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     pub(super) parents: SessionParents,
@@ -1035,7 +1020,6 @@ pub struct ServerState {
         broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
     pub(crate) session_handoffs: broadcast::Sender<SessionId>,
     pub(crate) update_progress: broadcast::Sender<hya_api::v2::UpdateProgress>,
-    pub(crate) update_in_progress: Arc<AtomicBool>,
     pub(crate) reload_control: Arc<std::sync::OnceLock<Arc<dyn ServerReloadControl>>>,
 }
 
@@ -1073,22 +1057,19 @@ impl AppState {
         report
     }
     pub fn builder(
-        store: impl Into<ServerStorage>,
+        store: impl Into<ServiceStorage>,
         engine: Arc<SessionEngine>,
         agent: Arc<AgentSpec>,
     ) -> AppStateBuilder {
         let handlers = Arc::<TaskGroup>::default();
-        let ServerStorage {
-            service: store,
-            update_database,
-        } = store.into();
+        let store = store.into();
         let (busy_updates, busy_rx) = mpsc::unbounded_channel();
         let drain = DrainSlot::default();
         let child_drain = drain.clone();
         AppStateBuilder {
             state: ServerState {
                 storage: store.clone(),
-                update_database,
+                update_control: None,
                 tasks: handlers.tracker(),
                 stop: handlers.stop_token(),
                 parents: SessionParents::default(),
@@ -1138,7 +1119,6 @@ impl AppState {
                 session_gen_updates: broadcast::channel(256).0,
                 session_handoffs: broadcast::channel(256).0,
                 update_progress: broadcast::channel(64).0,
-                update_in_progress: Arc::new(AtomicBool::new(false)),
                 reload_control: Arc::new(std::sync::OnceLock::new()),
                 engine,
                 agent,
@@ -1184,6 +1164,7 @@ impl AppStateBuilder {
         }
     }
     builder_with! {
+        pub fn with_update_control(c: Arc<dyn UpdateControl>) => update_control = Some(c);
         pub fn with_allowed_hosts(h: HostPolicy) => hosts = Arc::new(h);
         pub fn with_relay_host(r: RelayHost) => relay = r;
         pub fn with_scratch_root(r: impl Into<PathBuf>) => scratch_root = Some(r.into());
@@ -1384,18 +1365,6 @@ impl ServerState {
         *lock(&self.tui_web_build_id) = next.clone();
         next
     }
-    pub(crate) fn notify_update_progress(&self, ev: hya_api::v2::UpdateProgress) {
-        let _ = self.update_progress.send(ev);
-    }
-    #[must_use]
-    pub(crate) fn is_update_in_progress(&self) -> bool {
-        self.update_in_progress.load(Ordering::Acquire)
-    }
-    #[must_use]
-    pub(crate) fn try_start_update(&self) -> Option<UpdateInProgressGuard> {
-        (!self.update_in_progress.swap(true, Ordering::AcqRel))
-            .then(|| UpdateInProgressGuard(Arc::clone(&self.update_in_progress)))
-    }
     pub(crate) fn notify_server_generation_available(
         &self,
         ev: hya_api::v2::ServerGenerationAvailable,
@@ -1443,16 +1412,6 @@ impl ServerState {
         };
         self.forget_sessions(&removed);
         Ok(true)
-    }
-}
-
-/// RAII guard clearing [`ServerState::update_in_progress`] when an in-app
-/// update or rollback task finishes (or aborts).
-pub(crate) struct UpdateInProgressGuard(Arc<AtomicBool>);
-
-impl Drop for UpdateInProgressGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 

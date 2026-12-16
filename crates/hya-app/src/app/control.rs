@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
 use hya_api::error::Code;
-use hya_api::v2::RulePermission;
+use hya_api::v2::{self as pb, RulePermission};
 use hya_native_v3_wire::domain::ProjectId;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,8 +29,11 @@ impl ApiError {
             message: message.into(),
         }
     }
-    pub(crate) fn invalid_argument(m: impl Into<String>) -> Self {
+    pub fn invalid_argument(m: impl Into<String>) -> Self {
         Self::new(Code::InvalidArgument, m)
+    }
+    pub fn failed_precondition(m: impl Into<String>) -> Self {
+        Self::new(Code::FailedPrecondition, m)
     }
     pub fn code(&self) -> Code {
         self.code
@@ -38,15 +41,34 @@ impl ApiError {
     pub fn into_parts(self) -> (Code, String) {
         (self.code, self.message)
     }
-    pub(crate) fn unavailable(m: impl Into<String>) -> Self {
+    pub fn unavailable(m: impl Into<String>) -> Self {
         Self::new(Code::Unavailable, m)
     }
     pub(crate) fn not_found(m: impl Into<String>) -> Self {
         Self::new(Code::NotFound, m)
     }
-    pub(crate) fn internal(m: impl Into<String>) -> Self {
+    pub fn internal(m: impl Into<String>) -> Self {
         Self::new(Code::Internal, m)
     }
+}
+
+/// Optional host updater. A running operation owns only its progress sender.
+#[async_trait::async_trait]
+pub trait UpdateControl: Send + Sync {
+    async fn check(
+        &self,
+        request: pb::CheckUpdateRequest,
+    ) -> Result<pb::CheckUpdateResponse, ApiError>;
+    fn apply(
+        &self,
+        request: pb::ApplyUpdateRequest,
+        progress: broadcast::Sender<pb::UpdateProgress>,
+    ) -> Result<pb::ApplyUpdateResponse, ApiError>;
+    fn rollback(
+        &self,
+        request: pb::RollbackUpdateRequest,
+        progress: broadcast::Sender<pb::UpdateProgress>,
+    ) -> Result<pb::RollbackUpdateResponse, ApiError>;
 }
 
 pub struct ProjectTrustView {

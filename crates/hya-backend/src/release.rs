@@ -1,5 +1,7 @@
 //! Release inspection and progress format shared by the updater and HTTP endpoints.
 
+pub(crate) mod commands;
+
 use std::path::{Path, PathBuf};
 
 use semver::Version;

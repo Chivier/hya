@@ -23,7 +23,7 @@ pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
 pub use runtime::{
     AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, ServerReloadControl,
-    ServerStorage, ShutdownReason, StreamShutdown,
+    ShutdownReason, StreamShutdown,
 };
 pub(crate) use runtime::{ServerState, compute_tui_build_id};
 pub(crate) use v2::catalog_scope;
