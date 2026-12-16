@@ -60,6 +60,29 @@ The loader depends on the engine. For native integration, migrate direct
 The backend still re-exports `hya_backend::tool_loader`. Its composition code
 binds a bundle identity, host services and lifetime to each loaded generation.
 
+For host operations, define the narrow capability in
+`crates/hya-tools/src/tool/host_runtime/ports.rs`. Implement it under
+`crates/hya-backend/src/app/host_runtime/` and pass only the required ports to
+the matching RPC handler under `crates/hya-native-v3-loader/src/tool_loader/v3/host_services/`.
+The full host retains a weak engine reference. Choose the existing execution
+context for each method so that polling and cancellation still run on the
+correct Tokio runtime, including inside an event observer.
+
+`BuiltSessionEngine::host_runtime()` still returns `Arc<dyn HostRuntime>`.
+`HostPorts` forwards each facade method to a single capability. The reverse
+adapter `HostPorts::from_runtime` accepts partial hosts at the compatibility
+boundary. The offline CLI overrides only `OfflineCatalogRead` on `NoHost`.
+For Rust implementations of `list_interactions` and `respond_interaction`,
+use `PendingInteraction` and `InteractionResponse` from `hya_tools::tool::host_runtime`.
+The loader converts generated v3 messages at the RPC boundary. The SDK and
+native ABI signatures are unchanged.
+
+Keep prepared extension grants, filtered subscriptions and peer-specific
+services at the generation boundary. A prepared grant belongs to one dispatcher.
+After validating the whole batch, the dispatcher spends the grant before
+calling storage. A failed transaction leaves no committed events and requires
+a fresh grant for a retry.
+
 | If you are changing... | Edit here |
 | --- | --- |
 | Domain `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-domain/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
