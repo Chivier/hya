@@ -20,10 +20,13 @@ pub const HANDOFF_MAX_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_UPDATE_FREEZE_TTL_SECS: u64 = 60;
 /// Maximum allowed TTL (seconds) for [`ControlRequest::UpdateFreeze`].
 pub const MAX_UPDATE_FREEZE_TTL_SECS: u64 = 60;
+/// Local HTTP/1 polls on behalf of older generations reconnect between requests.
+pub const PINNED_POLL_RECONNECT: &str = "pinned_poll_reconnect";
 /// Handoff capabilities advertised by this binary during negotiation.
 pub const HANDOFF_CAPABILITIES: &[&str] = &[
     "update_freeze",
     "rehome_peers",
+    PINNED_POLL_RECONNECT,
     "tui_web_build_id",
     "migration_compat",
     "event_codec_version",

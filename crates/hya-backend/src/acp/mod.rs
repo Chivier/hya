@@ -217,6 +217,28 @@ fn auth_snapshot(models: &[pb::ModelSummary], saved: Vec<String>) -> AuthStatusR
     AuthStatusResponse::new(state).accounts(saved.into_iter().map(AuthAccount::new).collect())
 }
 
+// A daemon handoff can retire a pooled HTTP connection while ACP is waiting
+// for a turn. Only repeat observations. A prompt, approval or cancellation
+// may already have been applied even when its response never arrived.
+async fn read_during_turn<T, F: std::future::Future<Output = SdkRes<T>>>(
+    mut read: impl FnMut() -> F,
+) -> SdkRes<T> {
+    let mut delays = [50, 100, 200].into_iter();
+    loop {
+        let result = read().await;
+        // reqwest reports a truncated HTTP body as Decode. Malformed JSON
+        // is a separate SdkError::StreamDecode and must surface immediately.
+        if let Err(SdkError::Http(e)) = &result
+            && (e.is_connect() || e.is_request() || e.is_body() || e.is_decode() || e.is_timeout())
+            && let Some(ms) = delays.next()
+        {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            continue;
+        }
+        return result;
+    }
+}
+
 async fn next_events(
     sdk: &Sdk,
     id: &str,
@@ -1612,7 +1634,7 @@ async fn run_turn(
     }
     let sdk = session.sdk();
     let (sid, wm) = (&session.id, session.wm());
-    let mut live = ok(sdk.stream_session(sid, wm).await)?;
+    let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
     let turn = 'admit: loop {
         for delay in backoff.iter().map(Some).chain([None]) {
@@ -1635,7 +1657,7 @@ async fn run_turn(
             let Some(ev) = (match fr {
                 Some(Ok(f)) => ev_of(f),
                 _ => {
-                    live = ok(sdk.stream_session(sid, seen).await)?;
+                    live = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
                     tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => {} }
                     None
                 }
@@ -1868,7 +1890,7 @@ impl<'a> Output<'a> {
         let sdk = self.0.sdk();
         let (sid, turn, mut cancelling) = (self.0.id.clone(), self.2.clone(), false);
         loop {
-            let wait = sdk.wait_turn(&sid, &turn, TURN_POLL);
+            let wait = read_during_turn(|| sdk.wait_turn(&sid, &turn, TURN_POLL));
             tokio::pin!(wait);
             let mut reconn = false;
             let info = loop {
@@ -1934,11 +1956,11 @@ impl<'a> Output<'a> {
                 });
             }
             if reconn {
-                live = ok(sdk.stream_session(&sid, self.4.last_seq).await)?;
+                live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
                 self.replay().await?;
             }
             if self.3 && !cancelling {
-                for a in ok(sdk.list_interactions().await)? {
+                for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
                     if self.9.belongs(&sdk, &a.session).await {
                         self.ask(a);
                     }
@@ -1959,8 +1981,9 @@ impl<'a> Output<'a> {
         self.replay_events(false).await
     }
     async fn replay_events(&mut self, before_turn: bool) -> Result<()> {
+        let sdk = self.0.sdk();
         while let Some((next, evs)) =
-            ok(next_events(&self.0.sdk(), &self.0.id, self.4.last_seq).await)?
+            ok(read_during_turn(|| next_events(&sdk, &self.0.id, self.4.last_seq)).await)?
         {
             for ev in evs {
                 if before_turn
@@ -2834,6 +2857,80 @@ mod tests {
         path::{Path, PathBuf},
         time::Duration,
     };
+
+    #[tokio::test]
+    async fn handoff_poll_repeats_the_same_wait_after_a_lost_connection() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let body = r#"{"id":"t","state":"TURN_STATE_FINISHED"}"#;
+            for n in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    line,
+                    "POST /v2/sessions/s/turns/t/wait?timeoutMs=350 HTTP/1.1\r\n"
+                );
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                }
+                // Lose the first response entirely, then lose the second body.
+                if n != 0 {
+                    let header =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    if n == 2 {
+                        socket.write_all(body.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let sdk = Sdk::for_local_daemon(url, "").unwrap();
+        let turn = read_during_turn(|| sdk.wait_turn("s", "t", TURN_POLL))
+            .await
+            .unwrap();
+        assert_eq!(turn.id, "t");
+        assert_eq!(turn.state, TurnState::Finished as i32);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_poll_bounds_retries_and_returns_api_errors_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sdk = Sdk::for_local_daemon(format!("http://{}", listener.local_addr().unwrap()), "")
+            .unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let mut attempts = 0;
+        let result = read_during_turn(|| {
+            attempts += 1;
+            sdk.list_interactions()
+        })
+        .await;
+        server.abort();
+        assert!(matches!(result, Err(SdkError::Http(_))));
+        assert_eq!(attempts, 4);
+
+        let mut attempts = 0;
+        let result = read_during_turn(|| {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(SdkError::Api {
+                code: "session_busy".into(),
+                message: "busy".into(),
+            }))
+        })
+        .await;
+        assert!(matches!(result, Err(SdkError::Api { .. })));
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn builtin_tool_kinds() {
