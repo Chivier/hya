@@ -4,33 +4,16 @@
 //! `(bundle, claim_key)` lease carrying `owner`, monotonic `epoch`, optional
 //! TTL `expires_at`, and opaque JSON `metadata`.
 
-use super::claim_sql::{decode_claim, validate_bundle, validate_bundle_and_key};
+use super::claim_sql::{
+    active_query, decode_claim, stale, validate_bundle, validate_bundle_and_key,
+};
 use crate::store::error::sqlite;
 use hya_domain::domain::{OwnerRunId, now_millis};
 
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError, StoreTransaction};
 
-/// Active or recovered bundle-scoped lease/claim.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BundleClaim {
-    /// Owning bundle identifier.
-    pub bundle: String,
-    /// Resource key claimed within the bundle.
-    pub claim_key: String,
-    /// Current owner identifier.
-    pub owner: String,
-    /// Monotonic claim incarnation epoch (`>= 1`).
-    pub epoch: u64,
-    /// Optional expiry timestamp in Unix epoch milliseconds (`None` = no TTL).
-    pub expires_at: Option<i64>,
-    /// Opaque JSON metadata attached to the lease.
-    pub metadata: serde_json::Value,
-    /// Unix epoch milliseconds when this incarnation was acquired.
-    pub acquired_at: i64,
-    /// Unix epoch milliseconds when this lease was last updated/renewed.
-    pub updated_at: i64,
-}
+pub use hya_session::store::BundleClaim;
 
 impl SessionStore {
     /// Atomically acquire a never-claimed, released, or expired lease at the current time.
@@ -252,13 +235,12 @@ impl SessionStore {
         claim: &BundleClaim,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        claim
-            .active_query(now_ms)?
+        active_query(claim, now_ms)?
             .fetch_optional(self.read_pool_checked()?)
             .await
             .map_err(sqlite)?
             .map(|_| ())
-            .ok_or_else(|| claim.stale())
+            .ok_or_else(|| stale(claim))
     }
 
     /// Fence `claim` inside an open [`StoreTransaction`] (acquiring SQLite's writer lock).

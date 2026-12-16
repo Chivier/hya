@@ -7,22 +7,7 @@ use sqlx::Row;
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
 
-/// One row stored in `bundle_state`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BundleStateEntry {
-    /// Owning bundle identifier.
-    pub bundle: String,
-    /// Logical scope within the bundle (empty string for unscoped legacy keys).
-    pub scope: String,
-    /// Key within `(bundle, scope)`.
-    pub key: String,
-    /// Raw stored bytes.
-    pub value: Vec<u8>,
-    /// Monotonic optimistic-concurrency version counter (`>= 1`).
-    pub version: u64,
-    /// Unix epoch milliseconds when the entry was last written.
-    pub updated_at: i64,
-}
+pub use hya_session::store::BundleStateEntry;
 
 fn validate_bundle_and_key(bundle: &str, key: &str) -> Result<(), StoreError> {
     if bundle.trim().is_empty() {

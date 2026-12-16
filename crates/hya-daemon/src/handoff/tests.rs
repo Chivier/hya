@@ -3,7 +3,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::AtomicUsize;
 
 use hya_domain::domain::{MessageId, OwnerRunId, Role, SessionKind};
-use hya_store::store::MigrationCompat;
+use hya_session::store::MigrationCompat;
+use hya_store::store::SessionStore;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 

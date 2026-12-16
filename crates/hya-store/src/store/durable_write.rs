@@ -4,42 +4,14 @@ use crate::store::error::sqlite;
 use std::any::Any;
 
 use futures::future::BoxFuture;
-use hya_domain::domain::{Envelope, Event, EventSeq, SessionId};
+use hya_domain::domain::{Envelope, EventSeq, SessionId};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::store::{BundleClaim, SessionStore, StoreError};
 
-/// Request to acquire one claim in a guarded append.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ClaimRequest {
-    /// Owning bundle identifier.
-    pub bundle: String,
-    /// Resource key inside the bundle.
-    pub claim_key: String,
-    /// Requested claim owner.
-    pub owner: String,
-    /// Lease lifetime in milliseconds, or none for a claim without expiry.
-    pub ttl_ms: Option<u64>,
-    /// Bundle-provided claim metadata.
-    pub metadata: serde_json::Value,
-}
+pub use hya_session::store::ClaimRequest;
 
-/// Atomic event append with optional claim and sequence guards.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct GuardedAppend {
-    /// Claim that must still be active when the batch runs.
-    pub fence: Option<BundleClaim>,
-    /// Expected last event sequence per session.
-    pub expect: Vec<(SessionId, EventSeq)>,
-    /// Claims to acquire before appending events.
-    pub acquire: Vec<ClaimRequest>,
-    /// Events to append in order, paired with their destination sessions.
-    pub events: Vec<(SessionId, Event)>,
-    /// Claims to release after the append.
-    pub release: Vec<BundleClaim>,
-    /// Content-addressed blob rows as (session, hash, bytes).
-    pub blobs: Vec<(SessionId, String, Vec<u8>)>,
-}
+pub use hya_session::store::GuardedAppend;
 
 pub(super) type Value = Box<dyn Any + Send + Sync>;
 

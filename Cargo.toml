@@ -25,6 +25,7 @@ hya-bundle-catalog = { path = "crates/hya-bundle-catalog" }
 hya-bundle-package = { path = "crates/hya-bundle-package" }
 hya-bundle-trust = { path = "crates/hya-bundle-trust" }
 hya-daemon = { path = "crates/hya-daemon" }
+hya-database-paths = { path = "crates/hya-database-paths" }
 hya-domain = { path = "crates/hya-domain" }
 hya-engine = { path = "crates/hya-engine" }
 hya-native-v3-loader = { path = "crates/hya-native-v3-loader" }

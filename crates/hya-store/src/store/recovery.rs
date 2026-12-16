@@ -25,16 +25,7 @@ use crate::store::{SessionStore, StoreError, append_event_in_transaction, replay
 /// Reason text written on tool parts closed by crash recovery.
 pub const INTERRUPTED_REASON: &str = "interrupted: the process stopped before this turn finished";
 
-/// What one crash-recovery pass repaired.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct InterruptedTurnRecovery {
-    /// Sessions that had at least one open assistant message.
-    pub sessions: usize,
-    /// Assistant messages closed with `cause: interrupted`.
-    pub messages: usize,
-    /// Events appended in total (tool errors and message finishes).
-    pub events: usize,
-}
+pub use hya_session::store::InterruptedTurnRecovery;
 
 /// Terminal events that close every open assistant message of `session`:
 /// `ToolError` for each pending/running tool part, then one

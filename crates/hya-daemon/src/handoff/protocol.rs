@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 use hya_domain::domain::{Envelope, Event, FinishCause, SessionId};
-use hya_store::store::{
+use hya_session::store::{
     BundleClaim, BundleStateEntry, GuardedAppend, MigrationCompat, SavedPermission, StoreError,
 };
 use serde::{Deserialize, Serialize};

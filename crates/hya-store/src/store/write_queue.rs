@@ -147,17 +147,7 @@ impl ExitDrainReport {
     }
 }
 
-/// Current durability health of a [`crate::store::SessionStore`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StoreHealth {
-    /// Reads and appends commit synchronously to the backing database.
-    Healthy,
-    /// Storage is stalled, or writes acknowledged from memory are still uncommitted.
-    Degraded {
-        /// First fault or timeout reason that triggered degradation.
-        reason: String,
-    },
-}
+pub use hya_session::store::StoreHealth;
 
 /// Admission limits for ordinary file-backed appends. The interactive reserve is separate.
 #[derive(Clone, Copy, Debug)]

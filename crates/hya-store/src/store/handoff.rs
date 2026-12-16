@@ -11,14 +11,7 @@ use crate::store::{
     SessionStore, StoreError, append_event_in_transaction, decode_session_key, replay_projection,
 };
 
-/// A shutdown-interrupted message waiting for the next runtime owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingResume {
-    /// Interrupted session.
-    pub session: SessionId,
-    /// Assistant message cancelled by shutdown.
-    pub message: MessageId,
-}
+pub use hya_session::store::PendingResume;
 
 impl SessionStore {
     /// Discover pending restores in creation order without consuming them.

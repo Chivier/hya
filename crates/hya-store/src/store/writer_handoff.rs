@@ -20,82 +20,7 @@ use crate::store::{
     BundleClaim, BundleStateEntry, GuardedAppend, SavedPermission, SessionStore, StoreError,
 };
 
-/// Return type of [`DelegatedWriteTransport::append_guarded`].
-pub type GuardedAppendResult = Result<(Vec<Envelope>, Vec<BundleClaim>), StoreError>;
-
-/// Remote write transport used only by a draining predecessor server process after
-/// handing SQLite writer ownership to its successor.
-pub trait DelegatedWriteTransport: Send + Sync {
-    /// Forward an event/blob batch to the sole SQLite writer and return committed envelopes.
-    fn append_events(
-        &self,
-        blobs: Vec<(SessionId, String, Vec<u8>)>,
-        events: Vec<(SessionId, Event)>,
-        interactive: bool,
-    ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>>;
-
-    /// Forward a guarded append batch (fences, expected seqs, claims, events, blobs).
-    fn append_guarded(&self, batch: GuardedAppend) -> BoxFuture<'_, GuardedAppendResult>;
-
-    /// Forward a `bundle_state` upsert/CAS mutation.
-    fn put_scoped_bundle_state(
-        &self,
-        bundle: String,
-        scope: String,
-        key: String,
-        value: Vec<u8>,
-        expected_version: Option<u64>,
-    ) -> BoxFuture<'_, Result<BundleStateEntry, StoreError>>;
-
-    /// Forward a `bundle_state` deletion.
-    fn delete_scoped_bundle_state(
-        &self,
-        bundle: String,
-        scope: String,
-        key: String,
-    ) -> BoxFuture<'_, Result<bool, StoreError>>;
-
-    /// Forward a `bundle_claim` acquire mutation.
-    fn acquire_bundle_claim_at(
-        &self,
-        bundle: String,
-        claim_key: String,
-        owner: String,
-        ttl_ms: Option<u64>,
-        metadata: Option<serde_json::Value>,
-        now_ms: i64,
-    ) -> BoxFuture<'_, Result<BundleClaim, StoreError>>;
-
-    /// Forward a `bundle_claim` renew mutation.
-    fn renew_bundle_claim_at(
-        &self,
-        claim: BundleClaim,
-        ttl_ms: Option<u64>,
-        metadata: Option<serde_json::Value>,
-        now_ms: i64,
-    ) -> BoxFuture<'_, Result<BundleClaim, StoreError>>;
-
-    /// Forward a `bundle_claim` release mutation.
-    fn release_bundle_claim_at(
-        &self,
-        claim: BundleClaim,
-        now_ms: i64,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    /// Forward a `saved_permission` insert.
-    fn save_permission(&self, entry: SavedPermission) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    /// Forward a `saved_permission` delete.
-    fn remove_saved_permission(&self, id: String) -> BoxFuture<'_, Result<(), StoreError>>;
-
-    /// Forward `close_open_turns` terminalization.
-    fn close_open_turns(
-        &self,
-        session: SessionId,
-        cause: FinishCause,
-        reason: String,
-    ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>>;
-}
+pub use hya_session::store::DelegatedWriteTransport;
 
 enum HandoffPhase {
     Direct,
@@ -334,151 +259,131 @@ impl SessionStore {
     }
 }
 
+impl hya_session::store::SuccessorWriter for SessionStore {
+    fn predecessor_disconnected(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.try_checkpoint_wal())
+    }
+}
+
+impl DelegatedWriteTransport for SessionStore {
+    fn append_events(
+        &self,
+        blobs: Vec<(SessionId, String, Vec<u8>)>,
+        events: Vec<(SessionId, Event)>,
+        interactive: bool,
+    ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>> {
+        Box::pin(async move {
+            if interactive && blobs.is_empty() && events.len() == 1 {
+                let Some((sid, ev)) = events.into_iter().next() else {
+                    return Ok(Vec::new());
+                };
+                return self.append_interactive_event(sid, ev).await;
+            }
+            self.append_batch_with_blobs(blobs, events).await
+        })
+    }
+
+    fn append_guarded(
+        &self,
+        batch: GuardedAppend,
+    ) -> BoxFuture<'_, hya_session::store::GuardedAppendResult> {
+        Box::pin(self.append_guarded(batch))
+    }
+
+    fn put_scoped_bundle_state(
+        &self,
+        bundle: String,
+        scope: String,
+        key: String,
+        value: Vec<u8>,
+        expected_version: Option<u64>,
+    ) -> BoxFuture<'_, Result<BundleStateEntry, StoreError>> {
+        Box::pin(async move {
+            self.put_scoped_bundle_state(&bundle, &scope, &key, &value, expected_version)
+                .await
+        })
+    }
+
+    fn delete_scoped_bundle_state(
+        &self,
+        bundle: String,
+        scope: String,
+        key: String,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        Box::pin(async move { self.delete_scoped_bundle_state(&bundle, &scope, &key).await })
+    }
+
+    fn acquire_bundle_claim_at(
+        &self,
+        bundle: String,
+        claim_key: String,
+        owner: String,
+        ttl_ms: Option<u64>,
+        metadata: Option<serde_json::Value>,
+        now_ms: i64,
+    ) -> BoxFuture<'_, Result<BundleClaim, StoreError>> {
+        Box::pin(async move {
+            self.acquire_bundle_claim_at(
+                &bundle,
+                &claim_key,
+                &owner,
+                ttl_ms,
+                metadata.as_ref(),
+                now_ms,
+            )
+            .await
+        })
+    }
+
+    fn renew_bundle_claim_at(
+        &self,
+        claim: BundleClaim,
+        ttl_ms: Option<u64>,
+        metadata: Option<serde_json::Value>,
+        now_ms: i64,
+    ) -> BoxFuture<'_, Result<BundleClaim, StoreError>> {
+        Box::pin(async move {
+            self.renew_bundle_claim_at(&claim, ttl_ms, metadata.as_ref(), now_ms)
+                .await
+        })
+    }
+
+    fn release_bundle_claim_at(
+        &self,
+        claim: BundleClaim,
+        now_ms: i64,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move { self.release_bundle_claim_at(&claim, now_ms).await })
+    }
+
+    fn save_permission(&self, entry: SavedPermission) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move { self.save_permission(&entry).await })
+    }
+
+    fn remove_saved_permission(&self, id: String) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move { self.remove_saved_permission(&id).await })
+    }
+
+    fn close_open_turns(
+        &self,
+        session: SessionId,
+        cause: FinishCause,
+        reason: String,
+    ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>> {
+        Box::pin(async move { self.close_open_turns(session, cause, &reason).await })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use futures::future::BoxFuture;
-    use hya_domain::domain::{
-        Envelope, Event, FinishCause, MessageId, OwnerRunId, Role, SessionId,
-    };
+    use hya_domain::domain::{MessageId, Role};
 
     use super::*;
-    use crate::store::{
-        BundleClaim, BundleStateEntry, GuardedAppend, SavedPermission, SessionStore, database_paths,
-    };
-
-    struct LoopbackTransport {
-        target: SessionStore,
-    }
-
-    impl DelegatedWriteTransport for LoopbackTransport {
-        fn append_events(
-            &self,
-            blobs: Vec<(SessionId, String, Vec<u8>)>,
-            events: Vec<(SessionId, Event)>,
-            interactive: bool,
-        ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move {
-                if interactive && blobs.is_empty() && events.len() == 1 {
-                    let Some((sid, ev)) = events.into_iter().next() else {
-                        return Ok(Vec::new());
-                    };
-                    return target.append_interactive_event(sid, ev).await;
-                }
-                target.append_batch_with_blobs(blobs, events).await
-            })
-        }
-
-        fn append_guarded(
-            &self,
-            batch: GuardedAppend,
-        ) -> BoxFuture<'_, Result<(Vec<Envelope>, Vec<BundleClaim>), StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move { target.append_guarded(batch).await })
-        }
-
-        fn put_scoped_bundle_state(
-            &self,
-            bundle: String,
-            scope: String,
-            key: String,
-            value: Vec<u8>,
-            expected_version: Option<u64>,
-        ) -> BoxFuture<'_, Result<BundleStateEntry, StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move {
-                target
-                    .put_scoped_bundle_state(&bundle, &scope, &key, &value, expected_version)
-                    .await
-            })
-        }
-
-        fn delete_scoped_bundle_state(
-            &self,
-            bundle: String,
-            scope: String,
-            key: String,
-        ) -> BoxFuture<'_, Result<bool, StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move {
-                target
-                    .delete_scoped_bundle_state(&bundle, &scope, &key)
-                    .await
-            })
-        }
-
-        fn acquire_bundle_claim_at(
-            &self,
-            bundle: String,
-            claim_key: String,
-            owner: String,
-            ttl_ms: Option<u64>,
-            metadata: Option<serde_json::Value>,
-            now_ms: i64,
-        ) -> BoxFuture<'_, Result<BundleClaim, StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move {
-                target
-                    .acquire_bundle_claim_at(
-                        &bundle,
-                        &claim_key,
-                        &owner,
-                        ttl_ms,
-                        metadata.as_ref(),
-                        now_ms,
-                    )
-                    .await
-            })
-        }
-
-        fn renew_bundle_claim_at(
-            &self,
-            claim: BundleClaim,
-            ttl_ms: Option<u64>,
-            metadata: Option<serde_json::Value>,
-            now_ms: i64,
-        ) -> BoxFuture<'_, Result<BundleClaim, StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move {
-                target
-                    .renew_bundle_claim_at(&claim, ttl_ms, metadata.as_ref(), now_ms)
-                    .await
-            })
-        }
-
-        fn release_bundle_claim_at(
-            &self,
-            claim: BundleClaim,
-            now_ms: i64,
-        ) -> BoxFuture<'_, Result<(), StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move { target.release_bundle_claim_at(&claim, now_ms).await })
-        }
-
-        fn save_permission(&self, entry: SavedPermission) -> BoxFuture<'_, Result<(), StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move { target.save_permission(&entry).await })
-        }
-
-        fn remove_saved_permission(&self, id: String) -> BoxFuture<'_, Result<(), StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move { target.remove_saved_permission(&id).await })
-        }
-
-        fn close_open_turns(
-            &self,
-            session: SessionId,
-            cause: FinishCause,
-            reason: String,
-        ) -> BoxFuture<'_, Result<Vec<Envelope>, StoreError>> {
-            let target = self.target.clone();
-            Box::pin(async move { target.close_open_turns(session, cause, &reason).await })
-        }
-    }
+    use crate::store::database_paths;
 
     fn session_created(session: SessionId) -> Event {
         crate::events::project_session(session, None, "build", "test/model", "/tmp")
@@ -632,9 +537,7 @@ mod tests {
         let new_owner = OwnerRunId::new();
         let new_store = SessionStore::connect_runtime_handoff(db_str).await.unwrap();
         new_store.claim_runtime_owner(new_owner).unwrap();
-        let transport: Arc<dyn DelegatedWriteTransport> = Arc::new(LoopbackTransport {
-            target: new_store.clone(),
-        });
+        let transport: Arc<dyn DelegatedWriteTransport> = Arc::new(new_store.clone());
         guard.commit(transport).await;
         assert!(old_store.is_writer_delegated());
 
@@ -693,9 +596,7 @@ mod tests {
         assert!(futures::poll!(&mut raw).is_pending());
 
         // Commit handoff in old_store to delegate writes to new_store.
-        let transport: Arc<dyn DelegatedWriteTransport> = Arc::new(LoopbackTransport {
-            target: new_store.clone(),
-        });
+        let transport: Arc<dyn DelegatedWriteTransport> = Arc::new(new_store.clone());
         guard.commit(transport).await;
         assert!(old_store.is_writer_delegated());
 

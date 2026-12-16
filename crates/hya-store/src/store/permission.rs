@@ -7,22 +7,7 @@ use sqlx::Row;
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
 
-/// One saved allow-always grant persisted for a project.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SavedPermission {
-    /// Stable grant id (client- or host-assigned).
-    pub id: String,
-    /// Project scope key the grant applies under.
-    pub project_id: String,
-    /// Permission action string (e.g. tool / path class).
-    pub action: String,
-    /// Resource pattern or identifier the grant covers.
-    pub resource: String,
-    /// Creation time in milliseconds since the Unix epoch; `None` for rows
-    /// saved before creation times were recorded. [`SessionStore::save_permission`]
-    /// stamps the current time when this is `None`.
-    pub time_created_ms: Option<i64>,
-}
+pub use hya_session::store::SavedPermission;
 
 impl SessionStore {
     /// Insert a grant if the id is new (`INSERT OR IGNORE`); no-op on conflict.

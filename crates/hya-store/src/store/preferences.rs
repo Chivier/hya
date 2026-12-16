@@ -125,16 +125,7 @@ const MAX_PROVIDER_ID_LENGTH: usize = 1_024;
 const MAX_MODEL_ID_LENGTH: usize = 4_096;
 const MAX_EFFORT_LENGTH: usize = 64;
 
-/// One persisted effort choice for a stable Agent id.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AgentEffortPreference {
-    /// Stable catalog Agent id.
-    pub agent_id: String,
-    /// Canonical effort label.
-    pub effort: String,
-    /// Unix timestamp in milliseconds of the last update.
-    pub updated_at: i64,
-}
+pub use hya_session::store::AgentEffortPreference;
 
 impl SessionStore {
     /// List preferences in stable Agent id order.
@@ -225,16 +216,7 @@ impl SessionStore {
     }
 }
 
-/// One durable base-model preference for a catalog Agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentModelPreference {
-    /// Stable catalog Agent identity that owns this preference.
-    pub agent: AgentName,
-    /// Provider identity for the selected base model.
-    pub provider_id: String,
-    /// Provider-local identity for the selected base model.
-    pub model_id: String,
-}
+pub use hya_session::store::AgentModelPreference;
 
 impl SessionStore {
     /// List every stored Agent model preference in stable Agent-id order.
@@ -317,18 +299,7 @@ impl SessionStore {
     }
 }
 
-/// One persisted effort choice for an exact provider/model pair.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModelEffortPreference {
-    /// Provider route identifier.
-    pub provider_id: String,
-    /// Provider-local model identifier.
-    pub model_id: String,
-    /// Canonical effort label.
-    pub effort: String,
-    /// Unix timestamp in milliseconds of the last update.
-    pub updated_at: i64,
-}
+pub use hya_session::store::ModelEffortPreference;
 
 impl SessionStore {
     /// List preferences in stable provider/model order.

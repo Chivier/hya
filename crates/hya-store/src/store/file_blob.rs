@@ -14,8 +14,7 @@ use sqlx::Row;
 
 use crate::store::{SessionStore, StoreError, StoreTransaction};
 
-/// A content-addressed file blob, as (hash, bytes).
-pub type FileBlob = (String, Vec<u8>);
+pub use hya_session::store::FileBlob;
 
 impl StoreTransaction<'_> {
     /// Store a blob in this transaction, alongside any events referencing it.

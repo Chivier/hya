@@ -14,35 +14,9 @@ use sqlx::Row;
 
 use crate::store::{SessionStore, StoreError, decode_session_key};
 
-/// One Project row with its ordered roots.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Project {
-    /// Stable Project id (`prj_…`).
-    pub id: ProjectId,
-    /// Display name (non-empty).
-    pub name: String,
-    /// Absolute, normalized, distinct roots in order; `roots[0]` is the
-    /// primary root. Never empty.
-    pub roots: Vec<String>,
-    /// Creation time, unix epoch milliseconds.
-    pub created_at_ms: i64,
-    /// Last rename / root replacement, unix epoch milliseconds. Strictly
-    /// increases on every update.
-    pub updated_at_ms: i64,
-    /// Archived Projects are hidden from [`SessionStore::list_projects`] and
-    /// never match [`SessionStore::resolve_project_by_path`].
-    pub archived: bool,
-}
+pub use hya_session::store::Project;
 
-/// One [`SessionStore::list_projects`] entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectSummary {
-    /// The Project.
-    pub project: Project,
-    /// Root sessions (not subagent sessions) that belong to the Project and
-    /// still have an event log, archived ones included.
-    pub session_count: u64,
-}
+pub use hya_session::store::ProjectSummary;
 
 /// Normalize one Project root, or a path to resolve against roots: it must be
 /// absolute; `.` components, repeated and trailing separators are dropped.

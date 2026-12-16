@@ -11,7 +11,6 @@ use crate::store::error::migration;
 use crate::store::error::sqlite;
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use sqlx::migrate::{MigrateError, Migrator};
 
@@ -21,56 +20,10 @@ use crate::store::connect::STORE_MIGRATIONS;
 /// Prefix for per-migration compatibility rows stored in `schema_meta`.
 pub(crate) const MIGRATION_COMPAT_META_PREFIX: &str = "migration_compat.";
 
-/// Current domain `Event` JSON codec version understood by [`crate::store::SessionStore`].
+/// Current domain `Event` JSON codec version understood by the session log.
 pub const EVENT_CODEC_VERSION: u32 = 1;
 
-/// Compatibility classification for an embedded SQLite schema migration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MigrationCompat {
-    /// Additive-only DDL (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX`,
-    /// nullable `ALTER TABLE ... ADD COLUMN`, or equivalent index/trigger
-    /// refinements) that preserves every query issued by older binaries on the
-    /// same `schema_meta.format_version = 2` baseline.
-    #[default]
-    OnlineAdditive,
-    /// Destructive or structural DDL (table rebuilds, column drops/renames,
-    /// namespace moves, or `schema_meta.format_version` changes) that must not
-    /// execute while an older daemon still holds active pinned sessions.
-    BreakingRequiresDrain,
-}
-
-impl MigrationCompat {
-    /// Canonical string representation persisted in `schema_meta`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OnlineAdditive => "online_additive",
-            Self::BreakingRequiresDrain => "breaking_requires_drain",
-        }
-    }
-
-    /// Parse a compatibility value stored in `schema_meta`.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "online_additive" => Some(Self::OnlineAdditive),
-            "breaking_requires_drain" => Some(Self::BreakingRequiresDrain),
-            _ => None,
-        }
-    }
-
-    /// Combine two compatibility requirements, returning the stricter level.
-    #[must_use]
-    pub const fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::BreakingRequiresDrain, _) | (_, Self::BreakingRequiresDrain) => {
-                Self::BreakingRequiresDrain
-            }
-            (Self::OnlineAdditive, Self::OnlineAdditive) => Self::OnlineAdditive,
-        }
-    }
-}
+pub use hya_session::store::MigrationCompat;
 
 /// Compatibility classification for every entry in [`STORE_MIGRATIONS`], in
 /// matching version order.

@@ -47,6 +47,7 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
         "hya-backend",
+        "hya-database-paths",
         "hya-daemon",
         "hya-domain",
         "hya-engine",
@@ -204,7 +205,12 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
 
 #[test]
 fn session_contracts_and_runtime_build_without_sqlite() {
-    for package in ["hya-session", "hya-native-v3-loader"] {
+    for package in [
+        "hya-database-paths",
+        "hya-session",
+        "hya-native-v3-loader",
+        "hya-daemon",
+    ] {
         for dep in normal_dependencies(package) {
             assert!(
                 !dep.starts_with("sqlx") && !matches!(dep.as_str(), "libsqlite3-sys" | "hya-store"),
