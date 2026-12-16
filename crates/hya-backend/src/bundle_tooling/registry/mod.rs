@@ -1908,7 +1908,9 @@ pub(crate) mod source_build {
     use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, hya_cache_dir};
 
     const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
-    const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
+    mod sdk;
+    use sdk::SdkLayout;
+
     pub(crate) struct BuildOptions<'a> {
         pub target: &'a ArtifactTarget,
         pub rustc: &'a str,
@@ -2059,15 +2061,6 @@ pub(crate) mod source_build {
             return Ok((url.to_string(), SdkSrc::Registry(reg, url)));
         }
         bail!("no ABI SDK available; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE")
-    }
-    fn validate_sdk(path: &Path, opts: &BuildOptions<'_>) -> anyhow::Result<()> {
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join("abi-manifest.json"))?)?;
-        ensure!(
-            info["target"] == opts.target.target && info["abi_major"] == V3,
-            "SDK manifest mismatch"
-        );
-        Ok(())
     }
     fn sdk_cache_dir(cache: &Path, reg: &RegistryClient, url: &Url) -> PathBuf {
         cache.join("abi-sdk/v3").join(
@@ -2238,7 +2231,7 @@ pub(crate) mod source_build {
             "expected {}",
             opts.rustc
         );
-        let sdk = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
+        let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
         let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
         let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
             sdk
@@ -2285,7 +2278,9 @@ pub(crate) mod source_build {
         )
         .join("bin/rustc");
         let mut patches = Vec::new();
-        for n in V3_CRATES {
+        // The domain crate is reached via wire's relative path. Only the
+        // public entry points replace dependencies from crates.io.
+        for n in sdk::PATCH_CRATES {
             let v = toml::Value::String(
                 sdk.join("crates")
                     .join(n)
@@ -2360,19 +2355,7 @@ pub(crate) mod source_build {
                 .arg(&manifest),
             "cargo tree",
         )?;
-        let tree_txt = std::str::from_utf8(&tree.stdout)?;
-        for n in V3_CRATES {
-            let (pfx, needle) = (
-                format!("{n} v"),
-                format!(" ({})|", sdk.join("crates").join(n).display()),
-            );
-            ensure!(
-                tree_txt
-                    .lines()
-                    .any(|l| l.starts_with(&pfx) && l.contains(&needle)),
-                "must use SDK crate {n}"
-            );
-        }
+        layout.check_tree(&sdk, std::str::from_utf8(&tree.stdout)?)?;
         let mut child = cargo()
             .args([
                 "build",
@@ -2432,22 +2415,22 @@ pub(crate) mod source_build {
         opts: &BuildOptions<'_>,
         cache: &Path,
         checkout: &Path,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<(PathBuf, SdkLayout)> {
         let (sdk, de, ex, en) = (
             checkout.join("sdk"),
             512 * 1024 * 1024,
             256 * 1024 * 1024,
             10_000,
         );
-        match src {
+        let layout = match src {
             SdkSrc::Dir(p) => {
-                validate_sdk(&p, opts)?;
-                return Ok(p);
+                let layout = SdkLayout::read(&p, &opts.target.target)?;
+                return Ok((p, layout));
             }
             SdkSrc::Archive(p) => {
                 fs::create_dir(&sdk)?;
                 extract_sdk(&fs::read(p)?, &sdk, de, ex, en)?;
-                validate_sdk(&sdk, opts)?;
+                SdkLayout::read(&sdk, &opts.target.target)?
             }
             SdkSrc::Registry(reg, url) => {
                 let par = sdk_cache_dir(cache, reg, &url);
@@ -2469,16 +2452,17 @@ pub(crate) mod source_build {
                 .await?;
                 fs::create_dir(&sdk)?;
                 extract_sdk(&bytes, &sdk, de, ex, en)?;
-                validate_sdk(&sdk, opts)?;
+                let layout = SdkLayout::read(&sdk, &opts.target.target)?;
                 if dl {
                     let mut f = tempfile::NamedTempFile::new_in(&par)?;
                     f.write_all(&bytes)?;
                     f.persist(&cached)?;
                 }
+                layout
             }
-        }
+        };
         fs::copy(sdk.join("Cargo.lock.abi"), sdk.join("Cargo.lock"))?;
-        Ok(sdk.canonicalize()?)
+        Ok((sdk.canonicalize()?, layout))
     }
     async fn verify_registry_sdk<F, Fut>(
         reg: &RegistryClient,
