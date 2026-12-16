@@ -1115,7 +1115,7 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
 
     // A reconnect needs both the pending snapshot and subsequent live-only
     // events. Neither permission payload is part of the delegated event log.
-    let mut reconnected = open_session_sse(&url, &sp)?;
+    let mut reconnected = open_sse(&url, Some(&sp))?;
     let mut grpc = pb::events_client::EventsClient::connect(url.clone())
         .await?
         .stream_session_events(pb::StreamSessionEventsRequest {
