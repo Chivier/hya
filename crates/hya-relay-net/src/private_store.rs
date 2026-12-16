@@ -14,7 +14,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut b = [0; N];
     OsRng.try_fill_bytes(&mut b).map_err(io::Error::other)?;
     Ok(b)
@@ -40,7 +40,7 @@ fn checked(path: &Path) -> io::Result<fs::File> {
     Ok(f)
 }
 
-pub(crate) struct Vault(PathBuf);
+pub struct Vault(PathBuf);
 impl Vault {
     pub fn new(path: PathBuf) -> Self {
         Self(path)
