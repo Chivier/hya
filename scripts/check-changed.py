@@ -11,6 +11,7 @@ CI runs the full suite.
 """
 
 import argparse
+from fnmatch import fnmatchcase
 import os
 import subprocess
 import sys
@@ -26,6 +27,20 @@ BUN = {
 # that package's dependencies installed (as CI installs them).
 BUN_TEST_DEPS = {
     "packages/hya-tui": ["packages/hya-tui-sdk"],
+}
+
+
+# Compiled inputs outside a consumer's crate directory, including test fixtures.
+NATIVE_HEADER = "crates/hya-native-v3-wire/include/hya_bundle.h"
+CONSUMERS = {
+    "public/schema/v3/*.json": ("hya-backend",),
+    "scripts/hya-install.sh": ("hya-backend", "xtask"),
+    "versions.toml": ("hya-version", "xtask"),
+    NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-engine"),
+    "packages/hya-tui/src/operations.json": ("hya-backend",),
+    "tests/fixtures/provider_test_support.rs": ("hya-backend", "hya-engine"),
+    "tests/fixtures/native_library.rs": ("hya-backend", "hya-e2e"),
+    "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-store"),
 }
 
 
@@ -45,8 +60,17 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
             deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile --network-concurrency=16) && "
                            for d in BUN_TEST_DEPS.get(pkg, []))
             out.append((pkg, f"{deps}bun install --frozen-lockfile --network-concurrency=16 && {cmd}"))
-    crates = {f.split("/")[1] for f in files if f.startswith("crates/") and f.endswith((".rs", ".toml"))
-              and not any(f.startswith(p + "/") for p in BUN)}
+    if "scripts/check-changed.py" in files or any(f.startswith(".github/scripts/") and f.endswith(".py") for f in files):
+        out.append((".", "python3 -m unittest discover -s .github/scripts -p 'test_*.py'"))
+    # SQL migrations, native test sources and include_str!/include_bytes!
+    # assets belong to the crate just like its Rust sources.
+    crates = {f.split("/")[1] for f in files if f.startswith("crates/") and f.count("/") >= 2
+              and not f.endswith(".md") and not any(f.startswith(p + "/") for p in BUN)}
+    for pattern, consumers in CONSUMERS.items():
+        if any(fnmatchcase(f, pattern) for f in files):
+            crates.update(consumers)
+    if "hya-backend" not in crates and any(f.startswith("docs/") and f.endswith(".md") for f in files):
+        out.append((".", "cargo test -p hya-backend --test it app::config_schema::documented_samples_parse_and_validate"))
     if "crates/hya-e2e/matrix.toml" in files:
         out.append((".", "cargo run -p xtask -- matrix-check"))
     # Shared Rust sources used by multiple build scripts are outside Cargo's
@@ -61,6 +85,7 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
     if any(f.startswith("crates/hya-native-v3-wire/src/protojson") for f in files):
         crates.add("hya-api")
     if shared or any(f.startswith("proto/hya/native/v3/") for f in files) or {
+        NATIVE_HEADER,
         "crates/hya-native-v3-wire/src/dispatch_gen.rs",
         "crates/hya-native-v3-wire/src/gen/descriptor.bin",
     }.intersection(files):
@@ -70,6 +95,8 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-e2e":
             out.append((".", "echo 'hya-e2e: run the touched module: cargo test -p hya-e2e --test it <pNN_module>::'"))
             continue
+        if crate == "hya-backend":
+            out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer"))
         features = " --all-features" if crate in {"xtask", "hya-api"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")
