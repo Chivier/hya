@@ -1212,6 +1212,21 @@ impl ServerState {
     pub(super) fn store(&self) -> &dyn SessionQueries {
         self.storage.sessions()
     }
+    pub(super) fn command_catalog(&self) -> crate::app::commands::CommandCatalog<'_> {
+        crate::app::commands::CommandCatalog {
+            engine: &self.engine,
+            trust_configured: self.controls.rules().is_some(),
+        }
+    }
+    pub(super) fn turns(&self) -> crate::app::turns::Turns<'_> {
+        crate::app::turns::Turns {
+            engine: &self.engine,
+            agent: &self.agent,
+            queries: self.storage.sessions(),
+            runs: &self.runs,
+            trust_configured: self.controls.rules().is_some(),
+        }
+    }
     pub(super) fn sessions(&self) -> crate::app::sessions::Sessions<'_> {
         crate::app::sessions::Sessions {
             engine: &self.engine,

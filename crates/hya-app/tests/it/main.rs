@@ -349,3 +349,73 @@ async fn session_commands_work_without_a_transport_or_database() -> anyhow::Resu
     app.built.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> anyhow::Result<()> {
+    use hya_api::{
+        error::Code,
+        v2::{self as pb, create_turn_request::Kind},
+    };
+    use hya_app::app::{runs::RunRegistry, sessions::message_text, turns::Turns};
+    use hya_domain::domain::{MessageId, Projection, Role};
+
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let dir = tempfile::tempdir()?;
+    let spec = fixtures::project(
+        None,
+        app.agent.name.clone(),
+        app.agent.model.clone(),
+        dir.path().to_string_lossy(),
+    );
+    let s = engine
+        .create_with_options(None, spec, None, false, None)
+        .await?;
+    let runs = RunRegistry::default();
+    let turns = Turns {
+        engine: &engine,
+        agent: &app.agent,
+        queries: &journal,
+        runs: &runs,
+        trust_configured: false,
+    };
+    let before = journal.replay(s).await?;
+    assert_eq!(
+        turns.create(s, None).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(journal.replay(s).await?, before);
+    let prompt = Kind::Prompt(pb::PromptTurn {
+        text: "offline turn".into(),
+        ..Default::default()
+    });
+    let started = turns.create(s, Some(prompt)).await.unwrap().turn.unwrap();
+    let finished = turns.wait(s, &started.id, 10_000).await.unwrap();
+    assert_eq!(
+        finished.state,
+        pb::TurnState::Finished as i32,
+        "{finished:?}"
+    );
+    assert_eq!(finished.finish, pb::FinishReason::Stop as i32);
+    assert_eq!(turns.get(s, &started.id).await.unwrap(), finished);
+    let replayed = Projection::from_events(&journal.replay(s).await?);
+    assert_eq!(engine.store().read_projection(s).await?, replayed);
+    let response = replayed.session.messages.last().unwrap();
+    assert_eq!(response.role, Role::Assistant);
+    assert!(message_text(&response.parts).contains("offline turn"));
+
+    // Hold the next admission open so cancellation can't race the offline provider.
+    let run = runs.for_engine(&engine).start_run(s).unwrap();
+    let current = MessageId::new();
+    let completion = run.admitted(current);
+    let stale = turns.begin_cancel(s, started.id, true).await.unwrap();
+    assert!(stale.settle.is_none());
+    assert!(!run.token().is_cancelled());
+    let stopped = turns.cancel(s, current.to_string(), true).await.unwrap();
+    assert_eq!(stopped.state, pb::TurnState::Cancelled as i32);
+    assert!(run.token().is_cancelled());
+    drop((completion, run));
+    app.built.shutdown().await?;
+    Ok(())
+}

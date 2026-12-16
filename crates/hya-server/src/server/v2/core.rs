@@ -13,28 +13,21 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use futures::stream::StreamExt as _;
 use hya_api::error::Code;
-use hya_api::v2::{self as pb, create_turn_request::Kind};
-use hya_domain::domain::{
-    AgentName, FinishReason, MessageId, ModelRef, ProjectId, Projection, Role, SessionId,
-};
+use hya_api::v2 as pb;
+use hya_domain::domain::{ModelRef, ProjectId, Projection, SessionId};
 use serde_json::Value;
 
+use crate::app::commands::CatalogPlace;
 use crate::core_kernel::CoreError;
-use crate::engine::attachments::{PromptAttachment, validate_prompt_attachments};
-use crate::engine::{
-    AgentSpec, CatalogScope, EffortSource, TurnBinding, TurnOutcomeWatch, context_file_entries,
-};
+use crate::engine::{CatalogScope, EffortSource, TurnBinding, context_file_entries};
 use crate::provider::ReasoningEffort;
 use crate::server::runtime::Wait;
 use crate::server::session_cache::{
     CachedRootMeta, EffortPrefs, MetadataEpoch, ScannedRow, SessionEntry,
 };
-use crate::server::support::{CatalogPlace, expand_session_prompt};
 use crate::server::{AppState, ServerState, SharedState};
 use crate::tool::ProjectTrust;
-use crate::tool::host_runtime::TurnStart;
 use hya_app::app::projects::canonical_workdir;
-use hya_app::app::runs::{CompletionResult, RunGuard, TurnCompletion};
 use hya_session::store::{Project, normalize_project_path};
 
 use super::{
@@ -308,7 +301,7 @@ async fn build_bootstrap(
     }
 }
 ep!(bootstrap(st, query req: pb::GetBootstrapRequest) -> pb::Bootstrap {
-    let place = catalog_scope(&st, &req.directory).await?.with_trust(&st).await?;
+    let place = catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?;
     let (agents, cmds, rules) = tokio::try_join!(
         catalog::agent_rows(&st, &place),
         catalog::command_listing(&st, &place, None),
@@ -541,7 +534,10 @@ pub(super) async fn hydrate_tui(
     } else {
         canonical_dir.as_deref().unwrap_or("")
     };
-    let place = catalog_scope(&st, dir_str).await?.with_trust(&st).await?;
+    let place = catalog_scope(&st, dir_str)
+        .await?
+        .with_trust(st.command_catalog())
+        .await?;
     let ((skills, skill_diagnostics), loc) = (
         catalog::skill_listing(&st, &place),
         location_info(&st, place.workdir()),
@@ -565,7 +561,7 @@ pub(super) async fn hydrate_tui(
         mut info_ctx,
     ) = (agents?, cmds?, saved_rules?, scanned?, tui_ext?, info_ctx?);
     if let (Some(p), Some(w)) = (active_model.as_ref(), canonical_dir.as_deref())
-        && let Ok(b) = place.bind(&st).await
+        && let Ok(b) = place.bind(st.command_catalog()).await
     {
         info_ctx.insert_binding(Some(p.id), w.to_owned(), b);
     }
@@ -1716,424 +1712,10 @@ pub(super) async fn revert_session(
 
 // --- Turns ---
 
-async fn session_agent(
-    st: &ServerState,
-    session: SessionId,
-    model: Option<&ModelRef>,
-) -> Result<AgentSpec, CoreError> {
-    let p = st.store().read_projection_core(session).await?;
-    let workdir = p
-        .session
-        .workdir
-        .as_deref()
-        .map(PathBuf::from)
-        .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
-    let mut agent = (*st.agent).clone();
-    (agent.workdir, agent.name) = (
-        workdir,
-        p.session
-            .agent
-            .clone()
-            .unwrap_or_else(|| agent.name.clone()),
-    );
-    let active_model = model
-        .or(p.session.model.as_ref())
-        .cloned()
-        .unwrap_or_else(|| agent.model.clone());
-    if active_model != agent.model {
-        agent.reasoning = None;
-    }
-    agent.model = active_model;
-    Ok(agent)
-}
-
-enum Admission {
-    Prompt {
-        message: MessageId,
-        text: String,
-        attachments: Vec<PromptAttachment>,
-    },
-    Command {
-        message: MessageId,
-        command: String,
-        arguments: String,
-        text: String,
-    },
-    Restore,
-}
-fn check_not_stopping(st: &ServerState) -> Result<(), V2Error> {
-    if st.runs.draining() {
-        Err(V2Error::unavailable("the server is stopping"))
-    } else {
-        Ok(())
-    }
-}
-
-async fn admit(
-    st: &ServerState,
-    session: SessionId,
-    admission: Admission,
-    agent: &AgentSpec,
-    explicit_model: Option<&ModelRef>,
-) -> Result<Option<MessageId>, V2Error> {
-    check_not_stopping(st)?;
-    st.require_session(session).await?;
-    let msg = match admission {
-        Admission::Restore => return Ok(st.engine.inject_restart_prompt(session).await?),
-        Admission::Prompt {
-            message,
-            text,
-            attachments,
-        } => {
-            if !attachments.is_empty() {
-                let (model, caps) = st
-                    .engine
-                    .root_turn_model_with_capabilities(session, agent)
-                    .await?;
-                if caps.and_then(|c| c.image_input) == Some(false) {
-                    return Err(V2Error::invalid_argument(format!(
-                        "model `{model}` does not accept image input; switch to a model that does or send the prompt without attachments"
-                    )));
-                }
-            }
-            st.engine.unarchive_session(session).await?;
-            st.engine
-                .admit_user_prompt_with_attachments(session, message, text, attachments)
-                .await?
-        }
-        Admission::Command {
-            message,
-            command,
-            arguments,
-            text,
-        } => {
-            let text = if text.is_empty() {
-                let b = st
-                    .engine
-                    .active_turn_binding(session)
-                    .ok_or_else(|| V2Error::internal("command turn has no admitted binding"))?;
-                expand_session_prompt(
-                    st,
-                    session,
-                    &CatalogPlace::from_binding(st, b),
-                    &command,
-                    &arguments,
-                )
-                .await?
-                .unwrap_or_else(|| {
-                    if arguments.trim().is_empty() {
-                        format!("/{command}")
-                    } else {
-                        format!("/{command} {arguments}")
-                    }
-                })
-            } else {
-                text
-            };
-            st.engine.unarchive_session(session).await?;
-            if let Some(m) = explicit_model {
-                st.engine.switch_model(session, m.clone()).await?;
-            }
-            st.engine
-                .admit_command_prompt_with_id(session, message, command, arguments, text)
-                .await?
-        }
-    };
-    Ok(Some(msg))
-}
-
-async fn spawn_turn_run(
-    st: &SharedState,
-    session: SessionId,
-    run: RunGuard,
-    agent: AgentSpec,
-    explicit_model: Option<ModelRef>,
-    admission: Admission,
-) -> Result<bool, V2Error> {
-    let ((tx, rx), st) = (tokio::sync::oneshot::channel(), st.clone());
-    tokio::spawn(async move {
-        if run.admission_closed() {
-            drop(run);
-            let _ = tx.send(Err(V2Error::unavailable(
-                "the session run was cancelled before admission",
-            )));
-            return;
-        }
-        let step = match &admission {
-            Admission::Restore => None,
-            _ => match st.engine.reserve_turn_step(session).await {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    drop(run);
-                    let _ = tx.send(Err(e.into()));
-                    return;
-                }
-            },
-        };
-        let claimed = st
-            .engine
-            .admit_turn(
-                session,
-                TurnStart::IfIdle,
-                &run.token(),
-                admit(&st, session, admission, &agent, explicit_model.as_ref()),
-            )
-            .await;
-        let admitted_turn = match (claimed, step) {
-            (Ok(Some(t)), Some(s)) => t.with_step(s),
-            (Ok(Some(t)), None) => t,
-            (res, _) => {
-                drop(run);
-                let _ = tx.send(res.map(|_| false));
-                return;
-            }
-        };
-        let (prompt, completion, outcomes) = (
-            admitted_turn.prompt(),
-            run.admitted(admitted_turn.prompt()),
-            st.engine.watch_turn_outcomes(session),
-        );
-        let _ = tx.send(Ok(true));
-        let res = st
-            .engine
-            .run_admitted_turn(
-                admitted_turn,
-                &agent,
-                run.token(),
-                &[],
-                None,
-                explicit_model,
-            )
-            .await;
-        if let Err(error) = &res {
-            tracing::error!(%session, %error, "server turn failed");
-        }
-        complete_prompt_turn(&st, session, prompt, run, completion, outcomes, res).await;
-    });
-    rx.await
-        .map_err(|_| V2Error::internal("the turn task ended before admitting its prompt"))?
-}
-
-async fn complete_prompt_turn(
-    st: &ServerState,
-    session: SessionId,
-    prompt: MessageId,
-    run: RunGuard,
-    completion: TurnCompletion,
-    outcomes: TurnOutcomeWatch,
-    result: Result<FinishReason, CoreError>,
-) {
-    drop(run);
-    let settle = async {
-        loop {
-            if st.engine.has_active_service_work(session) {
-                st.engine.wait_service_work_idle(session).await?;
-                tokio::task::consume_budget().await;
-            }
-            let (epoch, outcome) = outcomes.wait_settled(&result).await;
-            if !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch) {
-                return Ok::<_, CoreError>(outcome);
-            }
-        }
-    };
-    let outcome = tokio::select! { biased; () = completion.deleted() => return, r = settle => r };
-    let turn = prompt.to_string();
-    let info = match outcome {
-        Ok(o) => finished_turn(session, &turn, o.finish, o.error_code, o.error_message),
-        Err(e) => {
-            let e = V2Error::from(e);
-            finished_turn(
-                session,
-                &turn,
-                FinishReason::Error,
-                e.code.as_str().into(),
-                e.message,
-            )
-        }
-    };
-    completion.publish(info);
-}
-
 impl AppState {
-    /// Restore interrupted root turns through the server run registry.
     pub async fn resume_interrupted_turns(&self) -> Vec<SessionId> {
-        let st = self.server_state();
-        let Ok(rows) = st.store().list_pending_resumes().await else {
-            return Vec::new();
-        };
-        let mut resumed = Vec::new();
-        for row in rows {
-            let s = row.session;
-            if st.session_runs().is_busy(s) {
-                continue;
-            }
-            let Ok(agent) = session_agent(&st, s, None).await else {
-                continue;
-            };
-            let Some(run) = st.session_runs().start_run(s) else {
-                continue;
-            };
-            if matches!(
-                spawn_turn_run(&st, s, run, agent, None, Admission::Restore).await,
-                Ok(true)
-            ) {
-                resumed.push(s);
-            }
-        }
-        resumed
+        self.turns().resume_interrupted_turns().await
     }
-}
-
-fn projected_turn_info(
-    st: &ServerState,
-    session: SessionId,
-    turn: &str,
-    proj: &Projection,
-    busy: bool,
-) -> pb::TurnInfo {
-    let (tid, msgs) = (turn.parse::<MessageId>().ok(), &proj.session.messages);
-    let (assistant, admitted, has_later) = match tid
-        .and_then(|id| msgs.iter().position(|m| m.id == id))
-    {
-        Some(i) if msgs[i].role == Role::User => {
-            let rest = &msgs[i + 1..];
-            let end = rest.iter().position(|m| m.role == Role::User);
-            let mut assts = rest[..end.unwrap_or(rest.len())]
-                .iter()
-                .rev()
-                .filter(|m| m.role == Role::Assistant);
-            (
-                assts
-                    .clone()
-                    .find(|m| m.finish.is_some())
-                    .or_else(|| assts.next()),
-                msgs[i].finish,
-                end.is_some(),
-            )
-        }
-        Some(i) if msgs[i].role == Role::Assistant => (Some(&msgs[i]), None, i + 1 < msgs.len()),
-        _ => (None, None, false),
-    };
-    if busy && (st.runs.admitted_turn(session) == tid || !has_later) {
-        return running_info(session, turn);
-    }
-    let (code, msg) = assistant
-        .filter(|m| m.finish == Some(FinishReason::Error))
-        .and_then(|m| m.error.as_ref())
-        .map(|e| (e.code.clone(), e.message.clone()))
-        .unwrap_or_default();
-    match assistant.map_or(admitted, |m| m.finish) {
-        Some(reason) => finished_turn(session, turn, reason, code, msg),
-        None => pb::TurnInfo {
-            state: pb::TurnState::Admitted as i32,
-            ..running_info(session, turn)
-        },
-    }
-}
-fn finished_turn(
-    session: SessionId,
-    turn: &str,
-    reason: FinishReason,
-    error_code: String,
-    error_message: String,
-) -> pb::TurnInfo {
-    let state = match reason {
-        FinishReason::Error => pb::TurnState::Failed,
-        FinishReason::Cancelled => pb::TurnState::Cancelled,
-        _ => pb::TurnState::Finished,
-    };
-    pb::TurnInfo {
-        id: turn.into(),
-        session: session.to_string(),
-        state: state as i32,
-        finish: convert::finish_reason(reason),
-        error_code,
-        error_message,
-    }
-}
-fn running_info(session: SessionId, turn: &str) -> pb::TurnInfo {
-    pb::TurnInfo {
-        id: turn.into(),
-        session: session.to_string(),
-        state: pb::TurnState::Running as i32,
-        ..Default::default()
-    }
-}
-
-async fn run_shell_turn(
-    st: &SharedState,
-    session: SessionId,
-    message: MessageId,
-    shell: pb::ShellTurn,
-) -> Result<pb::TurnInfo, V2Error> {
-    let mut agent = session_agent(st, session, None).await?;
-    let agent_override = (!shell.agent.trim().is_empty()).then(|| {
-        let n = AgentName::new(shell.agent.trim());
-        agent.name = n.clone();
-        n
-    });
-    let run = st
-        .session_runs()
-        .start_run(session)
-        .ok_or_else(V2Error::session_busy)?;
-    let (completion, task) = (run.admitted(message), st.clone());
-    tokio::spawn(async move {
-        let outcome = async {
-            check_not_stopping(&task)?;
-            let lease = task.engine.try_begin_session_turn(session).await?;
-            task.engine.prepare_turn_runtime(&lease).await?;
-            let claimed = task
-                .engine
-                .claim_shell_command(session, shell.command.clone())
-                .await?;
-            if let Some(m) = &shell.model {
-                let (p, mid) = (m.provider_id.trim(), m.model_id.trim());
-                if !p.is_empty() && !mid.is_empty() {
-                    task.engine
-                        .switch_model(session, ModelRef::new(format!("{p}/{mid}")))
-                        .await?;
-                }
-            }
-            task.engine.unarchive_session(session).await?;
-            Ok::<_, V2Error>(
-                task.engine
-                    .run_claimed_shell(
-                        session,
-                        message,
-                        &agent,
-                        agent_override,
-                        claimed,
-                        run.token(),
-                        Some(lease),
-                    )
-                    .await?,
-            )
-        }
-        .await;
-        drop(run);
-        let out = match outcome {
-            Ok(o) => o,
-            Err(e) => {
-                completion.publish(finished_turn(
-                    session,
-                    &message.to_string(),
-                    FinishReason::Error,
-                    e.code.as_str().into(),
-                    e.message.clone(),
-                ));
-                return Err(e);
-            }
-        };
-        let (ec, em) = match out.error {
-            Some(m) if out.finish == FinishReason::Error => ("shell_error".into(), m),
-            _ => (String::new(), String::new()),
-        };
-        let info = finished_turn(session, &out.message.to_string(), out.finish, ec, em);
-        completion.publish(info.clone());
-        Ok(info)
-    })
-    .await
-    .map_err(|e| V2Error::internal(format!("shell turn task failed: {e}")))?
 }
 
 pub(super) async fn create_turn(
@@ -2151,57 +1733,7 @@ pub(super) async fn create_turn(
             .map(Json)
             .map_err(drain::error);
     }
-    st.require_session(session).await?;
-    st.engine.ensure_external_turn_allowed(session).await?;
-    let message = MessageId::new();
-    let (explicit, admission) = match req.kind {
-        Some(Kind::Prompt(p)) => {
-            let mut atts: Vec<_> = p
-                .attachments
-                .into_iter()
-                .map(|a| PromptAttachment {
-                    name: a.name,
-                    mime: a.mime,
-                    data: a.data,
-                    path: Some(a.path),
-                })
-                .collect();
-            validate_prompt_attachments(&mut atts)
-                .map_err(|e| V2Error::invalid_argument(e.to_string()))?;
-            (
-                None,
-                Admission::Prompt {
-                    message,
-                    text: p.text,
-                    attachments: atts,
-                },
-            )
-        }
-        Some(Kind::Command(c)) => (
-            (!c.model.trim().is_empty()).then(|| ModelRef::new(c.model.trim())),
-            Admission::Command {
-                message,
-                command: c.command,
-                arguments: c.arguments,
-                text: c.text,
-            },
-        ),
-        Some(Kind::Shell(shell)) => {
-            return Ok(Json(pb::CreateTurnResponse {
-                turn: Some(run_shell_turn(&st, session, message, shell).await?),
-            }));
-        }
-        None => return Err(V2Error::invalid_argument("missing turn kind")),
-    };
-    let agent = session_agent(&st, session, explicit.as_ref()).await?;
-    let run = st
-        .session_runs()
-        .start_run(session)
-        .ok_or_else(V2Error::session_busy)?;
-    spawn_turn_run(&st, session, run, agent, explicit, admission).await?;
-    Ok(Json(pb::CreateTurnResponse {
-        turn: Some(running_info(session, &message.to_string())),
-    }))
+    Ok(Json(st.turns().create(session, req.kind).await?))
 }
 
 pub(super) async fn get_turn(
@@ -2212,14 +1744,7 @@ pub(super) async fn get_turn(
     if let Some(info) = drain::read_turn(&st, s, &turn, None).await? {
         return Ok(Json(info));
     }
-    st.require_session(s).await?;
-    Ok(Json(projected_turn_info(
-        &st,
-        s,
-        &turn,
-        &*st.proj_core(s).await?,
-        st.session_runs().is_busy(s),
-    )))
+    Ok(Json(st.turns().get(s, &turn).await?))
 }
 pub(super) async fn wait_turn(
     State(st): State<SharedState>,
@@ -2238,38 +1763,7 @@ pub(super) async fn wait_turn_info(
     if let Some(info) = drain::read_turn(st, s, &req.turn, Some(req.timeout_ms)).await? {
         return Ok(info);
     }
-    let Some(mut rx) = req
-        .turn
-        .parse()
-        .ok()
-        .and_then(|t| st.runs.subscribe_completion(s, t))
-    else {
-        st.require_session(s).await?;
-        return Ok(projected_turn_info(
-            st,
-            s,
-            &req.turn,
-            &*st.proj_core(s).await?,
-            false,
-        ));
-    };
-    let done = async { rx.wait_for(Option::is_some).await.map(|v| v.clone()) };
-    let res = if req.timeout_ms == 0 {
-        done.await
-    } else {
-        match tokio::time::timeout(Duration::from_millis(req.timeout_ms.min(600_000)), done).await {
-            Ok(r) => r,
-            Err(_) => Ok(rx.borrow().clone()),
-        }
-    };
-    match res {
-        Ok(Some(CompletionResult::Finished(info))) => Ok(info),
-        Ok(Some(CompletionResult::Deleted)) => Err(V2Error::session_not_found(&req.session)),
-        Ok(None) => Ok(running_info(s, &req.turn)),
-        Err(_) => Err(V2Error::internal(
-            "the turn task ended without publishing its result",
-        )),
-    }
+    Ok(st.turns().wait(s, &req.turn, req.timeout_ms).await?)
 }
 pub(super) async fn cancel_turn(
     State(st): State<SharedState>,
@@ -2310,27 +1804,11 @@ pub(super) async fn cancel_turn(
                 }));
             }
         }
-        let finish = st.engine.finish_user_stop(s);
-        let signalled = if only_cur {
-            if st.runs.admitted_turn(s).is_some() {
-                st.runs.cancel_matching(s, &turn, || {
-                    st.engine.cancel_user_turn(s);
-                })
-            } else {
-                turn.parse()
-                    .is_ok_and(|m| st.engine.cancel_user_turn_matching(s, m))
-            }
-        } else {
-            st.engine.cancel_user_turn(s) | st.runs.cancel(s)
-        };
-        if signalled {
-            let eng = st.engine.clone();
+        let cancellation = st.turns().begin_cancel(s, turn, only_cur).await?;
+        if let Some(finish) = cancellation.settle {
             let st_bg = st.clone();
             st.spawn_background(async move {
                 finish.await;
-                if !only_cur {
-                    let _ = eng.cancel_service_work(s).await;
-                }
                 // On a draining predecessor, cancelling a pinned root session unpins its
                 // full tree and emits per-session `ServerStopping { reason: "handoff" }`.
                 // Cancelling a non-root child subagent keeps the root tree pinned.
@@ -2342,32 +1820,8 @@ pub(super) async fn cancel_turn(
                     client.unpin_sessions(tree).await;
                 }
             });
-            return Ok(Json(pb::TurnInfo {
-                id: turn,
-                session: s.to_string(),
-                state: pb::TurnState::Cancelled as i32,
-                finish: pb::FinishReason::Cancelled as i32,
-                ..Default::default()
-            }));
         }
-        if !(st.runs.is_busy(s) || st.engine.turn_active(s)) {
-            st.require_session(s).await?;
-        }
-        let cancelled = !only_cur && st.session_runs().cancel_run(s).await;
-        let mut info = projected_turn_info(
-            &st,
-            s,
-            &turn,
-            &*st.proj_core(s).await?,
-            st.session_runs().is_busy(s),
-        );
-        if cancelled {
-            (info.state, info.finish) = (
-                pb::TurnState::Cancelled as i32,
-                pb::FinishReason::Cancelled as i32,
-            );
-        }
-        Ok(Json(info))
+        Ok(Json(cancellation.info))
     })
     .await
 }

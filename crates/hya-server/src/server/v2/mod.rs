@@ -33,8 +33,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::app::commands::CatalogPlace;
 use crate::server::ServerState;
-use crate::server::support::CatalogPlace;
 
 pub use grpc::V2Grpc;
 pub use routes::router;
@@ -210,12 +210,12 @@ pub(crate) fn request_scope(requested: &str) -> Result<Option<PathBuf>, V2Error>
     Ok(Some(path))
 }
 pub(crate) async fn catalog_scope(st: &ServerState, req: &str) -> Result<CatalogPlace, V2Error> {
-    Ok(CatalogPlace::for_directory(st, request_scope(req)?).await?)
+    Ok(CatalogPlace::for_directory(st.command_catalog(), request_scope(req)?).await?)
 }
 impl ServerState {
     pub async fn refresh_directory_bundles(&self, directory: &str) -> Result<bool, ApiError> {
         let place = catalog_scope(self, directory).await?;
-        Ok(place.refresh_bundles(self).await?.changed)
+        Ok(place.refresh_bundles(self.command_catalog()).await?.changed)
     }
 }
 

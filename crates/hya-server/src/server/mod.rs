@@ -13,7 +13,6 @@ pub use display::display_text;
 pub use transport::{ActiveServerConns, ServeOutcome};
 pub use transport::{Server, build};
 mod session_cache;
-mod support;
 mod v2;
 
 pub use crate::app::bundle_control::{BundleControlError, BundleListing};

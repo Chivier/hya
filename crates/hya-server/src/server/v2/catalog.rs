@@ -12,6 +12,10 @@ use hya_domain::domain::{FinishReason, ModelRef, SessionId};
 use serde_json::{Map, Value, json};
 
 use crate::app::bundle_control::{self, BundleControl, RegistryControl};
+use crate::app::commands::{
+    CatalogPlace, CommandInfo, SkillInfo, command_listing as sup_commands, session_skill_listing,
+    skill_listing as sup_skills,
+};
 use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
@@ -20,10 +24,6 @@ use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mod
 use crate::provider::{
     ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource,
     ProviderError, ReasoningEffort, valid_provider_id,
-};
-use crate::server::support::{
-    CatalogPlace, CommandInfo, SkillInfo, command_listing as sup_commands, session_skill_listing,
-    skill_listing as sup_skills,
 };
 use crate::server::{BundleControlError, ServerState, SharedState};
 use crate::tool::SkillDiagnostic;
@@ -39,7 +39,7 @@ pub(crate) async fn agent_rows(
     place: &CatalogPlace,
 ) -> Result<Vec<pb::AgentSummary>, V2Error> {
     let binding = place
-        .bind(st)
+        .bind(st.command_catalog())
         .await
         .map_err(|e| V2Error::internal(e.to_string()))?;
     let def = st.default_agent();
@@ -101,7 +101,12 @@ async fn refresh_scope(
 ) -> Result<pb::RefreshBundlesResponse, V2Error> {
     let r = match session {
         Some(s) => st.engine.refresh_session_bundles(s).await?,
-        None => catalog_scope(st, dir).await?.refresh_bundles(st).await?,
+        None => {
+            catalog_scope(st, dir)
+                .await?
+                .refresh_bundles(st.command_catalog())
+                .await?
+        }
     };
     let (b, proj) = (&r.binding, r.binding.project_bundle_dirs());
     let bundles = b
@@ -367,7 +372,7 @@ pub(crate) async fn tui_extension_rows(
     place: &CatalogPlace,
     known: &BTreeSet<String>,
 ) -> Result<Vec<pb::TuiExtensionDescriptor>, V2Error> {
-    let b = place.bind(st).await?;
+    let b = place.bind(st.command_catalog()).await?;
     Ok(b.bundle_catalog()
         .bundles()
         .iter()
@@ -737,7 +742,7 @@ pub(crate) async fn command_listing(
     place: &CatalogPlace,
     s: Option<SessionId>,
 ) -> Result<(Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>), V2Error> {
-    let (cmds, diags) = sup_commands(st, place, s).await?;
+    let (cmds, diags) = sup_commands(st.command_catalog(), place, s).await?;
     let cmds = cmds
         .into_iter()
         .map(|r: CommandInfo| pb::CommandSummary {
@@ -793,7 +798,7 @@ pub(crate) fn skill_listing(
     st: &ServerState,
     place: &CatalogPlace,
 ) -> (Vec<pb::SkillSummary>, Vec<pb::CatalogDiagnostic>) {
-    let (s, d) = sup_skills(st, place);
+    let (s, d) = sup_skills(st.command_catalog(), place);
     map_skills(s, d)
 }
 pub(crate) fn tool_rows(st: &ServerState) -> Vec<pb::ToolSummary> {
@@ -818,7 +823,12 @@ pub(crate) async fn permission_mode_rows(
         None if matches!(place.scope(), CatalogScope::Global) => st.engine.permission_modes().await,
         None => {
             let mut m = permission_mode::builtin_permission_modes();
-            m.extend(place.bind(st).await?.published_permission_modes());
+            m.extend(
+                place
+                    .bind(st.command_catalog())
+                    .await?
+                    .published_permission_modes(),
+            );
             m
         }
     };
@@ -897,7 +907,7 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
 
 ep!(list_agents(st, query req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
     let place = match scope_session(&st, &req.session).await? {
-        Some(sid) => CatalogPlace::for_session(&st, sid).await?,
+        Some(sid) => CatalogPlace::for_session(st.command_catalog(), sid).await?,
         None => catalog_scope(&st, &req.directory).await?,
     };
     let (agents, page) = paginate(agent_rows(&st, &place).await?, &req.page)?;
@@ -949,8 +959,8 @@ ep!(list_providers(st, query req: pb::ListProvidersRequest) -> pb::ListProviders
 ep!(list_commands(st, query req: pb::ListCommandsRequest) -> pb::ListCommandsResponse {
     let s = scope_session(&st, &req.session).await?;
     let place = match s {
-        Some(s) => CatalogPlace::for_session(&st, s).await?,
-        None => catalog_scope(&st, &req.directory).await?.with_trust(&st).await?,
+        Some(s) => CatalogPlace::for_session(st.command_catalog(), s).await?,
+        None => catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?,
     };
     let (cmds, diagnostics) = command_listing(&st, &place, s).await?;
     let (commands, page) = paginate(cmds, &req.page)?;
@@ -958,8 +968,8 @@ ep!(list_commands(st, query req: pb::ListCommandsRequest) -> pb::ListCommandsRes
 });
 ep!(list_skills(st, query req: pb::ListSkillsRequest) -> pb::ListSkillsResponse {
     let (s, d) = match scope_session(&st, &req.session).await? {
-        Some(sid) => session_skill_listing(&st, sid, &CatalogPlace::for_session(&st, sid).await?).await,
-        None => sup_skills(&st, &catalog_scope(&st, &req.directory).await?.with_trust(&st).await?),
+        Some(sid) => session_skill_listing(st.command_catalog(), sid, &CatalogPlace::for_session(st.command_catalog(), sid).await?).await,
+        None => sup_skills(st.command_catalog(), &catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?),
     };
     let (skills, diagnostics) = map_skills(s, d);
     let (skills, page) = paginate(skills, &req.page)?;
@@ -1011,7 +1021,7 @@ pub(super) async fn list_tui_extensions(
     let req: pb::ListTuiExtensionsRequest = query_request(&[], &q)?;
     let (place, generation) = match scope_session(&st, &req.session).await? {
         Some(sid) => (
-            CatalogPlace::for_session(&st, sid).await?,
+            CatalogPlace::for_session(st.command_catalog(), sid).await?,
             st.engine
                 .pinned_generation(sid)
                 .map_or_else(|| st.server_generation(), |g| g.id()),
@@ -1098,7 +1108,10 @@ fn am_ctrl(st: &ServerState) -> Result<&PersistentAgentModelControl, V2Error> {
 }
 async fn model_binding(st: &ServerState, dir: &str, session: &str) -> Result<TurnBinding, V2Error> {
     if session.trim().is_empty() {
-        return Ok(catalog_scope(st, dir).await?.bind(st).await?);
+        return Ok(catalog_scope(st, dir)
+            .await?
+            .bind(st.command_catalog())
+            .await?);
     }
     let s = parse_session(session)?;
     st.require_session(s).await?;
@@ -1256,7 +1269,7 @@ pub(super) async fn set_agent_effort(
         .unwrap_or_default();
     if catalog_scope(&st, dir)
         .await?
-        .bind(&st)
+        .bind(st.command_catalog())
         .await?
         .agent_catalog()
         .resolve(&id)

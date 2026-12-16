@@ -106,6 +106,14 @@ impl SessionDefaults<'_> {
     }
 }
 
+pub(super) async fn require_session(engine: &SessionEngine, s: SessionId) -> Result<(), ApiError> {
+    if engine.session_exists(s).await? {
+        Ok(())
+    } else {
+        Err(ApiError::session_not_found(&s.to_string()))
+    }
+}
+
 /// Borrow a host's current capabilities only for the duration of the request.
 pub struct Sessions<'a> {
     pub engine: &'a Arc<SessionEngine>,
@@ -124,11 +132,7 @@ impl Sessions<'_> {
         Ok(self.storage.sessions().read_projection_core(id).await?)
     }
     pub async fn require(&self, s: SessionId) -> Result<(), ApiError> {
-        if self.engine.session_exists(s).await? {
-            Ok(())
-        } else {
-            Err(ApiError::session_not_found(&s.to_string()))
-        }
+        require_session(self.engine, s).await
     }
     pub async fn create(
         &self,

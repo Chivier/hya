@@ -127,7 +127,7 @@ impl Scope {
         } else {
             let place = v2::catalog_scope(st, &loc.directory)
                 .await?
-                .with_trust(st)
+                .with_trust(st.command_catalog())
                 .await?;
             catalog::agent_rows(st, &place).await?
         };

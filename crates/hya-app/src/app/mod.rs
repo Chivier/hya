@@ -20,6 +20,7 @@ pub mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 pub(crate) mod code_mode;
 /// `config.toml` load, first-run bootstrap, and Compat import.
+pub mod commands;
 pub mod config;
 pub mod control;
 mod file_changes;
@@ -77,6 +78,7 @@ pub mod startup_trace;
 pub mod tasks;
 #[cfg(test)]
 mod test_env;
+pub mod turns;
 
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,

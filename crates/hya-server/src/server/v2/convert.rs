@@ -17,9 +17,8 @@ use hya_api::protobuf::Timestamp;
 use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
 use hya_domain::domain::projection::{MessageProjection, PartProjection, Projection};
 use hya_domain::domain::{
-    CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId,
-    PartId, ProjectId, Role, SessionId, SessionKind, TodoItem, TodoStatus, TokenUsage,
-    ToolPartState,
+    CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, MessageId, PartId, ProjectId,
+    Role, SessionId, SessionKind, TodoItem, TodoStatus, TokenUsage, ToolPartState,
 };
 use serde_json::Value as J;
 use tokio::sync::broadcast::{
@@ -72,10 +71,7 @@ pub(crate) fn todo_list(items: &[TodoItem]) -> pb::TodoList {
     }
 }
 
-pub(crate) fn finish_reason(f: FinishReason) -> i32 {
-    use pb::FinishReason as R;
-    enum_i32!(f; FinishReason::Stop => R::Stop, FinishReason::ToolCalls => R::ToolCalls, FinishReason::Length => R::Length, FinishReason::Cancelled => R::Cancelled, FinishReason::Error => R::Error, FinishReason::Refusal => R::Refusal)
-}
+use crate::app::turns::finish_reason;
 pub(crate) fn finish_cause(c: Option<FinishCause>) -> i32 {
     use {FinishCause as F, pb::FinishCause as C};
     enum_i32!(c; None => C::Unspecified, Some(F::UserCancel) => C::UserCancel, Some(F::Shutdown) => C::Shutdown, Some(F::LeaderFailed) => C::LeaderFailed, Some(F::Interrupted) => C::Interrupted, Some(F::ProviderError) => C::ProviderError, Some(F::Archived) => C::Archived, Some(F::Other) => C::Other)

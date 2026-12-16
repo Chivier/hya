@@ -503,7 +503,7 @@ ep!(list_bundle_apis(st, query req: pb::ListBundleApisRequest) -> pb::ListBundle
             if matches!(p.scope(), CatalogScope::Global) {
                 st.engine.bundle_apis().await
             } else {
-                p.bind(&st).await?.published_bundle_apis()
+                p.bind(st.command_catalog()).await?.published_bundle_apis()
             }
         }
     };

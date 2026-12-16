@@ -6,16 +6,24 @@ use std::path::{Path, PathBuf};
 use hya_domain::domain::SessionId;
 use serde::Deserialize;
 
+use super::control::ApiError;
 use crate::core_kernel::CoreError;
+use crate::engine::SessionEngine;
 use crate::engine::catalog_scope::{inert_catalog_dirs, trusted_workdir};
 use crate::engine::{BundleRefresh, CatalogScope, TurnBinding};
-use crate::server::{ApiError, ServerState};
 use crate::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiagnostic};
+use std::sync::Arc;
 
-pub(crate) const SKILL_COMMAND_PREFIX: &str = "skill:";
+#[derive(Clone, Copy)]
+pub struct CommandCatalog<'a> {
+    pub engine: &'a Arc<SessionEngine>,
+    pub trust_configured: bool,
+}
+
+pub const SKILL_COMMAND_PREFIX: &str = "skill:";
 
 #[derive(Clone)]
-pub(crate) struct CatalogPlace {
+pub struct CatalogPlace {
     scope: CatalogScope,
     workdir: Option<PathBuf>,
     trusted_roots: Option<Vec<PathBuf>>,
@@ -23,22 +31,22 @@ pub(crate) struct CatalogPlace {
 }
 
 #[derive(Clone)]
-pub(crate) struct SkillInfo {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) location: String,
-    pub(crate) dir: Option<String>,
-    pub(crate) path: String,
-    pub(crate) content: String,
-    pub(crate) source: &'static str,
-    pub(crate) disable_model_invocation: bool,
-    pub(crate) bundle_id: Option<String>,
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub location: String,
+    pub dir: Option<String>,
+    pub path: String,
+    pub content: String,
+    pub source: &'static str,
+    pub disable_model_invocation: bool,
+    pub bundle_id: Option<String>,
 }
 
-pub(crate) struct CommandDiagnostic {
-    pub(crate) path: PathBuf,
-    pub(crate) kind: &'static str,
-    pub(crate) message: String,
+pub struct CommandDiagnostic {
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub message: String,
 }
 
 #[derive(Clone)]
@@ -51,18 +59,18 @@ enum Expansion {
     },
 }
 
-pub(crate) struct CommandInfo {
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) agent: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) source: &'static str,
+pub struct CommandInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub source: &'static str,
     expansion: Expansion,
-    pub(crate) template: String,
-    pub(crate) argument_hint: Option<String>,
-    pub(crate) hints: Vec<String>,
-    pub(crate) subtask: Option<bool>,
-    pub(crate) scope: &'static str,
+    pub template: String,
+    pub argument_hint: Option<String>,
+    pub hints: Vec<String>,
+    pub subtask: Option<bool>,
+    pub scope: &'static str,
 }
 
 #[derive(Default, Deserialize)]
@@ -76,7 +84,7 @@ struct Frontmatter {
 }
 
 impl CatalogPlace {
-    pub(crate) fn global() -> Self {
+    pub fn global() -> Self {
         Self {
             scope: CatalogScope::Global,
             workdir: None,
@@ -84,8 +92,8 @@ impl CatalogPlace {
             binding: None,
         }
     }
-    pub(crate) async fn for_directory(
-        st: &ServerState,
+    pub async fn for_directory(
+        st: CommandCatalog<'_>,
         dir: Option<PathBuf>,
     ) -> Result<Self, CoreError> {
         Ok(
@@ -104,13 +112,13 @@ impl CatalogPlace {
             },
         )
     }
-    pub(crate) async fn for_session(st: &ServerState, s: SessionId) -> Result<Self, CoreError> {
+    pub async fn for_session(st: CommandCatalog<'_>, s: SessionId) -> Result<Self, CoreError> {
         Ok(Self::from_binding(
             st,
             st.engine.acquire_session_catalog(s).await?,
         ))
     }
-    pub(crate) fn from_binding(st: &ServerState, b: TurnBinding) -> Self {
+    pub fn from_binding(st: CommandCatalog<'_>, b: TurnBinding) -> Self {
         Self {
             scope: b.scope().clone(),
             workdir: Some(b.workdir().to_path_buf()),
@@ -118,21 +126,21 @@ impl CatalogPlace {
             binding: Some(b),
         }
     }
-    fn trusted(st: &ServerState, b: &TurnBinding) -> Option<Vec<PathBuf>> {
+    fn trusted(st: CommandCatalog<'_>, b: &TurnBinding) -> Option<Vec<PathBuf>> {
         b.trusted_skill_roots()
             .map(<[PathBuf]>::to_vec)
-            .or_else(|| st.controls.rules().is_some().then(Vec::new))
+            .or_else(|| st.trust_configured.then(Vec::new))
     }
-    pub(crate) fn scope(&self) -> &CatalogScope {
+    pub fn scope(&self) -> &CatalogScope {
         &self.scope
     }
-    pub(crate) fn workdir(&self) -> Option<&Path> {
+    pub fn workdir(&self) -> Option<&Path> {
         self.workdir.as_deref()
     }
-    pub(crate) fn roots(&self) -> &[PathBuf] {
+    pub fn roots(&self) -> &[PathBuf] {
         self.scope.project_roots()
     }
-    pub(crate) async fn with_trust(mut self, st: &ServerState) -> Result<Self, CoreError> {
+    pub async fn with_trust(mut self, st: CommandCatalog<'_>) -> Result<Self, CoreError> {
         if self.workdir.is_some() {
             let b = self.bind(st).await?;
             self.trusted_roots = Self::trusted(st, &b);
@@ -140,7 +148,7 @@ impl CatalogPlace {
         }
         Ok(self)
     }
-    pub(crate) fn inert_workdir_and_roots(&self) -> (Option<&Path>, &[PathBuf]) {
+    pub fn inert_workdir_and_roots(&self) -> (Option<&Path>, &[PathBuf]) {
         match &self.trusted_roots {
             Some(r) => (
                 self.workdir()
@@ -150,19 +158,19 @@ impl CatalogPlace {
             None => (self.workdir(), self.roots()),
         }
     }
-    pub(crate) fn dirs(&self) -> Vec<&Path> {
+    pub fn dirs(&self) -> Vec<&Path> {
         let (w, r) = self.inert_workdir_and_roots();
         inert_catalog_dirs(w, r)
     }
-    pub(crate) async fn refresh_bundles(
+    pub async fn refresh_bundles(
         &self,
-        st: &ServerState,
+        st: CommandCatalog<'_>,
     ) -> Result<BundleRefresh, CoreError> {
         st.engine
             .refresh_bundles(&self.scope, self.workdir().unwrap_or(Path::new("")))
             .await
     }
-    pub(crate) async fn bind(&self, st: &ServerState) -> Result<TurnBinding, CoreError> {
+    pub async fn bind(&self, st: CommandCatalog<'_>) -> Result<TurnBinding, CoreError> {
         if let Some(b) = &self.binding {
             return Ok(b.clone());
         }
@@ -229,8 +237,8 @@ fn skill_info(s: SkillCatalogEntry, place: &CatalogPlace) -> SkillInfo {
     }
 }
 
-pub(crate) fn skill_listing(
-    st: &ServerState,
+pub fn skill_listing(
+    st: CommandCatalog<'_>,
     place: &CatalogPlace,
 ) -> (Vec<SkillInfo>, Vec<SkillDiagnostic>) {
     let (w, r) = place.inert_workdir_and_roots();
@@ -244,8 +252,8 @@ pub(crate) fn skill_listing(
     )
 }
 
-pub(crate) async fn session_skill_listing(
-    st: &ServerState,
+pub async fn session_skill_listing(
+    st: CommandCatalog<'_>,
     session: SessionId,
     place: &CatalogPlace,
 ) -> (Vec<SkillInfo>, Vec<SkillDiagnostic>) {
@@ -306,8 +314,8 @@ impl CommandInfo {
     }
 }
 
-pub(crate) async fn command_listing(
-    st: &ServerState,
+pub async fn command_listing(
+    st: CommandCatalog<'_>,
     place: &CatalogPlace,
     session: Option<SessionId>,
 ) -> Result<(Vec<CommandInfo>, Vec<CommandDiagnostic>), ApiError> {
@@ -395,8 +403,8 @@ pub(crate) async fn command_listing(
     Ok((commands, diags))
 }
 
-pub(crate) async fn expand_session_prompt(
-    st: &ServerState,
+pub async fn expand_session_prompt(
+    st: CommandCatalog<'_>,
     session: SessionId,
     place: &CatalogPlace,
     command: &str,
