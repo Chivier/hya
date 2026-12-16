@@ -1,5 +1,6 @@
 //! `/v2` interactions, messages, bundle APIs, PTY runtime+WS, and relay control.
 
+use hya_session::store::application::with_interactive_reads;
 use std::collections::BTreeSet;
 use std::hash::{Hash as _, Hasher as _};
 use std::os::unix::fs::PermissionsExt;
@@ -336,10 +337,7 @@ pub(crate) async fn list_messages_resp(
     req: pb::ListMessagesRequest,
 ) -> Result<pb::ListMessagesResponse, V2Error> {
     let s = parse_session(&req.session)?;
-    let p = st
-        .store()
-        .with_interactive_reads(st.require_proj_core(s))
-        .await?;
+    let p = with_interactive_reads(st.require_proj_core(s)).await?;
     let sid = s.to_string();
     let (slice, page) = message_slice(&p.session.messages, &req)?;
     let messages = slice.iter().map(|m| with_sid(&sid, m)).collect();
@@ -357,10 +355,7 @@ pub(super) async fn list_messages(
 ) -> Result<Response, V2Error> {
     let req: pb::ListMessagesRequest = super::query_request(&[("session", &id)], &q)?;
     let s = parse_session(&req.session)?;
-    let p = st
-        .store()
-        .with_interactive_reads(st.require_proj_core(s))
-        .await?;
+    let p = with_interactive_reads(st.require_proj_core(s)).await?;
     let key = MessagesQueryKey {
         session: s,
         tail: req.tail,

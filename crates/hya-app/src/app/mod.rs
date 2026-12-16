@@ -59,6 +59,7 @@ pub mod plugins;
 pub mod project_bundles;
 pub(crate) mod project_plugins;
 mod project_scope;
+pub mod projects;
 pub mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
@@ -67,6 +68,7 @@ pub mod provider_login;
 pub mod runs;
 /// Runtime assembly for storage, the engine and native bundles.
 pub mod runtime;
+pub mod service_storage;
 pub use options::RunFlags;
 mod runtime_reconcile;
 mod runtime_source;

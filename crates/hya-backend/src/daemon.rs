@@ -1247,7 +1247,7 @@ pub(crate) async fn cmd_serve(
                     let eng = Arc::clone(&rt.app_state().engine);
                     let publisher: crate::daemon_handoff::EnvelopePublisher =
                         Arc::new(move |envs| eng.publish_envelopes(envs.to_vec()));
-                    draining_peers.attach_inherited(peers, rt.app_state().store(), &publisher);
+                    draining_peers.attach_inherited(peers, rt.store(), &publisher);
                 };
                 if suspended.len() + 1 + usize::from(cur_extra.is_some()) > MAX_HANDOFF_FDS {
                     resume_after_abort(suspended);
@@ -1261,7 +1261,7 @@ pub(crate) async fn cmd_serve(
                     extra_lis = cur_extra;
                     continue;
                 }
-                let quiesce_guard = match rt.app_state().store().quiesce_for_handoff(owner).await {
+                let quiesce_guard = match rt.store().quiesce_for_handoff(owner).await {
                     Ok(g) => g,
                     Err(err) => {
                         reply_error(&mut stream, "quiesce_failed", err.to_string()).await;

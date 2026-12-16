@@ -80,6 +80,10 @@ impl ServerRuntime {
         self.built.provider_manager()
     }
 
+    /// The daemon owns the physical store for fencing and writer handoff.
+    pub(crate) fn store(&self) -> &SessionStore {
+        self.built.store()
+    }
     pub fn app_state(&self) -> &AppState {
         &self.state
     }

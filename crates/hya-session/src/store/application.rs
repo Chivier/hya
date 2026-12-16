@@ -35,6 +35,12 @@ pub trait SessionDirectory: Send + Sync {
     async fn session_placements(&self) -> Result<HashMap<SessionId, SessionPlacement>, StoreError>;
 }
 
+/// The previous and current roots must be compared in the same transaction.
+pub struct ProjectUpdate {
+    pub project: Project,
+    pub roots_changed: bool,
+}
+
 /// Manage the workspace catalog independently from the event log.
 #[async_trait]
 pub trait ProjectAdministration: ProjectCatalog {
@@ -45,7 +51,7 @@ pub trait ProjectAdministration: ProjectCatalog {
         id: ProjectId,
         name: Option<&str>,
         roots: Option<&[String]>,
-    ) -> Result<Project, StoreError>;
+    ) -> Result<ProjectUpdate, StoreError>;
     async fn delete_project(&self, id: ProjectId) -> Result<bool, StoreError>;
     async fn ensure_project_for_path(&self, path: &str) -> Result<(Project, bool), StoreError>;
 }

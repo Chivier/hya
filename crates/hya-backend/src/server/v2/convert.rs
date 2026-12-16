@@ -1116,7 +1116,7 @@ impl SubState {
             quests: st.controls.questions().subscribe(),
             grants: st.engine.subscribe_session_grants(),
             catalogs: st.controls.catalog().subscribe(),
-            projects: st.projects_updates.subscribe(),
+            projects: st.controls.subscribe_projects(),
             sessions: st.session_list.subscribe(),
             server_gen: st.server_gen_updates.subscribe(),
             session_gen: st.session_gen_updates.subscribe(),

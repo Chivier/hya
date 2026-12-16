@@ -7,6 +7,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::install_layout;
 
+pub(crate) fn evaluate_manifest_handoff_compat(
+    manifest: &install_layout::ReleaseManifest,
+) -> (bool, String) {
+    let current_schema = crate::store::SessionStore::compiled_schema_version();
+    let current_codec = crate::store::SessionStore::EVENT_CODEC_VERSION;
+    if manifest.store_schema.version > 0 && manifest.store_schema.version < current_schema {
+        return (
+            false,
+            format!(
+                "target schema v{} is older than running schema v{current_schema}",
+                manifest.store_schema.version
+            ),
+        );
+    }
+    if manifest.store_schema.migration_class == "breaking_requires_drain"
+        && manifest.store_schema.version > current_schema
+    {
+        return (
+            false,
+            format!(
+                "target release requires a breaking SQLite migration to v{}; wait for active sessions to drain",
+                manifest.store_schema.version
+            ),
+        );
+    }
+    if manifest.handoff.event_codec_version > 0
+        && manifest.handoff.event_codec_version < current_codec
+    {
+        return (
+            false,
+            format!(
+                "target event codec v{} is older than running codec v{current_codec}",
+                manifest.handoff.event_codec_version
+            ),
+        );
+    }
+    (true, String::new())
+}
+
 /// One JSON line on the updater's stdout. The emitter borrows its strings,
 /// while the server reads owned values and accepts older, partial lines.
 #[derive(Serialize, Deserialize, Default)]

@@ -23,10 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::control::{ApiError as V2Error, PermissionsControl};
 use super::lock_unpoison as lock;
+use super::service_storage::{PermissionStorage, SessionQueries};
 use super::tasks::TaskGroup;
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::{SessionEngine, StepApprovalBatch};
-use crate::store::{SavedPermission, SessionStore, StoreError};
+#[cfg(test)]
+use crate::store::SessionStore;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
 };
@@ -35,6 +37,7 @@ use crate::tool::{
     QuestionAnswer, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest, RememberScope,
     Resource, format_rule_for_grant,
 };
+use hya_session::store::{SavedPermission, StoreError, application::with_interactive_reads};
 
 const GLOBAL_PROJECT: &str = "global";
 const MAX_PENDING_GROUPS: usize = 32;
@@ -190,7 +193,7 @@ pub struct PermissionRequests {
     attendance_changed: Arc<tokio::sync::Notify>,
     engine: Option<Arc<SessionEngine>>,
     events: PendingEvents,
-    store: SessionStore,
+    store: PermissionStorage,
 }
 #[derive(Default)]
 struct Attendance {
@@ -330,7 +333,7 @@ fn record_reject(rejected: &mut HashSet<BatchCall>, e: &PendingPermission, d: &D
 }
 
 impl PermissionRequests {
-    pub(crate) fn new(store: SessionStore) -> Self {
+    pub(super) fn new(store: PermissionStorage) -> Self {
         Self {
             inner: Arc::default(),
             sweeps: Arc::default(),
@@ -432,10 +435,11 @@ impl PermissionRequests {
         let mut ancestors = Vec::new();
         let mut current = session;
         loop {
-            let parent = match self.store.cached_parent_fast(current) {
+            let parent = match self.store.log.cached_parent_fast(current) {
                 Some(parent) => parent,
                 None => self
                     .store
+                    .log
                     .read_projection_core(current)
                     .await
                     .ok()
@@ -533,15 +537,14 @@ impl PermissionRequests {
     }
     async fn reeval_entry(&self, eng: &SessionEngine, e: &PendingPermission) -> Option<Decision> {
         let s = e.session?;
-        self.store
-            .with_interactive_reads(reeval(
-                eng,
-                s,
-                e.action.clone(),
-                &e.resource,
-                e.tool.as_ref().map(|t| t.name.as_str()),
-            ))
-            .await
+        with_interactive_reads(reeval(
+            eng,
+            s,
+            e.action.clone(),
+            &e.resource,
+            e.tool.as_ref().map(|t| t.name.as_str()),
+        ))
+        .await
     }
     async fn make_entry(
         &self,
@@ -549,9 +552,9 @@ impl PermissionRequests {
         key: ApprovalGroupKey,
         finished: Option<CancellationToken>,
     ) -> PendingPermission {
-        let (message_id, call_id) = tool_correlation(&self.store, &req).await;
+        let (message_id, call_id) = tool_correlation(self.store.log.as_ref(), &req).await;
         let tool = match (req.session, call_id) {
-            (Some(s), Some(c)) => tool_call_args(&self.store, s, c).await,
+            (Some(s), Some(c)) => tool_call_args(self.store.log.as_ref(), s, c).await,
             _ => None,
         };
         let effect = finished.as_ref().map(|_| key.effect());
@@ -930,6 +933,7 @@ impl PermissionRequests {
             budget: None,
         };
         self.store
+            .log
             .append_event(session, &Event::PermissionGrantIssued { session, grant })
             .await?;
         Ok(())
@@ -1007,13 +1011,18 @@ impl PermissionRequests {
             .map_err(|_| V2Error::internal("invalid permission grant project ID"))?;
         let project = self
             .store
+            .projects
             .get_project(id)
             .await?
             .ok_or_else(|| V2Error::not_found("permission grant project no longer exists"))?;
         let workdir = self
             .store
-            .with_projection(session, |p| p.session.workdir.clone())
+            .log
+            .read_projection_shared(session)
             .await?
+            .session
+            .workdir
+            .as_deref()
             .and_then(|d| canonical_project_path(Path::new(&d)).ok());
         let root = project
             .roots
@@ -1169,7 +1178,7 @@ impl PermissionRequests {
         drop(pending);
         let mut decided = HashMap::new();
         for (id, s, a, r, t) in items {
-            if lineage_root(&self.store, s).await == Some(root)
+            if lineage_root(self.store.log.as_ref(), s).await == Some(root)
                 && let Some(d) = reeval(engine, s, a, &r, t.as_deref()).await
             {
                 decided.insert(id, d);
@@ -1198,12 +1207,12 @@ impl PermissionRequests {
         &self,
         project_id: Option<&str>,
     ) -> Result<Vec<SavedPermission>, StoreError> {
-        self.store.list_saved_permissions(project_id).await
+        self.store.saved.list_saved_permissions(project_id).await
     }
     pub async fn remove_saved(&self, id: &str, plane: &PermissionPlane) -> Result<(), StoreError> {
         let _g = self.saved_lock.lock().await;
-        if let Some(row) = self.store.saved_permission(id).await? {
-            self.store.remove_saved_permission(id).await?;
+        if let Some(row) = self.store.saved.saved_permission(id).await? {
+            self.store.saved.remove_saved_permission(id).await?;
             apply_saved(plane, &row, false).await;
         }
         Ok(())
@@ -1214,7 +1223,7 @@ impl PermissionRequests {
         with_control: bool,
     ) -> Result<usize, StoreError> {
         let mut n = 0;
-        for row in self.store.list_saved_permissions(None).await? {
+        for row in self.store.saved.list_saved_permissions(None).await? {
             if (!with_control || is_group_rule(&row)) && apply_saved(plane, &row, true).await {
                 n += 1;
             }
@@ -1236,7 +1245,7 @@ impl PermissionRequests {
             resource,
             time_created_ms: None,
         };
-        self.store.save_permission(&row).await?;
+        self.store.saved.save_permission(&row).await?;
         if let Some(engine) = &self.engine {
             apply_saved(engine.permission_plane(), &row, true).await;
         }
@@ -1413,11 +1422,14 @@ fn group_info(e: &PendingPermission, can_save: bool) -> Option<pb::PermissionGro
         available_scopes,
     })
 }
-async fn lineage_root(store: &SessionStore, mut cur: SessionId) -> Option<SessionId> {
+async fn lineage_root(store: &dyn SessionQueries, mut cur: SessionId) -> Option<SessionId> {
     for _ in 0..1024 {
         let parent = match store.cached_parent(cur) {
             Some(p) => Ok(p),
-            None => store.with_projection(cur, |p| p.session.parent).await,
+            None => store
+                .read_projection_shared(cur)
+                .await
+                .map(|p| p.session.parent),
         };
         match parent {
             Ok(Some(p)) => cur = p,
@@ -1440,42 +1452,37 @@ async fn reeval(
         .flatten()
 }
 async fn tool_call_args(
-    store: &SessionStore,
+    store: &dyn SessionQueries,
     s: SessionId,
     call: ToolCallId,
 ) -> Option<ToolCallArgs> {
-    store
-        .with_projection(s, |p| {
-            p.session
-                .messages
-                .iter()
-                .rev()
-                .flat_map(|m| m.parts.iter())
-                .find_map(|part| match part {
-                    PartProjection::Tool {
-                        call: c,
-                        name,
-                        state,
-                        ..
-                    } if *c == call => {
-                        let (ToolPartState::Pending { input }
-                        | ToolPartState::Running { input }
-                        | ToolPartState::Completed { input, .. }
-                        | ToolPartState::Error { input, .. }) = state;
-                        Some(ToolCallArgs {
-                            name: name.to_string(),
-                            input: input.clone(),
-                        })
-                    }
-                    _ => None,
+    let p = store.read_projection_shared(s).await.ok()?;
+    p.session
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|m| m.parts.iter())
+        .find_map(|part| match part {
+            PartProjection::Tool {
+                call: c,
+                name,
+                state,
+                ..
+            } if *c == call => {
+                let (ToolPartState::Pending { input }
+                | ToolPartState::Running { input }
+                | ToolPartState::Completed { input, .. }
+                | ToolPartState::Error { input, .. }) = state;
+                Some(ToolCallArgs {
+                    name: name.to_string(),
+                    input: input.clone(),
                 })
+            }
+            _ => None,
         })
-        .await
-        .ok()
-        .flatten()
 }
 async fn tool_correlation(
-    store: &SessionStore,
+    store: &dyn SessionQueries,
     req: &AskRequest,
 ) -> (Option<MessageId>, Option<ToolCallId>) {
     if req.message_id.is_some() && req.call_id.is_some() {
@@ -1782,7 +1789,9 @@ mod tests {
             PermissionPlane::new(PermissionPolicy::default()).0,
             EventBus::default(),
         ));
-        let mut p = PermissionRequests::new(store);
+        let mut p = PermissionRequests::new(
+            crate::app::service_storage::ServiceStorage::from(store).permission_storage(),
+        );
         let mut q = QuestionRequests::default();
         let (old_p, old_q) = (p.clone(), q.clone());
         for first in [true, false] {
@@ -1821,7 +1830,12 @@ mod tests {
 
     #[tokio::test]
     async fn expiry_rejects_group_members_and_sibling_checks_in_the_same_batch_call() {
-        let requests = PermissionRequests::new(SessionStore::connect_memory().await.unwrap());
+        let requests = PermissionRequests::new(
+            crate::app::service_storage::ServiceStorage::from(
+                SessionStore::connect_memory().await.unwrap(),
+            )
+            .permission_storage(),
+        );
         let session = SessionId::new();
         let (msg, call, other_call) = (MessageId::new(), ToolCallId::new(), ToolCallId::new());
         let batch = CancellationToken::new();

@@ -428,8 +428,8 @@ impl ProjectAdministration for SessionStore {
         id: ProjectId,
         name: Option<&str>,
         roots: Option<&[String]>,
-    ) -> Result<Project, StoreError> {
-        SessionStore::update_project(self, id, name, roots).await
+    ) -> Result<hya_session::store::application::ProjectUpdate, StoreError> {
+        self.update_project_with_changes(id, name, roots).await
     }
     async fn delete_project(&self, id: ProjectId) -> Result<bool, StoreError> {
         SessionStore::delete_project(self, id).await

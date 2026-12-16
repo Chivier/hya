@@ -6,7 +6,7 @@
 
 use crate::store::error::sqlite;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use hya_domain::domain::{ProjectId, now_millis};
@@ -18,45 +18,7 @@ pub use hya_session::store::Project;
 
 pub use hya_session::store::ProjectSummary;
 
-/// Normalize one Project root, or a path to resolve against roots: it must be
-/// absolute; `.` components, repeated and trailing separators are dropped.
-/// A `..` component is rejected rather than resolved, because resolving it
-/// lexically can disagree with the filesystem when a symlink precedes it.
-/// The path is not canonicalized and need not exist.
-///
-/// # Errors
-/// [`StoreError::ProjectRootNotAbsolute`] for a relative or empty path;
-/// [`StoreError::ProjectRootInvalid`] for a `..` component.
-pub fn normalize_project_path(path: &str) -> Result<String, StoreError> {
-    let raw = Path::new(path);
-    if !raw.is_absolute() {
-        return Err(StoreError::ProjectRootNotAbsolute {
-            path: path.to_string(),
-        });
-    }
-    let mut normalized = PathBuf::new();
-    for component in raw.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component);
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(StoreError::ProjectRootInvalid {
-                    path: path.to_string(),
-                    reason: "a `..` component is not allowed",
-                });
-            }
-        }
-    }
-    normalized
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| StoreError::ProjectRootInvalid {
-            path: path.to_string(),
-            reason: "not valid UTF-8",
-        })
-}
+pub use hya_session::store::normalize_project_path;
 
 /// Normalize and de-duplicate an ordered root list (first occurrence wins).
 fn normalize_roots(roots: &[String]) -> Result<Vec<String>, StoreError> {
@@ -204,6 +166,18 @@ impl SessionStore {
         name: Option<&str>,
         roots: Option<&[String]>,
     ) -> Result<Project, StoreError> {
+        Ok(self
+            .update_project_with_changes(id, name, roots)
+            .await?
+            .project)
+    }
+
+    pub(super) async fn update_project_with_changes(
+        &self,
+        id: ProjectId,
+        name: Option<&str>,
+        roots: Option<&[String]>,
+    ) -> Result<hya_session::store::application::ProjectUpdate, StoreError> {
         let name = name.map(validate_name).transpose()?;
         let roots = roots.map(normalize_roots).transpose()?;
         let mut tx = self.begin_transaction().await?;
@@ -222,7 +196,11 @@ impl SessionStore {
                 return Err(StoreError::ProjectNotFound { project: id });
             }
         }
+        // The UPDATE above acquired the write lock. An earlier unlocked read
+        // can miss a concurrent root replacement and skip catalog invalidation.
+        let mut roots_changed = false;
         if let Some(roots) = &roots {
+            roots_changed = read_roots(&mut tx, &id.to_string()).await? != *roots;
             sqlx::query("DELETE FROM project_root WHERE project_id = ?")
                 .bind(id.to_string())
                 .execute(&mut *tx)
@@ -234,7 +212,10 @@ impl SessionStore {
             .await?
             .ok_or(StoreError::ProjectNotFound { project: id })?;
         tx.commit().await?;
-        Ok(project)
+        Ok(hya_session::store::application::ProjectUpdate {
+            project,
+            roots_changed,
+        })
     }
 
     /// Root sessions (not subagent sessions) of a Project that still have an
@@ -425,13 +406,19 @@ async fn load_project(
     else {
         return Ok(None);
     };
-    let roots: Vec<String> =
-        sqlx::query_scalar("SELECT path FROM project_root WHERE project_id = ? ORDER BY ord")
-            .bind(&key)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(sqlite)?;
+    let roots = read_roots(conn, &key).await?;
     project_from_row(&row, roots).map(Some)
+}
+
+async fn read_roots(
+    conn: &mut sqlx::SqliteConnection,
+    key: &str,
+) -> Result<Vec<String>, StoreError> {
+    sqlx::query_scalar("SELECT path FROM project_root WHERE project_id = ? ORDER BY ord")
+        .bind(key)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(sqlite)
 }
 
 fn project_from_row(

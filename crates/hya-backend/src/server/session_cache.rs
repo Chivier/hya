@@ -10,7 +10,8 @@ use hya_native_v3_wire::domain::{MessageId, MessageProjection, ProjectId, Projec
 use super::{lock, with_lock};
 use crate::engine::TurnBinding;
 use crate::provider::ReasoningEffort;
-use crate::store::{SessionInfo, SessionStore};
+use hya_app::app::service_storage::SessionQueries;
+use hya_session::store::SessionInfo;
 
 fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(PoisonError::into_inner)
@@ -41,7 +42,7 @@ impl SessionParents {
     }
     pub(super) fn fast_parent(
         &self,
-        store: &SessionStore,
+        store: &dyn SessionQueries,
         session: SessionId,
     ) -> Option<Option<SessionId>> {
         if let Some(&p) = rlock(&self.parents).get(&session) {
@@ -49,7 +50,11 @@ impl SessionParents {
         }
         store.cached_parent_fast(session)
     }
-    pub(super) fn fast_root(&self, store: &SessionStore, session: SessionId) -> Option<SessionId> {
+    pub(super) fn fast_root(
+        &self,
+        store: &dyn SessionQueries,
+        session: SessionId,
+    ) -> Option<SessionId> {
         let mut cur = session;
         for _ in 0..32 {
             match self.fast_parent(store, cur)? {
@@ -61,7 +66,7 @@ impl SessionParents {
     }
     pub(super) async fn resolve_parent(
         &self,
-        store: &SessionStore,
+        store: &dyn SessionQueries,
         session: SessionId,
     ) -> Option<Option<SessionId>> {
         if let Some(p) = self.fast_parent(store, session) {

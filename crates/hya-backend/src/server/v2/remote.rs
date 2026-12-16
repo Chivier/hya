@@ -131,8 +131,7 @@ ep!(pair(st, json r: pb::CreatePairingRequest) -> pb::RemotePairing {
                 core::get_session_info(&st, s).await?;
             }
             pb::remote_scope::Resource::ProjectId(p) => {
-                st.store()
-                    .get_project(parse_project(p)?)
+                st.projects().get(parse_project(p)?)
                     .await?
                     .ok_or_else(|| V2Error::not_found("unknown project"))?;
             }

@@ -76,16 +76,18 @@ pub struct HostControls {
     pub(crate) questions: QuestionRequests,
     pub(crate) rules: Option<Arc<dyn super::control::PermissionsControl>>,
     catalog: super::control::CatalogUpdates,
+    projects: tokio::sync::broadcast::Sender<()>,
     pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
 impl HostControls {
-    pub fn new(store: SessionStore) -> Self {
+    pub fn new(store: impl Into<super::service_storage::ServiceStorage>) -> Self {
         Self {
-            permissions: PermissionRequests::new(store),
+            permissions: PermissionRequests::new(store.into().permission_storage()),
             questions: QuestionRequests::default(),
             rules: None,
             catalog: super::control::CatalogUpdates::default(),
+            projects: tokio::sync::broadcast::channel(64).0,
             drain_client: Arc::default(),
         }
     }
@@ -118,6 +120,12 @@ impl HostControls {
         handlers: &super::tasks::TaskGroup,
     ) {
         self.questions.bind(requests, handlers);
+    }
+    pub fn subscribe_projects(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.projects.subscribe()
+    }
+    pub fn notify_projects_updated(&self) {
+        let _ = self.projects.send(());
     }
     pub fn catalog(&self) -> &super::control::CatalogUpdates {
         &self.catalog

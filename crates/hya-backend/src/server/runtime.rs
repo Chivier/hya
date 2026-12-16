@@ -37,8 +37,15 @@ use crate::server::relay_host::RelayHost;
 use crate::server::{
     ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, with_lock,
 };
-use crate::store::{SessionPlacementChange, SessionPlacementObserver, SessionStore, StoreError};
 use crate::tool::{AskRequest, QuestionRequest};
+use hya_app::app::{
+    projects::Projects,
+    service_storage::{ServiceStorage, SessionQueries},
+};
+use hya_session::store::{
+    SessionPlacementChange, SessionPlacementObserver, StoreError,
+    application::with_interactive_reads,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -669,7 +676,7 @@ fn spawn_reaper(state: SharedState) {
     let st = state.clone();
     state.spawn_background(async move {
         let scan = async {
-            let Ok(rows) = st.store().list_sessions().await else { return };
+            let Ok(rows) = st.store().list_sessions_in(None).await else { return };
             for r in rows {
                 let due = if r.events > 256 {
                     st.store().replay_page(r.session, 0, 16).await.is_ok_and(|h| {
@@ -953,7 +960,7 @@ pub struct AppStateBuilder {
 }
 #[derive(Clone)]
 pub struct ServerState {
-    store: SessionStore,
+    pub(super) storage: ServiceStorage,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     pub(super) parents: SessionParents,
@@ -973,7 +980,6 @@ pub struct ServerState {
     pub(crate) bundle_control: Option<Arc<BundleManager>>,
     pub(crate) pty: super::pty::PtyState,
     default_agent: Arc<Mutex<Option<String>>>,
-    pub(crate) projects_updates: broadcast::Sender<()>,
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
@@ -1036,15 +1042,16 @@ impl AppState {
         report
     }
     pub fn builder(
-        store: SessionStore,
+        store: impl Into<ServiceStorage>,
         engine: Arc<SessionEngine>,
         agent: Arc<AgentSpec>,
     ) -> AppStateBuilder {
         let handlers = Arc::<TaskGroup>::default();
+        let store = store.into();
         let (busy_updates, busy_rx) = mpsc::unbounded_channel();
         AppStateBuilder {
             state: ServerState {
-                store: store.clone(),
+                storage: store.clone(),
                 tasks: handlers.tracker(),
                 stop: handlers.stop_token(),
                 parents: SessionParents::default(),
@@ -1061,8 +1068,7 @@ impl AppState {
                 bundle_control: None,
                 pty: super::pty::PtyState::default(),
                 default_agent: Arc::new(Mutex::new(None)),
-                projects_updates: broadcast::channel(64).0,
-                scratch_root: crate::store::user_cache_dir().map(|d| d.join("scratch")),
+                scratch_root: crate::version::paths::cache_dir().map(|d| d.join("scratch")),
                 streams: StreamShutdown::default(),
                 pure_guidance: false,
                 session_list: broadcast::channel(4096).0,
@@ -1176,8 +1182,11 @@ impl ServerState {
         self.cache.forget_sessions(sessions);
     }
 
-    pub(crate) fn store(&self) -> &SessionStore {
-        &self.store
+    pub(super) fn store(&self) -> &dyn SessionQueries {
+        self.storage.sessions()
+    }
+    pub(super) fn projects(&self) -> Projects<'_> {
+        Projects::new(&self.storage, &self.controls, &self.engine)
     }
     pub(crate) async fn proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.engine.read_projection_shared(s).await?)
@@ -1229,7 +1238,7 @@ impl ServerState {
             .interactive
             .try_acquire()
             .map_err(|_| ApiError::unavailable("interactive request capacity exhausted"))?;
-        self.store().with_interactive_reads(op).await
+        with_interactive_reads(op).await
     }
     pub(crate) fn spawn_background(&self, fut: impl Future<Output = ()> + Send + 'static) {
         spawn_cancellable(&self.tasks, &self.stop, fut);
@@ -1373,7 +1382,7 @@ impl ServerState {
         self.reload_control.get().cloned()
     }
     pub(crate) fn notify_projects_updated(&self) {
-        let _ = self.projects_updates.send(());
+        self.controls.notify_projects_updated();
     }
     pub(crate) fn session_runs(&self) -> hya_app::app::runs::SessionRuns<'_> {
         self.runs.for_engine(&self.engine)

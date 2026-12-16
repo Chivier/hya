@@ -100,43 +100,6 @@ struct CliCheckUpdateOutput {
     manifest: Option<ReleaseManifest>,
 }
 
-fn evaluate_manifest_handoff_compat(manifest: &ReleaseManifest) -> (bool, String) {
-    let current_schema = crate::store::SessionStore::compiled_schema_version();
-    let current_codec = crate::store::SessionStore::EVENT_CODEC_VERSION;
-    if manifest.store_schema.version > 0 && manifest.store_schema.version < current_schema {
-        return (
-            false,
-            format!(
-                "target schema v{} is older than running schema v{current_schema}",
-                manifest.store_schema.version
-            ),
-        );
-    }
-    if manifest.store_schema.migration_class == "breaking_requires_drain"
-        && manifest.store_schema.version > current_schema
-    {
-        return (
-            false,
-            format!(
-                "target release requires a breaking SQLite migration to v{}; wait for active sessions to drain",
-                manifest.store_schema.version
-            ),
-        );
-    }
-    if manifest.handoff.event_codec_version > 0
-        && manifest.handoff.event_codec_version < current_codec
-    {
-        return (
-            false,
-            format!(
-                "target event codec v{} is older than running codec v{current_codec}",
-                manifest.handoff.event_codec_version
-            ),
-        );
-    }
-    (true, String::new())
-}
-
 fn check_local_file_releases_url(requested_version: &str) -> Option<ReleaseManifest> {
     let raw = std::env::var("HYA_RELEASES_URL").ok()?;
     let base = raw.strip_prefix("file://")?;
@@ -176,10 +139,10 @@ fn normalize_cli_check_update_output(
     } else {
         parsed.target_version
     };
-    let (manifest_handoff, manifest_note) = parsed
-        .manifest
-        .as_ref()
-        .map_or((true, String::new()), evaluate_manifest_handoff_compat);
+    let (manifest_handoff, manifest_note) = parsed.manifest.as_ref().map_or(
+        (true, String::new()),
+        crate::release::evaluate_manifest_handoff_compat,
+    );
     let online_handoff = parsed.online_handoff.unwrap_or(true) && manifest_handoff;
     let handoff_note = if !parsed.handoff_note.is_empty() {
         parsed.handoff_note
@@ -269,7 +232,7 @@ fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bo
 /// instead of skipping it. When the daemon's DB is a standard profile DB, returns
 /// `None` so all active profile daemons upgrade together.
 fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
-    let db_path = &st.store().paths()?.database;
+    let db_path = st.storage.database()?;
     let profiles = crate::app::config::state::profile_dbs().unwrap_or_default();
     if is_db_in_profile_list(db_path, &profiles) {
         None

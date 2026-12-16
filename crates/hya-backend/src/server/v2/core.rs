@@ -1,5 +1,6 @@
 //! `/v2` core endpoints: process/bootstrap/hydrate, project/trust/VCS, sessions, and turns.
 
+use hya_session::store::application::with_interactive_reads;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -21,7 +22,7 @@ use serde_json::Value;
 
 use crate::core_kernel::CoreError;
 use crate::engine::attachments::{PromptAttachment, validate_prompt_attachments};
-use crate::engine::catalog_scope::{canonical_project_path, resolve_project as resolve_proj};
+use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::{
     AgentSpec, CatalogScope, CreateSession, EffortSource, ForkAt, ForkError, RevertError,
     RevertTarget, SessionEngine, SessionPermissionMode, TurnBinding, TurnOutcomeWatch,
@@ -34,10 +35,11 @@ use crate::server::session_cache::{
 };
 use crate::server::support::{CatalogPlace, expand_session_prompt};
 use crate::server::{AppState, ServerState, SharedState};
-use crate::store::{Project, normalize_project_path};
 use crate::tool::ProjectTrust;
 use crate::tool::host_runtime::TurnStart;
+use hya_app::app::projects::canonical_workdir;
 use hya_app::app::runs::{CompletionResult, RunGuard, TurnCompletion};
+use hya_session::store::{Project, normalize_project_path};
 
 use super::{
     Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, enum_i32,
@@ -508,7 +510,7 @@ pub(super) async fn hydrate_tui(
         None
     };
     let resolved_proj = match canonical_dir.as_deref() {
-        Some(d) => resolve_proj(st.store(), Path::new(d)).await?,
+        Some(d) => st.projects().resolve(Path::new(d)).await?,
         None => None,
     };
     let (trust, trusted) = match canonical_dir.as_deref().filter(|_| !req.remote) {
@@ -533,7 +535,7 @@ pub(super) async fn hydrate_tui(
         && req.ensure_project
         && let Some(d) = canonical_dir.as_deref()
     {
-        let (p, c) = ensure_project_for_path(&st, d).await?;
+        let (p, c) = st.projects().ensure_for_path(d).await?;
         (Some(p), c)
     } else {
         (resolved_proj, false)
@@ -780,12 +782,6 @@ pub(super) async fn ingest_log(
 
 // --- Projects, Trust & Git VCS ---
 
-async fn load_project(st: &ServerState, id: ProjectId) -> Result<Project, V2Error> {
-    st.store()
-        .get_project(id)
-        .await?
-        .ok_or_else(|| V2Error::not_found(format!("project not found: {id}")))
-}
 async fn project_info(
     st: &ServerState,
     p: &Project,
@@ -793,7 +789,7 @@ async fn project_info(
 ) -> Result<pb::ProjectInfo, V2Error> {
     let n = match count {
         Some(n) => n,
-        None => st.store().project_session_count(p.id).await?,
+        None => st.projects().session_count(p.id).await?,
     };
     Ok(pb::ProjectInfo {
         id: p.id.to_string(),
@@ -807,75 +803,52 @@ async fn project_info(
 }
 async fn all_project_infos(st: &ServerState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
     let mut infos = Vec::new();
-    for s in st.store().list_projects().await? {
+    for s in st.projects().list().await? {
         infos.push(project_info(st, &s.project, Some(s.session_count)).await?);
     }
     Ok(infos)
 }
-async fn ensure_project_for_path(st: &ServerState, path: &str) -> Result<(Project, bool), V2Error> {
-    let path = canonical_workdir(path)?;
-    check_trust(st, &path)?;
-    if let Some(p) = resolve_proj(st.store(), Path::new(&path)).await? {
-        check_placement(st, &path, &p.roots)?;
-        return Ok((p, false));
-    }
-    let (p, created) = st.store().ensure_project_for_path(&path).await?;
-    check_placement(st, &path, &p.roots)?;
-    if created {
-        st.notify_projects_updated();
-    }
-    Ok((p, created))
-}
-
 ep!(list_projects(st, query req: pb::ListProjectsRequest) -> pb::ListProjectsResponse {
     let (projects, page) = paginate(all_project_infos(&st).await?, &req.page)?;
     pb::ListProjectsResponse { projects, page: Some(page) }
 });
 ep!(current_project(st, query req: pb::GetCurrentProjectRequest) -> pb::ProjectInfo {
     let dir = scope_directory(&req.directory)?;
-    let p = resolve_proj(st.store(), &dir).await?.ok_or_else(|| V2Error::not_found(format!("no project contains {}", dir.display())))?;
+    let p = st.projects().resolve(&dir).await?.ok_or_else(|| V2Error::not_found(format!("no project contains {}", dir.display())))?;
     project_info(&st, &p, None).await?
 });
 ep!(resolve_project(st, query req: pb::ResolveProjectRequest) -> pb::ResolveProjectResponse {
     let path = canonical_workdir(req.path.trim())?;
-    let project = match resolve_proj(st.store(), Path::new(&path)).await? { Some(p) => Some(project_info(&st, &p, None).await?), None => None };
+    let project = match st.projects().resolve(Path::new(&path)).await? { Some(p) => Some(project_info(&st, &p, None).await?), None => None };
     pb::ResolveProjectResponse { project }
 });
 ep!(ensure_project(st, json req: pb::EnsureProjectForPathRequest) -> pb::EnsureProjectForPathResponse {
-    let (p, created) = ensure_project_for_path(&st, &req.path).await?;
+    let (p, created) = st.projects().ensure_for_path(&req.path).await?;
     pb::EnsureProjectForPathResponse { project: Some(project_info(&st, &p, None).await?), created }
 });
 ep!(create_project(st, json req: pb::CreateProjectRequest) -> pb::ProjectInfo {
-    let p = st.store().create_project(&req.name, &req.roots).await?;
-    st.notify_projects_updated();
+    let p = st.projects().create(&req.name, &req.roots).await?;
     project_info(&st, &p, Some(0)).await?
 });
 ep!(get_project(st, path id) -> pb::ProjectInfo {
-    project_info(&st, &load_project(&st, parse_project(&id)?).await?, None).await?
+    project_info(&st, &st.projects().require(parse_project(&id)?).await?, None).await?
 });
 ep!(update_project(st, path id, json req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let id = parse_project(&id)?;
     let roots = (!req.roots.is_empty()).then_some(req.roots.as_slice());
-    let prev = match roots { Some(_) => Some(load_project(&st, id).await?.roots), None => None };
-    let p = st.store().update_project(id, req.name.as_deref(), roots).await?;
-    st.bump_metadata_epoch();
-    if req.name.is_some() || roots.is_some() { st.notify_projects_updated(); }
-    if prev.is_some_and(|old| old != p.roots) { st.engine.invalidate_catalog_scope(id); }
+    let p = st.projects().update(id, req.name.as_deref(), roots).await?;
     project_info(&st, &p, None).await?
 });
 ep!(delete_project(st, path id) -> pb::DeleteProjectResponse {
     let id = parse_project(&id)?;
-    if !st.store().delete_project(id).await? { return Err(V2Error::not_found(format!("project not found: {id}"))); }
-    st.bump_metadata_epoch();
-    st.notify_projects_updated();
-    st.engine.invalidate_catalog_scope(id);
+    st.projects().delete(id).await?;
     pb::DeleteProjectResponse {}
 });
 ep!(list_project_directories(st, path id) -> pb::ListProjectDirectoriesResponse {
-    pb::ListProjectDirectoriesResponse { directories: load_project(&st, parse_project(&id)?).await?.roots }
+    pb::ListProjectDirectoriesResponse { directories: st.projects().require(parse_project(&id)?).await?.roots }
 });
 ep!(init_project_git(st, path id) -> pb::InitProjectGitResponse {
-    let p = load_project(&st, parse_project(&id)?).await?;
+    let p = st.projects().require(parse_project(&id)?).await?;
     let w = p.roots.first().map(PathBuf::from).ok_or_else(|| V2Error::internal("project has no roots"))?;
     let initialized = tokio::task::spawn_blocking(move || -> Result<bool, V2Error> {
         if git_is_repo(&w) { return Ok(false); }
@@ -950,7 +923,7 @@ fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>,
 
 ep!(get_vcs_status(st, query req: pb::GetVcsStatusRequest) -> pb::VcsStatus {
     let w = scope_directory(&req.directory)?;
-    check_trust(&st, &w.to_string_lossy())?;
+    st.projects().check_trust(&w.to_string_lossy())?;
     tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
         let branch = git_run(&w, &["branch", "--show-current"])
             .ok()
@@ -997,7 +970,7 @@ pub(super) async fn get_vcs_diff(
     let req: pb::GetVcsDiffRequest =
         query_request_pairs(&[], q.iter().map(|(k, v)| (k, v)), &["paths"])?;
     let w = scope_directory(&req.directory)?;
-    check_trust(&st, &w.to_string_lossy())?;
+    st.projects().check_trust(&w.to_string_lossy())?;
     let mut paths = Vec::new();
     for p in req.paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if Path::new(p).components().any(|c| {
@@ -1062,7 +1035,7 @@ pub(super) async fn apply_patch(
     Json(req): Json<pb::ApplyPatchRequest>,
 ) -> V2Res<pb::ApplyPatchResponse> {
     let w = scope_directory(&req.directory)?;
-    check_trust(&st, &w.to_string_lossy())?;
+    st.projects().check_trust(&w.to_string_lossy())?;
     let ok = tokio::task::spawn_blocking(move || -> Result<bool, V2Error> {
         if !git_is_repo(&w) {
             return Err(V2Error::invalid_argument(
@@ -1098,35 +1071,6 @@ pub(super) async fn apply_patch(
     }
 }
 
-fn canonical_workdir(path: &str) -> Result<String, V2Error> {
-    let p = normalize_project_path(path)?;
-    canonical_project_path(Path::new(&p))
-        .map_err(|e| V2Error::invalid_argument(format!("resolve {p}: {e}")))?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| V2Error::invalid_argument("workdir must be UTF-8"))
-}
-fn check_placement(st: &ServerState, workdir: &str, roots: &[String]) -> Result<(), V2Error> {
-    check_trust(st, workdir)?;
-    for r in roots.iter().filter(|r| r.as_str() != workdir) {
-        check_trust(st, r)?;
-    }
-    Ok(())
-}
-fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
-    if let Some(c) = st.controls.rules()
-        && c.get_project_trust(Path::new(path))
-            .map_err(V2Error::internal)?
-            .trust
-            == Some(ProjectTrust::None)
-    {
-        return Err(V2Error::new(
-            Code::ProjectUntrusted,
-            "project trust is set to none; run `hya trust <path> limited|all` to allow opening",
-        ));
-    }
-    Ok(())
-}
 fn project_trust_view(
     st: &ServerState,
     path: &str,
@@ -1188,8 +1132,8 @@ pub(super) async fn acp_session_defaults(
         .await
         .map_err(|_| V2Error::invalid_argument("invalid ACP session defaults request"))?;
     let workdir = canonical_workdir(&req.workdir)?;
-    check_trust(&st, &workdir)?;
-    let project = resolve_proj(st.store(), Path::new(&workdir)).await?;
+    st.projects().check_trust(&workdir)?;
+    let project = st.projects().resolve(Path::new(&workdir)).await?;
     let scope = if project.is_none() && !req.temp_chat {
         // Preview the project that regular session creation would ensure, without inserting it.
         let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, workdir.as_bytes());
@@ -1312,7 +1256,7 @@ async fn placement(
             .ok_or_else(|| V2Error::session_not_found(&parent.to_string()))?;
         let w = canonical_workdir(raw)?;
         let proj = match p.session.project {
-            Some(id) => st.store().get_project(id).await?,
+            Some(id) => st.projects().get(id).await?,
             None => None,
         };
         return Ok((
@@ -1340,7 +1284,7 @@ async fn placement(
         ));
     }
     if !project_id.is_empty() {
-        let proj = load_project(st, parse_project(project_id)?).await?;
+        let proj = st.projects().require(parse_project(project_id)?).await?;
         let raw = workdir
             .or_else(|| proj.roots.first().map(String::as_str))
             .ok_or_else(|| V2Error::internal("project has no roots"))?;
@@ -1368,8 +1312,8 @@ async fn placement(
     };
     let w = canonical_workdir(workdir)?;
     if req.temp_chat {
-        check_trust(st, &w)?;
-        let proj = resolve_proj(st.store(), Path::new(&w)).await?;
+        st.projects().check_trust(&w)?;
+        let proj = st.projects().resolve(Path::new(&w)).await?;
         let kind = if proj.is_some() {
             SessionKind::Project
         } else {
@@ -1379,7 +1323,7 @@ async fn placement(
     }
     // Reject bad roots before implicit Project registration writes durable state.
     st.engine.validate_additional_roots(&req.additional_roots)?;
-    let (proj, _) = ensure_project_for_path(st, &w).await?;
+    let (proj, _) = st.projects().ensure_for_path(&w).await?;
     let scope = CatalogScope::Project {
         id: proj.id,
         roots: proj.roots.into_iter().map(Into::into).collect(),
@@ -1392,7 +1336,8 @@ fn checked_scope(
     workdir: &str,
     project: Option<Project>,
 ) -> Result<CatalogScope, V2Error> {
-    check_placement(st, workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
+    st.projects()
+        .check_placement(workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
     Ok(match project {
         Some(p) => CatalogScope::Project {
             id: p.id,
@@ -1415,7 +1360,7 @@ fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2
         ))
     })?;
     let workdir = canonical_workdir(s)?;
-    check_trust(st, &workdir)?;
+    st.projects().check_trust(&workdir)?;
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -1437,8 +1382,8 @@ async fn load_effort_prefs(
         return Ok(prefs);
     }
     let (a, m) = tokio::join!(
-        st.store().list_agent_effort_preferences(),
-        st.store().list_model_effort_preferences()
+        st.storage.preferences().list_agent_effort_preferences(),
+        st.storage.preferences().list_model_effort_preferences()
     );
     let prefs = Arc::new(EffortPrefs {
         agent: a?
@@ -1762,12 +1707,11 @@ pub(crate) async fn get_session_info(
     id: &str,
 ) -> Result<pb::SessionInfo, V2Error> {
     let s = parse_session(id)?;
-    st.store()
-        .with_interactive_reads(async {
-            st.require_session(s).await?;
-            projection_info(st, s).await
-        })
-        .await
+    with_interactive_reads(async {
+        st.require_session(s).await?;
+        projection_info(st, s).await
+    })
+    .await
 }
 
 pub(super) async fn get_session(
@@ -1792,98 +1736,97 @@ pub(super) async fn list_sessions_filtered(
     req: pb::ListSessionsRequest,
     allowed: Option<&HashSet<String>>,
 ) -> Result<pb::ListSessionsResponse, V2Error> {
-    st.store()
-        .with_interactive_reads(async {
-            let proj = (!req.project_id.trim().is_empty())
-                .then(|| parse_project(req.project_id.trim()))
-                .transpose()?;
-            let parent_filter = (!req.parent.is_empty())
-                .then(|| parse_session(&req.parent).ok())
-                .flatten();
-            let off =
-                hya_api::cursor::decode_offset(req.page.as_ref().map_or("", |p| p.cursor.as_str()))
-                    .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
-            let lim = req.page.as_ref().map_or(50, |p| {
-                if p.limit == 0 {
-                    50
-                } else {
-                    p.limit.min(500) as usize
-                }
-            });
-            let off = usize::try_from(off).unwrap_or(usize::MAX);
-            let need = off.saturating_add(lim).saturating_add(1);
-
-            let mut store_rows = st.store().list_sessions_in(proj).await?;
-            if let Some(ids) = allowed {
-                store_rows.retain(|row| ids.contains(&row.session.to_string()));
-            }
-            store_rows.reverse();
-            if let Some(pf) = parent_filter {
-                store_rows.retain(|r| match st.parents.fast_parent(st.store(), r.session) {
-                    Some(known) => known == Some(pf),
-                    None => true,
-                });
-            }
-
-            let mut matched: Vec<ScannedRow> = Vec::with_capacity(need.min(store_rows.len()));
-            let mut cursor = 0usize;
-            let chunk_size = 16usize;
-            let engine = st.engine.clone();
-            while cursor < store_rows.len() && matched.len() < need {
-                let end = (cursor + chunk_size).min(store_rows.len());
-                let batch: Vec<_> =
-                    futures::stream::iter(store_rows[cursor..end].iter().cloned().map(|r| {
-                        let (eng, s) = (engine.clone(), r.session);
-                        async move { Ok::<_, V2Error>((r, eng.read_projection_shared(s).await?)) }
-                    }))
-                    .buffered(chunk_size)
-                    .collect::<Vec<_>>()
-                    .await
-                    .into_iter()
-                    .collect::<Result<Vec<_>, _>>()?;
-                cursor = end;
-                for (r, p) in batch {
-                    if let Some(pf) = parent_filter
-                        && p.session.parent != Some(pf)
-                    {
-                        continue;
-                    }
-                    let arch = p.session.is_archived();
-                    let keep = if req.archived_only {
-                        arch
-                    } else {
-                        req.include_archived || !arch
-                    };
-                    if keep {
-                        matched.push((r, p));
-                        if matched.len() >= need {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let total = matched.len();
-            let start = off.min(total);
-            let page_end = start.saturating_add(lim).min(total);
-            let has_more = total > page_end;
-            let next_cursor = if has_more {
-                hya_api::cursor::encode_offset(page_end as u64)
+    with_interactive_reads(async {
+        let proj = (!req.project_id.trim().is_empty())
+            .then(|| parse_project(req.project_id.trim()))
+            .transpose()?;
+        let parent_filter = (!req.parent.is_empty())
+            .then(|| parse_session(&req.parent).ok())
+            .flatten();
+        let off =
+            hya_api::cursor::decode_offset(req.page.as_ref().map_or("", |p| p.cursor.as_str()))
+                .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
+        let lim = req.page.as_ref().map_or(50, |p| {
+            if p.limit == 0 {
+                50
             } else {
-                String::new()
-            };
-            let page = pb::PageInfo {
-                next_cursor,
-                has_more,
-            };
-            let mut ctx = SessionInfoContext::load(st).await?;
-            let refs: Vec<_> = matched[start..page_end].iter().collect();
-            Ok(pb::ListSessionsResponse {
-                sessions: build_session_infos(st, &refs, &mut ctx).await?,
-                page: Some(page),
-            })
+                p.limit.min(500) as usize
+            }
+        });
+        let off = usize::try_from(off).unwrap_or(usize::MAX);
+        let need = off.saturating_add(lim).saturating_add(1);
+
+        let mut store_rows = st.store().list_sessions_in(proj).await?;
+        if let Some(ids) = allowed {
+            store_rows.retain(|row| ids.contains(&row.session.to_string()));
+        }
+        store_rows.reverse();
+        if let Some(pf) = parent_filter {
+            store_rows.retain(|r| match st.parents.fast_parent(st.store(), r.session) {
+                Some(known) => known == Some(pf),
+                None => true,
+            });
+        }
+
+        let mut matched: Vec<ScannedRow> = Vec::with_capacity(need.min(store_rows.len()));
+        let mut cursor = 0usize;
+        let chunk_size = 16usize;
+        let engine = st.engine.clone();
+        while cursor < store_rows.len() && matched.len() < need {
+            let end = (cursor + chunk_size).min(store_rows.len());
+            let batch: Vec<_> =
+                futures::stream::iter(store_rows[cursor..end].iter().cloned().map(|r| {
+                    let (eng, s) = (engine.clone(), r.session);
+                    async move { Ok::<_, V2Error>((r, eng.read_projection_shared(s).await?)) }
+                }))
+                .buffered(chunk_size)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            cursor = end;
+            for (r, p) in batch {
+                if let Some(pf) = parent_filter
+                    && p.session.parent != Some(pf)
+                {
+                    continue;
+                }
+                let arch = p.session.is_archived();
+                let keep = if req.archived_only {
+                    arch
+                } else {
+                    req.include_archived || !arch
+                };
+                if keep {
+                    matched.push((r, p));
+                    if matched.len() >= need {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let total = matched.len();
+        let start = off.min(total);
+        let page_end = start.saturating_add(lim).min(total);
+        let has_more = total > page_end;
+        let next_cursor = if has_more {
+            hya_api::cursor::encode_offset(page_end as u64)
+        } else {
+            String::new()
+        };
+        let page = pb::PageInfo {
+            next_cursor,
+            has_more,
+        };
+        let mut ctx = SessionInfoContext::load(st).await?;
+        let refs: Vec<_> = matched[start..page_end].iter().collect();
+        Ok(pb::ListSessionsResponse {
+            sessions: build_session_infos(st, &refs, &mut ctx).await?,
+            page: Some(page),
         })
-        .await
+    })
+    .await
 }
 
 pub(super) async fn list_sessions(
@@ -1984,7 +1927,7 @@ pub(super) async fn update_session(
     if only_perm {
         st.interactive(op).await
     } else {
-        st.store().with_interactive_reads(op).await
+        with_interactive_reads(op).await
     }
 }
 ep!(delete_session(st, path id) -> pb::DeleteSessionResponse {
@@ -2009,7 +1952,7 @@ pub(super) async fn fork_session(
             .ok_or_else(|| V2Error::session_not_found(&id))?,
     )?;
     let project = match proj.session.project {
-        Some(pid) => st.store().get_project(pid).await?,
+        Some(pid) => st.projects().get(pid).await?,
         None => None,
     };
     checked_scope(&st, &workdir, project)?;

@@ -60,7 +60,7 @@ macro_rules! through_application {
 
 through_application!(
     crate::core_kernel::CoreError,
-    crate::store::StoreError,
+    hya_session::store::StoreError,
     crate::engine::BundleApiError,
     crate::app::AgentModelControlError,
     hya_api::cursor::InvalidCursor,

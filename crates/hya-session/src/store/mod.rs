@@ -1,4 +1,6 @@
 pub mod error;
+mod project_path;
+pub use project_path::normalize_project_path;
 mod records;
 pub use records::*;
 pub mod reducer;
