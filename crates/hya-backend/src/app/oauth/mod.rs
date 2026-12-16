@@ -13,7 +13,7 @@ use crate::app::provider_kinds::ProviderKinds;
 pub(crate) use crate::provider::OAuthError;
 use crate::provider::{ExposeSecret, OAuthHttpClient, OAuthLoginRequest, SecretString};
 
-pub(crate) use super::auth::{decode_jwt_payload, id_token_email};
+pub(crate) use super::auth::id_token_email;
 use super::auth::{parse_expires_at, refresh::oauth_http};
 
 pub(crate) fn is_expired(expires_at: &str, skew: Duration) -> Result<bool, OAuthError> {

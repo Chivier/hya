@@ -34,7 +34,8 @@ use hya_native_v3_wire::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{Peer, box_async, lock, offer_host_rpc, rpc_handler, scope_token};
+use crate::app::lock_unpoison as lock;
+use crate::app::native_rpc::{Peer, box_async, offer_host_rpc, rpc_handler, scope_token};
 
 struct ReverseCall {
     incoming: Incoming,

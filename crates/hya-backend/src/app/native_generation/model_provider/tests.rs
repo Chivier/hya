@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
-use crate::bundle::{BundleSource, PreparedCatalog, SourceFile};
+use crate::app::native_test_support::provider_catalog as catalog;
 use crate::provider::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, RetryConfig, RouteCredential,
     http::HttpProvider, oauth::OAuthHttpResponse,
@@ -13,53 +13,8 @@ use futures::StreamExt;
 use hya_native_v3_wire::domain::{FinishReason, Message, ModelRef, Part, PartId};
 use serde_json::{Value, json};
 
-use super::super::tests::native_library;
 use super::*;
 use crate::app::provider_kinds::ProviderKinds;
-
-fn catalog() -> &'static PreparedCatalog {
-    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let path = std::env::current_exe()
-            .unwrap()
-            .ancestors()
-            .map(|p| {
-                p.join(format!(
-                    "examples/{}test_v3_provider_peer{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ))
-            })
-            .find(|p| p.is_file())
-            .expect("Cargo must build the test peer example");
-        let manifest = r#"kind: Bundle
-schema_version: 2
-identity: { id: test/provider-peer, version: 1.0.0, publisher: test }
-runtime:
-  kind: native
-  abi_version: 3
-  required_interfaces:
-    - { interface_id: 2, min_revision: 1 }
-    - { interface_id: 203, min_revision: 2 }
-  optional_interfaces:
-    - { interface_id: 12, min_revision: 2 }
-  library: native/libprovider-peer.so
-  capabilities: [providers, rewriters, tools, services]
-"#;
-        let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join(path.file_name().unwrap());
-        let stripped = native_library::strip(&path, &out).is_ok();
-        let lib_bytes = std::fs::read(if stripped { &out } else { &path }).unwrap();
-        crate::bundle::prepare::prepare_package(BundleSource::new(
-            "test-provider-peer",
-            vec![
-                SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
-                SourceFile::new("native/libprovider-peer.so", lib_bytes),
-            ],
-        ))
-        .unwrap()
-    })
-}
 
 fn kinds() -> ProviderKinds {
     let bundle = &catalog().bundles()[0];
@@ -671,39 +626,5 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
     assert!(
         bare.contains("resource exhausted") && !bare.ends_with(": "),
         "unexpected bare status formatting: {bare}"
-    );
-}
-
-// The deadline passes while the bundle formats; its successful reply still counts.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
-    use crate::tool::post_write::PostWriteNormalizer;
-    let loaded = Arc::new(
-        crate::app::native_v3::load_raw(
-            &catalog().bundles()[0],
-            false,
-            &Arc::new(Flows::default()),
-            &Arc::new(OnceLock::new()),
-        )
-        .unwrap(),
-    );
-    let normalizer = crate::app::native_v3::rewrite::Normalizer {
-        peer: crate::app::native_v3::PeerSource::Eager(&loaded).peer(),
-        handle: 4,
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("late.txt");
-    std::fs::write(&file, "raw").unwrap();
-    let _deadline = crate::tool::deadline::install_scoped(Duration::from_millis(200));
-    let out = normalizer.normalize(dir.path(), &file).await;
-    loaded.shutdown().await;
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "normalized");
-    assert!(out.modified);
-    assert_eq!(
-        out.warnings,
-        [
-            "late formatter",
-            "post-write normalizer exceeded its deadline"
-        ]
     );
 }

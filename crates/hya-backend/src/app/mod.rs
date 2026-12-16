@@ -36,6 +36,12 @@ mod job_sink;
 /// SQLite remote-model cache (`$XDG_CACHE_HOME/hya/model_cache.db`).
 pub mod model_cache;
 #[cfg(unix)]
+mod native_generation;
+#[cfg(unix)]
+mod native_rpc;
+#[cfg(all(test, unix))]
+mod native_test_support;
+#[cfg(unix)]
 mod native_v3;
 /// Interactive OAuth login and access-token refresh.
 pub(crate) mod oauth;

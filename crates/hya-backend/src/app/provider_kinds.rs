@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::app::files::DirGuard;
 #[cfg(unix)]
-use crate::app::native_v3::Negotiated;
+use crate::app::native_generation::{Negotiated, model_provider::NativeKind};
 pub use crate::app::provider_loader::configured;
 use crate::bundle::Bundle;
 use crate::plugin::PluginHost;
@@ -22,12 +22,6 @@ pub struct ProviderKinds {
     codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
     process_kinds: BTreeMap<String, Arc<ProcessProviderKind>>,
     bundles: BTreeMap<String, Arc<BundleKinds>>,
-}
-#[cfg(unix)]
-pub(crate) struct NativeKind {
-    pub(crate) entry: ProviderKindEntry,
-    pub(crate) codec: Arc<dyn HostProtocol>,
-    pub(crate) aliases: Vec<String>,
 }
 pub(crate) struct ProcessProviderHost {
     pub(crate) host: Arc<PluginHost>,

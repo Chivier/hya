@@ -85,7 +85,7 @@ impl CachedBundleSource {
 
 #[cfg(unix)]
 pub(crate) struct NativeGeneration {
-    pub(crate) loaded: Arc<crate::app::native_v3::LazyLoaded>,
+    pub(crate) loaded: Arc<crate::app::native_rpc::LazyLoaded>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<super::governor::Instance>>,
@@ -120,7 +120,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
     #[cfg(unix)]
-    pub(crate) preload: Option<Arc<crate::app::native_v3::Negotiated>>,
+    pub(crate) preload: Option<Arc<crate::app::native_generation::Negotiated>>,
     pub(crate) preload_process: Option<Arc<ProcessProviderHost>>,
     #[cfg(unix)]
     pub(crate) defer_cached_services: bool,

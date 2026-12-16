@@ -26,10 +26,18 @@ use hya_native_v3_wire::{
     wire::{self as w, provider as p},
 };
 
-use super::{LazyLoaded, PROVIDER_PROTOCOL_MESSAGE_BYTES, Peer, box_async, rpc_error, scope_token};
-use crate::app::provider_kinds::NativeKind;
+use crate::app::native_rpc::{LazyLoaded, Peer, box_async, decode_json, rpc_error, scope_token};
+/// Maximum encoded control message size for large provider codec RPCs
+/// (`Protocol.Encode`, `Protocol.CompactRequest`, and their replies).
+const PROVIDER_PROTOCOL_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) use oauth::Flows;
+pub(crate) struct NativeKind {
+    pub(crate) entry: ProviderKindEntry,
+    pub(crate) codec: Arc<dyn HostProtocol>,
+    pub(crate) aliases: Vec<String>,
+}
+
+pub(in crate::app) use oauth::Flows;
 
 pub(super) fn registrations(
     bundle: &Bundle,
@@ -441,7 +449,7 @@ impl HostProtocol for Codec {
             let mut pkt = Packet::new(p::CompactReplyRequest { handle: self.handle, payload: None });
             pkt.message.payload = Some(attach_bytes(&mut pkt, MEDIA_JSON, body)?);
             let reply = self.peer.call(protocol::COMPACT_REPLY, pkt, None, None).await.map_err(wire_err)?;
-            match super::decode_json(&reply, reply.message.marker.as_ref()).map_err(wire_err)? {
+            match decode_json(&reply, reply.message.marker.as_ref()).map_err(wire_err)? {
                 Some(serde_json::Value::Array(items)) => Ok(items),
                 _ => Err(wire_err("compaction marker must carry self-contained input items")),
             }
@@ -604,17 +612,18 @@ mod oauth {
         net::TcpListener,
     };
 
-    use super::super::{
-        LazyLoaded, Peer, attach_json, box_async, decode_json, lock, offer_host_rpc, rpc_handler,
+    use crate::app::auth::decode_jwt_payload;
+    use crate::app::lock_unpoison as lock;
+    use crate::app::native_rpc::{
+        LazyLoaded, Peer, attach_json, box_async, decode_json, offer_host_rpc, rpc_handler,
         scope_token,
     };
-    use crate::app::oauth::decode_jwt_payload;
 
     #[derive(Default)]
-    pub(in crate::app::native_v3) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
+    pub(in crate::app) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
 
     impl Flows {
-        pub(in crate::app::native_v3) fn offer(self: &Arc<Self>) -> HostRpc {
+        pub(in crate::app) fn offer(self: &Arc<Self>) -> HostRpc {
             let flows = Arc::clone(self);
             let iface = Some((
                 "hya.native.v3.provider.OAuthHost",

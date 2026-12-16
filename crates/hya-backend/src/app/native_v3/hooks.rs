@@ -20,7 +20,8 @@ use hya_native_v3_wire::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{AppHostRuntime, Peer, PeerSource, attach_json_val, box_async, decode_json_as, lock};
+use super::{AppHostRuntime, PeerSource, lock};
+use crate::app::native_rpc::{Peer, attach_json_val, box_async, decode_json_as};
 
 type Input = b::intercept_request::Input;
 type Outcome = b::intercept_response::Outcome;
@@ -35,7 +36,8 @@ pub(super) mod observe {
     use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
     use serde::Serialize;
 
-    use crate::app::native_v3::{LazyLoaded, lock};
+    use crate::app::lock_unpoison as lock;
+    use crate::app::native_rpc::LazyLoaded;
 
     struct Resolved {
         conduit: Conduit,

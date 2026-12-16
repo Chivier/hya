@@ -35,7 +35,9 @@ use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 
 use super::*;
-use crate::tool_loader::Attachment;
+use crate::app::native_generation::{model_provider, reverse_route};
+use crate::tool_loader::{Attachment, CallOptions, RUNTIME_HOST_INTERFACES, V3Client};
+use hya_native_v3_wire::dispatch::provider::oauth_host;
 
 const ID: &str = "test/host-peer";
 
@@ -78,8 +80,7 @@ pub(in crate::app) fn prepared() -> &'static PreparedCatalog {
     CATALOG.get_or_init(|| prepare_host_peer(1))
 }
 
-#[path = "../../../../tests/fixtures/native_library.rs"]
-pub(super) mod native_library;
+use crate::app::native_test_support::native_library;
 
 fn host_peer_library_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
@@ -2391,4 +2392,32 @@ async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() 
     );
     assert!(started.message.turn_id.starts_with("turn_"));
     f.loaded().shutdown().await;
+}
+
+// The deadline passes while the bundle formats; its successful reply still counts.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
+    use crate::tool::post_write::PostWriteNormalizer;
+    let bundle = &crate::app::native_test_support::provider_catalog().bundles()[0];
+    let generation = Negotiated::load(bundle, false).unwrap();
+    let loaded = generation.loaded.get_or_load_sync().unwrap();
+    let normalizer = crate::app::native_v3::rewrite::Normalizer {
+        peer: crate::app::native_v3::PeerSource::Eager(&loaded).peer(),
+        handle: 4,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("late.txt");
+    std::fs::write(&file, "raw").unwrap();
+    let _deadline = crate::tool::deadline::install_scoped(Duration::from_millis(200));
+    let out = normalizer.normalize(dir.path(), &file).await;
+    loaded.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "normalized");
+    assert!(out.modified);
+    assert_eq!(
+        out.warnings,
+        [
+            "late formatter",
+            "post-write normalizer exceeded its deadline"
+        ]
+    );
 }
