@@ -21,7 +21,7 @@ pub use {
     compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField},
     hya_domain::domain::context::{ReasoningReplayPolicy, current_turn_start},
     request::{BatchEventStream, CompletionRequestView, RequestBodyCache, RequestCacheEntry},
-    router::ProviderRouter,
+    router::{ModelRouting, ProviderRouter, ResolvedRoute},
     types::*,
 };
 

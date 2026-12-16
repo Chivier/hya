@@ -18,7 +18,7 @@ use crate::engine::category::CategoryRegistry;
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::PublishedPermissionMode;
 use crate::engine::runtime_registry::{BundleCommandTemplate, RuntimeSnapshot};
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::store::ReducerRegistry;
 use crate::tool::ToolRegistrySnapshot;
 use hya_domain::domain::{ConfigGeneration, ModelRef, ToolSchema};
@@ -185,7 +185,7 @@ impl RuntimeGeneration {
 
     /// Provider router belonging to this generation.
     #[must_use]
-    pub fn provider_router(&self) -> &Arc<ProviderRouter> {
+    pub fn provider_router(&self) -> &Arc<dyn ModelRouting> {
         self.providers.router_arc()
     }
 

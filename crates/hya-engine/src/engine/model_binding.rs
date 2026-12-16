@@ -1,5 +1,5 @@
 //! Values pinned when a turn selects an agent, model and provider catalog.
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use hya_domain::domain::{AgentName, ModelRef};
 use std::{path::PathBuf, sync::Arc};
 
@@ -24,17 +24,17 @@ pub struct AgentSpec {
 }
 pub struct ProviderSnapshot {
     pub(super) generation: u64,
-    pub(super) router: Arc<ProviderRouter>,
+    pub(super) router: Arc<dyn ModelRouting>,
     pub(super) catalog: Arc<ProviderCatalogSnapshot>,
 }
 impl ProviderSnapshot {
-    pub fn router(&self) -> &ProviderRouter {
-        &self.router
+    pub fn router(&self) -> &dyn ModelRouting {
+        self.router.as_ref()
     }
     pub fn catalog(&self) -> &ProviderCatalogSnapshot {
         &self.catalog
     }
-    pub(crate) fn router_arc(&self) -> &Arc<ProviderRouter> {
+    pub(crate) fn router_arc(&self) -> &Arc<dyn ModelRouting> {
         &self.router
     }
     pub(crate) fn catalog_arc(&self) -> &Arc<ProviderCatalogSnapshot> {

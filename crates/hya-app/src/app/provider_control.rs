@@ -64,7 +64,7 @@ pub(crate) struct PreparedProviderPublication<'a> {
     manager: &'a ProviderManager,
     _guard: tokio::sync::MutexGuard<'a, Option<ModelsRev>>,
     kinds: Arc<ProviderKinds>,
-    router: Arc<crate::provider::ProviderRouter>,
+    router: Arc<dyn crate::provider::ModelRouting>,
     catalog: Arc<crate::provider::ProviderCatalogSnapshot>,
 }
 

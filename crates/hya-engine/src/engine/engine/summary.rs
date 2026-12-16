@@ -46,7 +46,7 @@ impl SessionEngine {
             TurnModels {
                 engine: self,
                 depth,
-                router,
+                router: router.as_ref(),
                 resolved: None,
                 cancel: None,
                 errors: &errors,
@@ -65,7 +65,7 @@ impl SessionEngine {
             message,
             model: &model,
             projection: &proj,
-            window: model_window(router, &model, generation.compact_max_context()),
+            window: model_window(router.as_ref(), &model, generation.compact_max_context()),
             overhead_tokens: 0,
             pressure: None,
             workdir: &workdir,

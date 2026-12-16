@@ -52,7 +52,7 @@ use crate::engine::{
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
 use crate::provider::{
-    CompletionRequest, ProviderCatalogSnapshot, ProviderError, ProviderRouter, ReasoningEffort,
+    CompletionRequest, ModelRouting, ProviderCatalogSnapshot, ProviderError, ReasoningEffort,
 };
 use crate::storage::{EngineStorage, StoragePorts};
 use crate::store::ports::{EffortPreferences, ProjectCatalog};
@@ -189,7 +189,7 @@ pub use super::model_binding::ProviderSnapshot;
 #[derive(Clone)]
 struct ProviderSnapshots(Arc<ArcSwap<ProviderSnapshot>>);
 impl ProviderSnapshots {
-    fn new(router: Arc<ProviderRouter>) -> Self {
+    fn new(router: Arc<dyn ModelRouting>) -> Self {
         let catalog = router.catalog_snapshot_arc().unwrap_or_else(|| {
             Arc::new(ProviderCatalogSnapshot::build(
                 router.catalog(),
@@ -358,7 +358,7 @@ impl SessionEngine {
 
     pub fn new(
         store: impl Into<StoragePorts>,
-        providers: Arc<ProviderRouter>,
+        providers: Arc<dyn ModelRouting>,
         runtime: Arc<RuntimeRegistry>,
         permission: PermissionPlane,
         bus: EventBus,
@@ -597,7 +597,7 @@ impl SessionEngine {
         pub fn permission_plane(&self) -> &PermissionPlane { &self.permission }
         pub fn provider_snapshot(&self) -> Arc<ProviderSnapshot> { self.providers.snapshot() }
         pub fn provider_catalog_snapshot(&self) -> Arc<ProviderCatalogSnapshot> { Arc::clone(&self.provider_snapshot().catalog) }
-        pub fn provider_router(&self) -> Arc<ProviderRouter> { Arc::clone(&self.provider_snapshot().router) }
+        pub fn provider_router(&self) -> Arc<dyn ModelRouting> { Arc::clone(&self.provider_snapshot().router) }
         pub fn get_transient_state(&self, b: &str, s: SessionId, k: &str) -> Option<Value> { host_runtime::get_transient(&self.transient_state, b, s, k) }
         pub fn set_transient_state(&self, b: &str, s: SessionId, k: &str, v: Option<Value>) { host_runtime::set_transient(&self.transient_state, b, s, k, v); }
         pub fn subscribe_transient_state(&self, b: &str, s: SessionId, k: &str) -> tokio::sync::watch::Receiver<Option<Value>> { host_runtime::subscribe_transient(&self.transient_state, b, s, k) }
@@ -705,7 +705,7 @@ impl SessionEngine {
         let b = match self.active_turn_binding(s) {
             Some(b) => b,
             None => {
-                self.bind_session_runtime_with_router(s, &wd, &router)
+                self.bind_session_runtime_with_router(s, &wd, router.as_ref())
                     .await?
             }
         };
@@ -942,7 +942,7 @@ impl SessionEngine {
     }
     pub fn publish_provider_catalog(
         &self,
-        providers: Arc<ProviderRouter>,
+        providers: Arc<dyn ModelRouting>,
         catalog: Arc<ProviderCatalogSnapshot>,
     ) {
         self.providers.0.rcu(|cur| {

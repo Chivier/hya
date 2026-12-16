@@ -46,7 +46,7 @@ use crate::engine::{AgentResourcePolicy, TurnBinding};
 use crate::provider::RequestBodyCache;
 use crate::provider::router::{BatchEventStream, CompletionRequestView, ResolvedRoute};
 use crate::provider::{
-    Capabilities, CompletionRequest, ProviderError, ProviderRetryClass, ProviderRouter,
+    Capabilities, CompletionRequest, ModelRouting, ProviderError, ProviderRetryClass,
     ReasoningEffort,
 };
 use crate::tool::deadline::{self, Stage};
@@ -611,9 +611,7 @@ pub(super) mod rewrite_host {
     use crate::engine::hooks::{
         NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
     };
-    use crate::provider::{
-        CompletionRequest, ProviderError, ProviderRouter, router::ResolvedRoute,
-    };
+    use crate::provider::{CompletionRequest, ModelRouting, ProviderError, router::ResolvedRoute};
     use crate::tool::rewrite::{
         CompactionEnd, CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError,
         Transcript, effective_compact_window,
@@ -622,7 +620,7 @@ pub(super) mod rewrite_host {
     const SUMMARIZE_TIMEOUT: Duration = Duration::from_secs(120);
 
     pub(in crate::engine::engine) fn model_window(
-        r: &ProviderRouter,
+        r: &dyn ModelRouting,
         m: &ModelRef,
         cap: u32,
     ) -> Option<ModelWindow> {
@@ -747,7 +745,7 @@ pub(super) mod rewrite_host {
     pub(in crate::engine::engine) struct TurnModels<'a> {
         pub(in crate::engine::engine) engine: &'a SessionEngine,
         pub(in crate::engine::engine) depth: u32,
-        pub(in crate::engine::engine) router: &'a ProviderRouter,
+        pub(in crate::engine::engine) router: &'a dyn ModelRouting,
         pub(in crate::engine::engine) resolved: Option<(&'a ModelRef, Option<&'a ResolvedRoute>)>,
         pub(in crate::engine::engine) cancel: Option<&'a CancellationToken>,
         pub(in crate::engine::engine) errors: &'a HostErrors,
@@ -1004,12 +1002,12 @@ pub(super) enum TurnActivation {
 }
 
 struct TurnRoutes {
-    router: Arc<ProviderRouter>,
+    router: Arc<dyn ModelRouting>,
     resolved: HashMap<ModelRef, Option<Arc<ResolvedRoute>>>,
 }
 
 impl TurnRoutes {
-    fn new(router: Arc<ProviderRouter>) -> Self {
+    fn new(router: Arc<dyn ModelRouting>) -> Self {
         Self {
             router,
             resolved: HashMap::new(),
@@ -1941,7 +1939,7 @@ impl SessionEngine {
                     store: self.store(),
                     emit: &emit,
                     complete: Some(self),
-                    provider: &provider,
+                    provider: provider.as_ref(),
                     session,
                     message,
                 };
@@ -2033,8 +2031,12 @@ impl SessionEngine {
         let binding = match self.active_turn_binding(s) {
             Some(b) => b,
             None => {
-                self.bind_session_runtime_with_router(s, &session_workdir(agent, &proj), router)
-                    .await?
+                self.bind_session_runtime_with_router(
+                    s,
+                    &session_workdir(agent, &proj),
+                    router.as_ref(),
+                )
+                .await?
             }
         };
         let sid = proj.session.agent.as_ref().unwrap_or(&agent.name).as_str();
@@ -2770,7 +2772,13 @@ impl EngineHarness<'_> {
         let fresh = match self
             .tc
             .engine
-            .rebind_round_catalog(&self.tc.binding, cat_gen, proj, &self.routes.router, pc)
+            .rebind_round_catalog(
+                &self.tc.binding,
+                cat_gen,
+                proj,
+                self.routes.router.as_ref(),
+                pc,
+            )
             .await
         {
             Ok(None) => return Ok(false),
@@ -3079,7 +3087,7 @@ impl Harness for EngineHarness<'_> {
             let models = rewrite_host::TurnModels {
                 engine: &self.engine,
                 depth: self.depth,
-                router: &self.routes.router,
+                router: self.routes.router.as_ref(),
                 resolved: Some((&self.model, route.as_deref())),
                 cancel: Some(&self.cancel),
                 errors: &errors,

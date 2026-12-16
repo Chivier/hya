@@ -14,7 +14,7 @@ use crate::engine::{
     AgentDefinition, AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry,
     SessionEngine, TurnBinding, resolve_configured_agent_model,
 };
-use crate::provider::{ProviderModel, ProviderRouter};
+use crate::provider::{ModelRouting, ProviderModel};
 use crate::store::{AgentModelPreference, SessionStore, StoreError};
 
 type Res<T = ()> = Result<T, AgentModelControlError>;
@@ -158,7 +158,7 @@ impl PersistentAgentModelControl {
             })?;
         Ok(effective(
             &self.categories,
-            &self.engine.provider_router(),
+            self.engine.provider_router().as_ref(),
             base,
             binding.agent_model_preference(def.stable_id),
             &def,
@@ -287,7 +287,7 @@ impl PersistentAgentModelControl {
             .map(|a| {
                 self.project(
                     b,
-                    &r,
+                    r.as_ref(),
                     &ms,
                     base,
                     b.agent_model_preference(a.stable_id),
@@ -307,7 +307,15 @@ impl PersistentAgentModelControl {
     ) -> Result<pb::AgentModelState, ApiError> {
         let p = self.set_and_publish(b, id, pref).await?;
         let (a, r) = (def_of(b, id)?, self.engine.provider_router());
-        Ok(self.project(b, &r, &r.catalog(), base, p.as_ref(), a, self.cfg_path()))
+        Ok(self.project(
+            b,
+            r.as_ref(),
+            &r.catalog(),
+            base,
+            p.as_ref(),
+            a,
+            self.cfg_path(),
+        ))
     }
 
     pub async fn save_configuration(
@@ -343,7 +351,7 @@ impl PersistentAgentModelControl {
         let fresh = b.clone().with_agent_model_configuration(cfg.clone());
         Ok(self.project(
             &fresh,
-            &r,
+            r.as_ref(),
             &ms,
             base,
             fresh.agent_model_preference(id),
@@ -356,7 +364,7 @@ impl PersistentAgentModelControl {
     fn project(
         &self,
         b: &TurnBinding,
-        r: &ProviderRouter,
+        r: &dyn ModelRouting,
         ms: &[ProviderModel],
         base: &ModelRef,
         pref: Option<&ModelRef>,
@@ -435,7 +443,7 @@ fn check_avail(ms: &[ProviderModel], id: &AgentModelIdentity) -> Res {
 
 fn effective(
     cats: &CategoryRegistry,
-    r: &ProviderRouter,
+    r: &dyn ModelRouting,
     base: &ModelRef,
     pref: Option<&ModelRef>,
     a: &AgentDefinition<'_>,

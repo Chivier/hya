@@ -7,7 +7,7 @@ use hya_domain::domain::SessionId;
 use std::{sync::Arc, time::Duration};
 
 use super::bundle_sessions::BundleSessions;
-use crate::provider::ProviderRouter;
+use crate::provider::ModelRouting;
 
 pub(super) fn pinned(
     sessions: &BundleSessions,
@@ -17,10 +17,10 @@ pub(super) fn pinned(
     sessions.pinned_generation(root)
 }
 impl SessionEngine {
-    /// Wait-free lookup of the [`ProviderRouter`] belonging to `session`'s
+    /// Wait-free lookup of the [`ModelRouting`] belonging to `session`'s
     /// pinned generation (or the latest published generation when `None` or unpinned).
     #[must_use]
-    pub fn provider_router_for_session(&self, session: Option<SessionId>) -> Arc<ProviderRouter> {
+    pub fn provider_router_for_session(&self, session: Option<SessionId>) -> Arc<dyn ModelRouting> {
         Arc::clone(self.generation_for_session(session).provider_router())
     }
     pub fn bundle_session_idle_secs(&self) -> u64 {

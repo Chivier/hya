@@ -25,8 +25,8 @@ use crate::app::{
 use crate::plugin::{config::PluginEntry, mcp::McpServerConfig};
 use crate::provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure as CF, ExposeSecret as _, HttpProvider,
-    ModelCatalogSource as MCS, ModelCompat, ModelCost, ModelLimitOverride, OAuthError, Protocol,
-    ProviderAccountCandidate, ProviderAuthFlow, ProviderAuthState as PAS,
+    ModelCatalogSource as MCS, ModelCompat, ModelCost, ModelLimitOverride, ModelRouting,
+    OAuthError, Protocol, ProviderAccountCandidate, ProviderAuthFlow, ProviderAuthState as PAS,
     ProviderCatalogResult as PCR, ProviderCatalogSnapshot as Snap, ProviderCatalogSource as PCS,
     ProviderCatalogState, ProviderDiscoveryOutcome as PDO, ProviderError as PE, ProviderModel,
     ProviderRouter, ReasoningEffort, ResolvedAccount, RetryConfig, RouteCredential, SecretString,
@@ -1944,7 +1944,7 @@ fn prep_local(m: &mut ModelsFile) -> (bool, BTreeSet<String>) {
 }
 
 fn splice(
-    cur: Option<(&Snap, &ProviderRouter)>,
+    cur: Option<(&Snap, &dyn ModelRouting)>,
     replaced: &BTreeSet<String>,
     mut plans: Vec<Plan>,
     req_def: Option<ModelRef>,
@@ -1979,9 +1979,11 @@ fn splice(
     let mut router = match cur {
         Some((c, r)) => {
             let had_off = c.models().iter().all(|m| m.source == MCS::Offline);
-            let mut r = r.clone();
-            r.retain(|p| !(replaced.contains(p.id()) || (had_off && p.id() == "hya")));
-            r
+            r.providers()
+                .iter()
+                .filter(|p| !(replaced.contains(p.id()) || (had_off && p.id() == "hya")))
+                .cloned()
+                .collect::<ProviderRouter>()
         }
         None => ProviderRouter::new(),
     };
@@ -2170,7 +2172,7 @@ pub(crate) fn update_pending(pending: &mut Vec<PendingCatalogDiscovery>) -> anyh
 pub async fn refresh_pending_catalogs(
     pending: Vec<PendingCatalogDiscovery>,
     cur: &Snap,
-    cur_router: &ProviderRouter,
+    cur_router: &dyn ModelRouting,
 ) -> anyhow::Result<(ProviderRouter, Arc<Snap>)> {
     let replaced: BTreeSet<_> = pending.iter().map(|e| e.provider_id.clone()).collect();
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
@@ -2231,7 +2233,7 @@ pub async fn rebuild_providers(
     ids: Option<&BTreeSet<String>>,
     mode: DiscoverMode,
     cur: &Snap,
-    cur_router: &ProviderRouter,
+    cur_router: &dyn ModelRouting,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
     let (mut selected, mut local, mut implicit_local) = (Vec::new(), false, BTreeSet::new());

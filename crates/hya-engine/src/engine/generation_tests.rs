@@ -22,7 +22,7 @@ use crate::engine::{
     RuntimeSourceId, RuntimeSourceKind, RuntimeSourceOwner, SessionEngine, SessionGenerationInfo,
     SessionRebindError,
 };
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
 
 const OLD_COMPACT_CONTEXT: u32 = 4_000;
@@ -102,7 +102,7 @@ fn empty_bundle_source(
 }
 
 async fn make_engine(
-    router: Arc<ProviderRouter>,
+    router: Arc<dyn ModelRouting>,
 ) -> (Arc<SessionEngine>, Arc<RuntimeRegistry>, SessionStore) {
     let store = SessionStore::connect(":memory:").await.unwrap();
     let bus = EventBus::new(64);
@@ -135,9 +135,64 @@ fn create_spec(parent: Option<SessionId>, workdir: &std::path::Path) -> CreateSe
 }
 
 #[tokio::test]
+async fn on_demand_routing_drives_real_turns_until_session_rebind() {
+    use crate::fixtures::TestTurn as _;
+    use crate::provider::{Provider, ResolvedRoute};
+    use crate::provider_test_support::{FakeProvider, FakeStep};
+    use hya_domain::domain::{FinishReason, ModelRef};
+
+    // Deliberately has no provider list, catalog or router cache.
+    struct OnDemand(Arc<dyn Provider>);
+    impl ModelRouting for OnDemand {
+        fn route(&self, model: &ModelRef) -> Option<Arc<ResolvedRoute>> {
+            if model.as_str() != "hya/offline" {
+                return None;
+            }
+            ResolvedRoute::for_model(self.0.clone(), model)
+        }
+    }
+    let provider = || {
+        Arc::new(FakeProvider::scripted(vec![
+            FakeStep::Text("done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]))
+    };
+    let (v1, v2) = (provider(), provider());
+    let (engine, _, _) = make_engine(Arc::new(OnDemand(v1.clone()))).await;
+    let router = engine.provider_router();
+    assert!(router.providers().is_empty());
+    assert!(router.resolve(&"unknown".into()).is_none());
+    assert!(
+        router
+            .capabilities(&"hya/offline".into())
+            .unwrap()
+            .streaming_tool_calls
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let session = engine.create(create_spec(None, dir.path())).await.unwrap();
+    let agent = crate::fixtures::agent("main", "hya/offline", dir.path().into());
+    engine.publish_provider_catalog(
+        Arc::new(OnDemand(v2.clone())),
+        Arc::new(ProviderCatalogSnapshot::build([], [], None)),
+    );
+    for (before, after) in [(1, 0), (1, 1)] {
+        engine.admit_ok(session, "hello".into()).await;
+        let finish = engine
+            .run_turn(session, &agent, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(finish, FinishReason::Stop);
+        assert_eq!((v1.requests().len(), v2.requests().len()), (before, after));
+        if after == 0 {
+            engine.rebind_session_generation(session).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind() {
     let dir = tempfile::tempdir().unwrap();
-    let router_v1 = Arc::new(ProviderRouter::new());
+    let router_v1: Arc<dyn ModelRouting> = Arc::new(ProviderRouter::new());
     let (engine, runtime, store) = make_engine(Arc::clone(&router_v1)).await;
 
     // Publish Generation 1 with bundle owner probe + reducer v1.
@@ -177,7 +232,7 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
     ));
 
     // Live upgrade to Generation 2: new provider router, new config, new reducer, new bundle source.
-    let router_v2 = Arc::new(ProviderRouter::new());
+    let router_v2: Arc<dyn ModelRouting> = Arc::new(ProviderRouter::new());
     let reg_v2 =
         ReducerRegistry::new(vec![TagReducer::new("acme.gen", "sha256:v2", "v2")]).unwrap();
     engine.publish_provider_catalog(
@@ -322,7 +377,7 @@ async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind
 #[tokio::test]
 async fn interrupt_and_restart_rotates_root_but_child_cancel_does_not() {
     let dir = tempfile::tempdir().unwrap();
-    let router_v1 = Arc::new(ProviderRouter::new());
+    let router_v1: Arc<dyn ModelRouting> = Arc::new(ProviderRouter::new());
     let (engine, _runtime, _store) = make_engine(Arc::clone(&router_v1)).await;
 
     let s1 = engine.create(create_spec(None, dir.path())).await.unwrap();
@@ -333,7 +388,7 @@ async fn interrupt_and_restart_rotates_root_but_child_cancel_does_not() {
         .unwrap();
 
     // Publish Generation 2.
-    let router_v2 = Arc::new(ProviderRouter::new());
+    let router_v2: Arc<dyn ModelRouting> = Arc::new(ProviderRouter::new());
     engine.publish_provider_catalog(
         Arc::clone(&router_v2),
         Arc::new(ProviderCatalogSnapshot::build([], [], None)),

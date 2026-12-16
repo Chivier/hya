@@ -20,7 +20,7 @@ impl AppHostRuntime {
     // Native title/summarizer bundles report usage after a host-model call.
     // Their event names the model returned by that call. Price the side call
     // before it enters the log, not when rebuilding projections.
-    fn price_side_call(router: &crate::provider::ProviderRouter, event: &mut Event) {
+    fn price_side_call(router: &dyn crate::provider::ModelRouting, event: &mut Event) {
         if let Event::UsageRecorded {
             model,
             purpose:
@@ -76,7 +76,7 @@ impl ports::SessionCommit for AppHostRuntime {
             let mut events = events;
             if let Ok(engine) = self.engine() {
                 let router = engine.provider_router_for_session(Some(session));
-                for event in &mut events { Self::price_side_call(&router, event); }
+                for event in &mut events { Self::price_side_call(router.as_ref(), event); }
             }
             let app = self.storage.append_events(session, claim, events).await?;
             self.publish_and_close_archived(&app).await;
@@ -88,7 +88,7 @@ impl ports::SessionCommit for AppHostRuntime {
             if let Ok(engine) = self.engine() {
                 for (sid, event) in &mut batch.events {
                     let router = engine.provider_router_for_session(Some(*sid));
-                    Self::price_side_call(&router, event);
+                    Self::price_side_call(router.as_ref(), event);
                 }
             }
             let app = self.storage.append_batch(batch).await?;

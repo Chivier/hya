@@ -216,7 +216,7 @@ async fn host_runtime_config_catalog_and_model_handoff() {
         let engine = Arc::new(
             SessionEngine::new(
                 store.clone(),
-                Arc::clone(&router),
+                router.clone(),
                 Arc::new(RuntimeRegistry::from_snapshot(
                     ToolRegistry::default().snapshot(),
                     Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap()),
@@ -385,7 +385,7 @@ async fn model_call_rejects_json_schema_and_unknown_reasoning_effort() {
     let cat = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
-        Arc::clone(&router),
+        router.clone(),
         Arc::new(RuntimeRegistry::from_snapshot(
             ToolRegistry::default().snapshot(),
             Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap()),

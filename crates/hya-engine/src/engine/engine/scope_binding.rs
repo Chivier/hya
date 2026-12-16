@@ -13,7 +13,7 @@ pub use crate::engine::catalog_scope::CatalogScopeCacheConfig;
 use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{BundleApiError, RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
-use crate::provider::ProviderRouter;
+use crate::provider::ModelRouting;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
@@ -283,8 +283,12 @@ impl SessionEngine {
             .await
     }
     pub async fn bind_session_runtime(&self, s: Sid, w: &Path) -> R<TurnBinding> {
-        self.bind_session_runtime_with_router(s, w, &self.provider_router_for_session(Some(s)))
-            .await
+        self.bind_session_runtime_with_router(
+            s,
+            w,
+            self.provider_router_for_session(Some(s)).as_ref(),
+        )
+        .await
     }
     pub async fn catalog_diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
         match &self.catalog_refresh {
@@ -387,7 +391,7 @@ impl SessionEngine {
         &self,
         s: Sid,
         w: &Path,
-        r: &ProviderRouter,
+        r: &dyn ModelRouting,
     ) -> R<TurnBinding> {
         let p = self.require_proj(s, "session").await?;
         self.bind_projected(
@@ -521,7 +525,7 @@ impl SessionEngine {
         b: &TurnBinding,
         obs: &mut Option<(u64, u64)>,
         p: &Projection,
-        r: &ProviderRouter,
+        r: &dyn ModelRouting,
         pchanged: bool,
     ) -> R<Option<TurnBinding>> {
         // Strict generation isolation: mid-turn rounds never cross to a newer
@@ -746,7 +750,7 @@ impl SessionEngine {
         s: Sid,
         p: &Projection,
         w: &Path,
-        router: Option<&ProviderRouter>,
+        router: Option<&dyn ModelRouting>,
         o: BindOpts<'_>,
     ) -> R<TurnBinding> {
         let root = self.bundle_root(s).await?;
@@ -766,7 +770,7 @@ impl SessionEngine {
             Some(r) => r,
             None => {
                 owned_router = self.provider_router_for_session(Some(s));
-                &owned_router
+                owned_router.as_ref()
             }
         };
         Ok(b.with_session_agent_models(

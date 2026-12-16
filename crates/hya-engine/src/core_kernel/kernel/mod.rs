@@ -12,9 +12,7 @@ mod workspace;
 
 use crate::{
     core_kernel::error::CoreError,
-    provider::{
-        CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
-    },
+    provider::{CompletionRequest, ModelRouting, invalid_tool_arguments, router::BatchEventStream},
     storage::WorkspaceStorage,
     tool::{ToolError, rewrite::SessionLog},
 };
@@ -154,7 +152,7 @@ pub struct Scope<'a> {
     pub store: &'a dyn WorkspaceStorage,
     pub emit: &'a dyn Emit,
     pub complete: Option<&'a dyn CompleteText>,
-    pub provider: &'a ProviderRouter,
+    pub provider: &'a dyn ModelRouting,
     pub session: SessionId,
     pub message: MessageId,
 }

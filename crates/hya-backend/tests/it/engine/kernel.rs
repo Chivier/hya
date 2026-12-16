@@ -5280,10 +5280,8 @@ async fn reasoning_drop_check_uses_the_serving_route() {
         let engine = fx.engine().await;
         let publish = |entry: Envelope| {
             if case == "live" && matches!(entry.event, Event::StepFinished { step: 0, .. }) {
-                engine.publish_provider_catalog(
-                    Arc::clone(&reloaded),
-                    engine.provider_catalog_snapshot(),
-                );
+                engine
+                    .publish_provider_catalog(reloaded.clone(), engine.provider_catalog_snapshot());
             }
         };
         fx.turn_with_publish("work", &CancellationToken::new(), &publish)
