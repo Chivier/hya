@@ -42,6 +42,7 @@ pub mod context_tokens;
 pub mod effects;
 /// Canonical streaming `Event` enum and ordered `Envelope`.
 pub mod event;
+mod file_state;
 /// Tool hook matchers and modes.
 pub mod hook_matcher;
 /// Strong id newtypes.
@@ -58,8 +59,11 @@ pub mod permission;
 pub mod project;
 /// Idempotent event-log reducer (`Projection`).
 pub mod projection;
-/// File snapshot and revert value types.
-pub mod revert;
+/// File snapshots and the state of a reverted session.
+pub mod revert {
+    pub use super::file_state::{FileChange, FileChangeRecord, FileRestore, FileState};
+    pub use super::projection::RevertProjection;
+}
 /// Default session titles.
 pub mod title;
 /// Session todo rows.
@@ -72,6 +76,7 @@ pub mod tool_error;
 pub mod usage;
 
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
+pub use file_state::{FileChange, FileChangeRecord, FileRestore, FileState};
 pub use ids::{
     ActorClaim, ActorEpoch, ConfigGeneration, EventSeq, MemberId, MessageId, OperationId,
     OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
@@ -88,7 +93,6 @@ pub use projection::{
     ProjectionExtensionState, ProjectionReducer, ProjectionReducerRegistry, RevertProjection,
     SessionArchiveError, SessionProjection, session_archive_event,
 };
-pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState};
 pub use todo::{TodoItem, TodoStatus};
 pub use tool_error::{Action, PermissionError, Resource, ToolError};
 pub use usage::{

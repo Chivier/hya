@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::file_state::{FileChange, FileRestore};
 use crate::domain::ids::{
     ConfigGeneration, EventSeq, MessageId, PartId, ProjectId, SessionId, ToolCallId,
 };
@@ -13,7 +14,6 @@ use crate::domain::model::{AgentName, ModelRef, ToolName};
 use crate::domain::permission::{
     PermissionBatch, PermissionGrant, PermissionRevocation, ToolAuthorization,
 };
-use crate::domain::revert::{FileChange, FileRestore};
 
 str_enum! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]

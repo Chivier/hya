@@ -2,6 +2,7 @@ use crate::core_kernel::CoreError;
 use crate::engine::runtime_registry::RuntimeRegistry;
 use futures::future::BoxFuture;
 pub use hya_runtime_catalog::catalog_scope::*;
+pub use hya_runtime_catalog::runtime_registry::ScopeOverlay;
 use std::path::{Path, PathBuf};
 
 pub async fn resolve_project(

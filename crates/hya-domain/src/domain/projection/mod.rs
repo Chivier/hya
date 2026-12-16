@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::event::{Envelope, Event, FileStamp, SessionKind};
+use crate::domain::file_state::{FileChangeRecord, FileRestore};
 use crate::domain::ids::{
     ConfigGeneration, EventSeq, MessageId, PartId, ProjectId, SessionId, ToolCallId,
 };
 use crate::domain::message::{FinishCause, FinishReason, Role, TokenUsage, ToolPartState};
 use crate::domain::model::{AgentName, ModelRef, ToolName};
 use crate::domain::permission::{PermissionGrant, PermissionGrantScope};
-use crate::domain::revert::{FileChangeRecord, FileRestore};
 use crate::domain::usage::{CostTotal, MessageUsage, SessionUsage};
 
 /// Targeted state access for host projection reducers.

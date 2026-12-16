@@ -163,7 +163,7 @@ async fn only_one_guarded_writer_commits_and_a_lost_race_leaves_no_blob() {
 
 #[tokio::test]
 async fn a_host_can_reuse_the_catalog_without_retaining_a_disconnected_engine() {
-    use hya_engine::engine::{CatalogScope, ScopeOverlay};
+    use hya_engine::engine::{CatalogScope, catalog_scope::ScopeOverlay};
     use hya_engine::storage::StoragePorts;
 
     let log = Arc::new(Journal::default());
