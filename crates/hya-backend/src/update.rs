@@ -86,6 +86,14 @@ impl ProgressEmitter {
         self.version = version.into();
     }
 
+    fn step(&self, phase: &str, percent: u32, detail: &str) {
+        self.emit(phase, percent, detail, false, None);
+    }
+
+    fn complete(&self, detail: &str) {
+        self.emit("complete", 100, detail, true, None);
+    }
+
     fn emit(&self, phase: &str, percent: u32, detail: &str, done: bool, error: Option<&str>) {
         if !self.json_progress {
             return;
@@ -2595,7 +2603,7 @@ async fn run_rollback(
     db: Option<&str>,
     progress: &mut ProgressEmitter,
 ) -> Result<()> {
-    progress.emit("rollback", 10, "acquiring update lock", false, None);
+    progress.step("rollback", 10, "acquiring update lock");
     let prep = prepare_release_prefix(args.prefix.as_deref())?;
     let prev_link = install_layout::previous_link(&prep.prefix);
     let cur_link = install_layout::current_link(&prep.prefix);
@@ -2743,7 +2751,7 @@ async fn run_rollback(
 
     let running = running_servers(db).await?;
     if !running.is_empty() {
-        progress.emit("freezing", 25, "freezing running daemons", false, None);
+        progress.step("freezing", 25, "freezing running daemons");
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
     }
 
@@ -2753,13 +2761,7 @@ async fn run_rollback(
     // the snapshot file.
     let mut inverse_registry_rb: Option<UpdateRegistryRollback> = None;
     if let Some(rb) = snapshot_to_apply {
-        progress.emit(
-            "rollback",
-            40,
-            "restoring bundle registry snapshot",
-            false,
-            None,
-        );
+        progress.step("rollback", 40, "restoring bundle registry snapshot");
         let apply_res = async {
             if let Some(reg) = admin::existing_registry().await? {
                 match reg.rollback_update_plan_checked(&rb).await? {
@@ -2836,12 +2838,10 @@ async fn run_rollback(
     };
 
     if !running.is_empty() {
-        progress.emit(
+        progress.step(
             "handoff",
             60,
             "switching running daemons back to previous release",
-            false,
-            None,
         );
         if let Err((err, switched)) = canary_upgrade_servers(
             &prev_exe,
@@ -2879,13 +2879,7 @@ async fn run_rollback(
         }
     }
 
-    progress.emit(
-        "activating",
-        85,
-        "swapping current and previous symlinks",
-        false,
-        None,
-    );
+    progress.step("activating", 85, "swapping current and previous symlinks");
     let activate_res = activate_with_snapshot(&saved_rb_path, |snapshot| {
         if let Some(ref inv) = inverse_registry_rb {
             let bytes = serde_json::to_vec_pretty(inv)
@@ -2922,13 +2916,7 @@ async fn run_rollback(
     if inverse_registry_rb.is_none() {
         let _ = fs::remove_file(&saved_rb_path);
     }
-    progress.emit(
-        "complete",
-        100,
-        &format!("rolled back to hya {prev_version}"),
-        true,
-        None,
-    );
+    progress.complete(&format!("rolled back to hya {prev_version}"));
     if !args.json_progress {
         println!("Rolled back to hya {prev_version}");
     }
@@ -3039,12 +3027,10 @@ async fn run_upgrade(
     bundles_mode: UpdateBundlesMode,
     progress: &mut ProgressEmitter,
 ) -> Result<()> {
-    progress.emit(
+    progress.step(
         "checking",
         5,
         "preparing install prefix and verifying release",
-        false,
-        None,
     );
     let prep = prepare_release_prefix(args.prefix.as_deref())?;
     let requested = args
@@ -3059,13 +3045,7 @@ async fn run_upgrade(
         progress.set_version(v.version.strip_prefix('v').unwrap_or(&v.version));
     }
 
-    progress.emit(
-        "staging",
-        20,
-        "staging immutable release directory",
-        false,
-        None,
-    );
+    progress.step("staging", 20, "staging immutable release directory");
     let staged = stage_immutable_release(&prep.prefix, &requested, args.force, verified.as_ref())?;
     // Do this before preflight takes its generation snapshot, including on a no-op update.
     if args.prefix.is_none() && bundles_mode != UpdateBundlesMode::None {
@@ -3094,7 +3074,7 @@ async fn run_upgrade(
             preflight_plan(&pf_args, &plan_path, bundles_mode).await?;
             preflight_commit(&plan_path, None, false).await?;
         }
-        progress.emit("complete", 100, "already up to date", true, None);
+        progress.complete("already up to date");
         return Ok(());
     };
     progress.set_version(&staged.version);
@@ -3111,7 +3091,7 @@ async fn run_upgrade(
 
     // Phase 2: Lock-free `update-preflight --plan` (with automatic fallback to legacy 1-byte UDS
     // when downgrading to an older release binary that predates `--plan`).
-    progress.emit("preflight", 40, "planning bundle upgrades", false, None);
+    progress.step("preflight", 40, "planning bundle upgrades");
     let pf_tmp = tempfile::tempdir()?;
     let plan_path = pf_tmp.path().join("plan.json");
     let rb_path = pf_tmp.path().join("rollback.json");
@@ -3187,23 +3167,11 @@ async fn run_upgrade(
 
     // Phase 3: Freeze running daemons, then execute microsecond CAS `update-preflight --commit`.
     if !running.is_empty() {
-        progress.emit(
-            "freezing",
-            55,
-            "freezing running daemon reloaders",
-            false,
-            None,
-        );
+        progress.step("freezing", 55, "freezing running daemon reloaders");
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
     }
 
-    progress.emit(
-        "committing",
-        62,
-        "committing bundle registry plan",
-        false,
-        None,
-    );
+    progress.step("committing", 62, "committing bundle registry plan");
     let commit_out = preflight_command(&new_exe)?
         .arg("--commit")
         .arg(&plan_path)
@@ -3269,12 +3237,10 @@ async fn run_upgrade(
 
     // Phase 4: Staged Canary Handoff — upgrade all running daemons BEFORE flipping `current`!
     if !running.is_empty() {
-        progress.emit(
+        progress.step(
             "handoff",
             75,
             "performing zero-downtime Tier 2 daemon handoff",
-            false,
-            None,
         );
         if let Err((err, _switched)) = canary_upgrade_servers(
             &new_exe,
@@ -3285,12 +3251,10 @@ async fn run_upgrade(
         )
         .await
         {
-            progress.emit(
+            progress.step(
                 "rollback",
                 80,
                 "handoff failed; rolling back daemons and bundle registry",
-                false,
-                None,
             );
             let rb_errs = compensate().await?;
             if rb_errs.is_empty() {
@@ -3302,12 +3266,10 @@ async fn run_upgrade(
 
     // Phase 5: Durably persist any registry rollback snapshot, migrate any legacy flat prefix,
     // and atomically flip `previous`, `current`, `bin/*`, and shipped `bundles/`.
-    progress.emit(
+    progress.step(
         "activating",
         90,
         "atomically switching active release symlinks",
-        false,
-        None,
     );
     let activate_res = activate_with_snapshot(&saved_rb, |snapshot| {
         let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
@@ -3330,12 +3292,10 @@ async fn run_upgrade(
     });
     if let Err(err) = activate_res {
         if has_registry_rollback || !running.is_empty() {
-            progress.emit(
+            progress.step(
                 "rollback",
                 92,
                 "activation failed; rolling back daemons and bundle registry",
-                false,
-                None,
             );
             let rb_errs = compensate().await?;
             if !rb_errs.is_empty() {
@@ -3356,13 +3316,7 @@ async fn run_upgrade(
             .await;
     }
 
-    progress.emit(
-        "complete",
-        100,
-        &format!("updated to hya {}", staged.version),
-        true,
-        None,
-    );
+    progress.complete(&format!("updated to hya {}", staged.version));
     if !args.json_progress {
         println!(
             "Updated hya to {} ({})",
@@ -3433,13 +3387,7 @@ async fn finish_with_legacy_preflight(
             activate_immutable_release(&prep.prefix, &staged.release_id)?;
             staged.committed = true;
             let _ = install_layout::gc_releases_locked(&prep.prefix);
-            progress.emit(
-                "complete",
-                100,
-                &format!("updated to hya {}", staged.version),
-                true,
-                None,
-            );
+            progress.complete(&format!("updated to hya {}", staged.version));
             Ok(())
         }
         Err((err, _switched)) => {
