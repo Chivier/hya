@@ -585,7 +585,7 @@ async fn large_runtime_catalogs_stream_without_trusting_cached_files()
     let payload = vec![0xa5; 512 * 1024];
     let (prep, candidate) = native_cli_candidate("test/large", "1.0.0", "large", &payload, [3; 32]);
     let bytes = &candidate.prepared_bytes;
-    let stripped = PreparedCatalog::try_decode_native_metadata(
+    let stripped = crate::bundle::try_decode_native_metadata(
         bytes.len(),
         prep.digest(),
         None,
@@ -1120,12 +1120,12 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
     };
     let n = prep.bytes().len();
     let check = |file, sha: &[u8; 32]| {
-        PreparedCatalog::try_decode_native_metadata(n, prep.digest(), Some((file, sha)), read)
+        crate::bundle::try_decode_native_metadata(n, prep.digest(), Some((file, sha)), read)
     };
     assert!(check(File::open(&path)?, &sha).is_some());
     assert!(check(File::open(&path)?, &[0; 32]).is_none());
     let mut read_bytes = 0;
-    let decoded = PreparedCatalog::try_decode_native_metadata(
+    let decoded = crate::bundle::try_decode_native_metadata(
         n,
         prep.digest(),
         Some((File::open(&path)?, &sha)),
@@ -1139,7 +1139,7 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
     // A valid archive must not substitute its own prepared bytes for
     // a different database payload, even when the envelope agrees.
     assert!(
-        PreparedCatalog::try_decode_native_metadata(
+        crate::bundle::try_decode_native_metadata(
             n,
             prep.digest(),
             Some((File::open(&path)?, &sha)),

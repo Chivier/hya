@@ -1,39 +1,35 @@
 //! Prepared installable-bundle catalog model, archive verification, and runtime decoding.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hya_domain::domain::{AgentName, Message, ToolSchema};
 use serde::{Deserialize, Serialize};
-use sevenz_rust2::{
-    ArchiveReader, ArchiveReaderOptions, EncoderMethod, Error as ArchiveError, Password,
-};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-mod native_archive;
 mod native_payload;
-pub mod prepare;
 pub use hya_domain::domain::bundle::*;
+pub use native_payload::NativeArchive;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! bail_manifest {
-    ($src:expr, $($arg:tt)*) => { return Err(crate::bundle::invalid_manifest($src, format!($($arg)*))) };
+    ($src:expr, $($arg:tt)*) => { return Err($crate::bundle::invalid_manifest($src, format!($($arg)*))) };
 }
-pub(crate) use bail_manifest;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! ensure_manifest {
     ($cond:expr, $src:expr, $($arg:tt)*) => {
-        if !$cond { bail_manifest!($src, $($arg)*); }
+        if !$cond { $crate::bail_manifest!($src, $($arg)*); }
     };
 }
-pub(crate) use ensure_manifest;
 
 macro_rules! err_pair_ctors {
     ($($fn:ident => $var:ident { $f1:ident, $f2:ident };)*) => {
-        $(pub(crate) fn $fn(a: &str, b: impl Into<String>) -> Self {
+        $(pub fn $fn(a: &str, b: impl Into<String>) -> Self {
             Self::$var { $f1: a.into(), $f2: b.into() }
         })*
     };
@@ -64,7 +60,7 @@ pub mod validation {
     };
 }
 
-pub(crate) type Res<T> = Result<T, BundleError>;
+pub type Res<T> = Result<T, BundleError>;
 const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identity/v1";
 pub(crate) const ALL_KINDS: [ExportKind; 6] = [
     ExportKind::Tool,
@@ -77,9 +73,6 @@ pub(crate) const ALL_KINDS: [ExportKind; 6] = [
 const PUBLIC_MAGIC: &[u8; 6] = &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c];
 pub const PUBLIC_PACKAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const PREPARED_ARCHIVE_ENTRY: &str = ".hya-prepared.json";
-const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_EXPANDED_BYTES: usize = 256 * 1024 * 1024;
-const MAX_EXPANSION_RATIO: u128 = 1_000;
 const V3_META_ID: &str = ".hya-native-v3";
 const V3_META_PATH: &str = ".hya-native-v3.json";
 pub const PREPARED_FORMAT_VERSION: u32 = 5;
@@ -304,16 +297,6 @@ pub enum ChatParamsScope {
     LastMessage,
     FullHistory,
 }
-#[derive(Clone, Debug)]
-pub struct SourceFile {
-    path: String,
-    bytes: Vec<u8>,
-}
-#[derive(Clone, Debug)]
-pub struct BundleSource {
-    name: String,
-    files: Vec<SourceFile>,
-}
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NativeV3Encoding {
@@ -429,14 +412,14 @@ impl BundleError {
         alias => AliasCollision { bundle_id, name };
         content => PreparedContentDigestMismatch { bundle_id, source_path };
     }
-    pub(crate) fn unk(bid: &str, k: &str, r: impl Into<String>) -> Self {
+    pub fn unk(bid: &str, k: &str, r: impl Into<String>) -> Self {
         Self::UnknownResourceReference {
             bundle_id: bid.into(),
             kind: k.into(),
             reference: r.into(),
         }
     }
-    pub(crate) fn enc(e: impl std::fmt::Display) -> Self {
+    pub fn enc(e: impl std::fmt::Display) -> Self {
         Self::PreparedEncode {
             detail: e.to_string(),
         }
@@ -463,92 +446,6 @@ impl ChatParamsScope {
             }
             Self::FullHistory => *m = rep,
         }
-    }
-}
-
-impl SourceFile {
-    pub fn new(p: impl Into<String>, b: impl Into<Vec<u8>>) -> Self {
-        Self {
-            path: p.into(),
-            bytes: b.into(),
-        }
-    }
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-    pub fn into_parts(self) -> (String, Vec<u8>) {
-        (self.path, self.bytes)
-    }
-}
-
-impl BundleSource {
-    pub fn new(n: impl Into<String>, files: Vec<SourceFile>) -> Self {
-        Self {
-            name: n.into(),
-            files,
-        }
-    }
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    pub fn files(&self) -> &[SourceFile] {
-        &self.files
-    }
-    pub fn read_directory(root: impl AsRef<Path>) -> Res<Self> {
-        let (root, rs) = (root.as_ref(), root.as_ref().display().to_string());
-        fn walk(rs: &str, dir: &Path, out: &mut Vec<PathBuf>) -> Res<()> {
-            for e in
-                std::fs::read_dir(dir).map_err(|e| BundleError::io(dir.display().to_string(), e))?
-            {
-                let p = e
-                    .map_err(|e| BundleError::io(dir.display().to_string(), e))?
-                    .path();
-                let m = std::fs::symlink_metadata(&p)
-                    .map_err(|e| BundleError::io(p.display().to_string(), e))?;
-                if m.file_type().is_symlink() {
-                    return Err(BundleError::bad_path(rs, p.display().to_string()));
-                }
-                if m.is_dir() {
-                    if p.file_name().is_some_and(|name| name == "node_modules") {
-                        continue;
-                    }
-                    walk(rs, &p, out)?;
-                } else if m.is_file() {
-                    out.push(p);
-                }
-            }
-            Ok(())
-        }
-        let mut paths = Vec::new();
-        walk(&rs, root, &mut paths)?;
-        let mut files = Vec::with_capacity(paths.len());
-        for p in paths {
-            let ps = p.display().to_string();
-            let rel = p.strip_prefix(root).map_err(|e| BundleError::io(&ps, e))?;
-            let logical = rel
-                .iter()
-                .map(|c| c.to_str())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| BundleError::bad_path(&rs, rel.display().to_string()))?
-                .join("/");
-            files.push(SourceFile::new(
-                logical,
-                std::fs::read(&p).map_err(|e| BundleError::io(&ps, e))?,
-            ));
-        }
-        Ok(Self::new(rs, files))
-    }
-    pub fn with_file(mut self, p: impl Into<String>, b: impl Into<Vec<u8>>) -> Self {
-        let p = p.into();
-        self.files.retain(|f| f.path != p);
-        self.files.push(SourceFile::new(p, b));
-        self
-    }
-    pub fn into_parts(self) -> (String, Vec<SourceFile>) {
-        (self.name, self.files)
     }
 }
 
@@ -638,6 +535,30 @@ impl PreparedCatalog {
     }
     pub fn decode(bytes: &[u8], expected_digest: &str) -> Res<Self> {
         decode_prepared_catalog(bytes, expected_digest)
+    }
+
+    /// Recompute the canonical digest after applying the archive's selected native artifact.
+    pub fn digest_for_archive(mut self, prepared: &Self) -> Res<String> {
+        let digest = if let Some(artifact) = prepared
+            .bundle()
+            .runtime()
+            .and_then(|r| r.native_artifact.clone())
+        {
+            let bundle = Arc::make_mut(&mut self.bundle);
+            bundle
+                .runtime
+                .as_mut()
+                .ok_or(BundleError::NonCanonicalPreparedCatalog)?
+                .native_artifact = Some(artifact);
+            set_bundle_digest(bundle)?;
+            // Hash the complete canonical JSON without allocating another library payload.
+            let mut writer = Sha256Writer::new();
+            serde_json::to_writer(&mut writer, bundle).map_err(BundleError::enc)?;
+            writer.finish()
+        } else {
+            self.digest
+        };
+        Ok(digest)
     }
 
     pub fn from_verified_manifest_bundle(
@@ -987,13 +908,13 @@ impl BuiltinBundleSelection {
     }
 }
 
-pub(crate) fn invalid_manifest(src: &str, detail: impl Into<String>) -> BundleError {
+pub fn invalid_manifest(src: &str, detail: impl Into<String>) -> BundleError {
     BundleError::InvalidManifest {
         source_name: src.into(),
         detail: detail.into(),
     }
 }
-pub(crate) fn check_all(src: &str, checks: &[(bool, &str)]) -> Res<()> {
+pub fn check_all(src: &str, checks: &[(bool, &str)]) -> Res<()> {
     for &(ok, msg) in checks {
         if !ok {
             return Err(invalid_manifest(src, msg));
@@ -1088,7 +1009,7 @@ pub fn require_native_abi(bid: &str, major: Option<u32>) -> Res<()> {
         ),
     }
 }
-pub(crate) fn is_native_v3_metadata(r: &PreparedResource) -> bool {
+pub fn is_native_v3_metadata(r: &PreparedResource) -> bool {
     r.local_id == V3_META_ID
 }
 #[doc(hidden)]
@@ -1156,27 +1077,6 @@ pub fn detect_package_format(bytes: &[u8]) -> Res<PackageFormat> {
     } else {
         Err(BundleError::InvalidPackageFormat)
     }
-}
-#[must_use]
-pub fn closure_paths(p: &PreparedCatalog, manifest: &str) -> BTreeSet<String> {
-    let mut paths = BTreeSet::from([manifest.to_string()]);
-    let b = p.bundle();
-    paths.extend(b.agents().iter().filter_map(|a| a.prompt_source.clone()));
-    paths.extend(
-        all_resources(b)
-            .filter(|r| !is_native_v3_metadata(r))
-            .map(|r| r.source_path.clone()),
-    );
-    paths
-}
-pub fn inspect_public_package(b: &[u8]) -> Res<PreparedCatalog> {
-    read_public_package(b).map(|(p, _)| p)
-}
-pub fn inspect_public_package_prepared_only(b: &[u8]) -> Res<PreparedCatalog> {
-    read_public_package_inner(b, false).map(|(p, _)| p)
-}
-pub fn read_public_package(b: &[u8]) -> Res<(PreparedCatalog, Vec<SourceFile>)> {
-    read_public_package_inner(b, true)
 }
 pub fn is_safe_rel_path(path: &str, max_len: usize, max_segs: usize) -> bool {
     let b = path.as_bytes();
@@ -1359,7 +1259,7 @@ pub fn valid_profile_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn validate_bundle_profile(
+pub fn validate_bundle_profile(
     bid: &str,
     p: &PreparedBundleProfile,
     agents: &[PreparedAgent],
@@ -1383,7 +1283,7 @@ fn validate_bundle_profile(
     Ok(())
 }
 
-fn validate_services(bid: &str, runtime: Option<&PreparedRuntime>) -> Res<()> {
+pub fn validate_services(bid: &str, runtime: Option<&PreparedRuntime>) -> Res<()> {
     if !runtime.is_some_and(|r| {
         r.kind == PreparedRuntimeKind::Native
             && r.capabilities.contains(&PreparedNativeCapability::Services)
@@ -2109,7 +2009,7 @@ fn decode_prepared_catalog(bytes: &[u8], expected_digest: &str) -> Res<PreparedC
     let bundle = parse_prepared_bundle(bytes)?;
     validate_decoded_catalog(bundle, bytes.to_vec(), actual, None)
 }
-fn decode_prepared_catalog_owned(bytes: Vec<u8>) -> Res<PreparedCatalog> {
+pub fn decode_prepared_catalog_owned(bytes: Vec<u8>) -> Res<PreparedCatalog> {
     let actual = digest_bytes(&bytes);
     let bundle = parse_prepared_bundle(&bytes)?;
     validate_decoded_catalog(bundle, bytes, actual, None)
@@ -2433,371 +2333,10 @@ fn validate_prepared_content_digests(
     }
     Ok(())
 }
-fn map_archive_error(e: ArchiveError) -> BundleError {
-    match e {
-        ArchiveError::StructuralLimitExceeded { field, .. } => {
-            BundleError::PackageLimitExceeded { limit: field }
-        }
-        ArchiveError::MaxMemLimited { .. } => BundleError::PackageLimitExceeded {
-            limit: "decoder memory bytes",
-        },
-        _ => BundleError::CorruptPackage,
-    }
-}
-fn within_expansion_ratio(exp: u64, packed: u64) -> bool {
-    if packed == 0 {
-        exp == 0
-    } else {
-        u128::from(exp) <= u128::from(packed) * MAX_EXPANSION_RATIO
-    }
-}
-fn retain_public_chunk(
-    buf: &mut Vec<u8>,
-    actual: &mut usize,
-    chunk: &[u8],
-    packed: u64,
-) -> Res<()> {
-    let (nl, na) = (
-        buf.len()
-            .checked_add(chunk.len())
-            .ok_or(BundleError::InvalidPackageFormat)?,
-        actual
-            .checked_add(chunk.len())
-            .ok_or(BundleError::InvalidPackageFormat)?,
-    );
-    if nl > MAX_ENTRY_BYTES || na > MAX_EXPANDED_BYTES {
-        return Err(BundleError::InvalidPackageFormat);
-    }
-    if !within_expansion_ratio(
-        u64::try_from(na).map_err(|_| BundleError::InvalidPackageFormat)?,
-        packed,
-    ) {
-        return Err(BundleError::PackageLimitExceeded {
-            limit: "expansion ratio",
-        });
-    }
-    buf.extend_from_slice(chunk);
-    *actual = na;
-    Ok(())
-}
-fn read_public_package_inner(
-    bytes: &[u8],
-    reprepare: bool,
-) -> Res<(PreparedCatalog, Vec<SourceFile>)> {
-    if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
-        return Err(BundleError::PackageLimitExceeded {
-            limit: "archive bytes",
-        });
-    }
-    detect_package_format(bytes)?;
-    let mut reader = ArchiveReader::new_with_options(
-        Cursor::new(bytes),
-        Password::empty(),
-        ArchiveReaderOptions::strict(),
-    )
-    .map_err(map_archive_error)?;
-    let (expected, dec_exp, mut apaths) = preflight_archive(reader.archive())?;
-    let (mut cnt, mut exp, mut bad, mut cerr, mut pbytes, mut files) = (
-        0usize,
-        0usize,
-        false,
-        None,
-        None,
-        Vec::with_capacity(expected.len()),
-    );
-    reader
-        .for_each_entries(|entry, stream| {
-            cnt = cnt
-                .checked_add(1)
-                .ok_or_else(|| std::io::Error::other("overflow"))?;
-            let Some((en, es, ec, pk)) = expected.get(cnt - 1) else {
-                bad = true;
-                return Ok(false);
-            };
-            if entry.name != *en
-                || !entry.has_stream
-                || entry.is_directory
-                || entry.is_anti_item
-                || !entry.has_crc
-                || entry.size != *es
-                || entry.crc != *ec
-            {
-                bad = true;
-                return Ok(false);
-            }
-            let dec = usize::try_from(*es).map_err(|_| std::io::Error::other("size"))?;
-            let prealloc_cap = bytes.len().max(4 * 1024 * 1024);
-            let (mut act, mut buf, mut chunk) = (
-                0usize,
-                Vec::with_capacity(dec.min(prealloc_cap)),
-                [0u8; 64 * 1024],
-            );
-            loop {
-                let n = stream.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                let sl = chunk
-                    .get(..n)
-                    .ok_or_else(|| std::io::Error::other("read"))?;
-                match exp.checked_add(n) {
-                    Some(nx) if nx <= MAX_EXPANDED_BYTES => {
-                        if let Err(e) = retain_public_chunk(&mut buf, &mut act, sl, *pk) {
-                            cerr = Some(e);
-                            return Ok(false);
-                        }
-                        exp = nx;
-                    }
-                    _ => {
-                        cerr = Some(BundleError::InvalidPackageFormat);
-                        return Ok(false);
-                    }
-                }
-            }
-            if act != dec || buf.len() != dec {
-                bad = true;
-                return Ok(false);
-            }
-            if entry.name == PREPARED_ARCHIVE_ENTRY {
-                pbytes = Some(buf);
-            } else {
-                files.push(SourceFile::new(entry.name.clone(), buf));
-            }
-            Ok(true)
-        })
-        .map_err(map_archive_error)?;
-    if let Some(e) = cerr {
-        return Err(e);
-    }
-    if bad
-        || cnt != expected.len()
-        || files.len() + usize::from(pbytes.is_some()) != expected.len()
-        || exp != dec_exp
-    {
-        return Err(BundleError::InvalidPackageFormat);
-    }
-    files.sort_unstable_by(|a, b| a.path().cmp(b.path()));
-    apaths.remove(PREPARED_ARCHIVE_ENTRY);
-    let manifest = if apaths.contains("bundle.yaml") {
-        "bundle.yaml"
-    } else {
-        "bundle.hya.md"
-    };
-    let prepared = if let Some(pb) = pbytes {
-        let prepared = decode_prepared_catalog_owned(pb)?;
-        verify_archive_against_prepared(&prepared, manifest, &apaths, &files, None)?;
-        if reprepare {
-            let mut reprepared =
-                prepare::prepare_package(BundleSource::new("public-package", files.clone()))?;
-            let expected = if let Some(artifact) = prepared
-                .bundle()
-                .runtime()
-                .and_then(|r| r.native_artifact.clone())
-            {
-                let bundle = Arc::make_mut(&mut reprepared.bundle);
-                bundle
-                    .runtime
-                    .as_mut()
-                    .ok_or(BundleError::NonCanonicalPreparedCatalog)?
-                    .native_artifact = Some(artifact);
-                set_bundle_digest(bundle)?;
-                // Hash the complete canonical JSON without allocating another library payload.
-                let mut writer = Sha256Writer::new();
-                serde_json::to_writer(&mut writer, bundle).map_err(BundleError::enc)?;
-                writer.finish()
-            } else {
-                reprepared.digest
-            };
-            if expected != prepared.digest() {
-                return Err(BundleError::PreparedDigestMismatch {
-                    expected,
-                    actual: prepared.digest().into(),
-                });
-            }
-        }
-        prepared
-    } else {
-        let prepared =
-            prepare::prepare_package(BundleSource::new("public-package", files.clone()))?;
-        if closure_paths(&prepared, manifest) != apaths {
-            return Err(BundleError::UnsafePackage);
-        }
-        prepared
-    };
-    Ok((prepared, files))
-}
-type PreflightArchive = (Vec<(String, u64, u64, u64)>, usize, BTreeSet<String>);
-fn preflight_archive(a: &sevenz_rust2::Archive) -> Res<PreflightArchive> {
-    if a.files.is_empty()
-        || a.files
-            .iter()
-            .filter(|e| e.name == "bundle.hya.md" || e.name == "bundle.yaml")
-            .count()
-            != 1
-    {
-        return Err(BundleError::UnsafePackage);
-    }
-    let (starts, ps) = (a.stream_map.block_first_pack_stream_index(), a.pack_sizes());
-    if a.is_solid
-        || a.blocks.len() != a.files.len()
-        || a.stream_map.file_block_index.len() != a.files.len()
-        || a.stream_map.block_first_file_index.len() != a.blocks.len()
-        || starts.len() != a.blocks.len()
-        || starts.first().copied() != Some(0)
-        || a.blocks.is_empty()
-        || ps.is_empty()
-    {
-        return Err(BundleError::InvalidPackageFormat);
-    }
-    let (mut names, mut lower, mut used, mut out, mut exp) = (
-        BTreeSet::new(),
-        BTreeSet::new(),
-        vec![false; a.blocks.len()],
-        Vec::with_capacity(a.files.len()),
-        0usize,
-    );
-    for (fi, e) in a.files.iter().enumerate() {
-        if !is_safe_rel_path(&e.name, 1024, 32) || !names.insert(e.name.clone()) {
-            return Err(BundleError::InvalidPackageFormat);
-        }
-        if !lower.insert(e.name.to_ascii_lowercase()) {
-            return Err(BundleError::UnsafePackage);
-        }
-        let bad_attr = e.has_windows_attributes && {
-            let u = (e.windows_attributes >> 16) & 0o170000;
-            (e.windows_attributes & (0x10 | 0x40 | 0x400) != 0) || (u != 0 && u != 0o100000)
-        };
-        if !e.has_stream
-            || e.is_directory
-            || e.is_anti_item
-            || !e.has_crc
-            || e.size > MAX_ENTRY_BYTES as u64
-            || bad_attr
-        {
-            return Err(BundleError::InvalidPackageFormat);
-        }
-        let bi = a
-            .stream_map
-            .file_block_index
-            .get(fi)
-            .copied()
-            .flatten()
-            .ok_or(BundleError::InvalidPackageFormat)?;
-        if bi >= a.blocks.len() || used[bi] || a.stream_map.block_first_file_index[bi] != fi {
-            return Err(BundleError::InvalidPackageFormat);
-        }
-        used[bi] = true;
-        let blk = &a.blocks[bi];
-        let bad_c = blk.coders.is_empty()
-            || blk.coders.len() > 2
-            || blk.coders.iter().any(|c| {
-                !matches!(
-                    c.encoder_method_id(),
-                    EncoderMethod::ID_COPY | EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2
-                )
-            });
-        let (s0, s1) = (starts[bi], starts.get(bi + 1).copied().unwrap_or(ps.len()));
-        if bad_c || s0 >= s1 || s1 > ps.len() {
-            return Err(BundleError::InvalidPackageFormat);
-        }
-        let pk = ps[s0..s1]
-            .iter()
-            .try_fold(0u64, |acc, &sz| acc.checked_add(sz))
-            .ok_or(BundleError::InvalidPackageFormat)?;
-        if !within_expansion_ratio(e.size, pk) {
-            return Err(BundleError::PackageLimitExceeded {
-                limit: "expansion ratio",
-            });
-        }
-        exp = exp
-            .checked_add(usize::try_from(e.size).map_err(|_| BundleError::InvalidPackageFormat)?)
-            .ok_or(BundleError::InvalidPackageFormat)?;
-        if exp > MAX_EXPANDED_BYTES {
-            return Err(BundleError::InvalidPackageFormat);
-        }
-        out.push((e.name.clone(), e.size, e.crc, pk));
-    }
-    if used.iter().any(|u| !u)
-        || starts.windows(2).any(|w| w[0] >= w[1])
-        || *starts.last().ok_or(BundleError::InvalidPackageFormat)? >= ps.len()
-    {
-        return Err(BundleError::InvalidPackageFormat);
-    }
-    Ok((out, exp, names))
-}
-fn verify_archive_against_prepared(
-    prep: &PreparedCatalog,
-    manifest: &str,
-    apaths: &BTreeSet<String>,
-    files: &[SourceFile],
-    streamed_library: Option<(&str, &str)>,
-) -> Res<()> {
-    if closure_paths(prep, manifest) != *apaths {
-        return Err(BundleError::UnsafePackage);
-    }
-    let by_path: BTreeMap<&str, &[u8]> = files.iter().map(|f| (f.path(), f.bytes())).collect();
-    let b = prep.bundle();
-    for r in all_resources(b) {
-        if is_native_v3_metadata(r) && b.extensions().contains(r) {
-            continue;
-        }
-        let actual = match streamed_library {
-            Some((path, digest)) if r.source_path == path => Cow::Borrowed(digest),
-            _ => Cow::Owned(digest_bytes(
-                by_path
-                    .get(r.source_path.as_str())
-                    .ok_or(BundleError::UnsafePackage)?,
-            )),
-        };
-        if actual != r.digest {
-            return Err(BundleError::content(&b.identity().id, &r.source_path));
-        }
-    }
-    for a in b.agents() {
-        let Some(src) = a.prompt_source.as_deref() else {
-            continue;
-        };
-        let (&raw, exp) = (
-            by_path.get(src).ok_or(BundleError::UnsafePackage)?,
-            a.prompt_digest
-                .as_deref()
-                .ok_or(BundleError::NonCanonicalPreparedCatalog)?,
-        );
-        if !str::from_utf8(raw).is_ok_and(|t| {
-            digest_bytes(t.trim_end().as_bytes()) == exp
-                || digest_bytes(raw) == exp
-                || prepare::split_markdown(t)
-                    .is_some_and(|(_, body)| digest_bytes(body.trim().as_bytes()) == exp)
-        }) {
-            return Err(BundleError::content(&b.identity().id, src));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    #[test]
-    fn expansion_ratio_and_streaming_chunk_limits() {
-        assert!(
-            within_expansion_ratio(1_024_000, 1_024)
-                && !within_expansion_ratio(1_024_001, 1_024)
-                && within_expansion_ratio(0, 0)
-                && !within_expansion_ratio(1, 0)
-                && within_expansion_ratio(0, 1_024)
-        );
-        let (mut retained, mut actual) = (vec![0x61; 999], 999_usize);
-        let unchanged = retained.clone();
-        assert!(matches!(
-            retain_public_chunk(&mut retained, &mut actual, &[0x62; 2], 1),
-            Err(BundleError::PackageLimitExceeded {
-                limit: "expansion ratio"
-            })
-        ));
-        assert_eq!((retained, actual), (unchanged, 999));
-    }
     #[test]
     fn cli_validation_and_native_library_paths() {
         let (dir, upper) = (Path::new("/tmp/native-cache"), "ABCDEF0123456789".repeat(4));

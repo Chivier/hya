@@ -162,7 +162,7 @@ ABI_V3_PREFIXES = (
     "crates/hya-tool-runtime/src/tool/host_runtime",
     "crates/hya-backend/src/bundle_tooling/registry/",
     "crates/hya-backend/tests/fixtures/cli-driver-example/",
-    "crates/hya-store/src/bundle/native_v3",
+    "crates/hya-bundle-catalog/src/bundle/native_v3",
     ".github/actions/setup-rust/",
 )
 

@@ -2649,7 +2649,7 @@ async fn runtime_records(
                 } else {
                     None
                 };
-                let mut catalog = PreparedCatalog::try_decode_native_metadata(
+                let mut catalog = crate::bundle::try_decode_native_metadata(
                     len,
                     &record.prepared_digest,
                     archive,

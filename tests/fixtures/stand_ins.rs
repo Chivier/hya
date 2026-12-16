@@ -109,6 +109,6 @@ pub fn stand_in_registry() -> ToolRegistry {
     standard_with_stand_ins(fixture_catalogs::IDS)
 }
 
-pub fn fixture_catalog(id: &str) -> &'static hya_store::bundle::PreparedCatalog {
+pub fn fixture_catalog(id: &str) -> &'static hya_bundle_package::bundle::PreparedCatalog {
     fixture_catalogs::catalog(id)
 }

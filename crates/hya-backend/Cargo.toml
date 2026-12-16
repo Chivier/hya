@@ -44,6 +44,8 @@ hashlink = "0.10"
 hex = "0.4"
 http-body-util = { workspace = true }
 hya-api = { workspace = true, features = ["client", "server"] }
+hya-bundle-package.workspace = true
+hya-bundle-trust.workspace = true
 hya-daemon = { workspace = true }
 hya-domain.workspace = true
 hya-engine = { workspace = true }

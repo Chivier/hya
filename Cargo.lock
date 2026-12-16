@@ -1637,6 +1637,8 @@ dependencies = [
  "hex",
  "http-body-util",
  "hya-api",
+ "hya-bundle-package",
+ "hya-bundle-trust",
  "hya-cli-driver-example",
  "hya-code-mode",
  "hya-daemon",
@@ -1698,6 +1700,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-bundle-catalog"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hya-domain",
+ "hya-version",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "hya-bundle-package"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hya-bundle-catalog",
+ "hya-domain",
+ "hya-version",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sevenz-rust2",
+ "tempfile",
+]
+
+[[package]]
 name = "hya-bundle-sdk"
 version = "0.1.0"
 dependencies = [
@@ -1706,6 +1742,26 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "hya-bundle-trust"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "ed25519-dalek",
+ "p256",
+ "p384",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sigstore-trust-root",
+ "sigstore-types",
+ "sigstore-verify",
+ "tempfile",
+ "thiserror",
+ "x509-cert",
 ]
 
 [[package]]
@@ -1807,6 +1863,8 @@ dependencies = [
  "futures",
  "gif",
  "hashlink",
+ "hya-bundle-catalog",
+ "hya-bundle-package",
  "hya-domain",
  "hya-model",
  "hya-store",
@@ -1859,6 +1917,7 @@ dependencies = [
  "futures",
  "hex",
  "hya-abi-v3-conformance",
+ "hya-bundle-catalog",
  "hya-domain",
  "hya-engine",
  "hya-model",
@@ -2048,10 +2107,7 @@ dependencies = [
  "allocator-api2",
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
  "bytes",
- "chrono",
- "ed25519-dalek",
  "futures",
  "futures-channel",
  "futures-io",
@@ -2064,18 +2120,9 @@ dependencies = [
  "libsqlite3-sys",
  "log",
  "mio",
- "p256",
- "p384",
- "ring",
- "rsa",
  "serde",
  "serde_json",
- "serde_norway",
- "sevenz-rust2",
  "sha2",
- "sigstore-trust-root",
- "sigstore-types",
- "sigstore-verify",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -2083,7 +2130,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "x509-cert",
 ]
 
 [[package]]

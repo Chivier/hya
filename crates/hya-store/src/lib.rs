@@ -1,7 +1,5 @@
 #![recursion_limit = "256"]
 
-pub mod bundle;
-pub mod bundle_trust;
 pub mod store;
 
 // Unifies `syn@3.0.6/visit-mut` across standalone `-p hya-store` and `hya-backend`

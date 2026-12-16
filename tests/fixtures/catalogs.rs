@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
-use hya_store::bundle::{BundleSource, PreparedCatalog, SourceFile};
+use hya_bundle_package::bundle::{BundleSource, PreparedCatalog, SourceFile};
 
 macro_rules! fixture {
     ($name:literal, $($file:literal),+ $(,)?) => {{
@@ -12,9 +12,9 @@ macro_rules! fixture {
         let source = BundleSource::new(id, vec![
             $(SourceFile::new($file, include_bytes!(concat!("catalogs/", $name, "/", $file)).as_slice())),+
         ]);
-        let mut prepared = hya_store::bundle::prepare::prepare_package(source)
+        let mut prepared = hya_bundle_package::bundle::prepare::prepare_package(source)
             .unwrap_or_else(|error| panic!("prepare {id}: {error}"));
-        prepared.set_verified_trust(hya_store::bundle::TrustTier::Official);
+        prepared.set_verified_trust(hya_bundle_package::bundle::TrustTier::Official);
         (id, prepared)
     }};
 }

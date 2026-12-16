@@ -21,6 +21,7 @@ futures = { workspace = true }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 hashlink = "0.10"
 hya-domain.workspace = true
+hya-bundle-catalog.workspace = true
 hya-store = { workspace = true }
 hya-model.workspace = true
 hya-tool-runtime.workspace = true
@@ -45,4 +46,5 @@ uuid = { workspace = true }
 zune-jpeg = "0.5"
 
 [dev-dependencies]
+hya-bundle-package.workspace = true
 async-trait = { workspace = true }

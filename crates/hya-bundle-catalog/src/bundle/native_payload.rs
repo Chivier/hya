@@ -5,7 +5,6 @@ use super::{
 };
 use base64::Engine as _;
 use ring::digest::{Context, SHA256};
-use std::fs::File;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -20,6 +19,17 @@ pub(super) struct Digests {
 const KEY: &str = r#""binary_base64":""#;
 const BLOCK: usize = 64 * 1024;
 
+/// A verifier compares the original package bytes with the snapshot being decoded.
+/// The decoder is consumed once and cannot outlive that snapshot.
+pub trait NativeArchive {
+    fn verify(
+        self,
+        prepared_len: usize,
+        library: &str,
+        decode: impl FnOnce(&mut dyn Read) -> Option<PreparedCatalog>,
+    ) -> Option<PreparedCatalog>;
+}
+
 impl PreparedCatalog {
     /// Read metadata without retaining the embedded binary. The callback must
     /// fill each requested range from the same snapshot. A miss (including any
@@ -30,7 +40,7 @@ impl PreparedCatalog {
     pub fn try_decode_native_metadata(
         len: usize,
         expected_digest: &str,
-        archive: Option<(File, &[u8; 32])>,
+        archive: Option<impl NativeArchive>,
         mut read: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<Self> {
         // Only admit a payload spanning both small windows. Find its bounds
@@ -136,11 +146,7 @@ impl PreparedCatalog {
             Some(result)
         };
         match archive {
-            Some((file, sha)) => {
-                super::native_archive::check_native_archive(file, sha, len, &library, |input| {
-                    decode(Some(input))
-                })
-            }
+            Some(archive) => archive.verify(len, &library, |input| decode(Some(input))),
             None => decode(None),
         }
     }

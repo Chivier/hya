@@ -72,6 +72,33 @@ impl ObservedFile {
     }
 }
 
+pub fn try_decode_native_metadata(
+    len: usize,
+    expected_digest: &str,
+    archive: Option<(File, &[u8; 32])>,
+    read: impl FnMut(usize, &mut [u8]) -> bool,
+) -> Option<PreparedCatalog> {
+    PreparedCatalog::try_decode_native_metadata(
+        len,
+        expected_digest,
+        archive.map(|(file, sha)| Archive(file, sha)),
+        read,
+    )
+}
+
+struct Archive<'a>(File, &'a [u8; 32]);
+
+impl super::NativeArchive for Archive<'_> {
+    fn verify(
+        self,
+        len: usize,
+        library: &str,
+        decode: impl FnOnce(&mut dyn Read) -> Option<PreparedCatalog>,
+    ) -> Option<PreparedCatalog> {
+        check_native_archive(self.0, self.1, len, library, decode)
+    }
+}
+
 pub(super) fn check_native_archive(
     file: File,
     sha: &[u8; 32],

@@ -53,8 +53,11 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-native-v3-loader",
         "hya-relay-net",
         "hya-store",
+        "hya-bundle-catalog",
+        "hya-bundle-package",
         "hya-model",
         "hya-tool-runtime",
+        "hya-bundle-trust",
         "hya-code-mode",
         "hya-plugin-host",
         "hya-plugin-wire",
@@ -136,6 +139,8 @@ fn protocol_helpers_are_independent() {
 fn core_crates_do_not_build_the_native_transport() {
     for package in [
         "hya-store",
+        "hya-bundle-catalog",
+        "hya-bundle-package",
         "hya-model",
         "hya-tool-runtime",
         "hya-code-mode",
@@ -190,6 +195,38 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
                         | "oxc_parser"
                 ),
                 "{package} pulled in implementation {dependency}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packages_and_catalogs_are_separate_from_the_database() {
+    for package in [
+        "hya-bundle-package",
+        "hya-bundle-catalog",
+        "hya-bundle-trust",
+    ] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !dep.starts_with("sqlx") && dep != "hya-store",
+                "{package} pulled in {dep}"
+            );
+        }
+    }
+    for package in [
+        "hya-store",
+        "hya-engine",
+        "hya-native-v3-loader",
+        "hya-bundle-catalog",
+    ] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !matches!(
+                    dep.as_str(),
+                    "sevenz-rust2" | "hya-bundle-trust" | "hya-bundle-package" | "sigstore-verify"
+                ),
+                "{package} pulled in {dep}"
             );
         }
     }
