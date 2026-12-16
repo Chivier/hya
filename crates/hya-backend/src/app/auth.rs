@@ -11,9 +11,10 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::app::files::{lock_for, stage_replace};
-use crate::app::oauth::id_token_email;
 use crate::provider::OAuthError;
 pub(crate) use crate::provider::{OAuthCredential, merge_account_headers};
+
+pub(crate) mod refresh;
 
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
@@ -238,15 +239,14 @@ fn io_err(k: EK, m: impl Into<String>) -> io::Error {
 }
 
 pub(crate) fn validate_provider_id(p: &str) -> io::Result<()> {
+    let mut components = Path::new(p).components();
     let ok = !p.is_empty()
         && !p.starts_with('.')
         && !p.contains("..")
         && !p.contains(['/', '\\', '\0'])
         && !p.chars().any(|c| c.is_whitespace() || c.is_control())
-        && matches!(
-            Path::new(p).components().collect::<Vec<_>>().as_slice(),
-            [Component::Normal(_)]
-        );
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none();
     ok.then_some(())
         .ok_or_else(|| io_err(EK::InvalidInput, format!("invalid provider id '{p}'")))
 }
@@ -270,6 +270,20 @@ pub(crate) fn validate_account_label(label: &str) -> io::Result<()> {
     })
 }
 
+pub(crate) fn validate_base_url(url: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(url).map_err(|e| format!("invalid base URL: {e}"))?;
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        return Err("invalid base URL: use http:// or https:// with a host".into());
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(
+            "invalid base URL: credentials in the URL are not allowed (save an API key instead)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn base_url_host(url: &str) -> Option<String> {
     let u = reqwest::Url::parse(url).ok()?;
     if !matches!(u.scheme(), "http" | "https") {
@@ -280,6 +294,30 @@ pub(crate) fn base_url_host(url: &str) -> Option<String> {
         Some(port) => Some(format!("{}://{host}:{port}", u.scheme())),
         None => Some(format!("{}://{host}", u.scheme())),
     }
+}
+
+pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    let p = token.split('.').nth(1)?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(p)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(p))
+        .ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
+pub(crate) fn id_token_email(id_token: &str) -> Option<String> {
+    decode_jwt_payload(id_token)?
+        .get("email")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(crate) fn parse_expires_at(
+    expires_at: &str,
+) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
+        .map_err(|e| format!("invalid expires_at '{expires_at}': {e}"))
 }
 
 pub(crate) fn account_identity(o: &OAuthCredential) -> Option<String> {
@@ -404,7 +442,7 @@ fn val_meta(
     };
     let base_url = match base_url {
         Some(u) => {
-            crate::app::config::validate_base_url(&u).map_err(|m| io_err(EK::InvalidData, m))?;
+            validate_base_url(&u).map_err(|m| io_err(EK::InvalidData, m))?;
             Some(u.trim_end_matches('/').to_owned())
         }
         None => None,
@@ -1005,7 +1043,7 @@ impl JsonFileCredentialStore {
     }
 
     fn normalize_endpoint(url: &str) -> io::Result<String> {
-        crate::app::config::validate_base_url(url).map_err(|m| io_err(EK::InvalidInput, m))?;
+        validate_base_url(url).map_err(|m| io_err(EK::InvalidInput, m))?;
         Ok(url.trim_end_matches('/').to_owned())
     }
 
@@ -1243,12 +1281,7 @@ impl CachedCredential {
         base_url: Option<String>,
         headers: BTreeMap<String, String>,
     ) -> Self {
-        let expiry = credential.oauth().map(|o| {
-            crate::app::oauth::parse_expires_at(&o.expires_at).map_err(|e| match e {
-                crate::provider::OAuthError::Protocol(detail) => detail,
-                other => other.to_string(),
-            })
-        });
+        let expiry = credential.oauth().map(|o| parse_expires_at(&o.expires_at));
         Self {
             id,
             credential,
@@ -1275,17 +1308,14 @@ impl CachedCredential {
         &self.headers
     }
 
-    pub(crate) fn expired(
-        &self,
-        skew: chrono::TimeDelta,
-    ) -> Result<bool, crate::provider::OAuthError> {
+    pub(crate) fn expired(&self, skew: chrono::TimeDelta) -> Result<bool, OAuthError> {
         let Some(expiry) = &self.expiry else {
             return Ok(false);
         };
         expiry
             .as_ref()
             .map(|expires| chrono::Utc::now() + skew >= *expires)
-            .map_err(|detail| crate::provider::OAuthError::Protocol(detail.clone()))
+            .map_err(|detail| OAuthError::Protocol(detail.clone()))
     }
 
     pub(crate) fn credential(&self) -> &AC {

@@ -17,7 +17,7 @@ use super::{
 use crate::app::{
     auth::{
         AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, SignedOutCredential,
-        cached_auth_file, merge_account_headers,
+        cached_auth_file, merge_account_headers, refresh::ensure_token_for, validate_base_url,
     },
     model_cache::{self as mc, CachedModel, CatalogScope, LiteLlmPrices},
     provider_control::SavedProviderKey,
@@ -485,20 +485,6 @@ pub(crate) fn require_endpoint(
     }
     if !kinds.endpoint_optional(kind) {
         return Err(format!("provider {id} requires base_url"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_base_url(url: &str) -> Result<(), String> {
-    let u = reqwest::Url::parse(url).map_err(|e| format!("invalid base URL: {e}"))?;
-    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        return Err("invalid base URL: use http:// or https:// with a host".into());
-    }
-    if !u.username().is_empty() || u.password().is_some() {
-        return Err(
-            "invalid base URL: credentials in the URL are not allowed (save an API key instead)"
-                .into(),
-        );
     }
     Ok(())
 }
@@ -1295,7 +1281,7 @@ impl LiveAuth {
         {
             let flow = self.flow(&o.oauth_type)?;
             let id_str = entry.id().to_string();
-            crate::app::oauth::ensure_token_for(
+            ensure_token_for(
                 auth,
                 &self.id,
                 Some(&id_str),
@@ -1512,9 +1498,7 @@ async fn refresh_saved_oauth(
     flow: &dyn ProviderAuthFlow,
     proxy: Option<&str>,
 ) -> Result<(Arc<CachedCredential>, RouteCredential), OAuthError> {
-    let token =
-        crate::app::oauth::ensure_token_for(auth, provider, Some(account), flow, None, proxy)
-            .await?;
+    let token = ensure_token_for(auth, provider, Some(account), flow, None, proxy).await?;
     let entry = auth
         .credential_for(provider, Some(account), false)?
         .filter(|entry| entry.credential().access_token() == *token.expose_secret())

@@ -32,6 +32,7 @@ mod redaction;
 pub(crate) mod state;
 pub(crate) mod user_settings;
 
+pub(crate) use super::auth::validate_base_url;
 pub(crate) use redaction::redact_config_json;
 
 pub use permissions_file::*;
@@ -40,7 +41,7 @@ pub(crate) use provider::{
     merged_provider_accounts, preset as provider_preset, probe_provider, rebuild_providers,
     refresh_pending_catalogs, require_endpoint, resolve_probe_target, resolve_secret,
     store_discovery, unavailable_bundles as unavailable_provider_bundles, unknown_kind,
-    update_pending, validate_base_url, validated_proxy,
+    update_pending, validated_proxy,
 };
 pub use provider::{
     ParsedConfig, PendingCatalogDiscovery, models_path_from_report, parse, resolve,
