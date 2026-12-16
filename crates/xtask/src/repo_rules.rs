@@ -381,7 +381,7 @@ fn application_bootstrap_is_independent_of_transport_and_session_driver() {
     for row in tree.lines() {
         let name = row.split_whitespace().next().unwrap();
         assert!(
-            !matches!(name, "hya-backend" | "hya-relay-net" | "axum" | "hya-store"),
+            !matches!(name, "hya-backend" | "hya-relay-net" | "axum" | "hya-store" | "hya-daemon"),
             "application bootstrap must not require {name}"
         );
         if name == "hya-api" {

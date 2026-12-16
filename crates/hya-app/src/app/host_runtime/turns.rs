@@ -147,15 +147,13 @@ impl AppHostRuntime {
             )
             .await
             .map_err(map_core)?;
-        // If this process is a draining Tier 2 predecessor, immediately pin the newly
-        // spawned subagent session so its turns & events stay isolated in this generation.
-        if let Some(dc) = self
+        if let Some(pin) = self
             .interactions
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .and_then(|q| q.drain_client())
+            .and_then(|q| q.child_session_pin.clone())
         {
-            dc.pin_sessions(vec![child]).await;
+            pin(child).await;
         }
         let lease = engine.try_begin_turn(child).map_err(map_turn)?;
         let turn_id = lease.turn_id();

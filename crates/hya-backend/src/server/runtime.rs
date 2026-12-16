@@ -945,6 +945,17 @@ fn spawn_background_drivers(
     spawn_reaper(state.clone());
 }
 
+/// Resolve the current client when a child starts or a terminal exits.
+/// Keeping only this slot alive does not retain the server or engine.
+#[derive(Clone, Default)]
+pub(super) struct DrainSlot(Arc<Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>);
+
+impl DrainSlot {
+    pub(super) fn client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
+        lock(&self.0).clone()
+    }
+}
+
 /// Host-specific information needed by the updater travels with the server,
 /// outside the session and application storage contracts.
 pub struct ServerStorage {
@@ -1010,6 +1021,7 @@ pub struct ServerState {
     pub(crate) instance_id: String,
     pub(crate) server_generation: Arc<AtomicU64>,
     pub(crate) draining: Arc<AtomicBool>,
+    pub(super) drain: DrainSlot,
     pub(crate) drain_token: CancellationToken,
     pub(crate) drain_url: Arc<Mutex<Option<String>>>,
     pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
@@ -1069,6 +1081,8 @@ impl AppState {
             update_database,
         } = store.into();
         let (busy_updates, busy_rx) = mpsc::unbounded_channel();
+        let drain = DrainSlot::default();
+        let child_drain = drain.clone();
         AppStateBuilder {
             state: ServerState {
                 storage: store.clone(),
@@ -1078,7 +1092,17 @@ impl AppState {
                 parents: SessionParents::default(),
                 cache: Arc::default(),
                 runs: RunRegistry::default(),
-                controls: Arc::new(HostControls::new(store)),
+                controls: Arc::new(
+                    HostControls::new(store).with_child_session_pin(move |child| {
+                        let client = child_drain.client();
+                        async move {
+                            if let Some(client) = client {
+                                client.pin_sessions(vec![child]).await;
+                            }
+                        }
+                    }),
+                ),
+                drain,
                 interactive: Arc::new(Semaphore::new(128)),
                 config: Arc::new(RwLock::new(json!({}))),
                 user_settings: Arc::default(),
@@ -1301,7 +1325,7 @@ impl ServerState {
     ) {
         *lock(&self.drain_url) = Some(drain_url);
         *lock(&self.replacement_url) = Some(replacement_url);
-        self.controls.set_drain_client(client);
+        *lock(&self.drain.0) = Some(client);
         self.draining.store(true, Ordering::Release);
         // Wake reload-related background work (config file watcher, SIGUSR1
         // listener) so a draining predecessor stops reloading configs.
@@ -1324,7 +1348,7 @@ impl ServerState {
     }
     #[must_use]
     pub(crate) fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
-        self.controls.drain_client()
+        self.drain.client()
     }
     #[must_use]
     pub(crate) fn drain_url(&self) -> Option<String> {

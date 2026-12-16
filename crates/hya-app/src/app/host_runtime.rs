@@ -69,6 +69,8 @@ pub(crate) struct AppHostRuntime {
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
+type ChildSessionPin = Arc<dyn Fn(SessionId) -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// The server and native host must observe the same queues, catalog and handoff.
 #[derive(Clone)]
 pub struct HostControls {
@@ -77,7 +79,7 @@ pub struct HostControls {
     pub(crate) rules: Option<Arc<dyn super::control::PermissionsControl>>,
     catalog: super::control::CatalogUpdates,
     projects: tokio::sync::broadcast::Sender<()>,
-    pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
+    child_session_pin: Option<ChildSessionPin>,
 }
 
 impl HostControls {
@@ -88,7 +90,7 @@ impl HostControls {
             rules: None,
             catalog: super::control::CatalogUpdates::default(),
             projects: tokio::sync::broadcast::channel(64).0,
-            drain_client: Arc::default(),
+            child_session_pin: None,
         }
     }
 }
@@ -130,18 +132,14 @@ impl HostControls {
     pub fn catalog(&self) -> &super::control::CatalogUpdates {
         &self.catalog
     }
-    pub fn set_drain_client(&self, client: Arc<crate::daemon_handoff::DrainClient>) {
-        *super::lock_unpoison(&self.drain_client) = Some(client);
-    }
-    pub fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
-        super::lock_unpoison(&self.drain_client).clone()
-    }
-    /// Look up the current owner after handoff without keeping the engine alive.
-    pub fn drain_lookup(
-        &self,
-    ) -> impl Fn() -> Option<Arc<crate::daemon_handoff::DrainClient>> + Send + use<> {
-        let client = self.drain_client.clone();
-        move || super::lock_unpoison(&client).clone()
+    /// Called after creating a child and before admitting its first turn.
+    /// The host can check whether this process is handing off live sessions.
+    pub fn with_child_session_pin<F: Future<Output = ()> + Send + 'static>(
+        mut self,
+        pin: impl Fn(SessionId) -> F + Send + Sync + 'static,
+    ) -> Self {
+        self.child_session_pin = Some(Arc::new(move |id| Box::pin(pin(id))));
+        self
     }
 }
 

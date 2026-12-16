@@ -4,7 +4,6 @@
 pub mod app;
 use hya_bundle_package::bundle;
 use hya_code_mode::code_mode;
-use hya_daemon::handoff as daemon_handoff;
 use hya_engine::{core_kernel, engine};
 use hya_native_v3_loader::tool_loader;
 use hya_plugin_host::plugin;

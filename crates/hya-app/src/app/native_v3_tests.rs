@@ -1433,7 +1433,14 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
     );
     let (asks, permissions) = mpsc::unbounded_channel();
     let (questions, question_requests) = mpsc::unbounded_channel();
-    let mut controls = crate::app::HostControls::new(f.store.clone());
+    let (pins, mut pinned) = mpsc::unbounded_channel();
+    let mut controls =
+        crate::app::HostControls::new(f.store.clone()).with_child_session_pin(move |id| {
+            let pins = pins.clone();
+            async move {
+                pins.send(id).unwrap();
+            }
+        });
     let handlers = crate::app::tasks::TaskGroup::default();
     controls.permissions.bind(permissions, &f.engine, &handlers);
     controls.questions.bind(question_requests, &handlers);
@@ -1482,6 +1489,8 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .session
         .parse()
         .unwrap();
+    assert_eq!(pinned.try_recv().unwrap(), child);
+    assert!(pinned.try_recv().is_err());
     for session in [f.root, child] {
         let meta = f
             .host

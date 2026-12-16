@@ -723,7 +723,7 @@ async fn start_pty(
     };
     // Keep the private working copy alive through process exit. The drain
     // client can change during handoff, so look it up only at exit.
-    let client = st.controls.drain_lookup();
+    let drain = st.drain.clone();
     st.pty
         .register(
             child,
@@ -733,7 +733,7 @@ async fn start_pty(
             st.streams.closed(),
             move |id| async move {
                 drop(workspace);
-                let dc = client();
+                let dc = drain.client();
                 if let Some(dc) = dc {
                     dc.unpin_pty(id).await;
                 }

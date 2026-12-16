@@ -1635,7 +1635,6 @@ dependencies = [
  "hya-bundle-package",
  "hya-bundle-registry",
  "hya-code-mode",
- "hya-daemon",
  "hya-domain",
  "hya-engine",
  "hya-model",
