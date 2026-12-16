@@ -67,6 +67,18 @@ impl Drop for RestoreMode {
     }
 }
 
+async fn timed_writer(db: impl AsRef<Path>, write_timeout: Duration) -> SessionStore {
+    SessionStore::connect_with_write_timeout(db.as_ref().to_str().unwrap(), write_timeout)
+        .await
+        .unwrap()
+}
+
+async fn disk_reader(db: impl AsRef<Path>) -> SessionStore {
+    SessionStore::connect_read_only(db.as_ref().to_str().unwrap())
+        .await
+        .unwrap()
+}
+
 async fn wait_until_healthy(store: &SessionStore, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -199,10 +211,7 @@ async fn write_stall_degrades_preserves_projection_parity_session_exists_and_exa
     );
     let case = FaultCase::new("write-stall");
     let db = case.db_path("hya.db");
-    let store =
-        SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_millis(50))
-            .await
-            .unwrap();
+    let store = timed_writer(&db, Duration::from_millis(50)).await;
     let healthy = SessionStore::connect_memory().await.unwrap();
 
     // Session A: warm in cache with an extra healthy commit before degrade (advances warm cache).
@@ -257,9 +266,7 @@ async fn write_stall_degrades_preserves_projection_parity_session_exists_and_exa
     case.policy.hold_wal_writes(false);
     wait_until_healthy(&store, Duration::from_secs(5)).await;
 
-    let ro = SessionStore::connect_read_only(db.to_str().unwrap())
-        .await
-        .unwrap();
+    let ro = disk_reader(&db).await;
     assert_eq!(ro.replay(session_a).await.unwrap(), all_a);
     assert_eq!(ro.replay(session_b).await.unwrap(), all_b);
     assert_eq!(
@@ -277,10 +284,7 @@ async fn non_append_while_degraded_refuses_immediately_and_preserves_queue() {
     crate::common::isolate!(non_append_while_degraded_refuses_immediately_and_preserves_queue);
     let case = FaultCase::new("non-append-degraded");
     let db = case.db_path("hya.db");
-    let store =
-        SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_millis(80))
-            .await
-            .unwrap();
+    let store = timed_writer(&db, Duration::from_millis(80)).await;
     let session = SessionId::new();
     let e1 = session_created_event(session, &case.dir);
     let (seq1, ts1) = store.append_event(session, &e1).await.unwrap();
@@ -332,9 +336,7 @@ async fn non_append_while_degraded_refuses_immediately_and_preserves_queue() {
         crate::events::envelope(seq2, ts2, e2),
         crate::events::envelope(seq3, ts3, e3),
     ];
-    let ro = SessionStore::connect_read_only(db.to_str().unwrap())
-        .await
-        .unwrap();
+    let ro = disk_reader(&db).await;
     assert_eq!(ro.replay(session).await.unwrap(), expected);
     assert!(ro.list_saved_permissions(None).await.unwrap().is_empty());
 }
@@ -468,9 +470,7 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
                 .await;
             pol.hold_wal_writes(false);
 
-            let ro = SessionStore::connect_read_only(dbp.to_str().unwrap())
-                .await
-                .unwrap();
+            let ro = disk_reader(&dbp).await;
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if ro
@@ -508,10 +508,7 @@ async fn raw_tx_commit_updates_warm_cache_and_prevents_stale_cold_fold() {
     crate::common::isolate!(raw_tx_commit_updates_warm_cache_and_prevents_stale_cold_fold);
     let case = FaultCase::new("raw-tx-cache");
     let db = case.db_path("hya.db");
-    let store =
-        SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_millis(50))
-            .await
-            .unwrap();
+    let store = timed_writer(&db, Duration::from_millis(50)).await;
 
     // Part 1: Raw tx commit updates warm cache without evicting unrelated warm sessions.
     let other = SessionId::new();
@@ -601,10 +598,7 @@ async fn degraded_flush_logical_error_halts_without_dropping_or_overwriting_reas
     );
     let case = FaultCase::new("degraded-flush-halt");
     let db = case.db_path("hya.db");
-    let store =
-        SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_millis(50))
-            .await
-            .unwrap();
+    let store = timed_writer(&db, Duration::from_millis(50)).await;
     let session = SessionId::new();
     store
         .append_ok(session, &session_created_event(session, &case.dir))
@@ -643,9 +637,7 @@ async fn degraded_flush_logical_error_halts_without_dropping_or_overwriting_reas
 
     let _ = case.policy.take_trace();
     case.policy.hold_wal_writes(false);
-    let ro = SessionStore::connect_read_only(db.to_str().unwrap())
-        .await
-        .unwrap();
+    let ro = disk_reader(&db).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while ro.replay(session).await.unwrap().len() < 2 {
         assert!(Instant::now() < deadline, "seq2 never flushed");
@@ -704,9 +696,7 @@ async fn queued_blobs_and_baseline_accounting_parity_and_overflow() {
         prior.put_file_blob(s_prior, "old", b"alpha").await.unwrap();
     }
 
-    let store = SessionStore::connect_with_write_timeout(path, Duration::from_millis(50))
-        .await
-        .unwrap();
+    let store = timed_writer(path, Duration::from_millis(50)).await;
     assert_eq!(store.file_blob_bytes(s_prior).await.unwrap(), 5);
     store.put_file_blob(s_prior, "old", b"alpha").await.unwrap();
     assert_eq!(store.file_blob_bytes(s_prior).await.unwrap(), 5);
@@ -822,7 +812,7 @@ async fn queued_blobs_and_baseline_accounting_parity_and_overflow() {
 
     case.policy.hold_wal_writes(false);
     wait_until_healthy(&store, Duration::from_secs(5)).await;
-    let ro = SessionStore::connect_read_only(path).await.unwrap();
+    let ro = disk_reader(path).await;
     assert_eq!(ro.file_blob(session, "h1").await.unwrap(), Some(b1));
     assert_eq!(ro.file_blob(session, "h2").await.unwrap(), Some(b2));
     assert_eq!(ro.file_blob(session, "h3").await.unwrap(), Some(b3));
@@ -882,12 +872,7 @@ async fn read_timeouts_bound_healthy_blob_and_degraded_cold_reads() {
             initial.extend(message_events(cold, &"r".repeat(16_384)));
             prior.append_events(cold, initial).await.unwrap();
         }
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(60),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(60)).await;
         case.policy.hold_wal_writes(true);
         let deg = SessionId::new();
         store
@@ -954,7 +939,7 @@ async fn preference_snapshot_updates_after_owner_claim_and_cancelled_commit() {
         .await
         .unwrap();
 
-    let viewer = SessionStore::connect_read_only(path).await.unwrap();
+    let viewer = disk_reader(path).await;
     let sqlite = viewer.get_agent_effort_preference("build").await.unwrap();
     assert_eq!(sqlite.as_ref().unwrap().effort, "high");
     assert_eq!(
@@ -978,9 +963,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
     let case = FaultCase::new("raw-tx-high-water");
     let db = case.db_path("hya.db");
     let path = db.to_str().unwrap();
-    let store = SessionStore::connect_with_write_timeout(path, Duration::from_millis(80))
-        .await
-        .unwrap();
+    let store = timed_writer(path, Duration::from_millis(80)).await;
     let session = SessionId::new();
     let (seq1, _) = store
         .append_ok(session, &session_created_event(session, &case.dir))
@@ -1092,12 +1075,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
     .unwrap()
     .unwrap();
     assert!(seq_after_cancel > archive.seq);
-    let disk_mid = SessionStore::connect_read_only(path)
-        .await
-        .unwrap()
-        .replay(session)
-        .await
-        .unwrap();
+    let disk_mid = disk_reader(path).await.replay(session).await.unwrap();
     assert!(disk_mid.contains(&archive));
     assert_eq!(
         store.read_projection(session).await.unwrap(),
@@ -1166,12 +1144,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
         .await;
 
     assert_eq!(store.health(), StoreHealth::Healthy);
-    let disk = SessionStore::connect_read_only(path)
-        .await
-        .unwrap()
-        .replay(session)
-        .await
-        .unwrap();
+    let disk = disk_reader(path).await.replay(session).await.unwrap();
     let cached = store.read_projection(session).await.unwrap();
     assert_eq!(cached, Projection::from_events(&disk));
     assert_eq!(cached.session.archived, Some(1.into()));
@@ -1205,10 +1178,7 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
         }
     }
 
-    let store =
-        SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_millis(40))
-            .await
-            .unwrap();
+    let store = timed_writer(&db, Duration::from_millis(40)).await;
     let _ = store.read_projection(warmup).await.unwrap();
     assert_eq!(store.file_blob_bytes(warmup).await.unwrap(), 0);
     assert!(
@@ -1272,12 +1242,7 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
                 events.extend(message_events(target, &"c".repeat(16_384)));
                 prior.append_events(target, events).await.unwrap();
             }
-            perm_store = SessionStore::connect_with_write_timeout(
-                db.to_str().unwrap(),
-                Duration::from_millis(40),
-            )
-            .await
-            .unwrap();
+            perm_store = timed_writer(&db, Duration::from_millis(40)).await;
             let _ = perm_store.read_projection(warmup).await.unwrap();
             (&perm_case, &perm_store)
         } else {
@@ -1364,12 +1329,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
     for mode in ["deleted", "replaced", "truncated"] {
         let case = FaultCase::new(&format!("file-{mode}-halt"));
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(50)).await;
         let session = SessionId::new();
         let (s1, _) = store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -1445,12 +1405,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
         // 1. Cold read/replay/list/blob queries refuse foreign rows after replacement,
         //    while queue-only blob still answers.
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(50)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -1503,12 +1458,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
         // 2. Warm cached projection & session_exists answer from cache after identity halt,
         //    while cold sessions refuse.
         let db2 = case.db_path("hya2.db");
-        let store2 = SessionStore::connect_with_write_timeout(
-            db2.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store2 = timed_writer(&db2, Duration::from_millis(50)).await;
         let warm = SessionId::new();
         let cold = SessionId::new();
         store2
@@ -1540,12 +1490,7 @@ async fn file_deleted_replaced_and_truncated_halt_writer_and_preserve_memory_que
 
         // 3. Raw tx after file moves refuses with StoreDegraded and exit reports Unpersisted (even with 0 queued events).
         let db3 = case.db_path("hya3.db");
-        let store3 = SessionStore::connect_with_write_timeout(
-            db3.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store3 = timed_writer(&db3, Duration::from_millis(50)).await;
         store3
             .append_ok(session, &session_created_event(session, &case.dir))
             .await;
@@ -1572,12 +1517,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
     {
         let case = FaultCase::new("pk-conflict-same");
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(40)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -1609,12 +1549,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
             .append_ok(session, &crate::events::archive(session, 1.into()))
             .await;
         assert_eq!(seq3.0, 3);
-        let disk = SessionStore::connect_read_only(db.to_str().unwrap())
-            .await
-            .unwrap()
-            .replay(session)
-            .await
-            .unwrap();
+        let disk = disk_reader(&db).await.replay(session).await.unwrap();
         assert_eq!(disk.len(), 3);
     }
 
@@ -1626,12 +1561,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
     ] {
         let case = FaultCase::new(&format!("pk-conflict-{label}"));
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(40)).await;
         let session = SessionId::new();
         let other = SessionId::new();
         store
@@ -1688,12 +1618,7 @@ async fn pk_conflict_same_event_commits_while_foreign_conflicts_halt_writer() {
             "{label}: unexpected report {report:?}"
         );
         if diff_payload {
-            let disk = SessionStore::connect_read_only(db.to_str().unwrap())
-                .await
-                .unwrap()
-                .replay(session)
-                .await
-                .unwrap();
+            let disk = disk_reader(&db).await.replay(session).await.unwrap();
             assert_eq!(disk.len(), 2);
             assert_eq!(
                 Projection::from_events(&disk).session.title.as_deref(),
@@ -1819,12 +1744,7 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
     {
         let case = FaultCase::new("drain-clean-and-latch");
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(40)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -1881,12 +1801,7 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
     {
         let case = FaultCase::new("drain-recovered");
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(40)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -1920,12 +1835,7 @@ async fn exit_drain_reports_clean_recovered_unpersisted_halted_fallback_and_latc
     {
         let case = FaultCase::new("drain-halted");
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(40)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -1993,18 +1903,8 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
     let healthy_db = healthy_case.db_path("hya.db");
     let fault_db = fault_case.db_path("hya.db");
 
-    let store_a = SessionStore::connect_with_write_timeout(
-        healthy_db.to_str().unwrap(),
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    let store_b = SessionStore::connect_with_write_timeout(
-        fault_db.to_str().unwrap(),
-        Duration::from_millis(50),
-    )
-    .await
-    .unwrap();
+    let store_a = timed_writer(&healthy_db, Duration::from_secs(2)).await;
+    let store_b = timed_writer(&fault_db, Duration::from_millis(50)).await;
 
     let session = SessionId::new();
     let created = session_created_event(session, &healthy_case.dir);
@@ -2104,12 +2004,8 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
         ExitDrainReport::Recovered { path, reason } if path == fault_db && !reason.is_empty()
     ));
 
-    let ro_a = SessionStore::connect_read_only(healthy_db.to_str().unwrap())
-        .await
-        .unwrap();
-    let ro_b = SessionStore::connect_read_only(fault_db.to_str().unwrap())
-        .await
-        .unwrap();
+    let ro_a = disk_reader(&healthy_db).await;
+    let ro_b = disk_reader(&fault_db).await;
     let disk_a = ro_a.replay(session).await.unwrap();
     let disk_b = ro_b.replay(session).await.unwrap();
     assert_eq!(disk_a.len(), 84);
@@ -2148,12 +2044,7 @@ async fn transient_stat_error_recovers_preserves_raw_tx_health_and_clean_exit() 
         std::fs::create_dir_all(&dir).unwrap();
         let _restore = RestoreMode(dir.clone());
         let db = dir.join("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(50)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -2173,9 +2064,7 @@ async fn transient_stat_error_recovers_preserves_raw_tx_health_and_clean_exit() 
             store.drain_for_exit(Duration::from_secs(2)).await,
             ExitDrainReport::Recovered { .. }
         ));
-        let ro = SessionStore::connect_read_only(db.to_str().unwrap())
-            .await
-            .unwrap();
+        let ro = disk_reader(&db).await;
         assert_eq!(ro.replay(session).await.unwrap().len(), 3);
     }
 
@@ -2186,12 +2075,7 @@ async fn transient_stat_error_recovers_preserves_raw_tx_health_and_clean_exit() 
         std::fs::create_dir_all(&dir).unwrap();
         let _restore = RestoreMode(dir.clone());
         let db = dir.join("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(50)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -2215,12 +2099,7 @@ async fn transient_stat_error_recovers_preserves_raw_tx_health_and_clean_exit() 
         std::fs::create_dir_all(&dir).unwrap();
         let _restore = RestoreMode(dir.clone());
         let db = dir.join("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
-            db.to_str().unwrap(),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap();
+        let store = timed_writer(&db, Duration::from_millis(50)).await;
         let session = SessionId::new();
         store
             .append_ok(session, &session_created_event(session, &case.dir))
@@ -2234,9 +2113,7 @@ async fn transient_stat_error_recovers_preserves_raw_tx_health_and_clean_exit() 
         assert_eq!(report, ExitDrainReport::Clean);
         assert!(buf.is_empty());
         drop(store);
-        let ro = SessionStore::connect_read_only(db.to_str().unwrap())
-            .await
-            .unwrap();
+        let ro = disk_reader(&db).await;
         assert_eq!(ro.replay(session).await.unwrap().len(), 1);
     }
 }
