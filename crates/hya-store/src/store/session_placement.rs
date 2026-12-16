@@ -1,7 +1,9 @@
 use crate::store::error::sqlite;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
-use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
+use hya_domain::domain::{Envelope, Event, SessionId};
+#[cfg(test)]
+use hya_domain::domain::{EventSeq, ProjectId};
 use sqlx::SqliteConnection;
 
 use crate::store::{SessionStore, StoreError};
@@ -35,31 +37,7 @@ pub(super) async fn is_unarchived_root(
         .map_err(sqlite)
 }
 
-/// Session placement and latest archive state for initializing live indexes.
-pub struct SessionPlacement {
-    /// Whether the session has no parent.
-    pub is_root: bool,
-    /// The session's recorded Project, if any.
-    pub project: Option<ProjectId>,
-    /// Whether the session is archived.
-    pub archived: bool,
-    /// Sequence of the latest archive/unarchive event, or zero if none.
-    pub archive_seq: EventSeq,
-}
-
-/// A change to the session placement index at the store visibility boundary.
-#[derive(Clone, Copy, Debug)]
-pub enum SessionPlacementChange {
-    /// A session became visible with its immutable parent and Project.
-    Created(SessionId, Option<SessionId>, Option<ProjectId>),
-    /// A session changed archive state at the given event sequence.
-    Archived(SessionId, EventSeq, bool),
-    /// A session's log was removed.
-    Deleted(SessionId),
-}
-
-/// Inline callback for enqueueing a visible placement change.
-pub type SessionPlacementObserver = dyn Fn(SessionPlacementChange) + Send + Sync;
+pub use hya_session::store::{SessionPlacement, SessionPlacementChange, SessionPlacementObserver};
 
 #[derive(Default)]
 pub(crate) struct PlacementFeed {

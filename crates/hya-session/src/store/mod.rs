@@ -13,4 +13,5 @@ pub use transcript::TranscriptChange;
 mod handoff;
 pub use handoff::{DelegatedWriteTransport, GuardedAppendResult, MigrationCompat, SuccessorWriter};
 
+pub mod application;
 pub mod ports;

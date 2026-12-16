@@ -14,6 +14,8 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+# The read-priority scope only needs the runtime already used by tokio-util.
+tokio = { version = "1", features = ["rt"] }
 tokio-util.workspace = true
 futures = { workspace = true }
 hya-domain.workspace = true

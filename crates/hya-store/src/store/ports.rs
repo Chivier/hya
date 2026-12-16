@@ -9,11 +9,17 @@ use async_trait::async_trait;
 use hya_domain::domain::{
     Envelope, Event, EventSeq, FinishCause, MessageId, OwnerRunId, ProjectId, Projection, SessionId,
 };
+use hya_session::store::application::{
+    ModelEffortListing, ProjectAdministration, SavedPermissions, SessionDirectory,
+};
 use hya_session::store::ports::{
     BlobInventory, BlobReader, BundleLeases, BundleState, ClaimFence, EffortPreferences,
     EventWriter, HostIndex, ProjectCatalog, ProjectionPin, ProjectionRead, ProjectionRetention,
     ReducerBindings, SessionHistory, SessionLifecycle, SessionLineage, StorageStatus,
     TranscriptCursor, WorkspaceExclusions,
+};
+use hya_session::store::{
+    PendingResume, SavedPermission, SessionPlacement, SessionPlacementObserver,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -384,5 +390,79 @@ impl WorkspaceExclusions for SessionStore {
             excluded.push(PathBuf::from(path));
         }
         excluded
+    }
+}
+
+#[async_trait]
+impl SessionDirectory for SessionStore {
+    async fn list_sessions_in(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<SessionInfo>, StoreError> {
+        SessionStore::list_sessions_in(self, project).await
+    }
+    async fn session_info(&self, session: SessionId) -> Result<Option<SessionInfo>, StoreError> {
+        SessionStore::session_info(self, session).await
+    }
+    async fn list_pending_resumes(&self) -> Result<Vec<PendingResume>, StoreError> {
+        SessionStore::list_pending_resumes(self).await
+    }
+    fn observe_session_placements(&self, observer: &Arc<SessionPlacementObserver>) {
+        SessionStore::observe_session_placements(self, observer)
+    }
+    async fn session_placements(&self) -> Result<HashMap<SessionId, SessionPlacement>, StoreError> {
+        SessionStore::session_placements(self).await
+    }
+}
+
+#[async_trait]
+impl ProjectAdministration for SessionStore {
+    async fn project_session_count(&self, id: ProjectId) -> Result<u64, StoreError> {
+        SessionStore::project_session_count(self, id).await
+    }
+    async fn create_project(&self, name: &str, roots: &[String]) -> Result<Project, StoreError> {
+        SessionStore::create_project(self, name, roots).await
+    }
+    async fn update_project(
+        &self,
+        id: ProjectId,
+        name: Option<&str>,
+        roots: Option<&[String]>,
+    ) -> Result<Project, StoreError> {
+        SessionStore::update_project(self, id, name, roots).await
+    }
+    async fn delete_project(&self, id: ProjectId) -> Result<bool, StoreError> {
+        SessionStore::delete_project(self, id).await
+    }
+    async fn ensure_project_for_path(&self, path: &str) -> Result<(Project, bool), StoreError> {
+        SessionStore::ensure_project_for_path(self, path).await
+    }
+}
+
+#[async_trait]
+impl SavedPermissions for SessionStore {
+    async fn list_saved_permissions(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<SavedPermission>, StoreError> {
+        SessionStore::list_saved_permissions(self, project_id).await
+    }
+    async fn saved_permission(&self, id: &str) -> Result<Option<SavedPermission>, StoreError> {
+        SessionStore::saved_permission(self, id).await
+    }
+    async fn remove_saved_permission(&self, id: &str) -> Result<(), StoreError> {
+        SessionStore::remove_saved_permission(self, id).await
+    }
+    async fn save_permission(&self, entry: &SavedPermission) -> Result<(), StoreError> {
+        SessionStore::save_permission(self, entry).await
+    }
+}
+
+#[async_trait]
+impl ModelEffortListing for SessionStore {
+    async fn list_model_effort_preferences(
+        &self,
+    ) -> Result<Vec<ModelEffortPreference>, StoreError> {
+        SessionStore::list_model_effort_preferences(self).await
     }
 }

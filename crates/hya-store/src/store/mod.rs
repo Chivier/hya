@@ -137,9 +137,7 @@ pub async fn count_projection_reads<T>(check: impl std::future::Future<Output = 
 }
 
 pub use hya_session::store::SessionInfo;
-tokio::task_local! {
-    static INTERACTIVE_READ: ();
-}
+use hya_session::store::application::{interactive_read, with_interactive_reads};
 
 /// Raw handle of a reader connection, used only for `sqlite3_interrupt`.
 struct RawSqliteHandle(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
@@ -217,7 +215,7 @@ impl SessionStore {
         &self,
         future: impl std::future::Future<Output = T>,
     ) -> T {
-        INTERACTIVE_READ.scope((), future).await
+        with_interactive_reads(future).await
     }
 
     /// Read the immutable parent link from the in-memory session summary index
@@ -880,7 +878,7 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             queue.check_disk_readable()?;
         }
-        Ok(if INTERACTIVE_READ.try_with(|()| ()).is_ok() {
+        Ok(if interactive_read() {
             &self.interactive_reads
         } else {
             &self.read_pool
@@ -1093,7 +1091,7 @@ impl SessionStore {
         };
         let last_seq = projection.projection.last_seq;
         let can_snapshot = allow_snapshot
-            && INTERACTIVE_READ.try_with(|()| ()).is_err()
+            && !interactive_read()
             && !self.read_only
             && !self
                 .write_queue

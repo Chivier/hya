@@ -200,3 +200,29 @@ pub enum StoreHealth {
 
 /// A content-addressed file blob, as (hash, bytes).
 pub type FileBlob = (String, Vec<u8>);
+
+/// Session placement and latest archive state for initializing live indexes.
+pub struct SessionPlacement {
+    /// Whether the session has no parent.
+    pub is_root: bool,
+    /// The session's recorded Project, if any.
+    pub project: Option<ProjectId>,
+    /// Whether the session is archived.
+    pub archived: bool,
+    /// Sequence of the latest archive/unarchive event, or zero if none.
+    pub archive_seq: EventSeq,
+}
+
+/// A change to the session placement index at the store visibility boundary.
+#[derive(Clone, Copy, Debug)]
+pub enum SessionPlacementChange {
+    /// A session became visible with its immutable parent and Project.
+    Created(SessionId, Option<SessionId>, Option<ProjectId>),
+    /// A session changed archive state at the given event sequence.
+    Archived(SessionId, EventSeq, bool),
+    /// A session's log was removed.
+    Deleted(SessionId),
+}
+
+/// Inline callback for enqueueing a visible placement change.
+pub type SessionPlacementObserver = dyn Fn(SessionPlacementChange) + Send + Sync;
