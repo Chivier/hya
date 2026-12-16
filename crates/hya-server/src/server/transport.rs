@@ -68,7 +68,7 @@ pub struct Server(Arc<Routes>);
 struct Routes {
     router: Router,
     grpc: GrpcHostGuard<V2Grpc>,
-    draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
+    draining_peers: Arc<dyn hya_handoff::PeerDirectory>,
 }
 
 impl Server {

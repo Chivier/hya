@@ -1904,9 +1904,11 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "async-trait",
  "futures",
  "hya-database-paths",
  "hya-domain",
+ "hya-handoff",
  "hya-install-layout",
  "hya-session",
  "hya-store",
@@ -1998,6 +2000,16 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "hya-handoff"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "hya-domain",
+ "serde",
 ]
 
 [[package]]
@@ -2262,9 +2274,9 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle-package",
- "hya-daemon",
  "hya-domain",
  "hya-engine",
+ "hya-handoff",
  "hya-install-layout",
  "hya-relay-net",
  "hya-session",

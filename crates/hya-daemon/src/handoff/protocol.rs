@@ -1,5 +1,4 @@
 //! Version negotiation and the messages exchanged between daemon generations.
-use std::path::PathBuf;
 
 use hya_domain::domain::{Envelope, Event, FinishCause, SessionId};
 use hya_session::store::{
@@ -84,17 +83,7 @@ pub fn advertised_capabilities() -> Vec<String> {
         .map(|cap| (*cap).to_owned())
         .collect()
 }
-/// Serializable relay state transferred across Tier 2 binary upgrades so `hya://`
-/// links and ephemeral keys survive seamlessly without rotating rooms.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RelayHandoffState {
-    pub proxy_url: String,
-    pub transport: String,
-    pub extra_ca: Option<PathBuf>,
-    pub ephemeral: bool,
-    pub ephemeral_identity_json: Option<String>,
-}
+pub use hya_handoff::{RelayHandoffState, ReloadUnpinResult};
 
 /// Kind of file descriptor sent alongside [`ControlResponse::HandoffAccepted`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,15 +365,6 @@ pub(super) enum NewToOldReq {
         force_cancel: bool,
     },
     Ping,
-}
-
-/// Result of asking draining $G_{old}$ to unpin a session for reload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReloadUnpinResult {
-    pub unpinned: bool,
-    pub busy: bool,
-    pub unpinned_sessions: Vec<SessionId>,
 }
 
 /// Response from draining $G_{old}$ to $G_{new}$.

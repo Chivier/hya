@@ -610,7 +610,7 @@ pub(super) async fn stream_session(
         .ok_or_else(|| V2Error::session_not_found(&req.session))?;
     st.require_session(session).await?;
     if let Some(peer) = st.draining_peers.peer_for_session(session) {
-        return super::drain::session_sse(&st, &peer.drain_url, session, &req, w).await;
+        return super::drain::session_sse(&st, peer.drain_url(), session, &req, w).await;
     }
     Ok(sse(
         st,

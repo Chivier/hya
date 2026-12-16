@@ -5,6 +5,7 @@
 //! single `AtomicBool::load(Ordering::Relaxed)` and returns `None` with zero lock or
 //! allocation overhead.
 
+mod ports;
 mod protocol;
 mod transport;
 
@@ -33,9 +34,7 @@ const LOG_TARGET: &str = "hya_backend::daemon_handoff";
 
 // --- DrainingPeers Registry (on $G_{new}$) ---
 
-/// Callback executed on $G_{new}$ whenever $G_{old}$ commits delegated events so $G_{new}$'s
-/// `EventBus` and SSE/gRPC subscribers receive live updates seamlessly.
-pub type EnvelopePublisher = Arc<dyn Fn(&[Envelope]) + Send + Sync>;
+pub use hya_handoff::EnvelopePublisher;
 
 /// Handle to one live draining predecessor server process ($G_{old}$) connected to $G_{new}$.
 pub struct DrainingPeerHandle {

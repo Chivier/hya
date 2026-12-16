@@ -948,10 +948,10 @@ fn spawn_background_drivers(
 /// Resolve the current client when a child starts or a terminal exits.
 /// Keeping only this slot alive does not retain the server or engine.
 #[derive(Clone, Default)]
-pub(super) struct DrainSlot(Arc<Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>);
+pub(super) struct DrainSlot(Arc<Mutex<Option<Arc<dyn hya_handoff::DrainPins>>>>);
 
 impl DrainSlot {
-    pub(super) fn client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
+    pub(super) fn client(&self) -> Option<Arc<dyn hya_handoff::DrainPins>> {
         lock(&self.0).clone()
     }
 }
@@ -1013,7 +1013,7 @@ pub struct ServerState {
     pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
     pub tui_build_id: Arc<Mutex<String>>,
     pub tui_web_build_id: Arc<Mutex<String>>,
-    pub(crate) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
+    pub(crate) draining_peers: Arc<dyn hya_handoff::PeerDirectory>,
     pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
     pub(crate) session_gen_updates:
         broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
@@ -1115,7 +1115,7 @@ impl AppState {
                 replacement_url: Arc::new(Mutex::new(None)),
                 tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
                 tui_web_build_id: Arc::new(Mutex::new(compute_tui_web_build_id())),
-                draining_peers: Arc::new(crate::daemon_handoff::DrainingPeers::new()),
+                draining_peers: Arc::new(hya_handoff::LocalOnly),
                 server_gen_updates: broadcast::channel(16).0,
                 session_gen_updates: broadcast::channel(256).0,
                 session_handoffs: broadcast::channel(256).0,
@@ -1186,7 +1186,7 @@ impl AppStateBuilder {
         pub fn with_registry_control(c: Arc<dyn RegistryControl>) => registry_control = Some(c);
         pub fn with_instance_id(id: String) => instance_id = id;
         pub fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
-        pub fn with_draining_peers(p: Arc<crate::daemon_handoff::DrainingPeers>) => draining_peers = p;
+        pub fn with_draining_peers(p: Arc<dyn hya_handoff::PeerDirectory>) => draining_peers = p;
     }
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
         let s = &mut self.state;
@@ -1329,7 +1329,7 @@ impl ServerState {
         &self,
         drain_url: String,
         replacement_url: String,
-        client: Arc<crate::daemon_handoff::DrainClient>,
+        client: Arc<dyn hya_handoff::DrainPins>,
     ) {
         *lock(&self.drain_url) = Some(drain_url);
         *lock(&self.replacement_url) = Some(replacement_url);
@@ -1352,7 +1352,7 @@ impl ServerState {
         });
     }
     #[must_use]
-    pub(crate) fn drain_client(&self) -> Option<Arc<crate::daemon_handoff::DrainClient>> {
+    pub(crate) fn drain_client(&self) -> Option<Arc<dyn hya_handoff::DrainPins>> {
         self.drain.client()
     }
     #[must_use]
@@ -1434,7 +1434,7 @@ impl ServerState {
     }
     /// The handoff route may outlive this application. Deliver committed
     /// envelopes only while the application is alive.
-    pub fn delegated_publisher(&self) -> crate::daemon_handoff::EnvelopePublisher {
+    pub fn delegated_publisher(&self) -> hya_handoff::EnvelopePublisher {
         let engine = Arc::downgrade(&self.engine);
         Arc::new(move |envelopes| {
             if let Some(engine) = engine.upgrade() {

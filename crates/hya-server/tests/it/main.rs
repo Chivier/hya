@@ -122,3 +122,147 @@ async fn independent_transports_share_only_the_supplied_application() -> anyhow:
     publish(&[]);
     Ok(())
 }
+
+/// Exercise both sides of a generation change without starting a daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
+    use hya_domain::domain::SessionId;
+    use hya_handoff::{DrainPins, DrainingPeer, PeerDirectory, ReloadUnpinResult};
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Peer {
+        session: OnceLock<SessionId>,
+        released: AtomicBool,
+        cancelled: AtomicBool,
+    }
+
+    #[async_trait]
+    impl DrainingPeer for Peer {
+        fn instance_id(&self) -> &str {
+            "previous"
+        }
+        fn drain_url(&self) -> &str {
+            "unused"
+        }
+        async fn cancel_session(&self, s: SessionId) -> anyhow::Result<bool> {
+            assert_eq!(self.session.get(), Some(&s));
+            self.cancelled.store(true, Ordering::Release);
+            Ok(true)
+        }
+        async fn unpin_and_reload_session(
+            &self,
+            s: SessionId,
+            force: bool,
+        ) -> anyhow::Result<ReloadUnpinResult> {
+            assert_eq!(self.session.get(), Some(&s));
+            self.released.store(force, Ordering::Release);
+            Ok(ReloadUnpinResult {
+                busy: !force,
+                unpinned: force,
+                unpinned_sessions: if force { vec![s] } else { vec![] },
+            })
+        }
+    }
+
+    struct Directory(Arc<Peer>);
+    impl PeerDirectory for Directory {
+        fn peer_for_session(&self, s: SessionId) -> Option<Arc<dyn DrainingPeer>> {
+            if self.0.session.get() == Some(&s) && self.pinned_session_count() > 0 {
+                Some(self.0.clone())
+            } else {
+                None
+            }
+        }
+        fn all_drain_urls(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn pinned_session_count(&self) -> usize {
+            usize::from(self.0.session.get().is_some() && !self.0.released.load(Ordering::Acquire))
+        }
+    }
+
+    #[derive(Default)]
+    struct Pins(OnceLock<Vec<SessionId>>);
+    #[async_trait]
+    impl DrainPins for Pins {
+        async fn pin_sessions(&self, _: Vec<SessionId>) {
+            unreachable!()
+        }
+        async fn unpin_sessions(&self, ids: Vec<SessionId>) {
+            assert!(self.0.set(ids).is_ok());
+        }
+        async fn unpin_pty(&self, _: String) {
+            unreachable!()
+        }
+        fn pinned_count(&self) -> usize {
+            usize::from(self.0.get().is_none())
+        }
+    }
+    let scratch = tempfile::tempdir()?;
+    let runtime = offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default())
+        .with_flags(RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        });
+    let app = PreparedServer::build(Journal::default(), runtime).await?;
+    let peer = Arc::new(Peer::default());
+    let mut service = ServerRuntime::assemble(app, |b| {
+        b.with_scratch_root(scratch.path())
+            .with_server_generation(9)
+            .with_draining_peers(Arc::new(Directory(peer.clone())))
+    })?;
+    {
+        let state = service.app_state();
+        let mut sessions = pb::session_client::SessionClient::new(V2Grpc::new(state.clone()));
+        let info = sessions
+            .create_session(pb::CreateSessionRequest {
+                kind: pb::SessionKind::Temporary as i32,
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .session
+            .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+        let s: SessionId = info.id.parse()?;
+        assert!(peer.session.set(s).is_ok());
+        let reload = |force_cancel| pb::ReloadSessionRequest {
+            session: info.id.clone(),
+            force_cancel,
+            ..Default::default()
+        };
+        let Err(error) = sessions.reload_session(reload(false)).await else {
+            anyhow::bail!("busy owner must reject a non-forced reload")
+        };
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        let mut turns = pb::turn_client::TurnClient::new(V2Grpc::new(state.clone()));
+        let result = turns
+            .cancel_turn(pb::CancelTurnRequest {
+                session: info.id.clone(),
+                turn: "active".into(),
+                only_if_current: false,
+            })
+            .await?
+            .into_inner();
+        assert!(peer.cancelled.load(Ordering::Acquire));
+        assert_eq!(result.state, pb::TurnState::Cancelled as i32);
+        let r = sessions.reload_session(reload(true)).await?.into_inner();
+        assert!(peer.released.load(Ordering::Acquire));
+        assert_eq!((r.previous_generation, r.new_generation), (8, 9));
+        let pins = Arc::new(Pins::default());
+        state.mark_draining("current".into(), "replacement".into(), pins.clone());
+        assert_eq!(state.pinned_session_count(), 1);
+        let r = sessions.reload_session(reload(false)).await?.into_inner();
+        assert!(r.handoff_required);
+        assert_eq!(r.target_url, "replacement");
+        assert_eq!(pins.0.get(), Some(&vec![s]));
+        assert_eq!(state.pinned_session_count(), 0);
+    }
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    Ok(())
+}

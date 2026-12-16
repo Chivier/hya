@@ -370,7 +370,7 @@ impl Binding {
             .try_watch(session)
             .ok_or_else(|| Status::not_found(format!("session not found: {session}")))?;
         if let Some(peer) = self.state.draining_peers.peer_for_session(session) {
-            let mut client = pb::events_client::EventsClient::connect(peer.drain_url.clone())
+            let mut client = pb::events_client::EventsClient::connect(peer.drain_url().to_owned())
                 .await
                 .map_err(|e| Status::unavailable(format!("connect to draining server: {e}")))?;
             let stream = client.stream_session_events(r).await?.into_inner();

@@ -51,6 +51,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-daemon",
         "hya-domain",
         "hya-engine",
+        "hya-handoff",
         "hya-install-layout",
         "hya-native-v3-loader",
         "hya-relay-net",
@@ -428,7 +429,17 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
 }
 
 #[test]
-fn server_is_independent_of_the_executable_and_sqlite() {
+fn handoff_contracts_need_only_domain_values() {
+    for name in normal_dependencies("hya-handoff") {
+        assert!(
+            !name.starts_with("hya-") || name == "hya-domain",
+            "unexpected handoff dependency {name}"
+        );
+    }
+}
+
+#[test]
+fn server_is_independent_of_the_executable_daemon_and_sqlite() {
     let tree = normal_tree("hya-server");
     for row in tree.lines() {
         let name = row.split_whitespace().next().unwrap();
@@ -436,6 +447,8 @@ fn server_is_independent_of_the_executable_and_sqlite() {
             !matches!(
                 name,
                 "hya-backend"
+                    | "hya-daemon"
+                    | "hya-database-paths"
                     | "hya-store"
                     | "hya-bundle-registry"
                     | "hya-sqlite-migrations"

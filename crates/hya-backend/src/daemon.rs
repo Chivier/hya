@@ -671,7 +671,7 @@ pub(crate) async fn cmd_serve(
                 .with_relay_host(rh.clone())
                 .with_instance_id(instance_id.clone())
                 .with_server_generation(server_generation)
-                .with_draining_peers(Arc::clone(&draining_peers))
+                .with_draining_peers(draining_peers.clone())
                 .with_bundle_control(manager.clone())
                 .with_registry_control(manager)
         })?;
@@ -1401,7 +1401,7 @@ pub(crate) async fn cmd_serve(
                         rt.app_state().mark_draining(
                             drain_url.clone(),
                             replacement_url.clone(),
-                            Arc::clone(&drain_client),
+                            drain_client.clone(),
                         );
                         rt.app_state().notify_server_generation_available(
                             hya_api::v2::ServerGenerationAvailable {

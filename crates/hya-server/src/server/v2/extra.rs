@@ -58,7 +58,7 @@ ep!(list_interactions(st, query req: pb::ListInteractionsRequest) -> pb::ListInt
         .then(|| parse_session(&req.session))
         .transpose()?;
     if let Some(peer) = want_s.and_then(|s| st.draining_peers.peer_for_session(s)) {
-        return drain::client(&peer.drain_url)?
+        return drain::client(peer.drain_url())?
             .list_interactions_request(&req)
             .await
             .map(Json)
@@ -224,7 +224,7 @@ ep!(list_interaction_members(st, path id as "request", query req: pb::ListIntera
 ep!(list_session_grants(st, query req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
     let s = parse_session(&req.session)?;
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
-        return drain::client(&peer.drain_url)?
+        return drain::client(peer.drain_url())?
             .list_session_grants_request(&req).await.map(Json).map_err(drain::error);
     }
     let (grants, page) = paginate(st.engine.list_session_grants(s).await?, &req.page)?;
@@ -234,7 +234,7 @@ ep!(revoke_session_grant(st, path id as "grant", query req: pb::RevokeSessionGra
     let s = parse_session(&req.session)?;
     // Revocation must update the ledger that authorizes the next tool call.
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
-        return drain::client(&peer.drain_url)?
+        return drain::client(peer.drain_url())?
             .revoke_session_grant_request(&req).await.map(Json).map_err(drain::error);
     }
     let gid = id.parse().map_err(|_| V2Error::invalid_argument("invalid grant id"))?;

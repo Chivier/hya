@@ -49,7 +49,7 @@ impl Host {
             Handoff => matches!(dependency, Base | Support),
             Transport => matches!(
                 dependency,
-                Base | Contracts | Engine | Support | Handoff | Application
+                Base | Contracts | Engine | Support | Application
             ),
             Services => matches!(dependency, Base | Support | Package),
             Application => matches!(dependency, Base | Contracts | Package | Engine | Adapters),

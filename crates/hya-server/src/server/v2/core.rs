@@ -263,7 +263,7 @@ impl SessionOwner for ServerState {
             // Busy is process-local and must be refreshed even on a metadata cache hit.
             // Keep the durable session visible if its owner is already shutting down.
             info.runtime_generation = info.runtime_generation.min(latest.saturating_sub(1));
-            if let Ok(client) = drain::client(&peer.drain_url)
+            if let Ok(client) = drain::client(peer.drain_url())
                 && let Ok(Ok(owner)) = tokio::time::timeout(
                     Duration::from_secs(2),
                     client.get_session(&session.to_string()),
@@ -274,7 +274,7 @@ impl SessionOwner for ServerState {
                 info.runtime_generation = owner.runtime_generation;
             }
             info.reload_pending = true;
-            info.pinned_server_instance = peer.instance_id.clone();
+            info.pinned_server_instance = peer.instance_id().to_owned();
             info.server_update_available = true;
         } else if self.is_draining() {
             info.reload_pending = true;
@@ -1155,7 +1155,7 @@ pub(super) async fn create_turn(
     if let Some(peer) = st.draining_peers.peer_for_session(session) {
         // Keep the path authoritative if the body omits the session or names a different one.
         req.session = id;
-        return drain::client(&peer.drain_url)?
+        return drain::client(peer.drain_url())?
             .create_turn_request(&req)
             .await
             .map(Json)
@@ -1209,7 +1209,7 @@ pub(super) async fn cancel_turn(
             // CancelSession targets the whole session. Only its owner can
             // atomically check an ACP cancellation against the current turn.
             if only_cur {
-                return drain::client(&peer.drain_url)?
+                return drain::client(peer.drain_url())?
                     .cancel_turn_request(&pb::CancelTurnRequest {
                         session: id,
                         turn,

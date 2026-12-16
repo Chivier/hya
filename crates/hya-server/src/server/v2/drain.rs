@@ -60,7 +60,7 @@ pub(super) async fn read_turn(
     let Some(peer) = st.draining_peers.peer_for_session(session) else {
         return Ok(None);
     };
-    let client = client(&peer.drain_url)?;
+    let client = client(peer.drain_url())?;
     let result = match timeout_ms {
         Some(timeout_ms) => {
             client
@@ -168,7 +168,7 @@ pub(super) async fn pending_interactions(
                 .parse()
                 .ok()
                 .and_then(|s| st.draining_peers.peer_for_session(s))
-                .is_some_and(|owner| owner.drain_url == url)
+                .is_some_and(|owner| owner.drain_url() == url)
         }));
     }
     items
@@ -190,7 +190,7 @@ pub(super) async fn interaction_owner(
     else {
         return Ok(None);
     };
-    Ok(Some((client(&peer.drain_url)?, item)))
+    Ok(Some((client(peer.drain_url())?, item)))
 }
 
 // Pre-fix binaries begin a raw SQLite transaction for a scoped grant.

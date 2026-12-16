@@ -55,7 +55,7 @@ repo_tooling = ["crates/xtask", "crates/hya-e2e"]
 # Production and build dependencies between host groups are checked in rings.rs.
 # Each group contains peers that can be compiled independently of one another.
 [rings.host]
-base = ["crates/hya-model", "crates/hya-session", "crates/hya-version"]
+base = ["crates/hya-handoff", "crates/hya-model", "crates/hya-session", "crates/hya-version"]
 contracts = ["crates/hya-bundle-catalog", "crates/hya-plugin-wire", "crates/hya-tool-runtime"]
 package = ["crates/hya-bundle-package"]
 catalog = ["crates/hya-runtime-catalog"]
