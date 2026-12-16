@@ -11,7 +11,7 @@ use snow::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::relay_net::link::RoomId;
+use super::link_types::RoomId;
 
 pub const KEY_LEN: usize = 32;
 pub const OPEN_TOKEN_CONTEXT: &[u8] = b"hya.relay.v1/open\0";

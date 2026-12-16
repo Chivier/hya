@@ -39,7 +39,7 @@ use crate::relay_net::proto::{
 use crate::relay_net::transport::{
     BoxedTransport, ChanTransport, ChunkTransport, FinalError, HostControlTransport,
     IncomingStream, NOT_FOUND_BODY, TransportError, load_pem_certs, transport_tls_provider,
-    ws_close_to_err,
+    ws_close_to_err, ws_err,
 };
 use ClientError as CE;
 use ProbeFailureKind as K;
@@ -864,13 +864,6 @@ struct WsTransport<Tx, Rx> {
     done: bool,
     _t: PhantomData<fn(Tx) -> Rx>,
 }
-fn ws_err(e: &WsError) -> TransportError {
-    if matches!(e, WsError::ConnectionClosed | WsError::AlreadyClosed) {
-        TransportError::Closed
-    } else {
-        TransportError::Transport(format!("WS: {e}"))
-    }
-}
 impl<Tx: prost::Message, Rx> Sink<Tx> for WsTransport<Tx, Rx> {
     type Error = TransportError;
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -970,6 +963,40 @@ impl fmt::Debug for RelayClient {
             .field("address", &self.inner.address)
             .field("config", &self.inner.config)
             .finish_non_exhaustive()
+    }
+}
+
+impl RelayClient {
+    pub fn cloudflare(
+        address: RelayAddress,
+        room: RoomId,
+        registration: Option<&str>,
+    ) -> Result<Self, ClientError> {
+        if !address.is_secure() {
+            return Err(CE::Config("Cloudflare requires HTTPS".into()));
+        }
+        let authorization = registration
+            .map(|key| {
+                let mut h = http::HeaderValue::from_str(&format!("Bearer {key}"))
+                    .map_err(|_| CE::Config("invalid Worker credential".into()))?;
+                h.set_sensitive(true);
+                Ok::<_, CE>(h)
+            })
+            .transpose()?;
+        let mut client = Self::new(
+            address,
+            ClientConfig {
+                transport: Transport::Ws,
+                ..Default::default()
+            },
+        )?;
+        let inner =
+            Arc::get_mut(&mut client.inner).ok_or_else(|| CE::Config("shared client".into()))?;
+        inner.worker = Some(worker::Route {
+            room,
+            authorization,
+        });
+        Ok(client)
     }
 }
 

@@ -17,6 +17,16 @@ use crate::relay_net::proto::{
     Chunk, HostFrame, ProxyToHost, RelayError, RelayErrorCode, chunk, proxy_to_host,
 };
 
+use tokio_tungstenite::tungstenite::Error as WsError;
+
+pub(crate) fn ws_err(e: &WsError) -> TransportError {
+    if matches!(e, WsError::ConnectionClosed | WsError::AlreadyClosed) {
+        TransportError::Closed
+    } else {
+        TransportError::Transport(format!("WS: {e}"))
+    }
+}
+
 pub const WS_CLOSE_ERROR_BASE: u16 = 4000;
 pub const WS_CLOSE_UNSUPPORTED_DATA: u16 = 1003;
 pub const NOT_FOUND_BODY: &str = "hya relay";

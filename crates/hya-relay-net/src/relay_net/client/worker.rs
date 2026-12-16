@@ -1,6 +1,23 @@
 //! Cloudflare room routing and per-direction credit. The Worker never terminates
 //! Noise or TLS. Only the Host upgrade can carry the operator credential.
-use super::*;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tonic::codegen::http;
+
+use crate::relay_net::{
+    link::RoomId,
+    transport::{
+        BoxedTransport, ChanTransport, FinalError, TransportError, ws_close_to_err, ws_err,
+    },
+};
 
 pub(super) const PROTOCOL: &str = "hya.relay.v1.cf1";
 const WINDOW: u64 = 1 << 20;
@@ -9,41 +26,9 @@ pub(super) struct Route {
     pub(super) room: RoomId,
     pub(super) authorization: Option<http::HeaderValue>,
 }
-impl RelayClient {
-    pub fn cloudflare(
-        address: RelayAddress,
-        room: RoomId,
-        registration: Option<&str>,
-    ) -> Result<Self, ClientError> {
-        if !address.is_secure() {
-            return Err(CE::Config("Cloudflare requires HTTPS".into()));
-        }
-        let authorization = registration
-            .map(|key| {
-                let mut h = http::HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| CE::Config("invalid Worker credential".into()))?;
-                h.set_sensitive(true);
-                Ok::<_, CE>(h)
-            })
-            .transpose()?;
-        let mut client = Self::new(
-            address,
-            ClientConfig {
-                transport: Transport::Ws,
-                ..Default::default()
-            },
-        )?;
-        let inner =
-            Arc::get_mut(&mut client.inner).ok_or_else(|| CE::Config("shared client".into()))?;
-        inner.worker = Some(Route {
-            room,
-            authorization,
-        });
-        Ok(client)
-    }
-}
-
-pub(super) fn data<Tx, Rx>(mut sock: WebSocketStream<Box<dyn Io>>) -> BoxedTransport<Tx, Rx>
+pub(super) fn data<Tx, Rx>(
+    mut sock: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+) -> BoxedTransport<Tx, Rx>
 where
     Tx: prost::Message + Send + 'static,
     Rx: prost::Message + Default + FinalError + Send + 'static,
