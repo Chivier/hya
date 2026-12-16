@@ -1335,17 +1335,30 @@ export function createController({ client, store, directory, remote: startedRemo
       if (backend.bridgeDown) { await reported(() => status(bridgeDownPromptStatus)); return }
       const cmd = shellCommand(text); if (cmd === "") throw new Error("Usage: !<shell command>")
       if (!store.state.selected) await newSession()
-      keeper.used(store.state.selected!.id)
-      if (cmd !== undefined) { store.followTranscript(); await Promise.race([subscriptions.streamReady, Bun.sleep(3000)]); await turns.submit(cmd, { shell: true }); return }
-      let prompt = text; if (interceptSubmit) { const r = await interceptSubmit(text); if ("blocked" in r) { status(`Not sent · ${r.blocked}`); return }; prompt = r.text }
+      const sid = store.state.selected!.id, revision = client.revision
+      keeper.used(sid)
+      const destinationChanged = () => {
+        if (store.state.selected?.id === sid && client.revision === revision) return false
+        if (composer && !composer.text()) composer.setText(value)
+        status("Not sent · session or backend changed")
+        return true
+      }
+      const send = async (body: string, opts: { shell?: boolean; attachments?: PromptAttachment[] }) => {
+        store.followTranscript()
+        await Promise.race([subscriptions.streamReady, Bun.sleep(3000)])
+        if (!destinationChanged()) await turns.submit(body, opts)
+      }
+      if (cmd !== undefined) { await send(cmd, { shell: true }); return }
+      let prompt = text; if (interceptSubmit) { const r = await interceptSubmit(text); if (destinationChanged()) return; if ("blocked" in r) { status(`Not sent · ${r.blocked}`); return }; prompt = r.text }
       remotePreviews.clear()
       const previews = await loadAttachments(prompt), failed = [...previews.filter((i) => i.error), ...chips.present(prompt).filter((c) => c.error).map((c) => ({ name: c.name ?? c.token, error: c.error }))]
+      if (destinationChanged()) return
       if (failed.length) { status(`Not sent · ${failed.map((i) => `${i.name}: ${i.error}`).join(" · ")}`); return }
       const exp = chips.expand(prompt, { wrap: store.state.structure.composer.paste.wrap }), imgs: PromptAttachment[] = [...exp.images.map((i) => ({ name: i.name, mime: i.mime, data: i.data, path: i.path })), ...previews.map((i) => ({ name: i.name, mime: i.mime ?? "", data: i.data ?? "", path: i.path }))]
       if (containsRelayLink(exp.text)) { await reported(() => status(relayLinkRefusedStatus)); return }
       if (imgs.length && currentModel(store.state)?.imageInput === false) { status(`Not sent · ${modelReference(store.state.selected!)} does not accept image attachments`); return }
       if (exp.chips.reduce((s, c) => s + (c.image?.size ?? 0), 0) + previews.reduce((s, i) => s + (i.size ?? 0), 0) > maxTurnAttachmentBytes) { status("Not sent · attachments over 20 MiB for this turn"); return }
-      store.followTranscript(); await Promise.race([subscriptions.streamReady, Bun.sleep(3000)]); await turns.submit(exp.text, imgs.length ? { attachments: imgs } : {})
+      await send(exp.text, imgs.length ? { attachments: imgs } : {})
     } catch (e) { if (!(e instanceof NoProjectError)) status(`Error: ${String(e)}`) }
   }
   const closeSecretEntry = () => { secret.clear(); secretFlags = {}; store.set("secretEntry", undefined) }
