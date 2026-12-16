@@ -11,8 +11,8 @@ use hya_domain::domain::{Message, MessageId, ModelRef, SessionId};
 
 pub use {
     catalog::{
-        CatalogNotice, ModelCatalogSource, ProviderAuthState, ProviderCatalogResult,
-        ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
+        CatalogNotice, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
+        ProviderCatalogSource, ProviderCatalogState,
     },
     compact::{
         COMPACT_CONTEXT_MARKER, RESPONSES_COMPACT_ITEMS_MARKER, format_responses_compact_system,

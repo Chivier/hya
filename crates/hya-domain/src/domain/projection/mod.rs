@@ -13,7 +13,7 @@ use crate::domain::ids::{
 use crate::domain::message::{FinishCause, FinishReason, Role, TokenUsage, ToolPartState};
 use crate::domain::model::{AgentName, ModelRef, ToolName};
 use crate::domain::permission::{PermissionGrant, PermissionGrantScope};
-use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
+use crate::domain::revert::{FileChangeRecord, FileRestore};
 use crate::domain::usage::{CostTotal, MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
@@ -195,6 +195,11 @@ pub_struct! {
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     MessageError { code: String, message: String };
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    RevertProjection {
+        message: MessageId, hidden: Vec<MessageProjection>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<FileRestore>,
+    };
 }
 
 /// Projected content part (wire tag `kind`).

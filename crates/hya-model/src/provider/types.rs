@@ -1,8 +1,28 @@
-use super::{ModelCatalogSource, ModelCost};
+use super::ModelCost;
 use futures::stream::BoxStream;
 use hya_domain::domain::{Event, Message, ModelRef, ToolSchema};
 use std::{collections::BTreeMap, time::Duration};
 use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelCatalogSource {
+    Configured,
+    Discovered,
+    Overridden,
+    Offline,
+}
+
+impl ModelCatalogSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Configured => "config",
+            Self::Discovered => "remote",
+            Self::Overridden => "override",
+            Self::Offline => "offline",
+        }
+    }
+}
 
 pub type EventStream = BoxStream<'static, Result<Event, ProviderError>>;
 

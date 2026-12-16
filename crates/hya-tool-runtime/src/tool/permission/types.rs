@@ -2,6 +2,16 @@
 use super::{Action, Resource, glob_match};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPermission {
+    ReadOnly,
+    Task,
+    Tool,
+    Command,
+    Mcp,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mode {

@@ -6,61 +6,16 @@
 //! ([`TerminalLoginInteraction`]); the server hands each step to its client
 //! over the API instead, so a GUI can show it.
 
-use std::fmt;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::ExposeSecret as _;
 
 use crate::provider::OAuthError;
 
-/// How a sign-in step waits for the person.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LoginWait {
-    /// The browser comes back to hya's loopback listener by itself.
-    Callback,
-    /// The flow polls the provider until the person approves (device code).
-    Poll,
-    /// The person pastes `code#state` or the full callback URL.
-    Paste {
-        /// Extra instructions from the flow, shown above the paste field.
-        prompt: Option<String>,
-    },
-}
-
-/// One step of a sign-in flow that needs the person.
-#[derive(Clone, Debug)]
-pub struct LoginPrompt {
-    /// The page to open, without secret query parameters.
-    pub url: String,
-    /// The page to open in a browser on this machine; differs from `url`
-    /// only by a secret hint (`id_token_hint`) that must not be shown or
-    /// sent elsewhere.
-    pub browser_url: Option<SecretString>,
-    /// A code the person types on that page (device-code flows).
-    pub verification_code: Option<String>,
-    /// How the flow waits after showing the page.
-    pub wait: LoginWait,
-    /// Whether the flow wants the page opened in a browser right away.
-    pub open_browser: bool,
-}
-
-/// Shows sign-in steps to the person and collects pasted answers.
-pub trait LoginInteraction: Send + Sync + fmt::Debug {
-    /// Shows one step. For [`LoginWait::Paste`] it resolves to the pasted
-    /// text; for the other waits it resolves to `None` once the step is
-    /// shown, and the flow then waits on its own.
-    ///
-    /// * `prompt` - the step.
-    /// * `deadline` - when the whole sign-in times out.
-    fn prompt<'a>(
-        &'a self,
-        prompt: LoginPrompt,
-        deadline: Instant,
-    ) -> BoxFuture<'a, Result<Option<String>, OAuthError>>;
-}
+pub use super::authorization::{LoginInteraction, LoginPrompt, LoginWait};
 
 /// The CLI's interaction: prints to stderr, opens the system browser, and
 /// reads a pasted answer from stdin.

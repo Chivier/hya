@@ -2,13 +2,7 @@ use crate::provider::{Capabilities, ProviderModel};
 use hya_domain::domain::ModelRef;
 use std::{collections::HashSet, sync::Arc};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ModelCatalogSource {
-    Configured,
-    Discovered,
-    Overridden,
-    Offline,
-}
+pub use super::types::ModelCatalogSource;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderCatalogSource {
     Configured,
@@ -32,18 +26,6 @@ pub enum ProviderCatalogResult {
     Invalid,
     Unsupported,
     Offline,
-}
-
-impl ModelCatalogSource {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Configured => "config",
-            Self::Discovered => "remote",
-            Self::Overridden => "override",
-            Self::Offline => "offline",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

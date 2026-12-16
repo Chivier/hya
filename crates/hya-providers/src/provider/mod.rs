@@ -1,3 +1,4 @@
+mod authorization;
 pub mod catalog_discovery;
 mod catalog_payload;
 pub mod dev;

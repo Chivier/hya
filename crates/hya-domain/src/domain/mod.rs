@@ -85,10 +85,10 @@ pub use model::{AgentName, ModelRef, ToolName, ToolSchema};
 pub use project::{ProjectChanges, ProjectFileChange, ProjectSessionChange};
 pub use projection::{
     MessageError, MessageProjection, PROJECTION_REDUCER_VERSION, PartProjection, Projection,
-    ProjectionReducer, ProjectionReducerRegistry, SessionArchiveError, SessionProjection,
-    session_archive_event,
+    ProjectionReducer, ProjectionReducerRegistry, RevertProjection, SessionArchiveError,
+    SessionProjection, session_archive_event,
 };
-pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertProjection};
+pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState};
 pub use todo::{TodoItem, TodoStatus};
 pub use tool_error::{Action, PermissionError, Resource, ToolError};
 pub use usage::{

@@ -132,15 +132,7 @@ pub enum ToolViewInject {
     Always,
     SpawnRights,
 }
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolPermission {
-    ReadOnly,
-    Task,
-    Tool,
-    Command,
-    Mcp,
-}
+pub use crate::tool::permission::ToolPermission;
 
 impl ToolCtx {
     pub fn new(workdir: PathBuf, permission: PermissionPlane, cancel: CancellationToken) -> Self {

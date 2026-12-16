@@ -11,8 +11,8 @@ pub use hya_domain::domain::effects::{EffectClass, EffectSelector, Exclusivity};
 use serde_json::Value;
 
 use crate::tool::{
-    ToolPermission,
     path::{PatchHeader, absolutize, patch_targets, resolve_file},
+    permission::ToolPermission,
     project_scope::resolve_path,
 };
 

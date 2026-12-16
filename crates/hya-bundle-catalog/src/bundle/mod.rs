@@ -2014,11 +2014,19 @@ pub fn decode_prepared_catalog_owned(bytes: Vec<u8>) -> Res<PreparedCatalog> {
     let bundle = parse_prepared_bundle(&bytes)?;
     validate_decoded_catalog(bundle, bytes, actual, None)
 }
+// A native catalog has three independent digests. The outer digest covers the
+// exact stored bytes. These two cover the decoded library and BundleWithoutDigest.
+struct StreamedDigests {
+    index: usize,
+    content: String,
+    bundle: String,
+}
+
 fn validate_decoded_catalog(
     bundle: Bundle,
     bytes: Vec<u8>,
     digest: String,
-    streamed: Option<native_payload::Digests>,
+    streamed: Option<StreamedDigests>,
 ) -> Res<PreparedCatalog> {
     let doc = catalog_from_bundle(bundle, bytes, digest);
     let (b, id) = (doc.bundle.as_ref(), doc.bundle.identity.id.as_str());
@@ -2290,10 +2298,7 @@ fn digest_base64_standard(b64: &str) -> Res<String> {
     }
     Ok(hex::encode(hasher.finalize()))
 }
-fn validate_prepared_content_digests(
-    b: &Bundle,
-    streamed: Option<&native_payload::Digests>,
-) -> Res<()> {
+fn validate_prepared_content_digests(b: &Bundle, streamed: Option<&StreamedDigests>) -> Res<()> {
     let bid = b.identity.id.as_str();
     for a in &b.agents {
         match (

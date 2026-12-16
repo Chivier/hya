@@ -1,7 +1,7 @@
+use super::authorization::LoginInteraction;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use std::{fmt, sync::Arc, time::Duration};
-use thiserror::Error;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthCredential {
@@ -27,7 +27,7 @@ pub struct OAuthLoginRequest {
     pub browser: Option<bool>,
     pub timeout: Duration,
     /// Shows the flow's steps to the person and collects their answers.
-    pub interaction: Arc<dyn crate::provider::login::LoginInteraction>,
+    pub interaction: Arc<dyn LoginInteraction>,
 }
 
 impl fmt::Debug for OAuthCredential {
@@ -44,49 +44,7 @@ impl fmt::Debug for OAuthCredential {
     }
 }
 
-#[derive(Debug, Error)]
-pub enum OAuthError {
-    #[error(
-        "OAuth credentials for provider '{provider}' require re-login ({reason}). Run: hya oauth login --provider {provider} --type {oauth_type}"
-    )]
-    NeedsLogin {
-        provider: String,
-        oauth_type: String,
-        reason: String,
-    },
-    #[error(
-        "OAuth credential type for provider '{provider}' changed from '{expected}' to '{actual}'; reload provider routes before refreshing"
-    )]
-    TypeMismatch {
-        provider: String,
-        expected: String,
-        actual: String,
-    },
-    #[error(
-        "provider '{provider}' OAuth grant is valid but not entitled for API access ({detail}). Re-login will not help; use an API key path or upgrade the subscription."
-    )]
-    Entitlement { provider: String, detail: String },
-    #[error("OAuth network error: {0}")]
-    Network(String),
-    #[error("OAuth protocol error: {0}")]
-    Protocol(String),
-    #[error("OAuth timed out: {0}")]
-    Timeout(String),
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("config error: {0}")]
-    Config(String),
-}
-
-impl OAuthError {
-    pub fn needs_login(p: impl Into<String>, t: &str, r: impl Into<String>) -> Self {
-        Self::NeedsLogin {
-            provider: p.into(),
-            oauth_type: t.into(),
-            reason: r.into(),
-        }
-    }
-}
+pub use super::authorization::OAuthError;
 
 #[async_trait]
 pub trait OAuthHttpClient: Send + Sync {

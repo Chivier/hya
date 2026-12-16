@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::ids::{MessageId, ToolCallId};
-use crate::domain::projection::MessageProjection;
+use crate::domain::ids::ToolCallId;
 
 /// State of one file at a point in time, as recorded for revert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,11 +55,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pinned: bool,
     };
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-    RevertProjection {
-        message: MessageId, hidden: Vec<MessageProjection>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<FileRestore>,
-    };
+
 }
 
 impl FileRestore {

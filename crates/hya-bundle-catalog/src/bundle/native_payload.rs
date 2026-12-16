@@ -1,20 +1,12 @@
 //! Bounded-memory decoding for canonical catalogs with one embedded native library.
 use super::{
-    BundleWithoutDigest, PreparedCatalog, all_resources, native_library_identity,
+    BundleWithoutDigest, PreparedCatalog, StreamedDigests, all_resources, native_library_identity,
     parse_prepared_bundle, validate_decoded_catalog,
 };
 use base64::Engine as _;
 use ring::digest::{Context, SHA256};
 use std::io::Read;
 use std::sync::Arc;
-
-// A native catalog has three independent digests. The outer digest covers the
-// exact stored bytes. These two cover the decoded library and BundleWithoutDigest.
-pub(super) struct Digests {
-    pub(super) index: usize,
-    pub(super) content: String,
-    pub(super) bundle: String,
-}
 
 const KEY: &str = r#""binary_base64":""#;
 const BLOCK: usize = 64 * 1024;
@@ -130,7 +122,7 @@ impl PreparedCatalog {
                 return None;
             }
             inner.update(suffix.as_bytes());
-            let digests = Digests {
+            let digests = StreamedDigests {
                 index,
                 content: hex::encode(content.finish()),
                 bundle: hex::encode(inner.finish()),
