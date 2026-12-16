@@ -234,6 +234,7 @@ impl AppHostRuntime {
             state: self.clone(),
             transient: self.clone(),
             status: self.clone(),
+            extensions: self.clone(),
             ..ports::HostPorts::from_runtime(self.clone())
         }
     }
@@ -362,94 +363,6 @@ impl AppHostRuntime {
             }
         }
     }
-    fn is_declared_hook(&self, engine: &SessionEngine, point: &str) -> bool {
-        #[cfg(test)]
-        if self
-            .declared_hooks
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(point)
-        {
-            return true;
-        }
-        engine.runtime_registry().declares_native_hook(point)
-    }
-
-    async fn declared_hook_chain(
-        &self,
-        session: Option<SessionId>,
-        point: &str,
-    ) -> Result<HookChain, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let (wd, agent) = match session {
-                Some(id) => {
-                    let s = &ports::SessionRead::read_projection(self, id).await?.session;
-                    let wd = s
-                        .workdir
-                        .as_deref()
-                        .filter(|w| !w.is_empty())
-                        .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-                    let ag = s.agent.as_ref().map_or_else(
-                        || self.default_agent.name.as_str().to_owned(),
-                        |a| a.as_str().to_owned(),
-                    );
-                    (wd, ag)
-                }
-                None => (
-                    self.default_agent.workdir.clone(),
-                    self.default_agent.name.as_str().to_owned(),
-                ),
-            };
-            let b = match session {
-                Some(s) => engine.bind_session_runtime(s, &wd).await,
-                None => engine.bind_root_runtime(&wd).await,
-            }
-            .map_err(map_core)?;
-            let owner = point.split_once(':').map(|(o, _)| o);
-            let is_owner = b
-                .resolve_agent(&agent)
-                .is_some_and(|a| a.origin.bundle_id() == owner);
-            let sel = b.bundle_hooks_for_agent(if is_owner {
-                crate::engine::MAIN_AGENT_ID
-            } else {
-                &agent
-            });
-            let agless: Vec<_> = b
-                .bundle_catalog()
-                .bundles()
-                .iter()
-                .filter(|x| x.agents().is_empty() && Some(x.identity().id.as_str()) != owner)
-                .flat_map(|x| b.bundle_hook_entries(&x.identity().id).iter().cloned())
-                .collect();
-            let mut entries = engine.process_hooks().entries().to_vec();
-            for e in b
-                .native_hooks()
-                .cloned()
-                .chain(b.global_plugin_hooks())
-                .chain(agless)
-                .chain(sel)
-                .chain(
-                    owner
-                        .into_iter()
-                        .flat_map(|o| b.bundle_hook_entries(o).iter().cloned()),
-                )
-            {
-                if !entries.iter().any(|x| Arc::ptr_eq(x.hook(), e.hook())) {
-                    entries.push(e);
-                }
-            }
-            let hooks = HookChain::new(entries);
-            if !hooks.declares(point) && !self.is_declared_hook(&engine, point) {
-                return Err(bad(format!(
-                    "no loaded bundle declares hook point `{point}`"
-                )));
-            }
-            Ok(hooks)
-        })
-        .await
-    }
-
     async fn spawn_session_inner(
         &self,
         req: TurnSpawnRequest,
@@ -776,44 +689,6 @@ impl AppHostRuntime {
             .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
         Ok(out)
     }
-
-    async fn invoke_api_with_offers(
-        &self,
-        c: BundleApiInvocation,
-    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
-        self.on_host(async move {
-            let call = BundleApiCall {
-                bundle: c.bundle,
-                method: c.method,
-                session: c.session,
-                path: c.path,
-                query: c.query,
-                body: c.body,
-            };
-            let out = self
-                .engine()?
-                .invoke_bundle_api(call)
-                .await
-                .map_err(|e| match e {
-                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
-                        HostError::NotFound(e.to_string())
-                    }
-                    BundleApiError::BadRequest(m) => bad(m),
-                    BundleApiError::MethodNotAllowed { .. } => bad(e.to_string()),
-                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
-                        HostError::Internal(e.to_string())
-                    }
-                })?;
-            Ok((
-                BundleApiResult {
-                    status: out.status,
-                    body: out.body,
-                },
-                out.prepared_events,
-            ))
-        })
-        .await
-    }
 }
 
 impl super::job_sink::JobHost for AppHostRuntime {
@@ -884,6 +759,8 @@ mod models;
 
 mod state;
 
+mod extensions;
+
 impl HostRuntime for AppHostRuntime {
     host_storage! {
         acquire_claim(r: BundleClaimRequest) -> BundleClaimLease => (r);
@@ -929,9 +806,6 @@ impl HostRuntime for AppHostRuntime {
         spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), started, cancel).await }
         run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, started, cancel).await }
         user_text(session: SessionId, text: String) -> String { self.engine()?.user_text_for(session, text).await.map_err(map_core) }
-        invoke_hook(session: Option<SessionId>, point: &'a str, input: Value) -> Option<Value> {
-            Ok(self.declared_hook_chain(session, point).await?.invoke_declared_in(session, point, input).await)
-        }
     }
     host_async! { self;
         append_extension_event(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value, claim: Option<ActorClaim>) -> Envelope {
@@ -953,9 +827,6 @@ impl HostRuntime for AppHostRuntime {
         publish_extension(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value) -> () {
             let _ = self.append_extension_event(session, bundle, kind, payload, None).await?; Ok(())
         }
-        has_bundle(bundle_id: &'a str) -> bool { Ok(self.get_bundle(bundle_id).await?.is_some()) }
-        invoke_bundle_api(call: BundleApiInvocation) -> BundleApiResult { self.invoke_api_with_offers(call).await.map(|(r, _)| r) }
-        has_hook(session: Option<SessionId>, point: &'a str) -> bool { Ok(self.declared_hook_chain(session, point).await?.declares(point)) }
     }
     fn session_exists<'a>(&'a self, session: SessionId) -> ports::Call<'a, bool> {
         ports::SessionRead::session_exists(self, session)
@@ -1161,6 +1032,26 @@ impl HostRuntime for AppHostRuntime {
     }
     fn drain_cause(&self) -> Option<FinishCause> {
         ports::RuntimeStatus::drain_cause(self)
+    }
+    fn has_bundle<'a>(&'a self, id: &'a str) -> ports::Call<'a, bool> {
+        ports::ExtensionDispatch::has_bundle(self, id)
+    }
+    fn invoke_bundle_api<'a>(
+        &'a self,
+        call: BundleApiInvocation,
+    ) -> ports::Call<'a, BundleApiResult> {
+        ports::ExtensionDispatch::invoke_bundle_api(self, call)
+    }
+    fn has_hook<'a>(&'a self, session: Option<SessionId>, point: &'a str) -> ports::Call<'a, bool> {
+        ports::ExtensionDispatch::has_hook(self, session, point)
+    }
+    fn invoke_hook<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        point: &'a str,
+        input: Value,
+    ) -> ports::Call<'a, Option<Value>> {
+        ports::ExtensionDispatch::invoke_hook(self, session, point, input)
     }
 }
 

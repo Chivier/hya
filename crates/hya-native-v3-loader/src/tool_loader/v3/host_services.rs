@@ -144,7 +144,7 @@ struct SessionStore {
     sessions: Arc<dyn ports::SessionRead>,
     commits: Arc<dyn ports::SessionCommit>,
     status: Arc<dyn ports::RuntimeStatus>,
-    prepared_commit: std::sync::Mutex<()>,
+    prepared_commit: Arc<std::sync::Mutex<()>>,
 }
 struct BundleStorage {
     fences: Arc<Fences>,
@@ -174,6 +174,7 @@ struct CatalogReader {
     authorization: Arc<dyn ports::Authorization>,
 }
 struct ExtensionRegistry {
+    prepared_commit: Arc<std::sync::Mutex<()>>,
     prepared_api: Option<Arc<dyn PreparedApi>>,
     extensions: Arc<dyn ports::ExtensionDispatch>,
 }
@@ -186,7 +187,12 @@ struct Interactions {
     bundle: String,
     interactions: Arc<dyn ports::Interactions>,
 }
-struct Prepared(p::Event);
+// The same generation lock authorizes and serializes grant consumption.
+// A retained offer must not keep a host or generation alive.
+struct Prepared {
+    issuer: std::sync::Weak<std::sync::Mutex<()>>,
+    event: p::Event,
+}
 
 macro_rules! runtime_interfaces {
     ($m:ident) => {
@@ -247,13 +253,14 @@ pub fn runtime_host_rpc_with_ports(
         bundle: bundle.into(),
         claims: ports.claims,
     });
+    let prepared_commit = Arc::new(std::sync::Mutex::new(()));
     let svc = Arc::new(Services {
         session_store: SessionStore {
             fences: Arc::clone(&fences),
             sessions: Arc::clone(&ports.sessions),
             commits: Arc::clone(&ports.commits),
             status: Arc::clone(&ports.status),
-            prepared_commit: std::sync::Mutex::new(()),
+            prepared_commit: Arc::clone(&prepared_commit),
         },
         bundle_storage: BundleStorage {
             fences: Arc::clone(&fences),
@@ -283,6 +290,7 @@ pub fn runtime_host_rpc_with_ports(
             authorization: ports.authorization,
         },
         extension_registry: ExtensionRegistry {
+            prepared_commit,
             prepared_api,
             extensions: ports.extensions,
         },
@@ -897,6 +905,7 @@ impl SessionStore {
         if grants.is_empty() {
             return Ok(());
         }
+        let issuer = Arc::downgrade(&self.prepared_commit);
         let _lock = super::rpc::lock(&self.prepared_commit);
         let mut used = HashSet::new();
         for (id, ev) in grants {
@@ -904,7 +913,7 @@ impl SessionStore {
                 && call
                     .host_handle(*id)
                     .and_then(|o| o.downcast::<Prepared>().ok())
-                    .is_some_and(|p| p.0 == *ev);
+                    .is_some_and(|p| p.issuer.ptr_eq(&issuer) && p.event == *ev);
             if !valid {
                 return Err(err(
                     STATUS_PERMISSION_DENIED,
@@ -1984,7 +1993,8 @@ rpc_impl! { extension_registry for ExtensionRegistry {
                 let p::Event::Extension { bundle, session, .. } = &ev else { return Err(invalid("only extension events may be offered")); };
                 if bundle != target { return Err(err(STATUS_PERMISSION_DENIED, "peer offered an event outside its namespace")); }
                 let (enc, ts) = (encode_event(out, &ev)?, session.to_string());
-                let tok = c.export_handle(Arc::new(Prepared(ev))).ok_or(STATUS_RESOURCE_EXHAUSTED)?;
+                let grant = Prepared { issuer: Arc::downgrade(&self.prepared_commit), event: ev };
+                let tok = c.export_handle(Arc::new(grant)).ok_or(STATUS_RESOURCE_EXHAUSTED)?;
                 out.message.prepared_events.push(h::PreparedEvent { event: Some(enc), capability: Some(w::PreparedEventCapability { token: tok.handle_id }), session: ts });
             }
             Ok(())
