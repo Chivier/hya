@@ -42,6 +42,12 @@ pub mod paths {
         };
     }
 
+    pub fn bundle_dir() -> PathBuf {
+        data_dir()
+            .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+            .join("bundles")
+    }
+
     dir_buckets! {
         config_dir config_dir_from c "XDG_CONFIG_HOME" "config" ".config/hya";
         data_dir data_dir_from d "XDG_DATA_HOME" "data" ".local/share/hya";

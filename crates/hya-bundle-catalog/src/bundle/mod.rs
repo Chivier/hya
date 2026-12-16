@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod installed;
 mod native_payload;
 pub use hya_domain::domain::bundle::*;
 pub use native_payload::NativeArchive;

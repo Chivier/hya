@@ -13,6 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+pub use crate::bundle::installed::{
+    BundleProfileOverrides, UnreadableBundleRegistryRecord, VerifiedRegistrySnapshot,
+};
 use crate::bundle::{
     Bundle, BundleCatalog, CliCommand, PreparedCatalog, PreparedRuntimeKind, TrustTier,
     inspect_public_package_prepared_only,
@@ -23,9 +26,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, Sqlite, Transaction};
 
 pub fn bundle_registry_path() -> PathBuf {
-    crate::version::paths::data_dir()
-        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
-        .join("bundles/registry.sqlite3")
+    crate::version::paths::bundle_dir().join("registry.sqlite3")
 }
 
 const SCHEMA_VERSION: i64 = 5;
@@ -196,7 +197,6 @@ enum ProvenanceArchive {
 reg_structs! {
     #[derive(Clone, Eq, PartialEq)] pub struct BundleInstallPlan { pub action: BundleInstallAction, pub displaced: Vec<String> }
     #[derive(Clone, Eq, PartialEq)] pub struct BundleRegistrySnapshot { pub generation: u64, pub bundles: Vec<BundleRegistryRecord>, pub unreadable: Vec<UnreadableBundleRegistryRecord> }
-    #[derive(Clone, Eq, PartialEq)] pub struct UnreadableBundleRegistryRecord { pub bundle_id: String, pub version: String, pub publisher: String, pub error: String }
     #[derive(Clone, Eq, PartialEq)] pub struct BundleRegistryRecord {
         pub bundle_id: String, pub version: String, pub publisher: String, pub source_digest: [u8; 32],
         pub trust_tier: TrustTier, pub archive_sha256: Option<[u8; 32]>, pub sigstore_bundle_json: Option<String>,
@@ -219,35 +219,6 @@ reg_structs! {
         pub source_digest: [u8; 32], pub prepared_digest: String,
         pub trust_tier: TrustTier, pub requires_official_replacement: bool, pub archive_sha256: Option<[u8; 32]>,
         pub native_abi_major: Option<u32>, pub bundle: Bundle,
-    }
-}
-
-/// One consistent read of the catalog and its profile selection. The generation
-/// belongs to this snapshot, even if installation continues during verification.
-#[derive(Debug)]
-pub struct VerifiedRegistrySnapshot<T = Arc<PreparedCatalog>> {
-    pub generation: u64,
-    pub bundles: Vec<T>,
-    pub unreadable: Vec<UnreadableBundleRegistryRecord>,
-    pub profile_overrides: BundleProfileOverrides,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BundleProfileOverrides {
-    enabled: BTreeSet<String>,
-    pub disabled: BTreeSet<String>,
-}
-impl BundleProfileOverrides {
-    pub fn allows(&self, profile: &str, id: &str, dedicated: Option<&str>) -> bool {
-        !self.disabled.contains(id)
-            && (dedicated.is_none_or(|name| name == profile) || self.enabled.contains(id))
-    }
-    pub fn allows_bundle(&self, profile: &str, bundle: &Bundle) -> bool {
-        self.allows(
-            profile,
-            &bundle.identity().id,
-            bundle.profile().map(|p| p.name.as_str()),
-        )
     }
 }
 
