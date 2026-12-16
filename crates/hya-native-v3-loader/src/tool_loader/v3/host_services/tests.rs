@@ -817,3 +817,57 @@ async fn interaction_failure_is_dispatched_once_and_keeps_the_calling_bundle() {
     assert_eq!(reply.code, STATUS_NOT_FOUND);
     assert_eq!(queue.0.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn account_switch_failure_has_one_attempt_per_entry_point() {
+    use abi::{
+        HostError, HostRuntime as _, ProviderAccountCandidate, ProviderAccountProbeResult,
+        ports::Call,
+    };
+
+    #[derive(Default)]
+    struct Accounts(AtomicUsize);
+    impl ports::ProviderAccounts for Accounts {
+        fn list_provider_accounts<'a>(
+            &'a self,
+            _: Option<&'a str>,
+        ) -> Call<'a, Vec<(String, Vec<ProviderAccountCandidate>)>> {
+            unreachable!()
+        }
+        fn set_active_provider_account<'a>(
+            &'a self,
+            provider: &'a str,
+            account: &'a str,
+        ) -> Call<'a, ProviderAccountCandidate> {
+            assert_eq!((provider, account), ("local", "unknown"));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(HostError::NotFound("account".into())) })
+        }
+        fn probe_provider_account<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> Call<'a, ProviderAccountProbeResult> {
+            unreachable!()
+        }
+    }
+    let accounts = Arc::new(Accounts::default());
+    let host = ports::HostPorts {
+        accounts: accounts.clone(),
+        ..ports::HostPorts::from_runtime(Arc::new(abi::NoHost))
+    };
+    let err = host
+        .accounts
+        .set_active_provider_account("local", "unknown")
+        .await
+        .unwrap_err();
+    assert_eq!(accounts.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        host.set_active_provider_account("local", "unknown")
+            .await
+            .unwrap_err(),
+        err
+    );
+    assert_eq!(err, HostError::NotFound("account".into()));
+    assert_eq!(accounts.0.load(Ordering::SeqCst), 2);
+}

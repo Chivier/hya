@@ -38,8 +38,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 
-type ModelRx = mpsc::Receiver<Result<ModelStreamChunk, HostError>>;
-
 fn bad(m: impl Into<String>) -> HostError {
     HostError::InvalidInput(m.into())
 }
@@ -201,97 +199,6 @@ fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
     })
 }
 
-async fn open_model_rx(
-    engine: &SessionEngine,
-    default_model: &ModelRef,
-    req: ModelCallRequest,
-    cancel: CancellationToken,
-) -> Result<(ModelRef, ModelRx), HostError> {
-    if cancel.is_cancelled() {
-        return Err(HostError::Cancelled);
-    }
-    if req.json_schema.is_some() {
-        return Err(HostError::InvalidInput(
-            "json_schema is not supported by the host model plane".into(),
-        ));
-    }
-    let reasoning =
-        match req.reasoning_effort.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(r) => Some(ReasoningEffort::parse(r).ok_or_else(|| {
-                HostError::InvalidInput(format!("invalid reasoning effort `{r}`"))
-            })?),
-        };
-    let permit = engine.admit_unbound_stream(&cancel).await?;
-    let model = req.model.unwrap_or_else(|| default_model.clone());
-    let comp = CompletionRequest {
-        model: model.clone(),
-        system: req.system,
-        messages: req.messages,
-        tools: req.tools,
-        temperature: req.temperature,
-        max_output_tokens: req.max_tokens,
-        reasoning,
-        headers: Default::default(),
-        account_selector: None,
-        skip_transient_retry: false,
-    };
-    let router = engine.provider_router();
-    let mut stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(HostError::Cancelled),
-        res = router.stream(comp, SessionId::new(), MessageId::new()) => res.map_err(unavail)?,
-    };
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        let pump = async {
-            while let Some(item) = stream.next().await {
-                let (c1, c2) = match item {
-                    Ok(Event::TextDelta { delta, .. }) => {
-                        (Some(ModelStreamChunk::TextDelta(delta)), None)
-                    }
-                    Ok(Event::ReasoningDelta { delta, .. }) => {
-                        (Some(ModelStreamChunk::ReasoningDelta(delta)), None)
-                    }
-                    Ok(Event::ToolCallRequested {
-                        call, name, input, ..
-                    }) => (
-                        Some(ModelStreamChunk::ToolCall(ModelToolCall {
-                            id: call,
-                            name,
-                            arguments: input,
-                        })),
-                        None,
-                    ),
-                    Ok(Event::UsageRecorded { tokens, .. }) => {
-                        (Some(ModelStreamChunk::Usage(tokens)), None)
-                    }
-                    Ok(Event::MessageFinished { finish, tokens, .. }) => (
-                        tokens.map(ModelStreamChunk::Usage),
-                        Some(ModelStreamChunk::Finished(finish)),
-                    ),
-                    Ok(_) => continue,
-                    Err(e) => {
-                        let _ = tx.send(Err(unavail(e))).await;
-                        break;
-                    }
-                };
-                for c in [c1, c2].into_iter().flatten() {
-                    if tx.send(Ok(c)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        };
-        let cancelled = tokio::select! { biased; () = tx.closed() => false, () = cancel.cancelled() => true, () = pump => false };
-        drop((stream, permit));
-        if cancelled {
-            let _ = tx.send(Err(HostError::Cancelled)).await;
-        }
-    });
-    Ok((model, rx))
-}
-
 impl AppHostRuntime {
     // Native title/summarizer bundles report usage after a host-model call.
     // Their event names the model returned by that call. Price the side call
@@ -322,6 +229,8 @@ impl AppHostRuntime {
             agents: self.clone(),
             authorization: self.clone(),
             interactions: self.clone(),
+            models: self.clone(),
+            accounts: self.clone(),
             ..ports::HostPorts::from_runtime(self.clone())
         }
     }
@@ -967,6 +876,9 @@ mod sessions;
 mod catalog;
 mod interactions;
 
+mod accounts;
+mod models;
+
 impl HostRuntime for AppHostRuntime {
     host_storage! {
         get_state(b: &'a str, s: &'a str, k: &'a str) -> Option<BundleStateEntry> => (&b, &s, &k);
@@ -1046,37 +958,6 @@ impl HostRuntime for AppHostRuntime {
         spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), started, cancel).await }
         run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, started, cancel).await }
         user_text(session: SessionId, text: String) -> String { self.engine()?.user_text_for(session, text).await.map_err(map_core) }
-        complete(req: ModelCallRequest, cancel: CancellationToken) -> ModelCallResponse {
-            let (model, mut rx) = open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?;
-            let (mut text, mut reasoning, mut tool_calls, mut finish_reason, mut usage) = (String::new(), String::new(), Vec::new(), FinishReason::Stop, None);
-            while let Some(c) = rx.recv().await {
-                match c? {
-                    ModelStreamChunk::TextDelta(d) => text.push_str(&d),
-                    ModelStreamChunk::ReasoningDelta(d) => reasoning.push_str(&d),
-                    ModelStreamChunk::ToolCall(t) => tool_calls.push(t),
-                    ModelStreamChunk::Usage(u) => usage = Some(u),
-                    ModelStreamChunk::Finished(f) => finish_reason = f,
-                }
-            }
-            Ok(ModelCallResponse { model, text, reasoning: (!reasoning.is_empty()).then_some(reasoning), tool_calls, finish_reason, usage })
-        }
-        stream(req: ModelCallRequest, cancel: CancellationToken) -> ModelRx {
-            Ok(open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?.1)
-        }
-        model_catalog() -> ModelCatalogSnapshot {
-            let p = self.engine()?.provider_snapshot();
-            let (cat, router) = (p.catalog(), p.router());
-            let models = cat.models().iter().map(|r| ModelCatalogEntry {
-                provider_id: r.provider_id.clone(), model_id: r.model_id.clone(),
-                servable: router.resolve(&ModelRef::new(format!("{}/{}", r.provider_id, r.model_id))).is_some(),
-                reasoning_variants: r.reasoning_variants.clone(),
-            }).collect();
-            Ok(ModelCatalogSnapshot {
-                default_model: self.default_agent.model.clone(),
-                providers: cat.providers().iter().map(|s| s.provider_id.clone()).collect(),
-                models, categories: self.categories.resolution_candidates().into_iter().collect(),
-            })
-        }
         invoke_hook(session: Option<SessionId>, point: &'a str, input: Value) -> Option<Value> {
             Ok(self.declared_hook_chain(session, point).await?.invoke_declared_in(session, point, input).await)
         }
@@ -1098,221 +979,12 @@ impl HostRuntime for AppHostRuntime {
             })
         }
         turn_status(session: SessionId) -> TurnStatus { Ok(self.engine()?.active_turn_id(session).map_or(TurnStatus::Idle, TurnStatus::Running)) }
-        compact_window(_model: &'a ModelRef, _messages: &'a [Message]) -> Option<String> { Ok(None) }
-        resolve_model_route(entries: &'a [ModelRouteEntry]) -> ResolvedModelRoute {
-            if entries.is_empty() { return Err(bad("explicit model route must declare at least one candidate")); }
-            let router = self.engine()?.provider_router();
-            let (mut seen, mut candidates, mut selected_index) = (BTreeSet::new(), Vec::with_capacity(entries.len()), None);
-            for e in entries {
-                let ms = e.model.as_str().trim();
-                if ms.is_empty() { return Err(bad("model candidate id must not be empty")); }
-                let req = e.reasoning.as_deref().map(|r| ReasoningEffort::parse(r).ok_or_else(|| bad(format!("invalid reasoning effort `{r}`")))).transpose()?;
-                let prov = router.resolve(&e.model);
-                if let Some(eff) = req && eff != ReasoningEffort::Off
-                    && let Some(ref p) = prov && p.capabilities(&e.model).is_some_and(|c| !c.reasoning_request)
-                {
-                    return Err(bad(format!("model `{}` does not support explicit reasoning effort `{}`", e.model, eff.as_str())));
-                }
-                let reasoning = req.or_else(|| router.reasoning_default(&e.model)).unwrap_or(ReasoningEffort::Off).as_str().to_string();
-                if !seen.insert((ms.to_string(), reasoning.clone())) { return Err(bad(format!("duplicate model route candidate `{ms}` with reasoning `{reasoning}`"))); }
-                if selected_index.is_none() && prov.is_some() { selected_index = Some(candidates.len()); }
-                candidates.push(ResolvedModelRouteCandidate { model: e.model.clone(), reasoning });
-            }
-            let selected_index = selected_index.ok_or_else(|| bad("no candidate in explicit model route is currently servable"))?;
-            Ok(ResolvedModelRoute { candidates, selected_index })
-        }
         publish_extension(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value) -> () {
             let _ = self.append_extension_event(session, bundle, kind, payload, None).await?; Ok(())
         }
         has_bundle(bundle_id: &'a str) -> bool { Ok(self.get_bundle(bundle_id).await?.is_some()) }
         invoke_bundle_api(call: BundleApiInvocation) -> BundleApiResult { self.invoke_api_with_offers(call).await.map(|(r, _)| r) }
         has_hook(session: Option<SessionId>, point: &'a str) -> bool { Ok(self.declared_hook_chain(session, point).await?.declares(point)) }
-        list_provider_accounts(provider: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> {
-            let auth_file = self.auth_file.clone();
-            let models_file = self.models_file.clone();
-            let filter = provider.map(str::to_owned);
-            self.on_host(async move {
-                crate::app::config::merged_provider_accounts(
-                    auth_file.as_deref(),
-                    models_file.as_deref(),
-                    filter.as_deref(),
-                )
-                .map_err(|e| bad(e.to_string()))
-            })
-            .await
-        }
-        set_active_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountCandidate {
-            let auth_file = self.auth_file.clone();
-            let models_file = self.models_file.clone();
-            let provider = provider.to_owned();
-            let account_ref = account_ref.to_owned();
-            self.on_host(async move {
-                crate::app::auth::validate_provider_id(&provider)
-                    .map_err(|e| bad(e.to_string()))?;
-                if account_ref.trim().starts_with("cfg:") {
-                    return Err(bad(
-                        "declarative models.toml accounts cannot be set as active in auth.json",
-                    ));
-                }
-                let path = auth_file
-                    .clone()
-                    .or_else(crate::app::auth::auth_file_path)
-                    .ok_or_else(|| unavail(crate::app::auth::MISSING_DATA_DIR))?;
-                let store = crate::app::auth::JsonFileCredentialStore::new(path);
-                let id = store.activate_by_ref(&provider, &account_ref).map_err(|e| {
-                    match e.kind() {
-                        std::io::ErrorKind::NotFound => HostError::NotFound(e.to_string()),
-                        std::io::ErrorKind::PermissionDenied => {
-                            HostError::PermissionDenied(e.to_string())
-                        }
-                        std::io::ErrorKind::InvalidInput => HostError::InvalidInput(e.to_string()),
-                        _ => HostError::Storage(e.to_string()),
-                    }
-                })?;
-                let groups = crate::app::config::merged_provider_accounts(
-                    auth_file.as_deref(),
-                    models_file.as_deref(),
-                    Some(&provider),
-                )
-                .map_err(|e| HostError::Storage(e.to_string()))?;
-                let id_str = id.to_string();
-                groups
-                    .into_iter()
-                    .flat_map(|(_, accs)| accs)
-                    .find(|a| a.account_id == id_str)
-                    .ok_or_else(|| HostError::NotFound(format!("account {id} not found")))
-            })
-            .await
-        }
-        probe_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountProbeResult {
-            let auth_file = self.auth_file.clone();
-            let models_file = self.models_file.clone();
-            let kinds = self
-                .provider_kinds
-                .get()
-                .map(|s| s.load_full())
-                .unwrap_or_else(|| Arc::new(crate::app::provider_kinds::ProviderKinds::core()));
-            let provider = provider.to_owned();
-            let account_ref = account_ref.to_owned();
-            self.on_host(async move {
-                use crate::provider::{RequestHeader, RequestPurpose};
-                let target = crate::app::config::resolve_probe_target(
-                    &kinds,
-                    auth_file.as_deref(),
-                    models_file.as_deref(),
-                    &provider,
-                    &account_ref,
-                )
-                .await?;
-                crate::app::config::require_endpoint(&kinds, &target.provider_id, &target.kind, &target.base_url).map_err(bad)?;
-                let pr = kinds.protocol(&target.kind).cloned().ok_or_else(|| {
-                    HostError::Unavailable(format!(
-                        "provider kind `{}` is unavailable for probing",
-                        target.kind
-                    ))
-                })?;
-
-                // Route through process provider discovery when backed by a process provider
-                // (e.g., Anthropic sends x-api-key + anthropic-version with redirects blocked).
-                if let Some(pk) = kinds.process_provider(pr.kind()) {
-                    let probe_timeout = std::time::Duration::from_secs(10);
-                    let started = std::time::Instant::now();
-                    let outcome = tokio::time::timeout(
-                        probe_timeout,
-                        pk.call_models(
-                            &target.provider_id,
-                            Some(&target.kind),
-                            &target.base_url,
-                            target.credential,
-                            &target.headers,
-                            target.proxy.as_deref(),
-                            probe_timeout,
-                        ),
-                    )
-                    .await;
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    return Ok(map_process_probe_outcome(outcome, latency_ms));
-                }
-
-                // Route through native ABI v3 HostProtocol catalog_request or built-in Protocol
-                // catalog auth headers (never hardcode generic Bearer).
-                let (probe_url, headers) = if let Some(codec) = kinds.host_codec(pr.kind()) {
-                    crate::provider::http::host_codec::probe_request(
-                        codec.as_ref(),
-                        &target.base_url,
-                        target.credential.as_ref(),
-                        &target.headers,
-                    )
-                    .await
-                    .map_err(|_| bad("failed to build provider catalog probe request"))?
-                } else {
-                    let url_str = pr.models_url(&target.base_url).map_err(|_| {
-                        bad("provider protocol does not support model-list probing")
-                    })?;
-                    let probe_url =
-                        reqwest::Url::parse(&url_str).map_err(|_| bad("invalid probe URL"))?;
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert(
-                        reqwest::header::ACCEPT,
-                        reqwest::header::HeaderValue::from_static("application/json"),
-                    );
-                    let mut ah =
-                        pr.auth_headers(target.credential.as_ref(), RequestPurpose::Catalog, None);
-                    ah.extend(
-                        target
-                            .headers
-                            .iter()
-                            .map(|(k, v)| RequestHeader::new(k.clone(), v.clone(), true)),
-                    );
-                    crate::provider::http::insert_headers(&mut headers, ah)
-                        .map_err(|_| bad("invalid account probe headers"))?;
-                    (probe_url, headers)
-                };
-
-                let client = crate::provider::apply_proxy(
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .connect_timeout(std::time::Duration::from_secs(5))
-                        .timeout(std::time::Duration::from_secs(10)),
-                    target.proxy.as_deref(),
-                )
-                .map_err(HostError::Internal)?
-                .build()
-                .map_err(|e| HostError::Internal(e.to_string()))?;
-                let started = std::time::Instant::now();
-                match client.get(probe_url).headers(headers).send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        let code = u32::from(status.as_u16());
-                        let ok = status.is_success();
-                        Ok(ProviderAccountProbeResult {
-                            ok,
-                            http_status: Some(code),
-                            latency_ms,
-                            error: (!ok).then(|| format!("HTTP {code}")),
-                        })
-                    }
-                    Err(e) => {
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        let msg = if e.is_timeout() {
-                            "probe timed out".to_owned()
-                        } else if e.is_connect() {
-                            "connection failed".to_owned()
-                        } else {
-                            "transport error".to_owned()
-                        };
-                        Ok(ProviderAccountProbeResult {
-                            ok: false,
-                            http_status: None,
-                            latency_ms,
-                            error: Some(msg),
-                        })
-                    }
-                }
-            })
-            .await
-        }
     }
     fn session_exists<'a>(&'a self, session: SessionId) -> ports::Call<'a, bool> {
         ports::SessionRead::session_exists(self, session)
@@ -1420,6 +1092,56 @@ impl HostRuntime for AppHostRuntime {
     ) -> ports::Call<'a, ()> {
         ports::Interactions::respond_interaction(self, bundle, request)
     }
+    fn complete<'a>(
+        &'a self,
+        request: ModelCallRequest,
+        cancel: CancellationToken,
+    ) -> ports::Call<'a, ModelCallResponse> {
+        ports::ModelCalls::complete(self, request, cancel)
+    }
+    fn stream<'a>(
+        &'a self,
+        request: ModelCallRequest,
+        cancel: CancellationToken,
+    ) -> ports::Call<'a, mpsc::Receiver<Result<ModelStreamChunk, HostError>>> {
+        ports::ModelCalls::stream(self, request, cancel)
+    }
+    fn compact_window<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        messages: &'a [Message],
+    ) -> ports::Call<'a, Option<String>> {
+        ports::ModelCalls::compact_window(self, model, messages)
+    }
+    fn resolve_model_route<'a>(
+        &'a self,
+        entries: &'a [ModelRouteEntry],
+    ) -> ports::Call<'a, ResolvedModelRoute> {
+        ports::ModelCalls::resolve_model_route(self, entries)
+    }
+    fn model_catalog<'a>(&'a self) -> ports::Call<'a, ModelCatalogSnapshot> {
+        ports::ModelCalls::model_catalog(self)
+    }
+    fn list_provider_accounts<'a>(
+        &'a self,
+        provider: Option<&'a str>,
+    ) -> ports::Call<'a, Vec<(String, Vec<ProviderAccountCandidate>)>> {
+        ports::ProviderAccounts::list_provider_accounts(self, provider)
+    }
+    fn set_active_provider_account<'a>(
+        &'a self,
+        provider: &'a str,
+        account: &'a str,
+    ) -> ports::Call<'a, ProviderAccountCandidate> {
+        ports::ProviderAccounts::set_active_provider_account(self, provider, account)
+    }
+    fn probe_provider_account<'a>(
+        &'a self,
+        provider: &'a str,
+        account: &'a str,
+    ) -> ports::Call<'a, ProviderAccountProbeResult> {
+        ports::ProviderAccounts::probe_provider_account(self, provider, account)
+    }
 }
 
 #[cfg(unix)]
@@ -1429,54 +1151,6 @@ impl crate::tool_loader::PreparedApi for AppHostRuntime {
         call: BundleApiInvocation,
     ) -> BoxFuture<'a, Result<crate::tool_loader::PreparedApiReply, HostError>> {
         Box::pin(self.invoke_api_with_offers(call))
-    }
-}
-
-fn map_process_probe_outcome(
-    outcome: Result<
-        Result<crate::plugin::messages::ProviderModelsResult, crate::provider::CatalogFailure>,
-        tokio::time::error::Elapsed,
-    >,
-    latency_ms: u64,
-) -> ProviderAccountProbeResult {
-    use crate::plugin::messages::ProviderAuthWire;
-    use crate::provider::CatalogFailure;
-
-    // The process can report both its auth state and a catalog error.
-    // The catalog error wins, even when the provider also asks for auth.
-    let auth = outcome
-        .unwrap_or(Err(CatalogFailure::Timeout))
-        .and_then(|res| match res.error {
-            Some(err) => Err(err.into()),
-            None => Ok(res.auth),
-        });
-    let (http_status, error) = match auth {
-        Ok(ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated) => (Some(200), None),
-        Ok(ProviderAuthWire::AuthRejected) => (Some(401), Some("HTTP 401".to_owned())),
-        Ok(ProviderAuthWire::AuthRequired) => {
-            (Some(401), Some("authentication required".to_owned()))
-        }
-        Err(CatalogFailure::HttpStatus { status }) => {
-            (Some(u32::from(status)), Some(format!("HTTP {status}")))
-        }
-        Err(CatalogFailure::Timeout) => (None, Some("probe timed out".to_owned())),
-        Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl) => {
-            (None, Some("unsafe probe URL".to_owned()))
-        }
-        Err(CatalogFailure::Redirect) => (None, Some("redirect blocked".to_owned())),
-        Err(
-            CatalogFailure::Transport
-            | CatalogFailure::Decode
-            | CatalogFailure::Schema
-            | CatalogFailure::BodyTooLarge
-            | CatalogFailure::PaginationLimit,
-        ) => (None, Some("transport error".to_owned())),
-    };
-    ProviderAccountProbeResult {
-        ok: error.is_none(),
-        http_status,
-        latency_ms,
-        error,
     }
 }
 
@@ -1645,7 +1319,22 @@ mod tests {
             r.binary_base64 = None;
         }
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = FakeProvider::scripted(vec![FakeStep::Text("handoff".into())]).router();
+        let steps = vec![
+            FakeStep::Reasoning("brief".into()),
+            FakeStep::Text("hand".into()),
+            FakeStep::Text("off".into()),
+            FakeStep::Usage(hya_native_v3_wire::domain::TokenUsage {
+                output: 17,
+                ..Default::default()
+            }),
+            FakeStep::Finish(FinishReason::Stop),
+        ];
+        let router = FakeProvider::scripted_turns(vec![
+            steps.clone(),
+            steps,
+            vec![FakeStep::Text("pending".into()); 128],
+        ])
+        .router();
         let build = |pure: bool| {
             let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.clone());
             let host = Arc::new(
@@ -1711,21 +1400,108 @@ mod tests {
             json_schema: None,
             purpose: None,
         };
-        assert_eq!(
-            host.complete(req.clone(), CancellationToken::new())
-                .await
-                .unwrap()
-                .text,
-            "handoff"
-        );
-        let mut stream = host.stream(req, CancellationToken::new()).await.unwrap();
+        let ports = host.ports();
+        let response = ports
+            .complete(req.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(response.text, "handoff");
+        assert_eq!(response.reasoning.as_deref(), Some("brief"));
+        assert_eq!(response.usage.unwrap().output, 17);
+        let mut stream = ports
+            .models
+            .stream(req.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let (mut text, mut reasoning, mut usage, mut finish) =
+            (String::new(), String::new(), None, None);
         while let Some(c) = stream.recv().await {
-            c.unwrap();
+            match c.unwrap() {
+                ModelStreamChunk::TextDelta(t) => text.push_str(&t),
+                ModelStreamChunk::ReasoningDelta(t) => reasoning.push_str(&t),
+                ModelStreamChunk::Usage(u) => usage = Some(u),
+                ModelStreamChunk::Finished(f) => finish = Some(f),
+                ModelStreamChunk::ToolCall(_) => unreachable!(),
+            }
         }
+        assert_eq!(
+            (text, Some(reasoning), usage, finish),
+            (
+                response.text,
+                response.reasoning,
+                response.usage,
+                Some(response.finish_reason)
+            )
+        );
         assert_eq!(
             engine.stream_governor_metrics().map(|t| t.streams.admitted),
             [0, 2, 0]
         );
+        let model = ports.models.model_catalog().await.unwrap().default_model;
+        assert_eq!(model, response.model);
+        assert!(
+            ports
+                .models
+                .compact_window(&model, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let entry = ModelRouteEntry {
+            model,
+            reasoning: None,
+        };
+        let route = ports
+            .models
+            .resolve_model_route(std::slice::from_ref(&entry))
+            .await
+            .unwrap();
+        assert_eq!(route.candidates[route.selected_index].model, entry.model);
+        assert!(matches!(
+            ports
+                .models
+                .resolve_model_route(&[entry.clone(), entry])
+                .await,
+            Err(HostError::InvalidInput(_))
+        ));
+
+        // Let the producer reach the channel's backpressure limit, then cancel.
+        let cancel = CancellationToken::new();
+        let mut rx = ports
+            .models
+            .stream(req.clone(), cancel.clone())
+            .await
+            .unwrap();
+        let deadline = std::time::Duration::from_secs(2);
+        tokio::time::timeout(deadline, async {
+            while rx.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(engine.stream_governor_metrics()[1].streams.active, 1);
+        cancel.cancel();
+        tokio::time::timeout(deadline, async {
+            while engine.stream_governor_metrics()[1].streams.active != 0 {
+                tokio::task::yield_now().await;
+            }
+            loop {
+                match rx.recv().await.unwrap() {
+                    Ok(ModelStreamChunk::TextDelta(_)) => continue,
+                    Err(HostError::Cancelled) => break,
+                    unexpected => panic!("unexpected stream terminal item: {unexpected:?}"),
+                }
+            }
+            assert!(rx.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ports.models.complete(req, cancel).await,
+            Err(HostError::Cancelled)
+        );
+        assert_eq!(engine.stream_governor_metrics()[1].streams.admitted, 3);
         let (pure_host, _pe) = build(true);
         assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
         assert!(host.runtime_context().await.unwrap().is_some());
