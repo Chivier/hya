@@ -21,11 +21,7 @@ use hya_domain::domain::{
 use sqlx::Row as _;
 
 use crate::store::{SessionStore, StoreError, append_event_in_transaction, replay_projection};
-
-/// Reason text written on tool parts closed by crash recovery.
-pub const INTERRUPTED_REASON: &str = "interrupted: the process stopped before this turn finished";
-
-pub use hya_session::store::InterruptedTurnRecovery;
+use hya_session::store::{INTERRUPTED_REASON, InterruptedTurnRecovery};
 
 /// Terminal events that close every open assistant message of `session`:
 /// `ToolError` for each pending/running tool part, then one

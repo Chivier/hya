@@ -1,7 +1,7 @@
 //! Bounded-memory decoding for canonical catalogs with one embedded native library.
 use super::{
-    BundleWithoutDigest, PreparedCatalog, StreamedDigests, all_resources, native_library_identity,
-    parse_prepared_bundle, validate_decoded_catalog,
+    BundleWithoutDigest, NativeArchive, PreparedCatalog, StreamedDigests, all_resources,
+    native_library_identity, parse_prepared_bundle, validate_decoded_catalog,
 };
 use base64::Engine as _;
 use ring::digest::{Context, SHA256};
@@ -10,17 +10,6 @@ use std::sync::Arc;
 
 const KEY: &str = r#""binary_base64":""#;
 const BLOCK: usize = 64 * 1024;
-
-/// A verifier compares the original package bytes with the snapshot being decoded.
-/// The decoder is consumed once and cannot outlive that snapshot.
-pub trait NativeArchive {
-    fn verify(
-        self,
-        prepared_len: usize,
-        library: &str,
-        decode: impl FnOnce(&mut dyn Read) -> Option<PreparedCatalog>,
-    ) -> Option<PreparedCatalog>;
-}
 
 impl PreparedCatalog {
     /// Read metadata without retaining the embedded binary. The callback must

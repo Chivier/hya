@@ -4,6 +4,16 @@ use std::{
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
+#[derive(Clone, Debug)]
+pub struct AgentDef {
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub mode: String,
+    pub effort: Option<String>,
+    pub effort_source: Option<String>,
+}
+
 use futures::future::BoxFuture;
 pub use hya_domain::domain::tool_error::ToolError;
 use hya_domain::domain::{ActorClaim, OperationId, SessionId, ToolCallId, ToolName, ToolSchema};
@@ -17,10 +27,10 @@ use crate::tool::{
     effects::{
         EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking,
     },
-    handle::{ArtifactPlane, DynamicUriHandler, HandleRouter, SchemeRegistryError, UriSchemaPlane},
     interaction::InteractionPlane,
     permission::{Action, Invocation, Mode, PermissionPlane, Resource},
     skill::SkillPlane,
+    uri::{ArtifactPlane, DynamicUriHandler, HandleRouter, SchemeRegistryError, UriSchemaPlane},
 };
 
 pub const RESERVED_KERNEL_TOOLS: [&str; 2] = ["rewrite", hya_domain::domain::context::TODO_TOOL];
@@ -42,7 +52,7 @@ pub struct ToolCtx {
     pub schemas: UriSchemaPlane,
     pub nested: crate::tool::NestedToolPlane,
     pub parent_session: Option<SessionId>,
-    pub agents: Option<Arc<[crate::tool::AgentDef]>>,
+    pub agents: Option<Arc<[AgentDef]>>,
     pub post_write: Option<crate::tool::PostWritePlane>,
     pub guidance: Option<Arc<str>>,
     /// Cloned contexts share live jobs. Independent contexts start isolated.

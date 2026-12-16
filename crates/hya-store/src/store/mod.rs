@@ -73,6 +73,7 @@ pub use file_blob::FileBlob;
 pub use handle::SessionStore;
 pub use handoff::PendingResume;
 pub use hya_domain::domain::OwnerRunId;
+pub use hya_session::store::{INTERRUPTED_REASON, InterruptedTurnRecovery};
 pub use migration_compat::{EVENT_CODEC_VERSION, MigrationCompat};
 pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
@@ -81,7 +82,6 @@ pub use project::{Project, ProjectSummary, normalize_project_path};
 pub use projection_cache::{
     DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard, TranscriptChange, TranscriptChanges,
 };
-pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery};
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use session_placement::{SessionPlacement, SessionPlacementChange, SessionPlacementObserver};
 pub use write_queue::{

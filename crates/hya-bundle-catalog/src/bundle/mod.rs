@@ -12,7 +12,6 @@ use thiserror::Error;
 pub mod installed;
 mod native_payload;
 pub use hya_domain::domain::bundle::*;
-pub use native_payload::NativeArchive;
 
 #[doc(hidden)]
 #[macro_export]
@@ -513,6 +512,17 @@ impl NativeV3Metadata {
         }
         Ok(())
     }
+}
+
+/// A verifier compares the original package bytes with the snapshot being decoded.
+/// The decoder is consumed once and cannot outlive that snapshot.
+pub trait NativeArchive {
+    fn verify(
+        self,
+        prepared_len: usize,
+        library: &str,
+        decode: impl FnOnce(&mut dyn std::io::Read) -> Option<PreparedCatalog>,
+    ) -> Option<PreparedCatalog>;
 }
 
 impl PreparedCatalog {

@@ -1,7 +1,7 @@
 //! Connect path-like tool invocations to registered scheme handlers.
 use super::{
-    handle::{HandleError, SchemeBinding, SchemeRegistry},
     tool::{Tool, ToolCtx, ToolError, ToolResultPolicy},
+    uri::{HandleError, SchemeBinding, SchemeRegistry},
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::ToolSchema;

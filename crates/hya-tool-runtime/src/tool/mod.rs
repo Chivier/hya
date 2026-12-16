@@ -51,6 +51,7 @@ pub mod project_scope;
 pub mod rewrite;
 mod scheme;
 mod session_permission_mode;
+mod uri;
 pub use session_permission_mode::SessionPermissionMode;
 mod skill;
 #[allow(clippy::module_inception)]
@@ -81,19 +82,9 @@ pub use skill::{
     SkillInfo, SkillParseError, SkillPlane, is_embedded_skill, skill_name_problem, skills_section,
 };
 pub use tool::{
-    AliasVisibility, DuplicateName, NamedTool, Notices, RESERVED_KERNEL_TOOLS, ResolvedTool, Tool,
-    ToolCtx, ToolError, ToolOperation, ToolPermission, ToolRegistry, ToolRegistrySnapshot,
-    ToolResultPolicy, ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
+    AgentDef, AliasVisibility, DuplicateName, NamedTool, Notices, RESERVED_KERNEL_TOOLS,
+    ResolvedTool, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission, ToolRegistry,
+    ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
 };
 
 pub const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
-
-#[derive(Clone, Debug)]
-pub struct AgentDef {
-    pub name: String,
-    pub description: Option<String>,
-    pub category: Option<String>,
-    pub mode: String,
-    pub effort: Option<String>,
-    pub effort_source: Option<String>,
-}

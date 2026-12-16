@@ -175,6 +175,9 @@ pub struct PendingResume {
     pub message: MessageId,
 }
 
+/// Reason text written on tool parts closed by crash recovery.
+pub const INTERRUPTED_REASON: &str = "interrupted: the process stopped before this turn finished";
+
 /// What one crash-recovery pass repaired.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InterruptedTurnRecovery {
