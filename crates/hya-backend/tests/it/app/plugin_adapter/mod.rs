@@ -7,6 +7,7 @@ mod bundle_tools_and_apis;
 mod evaluators_and_policy;
 mod hooks_dispatch;
 
+pub(super) use crate::provider_test_support::request as wire_request;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -39,21 +40,6 @@ pub(super) fn py_spec(id: &str, script: &str) -> PluginSpec {
         config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
-    }
-}
-
-pub(super) fn wire_request(model: &str) -> hya_backend::provider::CompletionRequest {
-    hya_backend::provider::CompletionRequest {
-        model: ModelRef::new(model),
-        system: None,
-        messages: Vec::new(),
-        tools: Vec::new(),
-        temperature: None,
-        max_output_tokens: None,
-        reasoning: None,
-        headers: BTreeMap::new(),
-        account_selector: None,
-        skip_transient_retry: false,
     }
 }
 

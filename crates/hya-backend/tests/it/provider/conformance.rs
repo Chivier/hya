@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::provider_test_support::{FakeProvider, FakeStep, request as req};
 use async_trait::async_trait;
 use futures::StreamExt;
 use hya_backend::provider::{
@@ -20,21 +20,6 @@ use hya_native_v3_wire::domain::{
     TokenUsage, ToolCallId, ToolName, ToolPartState,
 };
 use serde_json::{Value, json};
-
-fn req(model: &str) -> CompletionRequest {
-    CompletionRequest {
-        model: ModelRef::new(model),
-        system: None,
-        messages: Vec::new(),
-        tools: Vec::new(),
-        temperature: None,
-        max_output_tokens: None,
-        reasoning: None,
-        headers: Default::default(),
-        account_selector: None,
-        skip_transient_retry: false,
-    }
-}
 
 fn summarize(events: &[Event]) -> Vec<String> {
     events

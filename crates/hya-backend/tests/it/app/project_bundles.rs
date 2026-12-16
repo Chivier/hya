@@ -754,18 +754,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
             self.0.lock().unwrap().push(request);
             Provider::stream(
                 &FakeProvider::scripted(vec![FakeStep::Text("done".into())]),
-                CompletionRequest {
-                    model: ModelRef::new("unused"),
-                    system: None,
-                    messages: vec![],
-                    tools: vec![],
-                    temperature: None,
-                    max_output_tokens: None,
-                    reasoning: None,
-                    headers: Default::default(),
-                    account_selector: None,
-                    skip_transient_retry: false,
-                },
+                crate::provider_test_support::request("unused"),
                 session,
                 message,
             )
