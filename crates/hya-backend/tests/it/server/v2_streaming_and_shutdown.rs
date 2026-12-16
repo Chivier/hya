@@ -533,6 +533,45 @@ async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Resul
     }
 }
 
+async fn delete_session_stops_background_job() {
+    let dir = support::tempdir("delete-job");
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: json!({"command": "sleep 30", "background": true}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![
+            FakeStep::Text("done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]);
+    let (state, _, engine) = crate::server::harness::state_with_rules(
+        provider,
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    let state = state.build();
+    let app = router(state.clone());
+    let id = create_session(&app, &dir).await;
+    let keep = create_session(&app, &dir).await;
+    run_prompt(&app, &id, "start job").await;
+    let session = id.parse().unwrap();
+    let hub = hya_backend::tool::jobs::hub();
+    assert_eq!(hub.running(session), 1);
+    public_delete(state, session, false).await.unwrap();
+    assert!(hub.list(session).is_empty());
+    assert!(engine.replay(session).await.unwrap().is_empty());
+    let listed = ok_get(&app, "/v2/sessions").await;
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], keep);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn delete_session_settles_inflight_root_turn() {
     for grpc in [false, true] {
         let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
@@ -1248,6 +1287,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     provider_failure_exposes_error_on_turn_message_stream_and_replay().await;
     global_stream_pushes_root_session_list_and_hides_children_over_sse_and_grpc().await;
     delete_session_settles_inflight_root_turn().await;
+    delete_session_stops_background_job().await;
 }
 
 #[tokio::test]
