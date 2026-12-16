@@ -2,10 +2,6 @@
 
 pub mod store;
 
-// Unifies `syn@3.0.6/visit-mut` across standalone `-p hya-store` and `hya-backend`
-// so `syn`, `serde_derive`, `tokio`, `sqlx`, and `hya-domain` share one hash.
-use async_trait as _;
-
 pub(crate) use hya_version as version;
 
 #[cfg(test)]

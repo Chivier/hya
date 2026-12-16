@@ -116,7 +116,8 @@ pub(super) struct ToolPermission {
     current: PolicyView,
     step: Arc<dyn Fn() -> StepView + Send + Sync>,
     approver: Arc<LiveModeApprover>,
-    store: crate::store::SessionStore,
+    store: Arc<dyn crate::store::ports::ProjectionRead>,
+    projects: Arc<dyn crate::store::ports::ProjectCatalog>,
 }
 pub(super) struct PermissionBudgetCheckpoint {
     pub(super) events: Vec<Event>,
@@ -221,7 +222,7 @@ impl ToolPermission {
         let canon = |r: PathBuf| crate::tool::project_scope::resolve_path(&r).unwrap_or(r);
         let project = proj.session.project;
         let mut roots: Vec<_> = match project {
-            Some(project) => match self.store.get_project(project).await {
+            Some(project) => match self.projects.get_project(project).await {
                 Ok(Some(f)) if !f.archived => {
                     f.roots.into_iter().map(PathBuf::from).map(canon).collect()
                 }
@@ -608,7 +609,7 @@ impl SessionEngine {
         }
         let (state, store) = (
             self.permission_mode_revisions.for_root(root),
-            self.store().clone(),
+            Arc::clone(&self.store),
         );
         let envs = tokio::spawn(async move {
             let mut rev = state.lock().await;
@@ -986,7 +987,8 @@ impl SessionEngine {
             (g, p)
         });
         Ok(ToolPermission {
-            store: self.store().clone(),
+            store: self.store.clone(),
+            projects: Arc::clone(&self.projects),
             current,
             step,
             approver: Arc::new(LiveModeApprover {

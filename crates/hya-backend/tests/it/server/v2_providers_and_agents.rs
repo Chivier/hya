@@ -67,11 +67,8 @@ async fn provider_state() -> AppState {
         FakeStep::Text("h".into()),
         FakeStep::Finish(FinishReason::Length),
     ]]);
-    let (engine, _) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        provider,
-        PermissionPolicy::default(),
-    );
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = engine_on(store.clone(), provider, PermissionPolicy::default());
     engine.publish_provider_catalog(
         engine.provider_router(),
         Arc::new(ProviderCatalogSnapshot::build(
@@ -122,6 +119,7 @@ async fn provider_state() -> AppState {
         )),
     );
     AppState::builder(
+        store.clone(),
         engine,
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
@@ -379,14 +377,14 @@ async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Rout
         EventBus::default(),
     ));
     let owner = if claimed { owner } else { OwnerRunId::new() };
-    let control = PersistentAgentModelControl::load(store, owner, runtime, engine.clone())
+    let control = PersistentAgentModelControl::load(store.clone(), owner, runtime, engine.clone())
         .await
         .unwrap()
         .with_configuration(AgentModelConfigFiles::new(config.to_path_buf()))
         .await
         .unwrap();
     router(
-        state_of(engine, std::env::temp_dir())
+        state_of(store.clone(), engine, std::env::temp_dir())
             .with_agent_model_control(control)
             .build(),
     )
@@ -713,7 +711,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
         )
         .with_global_reasoning(Some(ReasoningEffort::High)),
     );
-    let app = router(state_of(Arc::clone(&engine), dir.clone()).build());
+    let app = router(state_of(store.clone(), Arc::clone(&engine), dir.clone()).build());
     let session = id_str(
         &ok_post(
             &app,
@@ -811,8 +809,9 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         ..AgentModelConfiguration::default()
     });
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(EchoAttributionProvider))),
         runtime,
         perm,
@@ -820,6 +819,7 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
     ));
     let app = router(
         AppState::builder(
+            store.clone(),
             engine,
             Arc::new(AgentSpec {
                 name: AgentName::new("build"),

@@ -590,12 +590,14 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
 
 async fn nonexistent_cwd_state() -> AppState {
     let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
-    let (engine, _) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        provider,
-        PermissionPolicy::default(),
-    );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = engine_on(store.clone(), provider, PermissionPolicy::default());
+    state_of(
+        store.clone(),
+        engine,
+        "/nonexistent/hya-process-agent-workdir",
+    )
+    .build()
 }
 
 async fn send_scoped(
@@ -1230,9 +1232,10 @@ impl RuntimeCatalogRefresh for ProjectBundleRefresh {
 async fn catalog_state() -> AppState {
     let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(
         SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
+            store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
             support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
             perm,
@@ -1240,7 +1243,12 @@ async fn catalog_state() -> AppState {
         )
         .with_catalog_refresh(Arc::new(ProjectBundleRefresh)),
     );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
+    state_of(
+        store.clone(),
+        engine,
+        "/nonexistent/hya-process-agent-workdir",
+    )
+    .build()
 }
 
 struct CatalogFixture {

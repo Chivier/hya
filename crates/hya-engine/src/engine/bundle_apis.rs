@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 pub use crate::bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 use crate::core_kernel::CoreError;
-use crate::store::SessionStore;
+use crate::storage::UsageReader;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     AgentName, Event, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
@@ -131,11 +131,11 @@ pub trait HostSessionReads: Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct StoreSessionReads(SessionStore);
+pub struct StoreSessionReads(Arc<dyn UsageReader>);
 
 impl StoreSessionReads {
-    pub fn new(store: SessionStore) -> Self {
-        Self(store)
+    pub fn new(store: impl UsageReader + 'static) -> Self {
+        Self(Arc::new(store))
     }
 }
 
@@ -145,12 +145,12 @@ impl HostSessionReads for StoreSessionReads {
         s: SessionId,
         sc: UsageScope,
     ) -> BoxFuture<'a, Result<SessionUsageReport, CoreError>> {
-        Box::pin(async move { session_usage_report(&self.0, s, sc).await })
+        Box::pin(async move { session_usage_report(self.0.as_ref(), s, sc).await })
     }
 }
 
 pub async fn session_usage_report(
-    store: &SessionStore,
+    store: &dyn UsageReader,
     session: SessionId,
     scope: UsageScope,
 ) -> Result<SessionUsageReport, CoreError> {
@@ -161,7 +161,7 @@ pub async fn session_usage_report(
     if scope == UsageScope::Root {
         let mut seen = BTreeSet::from([session]);
         for _ in 0..MAX_USAGE_REPORT_SESSIONS {
-            match store.with_projection(root, |p| p.session.parent).await? {
+            match store.read_projection_shared(root).await?.session.parent {
                 Some(p) if seen.insert(p) => root = p,
                 _ => break,
             }

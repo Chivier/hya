@@ -7,13 +7,19 @@ use crate::engine::EventBus;
 use crate::tool::{PermissionPlane, PermissionPolicy};
 
 pub(crate) async fn engine() -> SessionEngine {
-    SessionEngine::new(
-        crate::store::SessionStore::connect_memory().await.unwrap(),
+    engine_with_store().await.0
+}
+
+pub(super) async fn engine_with_store() -> (SessionEngine, crate::store::SessionStore) {
+    let store = crate::store::SessionStore::connect_memory().await.unwrap();
+    let engine = SessionEngine::new(
+        store.clone(),
         Arc::new(crate::provider::ProviderRouter::new()),
         crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
         PermissionPlane::new(PermissionPolicy::default()).0,
         EventBus::default(),
-    )
+    );
+    (engine, store)
 }
 
 #[tokio::test]
@@ -143,7 +149,7 @@ async fn undo_keeps_a_replacement_directory_unchanged_during_snapshot_load() {
     use crate::core_kernel::kernel::file_snapshot::BatchBlobBudget;
     use hya_domain::domain::SessionId;
 
-    let engine = engine().await;
+    let (engine, storage) = engine_with_store().await;
     let session = SessionId::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -152,7 +158,7 @@ async fn undo_keeps_a_replacement_directory_unchanged_during_snapshot_load() {
     std::fs::create_dir(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
     std::fs::write(&file, "original").unwrap();
-    let store = engine.store();
+    let store = &storage;
     let mut budget = BatchBlobBudget::default();
     let before = budget.snapshot_path(store, session, &file).await.unwrap();
     std::fs::write(&file, "edited").unwrap();

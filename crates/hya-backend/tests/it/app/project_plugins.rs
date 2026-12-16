@@ -238,12 +238,12 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     .await
     .unwrap();
     let engine = built.engine();
-    let with_p = engine
+    let with_p = built
         .store()
         .create_project("with", &[cfg_root.display().to_string()])
         .await
         .unwrap();
-    let without_p = engine
+    let without_p = built
         .store()
         .create_project("without", &[other_root.display().to_string()])
         .await
@@ -354,8 +354,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
 
     let (h, _) = project_harness(&state, &[&root, &root_evict]).await;
     let project_id = h
-        .engine
-        .store()
+        .store
         .create_project("follow", &[root.display().to_string()])
         .await
         .unwrap()

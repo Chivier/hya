@@ -1,7 +1,7 @@
 //! Helpers for test arrangements that require successful writes.
 //! Pass the session explicitly, including for cross-session and invalid inputs.
 use hya_domain::domain::{Envelope, Event, EventSeq, SessionId};
-use hya_store::store::SessionStore;
+use hya_session::store::ports::EventWriter;
 
 pub(crate) trait TestLog {
     async fn append_ok(&self, session: SessionId, event: &Event) -> (EventSeq, i64);
@@ -9,7 +9,7 @@ pub(crate) trait TestLog {
 }
 
 #[allow(clippy::unwrap_used)]
-impl TestLog for SessionStore {
+impl<T: EventWriter + ?Sized> TestLog for T {
     async fn append_ok(&self, session: SessionId, event: &Event) -> (EventSeq, i64) {
         self.append_event(session, event).await.unwrap()
     }

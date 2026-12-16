@@ -197,6 +197,7 @@ pub fn test_runtime(
 }
 
 pub(super) struct ProjectHarness {
+    pub(super) store: SessionStore,
     pub(super) engine: Arc<SessionEngine>,
     pub(super) runtime: Arc<RuntimeRegistry>,
 }
@@ -219,11 +220,12 @@ pub(super) async fn project_harness(
         Arc::new(InstalledBundleRefresh::new(state.join("registry.db")).with_config_file(config));
     let refresh = Arc::new(ProjectScopeRefresh::new(installed));
     let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory()
+        .await
+        .expect("open in-memory session store");
     let engine = Arc::new(
         SessionEngine::new(
-            SessionStore::connect_memory()
-                .await
-                .expect("open in-memory session store"),
+            store.clone(),
             Arc::new(ProviderRouter::new()),
             Arc::clone(&runtime),
             permission,
@@ -231,7 +233,14 @@ pub(super) async fn project_harness(
         )
         .with_catalog_refresh(refresh.clone()),
     );
-    (ProjectHarness { engine, runtime }, refresh)
+    (
+        ProjectHarness {
+            engine,
+            runtime,
+            store,
+        },
+        refresh,
+    )
 }
 
 impl ProjectHarness {

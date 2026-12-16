@@ -1855,7 +1855,7 @@ impl TurnToolGate<'_> {
             acc.cp_file = None;
         }
         let (blobs, changed, stamps) = Box::pin(r.capture.finish_in_wave(
-            &ctx.engine.store,
+            ctx.engine.store(),
             ctx.session,
             ctx.message,
             Some(r.call.call),

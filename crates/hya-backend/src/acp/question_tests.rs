@@ -98,8 +98,9 @@ async fn ask(
     );
     let runtime = RuntimeRegistry::new(registry, crate::app::builtin_agent_catalog().unwrap())
         .with_pure_skills(true);
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         Arc::new(runtime),
         permission,
@@ -108,6 +109,7 @@ async fn ask(
     .with_interaction(interaction)
     .with_pure_context(true);
     let state = AppState::builder(
+        store.clone(),
         Arc::new(engine),
         Arc::new(crate::app::agent_base_with_model("fake/model", None)),
     )

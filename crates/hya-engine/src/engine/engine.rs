@@ -48,7 +48,8 @@ use crate::engine::{
 use crate::provider::{
     CompletionRequest, ProviderCatalogSnapshot, ProviderError, ProviderRouter, ReasoningEffort,
 };
-use crate::store::SessionStore;
+use crate::storage::{EngineStorage, StoragePorts};
+use crate::store::ports::{EffortPreferences, ProjectCatalog};
 use crate::tool::{
     AgentDef, InteractionPlane, PermissionPlane, ResolvedTool, ToolError, handle::ArtifactPlane,
 };
@@ -285,7 +286,9 @@ fn model_fallbacks(
 #[derive(Clone)]
 pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
-    store: Arc<SessionStore>,
+    store: Arc<dyn EngineStorage>,
+    projects: Arc<dyn ProjectCatalog>,
+    preferences: Arc<dyn EffortPreferences>,
     pure_context: bool,
     action_mode: Option<crate::core_kernel::kernel::request::ActionView>,
     // An explicit, closed execution surface on a per-request engine clone.
@@ -375,7 +378,7 @@ impl SessionEngine {
     }
 
     pub fn new(
-        store: SessionStore,
+        store: impl Into<StoragePorts>,
         providers: Arc<ProviderRouter>,
         runtime: Arc<RuntimeRegistry>,
         permission: PermissionPlane,
@@ -385,9 +388,13 @@ impl SessionEngine {
             InteractionPlane::new(),
             Arc::<permissions::SessionPermissions>::default(),
         );
-        let store = Arc::new(store);
+        let StoragePorts {
+            log: store,
+            projects,
+            preferences,
+        } = store.into();
         let turn_gate = Arc::new(turn_gate::TurnGate::new(
-            Arc::clone(&store),
+            store.clone(),
             Arc::clone(&session_permissions.grants),
             bus.clone(),
         ));
@@ -431,6 +438,8 @@ impl SessionEngine {
         Self {
             workspace_watches: Default::default(),
             store,
+            projects,
+            preferences,
             providers,
             generation_seq,
             generation,
@@ -644,7 +653,8 @@ impl SessionEngine {
         pub fn is_pure_context(&self) -> bool { self.pure_context }
         pub fn process_hooks(&self) -> &Arc<HookChain> { &self.hooks }
         pub fn bus(&self) -> &EventBus { &self.bus }
-        pub fn store(&self) -> &SessionStore { &self.store }
+        pub fn project_catalog(&self) -> &dyn ProjectCatalog { self.projects.as_ref() }
+        pub fn store(&self) -> &(dyn EngineStorage + 'static) { self.store.as_ref() }
         pub fn permission_plane(&self) -> &PermissionPlane { &self.permission }
         pub fn provider_snapshot(&self) -> Arc<ProviderSnapshot> { self.providers.snapshot() }
         pub fn provider_catalog_snapshot(&self) -> Arc<ProviderCatalogSnapshot> { Arc::clone(&self.provider_snapshot().catalog) }
@@ -808,7 +818,7 @@ impl SessionEngine {
         b: Option<&TurnBinding>,
         turn: Option<(SessionId, &mut TurnEffortFallback)>,
     ) -> Result<Option<(ReasoningEffort, AgentEffortSource)>, CoreError> {
-        let store = &self.store;
+        let store = &self.preferences;
         let pref = cached_pref(
             store.read_timeout(),
             "get_agent_effort_preference",
@@ -849,7 +859,7 @@ impl SessionEngine {
         b: Option<&TurnBinding>,
         turn: Option<(SessionId, &mut TurnEffortFallback)>,
     ) -> Result<Arc<[AgentDef]>, CoreError> {
-        let store = &self.store;
+        let store = &self.preferences;
         let prefs = cached_pref(
             store.read_timeout(),
             "list_agent_effort_preferences",
@@ -978,7 +988,7 @@ impl SessionEngine {
         let global_reasoning = self.generation_for_session(turn_session).global_reasoning;
         let pref = match base.split_once('/') {
             Some((p, m)) => {
-                let store = &self.store;
+                let store = &self.preferences;
                 cached_pref(
                     store.read_timeout(),
                     "get_model_effort_preference",
@@ -1354,13 +1364,13 @@ impl SessionEngine {
         })
         .collect();
         // Save every current file before writing any, so a failed snapshot changes nothing.
-        let mut budget = BatchBlobBudget::load(&self.store, session).await?;
+        let mut budget = BatchBlobBudget::load(self.store(), session).await?;
         let mut snapshots = Vec::with_capacity(targets.len());
         for (path, _, _) in &targets {
             snapshots.push(match path.destination() {
                 Ok(_) => {
                     budget
-                        .snapshot_path(&self.store, session, path.path())
+                        .snapshot_path(self.store(), session, path.path())
                         .await?
                 }
                 Err(reason) => FileState::Omitted { size: 0, reason },
@@ -1492,7 +1502,7 @@ impl SessionEngine {
             )),
             (_, true) if restored == saved => target.verify(&saved).await.err(),
             (_, true) => target
-                .write_state(&self.store, session, &restored, &saved)
+                .write_state(self.store(), session, &restored, &saved)
                 .await
                 .err(),
             _ => None,

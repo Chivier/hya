@@ -380,7 +380,7 @@ impl TurnNestedTools {
             _ => par_rep,
         };
         let (blobs, changed, stamps) = Box::pin(capture.finish(
-            &self.engine.store,
+            self.engine.store(),
             self.session,
             self.message,
             self.base.operation.source_tool_call_id(),
@@ -657,7 +657,7 @@ impl NestedTools for TurnNestedTools {
             let rev = self
                 .engine
                 .workspace_watches
-                .reconcile(&self.engine.store, &emit, self.session, pending)
+                .reconcile(self.engine.store(), &emit, self.session, pending)
                 .await
                 .map_err(core_err)?;
             Ok(match (driver, rev) {

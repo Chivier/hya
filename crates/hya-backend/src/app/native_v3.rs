@@ -1120,7 +1120,7 @@ struct Leases(Mutex<LeaseState>);
 struct LeaseState {
     live: HashSet<u64>,
     next: u64,
-    held: HashMap<u64, (u64, ServiceLease, crate::store::ProjectionPinGuard)>,
+    held: HashMap<u64, (u64, ServiceLease, hya_session::store::ports::ProjectionPin)>,
 }
 
 impl Leases {

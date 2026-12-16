@@ -214,7 +214,7 @@ impl AppHostRuntime {
             future: std::mem::ManuallyDrop::new(future),
         }
     }
-    fn pin_proj(&self, session: SessionId) -> Option<crate::store::ProjectionPinGuard> {
+    fn pin_proj(&self, session: SessionId) -> Option<hya_session::store::ports::ProjectionPin> {
         self.engine()
             .ok()
             .filter(|e| e.has_active_service_work(session))

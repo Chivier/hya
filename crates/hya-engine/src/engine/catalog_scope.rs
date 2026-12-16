@@ -228,7 +228,7 @@ pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
     unreachable!("an absolute path has a root")
 }
 pub async fn resolve_project(
-    store: &crate::store::SessionStore,
+    store: &dyn crate::store::ports::ProjectCatalog,
     w: &Path,
 ) -> Result<Option<crate::store::Project>, crate::core_kernel::CoreError> {
     let dir = canonical_project_path(w).map_err(|e| {

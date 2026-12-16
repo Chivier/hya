@@ -336,7 +336,7 @@ impl SessionEngine {
     }
     async fn project_roots(&self, project: Option<ProjectId>) -> Result<Vec<PathBuf>, CoreError> {
         let roots = match project {
-            Some(project) => self.store.get_project(project).await?,
+            Some(project) => self.projects.get_project(project).await?,
             None => None,
         };
         Ok(roots

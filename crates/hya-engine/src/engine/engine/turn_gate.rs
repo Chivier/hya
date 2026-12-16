@@ -11,7 +11,7 @@ use super::scoped_grants::{GrantLifetime, ScopedGrants};
 use super::{SessionEngine, tool_completion::lock};
 use crate::core_kernel::CoreError;
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver, TurnBinding};
-use crate::store::{ProjectionPinGuard, SessionStore};
+use crate::store::ports::{ProjectionPin, ProjectionRetention};
 use crate::tool::host_runtime::TurnStart;
 
 tokio::task_local! { static HELD_TURNS: Vec<SessionId>; }
@@ -119,7 +119,7 @@ impl Drop for TurnOutcomeWatch {
 pub(crate) struct TurnGate {
     pub(super) bundle_sessions: Arc<super::bundle_sessions::BundleSessions>,
     pub(super) state: Mutex<GateState>,
-    store: Arc<SessionStore>,
+    store: Arc<dyn ProjectionRetention>,
     grants: Arc<ScopedGrants>,
     bus: EventBus,
     next_id: AtomicU64,
@@ -127,7 +127,11 @@ pub(crate) struct TurnGate {
 }
 
 impl TurnGate {
-    pub(crate) fn new(store: Arc<SessionStore>, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn ProjectionRetention>,
+        grants: Arc<ScopedGrants>,
+        bus: EventBus,
+    ) -> Self {
         Self {
             bundle_sessions: Arc::default(),
             state: Mutex::default(),
@@ -319,7 +323,7 @@ impl Drop for TurnHold {
 #[must_use = "dropping the lease immediately ends the turn claim"]
 pub struct TurnLease {
     hold: TurnHold,
-    _projection_pin: ProjectionPinGuard,
+    _projection_pin: ProjectionPin,
 }
 
 impl TurnLease {

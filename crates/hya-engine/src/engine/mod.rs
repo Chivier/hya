@@ -19,6 +19,8 @@ pub mod runtime_registry;
 mod service_activity;
 pub mod sidecar;
 pub mod skill_catalog;
+#[cfg(test)]
+mod storage_tests;
 pub(crate) mod store_bridge;
 #[cfg(test)]
 mod test_support;

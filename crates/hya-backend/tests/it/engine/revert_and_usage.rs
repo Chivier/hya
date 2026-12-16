@@ -82,6 +82,7 @@ impl Provider for RecordingProvider {
 }
 
 struct RevertFixture {
+    store: SessionStore,
     engine: SessionEngine,
     session: SessionId,
     agent: AgentSpec,
@@ -94,11 +95,13 @@ async fn revert_fixture(dir: &Path, script: Vec<Vec<FakeStep>>) -> RevertFixture
         inner: FakeProvider::scripted_turns(script),
         users: Arc::clone(&users),
     });
-    let engine = support::engine_with_provider(provider, crate::common::bypass()).await;
+    let (engine, store) =
+        support::engine_and_store_with_provider(provider, crate::common::bypass()).await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir).await;
     let mut agent = support::agent_spec("hya-main", "fake", dir);
     agent.system_prompt = "x".into();
     RevertFixture {
+        store,
         engine,
         session,
         agent,
@@ -1308,7 +1311,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
     let session = {
         let store = SessionStore::connect(db_str).await.unwrap();
         let engine = SessionEngine::new(
-            store,
+            store.clone(),
             FakeProvider::scripted_turns(tool_turn(
                 "write",
                 json!({"path": "a.txt", "content": "after"}),
@@ -1323,7 +1326,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         engine
             .run_turn_ok(session, &support::agent_spec("hya-main", "fake", &workdir))
             .await;
-        let mut tx = engine.store().begin_transaction().await.unwrap();
+        let mut tx = store.begin_transaction().await.unwrap();
         sqlx::query(
             "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt LIMIT 60000) \
              INSERT INTO file_blob (session_id, hash, size, content) \
@@ -1403,7 +1406,7 @@ async fn revert_snapshots_every_file_before_writing_and_keeps_unsaved_files() {
     for n in ["a", "b", "c"] {
         std::fs::write(canon.join(format!("{n}.txt")), format!("{n}-user")).unwrap();
     }
-    let mut tx = fx.engine.store().begin_transaction().await.unwrap();
+    let mut tx = fx.store.begin_transaction().await.unwrap();
     sqlx::query(
         "CREATE TRIGGER fail_c BEFORE INSERT ON file_blob \
          WHEN NEW.content = CAST('c-user' AS BLOB) BEGIN SELECT RAISE(ABORT, 'injected'); END",

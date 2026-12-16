@@ -415,12 +415,21 @@ async fn scripted_engine_with_perm(
     tools: Arc<ToolRegistry>,
     perm: PermissionPlane,
 ) -> (Arc<SessionEngine>, AgentSpec) {
+    let (engine, agent, _) = scripted_engine_with_store(provider, tools, perm).await;
+    (engine, agent)
+}
+
+async fn scripted_engine_with_store(
+    provider: Arc<ScriptProvider>,
+    tools: Arc<ToolRegistry>,
+    perm: PermissionPlane,
+) -> (Arc<SessionEngine>, AgentSpec, SessionStore) {
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
     let engine = Arc::new(
         SessionEngine::new(
-            store,
+            store.clone(),
             Arc::new(ProviderRouter::new().with(provider)),
             support::test_runtime(tools),
             perm,
@@ -430,25 +439,34 @@ async fn scripted_engine_with_perm(
     );
     let mut agent = support::agent_spec("hya-task", "hya/offline", "/tmp");
     agent.system_prompt = "x".into();
-    (engine, agent)
+    (engine, agent, store)
 }
 
-async fn engine_with_script() -> (Arc<SessionEngine>, AgentSpec, Arc<ScriptProvider>) {
+async fn engine_with_script() -> (
+    Arc<SessionEngine>,
+    AgentSpec,
+    Arc<ScriptProvider>,
+    SessionStore,
+) {
     let provider = Arc::new(ScriptProvider::default());
     let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
-    let (engine, agent) = scripted_engine_with_perm(
+    let (engine, agent, store) = scripted_engine_with_store(
         provider.clone(),
         Arc::new(support::stand_in_registry()),
         perm,
     )
     .await;
-    (engine, agent, provider)
+    (engine, agent, provider, store)
 }
 
-fn next_engine(engine: &SessionEngine, provider: Arc<ScriptProvider>) -> SessionEngine {
+fn next_engine(
+    store: &SessionStore,
+    engine: &SessionEngine,
+    provider: Arc<ScriptProvider>,
+) -> SessionEngine {
     let (perm, _) = PermissionPlane::new(crate::common::bypass());
     SessionEngine::new(
-        engine.store().clone(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(provider)),
         support::builtin_test_runtime(),
         perm,
@@ -558,8 +576,8 @@ async fn restore_prompt_count(engine: &SessionEngine, session: SessionId) -> usi
         .count()
 }
 
-async fn pending_resumes(engine: &SessionEngine) -> Vec<hya_backend::store::PendingResume> {
-    engine.store().list_pending_resumes().await.unwrap()
+async fn pending_resumes(store: &SessionStore) -> Vec<hya_backend::store::PendingResume> {
+    store.list_pending_resumes().await.unwrap()
 }
 
 async fn pending_prompt(engine: &SessionEngine, session: SessionId) -> String {
@@ -663,7 +681,7 @@ fn tool_event_order(log: &[Envelope]) -> Vec<&Event> {
 }
 
 async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore() {
-    let (engine, agent, _) = engine_with_script().await;
+    let (engine, agent, _, store) = engine_with_script().await;
     let empty = make_session(&engine, None, "hya-main").await;
     let answered = make_session(&engine, None, "hya-main").await;
     let unowned = make_session(&engine, None, "hya-main").await;
@@ -690,10 +708,10 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     );
     assert_eq!(engine.replay(answered).await.unwrap(), before);
     assert_eq!(engine.replay(unowned).await.unwrap(), unowned_before);
-    assert!(pending_resumes(&engine).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 
     // Finished turn still holding its lease does not enqueue a restore on stop.
-    let (engine, _, _) = engine_with_script().await;
+    let (engine, _, _, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     let lease = engine.try_begin_turn(session).unwrap();
     let msg = MessageId::new();
@@ -705,19 +723,20 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     }
     engine.stop_for_restart(Duration::ZERO).await.unwrap();
     drop(lease);
-    assert!(pending_resumes(&engine).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 }
 
 async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 1. Stop during pre-start binding restores turn once.
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     let prompt = engine.admit_ok(session, "work".into()).await;
     let gate = Arc::new(BindGate::default());
-    let gated = Arc::new(next_engine(&engine, provider.clone()).with_catalog_refresh(gate.clone()));
+    let gated =
+        Arc::new(next_engine(&store, &engine, provider.clone()).with_catalog_refresh(gate.clone()));
     stop_during_bind(gated.clone(), agent.clone(), session, prompt, gate).await;
-    assert_eq!(pending_resumes(&gated).await.len(), 1);
-    let next = next_engine(&gated, provider.clone());
+    assert_eq!(pending_resumes(&store).await.len(), 1);
+    let next = next_engine(&store, &gated, provider.clone());
     let restore = next.inject_restart_prompt(session).await.unwrap().unwrap();
     assert_eq!(
         run_prompt(&next, session, &agent, restore).await.unwrap(),
@@ -732,41 +751,41 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     );
 
     // 2. Second stop before restored assistant start is a new interruption.
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let gate = Arc::new(BindGate::default());
     let second =
-        Arc::new(next_engine(&engine, provider.clone()).with_catalog_refresh(gate.clone()));
+        Arc::new(next_engine(&store, &engine, provider.clone()).with_catalog_refresh(gate.clone()));
     let restore = second
         .inject_restart_prompt(session)
         .await
         .unwrap()
         .unwrap();
     stop_during_bind(second.clone(), agent.clone(), session, restore, gate).await;
-    let third = next_engine(&second, provider);
+    let third = next_engine(&store, &second, provider);
     let restore2 = third.inject_restart_prompt(session).await.unwrap().unwrap();
     assert_eq!(
         run_prompt(&third, session, &agent, restore2).await.unwrap(),
         FinishReason::Stop
     );
     assert_eq!(restore_prompt_count(&third, session).await, 2);
-    assert!(pending_resumes(&third).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 
     // 3. Crash after injection reuses the injected prompt without injecting a second.
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
-    let second = next_engine(&engine, provider.clone());
+    let second = next_engine(&store, &engine, provider.clone());
     let injected = second
         .inject_restart_prompt(session)
         .await
         .unwrap()
         .unwrap();
     drop(second);
-    let third = next_engine(&engine, provider.clone());
+    let third = next_engine(&store, &engine, provider.clone());
     assert_eq!(
         third.inject_restart_prompt(session).await.unwrap(),
         Some(injected)
@@ -776,25 +795,25 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
         run_prompt(&third, session, &agent, injected).await.unwrap(),
         FinishReason::Stop
     );
-    assert!(pending_resumes(&third).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 
     // 4. Ordinary turn discards an uninjected restore.
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
-    let ordinary = next_engine(&engine, provider.clone());
+    let ordinary = next_engine(&store, &engine, provider.clone());
     ordinary.admit_ok(session, "continue directly".into()).await;
     ordinary.run_turn_ok(session, &agent).await;
-    assert!(pending_resumes(&ordinary).await.is_empty());
-    let next = next_engine(&ordinary, provider);
+    assert!(pending_resumes(&store).await.is_empty());
+    let next = next_engine(&store, &ordinary, provider);
     assert!(next.inject_restart_prompt(session).await.unwrap().is_none());
 }
 
 async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     // 1. Restart during sidecar start (clean + zero-deadline straggler).
     for zero_deadline in [false, true] {
-        let (engine, agent, provider) = engine_with_script().await;
+        let (engine, agent, provider, store) = engine_with_script().await;
         let session = make_session(&engine, None, "hya-main").await;
         let prompt = engine.admit_ok(session, "work".into()).await;
         let sidecar = Arc::new(StartingSidecar::default());
@@ -802,7 +821,8 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             sidecar.release_cleanup.notify_one();
         }
         let engine = Arc::new(
-            next_engine(&engine, provider.clone()).with_sidecar_environment(sidecar.clone()),
+            next_engine(&store, &engine, provider.clone())
+                .with_sidecar_environment(sidecar.clone()),
         );
         let turn = {
             let e = engine.clone();
@@ -824,7 +844,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             sidecar.release_cleanup.notify_one();
         }
         assert_eq!(turn.await.unwrap().unwrap(), FinishReason::Cancelled);
-        let pending = pending_resumes(&engine).await;
+        let pending = pending_resumes(&store).await;
         assert_eq!(pending.len(), 1);
         assert_eq!(
             assistant_finishes(&engine.replay(session).await.unwrap(), session),
@@ -837,10 +857,11 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     }
 
     // 2. Restart during shell binding emits shutdown pair and restore.
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     let gate = Arc::new(BindGate::default());
-    let engine = Arc::new(next_engine(&engine, provider).with_catalog_refresh(gate.clone()));
+    let engine =
+        Arc::new(next_engine(&store, &engine, provider).with_catalog_refresh(gate.clone()));
     let turn = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move {
@@ -866,14 +887,15 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .is_empty()
     );
     assert_eq!(turn.await.unwrap().unwrap().1, FinishReason::Cancelled);
-    assert_eq!(pending_resumes(&engine).await.len(), 1);
+    assert_eq!(pending_resumes(&store).await.len(), 1);
 
     // 3. User cancel during binding keeps UserCancel finish without queueing restore.
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     let prompt = engine.admit_ok(session, "work".into()).await;
     let gate = Arc::new(BindGate::default());
-    let engine = Arc::new(next_engine(&engine, provider).with_catalog_refresh(gate.clone()));
+    let engine =
+        Arc::new(next_engine(&store, &engine, provider).with_catalog_refresh(gate.clone()));
     let turn = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move { run_prompt(&e, session, &a, prompt).await })
@@ -888,11 +910,11 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
         assistant_finishes(&engine.replay(session).await.unwrap(), session)[0].1,
         vec![(FinishReason::Cancelled, Some(FinishCause::UserCancel))]
     );
-    assert!(pending_resumes(&engine).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 
     // 4. A prompt whose claim is drained while queued behind an active lease
     // is never admitted, so nothing is interrupted.
-    let (engine, _, _) = engine_with_script().await;
+    let (engine, _, _, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     let lease = engine.try_begin_turn(session).unwrap();
     let cancel = CancellationToken::new();
@@ -916,14 +938,14 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .messages
             .is_empty()
     );
-    assert!(pending_resumes(&engine).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 }
 
 /// A caller cancel before the prompt's claim (a server run cancelled before
 /// its task claims) keeps `user_cancel` when a drain starts during the
 /// admission: the prompt closes as the user's stop and is not restored.
 async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission() {
-    let (engine, agent, _) = engine_with_script().await;
+    let (engine, agent, _, store) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -953,7 +975,7 @@ async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_a
             Some(FinishCause::UserCancel)
         )
     );
-    assert!(pending_resumes(&engine).await.is_empty());
+    assert!(pending_resumes(&store).await.is_empty());
 }
 
 async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
@@ -1041,7 +1063,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
         FinishCause::Shutdown,
         FinishCause::Other,
     ] {
-        let (engine, agent, provider) = engine_with_script().await;
+        let (engine, agent, provider, _) = engine_with_script().await;
         let session = make_session(&engine, None, "hya-main").await;
         engine.admit_ok(session, "answer".into()).await;
         provider.script(session, Script::PartialText);
@@ -1501,11 +1523,11 @@ async fn spawn_fenced_turn(
     SessionId,
     tokio::task::JoinHandle<Result<DrivenTurnEnd, CoreError>>,
 ) {
-    let (engine, agent, provider) = engine_with_script().await;
+    let (engine, agent, provider, store) = engine_with_script().await;
     let root = make_session(&engine, None, "hya-main").await;
     let child = make_session(&engine, Some(root), "hya-task").await;
-    let claim = acquire_fence(engine.store(), child).await;
-    let engine = Arc::new(next_engine(&engine, provider).with_sidecar_environment(sidecar));
+    let claim = acquire_fence(&store, child).await;
+    let engine = Arc::new(next_engine(&store, &engine, provider).with_sidecar_environment(sidecar));
     let binding = engine
         .bind_session_runtime(root, Path::new("/tmp"))
         .await
@@ -1891,7 +1913,7 @@ impl hya_backend::tool::host_runtime::NativeHook for HoldingStop {
 
 /// A stop that only held a hook's own work still took effect.
 async fn a_stop_that_held_only_hook_work_reports_it_took_effect() {
-    let (engine, _agent, _provider) = engine_with_script().await;
+    let (engine, _agent, _provider, _) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-task").await;
     assert!(
         !engine.stop_user_turn(session).await,

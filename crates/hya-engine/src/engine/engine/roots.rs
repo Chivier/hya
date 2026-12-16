@@ -21,7 +21,7 @@ impl SessionEngine {
         let mut roots = vec![workdir.to_path_buf()];
         let mut grant_scope = GrantScope::Session(session);
         if let (SessionKind::Project, Some(project)) = (proj.session.kind, proj.session.project) {
-            match self.store.get_project(project).await {
+            match self.projects.get_project(project).await {
                 Ok(Some(found)) => {
                     extend_roots(&mut roots, &found.roots);
                     grant_scope = GrantScope::Project(project.to_string());

@@ -12,7 +12,7 @@ use crate::{
     provider::{
         CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
     },
-    store::SessionStore,
+    storage::WorkspaceStorage,
     tool::{ToolError, rewrite::SessionLog},
 };
 use futures::future::BoxFuture;
@@ -196,7 +196,7 @@ pub trait Harness: ToolGate {
 }
 pub struct Scope<'a> {
     pub watches: &'a WorkspaceWatches,
-    pub store: &'a SessionStore,
+    pub store: &'a dyn WorkspaceStorage,
     pub emit: &'a dyn Emit,
     pub complete: Option<&'a dyn CompleteText>,
     pub provider: &'a ProviderRouter,

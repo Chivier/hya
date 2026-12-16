@@ -129,7 +129,7 @@ impl HeadlessRt {
             let a = &mut self.agent;
             a.workdir = crate::engine::catalog_scope::canonical_project_path(&a.workdir)?;
             eng.validate_scope_trust(&a.workdir, &[])?;
-            let st = eng.store();
+            let st = self.built.store();
             let proj = match crate::engine::catalog_scope::resolve_project(st, &a.workdir).await? {
                 Some(p) => p,
                 None => {
@@ -182,9 +182,9 @@ impl HeadlessRt {
         eprintln!("hya: stopping — draining in-flight turns (Ctrl-C again to exit now)");
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
-        let st = self.built.engine().store().clone();
+        let st = self.built.store();
         let (out, _, ()) = sigs
-            .guard_turns(&st, || async {
+            .guard_turns(st, || async {
                 tokio::join!(
                     &mut work,
                     self.built.drain_turns(stop.cause()),
@@ -783,11 +783,11 @@ async fn cmd_exec(
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);
         let mut jp = (output != ExecOutput::Transcript).then(|| {
-            let ts = (output == ExecOutput::TreeJson).then(|| eng.store().clone());
+            let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
             let js = JsonStream::new(std::io::stdout(), session, ts);
             (
-                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, eng.store().clone())),
+                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, rt.built.store().clone())),
                 tx,
             )
         });
@@ -810,7 +810,7 @@ async fn cmd_exec(
                 .await;
         }
         if let Some((task, tx)) = jp.take() {
-            let st = eng.store().clone();
+            let st = rt.built.store().clone();
             sigs.guard_drain(&es, stopped, || async move {
                 let _ = tx.send(());
                 task.await

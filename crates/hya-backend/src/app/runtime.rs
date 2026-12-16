@@ -210,6 +210,7 @@ struct RuntimeOwnerGuard {
 }
 #[must_use]
 pub struct BuiltSessionEngine {
+    storage: SessionStore,
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
     catalog_refresh: Arc<ProjectScopeRefresh>,
@@ -494,6 +495,11 @@ getters!(BuiltSessionEngine {
 });
 
 impl BuiltSessionEngine {
+    /// Administrative access belongs to the runtime that opened this store.
+    pub fn store(&self) -> &SessionStore {
+        &self.storage
+    }
+
     pub(crate) fn driver(&self, name: &str) -> Option<Arc<dyn NativeDriver>> {
         self.app_host_runtime.driver(name)
     }
@@ -585,12 +591,11 @@ impl BuiltSessionEngine {
     }
 
     pub(crate) async fn finish_shutdown(&mut self) -> Result<(), CoreError> {
-        self.engine
-            .store()
+        self.storage
             .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
             .await;
         if let Some(owner) = self.runtime_owner.take() {
-            self.engine.store().release_runtime_owner(owner)?;
+            self.storage.release_runtime_owner(owner)?;
         }
         Ok(())
     }
@@ -966,7 +971,7 @@ async fn build_session_engine_inner_excluding(
         }
     };
     let agent_model_control = PersistentAgentModelControl::load(
-        engine.store().clone(),
+        store.clone(),
         owner_run_id,
         engine.runtime_registry(),
         engine.clone(),
@@ -1050,6 +1055,7 @@ async fn build_session_engine_inner_excluding(
         }),
     );
     Ok(BuiltSessionEngine {
+        storage: store,
         engine,
         asks: Some(asks),
         questions: Some(questions),

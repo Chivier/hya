@@ -1,7 +1,5 @@
 //! Select local undo targets and restore them atomically.
-use super::{
-    FileState, MessageProjection, Path, PathBuf, SessionId, SessionStore, verify_restore_snapshot,
-};
+use super::{FileState, MessageProjection, Path, PathBuf, SessionId, verify_restore_snapshot};
 use crate::tool::project_scope::resolve_path;
 use hya_domain::domain::FileChangeRecord;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -59,7 +57,7 @@ impl RestorePath {
 
     pub async fn write_state(
         &self,
-        store: &SessionStore,
+        store: &dyn crate::store::ports::BlobReader,
         session: SessionId,
         state: &FileState,
         expected: &FileState,

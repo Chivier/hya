@@ -887,14 +887,15 @@ async fn shutdown_cancels_grpc_pty_input_blocked_on_stdin() {
 
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::test_runtime(support::hashline_tools()),
         perm,
         EventBus::default(),
     ));
-    state_of(engine, workdir).build()
+    state_of(store.clone(), engine, workdir).build()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -910,7 +911,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
         perm,
         bus.clone(),
     ));
-    let app = router(state_of(engine, dir.clone()).build());
+    let app = router(state_of(store.clone(), engine, dir.clone()).build());
     let root = create_session(&app, &dir).await;
     let child = create_session_id(&app, json!({"parent": root, "workdir": dir})).await;
     let leaf = create_session_id(&app, json!({"parent": child, "workdir": dir})).await;

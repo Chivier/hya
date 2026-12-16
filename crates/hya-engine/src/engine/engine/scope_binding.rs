@@ -332,7 +332,7 @@ impl SessionEngine {
         let c = crate::engine::catalog_scope::canonical_project_path(d)
             .map_err(|e| E::Invalid(format!("resolve {}: {e}", d.display())))?;
         Ok(
-            match crate::engine::catalog_scope::resolve_project(&self.store, &c).await? {
+            match crate::engine::catalog_scope::resolve_project(self.projects.as_ref(), &c).await? {
                 Some(p) => proj_scope(p.id, p.roots),
                 None => CatalogScope::Directory(c),
             },
@@ -340,7 +340,7 @@ impl SessionEngine {
     }
     pub(crate) async fn scope_for_projection(&self, p: &Projection, w: &Path) -> R<CatalogScope> {
         if let (SessionKind::Project, Some(pid)) = (p.session.kind, p.session.project)
-            && let Some(f) = self.store.get_project(pid).await?
+            && let Some(f) = self.projects.get_project(pid).await?
         {
             return Ok(proj_scope(f.id, f.roots));
         }

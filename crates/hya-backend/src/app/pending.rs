@@ -291,7 +291,7 @@ impl PermissionRequests {
     ) {
         // A replacement stream must not inherit an earlier listener's pending map.
         if self.engine.is_some() {
-            *self = Self::new(engine.store().clone());
+            *self = Self::new(self.store.clone());
         }
         let mut batches = Some(engine.attach_step_approvals());
         let mut turn_events = Some(engine.bus().subscribe());

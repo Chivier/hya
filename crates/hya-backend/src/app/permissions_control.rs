@@ -59,7 +59,7 @@ impl PermissionsControl for PermissionsManager {
         Box::pin(async move {
             let projects = self
                 .engine
-                .store()
+                .project_catalog()
                 .list_projects()
                 .await
                 .map_err(|e| e.to_string())?;

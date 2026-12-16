@@ -161,6 +161,7 @@ agents:
 }
 
 struct Fixture {
+    store: SessionStore,
     loaded: Option<Arc<LoadedV3>>,
     host: Arc<AppHostRuntime>,
     engine: Arc<SessionEngine>,
@@ -225,9 +226,14 @@ impl Fixture {
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
         let permission = PermissionPlane::new(PermissionPolicy::default()).0;
-        let mut engine =
-            SessionEngine::new(store, router, runtime, permission, EventBus::default())
-                .with_fenced_sidecars(host.fenced_sidecars.clone());
+        let mut engine = SessionEngine::new(
+            store.clone(),
+            router,
+            runtime,
+            permission,
+            EventBus::default(),
+        )
+        .with_fenced_sidecars(host.fenced_sidecars.clone());
         let bundle = &prepared().bundles()[0];
         let loaded = direct_load.then(|| {
             let (loaded, _, _) = super::load(bundle, &host).unwrap();
@@ -278,6 +284,7 @@ impl Fixture {
             .unwrap();
         Self {
             host,
+            store,
             engine,
             loaded,
             _dir: dir,
@@ -1465,7 +1472,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
     ));
     let (asks, permissions) = mpsc::unbounded_channel();
     let (questions, question_requests) = mpsc::unbounded_channel();
-    let state = AppState::builder(f.engine.clone(), agent)
+    let state = AppState::builder(f.store.clone(), f.engine.clone(), agent)
         .with_permission_requests(permissions)
         .with_question_requests(question_requests)
         .build();

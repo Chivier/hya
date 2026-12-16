@@ -35,7 +35,7 @@ impl ServerEngine {
         let engine = self.built.engine();
         let perms = PermissionsManager::new(engine.clone(), self.built.catalog_refresh());
         let state = configure(
-            AppState::builder(engine, self.agent)
+            AppState::builder(self.built.store().clone(), engine, self.agent)
                 .with_permissions_control(Arc::new(perms))
                 .with_provider_control(self.built.provider_manager())
                 .with_question_requests(questions)

@@ -6,7 +6,8 @@ use crate::tool::{
 };
 use crate::{
     core_kernel::error::CoreError,
-    store::{FileBlob, SessionStore},
+    storage::SnapshotStorage,
+    store::{FileBlob, ports::BlobInventory},
 };
 use hya_domain::domain::{
     Event, FileChange, FileState, MessageId, SessionId, ToolCallId, event::FileStamp,
@@ -170,7 +171,7 @@ impl FileCapture {
 
     pub async fn finish(
         self,
-        store: &SessionStore,
+        store: &dyn SnapshotStorage,
         session: SessionId,
         message: MessageId,
         call: ToolCallId,
@@ -193,7 +194,7 @@ impl FileCapture {
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_in_wave(
         self,
-        store: &SessionStore,
+        store: &dyn SnapshotStorage,
         session: SessionId,
         message: MessageId,
         call: Option<ToolCallId>,
@@ -267,20 +268,18 @@ impl FileCapture {
                 // Older sessions may already have an undo chain under a link name.
                 let legacy = if alias && target.to_str().is_some() {
                     store
-                        .with_projection(session, |pr| {
-                            pr.session
-                                .messages
-                                .iter()
-                                .flat_map(|m| &m.file_changes)
-                                .rev()
-                                .find(|f| {
-                                    Path::new(&f.path) != target
-                                        && names.contains(Path::new(&f.path))
-                                })
-                                .filter(|f| !f.pinned && f.before.restorable())
-                                .map(|f| PathBuf::from(&f.path))
-                        })
+                        .read_projection_shared(session)
                         .await?
+                        .session
+                        .messages
+                        .iter()
+                        .flat_map(|m| &m.file_changes)
+                        .rev()
+                        .find(|f| {
+                            Path::new(&f.path) != target && names.contains(Path::new(&f.path))
+                        })
+                        .filter(|f| !f.pinned && f.before.restorable())
+                        .map(|f| PathBuf::from(&f.path))
                 } else {
                     None
                 };
@@ -454,7 +453,7 @@ enum BudgetState {
 #[derive(Default)]
 pub struct BatchBlobBudget(BudgetState);
 impl BatchBlobBudget {
-    pub async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
+    pub async fn load(store: &dyn BlobInventory, session: SessionId) -> Result<Self, CoreError> {
         let inv = store.file_blob_inventory(session).await?;
         Ok(Self(BudgetState::Loaded(
             inv.values().sum(),
@@ -463,7 +462,7 @@ impl BatchBlobBudget {
     }
     pub async fn snapshot_path(
         &mut self,
-        store: &SessionStore,
+        store: &dyn BlobInventory,
         session: SessionId,
         path: &Path,
     ) -> Result<FileState, CoreError> {
@@ -477,7 +476,7 @@ impl BatchBlobBudget {
     }
     async fn keep_prior(
         &mut self,
-        store: &SessionStore,
+        store: &dyn BlobInventory,
         session: SessionId,
         prior: Prior,
         blobs: &mut Vec<FileBlob>,
@@ -581,7 +580,7 @@ mod tests {
         // A static write selector can add a cache alongside queried read targets.
         cap.add_paths([dir.path().join("cache")]).await;
         std::fs::write(dir.path().join("cache"), "result").unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (_, event, stamps) = cap
             .finish(
@@ -620,7 +619,7 @@ mod tests {
         std::os::unix::fs::symlink("b", &link).unwrap();
         std::fs::write(&link, "new").unwrap();
 
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (_, event, stamps) = cap
             .finish(
@@ -665,7 +664,7 @@ mod tests {
         )
         .await;
         std::fs::write(root.join("a"), "changed").unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (_, event, stamps) = cap
             .finish(
@@ -695,7 +694,7 @@ mod tests {
         let link = dir.path().join("link.txt");
         let file = dir.path().join("target.txt");
         std::os::unix::fs::symlink("target.txt", &link).unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let session = SessionId::new();
         let mixed = ReportedEffects {
@@ -747,7 +746,7 @@ mod tests {
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let (session, msg, watches) = (
             SessionId::new(),
             MessageId::new(),
@@ -810,7 +809,7 @@ mod tests {
         let cap =
             FileCapture::before("bash", &json!({"command": "echo fresh > new.txt"}), root).await;
         std::fs::write(root.join("new.txt"), "fresh").unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (blobs, changes, stamps) = cap
             .finish(

@@ -2137,7 +2137,7 @@ impl SessionEngine {
                 );
                 let scope = kernel::Scope {
                     watches: &self.workspace_watches,
-                    store: &self.store,
+                    store: self.store(),
                     emit: &emit,
                     complete: Some(self),
                     provider: &provider,
@@ -2640,7 +2640,7 @@ struct EngineHarness<'a> {
     ran_known_tool: Option<&'a mut bool>,
     recorded_digests: (String, String),
     prompt: RoundPrompt,
-    transcript_changes: crate::store::TranscriptChanges,
+    transcript_changes: Box<dyn crate::store::ports::TranscriptCursor>,
     reserved_step: Option<StepReservation>,
     routes: TurnRoutes,
     stable_id: String,
@@ -3594,22 +3594,21 @@ impl Harness for EngineHarness<'_> {
                     let disc: Vec<_> = self
                         .engine
                         .store
-                        .with_projection(s, |p| {
-                            p.session
-                                .messages
-                                .iter()
-                                .find(|r| r.id == m)
-                                .and_then(|r| r.parts.get(r.last_step_start?..))
-                                .unwrap_or_default()
-                                .iter()
-                                .map(|pt| Event::PartDeleted {
-                                    session: s,
-                                    message: m,
-                                    part: pt.id(),
-                                })
-                                .collect()
+                        .read_projection_shared(s)
+                        .await?
+                        .session
+                        .messages
+                        .iter()
+                        .find(|r| r.id == m)
+                        .and_then(|r| r.parts.get(r.last_step_start?..))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|pt| Event::PartDeleted {
+                            session: s,
+                            message: m,
+                            part: pt.id(),
                         })
-                        .await?;
+                        .collect();
                     if !disc.is_empty() {
                         self.emit_batch(disc).await?;
                     }

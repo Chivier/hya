@@ -30,6 +30,7 @@ mod materialize;
 mod migration_compat;
 pub mod paths;
 mod permission;
+mod ports;
 mod preferences;
 mod project;
 mod projection_cache;

@@ -172,14 +172,16 @@ async fn app_with_kinds(
     kinds: Arc<hya_backend::app::provider_kinds::ProviderKinds>,
 ) -> (axum::Router, hya_backend::server::AppState) {
     let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(engine_router),
         support::test_runtime(Arc::new(hya_backend::app::bare_tool_registry()), &[]),
         permission,
         EventBus::default(),
     ));
     let state = hya_backend::server::AppState::builder(
+        store.clone(),
         Arc::clone(&engine),
         Arc::new(AgentSpec {
             name: AgentName::new("build"),

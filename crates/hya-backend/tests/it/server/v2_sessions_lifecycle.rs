@@ -50,7 +50,7 @@ async fn duplicate_session_created_keeps_child_in_parent_listing() {
     let store = SessionStore::connect_memory().await.unwrap();
     let dir = std::env::temp_dir();
     let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
-    let app = router(state_of(engine.clone(), &dir).build());
+    let app = router(state_of(store.clone(), engine.clone(), &dir).build());
     let root = create_session(&app, &dir).await;
     let child = create_session_id(
         &app,
@@ -294,12 +294,10 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
 /// With no bundle claiming the `!` command, a shell turn is refused with the
 /// bundle to enable and admits nothing.
 async fn shell_turn_without_a_bang_runner_names_direct_shell() {
-    let base = state_with_provider(FakeProvider::scripted(vec![]))
-        .await
-        .build();
+    let (base, store) = super::harness::engine_and_store(FakeProvider::scripted(vec![])).await;
     let dir = std::env::temp_dir();
-    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
-    let state = state_of(engine, &dir).build();
+    let engine = Arc::new((*base).clone().with_hook_list(Vec::new()));
+    let state = state_of(store.clone(), engine, &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let id: SessionId = session.parse().unwrap();
@@ -324,12 +322,10 @@ async fn shell_turn_without_a_bang_runner_names_direct_shell() {
 }
 
 async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
-    let base = state_with_provider(FakeProvider::scripted(vec![]))
-        .await
-        .build();
+    let (base, store) = super::harness::engine_and_store(FakeProvider::scripted(vec![])).await;
     let dir = std::env::temp_dir();
-    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
-    let state = state_of(engine, &dir).build();
+    let engine = Arc::new((*base).clone().with_hook_list(Vec::new()));
+    let state = state_of(store.clone(), engine, &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let id: SessionId = session.parse().unwrap();
@@ -405,11 +401,8 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
 
     let dir = support::tempdir("shell-fidelity");
     let rules = crate::common::policy(&["Bash"], &["Bash(denied-cmd*)"]);
-    let (base_engine, _asks) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        FakeProvider::scripted(vec![]),
-        rules,
-    );
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (base_engine, _asks) = engine_on(store.clone(), FakeProvider::scripted(vec![]), rules);
     let engine = Arc::new((*base_engine).clone().with_hooks(Arc::new(VetoHook {
         veto_prefix: "veto-me",
     })));
@@ -420,7 +413,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
             "task".to_owned(),
             "archive".to_owned(),
         ]));
-    let state = state_of(Arc::clone(&engine), &dir).build();
+    let state = state_of(store.clone(), Arc::clone(&engine), &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let sid: SessionId = session.parse().unwrap();
@@ -716,7 +709,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
     assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
 
     let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
-    let app = router(state_of(engine, workdir).build());
+    let app = router(state_of(store.clone(), engine, workdir).build());
     let response = tokio::time::timeout(
         Duration::from_secs(5),
         app.oneshot(
@@ -736,8 +729,8 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
 // ---- Ephemeral Sessions ----
 
 fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppStateBuilder {
-    let (engine, _) = engine_on(store, TextProvider, PermissionPolicy::default());
-    state_of(engine, std::env::temp_dir()).with_ephemeral_grace(grace)
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    state_of(store.clone(), engine, std::env::temp_dir()).with_ephemeral_grace(grace)
 }
 
 async fn watch_session(app: &axum::Router, session: &str) -> Body {
@@ -1016,8 +1009,9 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
         deleting: Notify::new(),
         finish: Notify::new(),
     });
-    let (engine, _) = engine_on(store, TextProvider, PermissionPolicy::default());
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
     let state = state_of(
+        store.clone(),
         Arc::new((*engine).clone().with_hooks(hook.clone())),
         std::env::temp_dir(),
     )
@@ -1619,6 +1613,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     let (store, provider, engine, agent, session) = fixture().await;
     let sidecar = Arc::new(GatedSidecar::default());
     let state = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar.clone()),
@@ -1650,6 +1645,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     );
     let sidecar2 = Arc::new(GatedSidecar::default());
     let second = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar2.clone()),
@@ -1670,6 +1666,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     // 2. User cancel via HTTP before restored assistant starts clears pending resume.
     let sidecar3 = Arc::new(GatedSidecar::default());
     let third = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar3.clone()),
@@ -1712,6 +1709,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     let (store, provider, engine, agent, session) = fixture().await;
     seed_interruption(&store, session).await;
     let state = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(Arc::new(FailingSidecar)),
@@ -1758,9 +1756,10 @@ async fn undo_after_interruption_drops_pending_restore() {
                     .is_some()
             );
         }
-        let app = router(AppState::builder(engine.clone(), agent.clone()).build());
+        let app = router(AppState::builder(store.clone(), engine.clone(), agent.clone()).build());
         let _ = ok_post(&app, &format!("/v2/sessions/{session}/revert"), json!({})).await;
         let next = AppState::builder(
+            store.clone(),
             Arc::new(next_engine(
                 &store,
                 provider.clone(),

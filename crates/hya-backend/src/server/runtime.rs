@@ -1421,6 +1421,7 @@ pub struct AppStateBuilder {
 }
 #[derive(Clone)]
 pub struct ServerState {
+    store: SessionStore,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     pub(super) parents: SessionParents,
@@ -1506,12 +1507,16 @@ impl AppState {
         cancel_and_join(&self.handlers.stop, &self.handlers.tasks).await;
         report
     }
-    pub fn builder(engine: Arc<SessionEngine>, agent: Arc<AgentSpec>) -> AppStateBuilder {
+    pub fn builder(
+        store: SessionStore,
+        engine: Arc<SessionEngine>,
+        agent: Arc<AgentSpec>,
+    ) -> AppStateBuilder {
         let handlers = Arc::<TaskGroup>::default();
         let (busy_updates, busy_rx) = mpsc::unbounded_channel();
-        let store = engine.store().clone();
         AppStateBuilder {
             state: ServerState {
+                store: store.clone(),
                 tasks: handlers.tasks.clone(),
                 stop: handlers.stop.clone(),
                 parents: SessionParents::default(),
@@ -1651,7 +1656,7 @@ impl ServerState {
     }
 
     pub(crate) fn store(&self) -> &SessionStore {
-        self.engine.store()
+        &self.store
     }
     pub(crate) async fn proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.engine.read_projection_shared(s).await?)

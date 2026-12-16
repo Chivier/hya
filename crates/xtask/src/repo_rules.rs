@@ -207,6 +207,7 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
 fn session_contracts_and_runtime_build_without_sqlite() {
     for package in [
         "hya-database-paths",
+        "hya-engine",
         "hya-session",
         "hya-native-v3-loader",
         "hya-daemon",
