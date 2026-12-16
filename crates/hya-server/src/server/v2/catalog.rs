@@ -11,6 +11,7 @@ use hya_domain::domain::SessionId;
 use serde_json::{Map, Value, json};
 
 use crate::app::bundle_control::{self, BundleControl, RegistryControl};
+use crate::app::bundle_view;
 use crate::app::commands::{
     CatalogPlace, CommandInfo, SkillInfo, command_listing as sup_commands, session_skill_listing,
     skill_listing as sup_skills,
@@ -21,7 +22,6 @@ use crate::app::provider_catalog::{
 };
 use crate::app::provider_control::ProviderChange;
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
-use crate::core_kernel::CoreError;
 use crate::engine::{CatalogScope, TurnBinding, permission_mode};
 use crate::server::{BundleControlError, ServerState, SharedState};
 use crate::tool::SkillDiagnostic;
@@ -106,26 +106,6 @@ async fn refresh_scope(
                 .await?
         }
     };
-    let (b, proj) = (&r.binding, r.binding.project_bundle_dirs());
-    let bundles = b
-        .bundle_catalog()
-        .bundles()
-        .iter()
-        .map(|bnd| {
-            let id = bnd.identity();
-            pb::RefreshedBundle {
-                id: id.id.clone(),
-                version: id.version.clone(),
-                prepared_digest: bnd.digest().to_string(),
-                scope: if proj.contains_key(&id.id) {
-                    "project"
-                } else {
-                    "user"
-                }
-                .into(),
-            }
-        })
-        .collect();
     if r.changed || session.is_some() {
         st.notify_catalog_updated_with_generation(None, st.server_generation(), r.changed);
     }
@@ -140,41 +120,11 @@ async fn refresh_scope(
             },
         );
     }
-    let errors = r
-        .errors
-        .iter()
-        .flat_map(|e| match e {
-            CoreError::BundleRefresh(es) => es
-                .iter()
-                .map(|(id, m)| pb::BundleRefreshError {
-                    bundle_id: id.clone(),
-                    message: m.clone(),
-                })
-                .collect(),
-            CoreError::BundleRuntime { bundle_id, source } => {
-                vec![pb::BundleRefreshError {
-                    bundle_id: bundle_id.clone(),
-                    message: source.to_string(),
-                }]
-            }
-            other => vec![pb::BundleRefreshError {
-                bundle_id: if dir.is_empty() { "global" } else { dir }.into(),
-                message: other.to_string(),
-            }],
-        })
-        .collect();
-    let scope = match b.scope() {
-        CatalogScope::Global => "global",
-        CatalogScope::Directory(_) => "directory",
-        CatalogScope::Project { .. } => "project",
-    };
-    Ok(pb::RefreshBundlesResponse {
-        scope: scope.into(),
-        generation: b.generation().get(),
-        session_idle_secs: Some(st.engine.bundle_session_idle_secs()),
-        bundles,
-        errors,
-    })
+    Ok(bundle_view::refresh(
+        &r,
+        dir,
+        st.engine.bundle_session_idle_secs(),
+    ))
 }
 
 pub(super) async fn bundle_verb(
@@ -371,45 +321,7 @@ pub(crate) async fn tui_extension_rows(
     known: &BTreeSet<String>,
 ) -> Result<Vec<pb::TuiExtensionDescriptor>, V2Error> {
     let b = place.bind(st.command_catalog()).await?;
-    Ok(b.bundle_catalog()
-        .bundles()
-        .iter()
-        .filter_map(|bnd| {
-            let (tui, id, digest) = (bnd.tui()?, bnd.identity(), bnd.digest().to_string());
-            let cached = known.contains(&digest);
-            let files = if cached { Vec::new() } else { tui_files(bnd) };
-            Some(pb::TuiExtensionDescriptor {
-                bundle_id: id.id.clone(),
-                bundle_version: id.version.clone(),
-                prepared_digest: digest,
-                api_version: tui.api_version,
-                entry: tui.entry.clone(),
-                sdk: tui.sdk.clone(),
-                permissions: tui.permissions.clone(),
-                files,
-                first_party: b.bundle_catalog().is_official(&id.id),
-                cached,
-            })
-        })
-        .collect())
-}
-
-fn tui_files(b: &hya_domain::domain::bundle::Bundle) -> Vec<pb::TuiExtensionFile> {
-    // The TUI gets UTF-8 sources only. The catalog strips the native library's
-    // payload, so that binary is found by its `library` stable id, not `binary_base64`.
-    let lib = format!("bundle:{}/library/", b.identity().id);
-    let mut files: Vec<_> = b
-        .extensions()
-        .iter()
-        .filter(|r| r.binary_base64.is_none() && !r.stable_id.starts_with(&lib))
-        .map(|r| pb::TuiExtensionFile {
-            path: r.source_path.clone(),
-            sha256: r.digest.clone(),
-            content: r.content.clone(),
-        })
-        .collect();
-    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    files
+    Ok(bundle_view::tui_extensions(&b, known))
 }
 
 async fn reload_catalog(st: &ServerState) {
@@ -442,7 +354,7 @@ pub(super) fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderI
     provider_catalog(st).provider(pid)
 }
 
-fn p_ctrl(st: &ServerState) -> Result<&ProviderManager, V2Error> {
+pub(super) fn provider_control(st: &ServerState) -> Result<&ProviderManager, V2Error> {
     st.provider_control
         .as_deref()
         .ok_or_else(|| V2Error::unavailable("provider control is unavailable"))
@@ -463,7 +375,7 @@ ep!(upsert_provider(st, path pid, json req: pb::UpsertProviderRequest) -> pb::Pr
     if pid == "hya" { return Err(V2Error::invalid_argument("provider id `hya` is reserved for the offline provider")); }
     let key = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let proxy = req.proxy.as_deref().map(str::trim);
-    p_update(&st, &pid, p_ctrl(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key, proxy).await?)
+    p_update(&st, &pid, provider_control(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key, proxy).await?)
 });
 pub(super) async fn refresh_provider(
     State(st): State<SharedState>,
@@ -474,7 +386,7 @@ pub(super) async fn refresh_provider(
     Ok(Json(p_update(
         &st,
         &pid,
-        p_ctrl(&st)?.refresh_provider(&pid).await?,
+        provider_control(&st)?.refresh_provider(&pid).await?,
     )))
 }
 pub(super) async fn set_provider_model(
@@ -512,13 +424,13 @@ pub(super) async fn set_provider_model(
     Ok(Json(p_update(
         &st,
         &pid,
-        p_ctrl(&st)?.set_model(&pid, &mid, &ov).await?,
+        provider_control(&st)?.set_model(&pid, &mid, &ov).await?,
     )))
 }
 ep!(remove_provider_model(st, path pid as "provider_id", query req: pb::RemoveProviderModelRequest) -> pb::ProviderUpdate {
     check_provider_id(&req.provider_id)?;
     let mid = check_model_id(&req.model_id)?;
-    p_update(&st, &pid, p_ctrl(&st)?.remove_model(&pid, &mid).await?)
+    p_update(&st, &pid, provider_control(&st)?.remove_model(&pid, &mid).await?)
 });
 pub(super) async fn test_provider_model(
     State(st): State<SharedState>,
@@ -709,30 +621,7 @@ ep!(list_agents(st, query req: pb::ListAgentsRequest) -> pb::ListAgentsResponse 
 ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
     if let Some(sid) = scope_session(&st, &req.session).await? {
         let binding = st.engine.acquire_session_catalog(sid).await?;
-        let catalog = binding.bundle_catalog();
-        let proj = binding.project_bundle_dirs();
-        let bundles = catalog
-            .bundles()
-            .iter()
-            .map(|b| {
-                let id = b.identity();
-                pb::BundleSummary {
-                    id: id.id.clone(),
-                    version: id.version.clone(),
-                    scope: if proj.contains_key(&id.id) {
-                        "project".into()
-                    } else if catalog.is_official(&id.id) {
-                        "builtin".into()
-                    } else {
-                        "user".into()
-                    },
-                    state: "active".into(),
-                    enabled: true,
-                    prepared_digest: b.digest().to_string(),
-                    ..Default::default()
-                }
-            })
-            .collect();
+        let bundles = bundle_view::active(&binding);
         return Ok(Json(pb::ListBundlesResponse { bundles }));
     }
     pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }
@@ -852,7 +741,7 @@ ep!(delete_saved_rule(st, path rule) -> pb::DeleteSavedRuleResponse {
     pb::DeleteSavedRuleResponse {}
 });
 ep!(list_provider_auth(st) -> pb::ListProviderAuthResponse {
-    pb::ListProviderAuthResponse { provider_ids: p_ctrl(&st)?.list_saved_keys()? }
+    pb::ListProviderAuthResponse { provider_ids: provider_control(&st)?.list_saved_keys()? }
 });
 pub(super) async fn set_provider_auth(
     State(st): State<SharedState>,
@@ -873,7 +762,7 @@ pub(super) async fn set_provider_auth(
             "credential payload contains control characters",
         ));
     }
-    let ch = p_ctrl(&st)?.set_key(&pid, tok).await?;
+    let ch = provider_control(&st)?.set_key(&pid, tok).await?;
     st.notify_catalog_updated();
     Ok(Json(pb::SetProviderAuthResponse {
         status: pb::AuthStatus::Credentialed as i32,
@@ -883,13 +772,13 @@ pub(super) async fn set_provider_auth(
 }
 ep!(remove_provider(st, path pid) -> pb::RemoveProviderResponse {
     check_provider_id(&pid)?;
-    let (removed, references) = p_ctrl(&st)?.remove_provider(&pid).await?;
+    let (removed, references) = provider_control(&st)?.remove_provider(&pid).await?;
     st.notify_catalog_updated();
     pb::RemoveProviderResponse { removed, references }
 });
 ep!(remove_provider_auth(st, path pid) -> pb::RemoveProviderAuthResponse {
     check_provider_id(&pid)?;
-    let ch = p_ctrl(&st)?.remove_key(&pid).await?;
+    let ch = provider_control(&st)?.remove_key(&pid).await?;
     st.notify_catalog_updated();
     pb::RemoveProviderAuthResponse { provider: ch.configured.then(|| provider_info(&st, &pid)).flatten() }
 });
@@ -1049,38 +938,4 @@ pub(super) async fn set_agent_effort(
         agent_id: id,
         effort,
     }))
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use hya_bundle_package::bundle::{
-        BundleSource, SourceFile, prepare::prepare_package, without_native_library_payload,
-    };
-
-    #[test]
-    fn tui_files_skip_a_native_library_whose_payload_was_stripped() {
-        let p = prepare_package(BundleSource::new(
-            "native-tui",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: test/native-tui, version: 1.0.0, publisher: test }\nruntime: { kind: native, abi_version: 3, library: native/libdemo.so }\nassets:\n  - { id: tui-main, path: tui/main.ts }\ntui: { api_version: 2, entry: tui/main.ts, sdk: \"2.1.0\", permissions: [tui.render] }\n",
-                ),
-                SourceFile::new("tui/main.ts", "export default {}\n"),
-                SourceFile::new("native/libdemo.so", b"\x7fELFdemo".as_slice()),
-            ],
-        ))
-        .unwrap();
-        let files = super::tui_files(&without_native_library_payload(&p.bundles()[0]));
-        assert!(
-            files.iter().all(|f| f.path != "native/libdemo.so"),
-            "{files:?}"
-        );
-        assert!(
-            files
-                .iter()
-                .any(|f| f.path == "tui/main.ts" && !f.content.is_empty())
-        );
-    }
 }

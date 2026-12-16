@@ -17,6 +17,7 @@ mod bundle_cli;
 pub mod bundle_config;
 pub mod bundle_control;
 pub mod bundle_runtime;
+pub mod bundle_view;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 #[cfg(feature = "code-mode")]
 mod code_mode;
@@ -75,6 +76,7 @@ mod project_scope;
 pub mod projects;
 pub mod provider_catalog;
 pub mod provider_control;
+pub mod provider_forms;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds {
     pub use super::provider_loader::configured;

@@ -2273,7 +2273,6 @@ dependencies = [
  "hex",
  "hya-api",
  "hya-app",
- "hya-bundle-package",
  "hya-domain",
  "hya-engine",
  "hya-handoff",

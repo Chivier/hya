@@ -723,3 +723,69 @@ async fn code_tool_selection_respects_the_host_before_claiming_storage() -> anyh
     pure.built.shutdown().await?;
     Ok(())
 }
+
+#[test]
+fn provider_setup_and_sign_in_views_work_without_a_server() {
+    use hya_api::v2 as pb;
+    use hya_app::app::{
+        provider_forms::{login, provider_types},
+        provider_login::{
+            CODE_FIELD, LoginOutcome, LoginPhase, LoginSnapshot, LoginStep, LoginWait,
+        },
+    };
+    let kinds = ProviderKinds::core();
+    let forms = provider_types(&kinds);
+    assert!(
+        forms
+            .iter()
+            .any(|f| f.id.starts_with("protocol:") && f.bundle_id.is_empty())
+    );
+    let snapshot = |phase| LoginSnapshot {
+        id: "sign-in".into(),
+        provider: "local".into(),
+        oauth_type: "test".into(),
+        revision: 7,
+        phase,
+    };
+    let mut reads = Vec::new();
+    let waiting = login(
+        snapshot(LoginPhase::Waiting(LoginStep {
+            url: String::new(),
+            verification_code: None,
+            wait: LoginWait::Paste {
+                prompt: Some("Enter code".into()),
+            },
+            open_browser: false,
+        })),
+        |id| {
+            reads.push(id.to_owned());
+            None
+        },
+    );
+    assert!(reads.is_empty());
+    assert_eq!(waiting.state, pb::ProviderLoginState::Waiting as i32);
+    let step = waiting.step.unwrap();
+    assert_eq!(step.wait, pb::ProviderLoginWait::Answer as i32);
+    assert_eq!(step.message, "Enter code");
+    assert_eq!(step.fields[0].key, CODE_FIELD);
+
+    let ready = login(
+        snapshot(LoginPhase::Succeeded(LoginOutcome {
+            account: 3,
+            endpoint: "local".into(),
+            models: vec!["first".into()],
+        })),
+        |id| {
+            reads.push(id.to_owned());
+            Some(pb::ProviderInfo::default())
+        },
+    );
+    assert_eq!(reads, ["local"]);
+    assert_eq!(
+        (ready.revision, ready.state),
+        (7, pb::ProviderLoginState::Succeeded as i32)
+    );
+    let result = ready.result.unwrap();
+    assert!(result.provider.is_some());
+    assert_eq!(result.models, ["first"]);
+}

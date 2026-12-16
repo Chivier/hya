@@ -57,6 +57,3 @@ tower = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
-
-[dev-dependencies]
-hya-bundle-package.workspace = true
