@@ -104,12 +104,21 @@ macro_rules! generation {
 
 // Build the change inside the RCU retry so it always borrows the winning snapshot.
 macro_rules! publish_generation {
+    (advance $target:expr, $($field:ident: $value:expr),+ $(,)?) => {{
+        let previous = publish_generation!(@apply $target, 1, $($field: $value),+);
+        previous.id + 1
+    }};
     ($target:expr, $($field:ident: $value:expr),+ $(,)?) => {
+        publish_generation!(@apply $target, 0, $($field: $value),+);
+    };
+    (@apply $target:expr, $advance:literal, $($field:ident: $value:expr),+ $(,)?) => {
         $target.rcu(|cur| {
+            let id = cur.id + $advance;
             let mut fields = cur.fields();
+            fields.id = &id;
             $(if let Some(v) = $value { fields.$field = v; })+
             fields.snapshot()
-        });
+        })
     };
 }
 pub(super) use publish_generation;

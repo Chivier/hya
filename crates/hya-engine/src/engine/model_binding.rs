@@ -28,6 +28,20 @@ pub struct ProviderSnapshot {
     pub(super) catalog: Arc<ProviderCatalogSnapshot>,
 }
 impl ProviderSnapshot {
+    pub(super) fn initial(router: Arc<dyn ModelRouting>) -> Arc<Self> {
+        let catalog = router.catalog_snapshot_arc().unwrap_or_else(|| {
+            Arc::new(ProviderCatalogSnapshot::build(
+                router.catalog(),
+                Vec::new(),
+                None,
+            ))
+        });
+        Arc::new(Self {
+            generation: 0,
+            router,
+            catalog,
+        })
+    }
     pub fn router(&self) -> &dyn ModelRouting {
         self.router.as_ref()
     }

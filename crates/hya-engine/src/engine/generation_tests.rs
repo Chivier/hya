@@ -431,6 +431,46 @@ async fn interrupt_and_restart_rotates_root_but_child_cancel_does_not() {
 }
 
 #[tokio::test]
+async fn concurrent_catalog_and_config_writes_share_one_generation_order() {
+    let (engine, _, _) = make_engine(Arc::new(ProviderRouter::new())).await;
+    let start = std::sync::Barrier::new(4);
+    let initial = engine.current_generation_id();
+    let mut committed = std::thread::scope(|scope| {
+        let mut writers = vec![];
+        for _ in 0..4 {
+            writers.push(scope.spawn(|| {
+                start.wait();
+                let mut ids = Vec::new();
+                for _ in 0..64 {
+                    engine.publish_provider_catalog(
+                        Arc::new(ProviderRouter::new()),
+                        Arc::new(ProviderCatalogSnapshot::build([], [], None)),
+                    );
+                    let id = engine.publish_config_update(RuntimeConfigUpdate::default());
+                    assert!(engine.current_generation_id() >= id);
+                    ids.push(id);
+                }
+                ids
+            }));
+        }
+        writers
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    committed.sort_unstable();
+    committed.dedup();
+    assert_eq!(committed.len(), 256);
+    let current = engine.current_generation();
+    assert_eq!(current.id(), initial + 512);
+    assert_eq!(current.provider_snapshot().generation, 256);
+    assert!(Arc::ptr_eq(
+        &engine.provider_snapshot(),
+        current.provider_snapshot()
+    ));
+}
+
+#[tokio::test]
 async fn wait_free_generation_reads_scale_under_concurrent_publications() {
     let (engine, _runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
     let done = Arc::new(AtomicBool::new(false));

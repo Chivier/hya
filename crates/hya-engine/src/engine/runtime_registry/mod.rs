@@ -292,13 +292,13 @@ impl RuntimeSnapshot {
     }
 }
 
-type SnapshotObserver = Arc<dyn Fn(Arc<RuntimeSnapshot>) + Send + Sync>;
+pub(crate) type SnapshotObserver = dyn Fn(&RuntimeRegistry) + Send + Sync;
 
 pub struct RuntimeRegistry {
     publication: Mutex<ConfigGeneration>,
     binding_revision: AtomicU64,
     active: ArcSwap<RuntimeSnapshot>,
-    publish_observers: Mutex<Vec<SnapshotObserver>>,
+    publish_observers: Mutex<Vec<Weak<SnapshotObserver>>>,
     plugin_hook_generation: AtomicU64,
     scopes: Mutex<HashMap<ScopeKey, ScopeEntry>>,
     pub(crate) scope_cache: Arc<ScopeCache>,
@@ -1092,13 +1092,31 @@ impl RuntimeRegistry {
             known_bundle_tools: ArcSwap::from_pointee(BTreeSet::new()),
         }
     }
-    pub(crate) fn add_publish_observer(&self, observer: SnapshotObserver) {
-        lock(&self.publish_observers).push(observer);
+    // Holding a registry must never extend the lifetime of a detached engine.
+    pub(crate) fn observe_publications(
+        &self,
+        initial: &Arc<RuntimeSnapshot>,
+        observer: impl Fn(&Self) + Send + Sync + 'static,
+    ) -> Arc<SnapshotObserver> {
+        let observer: Arc<SnapshotObserver> = Arc::new(observer);
+        {
+            let mut listeners = lock(&self.publish_observers);
+            listeners.retain(|w| w.strong_count() != 0);
+            listeners.push(Arc::downgrade(&observer));
+        }
+        // Close the gap between constructing the first generation and subscribing.
+        if !Arc::ptr_eq(initial, &self.active_snapshot()) {
+            observer(self);
+        }
+        observer
     }
-    fn notify_publish_observers(&self, snap: &Arc<RuntimeSnapshot>) {
-        let obs = lock(&self.publish_observers).clone();
-        for o in obs {
-            o(Arc::clone(snap));
+    fn notify_publish_observers(&self) {
+        let observers: Vec<_> = lock(&self.publish_observers)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for observer in observers {
+            observer(self);
         }
     }
     pub(crate) fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
@@ -1420,7 +1438,7 @@ impl RuntimeRegistry {
             .collect();
         self.invalidate_bindings();
         drop((g, retired));
-        self.notify_publish_observers(&snap);
+        self.notify_publish_observers();
         Ok(next)
     }
     pub(crate) fn bind_session_sources(
@@ -1590,7 +1608,7 @@ impl RuntimeRegistry {
         let prev = lock(&self.scopes).insert(key, entry);
         self.invalidate_bindings();
         drop((g, prev));
-        self.notify_publish_observers(&base);
+        self.notify_publish_observers();
         Ok(out)
     }
     pub fn effective_manifest(&self) -> RuntimeEffectiveManifest {
@@ -1675,7 +1693,7 @@ impl RuntimeRegistry {
                 .filter_map(|e| e.snapshot.take()),
         );
         self.invalidate_bindings();
-        self.notify_publish_observers(&snap);
+        self.notify_publish_observers();
         Ok(snap)
     }
     pub(crate) fn bundles_outdated(&self, key: &ScopeKey, pin: &BundleSelection) -> bool {

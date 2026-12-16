@@ -158,3 +158,48 @@ async fn only_one_guarded_writer_commits_and_a_lost_race_leaves_no_blob() {
         winner.as_bytes()
     );
 }
+
+#[tokio::test]
+async fn a_host_can_reuse_the_catalog_without_retaining_a_disconnected_engine() {
+    use hya_engine::engine::{CatalogScope, ScopeOverlay};
+    use hya_engine::storage::StoragePorts;
+
+    let log = Arc::new(Journal::default());
+    let storage = StoragePorts {
+        log: log.clone(),
+        projects: log.clone(),
+        preferences: log.clone(),
+    };
+    let weak_log = Arc::downgrade(&log);
+    drop(log);
+    let provider = Arc::new(FakeProvider::default());
+    let weak_provider = Arc::downgrade(&provider);
+    let agents = Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default())).unwrap());
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        agents.clone(),
+    ));
+    let first = SessionEngine::new(
+        storage,
+        Arc::new(OnlyLocal(provider)),
+        runtime.clone(),
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        EventBus::new(16),
+    );
+    let clone = first.for_actions(false);
+    let initial = clone.current_generation_id();
+    drop(first);
+    runtime
+        .publish_scope(
+            CatalogScope::Global.key(),
+            ScopeOverlay::new(agents.clone()),
+        )
+        .unwrap();
+    assert_eq!(clone.current_generation_id(), initial + 1);
+    drop(clone);
+    assert!(weak_log.upgrade().is_none());
+    assert!(weak_provider.upgrade().is_none());
+    runtime
+        .publish_scope(CatalogScope::Global.key(), ScopeOverlay::new(agents))
+        .unwrap();
+}

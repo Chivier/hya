@@ -71,7 +71,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(crate) use lineage::projection_workdir;
@@ -186,27 +185,6 @@ impl From<crate::store::StoreError> for RevertError {
 }
 
 pub use super::model_binding::ProviderSnapshot;
-#[derive(Clone)]
-struct ProviderSnapshots(Arc<ArcSwap<ProviderSnapshot>>);
-impl ProviderSnapshots {
-    fn new(router: Arc<dyn ModelRouting>) -> Self {
-        let catalog = router.catalog_snapshot_arc().unwrap_or_else(|| {
-            Arc::new(ProviderCatalogSnapshot::build(
-                router.catalog(),
-                Vec::new(),
-                None,
-            ))
-        });
-        Self(Arc::new(ArcSwap::from_pointee(ProviderSnapshot {
-            generation: 0,
-            router,
-            catalog,
-        })))
-    }
-    fn snapshot(&self) -> Arc<ProviderSnapshot> {
-        self.0.load_full()
-    }
-}
 #[derive(Default)]
 struct TurnEffortFallback {
     agent_list: Option<BTreeMap<String, ReasoningEffort>>,
@@ -276,8 +254,7 @@ pub struct SessionEngine {
         Arc<CompiledResourceView>,
         tokio_util::sync::CancellationToken,
     )>,
-    providers: ProviderSnapshots,
-    generation_seq: Arc<AtomicU64>,
+    _runtime_subscription: Arc<super::runtime_registry::SnapshotObserver>,
     generation: Arc<ArcSwap<RuntimeGeneration>>,
     model_fallbacks: Arc<HashMap<ModelRef, Vec<ModelRef>>>,
     global_reasoning: Option<ReasoningEffort>,
@@ -377,15 +354,15 @@ impl SessionEngine {
             Arc::clone(&session_permissions.grants),
             bus.clone(),
         ));
-        let providers = ProviderSnapshots::new(providers);
+        let providers = ProviderSnapshot::initial(providers);
         let hooks = Arc::new(HookChain::default());
         let model_categories = Arc::new(CategoryRegistry::default());
-        let generation_seq = Arc::new(AtomicU64::new(1));
+        let snapshot = runtime.active_snapshot();
         let model_fallbacks = Arc::default();
         let generation = Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
             id: 1,
-            snapshot: runtime.active_snapshot(),
-            providers: providers.snapshot(),
+            snapshot: Arc::clone(&snapshot),
+            providers,
             reducers: store.current_reducer_registry(),
             model_fallbacks: Arc::clone(&model_fallbacks),
             global_reasoning: None,
@@ -396,31 +373,29 @@ impl SessionEngine {
             known_bundle_tools: runtime.known_bundle_tools_snapshot(),
             base_hooks: Arc::clone(&hooks),
         }));
-        {
-            let gen_swap = Arc::clone(&generation);
-            let gen_seq = Arc::clone(&generation_seq);
-            let store_obs = Arc::clone(&store);
-            let rt_weak = Arc::downgrade(&runtime);
-            runtime.add_publish_observer(Arc::new(move |snap| {
-                let next_id = gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let reducers = store_obs.current_reducer_registry();
-                let known_tools = rt_weak.upgrade().map(|r| r.known_bundle_tools_snapshot());
-                publish_generation!(
-                    gen_swap,
-                    id: Some(&next_id),
-                    snapshot: Some(&snap),
-                    reducers: Some(&reducers),
-                    known_bundle_tools: known_tools.as_ref(),
-                );
-            }));
-        }
+        let subscription = {
+            let current = Arc::clone(&generation);
+            let log = Arc::clone(&store);
+            runtime.observe_publications(&snapshot, move |runtime| {
+                // Read the active snapshot on every retry. Notifications can arrive
+                // out of order when scope publication races with a catalog reload.
+                current.rcu(|cur| {
+                    Arc::new(RuntimeGeneration {
+                        id: cur.id + 1,
+                        snapshot: runtime.active_snapshot(),
+                        reducers: log.current_reducer_registry(),
+                        known_bundle_tools: runtime.known_bundle_tools_snapshot(),
+                        ..(**cur).clone()
+                    })
+                });
+            })
+        };
         Self {
             workspace_watches: Default::default(),
             store,
             projects,
             preferences,
-            providers,
-            generation_seq,
+            _runtime_subscription: subscription,
             generation,
             pure_context: false,
             action_mode: None,
@@ -557,7 +532,6 @@ impl SessionEngine {
     /// Atomically publish updated runtime configuration fields into a new
     /// [`RuntimeGeneration`] without disturbing pinned sessions.
     pub fn publish_config_update(&self, update: RuntimeConfigUpdate) -> GenerationId {
-        let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let fallbacks = update.model_fallbacks.map(model_fallbacks);
         let code_tool = update.code_tool.map(|t| {
             t.map(|(n, exclusive)| CodeTool {
@@ -566,8 +540,7 @@ impl SessionEngine {
             })
         });
         publish_generation!(
-            self.generation,
-            id: Some(&next_id),
+            advance self.generation,
             model_fallbacks: fallbacks.as_ref(),
             global_reasoning: update.global_reasoning.as_ref(),
             compact_max_context: update.compact_max_context.as_ref(),
@@ -575,16 +548,20 @@ impl SessionEngine {
             code_tool: code_tool.as_ref(),
             model_categories: update.model_categories.as_ref(),
             base_hooks: update.base_hooks.as_ref(),
-        );
-        next_id
+        )
     }
     /// Publish a new [`crate::store::ReducerRegistry`] into both the store
     /// (without evicting pinned sessions) and a new [`RuntimeGeneration`].
     pub fn publish_reducers(&self, reducers: crate::store::ReducerRegistry) -> GenerationId {
         self.store.set_reducer_registry(&reducers);
-        let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        publish_generation!(self.generation, id: Some(&next_id), reducers: Some(&reducers));
-        next_id
+        let previous = self.generation.rcu(|cur| {
+            Arc::new(RuntimeGeneration {
+                id: cur.id + 1,
+                reducers: self.store.current_reducer_registry(),
+                ..(**cur).clone()
+            })
+        });
+        previous.id + 1
     }
     getters! {
         pub fn set_session_mcp_sources(&self, s: SessionId, src: Vec<crate::engine::RuntimeSource>) { self.runtime.set_session_sources(s, src); }
@@ -595,7 +572,7 @@ impl SessionEngine {
         pub fn project_catalog(&self) -> &dyn ProjectCatalog { self.projects.as_ref() }
         pub fn store(&self) -> &(dyn EngineStorage + 'static) { self.store.as_ref() }
         pub fn permission_plane(&self) -> &PermissionPlane { &self.permission }
-        pub fn provider_snapshot(&self) -> Arc<ProviderSnapshot> { self.providers.snapshot() }
+        pub fn provider_snapshot(&self) -> Arc<ProviderSnapshot> { Arc::clone(&self.generation.load().providers) }
         pub fn provider_catalog_snapshot(&self) -> Arc<ProviderCatalogSnapshot> { Arc::clone(&self.provider_snapshot().catalog) }
         pub fn provider_router(&self) -> Arc<dyn ModelRouting> { Arc::clone(&self.provider_snapshot().router) }
         pub fn get_transient_state(&self, b: &str, s: SessionId, k: &str) -> Option<Value> { host_runtime::get_transient(&self.transient_state, b, s, k) }
@@ -945,20 +922,18 @@ impl SessionEngine {
         providers: Arc<dyn ModelRouting>,
         catalog: Arc<ProviderCatalogSnapshot>,
     ) {
-        self.providers.0.rcu(|cur| {
-            Arc::new(ProviderSnapshot {
-                generation: cur.generation + 1,
+        self.generation.rcu(|cur| {
+            let providers = Arc::new(ProviderSnapshot {
+                generation: cur.providers.generation + 1,
                 router: Arc::clone(&providers),
                 catalog: Arc::clone(&catalog),
+            });
+            Arc::new(RuntimeGeneration {
+                id: cur.id + 1,
+                providers,
+                ..(**cur).clone()
             })
         });
-        let latest_providers = self.providers.snapshot();
-        let next_id = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        publish_generation!(
-            self.generation,
-            id: Some(&next_id),
-            providers: Some(&latest_providers),
-        );
     }
     pub async fn probe_model(
         &self,
