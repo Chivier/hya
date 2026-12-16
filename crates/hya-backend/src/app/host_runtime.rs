@@ -231,6 +231,9 @@ impl AppHostRuntime {
             interactions: self.clone(),
             models: self.clone(),
             accounts: self.clone(),
+            state: self.clone(),
+            transient: self.clone(),
+            status: self.clone(),
             ..ports::HostPorts::from_runtime(self.clone())
         }
     }
@@ -879,46 +882,14 @@ mod interactions;
 mod accounts;
 mod models;
 
+mod state;
+
 impl HostRuntime for AppHostRuntime {
     host_storage! {
-        get_state(b: &'a str, s: &'a str, k: &'a str) -> Option<BundleStateEntry> => (&b, &s, &k);
-        put_state(b: &'a str, s: &'a str, k: &'a str, v: Value, ev: Option<u64>) -> BundleStateEntry => (&b, &s, &k, v, ev);
         acquire_claim(r: BundleClaimRequest) -> BundleClaimLease => (r);
         renew_claim(l: &'a BundleClaimLease, t: u64) -> BundleClaimLease => (&l, t);
         read_claim(b: &'a str, k: &'a str) -> Option<BundleClaimLease> => (&b, &k);
         list_claims(b: &'a str) -> Vec<BundleClaimLease> => (&b);
-    }
-    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        Some(self.storage.runtime_owner())
-    }
-    fn drain_cause(&self) -> Option<FinishCause> {
-        self.engine().ok()?.drain_cause()
-    }
-    fn get_transient_state(
-        &self,
-        b: &str,
-        s: SessionId,
-        k: &str,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(self.engine()?.get_transient_state(b, s, k))
-    }
-    fn set_transient_state(
-        &self,
-        b: &str,
-        s: SessionId,
-        k: &str,
-        v: Option<Value>,
-    ) -> Result<(), HostError> {
-        self.engine()?.set_transient_state(b, s, k, v);
-        Ok(())
-    }
-    fn subscribe_transient_state(
-        &self,
-        b: &str,
-        s: SessionId,
-        k: &str,
-    ) -> Result<watch::Receiver<Option<Value>>, HostError> {
-        Ok(self.engine()?.subscribe_transient_state(b, s, k))
     }
     host_on! { self;
         append_events(session: SessionId, claim: Option<ActorClaim>, events: Vec<Event>) -> Vec<Envelope> {
@@ -1141,6 +1112,55 @@ impl HostRuntime for AppHostRuntime {
         account: &'a str,
     ) -> ports::Call<'a, ProviderAccountProbeResult> {
         ports::ProviderAccounts::probe_provider_account(self, provider, account)
+    }
+    fn get_state<'a>(
+        &'a self,
+        bundle: &'a str,
+        scope: &'a str,
+        key: &'a str,
+    ) -> ports::Call<'a, Option<BundleStateEntry>> {
+        ports::BundleState::get_state(self, bundle, scope, key)
+    }
+    fn put_state<'a>(
+        &'a self,
+        bundle: &'a str,
+        scope: &'a str,
+        key: &'a str,
+        value: Value,
+        expected_version: Option<u64>,
+    ) -> ports::Call<'a, BundleStateEntry> {
+        ports::BundleState::put_state(self, bundle, scope, key, value, expected_version)
+    }
+    fn get_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+    ) -> Result<Option<Value>, HostError> {
+        ports::TransientState::get_transient_state(self, bundle, session, key)
+    }
+    fn set_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+        value: Option<Value>,
+    ) -> Result<(), HostError> {
+        ports::TransientState::set_transient_state(self, bundle, session, key, value)
+    }
+    fn subscribe_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+    ) -> Result<tokio::sync::watch::Receiver<Option<Value>>, HostError> {
+        ports::TransientState::subscribe_transient_state(self, bundle, session, key)
+    }
+    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
+        ports::RuntimeStatus::runtime_owner_id(self)
+    }
+    fn drain_cause(&self) -> Option<FinishCause> {
+        ports::RuntimeStatus::drain_cause(self)
     }
 }
 
