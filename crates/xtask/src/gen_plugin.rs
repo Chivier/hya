@@ -110,23 +110,12 @@ fn renamed(name: &str, rule: Option<&str>) -> Result<String> {
     })
 }
 
-fn make_enum(
-    attrs: Vec<Attribute>,
-    ident: Ident,
-    brace_token: syn::token::Brace,
-    variants: Punctuated<syn::Variant, Token![,]>,
-) -> (String, Item) {
-    let name = ident.to_string();
-    let item = syn::ItemEnum {
-        attrs,
-        vis: syn::Visibility::Inherited,
-        enum_token: Default::default(),
-        ident,
-        generics: Default::default(),
-        brace_token,
-        variants,
-    };
-    (name, Item::Enum(item))
+// The generator needs field and variant shapes for both ordinary items and
+// the domain macros. Keep their serde metadata without rebuilding Rust items.
+enum Wire {
+    Struct(Vec<Attribute>, Fields),
+    Enum(Vec<Attribute>, Punctuated<syn::Variant, Token![,]>),
+    Alias(Box<Type>),
 }
 
 fn parse_str_variants(input: ParseStream<'_>) -> syn::Result<Punctuated<syn::Variant, Token![,]>> {
@@ -151,13 +140,6 @@ fn parse_domain_macro(mac: &syn::Macro, g: &mut Gen) -> Result<()> {
         return Ok(());
     };
     let toks = mac.tokens.clone();
-    let mut add = |name: String, item: Item| -> Result<()> {
-        ensure!(
-            g.items.insert(name.clone(), item).is_none(),
-            "duplicate wire type {name}"
-        );
-        Ok(())
-    };
     match kind.as_str() {
         "uuid_id" | "str_newtype" => {
             let n = toks.into_iter().next().context("newtype")?.to_string();
@@ -171,63 +153,45 @@ fn parse_domain_macro(mac: &syn::Macro, g: &mut Gen) -> Result<()> {
                 if s == ";" {
                     take = true;
                 } else if take {
-                    add(s.clone(), syn::parse_str(&format!("pub struct {s}(u64);"))?)?;
+                    g.insert(syn::parse_str(&s)?, Wire::Alias(syn::parse_quote!(u64)))?;
                     take = false;
                 }
             }
         }
-        "pub_struct" => {
-            let p = |input: ParseStream<'_>| -> syn::Result<Vec<(String, Item)>> {
+        "pub_struct" | "str_enum" | "pub_enum" => {
+            let p = |input: ParseStream<'_>| -> syn::Result<Vec<(Ident, Wire)>> {
                 let mut out = Vec::new();
                 while !input.is_empty() {
-                    let (attrs, ident): (_, Ident) =
-                        (input.call(Attribute::parse_outer)?, input.parse()?);
-                    let fields = Fields::Named(input.parse()?);
-                    input.parse::<Token![;]>()?;
-                    let s = syn::ItemStruct {
-                        attrs,
-                        vis: syn::Visibility::Inherited,
-                        struct_token: Default::default(),
-                        ident: ident.clone(),
-                        generics: Default::default(),
-                        fields,
-                        semi_token: None,
-                    };
-                    out.push((ident.to_string(), Item::Struct(s)));
-                }
-                Ok(out)
-            };
-            for (n, i) in p.parse2(toks)? {
-                add(n, i)?;
-            }
-        }
-        "str_enum" | "pub_enum" => {
-            let is_str = kind == "str_enum";
-            let p = |input: ParseStream<'_>| -> syn::Result<Vec<(String, Item)>> {
-                let mut out = Vec::new();
-                while !input.is_empty() {
-                    let (attrs, ident) = (input.call(Attribute::parse_outer)?, input.parse()?);
-                    let inner;
-                    let br = syn::braced!(inner in input);
-                    let vars = if is_str {
-                        parse_str_variants(&inner)?
+                    let attrs = input.call(Attribute::parse_outer)?;
+                    let ident = input.parse()?;
+                    let wire = if kind == "pub_struct" {
+                        Wire::Struct(attrs, Fields::Named(input.parse()?))
                     } else {
-                        Punctuated::<syn::Variant, Token![,]>::parse_terminated(&inner)?
+                        let inner;
+                        syn::braced!(inner in input);
+                        Wire::Enum(
+                            attrs,
+                            if kind == "str_enum" {
+                                parse_str_variants(&inner)?
+                            } else {
+                                Punctuated::parse_terminated(&inner)?
+                            },
+                        )
                     };
                     input.parse::<Token![;]>()?;
-                    out.push(make_enum(attrs, ident, br, vars));
+                    out.push((ident, wire));
                 }
                 Ok(out)
             };
-            for (n, i) in p.parse2(toks)? {
-                add(n, i)?;
+            for (id, wire) in p.parse2(toks)? {
+                g.insert(id, wire)?;
             }
         }
         "event_enum" => {
-            let p = |input: ParseStream<'_>| -> syn::Result<(String, Item)> {
+            let p = |input: ParseStream<'_>| -> syn::Result<(Ident, Wire)> {
                 let (attrs, ident) = (input.call(Attribute::parse_outer)?, input.parse()?);
                 let (b1, b2);
-                let br = syn::braced!(b1 in input);
+                syn::braced!(b1 in input);
                 let mut vars = Punctuated::<syn::Variant, Token![,]>::parse_terminated(&b1)?;
                 let sess = syn::Field::parse_named.parse_str("session: SessionId")?;
                 for var in &mut vars {
@@ -244,10 +208,10 @@ fn parse_domain_macro(mac: &syn::Macro, g: &mut Gen) -> Result<()> {
                     &b2,
                 )?);
                 let _ = input.parse::<Token![;]>();
-                Ok(make_enum(attrs, ident, br, vars))
+                Ok((ident, Wire::Enum(attrs, vars)))
             };
             let (n, i) = p.parse2(toks)?;
-            add(n, i)?;
+            g.insert(n, i)?;
         }
         _ => {}
     }
@@ -256,12 +220,22 @@ fn parse_domain_macro(mac: &syn::Macro, g: &mut Gen) -> Result<()> {
 
 #[derive(Default)]
 struct Gen {
-    items: BTreeMap<String, Item>,
+    items: BTreeMap<String, Wire>,
     pending: BTreeSet<String>,
     defs: BTreeMap<String, String>,
+    prefixes: BTreeMap<&'static str, String>,
 }
 
 impl Gen {
+    fn insert(&mut self, id: Ident, wire: Wire) -> Result<()> {
+        let name = id.to_string();
+        ensure!(
+            self.items.insert(name.clone(), wire).is_none(),
+            "duplicate wire type {name}"
+        );
+        Ok(())
+    }
+
     fn load(root: &Path) -> Result<Self> {
         let mut g = Self::default();
         let mut paths = vec![
@@ -275,20 +249,13 @@ impl Gen {
         paths.sort();
         for p in paths {
             for item in syn::parse_file(&std::fs::read_to_string(&p)?)?.items {
-                if let Item::Macro(v) = item {
-                    parse_domain_macro(&v.mac, &mut g)?;
-                    continue;
+                match item {
+                    Item::Struct(v) => g.insert(v.ident, Wire::Struct(v.attrs, v.fields))?,
+                    Item::Enum(v) => g.insert(v.ident, Wire::Enum(v.attrs, v.variants))?,
+                    Item::Type(v) => g.insert(v.ident, Wire::Alias(v.ty))?,
+                    Item::Macro(v) => parse_domain_macro(&v.mac, &mut g)?,
+                    _ => {}
                 }
-                let name = match &item {
-                    Item::Struct(v) => v.ident.to_string(),
-                    Item::Enum(v) => v.ident.to_string(),
-                    Item::Type(v) => v.ident.to_string(),
-                    _ => continue,
-                };
-                ensure!(
-                    g.items.insert(name.clone(), item).is_none(),
-                    "duplicate wire type {name}"
-                );
             }
         }
         for n in ["SessionId", "Action"] {
@@ -376,16 +343,15 @@ impl Gen {
         fields: &Fields,
         rule: Option<&str>,
         val: &str,
+        event: bool,
     ) -> Result<(String, String)> {
         match fields {
             Fields::Unit => Ok((EMPTY_OBJ.into(), "true".into())),
             Fields::Unnamed(v) if v.unnamed.len() == 1 => self.ty(&v.unnamed[0].ty, val),
             Fields::Named(v) => {
-                let (mut body, mut flat, mut checks) = (
-                    String::from("{\n"),
-                    Vec::new(),
-                    vec![format!("isRecord({val})")],
-                );
+                let (mut body, mut flat, mut checks) =
+                    (String::new(), Vec::new(), vec![format!("isRecord({val})")]);
+                let mut prefix = "";
                 for f in &v.named {
                     let a = serde_attrs(&f.attrs)?;
                     if a.skip {
@@ -402,14 +368,45 @@ impl Gen {
                     let acc = format!("{val}[{name:?}]");
                     let (t, g) = self.ty(&f.ty, &acc)?;
                     let opt = if a.optional { "?" } else { "" };
-                    writeln!(body, "  readonly {name}{opt}: {t}")?;
-                    checks.push(if a.optional {
+                    // Share the leading ids in the large Event union only. Preserve
+                    // the order of membership checks and reads, even for raw events.
+                    let shared = match (prefix, name.as_str(), t.as_str()) {
+                        ("", "session", "SessionId") => "SessionFields",
+                        ("SessionFields", "message", "MessageId") => "MessageFields",
+                        ("MessageFields", "part", "PartId") => "PartFields",
+                        ("PartFields", "call", "ToolCallId") => "ToolCallFields",
+                        _ => "",
+                    };
+                    let check = if a.optional {
                         format!("({acc} === undefined || {g})")
                     } else {
                         format!("({name:?} in {val} && {g})")
-                    });
+                    };
+                    if event
+                        && !shared.is_empty()
+                        && !a.optional
+                        && body.is_empty()
+                        && flat.is_empty()
+                    {
+                        let base = if prefix.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{prefix} & ")
+                        };
+                        self.prefixes.entry(shared).or_insert_with(|| format!(
+                            "type {shared} = {base}{{ readonly {name}: {t} }}\nfunction has{shared}(value: unknown): value is Record<string, unknown> & {shared} {{\n  return {} && {check}\n}}\n", checks[0]));
+                        prefix = shared;
+                        checks[0] = format!("has{shared}(value)");
+                    } else {
+                        writeln!(body, "  readonly {name}{opt}: {t}")?;
+                        checks.push(check);
+                    }
                 }
-                body.push('}');
+                body = match (prefix.is_empty(), body.is_empty()) {
+                    (true, _) => format!("{{\n{body}}}"),
+                    (false, true) => prefix.into(),
+                    (false, false) => format!("{prefix} & {{\n{body}}}"),
+                };
                 for fl in flat {
                     write!(body, " & {fl}")?;
                 }
@@ -419,18 +416,19 @@ impl Gen {
         }
     }
 
-    fn item(&mut self, item: &Item) -> Result<(String, String)> {
+    fn item(&mut self, id: &str, item: Wire) -> Result<(String, String)> {
         match item {
-            Item::Struct(v) => self.fields(
-                &v.fields,
-                serde_attrs(&v.attrs)?.rename_all.as_deref(),
+            Wire::Struct(attrs, fields) => self.fields(
+                &fields,
+                serde_attrs(&attrs)?.rename_all.as_deref(),
                 "value",
+                false,
             ),
-            Item::Type(v) => self.ty(&v.ty, "value"),
-            Item::Enum(v) => {
-                let a = serde_attrs(&v.attrs)?;
+            Wire::Alias(ty) => self.ty(&ty, "value"),
+            Wire::Enum(attrs, variants) => {
+                let a = serde_attrs(&attrs)?;
                 let (mut defs, mut checks) = (Vec::new(), Vec::new());
-                for var in &v.variants {
+                for var in &variants {
                     let va = serde_attrs(&var.attrs)?;
                     let name = va
                         .rename
@@ -442,7 +440,12 @@ impl Gen {
                         (Some(_), None) => "value".into(),
                         (None, _) => format!("value[{name:?}]"),
                     };
-                    let (body, fg) = self.fields(&var.fields, va.rename_all.as_deref(), &acc)?;
+                    let (body, fg) = self.fields(
+                        &var.fields,
+                        va.rename_all.as_deref(),
+                        &acc,
+                        id == "Event" && acc == "value",
+                    )?;
                     let (shape, guard) = match (&a.tag, &a.content, unit) {
                         (Some(t), _, true) => (
                             format!("{{ readonly {t}: {lit} }}"),
@@ -467,7 +470,6 @@ impl Gen {
                 }
                 Ok((defs.join(" |\n"), checks.join(" ||\n    ")))
             }
-            _ => bail!("not a wire type"),
         }
     }
 }
@@ -543,11 +545,10 @@ fn outputs(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
         }
         let item = g
             .items
-            .get(&name)
-            .with_context(|| format!("missing {name}"))?
-            .clone();
+            .remove(&name)
+            .with_context(|| format!("missing {name}"))?;
         let (body, guard) = g
-            .item(&item)
+            .item(&name, item)
             .with_context(|| format!("generating {name}"))?;
         guards.insert(name.clone(), format!("export function is{name}(value: unknown): value is {name} {{\n  return {guard}\n}}\n"));
         g.defs
@@ -559,7 +560,13 @@ fn outputs(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
         }
     }
     hguards.push_str("} as const\nexport function isHookParams<K extends HookName>(name: K, value: unknown): value is HookParams[K] {\n  return HOOK_PARAM_GUARDS[name](value)\n}\n");
-    let defs_s = g.defs.values().cloned().collect::<Vec<_>>().join("\n");
+    let defs_s = g
+        .prefixes
+        .values()
+        .chain(g.defs.values())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
     let guards_s = guards.values().cloned().collect::<Vec<_>>().join("\n");
     let ts = format!(
         "{HEADER}{names}\n{methods}\n{params}\n{replies}\n{defs_s}\nfunction isRecord(value: unknown): value is Record<string, unknown> {{\n  return typeof value === \"object\" && value !== null && !Array.isArray(value)\n}}\n\n{guards_s}\n{hguards}"
