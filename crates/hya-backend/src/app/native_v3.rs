@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::host_runtime::AppHostRuntime;
 
 pub(crate) mod bus;
+mod driver_args;
 mod hooks;
 pub(crate) mod model_provider;
 mod rewrite;
@@ -1353,9 +1354,9 @@ impl NativeDriver for Driver {
             }).transpose()?;
             let mut pkt = Packet::new(b::RunRequest {
                 handle: self.handle, session: req.session.to_string(), agent: req.agent.map(|a| a.to_string()),
-                model, workdir: req.workdir.as_os_str().as_bytes().to_vec(), args: None, read_only: false,
+                model, workdir: req.workdir.into_os_string().into_vec(), args: None, read_only: false,
             });
-            pkt.message.args = attach_json(&mut pkt, &req.args)?;
+            pkt.message.args = driver_args::attach(&mut pkt, req.args)?;
             let r = self.peer.call(driver::RUN, pkt, Some(req.session), Some(&cancel)).await?.message;
             Ok(DriverReport { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code })
         }

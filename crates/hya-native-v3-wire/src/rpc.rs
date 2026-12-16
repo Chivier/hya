@@ -4,7 +4,10 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 
-use prost::Message;
+use prost::{
+    Message,
+    bytes::{Buf, Bytes},
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ffi, wire::AttachmentRef};
@@ -94,19 +97,29 @@ impl<M: WireMessage, A> Packet<M, A> {
 impl<A> Encoded<A> {
     /// Decode the message; unknown protojson keys are ignored.
     pub fn decode<M: WireMessage>(self, enc: u32) -> Result<Packet<M, A>, CallError> {
+        // prost takes copy_to_bytes() views when decoding bytes fields. A
+        // slice would first copy each field to a temporary buffer, then copy
+        // it again to the generated Vec. Transfer the complete owned frame
+        // instead. Attachments stay in their original allocation.
+        let message = match enc {
+            ffi::ENCODING_PROTOBUF => decode_protobuf(Bytes::from(self.message))?,
+            _ => decode_message(&self.message, enc)?,
+        };
         Ok(Packet {
-            message: decode_message(&self.message, enc)?,
+            message,
             attachments: self.attachments,
         })
     }
 }
 
+fn decode_protobuf<M: WireMessage>(bytes: impl Buf) -> Result<M, CallError> {
+    M::decode(bytes).map_err(|e| err(ffi::STATUS_INVALID_ARGUMENT, e))
+}
+
 /// Decode a message directly from borrowed bytes.
 pub fn decode_message<M: WireMessage>(bytes: &[u8], enc: u32) -> Result<M, CallError> {
     match enc {
-        ffi::ENCODING_PROTOBUF => {
-            M::decode(bytes).map_err(|e| err(ffi::STATUS_INVALID_ARGUMENT, e))
-        }
+        ffi::ENCODING_PROTOBUF => decode_protobuf(bytes),
         ffi::ENCODING_PROTOJSON => {
             serde_json::from_slice(bytes).map_err(|e| err(ffi::STATUS_INVALID_ARGUMENT, e))
         }

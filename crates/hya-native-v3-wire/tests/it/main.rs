@@ -7,4 +7,5 @@ mod projection;
 mod projection_snapshot;
 mod protojson;
 mod revert_projection;
+mod rpc;
 mod session_lifecycle;
