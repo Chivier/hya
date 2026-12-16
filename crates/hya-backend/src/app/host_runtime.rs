@@ -1654,105 +1654,44 @@ fn map_process_probe_outcome(
     >,
     latency_ms: u64,
 ) -> ProviderAccountProbeResult {
-    use crate::plugin::messages::{ProviderAuthWire, ProviderCatalogErrorKindWire};
+    use crate::plugin::messages::ProviderAuthWire;
     use crate::provider::CatalogFailure;
 
-    match outcome {
-        Err(_) | Ok(Err(CatalogFailure::Timeout)) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: None,
-            latency_ms,
-            error: Some("probe timed out".to_owned()),
-        },
-        Ok(Err(CatalogFailure::HttpStatus { status })) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: Some(u32::from(status)),
-            latency_ms,
-            error: Some(format!("HTTP {status}")),
-        },
-        Ok(Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl)) => {
-            ProviderAccountProbeResult {
-                ok: false,
-                http_status: None,
-                latency_ms,
-                error: Some("unsafe probe URL".to_owned()),
-            }
+    // The process can report both its auth state and a catalog error.
+    // The catalog error wins, even when the provider also asks for auth.
+    let auth = outcome
+        .unwrap_or(Err(CatalogFailure::Timeout))
+        .and_then(|res| match res.error {
+            Some(err) => Err(err.into()),
+            None => Ok(res.auth),
+        });
+    let (http_status, error) = match auth {
+        Ok(ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated) => (Some(200), None),
+        Ok(ProviderAuthWire::AuthRejected) => (Some(401), Some("HTTP 401".to_owned())),
+        Ok(ProviderAuthWire::AuthRequired) => {
+            (Some(401), Some("authentication required".to_owned()))
         }
-        Ok(Err(CatalogFailure::Redirect)) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: None,
-            latency_ms,
-            error: Some("redirect blocked".to_owned()),
-        },
-        Ok(Err(
+        Err(CatalogFailure::HttpStatus { status }) => {
+            (Some(u32::from(status)), Some(format!("HTTP {status}")))
+        }
+        Err(CatalogFailure::Timeout) => (None, Some("probe timed out".to_owned())),
+        Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl) => {
+            (None, Some("unsafe probe URL".to_owned()))
+        }
+        Err(CatalogFailure::Redirect) => (None, Some("redirect blocked".to_owned())),
+        Err(
             CatalogFailure::Transport
             | CatalogFailure::Decode
             | CatalogFailure::Schema
             | CatalogFailure::BodyTooLarge
             | CatalogFailure::PaginationLimit,
-        )) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: None,
-            latency_ms,
-            error: Some("transport error".to_owned()),
-        },
-        Ok(Ok(res)) => {
-            if let Some(err) = res.error {
-                return match err.kind {
-                    ProviderCatalogErrorKindWire::HttpStatus => {
-                        let status = err.status.unwrap_or(500);
-                        ProviderAccountProbeResult {
-                            ok: false,
-                            http_status: Some(u32::from(status)),
-                            latency_ms,
-                            error: Some(format!("HTTP {status}")),
-                        }
-                    }
-                    ProviderCatalogErrorKindWire::Timeout => ProviderAccountProbeResult {
-                        ok: false,
-                        http_status: None,
-                        latency_ms,
-                        error: Some("probe timed out".to_owned()),
-                    },
-                    ProviderCatalogErrorKindWire::InvalidUrl => ProviderAccountProbeResult {
-                        ok: false,
-                        http_status: None,
-                        latency_ms,
-                        error: Some("unsafe probe URL".to_owned()),
-                    },
-                    ProviderCatalogErrorKindWire::Transport
-                    | ProviderCatalogErrorKindWire::Decode
-                    | ProviderCatalogErrorKindWire::Schema => ProviderAccountProbeResult {
-                        ok: false,
-                        http_status: None,
-                        latency_ms,
-                        error: Some("transport error".to_owned()),
-                    },
-                };
-            }
-            match res.auth {
-                ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
-                    ProviderAccountProbeResult {
-                        ok: true,
-                        http_status: Some(200),
-                        latency_ms,
-                        error: None,
-                    }
-                }
-                ProviderAuthWire::AuthRejected => ProviderAccountProbeResult {
-                    ok: false,
-                    http_status: Some(401),
-                    latency_ms,
-                    error: Some("HTTP 401".to_owned()),
-                },
-                ProviderAuthWire::AuthRequired => ProviderAccountProbeResult {
-                    ok: false,
-                    http_status: Some(401),
-                    latency_ms,
-                    error: Some("authentication required".to_owned()),
-                },
-            }
-        }
+        ) => (None, Some("transport error".to_owned())),
+    };
+    ProviderAccountProbeResult {
+        ok: error.is_none(),
+        http_status,
+        latency_ms,
+        error,
     }
 }
 

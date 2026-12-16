@@ -605,17 +605,13 @@ fn classify_discovery_result(res: ProviderModelsResult) -> ProviderDiscoveryOutc
         let is_auth_http_status = err.kind == ProviderCatalogErrorKindWire::HttpStatus
             && matches!(err.status, Some(401 | 403));
         if !is_auth_http_status {
-            return ProviderDiscoveryOutcome::Failed {
-                error: map_catalog_error(err),
-            };
+            return ProviderDiscoveryOutcome::Failed { error: err.into() };
         }
         return match res.auth {
             ProviderAuthWire::AuthRequired => ProviderDiscoveryOutcome::AuthRequired,
             ProviderAuthWire::AuthRejected => ProviderDiscoveryOutcome::AuthRejected,
             ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
-                ProviderDiscoveryOutcome::Failed {
-                    error: map_catalog_error(err),
-                }
+                ProviderDiscoveryOutcome::Failed { error: err.into() }
             }
         };
     }
@@ -1082,16 +1078,18 @@ fn map_plugin_error(provider_id: &str, err: PluginError) -> ProviderError {
     }
 }
 
-fn map_catalog_error(err: ProviderModelsErrorWire) -> CatalogFailure {
-    match err.kind {
-        ProviderCatalogErrorKindWire::Transport => CatalogFailure::Transport,
-        ProviderCatalogErrorKindWire::Timeout => CatalogFailure::Timeout,
-        ProviderCatalogErrorKindWire::HttpStatus => CatalogFailure::HttpStatus {
-            status: err.status.unwrap_or(500),
-        },
-        ProviderCatalogErrorKindWire::Decode => CatalogFailure::Decode,
-        ProviderCatalogErrorKindWire::Schema => CatalogFailure::Schema,
-        ProviderCatalogErrorKindWire::InvalidUrl => CatalogFailure::InvalidUrl,
+impl From<ProviderModelsErrorWire> for CatalogFailure {
+    fn from(err: ProviderModelsErrorWire) -> Self {
+        match err.kind {
+            ProviderCatalogErrorKindWire::Transport => Self::Transport,
+            ProviderCatalogErrorKindWire::Timeout => Self::Timeout,
+            ProviderCatalogErrorKindWire::HttpStatus => Self::HttpStatus {
+                status: err.status.unwrap_or(500),
+            },
+            ProviderCatalogErrorKindWire::Decode => Self::Decode,
+            ProviderCatalogErrorKindWire::Schema => Self::Schema,
+            ProviderCatalogErrorKindWire::InvalidUrl => Self::InvalidUrl,
+        }
     }
 }
 
