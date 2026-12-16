@@ -120,6 +120,7 @@ CONTRACT_PREFIXES = (
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
     "crates/hya-native-v3-wire/src/domain/",
+    "crates/hya-domain/src/",
     ".github/actions/setup-bun/",
 )
 
@@ -148,6 +149,8 @@ ABI_V3_PREFIXES = (
     ".cargo/",
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
+    "crates/hya-domain/",
+    "crates/hya-native-v3-loader/",
     "crates/hya-abi-v3-conformance/",
     "crates/hya-engine/src/tool_loader/",
     "crates/hya-engine/tests/fixtures/build_v3.rs",

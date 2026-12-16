@@ -37,6 +37,8 @@ CONSUMERS = {
     "scripts/hya-install.sh": ("hya-backend", "xtask"),
     "versions.toml": ("hya-version", "xtask"),
     NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-engine"),
+    "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
+    "crates/hya-native-v3-wire/src/codec.rs": ("hya-engine",),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/bundle_source.rs": ("hya-backend", "hya-store"),
@@ -103,6 +105,8 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-e2e":
             out.append((".", "echo 'hya-e2e: run the touched module: cargo test -p hya-e2e --test it <pNN_module>::'"))
             continue
+        if crate == "hya-native-v3-wire":
+            out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
         if crate == "hya-backend":
             out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer"))
         features = " --all-features" if crate in {"xtask", "hya-api"} else ""

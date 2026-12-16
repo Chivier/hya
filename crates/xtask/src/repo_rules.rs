@@ -64,28 +64,32 @@ fn foundation_crates_have_no_feature_splits() {
     }
 }
 
-// Check the standalone bundle graph, not a workspace build unified with the host.
-// Either feature makes enable_io retain a signal socketpair per resident cdylib.
-#[test]
-fn native_bundle_runtime_has_no_tokio_signal_driver() {
+// Inspect each root separately. A workspace build would unify host features
+// into the SDK, and direct edges alone would miss a transitive dependency.
+fn normal_tree(package: &str) -> String {
     let out = Command::new(env!("CARGO"))
         .args([
-            "tree",
-            "--locked",
-            "-p",
-            "hya-bundle-sdk",
-            "--edges",
-            "normal",
-            "--prefix",
-            "none",
-            "--format",
+            "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none", "--format",
             "{p} {f}",
         ])
         .current_dir(crate::root())
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "{package}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let tree = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(tree.split_whitespace().next(), Some(package));
+    tree
+}
+
+// Check the standalone bundle graph, not a workspace build unified with the host.
+// Either feature makes enable_io retain a signal socketpair per resident cdylib.
+#[test]
+fn native_bundle_runtime_has_no_tokio_signal_driver() {
+    let tree = normal_tree("hya-bundle-sdk");
     let mut tokio = tree
         .lines()
         .filter(|line| line.starts_with("tokio v"))
