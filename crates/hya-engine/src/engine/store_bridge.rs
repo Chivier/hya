@@ -242,9 +242,9 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
             )
         })
         .collect();
-    // The predecessor's raw SQLite writer closes at handoff. Submit through
-    // the same fenced writer as tool results, keeping the ledger update and
-    // durable append together even if the caller disconnects during commit.
+    // Keep submission and publication together even if the caller goes away.
+    // A guarded append carries the actor fence and any parent grant events
+    // through the delegated transport during a live upgrade.
     let (store, claim) = (store.clone(), claim.copied());
     let act = crate::engine::hooks::activation_hook_for(s);
     tokio::spawn(async move {
@@ -258,7 +258,7 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
     })
     .await
     .map_err(|e| {
-        crate::tool::ToolError::Other(format!("permission change publication task failed: {e}"))
+        crate::tool::ToolError::Other(format!("permission publication task failed: {e}"))
     })?
 }
 
