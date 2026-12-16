@@ -483,8 +483,17 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     let rows: Awaited<ReturnType<HyaClient["listMessages"]>>, pagination: { hasOlder?: boolean; olderCursor?: string } | undefined
     if (typeof client.listMessagesTail === "function") {
       const keep = Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16))
-      const p = await client.listMessagesTail(sel.id, { tail: keep })
-      rows = p.messages; pagination = { hasOlder: p.hasMore, olderCursor: p.nextCursor }
+      let page = await client.listMessagesTail(sel.id, { tail: keep })
+      rows = page.messages
+      // A long tool loop can push the user message needed to identify the turn off the tail.
+      while (store.state.running && store.state.selected?.id === sel.id && page.hasMore && page.nextCursor && !page.messages.some((m) => m.role === "ROLE_USER")) {
+        const before = page.nextCursor
+        const older = await client.listMessagesTail(sel.id, { before, limit: 50 }).catch(() => undefined)
+        if (!older?.messages.length || older.nextCursor === before) break
+        rows = [...older.messages, ...rows]
+        page = older
+      }
+      pagination = { hasOlder: page.hasMore, olderCursor: page.nextCursor }
     } else rows = await client.listMessages(sel.id)
     if (ticket < readApplied) return; readApplied = ticket
     if (store.setMessages(sel.id, rows, pagination)) for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part)
@@ -837,6 +846,13 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     if (!cancelled) onEnd?.({ ok: !(Boolean(err) || end.finish === "FINISH_REASON_ERROR"), detail: err ? `${err.code ? `${err.code}: ` : ""}${err.message}` : "" })
     cancelRequested = false; if (!holdDrainForHandoff) drain()
   }
+  // A refresh can prune the finished reply from the overlay before we learn the turn ID.
+  function reconcileTurn() {
+    const id = store.state.turnId
+    if (!id) return
+    const end = store.fold.turnEnd(id, store.state.messages)
+    if (end) complete(end)
+  }
   function failedSubmission(error: unknown, shell: boolean) {
     const detail = String(error)
     status(`Error: ${detail}`)
@@ -870,7 +886,7 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     status("Sending prompt…")
     for (let attempt = 0; ; attempt++) {
       if (store.state.selected?.id !== item.session) return true
-      try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); const ended = store.fold.turnEnd(turn.id); store.set("turnId", turn.id); if (ended) complete(ended); else status(runningStatus()); return true }
+      try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.set("turnId", turn.id); reconcileTurn(); if (store.state.running) status(runningStatus()); return true }
       catch (e) {
         if (store.state.selected?.id !== item.session) return true
         if (!isSessionBusy(e)) { store.dequeue(item.id); store.endTurn(); failedSubmission(e, false); return true }
@@ -896,7 +912,23 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       cancelRequested = true; status("Cancelling…"); await runCancel(store.state.turnId || "current")
     },
     releaseHandoffHold() { if (!holdDrainForHandoff) return; holdDrainForHandoff = false; if (!store.state.running && waiting().length) drain() },
-    observe(eff: OverlayEffect) { const fin = eff.finished; if (!fin || fin.finish === toolCallsFinish) return; const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role; if (role !== undefined && role !== assistantRole) return; const tid = store.state.turnId; if (tid) { const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin; if (end) complete(end); return }; if (store.state.running) wake?.(); else if (waiting().length && !holdDrainForHandoff) drain() },
+    observe(eff: OverlayEffect) {
+      const fin = eff.finished
+      if (!fin || fin.finish === toolCallsFinish) return
+      const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role
+      if (role !== undefined && role !== assistantRole) return
+      const tid = store.state.turnId
+      if (tid) {
+        // A replayed finish may belong to a turn already completed by a refresh.
+        if (store.isProjectedFinished(fin.message)) return reconcileTurn()
+        const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin
+        if (end) complete(end)
+        return
+      }
+      if (store.state.running) wake?.()
+      else if (waiting().length && !holdDrainForHandoff) drain()
+    },
+    reconcileTurn,
     idle: () => draining,
   }
 }
@@ -1190,11 +1222,14 @@ export function createController({ client, store, directory, remote: startedRemo
     let scopeChanged = false
     if (!session.parent) { if (project) { const nextScope = projectScope(project, directory, backend.remote); scopeChanged = store.state.activeProjectId !== project.id || client.directory !== nextScope; activateProject(project, { skipScopeRefresh: true }) } else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) { scopeChanged = client.directory !== session.workdir; client.setDirectory(session.workdir) } }
     selectedRequest = ticket
-    store.openSession(opened)
+    const keepTurn = store.state.selected?.id === opened.id && (store.state.running || store.state.queued.length > 0)
+    if (keepTurn) { store.syncSession(opened); store.set("view", "chat") }
+    else store.openSession(opened)
     if (!o?.skipMessages) await refreshMessages()
     // A newer selection may already have a live stream, including /new
     // which skips the transcript read. Never abort that stream on return.
     if (ticket !== selectedRequest || subscriptions.closing || store.state.selected?.id !== opened.id) return false
+    if (keepTurn) turns.reconcileTurn()
     void refreshTodos(); void refreshVcs(); startStream(opened.id)
     if (scopeChanged || (opened.runtimeGeneration && opened.runtimeGeneration !== prevGen)) { void onScopeChanged?.(opened.id); void refreshPinnedCatalog(opened.id) }
     return true
