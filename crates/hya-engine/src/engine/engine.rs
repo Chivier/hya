@@ -113,25 +113,15 @@ async fn authorize_tool_call(
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct CodeTool {
-    pub(crate) name: Arc<str>,
-    pub(crate) exclusive: bool,
+/// While held, keep service activity visible and its bundle generation pinned.
+/// Publish the end of activity before releasing the work guard.
+pub struct ServiceLease {
+    _activity: super::service_activity::ActivityLease,
+    _work: bundle_sessions::BundleWork,
 }
-#[derive(Clone, Debug, Default)]
-pub struct SideCallOptions {
-    pub system: Option<String>,
-    pub model: Option<ModelRef>,
-    pub reasoning: Option<ReasoningEffort>,
-}
-#[derive(Clone)]
-pub struct AgentSpec {
-    pub name: AgentName,
-    pub model: ModelRef,
-    pub system_prompt: String,
-    pub workdir: PathBuf,
-    pub reasoning: Option<ReasoningEffort>,
-}
+
+pub(crate) use super::model_binding::CodeTool;
+pub use super::model_binding::{AgentSpec, SideCallOptions};
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ModelProbeReply {
     pub text: String,
@@ -188,25 +178,7 @@ impl From<crate::store::StoreError> for RevertError {
     }
 }
 
-pub struct ProviderSnapshot {
-    generation: u64,
-    router: Arc<ProviderRouter>,
-    catalog: Arc<ProviderCatalogSnapshot>,
-}
-impl ProviderSnapshot {
-    pub fn router(&self) -> &ProviderRouter {
-        &self.router
-    }
-    pub fn catalog(&self) -> &ProviderCatalogSnapshot {
-        &self.catalog
-    }
-    pub(crate) fn router_arc(&self) -> &Arc<ProviderRouter> {
-        &self.router
-    }
-    pub(crate) fn catalog_arc(&self) -> &Arc<ProviderCatalogSnapshot> {
-        &self.catalog
-    }
-}
+pub use super::model_binding::ProviderSnapshot;
 #[derive(Clone)]
 struct ProviderSnapshots(Arc<ArcSwap<ProviderSnapshot>>);
 impl ProviderSnapshots {
@@ -721,10 +693,10 @@ impl SessionEngine {
         s: SessionId,
     ) -> Result<crate::engine::ServiceLease, CoreError> {
         self.bundle_root(s).await?;
-        Ok(self
-            .service_leases
-            .acquire(self.bus.clone(), s)
-            .with_bundle_work(self.turn_gate.bundle_sessions.start(s, false)))
+        Ok(ServiceLease {
+            _activity: self.service_leases.acquire(self.bus.clone(), s),
+            _work: self.turn_gate.bundle_sessions.start(s, false),
+        })
     }
     pub async fn active_sessions(&self) -> (Vec<SessionId>, bool) {
         let mut active = self.admitted_scope_sessions();

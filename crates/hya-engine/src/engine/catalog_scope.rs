@@ -1,7 +1,6 @@
-use crate::engine::{agent_catalog::AgentCatalog, runtime_registry::RuntimeSource};
 use hashlink::LinkedHashMap;
-use hya_domain::domain::{ModelRef, ProjectId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use hya_domain::domain::ProjectId;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -17,18 +16,6 @@ pub enum ScopeKey {
     Global,
     Directory(PathBuf),
     Project(ProjectId),
-}
-#[derive(Clone)]
-pub struct ScopeOverlay {
-    pub catalog: Arc<AgentCatalog>,
-    pub bundle_sources: Vec<RuntimeSource>,
-    pub plugin_sources: Vec<RuntimeSource>,
-    pub bundle_models: BTreeMap<String, BTreeMap<String, ModelRef>>,
-    pub bundle_efforts: BTreeMap<String, BTreeMap<String, crate::provider::ReasoningEffort>>,
-    pub project_bundle_dirs: BTreeMap<String, PathBuf>,
-    pub fingerprint: [u8; 32],
-    pub trusted_skill_roots: Option<Vec<PathBuf>>,
-    pub permission: Option<crate::tool::PermissionPlane>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogScopeCacheConfig {
@@ -80,21 +67,6 @@ impl std::fmt::Display for ScopeKey {
             Self::Global => f.write_str("global"),
             Self::Directory(p) => write!(f, "directory:{}", p.display()),
             Self::Project(id) => write!(f, "project:{id}"),
-        }
-    }
-}
-impl ScopeOverlay {
-    pub fn new(catalog: Arc<AgentCatalog>) -> Self {
-        Self {
-            catalog,
-            bundle_sources: Vec::new(),
-            plugin_sources: Vec::new(),
-            bundle_models: BTreeMap::new(),
-            bundle_efforts: BTreeMap::new(),
-            project_bundle_dirs: BTreeMap::new(),
-            fingerprint: [0; 32],
-            trusted_skill_roots: None,
-            permission: None,
         }
     }
 }

@@ -15,8 +15,8 @@ use crate::bundle::{
 use crate::engine::{
     agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin},
     bundle_apis::{BundleApiProvider, PublishedBundleApis, SourceApi, SourceApis},
-    catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopeOverlay, ScopePin},
-    hooks::{ChatParamsHook, HookChain, HookEntry, HostToolHook, NativeHook},
+    catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopePin},
+    hooks::{HookChain, HookEntry, NativeHook},
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
 use crate::provider::ReasoningEffort;
@@ -167,6 +167,33 @@ pub struct RuntimeSource {
     commands: Vec<BundleCommandTemplate>,
     apis: Option<SourceApis>,
     permission_modes: Vec<RuntimePermissionMode>,
+}
+#[derive(Clone)]
+pub struct ScopeOverlay {
+    pub catalog: Arc<AgentCatalog>,
+    pub bundle_sources: Vec<RuntimeSource>,
+    pub plugin_sources: Vec<RuntimeSource>,
+    pub bundle_models: BTreeMap<String, BTreeMap<String, ModelRef>>,
+    pub bundle_efforts: BTreeMap<String, BTreeMap<String, crate::provider::ReasoningEffort>>,
+    pub project_bundle_dirs: BTreeMap<String, PathBuf>,
+    pub fingerprint: [u8; 32],
+    pub trusted_skill_roots: Option<Vec<PathBuf>>,
+    pub permission: Option<crate::tool::PermissionPlane>,
+}
+impl ScopeOverlay {
+    pub fn new(catalog: Arc<AgentCatalog>) -> Self {
+        Self {
+            catalog,
+            bundle_sources: Vec::new(),
+            plugin_sources: Vec::new(),
+            bundle_models: BTreeMap::new(),
+            bundle_efforts: BTreeMap::new(),
+            project_bundle_dirs: BTreeMap::new(),
+            fingerprint: [0; 32],
+            trusted_skill_roots: None,
+            permission: None,
+        }
+    }
 }
 pub struct RuntimeCandidate {
     catalog: Arc<AgentCatalog>,
@@ -361,30 +388,7 @@ pub enum RuntimeRefreshError {
     },
 }
 
-pub trait RuntimeSourceOwner: Send + Sync {
-    fn chat_params_hook(&self) -> Option<&dyn ChatParamsHook> {
-        None
-    }
-    fn tool_hooks(&self) -> Option<Arc<[HostToolHook]>> {
-        None
-    }
-    fn register_native_tools(&self, _registry: &ToolRegistry) -> Result<(), String> {
-        Ok(())
-    }
-    fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
-        None
-    }
-    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
-        Vec::new()
-    }
-    fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
-        &[]
-    }
-    fn shutdown(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
-}
-impl RuntimeSourceOwner for () {}
+pub use super::source::RuntimeSourceOwner;
 
 impl RuntimeSourceId {
     getters!(val pub kind -> RuntimeSourceKind : kind;);

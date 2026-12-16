@@ -9,12 +9,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use super::model_binding::{CodeTool, ProviderSnapshot};
 use crate::bundle::BundleCatalog;
 use crate::core_kernel::CoreError;
 use crate::engine::agent_catalog::AgentCatalog;
 use crate::engine::bundle_apis::PublishedBundleApis;
 use crate::engine::category::CategoryRegistry;
-use crate::engine::engine::{CodeTool, ProviderSnapshot};
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::PublishedPermissionMode;
 use crate::engine::runtime_registry::{BundleCommandTemplate, RuntimeSnapshot};

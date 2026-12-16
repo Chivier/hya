@@ -1,5 +1,5 @@
 use crate::bundle::ModelPolicy;
-use crate::engine::{agent_catalog::AgentDefinition as D, engine::AgentSpec};
+use crate::engine::{agent_catalog::AgentDefinition as D, model_binding::AgentSpec};
 use hya_domain::domain::ModelRef as M;
 use std::collections::HashMap;
 

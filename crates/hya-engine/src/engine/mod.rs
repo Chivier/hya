@@ -6,6 +6,7 @@ mod bundle_hooks;
 pub mod bus;
 pub mod catalog_scope;
 pub(crate) mod category;
+pub(crate) mod chat_params;
 pub(crate) mod effort;
 #[allow(clippy::module_inception)]
 pub(crate) mod engine;
@@ -13,17 +14,20 @@ pub mod generation;
 #[cfg(test)]
 mod generation_tests;
 pub mod hooks;
+mod model_binding;
 pub mod permission_mode;
 pub(crate) mod prompt;
 pub mod runtime_registry;
 mod service_activity;
 pub mod sidecar;
 pub mod skill_catalog;
+mod source;
 #[cfg(test)]
 mod storage_tests;
 pub(crate) mod store_bridge;
 #[cfg(test)]
 mod test_support;
+mod tool_hooks;
 
 pub(crate) use effort::{agent_effort, resolve_effort};
 pub use {
@@ -36,7 +40,7 @@ pub use {
         StoreSessionReads, UsageScope,
     },
     bus::{EventBus, SessionActivity, SessionActivityObserver},
-    catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay},
+    catalog_scope::{CatalogScope, ScopeKey},
     category::{
         CategoryEntry, CategoryRegistry, ResolvedCategory, apply_agent_model_preference,
         resolve_configured_agent_model,
@@ -48,7 +52,7 @@ pub use {
         DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
         FencedSidecars, ForkAt, ForkError, MAX_SESSION_INSTRUCTIONS_BYTES, ModelProbeReply,
         ProviderSnapshot, RevertError, RevertOutcome, RevertTarget, RuntimeCatalogRefresh,
-        SessionEngine, SessionGrantChange, SessionGrantChangeKind, ShellTurnOutcome,
+        ServiceLease, SessionEngine, SessionGrantChange, SessionGrantChangeKind, ShellTurnOutcome,
         SideCallOptions, StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy,
         TurnDrainReport, TurnLease, TurnOutcome, TurnOutcomeWatch, fork_cut,
     },
@@ -64,12 +68,13 @@ pub use {
         AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, RuntimeCandidate,
         RuntimeEffectiveManifest, RuntimeRefreshError, RuntimeRegistry, RuntimeSource,
         RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest,
-        RuntimeSourceOwner, SourceSchema, TurnBinding,
+        ScopeOverlay, SourceSchema, TurnBinding,
     },
-    service_activity::{PushService, ServiceLease},
+    service_activity::PushService,
     sidecar::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
     },
+    source::RuntimeSourceOwner,
     store_bridge::SessionStoreExt,
     tokens::{
         CalibratedTokenizer, TokenAccounting, TokenAccountingMode, TokenCount, TokenSource,
