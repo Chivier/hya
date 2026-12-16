@@ -5,7 +5,6 @@
 //! sequence numbers assigned in writer order.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
@@ -3757,18 +3756,7 @@ async fn read_disk_high_water(conn: &mut sqlx::SqliteConnection) -> Result<u64, 
     Ok(seq as u64)
 }
 
-pub(crate) async fn run_with_timeout<F, T>(
-    operation: &'static str,
-    timeout: Duration,
-    fut: F,
-) -> Result<T, StoreError>
-where
-    F: Future<Output = Result<T, StoreError>>,
-{
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| StoreError::StorageTimeout { operation, timeout })?
-}
+use super::io::run_with_timeout;
 
 #[cfg(test)]
 #[path = "read_in_code_tests.rs"]

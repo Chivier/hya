@@ -1,10 +1,6 @@
 //! Payload-free invalidations emitted alongside the cached projection fold.
 
-use std::sync::Arc;
-
-use hya_domain::domain::{Event, MessageId, PartId, SessionId};
-
-use super::ProjectionCache;
+use hya_domain::domain::{Event, MessageId, PartId};
 
 /// A transcript payload mutation in the projection fold. The reader still
 /// takes row order, metadata, and all message content from the projection.
@@ -52,6 +48,27 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub(super) fn take(
+        &mut self,
+        same_epoch: bool,
+        after: u64,
+        through: u64,
+    ) -> Option<Vec<TranscriptChange>> {
+        let complete = same_epoch && self.base <= after && after < through && through <= self.tip;
+        let end = self.changes.partition_point(|(seq, _)| *seq <= through);
+        let changes = self.changes.drain(..end);
+        if complete {
+            self.base = through;
+            Some(
+                changes
+                    .filter_map(|(seq, change)| (seq > after).then_some(change))
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
     pub(super) fn at(seq: u64) -> Self {
         Self {
             base: seq,
@@ -81,55 +98,10 @@ impl Journal {
     }
 }
 
-/// Single-turn cursor over invalidations in a session's in-process fold.
-#[must_use = "transcript changes are tracked only while the cursor is held"]
-pub struct TranscriptChanges {
-    pub(super) cache: Arc<ProjectionCache>,
-    pub(super) session: SessionId,
-    pub(super) epoch: u64,
-}
-
-impl TranscriptChanges {
-    /// Drain changes after the previous cut through the supplied projection
-    /// cut. A rebuild or a gap in the cached fold returns `None`.
-    pub fn take(&mut self, after: u64, through: u64) -> Option<Vec<TranscriptChange>> {
-        let mut entries = self.cache.entries();
-        let journal = entries.transcript_journals.get_mut(&self.session)?;
-        let epoch = self.cache.reducers_epoch();
-        let same_epoch = std::mem::replace(&mut self.epoch, epoch) == epoch;
-        if same_epoch && after == through {
-            return Some(Vec::new());
-        }
-        let complete =
-            same_epoch && journal.base <= after && after < through && through <= journal.tip;
-        let end = journal.changes.partition_point(|(seq, _)| *seq <= through);
-        let changes = journal.changes.drain(..end);
-        if complete {
-            journal.base = through;
-            Some(
-                changes
-                    .filter_map(|(seq, change)| (seq > after).then_some(change))
-                    .collect(),
-            )
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for TranscriptChanges {
-    fn drop(&mut self) {
-        self.cache
-            .entries()
-            .transcript_journals
-            .remove(&self.session);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_domain::domain::Role;
+    use hya_domain::domain::{Role, SessionId};
 
     #[tokio::test]
     async fn changes_cover_in_memory_projection_cuts_and_leave_newer_parts_pending()

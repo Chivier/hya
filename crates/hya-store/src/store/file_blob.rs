@@ -47,6 +47,16 @@ pub(crate) async fn insert_file_blob<'a>(
 }
 
 impl SessionStore {
+    /// Append an owned cross-session batch in order. A storage stall can acknowledge it before commit.
+    pub async fn append_events_batch(
+        &self,
+        batch: Vec<(SessionId, Event)>,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        self.append_batch_with_blobs(Vec::new(), batch).await
+    }
+}
+
+impl SessionStore {
     /// Store `content` under `hash` for `session`. Storing an existing hash
     /// again is a no-op (the caller computed the hash from the content).
     ///

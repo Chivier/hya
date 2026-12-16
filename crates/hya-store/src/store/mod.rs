@@ -7,6 +7,16 @@
 //! NOTE: PRAGMAs (WAL etc.) are set via connect options, NOT a migration — `WAL`
 //! cannot run inside the transaction sqlx wraps migrations in.
 
+mod claim_sql;
+mod commit;
+mod event_sql;
+mod io;
+mod placement_query;
+mod preference_cache;
+use event_sql::{
+    bind_event_insert, decode_event, decode_session_key, expect_last_seqs_on,
+    insert_event_in_tx_opts, validate_event_for_append,
+};
 mod bundle_claim;
 mod bundle_state;
 mod connect;
@@ -36,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis};
+use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId};
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
@@ -46,9 +56,9 @@ pub use stateful_reducer::{
 };
 
 use connect::MemoryFallbackInfo;
-pub(crate) use connect::run_on_detached_thread;
 pub use connect::{EmbeddedMigrations, embedded_migrator};
-use preferences::PreferenceCache;
+use io::run_on_detached_thread;
+use preference_cache::PreferenceCache;
 use runtime_owner::RuntimeOwnerState;
 use session_index::SessionSummaryIndex;
 
@@ -331,14 +341,6 @@ impl SessionStore {
         }
         tx.commit().await?;
         Ok(envelopes)
-    }
-
-    /// Append an owned cross-session batch in order. A storage stall can acknowledge it before commit.
-    pub async fn append_events_batch(
-        &self,
-        batch: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, StoreError> {
-        self.append_batch_with_blobs(Vec::new(), batch).await
     }
 
     /// Load all envelopes for a session in sequence order (payload JSON decoded to `Event`).
@@ -837,7 +839,7 @@ impl SessionStore {
     {
         match &self.write_queue {
             Some(queue) if bounded => {
-                write_queue::run_with_timeout(operation, queue.write_timeout(), fut).await
+                io::run_with_timeout(operation, queue.write_timeout(), fut).await
             }
             _ => fut.await,
         }
@@ -1364,103 +1366,6 @@ impl SessionStore {
     }
 }
 
-pub(crate) fn validate_event_for_append(event: &Event) -> Result<(), StoreError> {
-    if let Event::Extension { bundle, kind, .. } = event
-        && (bundle.trim().is_empty() || kind.trim().is_empty())
-    {
-        return Err(StoreError::InvalidEvent(
-            "extension event `bundle` and `kind` must be non-empty".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn bind_event_insert<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    session: SessionId,
-    seq: Option<u64>,
-    ts: i64,
-    payload: &'q str,
-) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, StoreError> {
-    let seq = seq.map(i64::try_from).transpose().map_err(|_| {
-        StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
-    })?;
-    Ok(query
-        .bind(seq)
-        .bind(session.storage_key())
-        .bind(payload)
-        .bind(ts))
-}
-
-pub(crate) async fn insert_event_in_tx_opts(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    session: SessionId,
-    event: &Event,
-    fixed: Option<(u64, i64, &str)>,
-    update_activity: bool,
-    pending_resume_nonempty: Option<&AtomicBool>,
-) -> Result<(EventSeq, i64), StoreError> {
-    let owned_payload;
-    let (expected, ts_millis, payload) = match fixed {
-        Some((seq, ts, payload)) => (Some(seq), ts, payload),
-        None => {
-            validate_event_for_append(event)?;
-            owned_payload = serde_json::to_string(event)?;
-            (None, now_millis(), owned_payload.as_str())
-        }
-    };
-    let seq: i64 = bind_event_insert(
-        sqlx::query("INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?) RETURNING seq"),
-        session,
-        expected,
-        ts_millis,
-        payload,
-    )?
-    .fetch_one(&mut **tx)
-    .await?
-    .try_get(0)?;
-    materialize::materialize_event_side_tables(tx, session, event, ts_millis).await?;
-    if update_activity {
-        materialize::update_session_activity(tx, session, ts_millis).await?;
-    }
-    match event {
-        Event::MessageStarted {
-            role: hya_domain::domain::Role::Assistant,
-            ..
-        } => {
-            if pending_resume_nonempty.is_none_or(|flag| flag.load(Ordering::Acquire)) {
-                sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
-                    .bind(session.storage_key())
-                    .execute(&mut **tx)
-                    .await?;
-            }
-        }
-        Event::MessageFinished {
-            message,
-            role: hya_domain::domain::Role::Assistant,
-            finish: hya_domain::domain::FinishReason::Cancelled,
-            cause: Some(hya_domain::domain::FinishCause::Shutdown),
-            ..
-        } if session_placement::is_unarchived_root(tx, session).await? => {
-            sqlx::query(
-                "INSERT INTO pending_resume (session_id, message_id, created_at) VALUES (?, ?, ?) \
-                 ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id, \
-                 prompt_message_id = NULL, created_at = excluded.created_at",
-            )
-            .bind(session.storage_key())
-            .bind(message.to_string())
-            .bind(ts_millis)
-            .execute(&mut **tx)
-            .await?;
-            if let Some(flag) = pending_resume_nonempty {
-                flag.store(true, Ordering::Release);
-            }
-        }
-        _ => {}
-    }
-    Ok((EventSeq(seq.max(0) as u64), ts_millis))
-}
-
 /// Active writer database transaction synchronized with the append queue.
 pub struct StoreTransaction<'a> {
     tx: sqlx::Transaction<'static, sqlx::Sqlite>,
@@ -1636,28 +1541,6 @@ pub async fn append_event_in_transaction(
     Ok(envelope)
 }
 
-async fn expect_last_seqs_on(
-    conn: &mut sqlx::SqliteConnection,
-    expect: &[(SessionId, EventSeq)],
-) -> Result<(), StoreError> {
-    for (session, expected) in expect {
-        let actual: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE session_id = ?")
-                .bind(session.storage_key())
-                .fetch_one(&mut *conn)
-                .await?;
-        let actual = u64::try_from(actual).unwrap_or_default();
-        if actual != expected.0 {
-            return Err(StoreError::StaleSessionSeq {
-                session: *session,
-                expected: expected.0,
-                actual,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// Fold one Session log inside an existing writer transaction.
 ///
 /// Starts from the cached fold (anchor-checked through the transaction) and
@@ -1709,26 +1592,6 @@ fn session_infos(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<SessionInfo>,
         });
     }
     Ok(out)
-}
-
-pub(crate) fn decode_session_key(key: &[u8]) -> Result<SessionId, StoreError> {
-    let raw = std::str::from_utf8(key).map_err(|error| {
-        StoreError::SessionKeyData(format!("invalid UTF-8 key {key:?}: {error}"))
-    })?;
-    raw.parse()
-        .map_err(|error| StoreError::SessionKeyData(format!("invalid key {raw:?}: {error}")))
-}
-
-pub(crate) fn decode_event(
-    payload: &str,
-    session: SessionId,
-    seq: i64,
-) -> Result<Event, StoreError> {
-    serde_json::from_slice(payload.as_bytes()).map_err(|source| StoreError::EventDecode {
-        session,
-        seq,
-        source: Arc::new(source),
-    })
 }
 
 /// Serialize unit tests in this binary that open file-backed `SessionStore`s

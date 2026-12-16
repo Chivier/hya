@@ -14,7 +14,7 @@ use crate::store::migration_compat::{
     MigrationCompat, STORE_MIGRATION_COMPAT, min_online_handoff_from_version_for,
     pending_migration_compat_for, run_migrations_with_compat,
 };
-use crate::store::preferences::PreferenceCache;
+use crate::store::preference_cache::PreferenceCache;
 use crate::store::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock_with, runtime_owner_lock_error,
 };
@@ -104,21 +104,7 @@ pub async fn embedded_migrator(migrations: EmbeddedMigrations) -> Result<Migrato
     Migrator::new(Embedded(migrations)).await
 }
 
-pub(crate) async fn run_on_detached_thread<F, T>(f: F) -> Result<T, StoreError>
-where
-    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
-    T: Send + 'static,
-{
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("hya-store-io".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .map_err(|err| StoreError::from(sqlx::Error::Io(err)))?;
-    rx.await
-        .unwrap_or_else(|_| Err(StoreError::from(sqlx::Error::WorkerCrashed)))
-}
+use super::io::run_on_detached_thread;
 
 /// SQLite gives new sidecars the database's mode, but reuses existing ones as-is.
 fn restrict_database_mode(db: &Path) -> std::io::Result<()> {

@@ -1,14 +1,13 @@
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
-use crate::store::{SessionStore, StoreError, decode_session_key};
+use crate::store::{SessionStore, StoreError};
 
 /// Archive and unarchive rows of `event_log`: the exact predicate of the
 /// partial index `event_log_session_archive`, so lookups can use it.
-const ARCHIVE_EVENT: &str = "(instr(payload, '\"session_archived\"') > 0 \
+pub(super) const ARCHIVE_EVENT: &str = "(instr(payload, '\"session_archived\"') > 0 \
      OR instr(payload, '\"session_unarchived\"') > 0) \
      AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END \
          IN ('session_archived', 'session_unarchived')";
@@ -125,87 +124,6 @@ impl SessionStore {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::downgrade(observer));
     }
-
-    /// Read placement rows and indexed archive state without folding transcripts.
-    /// Include RAM-acknowledged writes that have yet to reach SQLite.
-    pub async fn session_placements(
-        &self,
-    ) -> Result<HashMap<SessionId, SessionPlacement>, StoreError> {
-        // Capture RAM first so a flush can't move a change past both snapshots.
-        let queued = self
-            .write_queue
-            .as_ref()
-            .map(|queue| queue.acknowledged_batches())
-            .unwrap_or_default();
-        let rows = self
-            .run_read_bounded("session_placements", async |conn| {
-                Ok(sqlx::query(&format!(
-                    "SELECT s.id, s.parent_id IS NULL AS is_root, s.project_id,
-                            a.seq AS archive_seq, json_extract(a.payload, '$.type') AS archive_kind
-                     FROM session s LEFT JOIN event_log a ON a.seq = (
-                        SELECT seq FROM event_log WHERE session_id = s.id AND {ARCHIVE_EVENT}
-                        ORDER BY seq DESC LIMIT 1
-                     )"
-                ))
-                .fetch_all(conn)
-                .await?)
-            })
-            .await?;
-        let mut placements = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let id = decode_session_key(row.try_get::<&[u8], _>("id")?)?;
-            let project = row
-                .try_get::<Option<&str>, _>("project_id")?
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| {
-                    StoreError::SessionKeyData(format!("invalid project for {id}: {error}"))
-                })?;
-            placements.insert(
-                id,
-                SessionPlacement {
-                    is_root: row.try_get("is_root")?,
-                    project,
-                    archived: row.try_get::<Option<&str>, _>("archive_kind")?
-                        == Some("session_archived"),
-                    archive_seq: EventSeq(
-                        row.try_get::<Option<i64>, _>("archive_seq")?.unwrap_or(0) as u64,
-                    ),
-                },
-            );
-        }
-        for batch in queued {
-            for (_, envelope, _) in &batch.events {
-                let archived = match envelope.event {
-                    Event::SessionCreated {
-                        session,
-                        parent,
-                        project,
-                        ..
-                    } => {
-                        placements.entry(session).or_insert(SessionPlacement {
-                            is_root: parent.is_none(),
-                            project,
-                            archived: false,
-                            archive_seq: EventSeq(0),
-                        });
-                        continue;
-                    }
-                    Event::SessionArchived { .. } => true,
-                    Event::SessionUnarchived { .. } => false,
-                    _ => continue,
-                };
-                if let Some(session) = envelope.event.session()
-                    && let Some(row) = placements.get_mut(&session)
-                    && envelope.seq > row.archive_seq
-                {
-                    row.archived = archived;
-                    row.archive_seq = envelope.seq;
-                }
-            }
-        }
-        Ok(placements)
-    }
 }
 
 #[cfg(test)]
@@ -213,6 +131,7 @@ impl SessionStore {
 mod tests {
     use super::*;
     use hya_domain::domain::{MessageId, PartId, SessionKind};
+    use sqlx::Row as _;
 
     #[tokio::test]
     async fn memory_guarded_append_notifies_placement_observer() {

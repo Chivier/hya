@@ -1,135 +1,17 @@
 //! Durable model and reasoning effort preferences.
 
+#[cfg(test)]
+pub(crate) use super::preference_cache::BackfillPause;
+use super::preference_cache::{PreferenceCache, VersionedCache};
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::{Arc, Mutex};
-use std::sync::{PoisonError, RwLock};
+use std::sync::Arc;
 
 use hya_domain::domain::{AgentName, OwnerRunId};
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
-
-#[derive(Default)]
-struct CacheSlot<T> {
-    generation: u64,
-    value: Option<T>,
-}
-
-#[derive(Default)]
-struct VersionedCache<T> {
-    inner: RwLock<CacheSlot<T>>,
-}
-
-impl<T> VersionedCache<T> {
-    fn read_or_generation<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, u64> {
-        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        match guard.value.as_ref() {
-            Some(value) => Ok(f(value)),
-            None => Err(guard.generation),
-        }
-    }
-
-    fn backfill(&self, expected_generation: u64, value: T) {
-        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.generation == expected_generation {
-            guard.value = Some(value);
-        }
-    }
-
-    fn invalidate(&self) {
-        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.value = None;
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct BackfillPause {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
-}
-
-#[cfg(test)]
-impl BackfillPause {
-    pub(crate) fn new() -> Self {
-        Self {
-            entered: Arc::new(tokio::sync::Notify::new()),
-            release: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
-    pub(crate) async fn wait_until_entered(&self) {
-        self.entered.notified().await;
-    }
-
-    pub(crate) fn release(&self) {
-        self.release.notify_one();
-    }
-}
-
-/// Process-local cache for the three tiny preference tables on file-backed
-/// stores owned by `WriteQueue`. Lazily loaded on first read and invalidated on
-/// every mutation. A monotonic generation per table prevents a stale miss read
-/// from overwriting a concurrent write's invalidation.
-#[derive(Default)]
-pub(crate) struct PreferenceCache {
-    agent_effort: VersionedCache<HashMap<String, AgentEffortPreference>>,
-    agent_model: VersionedCache<Vec<AgentModelPreference>>,
-    model_effort: VersionedCache<HashMap<(String, String), ModelEffortPreference>>,
-    #[cfg(test)]
-    before_backfill: Mutex<Option<BackfillPause>>,
-}
-
-impl PreferenceCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn invalidate_all(&self) {
-        self.invalidate_agent_effort();
-        self.invalidate_agent_model();
-        self.invalidate_model_effort();
-    }
-
-    fn invalidate_agent_effort(&self) {
-        self.agent_effort.invalidate();
-    }
-
-    fn invalidate_agent_model(&self) {
-        self.agent_model.invalidate();
-    }
-
-    fn invalidate_model_effort(&self) {
-        self.model_effort.invalidate();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arm_backfill_pause(&self, pause: BackfillPause) {
-        *self
-            .before_backfill
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(pause);
-    }
-
-    #[cfg(test)]
-    async fn maybe_pause_before_backfill(&self) {
-        let pause = self
-            .before_backfill
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(pause) = pause {
-            let released = pause.release.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            pause.entered.notify_one();
-            released.await;
-        }
-    }
-}
 
 impl SessionStore {
     /// Read the complete table in SQL order. Only a queued writer can keep

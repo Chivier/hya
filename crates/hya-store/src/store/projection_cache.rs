@@ -31,7 +31,7 @@
 mod cow;
 mod transcript;
 
-pub use transcript::{TranscriptChange, TranscriptChanges};
+pub use transcript::TranscriptChange;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -630,6 +630,38 @@ impl Folded {
     }
 }
 
+/// Single-turn cursor over invalidations in a session's in-process fold.
+#[must_use = "transcript changes are tracked only while the cursor is held"]
+pub struct TranscriptChanges {
+    cache: Arc<ProjectionCache>,
+    session: SessionId,
+    epoch: u64,
+}
+
+impl TranscriptChanges {
+    /// Drain changes after the previous cut through the supplied projection
+    /// cut. A rebuild or a gap in the cached fold returns `None`.
+    pub fn take(&mut self, after: u64, through: u64) -> Option<Vec<TranscriptChange>> {
+        let mut entries = self.cache.entries();
+        let journal = entries.transcript_journals.get_mut(&self.session)?;
+        let epoch = self.cache.reducers_epoch();
+        let same_epoch = std::mem::replace(&mut self.epoch, epoch) == epoch;
+        if same_epoch && after == through {
+            return Some(Vec::new());
+        }
+        journal.take(same_epoch, after, through)
+    }
+}
+
+impl Drop for TranscriptChanges {
+    fn drop(&mut self) {
+        self.cache
+            .entries()
+            .transcript_journals
+            .remove(&self.session);
+    }
+}
+
 impl ProjectionCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -852,12 +884,11 @@ impl ProjectionCache {
             }
         };
         let written = if let Some(payload) = payload {
-            let result =
-                crate::store::write_queue::run_with_timeout("spill_projection", timeout, async {
-                    let mut conn = writer.acquire().await?;
-                    persist_snapshot(&mut conn, session, last_seq, &payload).await
-                })
-                .await;
+            let result = crate::store::io::run_with_timeout("spill_projection", timeout, async {
+                let mut conn = writer.acquire().await?;
+                persist_snapshot(&mut conn, session, last_seq, &payload).await
+            })
+            .await;
             match result {
                 Ok(true) => true,
                 Ok(false) if oversized => false,
