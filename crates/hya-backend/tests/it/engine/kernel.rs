@@ -4,6 +4,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::common::{tool_err, tool_ok};
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -14,7 +17,7 @@ use std::time::Duration;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
-use hya_backend::engine::{AgentSpec, SessionEngine};
+use hya_backend::engine::SessionEngine;
 use hya_backend::provider::{
     COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol,
     Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort, ReasoningReplayPolicy,
@@ -28,8 +31,7 @@ use hya_backend::tool::{PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolEr
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, Envelope, Event, FileState, FinishReason, Message, MessageId,
-    ModelRef, Part, PartId, Projection, Role, SessionId, SessionKind, TokenUsage, ToolName,
-    ToolPartState, ToolSchema,
+    ModelRef, Part, PartId, Projection, Role, SessionId, TokenUsage, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -58,6 +60,10 @@ struct Fixture {
     tools: Vec<Arc<dyn Tool>>,
 }
 
+fn scripted(name: &str, turns: Vec<Vec<FakeStep>>) -> impl Future<Output = Fixture> {
+    fixture(name, FakeProvider::scripted_turns(turns))
+}
+
 async fn fixture(name: &str, provider: FakeProvider) -> Fixture {
     let dir = super::support::TestDir::new(name);
     let store = SessionStore::connect_memory().await.unwrap();
@@ -72,20 +78,17 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
     let model = ModelRef::new("fake/model");
     let session = SessionId::new();
     store
-        .append_events(
+        .append_batch_ok(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.display().to_string(),
+            )],
         )
-        .await
-        .unwrap();
+        .await;
     Fixture {
         engine: Default::default(),
         model_fallbacks: Default::default(),
@@ -104,6 +107,15 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
 }
 
 impl Fixture {
+    async fn finish(&self, prompt: &str) -> FinishReason {
+        self.turn(prompt, &CancellationToken::new()).await.unwrap()
+    }
+
+    async fn expect_stop(&self, prompt: &str) {
+        let finish = self.finish(prompt).await;
+        assert_eq!(finish, FinishReason::Stop, "{prompt}");
+    }
+
     async fn turn(
         &self,
         prompt: &str,
@@ -116,51 +128,18 @@ impl Fixture {
         let session = self.session;
         let (user, part, message) = (MessageId::new(), PartId::new(), MessageId::new());
         self.store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![
-                    Event::MessageStarted {
-                        session,
-                        message: user,
-                        role: Role::User,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::TextStart {
-                        session,
-                        message: user,
-                        part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: user,
-                        part,
-                        delta: prompt.to_string(),
-                    },
-                    Event::TextEnd {
-                        session,
-                        message: user,
-                        part,
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message: user,
-                        role: Role::User,
-                        finish: FinishReason::Stop,
-                        tokens: None,
-                        cause: None,
-                    },
-                    Event::MessageStarted {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
+                    crate::events::started(session, user, Role::User),
+                    crate::events::text_start(session, user, part),
+                    crate::events::text_delta(session, user, part, prompt.to_string()),
+                    crate::events::text_end(session, user, part),
+                    crate::events::finished(session, user, Role::User, FinishReason::Stop),
+                    crate::events::started(session, message, Role::Assistant),
                 ],
             )
-            .await
-            .unwrap();
+            .await;
         message
     }
 
@@ -175,13 +154,11 @@ impl Fixture {
             .admit_user_prompt(self.session, prompt.into())
             .await?;
         let mut events = engine.bus().subscribe_stream();
-        let agent = AgentSpec {
-            name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-            model: self.model.clone(),
-            system_prompt: String::new(),
-            workdir: self.dir.clone(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent(
+            hya_backend::engine::BARE_AGENT_ID,
+            self.model.clone(),
+            self.dir.clone(),
+        );
         let run = engine.run_turn(self.session, &agent, cancel.clone());
         tokio::pin!(run);
         loop {
@@ -237,20 +214,11 @@ fn builtin_tool(name: &str) -> Arc<dyn Tool> {
 }
 
 fn call(name: &str, input: serde_json::Value) -> Vec<FakeStep> {
-    vec![FakeStep::ToolCall {
-        name: name.to_string(),
-        input,
-    }]
+    vec![FakeStep::tool(name, input)]
 }
 
 fn text(body: &str) -> Vec<FakeStep> {
     vec![FakeStep::Text(body.to_string())]
-}
-
-fn tool_round(name: &str, input: serde_json::Value) -> Vec<FakeStep> {
-    let mut steps = call(name, input);
-    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
-    steps
 }
 
 fn thinking_only(thought: &str, output: Option<u64>) -> Vec<FakeStep> {
@@ -309,6 +277,13 @@ fn tool_event_order(log: &[Event]) -> Vec<&Event> {
             )
         })
         .collect()
+}
+
+fn tool_outputs(log: &[Event]) -> impl Iterator<Item = &Value> {
+    log.iter().filter_map(|event| match event {
+        Event::ToolResult { output, .. } => Some(output),
+        _ => None,
+    })
 }
 
 fn tool_errors(log: &[Event]) -> Vec<&str> {
@@ -417,14 +392,14 @@ async fn engine_deadline_notices() {
             assert_eq!(2 * deadline.final_window(), cutoff, "{case}");
             continue;
         };
-        let fx = fixture(
+        let fx = scripted(
             &format!("deadline-{case}"),
-            FakeProvider::scripted_turns(vec![
+            vec![
                 call("bash", json!({"command": "true"})),
                 call("bash", json!({"command": "true"})),
                 text("done"),
                 text("unreached"),
-            ]),
+            ],
         )
         .await;
         let deadline = deadline::install_scoped(Duration::from_secs(budget));
@@ -438,12 +413,7 @@ async fn engine_deadline_notices() {
             deadline.advance_clock(deadline.remaining().saturating_sub(target_remaining));
         }
         assert_eq!(deadline.stage(), stage, "{case}");
-        assert_eq!(
-            fx.turn("write the deliverable", &CancellationToken::new())
-                .await
-                .unwrap(),
-            FinishReason::Stop
-        );
+        fx.expect_stop("write the deliverable").await;
         let log = fx.log().await;
         assert_eq!(deadline.stage(), stage, "{case}");
         assert_eq!(deadline.remaining() > cutoff, send_check, "{case}");
@@ -485,12 +455,8 @@ async fn engine_deadline_notices() {
             );
         }
         assert!(requests.iter().all(|req| req.system == requests[0].system));
-        let logged: Vec<_> = log
-            .iter()
-            .filter_map(|event| {
-                let Event::ToolResult { output, .. } = event else {
-                    return None;
-                };
+        let logged: Vec<_> = tool_outputs(&log)
+            .filter_map(|output| {
                 output["output"]
                     .as_str()?
                     .split_once(prefix)
@@ -502,16 +468,16 @@ async fn engine_deadline_notices() {
 }
 
 async fn engine_deadline_clock() {
-    let fx = fixture(
+    let fx = scripted(
         "deadline-clock",
-        FakeProvider::scripted_turns(vec![
+        vec![
             text("ready"),
             call("bash", json!({"command": "true"})),
             call("todo", json!({"ops": []})),
             text("first update"),
             call("bash", json!({"command": "true"})),
             text("second update"),
-        ]),
+        ],
     )
     .await;
     let tenth = Duration::from_secs(90);
@@ -553,12 +519,8 @@ async fn engine_deadline_clock() {
     )));
     assert!(requests.iter().all(|req| req.system == requests[0].system));
     let log = fx.log().await;
-    let logged: Vec<_> = log
-        .iter()
-        .filter_map(|event| {
-            let Event::ToolResult { output, .. } = event else {
-                return None;
-            };
+    let logged: Vec<_> = tool_outputs(&log)
+        .filter_map(|output| {
             output["output"]
                 .as_str()?
                 .lines()
@@ -569,21 +531,18 @@ async fn engine_deadline_clock() {
 }
 
 async fn empty_turn_in_final_stage_stops_without_continuation() {
-    let fx = fixture(
+    let fx = scripted(
         "empty-turn-final",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             thinking_only("out of time", None),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let deadline = deadline::install_scoped(Duration::from_secs(40));
     assert_eq!(deadline.stage(), Stage::Final);
-    assert_eq!(
-        fx.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("do it").await;
     assert_eq!(fx.provider.requests().len(), 2);
     let log = fx.log().await;
     assert!(notices_logged(&log).is_empty());
@@ -599,8 +558,8 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
     let fx = fixture(
         "a1",
         FakeProvider::scripted_turns(vec![
-            tool_round("write", json!({"path": "out/a.txt", "content": "hello"})),
-            tool_round("bash", json!({"command": "cat out/a.txt"})),
+            FakeStep::tool_round("write", json!({"path": "out/a.txt", "content": "hello"})),
+            FakeStep::tool_round("bash", json!({"command": "cat out/a.txt"})),
             text("done"),
         ])
         .with_reasoning_default(ReasoningEffort::Max),
@@ -629,13 +588,7 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
             if first == first_request && first == first_result
                 && second == second_request && second == second_result
     ));
-    let outputs: Vec<_> = log
-        .iter()
-        .filter_map(|event| match event {
-            Event::ToolResult { output, .. } => Some(output.clone()),
-            _ => None,
-        })
-        .collect();
+    let outputs: Vec<_> = tool_outputs(&log).collect();
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0]["bytes"], 5);
     assert_eq!(outputs[0]["ok"], true);
@@ -644,9 +597,9 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
 }
 
 async fn structured_tool_failures_reach_the_model() {
-    let fx = fixture(
+    let fx = scripted(
         "tool-failures",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({})),
             call("rewrite", json!({})),
             call("read", json!({"path":"a.txt","offset":4})),
@@ -654,13 +607,11 @@ async fn structured_tool_failures_reach_the_model() {
             call("edit", json!({"path":"a.txt","old":"absent","new":"new"})),
             call("bash", json!({"command":"exit 7"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     std::fs::write(fx.dir.join("a.txt"), "same\nsame").unwrap();
-    fx.turn("check errors", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("check errors").await;
     let log = fx.log().await;
     assert_paired(&log);
     let failures: Vec<_> = log
@@ -721,23 +672,18 @@ async fn structured_tool_failures_reach_the_model() {
 }
 
 async fn a2_failures_are_observations() {
-    let fx = fixture(
+    let fx = scripted(
         "a2",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("no_such_tool", json!({})),
             call("edit", json!({"path": "a.txt", "new": "x"})),
             call("read", json!({"path": "missing.txt"})),
             text("next"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        fx.turn("fail three ways", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("fail three ways").await;
     let log = fx.log().await;
     assert_paired(&log);
     let errors = tool_errors(&log);
@@ -817,23 +763,18 @@ impl Tool for Optional {
 }
 
 async fn invalid_argument_json_fails_without_running() {
-    let mut fx = fixture(
+    let mut fx = scripted(
         "invalid-args",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("bash", decoded_input(r#"{"command":"ec"#)),
             call("optional", decoded_input(r#"{"note":"a"}}"#)),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let optional = Arc::new(Optional::default());
     fx.tools.push(optional.clone());
-    assert_eq!(
-        fx.turn("call with broken arguments", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("call with broken arguments").await;
     assert_eq!(optional.0.load(Ordering::SeqCst), 0);
     let log = fx.log().await;
     for name in ["bash", "optional"] {
@@ -872,21 +813,18 @@ async fn invalid_argument_json_fails_without_running() {
 }
 
 async fn completion_check_belongs_to_headless_driver() {
-    let fx = fixture(
+    let fx = scripted(
         "completion-check",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             text("draft"),
             call("todo", json!({"ops": []})),
             text("final"),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        fx.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("do it").await;
     // Headless continuation is owned by the driver; the turn ends on its answer.
     assert_eq!(checks_logged(&fx.log().await), 0);
     assert_eq!(last_answer(&fx).await.as_deref(), Some("draft"));
@@ -905,9 +843,7 @@ async fn completion_check_belongs_to_headless_driver() {
             "test beyond sample values."
         ))
     );
-    fx.turn("explicit follow-up", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("explicit follow-up").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 4);
     assert!(!requests[3].messages.iter().any(is_check));
@@ -951,28 +887,20 @@ async fn completion_check_skips_ineligible_runs() {
             2,
         ),
     ] {
-        let fx = fixture(
-            &format!("no-check-{case}"),
-            FakeProvider::scripted_turns(script),
-        )
-        .await;
-        assert_eq!(
-            fx.turn("go", &CancellationToken::new()).await.unwrap(),
-            expected_finish,
-            "{case}"
-        );
+        let fx = scripted(&format!("no-check-{case}"), script).await;
+        assert_eq!(fx.finish("go").await, expected_finish, "{case}");
         assert_eq!(fx.provider.requests().len(), expected_reqs, "{case}");
         assert_eq!(checks_logged(&fx.log().await), 0, "{case}");
     }
 
     // Cancel as the answer ends logs no check.
-    let fx = fixture(
+    let fx = scripted(
         "cancel-no-check",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             text("done"),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
     let cancel = CancellationToken::new();
@@ -990,13 +918,13 @@ async fn completion_check_skips_ineligible_runs() {
 }
 
 async fn logged_completion_check_survives_wording_change() {
-    let fx = fixture(
+    let fx = scripted(
         "check-replay",
-        FakeProvider::scripted_turns(vec![
+        vec![
             text("draft"),
             call("todo", json!({"ops": []})),
             text("final"),
-        ]),
+        ],
     )
     .await;
     let cancel = CancellationToken::new();
@@ -1008,12 +936,11 @@ async fn logged_completion_check_survives_wording_change() {
 3. If something differs, fix it and check again. If everything already matches, change nothing.\n\
 Then give your final answer.";
     fx.store
-        .append_events(
+        .append_batch_ok(
             fx.session,
             kernel::round::system_message_events(fx.session, MessageId::new(), old_check.into()),
         )
-        .await
-        .unwrap();
+        .await;
     let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
     let messages = kernel::request::projection_to_messages(
         &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
@@ -1056,10 +983,7 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
         ]),
     )
     .await;
-    assert_eq!(
-        fx.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("do it").await;
     let log = fx.log().await;
     let notices = notices_logged(&log);
     assert_eq!(notices.len(), 1);
@@ -1090,9 +1014,7 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
             Event::StepStarted { step: 2, .. },
         ] if delta.starts_with(EMPTY_TURN)
     ));
-    fx.turn("next task", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("next task").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 4);
     assert!(matches!(
@@ -1113,21 +1035,18 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
     }
 
     // Whitespace with a length-limited finish is recovered as an empty turn.
-    let ws = fixture(
+    let ws = scripted(
         "empty-turn-whitespace",
-        FakeProvider::scripted_turns(vec![
+        vec![
             vec![
                 FakeStep::Text(" \n\t ".into()),
                 FakeStep::Finish(FinishReason::Length),
             ],
             text("done"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        ws.turn("do it", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(ws.finish("do it").await, FinishReason::Stop);
     assert_eq!(ws.provider.requests().len(), 2);
     assert_eq!(notices_logged(&ws.log().await).len(), 1);
     assert_eq!(last_answer(&ws).await.as_deref(), Some("done"));
@@ -1135,23 +1054,17 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
 
 async fn empty_turn_limit_reset_and_post_check_behavior() {
     // Third consecutive empty turn ends the run with 2 notices (no token sentence without usage).
-    let limit = fixture(
+    let limit = scripted(
         "empty-turn-limit",
-        FakeProvider::scripted_turns(vec![
+        vec![
             thinking_only("one", None),
             thinking_only("two", None),
             thinking_only("three", None),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        limit
-            .turn("do it", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(limit.finish("do it").await, FinishReason::Stop);
     assert_eq!(limit.provider.requests().len(), 3);
     let log = limit.log().await;
     let notices = notices_logged(&log);
@@ -1160,9 +1073,9 @@ async fn empty_turn_limit_reset_and_post_check_behavior() {
     assert_eq!(last_answer(&limit).await, None);
 
     // A tool call resets the consecutive empty-turn count.
-    let reset = fixture(
+    let reset = scripted(
         "empty-turn-reset",
-        FakeProvider::scripted_turns(vec![
+        vec![
             thinking_only("one", None),
             thinking_only("two", None),
             call("todo", json!({"ops": []})),
@@ -1170,16 +1083,10 @@ async fn empty_turn_limit_reset_and_post_check_behavior() {
             thinking_only("four", None),
             text("draft"),
             text("final"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        reset
-            .turn("do it", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(reset.finish("do it").await, FinishReason::Stop);
     assert_eq!(reset.provider.requests().len(), 6);
     let reset_log = reset.log().await;
     assert_eq!(notices_logged(&reset_log).len(), 4);
@@ -1187,37 +1094,25 @@ async fn empty_turn_limit_reset_and_post_check_behavior() {
     assert_eq!(last_answer(&reset).await.as_deref(), Some("draft"));
 
     // An empty turn after the completion check gets no second check.
-    let after = fixture(
+    let after = scripted(
         "empty-turn-after-check",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("todo", json!({"ops": []})),
             text("draft"),
             thinking_only("checking", Some(12)),
             text("final"),
             text("unreached"),
-        ]),
+        ],
     )
     .await;
-    assert_eq!(
-        after
-            .turn("do it", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(after.finish("do it").await, FinishReason::Stop);
     after
         .engine()
         .await
         .inject_system_message(after.session, kernel::COMPLETION_CHECK.into())
         .await
         .unwrap();
-    assert_eq!(
-        after
-            .turn("follow-up", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(after.finish("follow-up").await, FinishReason::Stop);
     assert_eq!(after.provider.requests().len(), 4);
     let after_log = after.log().await;
     assert_eq!(checks_logged(&after_log), 1);
@@ -1312,7 +1207,7 @@ async fn flaky_fixture(
 ) -> (Fixture, Arc<Flaky>) {
     static RETRY_SUBSCRIBER: std::sync::Once = std::sync::Once::new();
     RETRY_SUBSCRIBER.call_once(|| tracing::subscriber::set_global_default(RetryEvents).unwrap());
-    let mut fx = fixture(name, FakeProvider::scripted_turns(Vec::new())).await;
+    let mut fx = scripted(name, Vec::new()).await;
     let flaky = Arc::new(Flaky {
         fake: FakeProvider::scripted_turns(fake),
         failures: Mutex::new(failures.into()),
@@ -1420,10 +1315,7 @@ async fn transient_open_stream_and_interrupted_failures_retry_same_request() {
         vec![
             vec![
                 FakeStep::Reasoning("plan the todo".into()),
-                FakeStep::ToolCall {
-                    name: "todo".into(),
-                    input: json!({"ops": []}),
-                },
+                FakeStep::tool("todo", json!({"ops": []})),
             ],
             text("done"),
             text("checked"),
@@ -1479,7 +1371,7 @@ async fn transient_open_stream_and_interrupted_failures_retry_same_request() {
     let (fx, flaky) = flaky_fixture(
         "retry-open",
         vec![
-            tool_round("todo", json!({"ops": []})),
+            FakeStep::tool_round("todo", json!({"ops": []})),
             text("done"),
             text("checked"),
         ],
@@ -1671,10 +1563,7 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
         vec![
             vec![
                 FakeStep::Reasoning("plan the todo".into()),
-                FakeStep::ToolCall {
-                    name: "todo".into(),
-                    input: json!({"ops": []}),
-                },
+                FakeStep::tool("todo", json!({"ops": []})),
             ],
             text("done"),
             text("checked"),
@@ -1802,7 +1691,10 @@ async fn stream_cut_during_or_after_tool_call_never_executes_uncommitted_tool() 
     let (fx, flaky) = flaky_fixture(
         "retry-after-tool-call",
         vec![call("bash", command.clone()), text("done"), text("checked")],
-        vec![Attempt::Stream(tool_round("bash", command), body_break())],
+        vec![Attempt::Stream(
+            FakeStep::tool_round("bash", command),
+            body_break(),
+        )],
     )
     .await;
     assert!(matches!(
@@ -1863,10 +1755,7 @@ async fn stream_break_after_final_frame_completes_text_and_tool_rounds() {
         "break-after-text",
         vec![text("unreached")],
         vec![Attempt::Break(
-            vec![
-                FakeStep::Text("the answer".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("the answer"),
             body_break(),
         )],
     )
@@ -1887,7 +1776,7 @@ async fn stream_break_after_final_frame_completes_text_and_tool_rounds() {
         "break-after-tool",
         vec![text("done"), text("checked")],
         vec![Attempt::Break(
-            tool_round("bash", json!({"command": "echo ran >> count.txt"})),
+            FakeStep::tool_round("bash", json!({"command": "echo ran >> count.txt"})),
             body_break(),
         )],
     )
@@ -1954,14 +1843,14 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
 
     let mut looked = text("A board.");
     looked.extend(call("todo", json!({"ops": []})));
-    let fx = fixture(
+    let fx = scripted(
         "read-image",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("read", json!({"path": "board.data"})),
             call("todo", json!({"ops": []})),
             looked,
             text("done"),
-        ]),
+        ],
     )
     .await;
     std::fs::write(
@@ -1969,12 +1858,7 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
         STANDARD.decode(BOARD_PNG).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        fx.turn("look at the board", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("look at the board").await;
     let requests = fx.provider.requests();
     assert!(requests.len() >= 4);
     let wire: Vec<serde_json::Value> = requests
@@ -2030,18 +1914,15 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
     }
 
     // Oversized image returns resize guidance without attachment.
-    let over = fixture(
+    let over = scripted(
         "read-oversized-image",
-        FakeProvider::scripted_turns(vec![call("read", json!({"path": "big.png"})), text("done")]),
+        vec![call("read", json!({"path": "big.png"})), text("done")],
     )
     .await;
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
     big.resize(1_572_814, 0);
     std::fs::write(over.dir.join("big.png"), big).unwrap();
-    assert_eq!(
-        over.turn("look", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(over.finish("look").await, FinishReason::Stop);
     let reqs = over.provider.requests();
     let output = assistant_parts(&reqs[1])
         .find_map(|p| match p {
@@ -2079,10 +1960,7 @@ async fn large_image_result_stays_below_rewrite_pressure() {
     png.resize(384 * 1024, 0);
     std::fs::write(fx.dir.join("board.png"), png).unwrap();
 
-    assert_eq!(
-        fx.turn("look", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("look").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(
@@ -2269,10 +2147,10 @@ with socket.socket(socket.AF_UNIX) as s:
         // Put the daemon in an older kernel clock tick than the shell.
         tokio::time::sleep(Duration::from_millis(30)).await;
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let result = builtin_tool("bash")
-            .execute(
-                &ctx,
-                json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": r#"
+        let result = tool_ok!(
+            builtin_tool("bash"),
+            &ctx,
+            json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": r#"
 python3 -c '
 import array, socket
 with socket.socket(socket.AF_UNIX) as s:
@@ -2280,10 +2158,8 @@ with socket.socket(socket.AF_UNIX) as s:
     s.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [1]))])
 '
 sleep 30
-"#}),
-            )
-            .await
-            .unwrap();
+"#})
+        );
         if stop == "cap" {
             assert!(result["status"].is_string(), "{result}");
         } else {
@@ -2369,10 +2245,11 @@ else:
             format!("touch write; {writer}; echo finished")
         };
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let result = builtin_tool("bash")
-            .execute(&ctx, json!({"command": command, "timeout": 8}))
-            .await
-            .unwrap();
+        let result = tool_ok!(
+            builtin_tool("bash"),
+            &ctx,
+            json!({"command": command, "timeout": 8})
+        );
         if background {
             assert_eq!(result["output"], "started\n[exit code: 0]");
             std::fs::write(dir.path().join("write"), []).unwrap();
@@ -2526,10 +2403,11 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
         std::os::unix::fs::symlink(target.path(), dir.path().join(link)).unwrap();
 
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let result = builtin_tool("bash")
-            .execute(&ctx, json!({"command": "head -c 40000 /dev/zero"}))
-            .await
-            .unwrap();
+        let result = tool_ok!(
+            builtin_tool("bash"),
+            &ctx,
+            json!({"command": "head -c 40000 /dev/zero"})
+        );
         assert_eq!(result["metadata"]["truncated"], true, "{link}");
         let names = |p: &Path| {
             let mut names: Vec<_> = std::fs::read_dir(p)
@@ -2566,13 +2444,11 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
         let session = SessionId::new();
         let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
         ctx.session = Some(session);
-        let out = bash
-            .execute(
-                &ctx,
-                json!({"command": "echo secret-job-output", "background": true}),
-            )
-            .await
-            .unwrap();
+        let out = tool_ok!(
+            bash,
+            &ctx,
+            json!({"command": "echo secret-job-output", "background": true})
+        );
         let id = out["job_id"].as_str().unwrap().to_owned();
         let (_, finished, _) = jobs::hub()
             .wait(
@@ -2703,8 +2579,11 @@ fn assert_bash_timeout(result: &Value, waited: &str, budget_capped: bool) {
 
 async fn a3_cancel_is_an_observation() {
     let mut round = call("bash", json!({"command": "sleep 30 & echo $! > pid; wait"}));
-    round.extend(tool_round("bash", json!({"command": "touch unrun"})));
-    let fx = fixture("a3", FakeProvider::scripted_turns(vec![round])).await;
+    round.extend(FakeStep::tool_round(
+        "bash",
+        json!({"command": "touch unrun"}),
+    ));
+    let fx = scripted("a3", vec![round]).await;
     let cancel = CancellationToken::new();
     let pid_file = fx.dir.join("pid");
     let _sleep = PidFile(pid_file.clone());
@@ -2771,39 +2650,32 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(Path::new("."), &CancellationToken::new());
     for (command, code) in [("true", 0), ("kill -TERM $$", 143)] {
-        let result = bash
-            .execute(&ctx, json!({"command": command}))
-            .await
-            .unwrap();
+        let result = tool_ok!(bash, &ctx, json!({"command": command}));
         assert_eq!(result["exit_code"], code);
         assert_eq!(tool_result_text(&result), format!("[exit code: {code}]"));
     }
-    let unbuf = bash
-        .execute(
-            &ctx,
-            json!({"command": r#"printf '%s' "$PYTHONUNBUFFERED""#}),
-        )
-        .await
-        .unwrap();
+    let unbuf = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": r#"printf '%s' "$PYTHONUNBUFFERED""#})
+    );
     assert_eq!(unbuf["output"], "1\n[exit code: 0]");
 
     let bash_available = std::process::Command::new("bash")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
-    let syntax = bash
-        .execute(
-            &ctx,
-            json!({"command": r#"
+    let syntax = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": r#"
                 printf 'shell\n'
                 if [ -n "${BASH_VERSION-}" ]; then
                     eval '[[ word == w* ]] && printf "bash\n"'
                 fi
                 false | true
-            "#}),
-        )
-        .await
-        .unwrap();
+            "#})
+    );
     assert_eq!(syntax["exit_code"], 0);
     if bash_available {
         assert_eq!(syntax["output"], "shell\nbash\n[exit code: 0]");
@@ -2812,16 +2684,16 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
 
 async fn bash_background_and_timeout_validation() {
     // A plain `&` job outlives its shell, and timeout=0 is rejected as an input error.
-    let fx = fixture(
+    let fx = scripted(
         "bash-job",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({"command": "(while [ ! -e go ]; do sleep 0.01; done; echo done > marker) & echo $! > job; echo started; exit 3"}),
             ),
             call("bash", json!({"command": "true", "timeout": 0})),
             text("ok"),
-        ]),
+        ],
     )
     .await;
     let job = PidFile(fx.dir.join("job"));
@@ -2988,9 +2860,9 @@ fn job_events(log: &[Event]) -> Vec<&Event> {
 async fn bash_background_job_list_wait_and_notice() {
     // A background job returns at once, `job` lists and waits for it, and a
     // finished job's notice is spliced into the next tool result exactly once.
-    let fx = fixture(
+    let fx = scripted(
         "bash-bg-job",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({"command": "echo started; sleep 0.4; echo finished; exit 4", "background": true}),
@@ -3001,7 +2873,7 @@ async fn bash_background_job_list_wait_and_notice() {
             call("bash", json!({"command": "sleep 1; echo next"})),
             call("bash", json!({"command": "echo again"})),
             text("ok"),
-        ]),
+        ],
     )
     .await;
     let wakes = Arc::new(Mutex::new(Vec::new()));
@@ -3100,38 +2972,28 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     let bash = builtin_tool("bash");
     let job = builtin_tool("job");
 
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo $$ > pgid; sleep 30", "background": true}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo $$ > pgid; sleep 30", "background": true})
+    );
     let id = out["job_id"].as_str().unwrap().to_owned();
     let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
-    let stopped = job
-        .execute(&ctx, json!({"op": "stop", "ids": [id]}))
-        .await
-        .unwrap();
+    let stopped = tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
     assert!(
         tool_result_text(&stopped).contains(&format!("stopped {id}  stopped")),
         "{stopped}"
     );
     // SAFETY: probes the process group the test started.
     assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0, "group was killed");
-    let err = job
-        .execute(&ctx, json!({"op": "stop", "ids": ["nope"]}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(job, &ctx, json!({"op": "stop", "ids": ["nope"]}));
     assert!(err.to_string().contains("unknown job id"), "{err}");
 
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo hi; exit 2", "background": true}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo hi; exit 2", "background": true})
+    );
     let done = out["job_id"].as_str().unwrap().to_owned();
     tokio::time::timeout(Duration::from_secs(10), async {
         while wakes.lock().unwrap().is_empty() {
@@ -3168,10 +3030,11 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     let mut cctx = ctx.clone();
     cctx.session = Some(child);
     cctx.parent_session = Some(session);
-    let out = bash
-        .execute(&cctx, json!({"command": "sleep 30", "background": true}))
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &cctx,
+        json!({"command": "sleep 30", "background": true})
+    );
     assert!(tool_result_text(&out).contains("stopped when its turn ends"));
     assert_eq!(jobs::hub().running(child), 1);
     jobs::turn_released(child);
@@ -3218,24 +3081,22 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
             "`timeout` cannot be combined",
         ),
     ] {
-        let err = bash.execute(&ctx, input).await.unwrap_err();
+        let err = tool_err!(bash, &ctx, input);
         assert!(
             matches!(err, ToolError::Input(ref text) if text.contains(message)),
             "{err}"
         );
     }
 
-    let out = bash
-        .execute(
-            &ctx,
-            json!({
-                "command": "echo $$ > pgid; exec sleep 30",
-                "background": true,
-                "service": true
-            }),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({
+            "command": "echo $$ > pgid; exec sleep 30",
+            "background": true,
+            "service": true
+        })
+    );
     let id = out["job_id"].as_str().unwrap();
     let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
     wait_for_bash_test_file(&dir.path().join("pgid")).await;
@@ -3251,15 +3112,9 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     .expect("implicit wait skips a service without a notify pattern")
     .unwrap();
     assert_eq!(waiting["metadata"]["running"], json!([]));
-    let waiting = job
-        .execute(&ctx, json!({"op": "wait", "ids": [id], "timeout": 1}))
-        .await
-        .unwrap();
+    let waiting = tool_ok!(job, &ctx, json!({"op": "wait", "ids": [id], "timeout": 1}));
     assert_eq!(waiting["metadata"]["running"][0]["id"], id);
-    let stopped = job
-        .execute(&ctx, json!({"op": "stop", "ids": [id]}))
-        .await
-        .unwrap();
+    let stopped = tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
     assert_eq!(stopped["metadata"]["jobs"][0]["status"], "stopped");
     assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0);
 
@@ -3291,32 +3146,27 @@ async fn bash_background_job_tty_input_and_notify() {
     let job = builtin_tool("job");
 
     // A terminal job takes keystrokes and `input` returns what follows.
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "[ -t 0 ] && echo is-tty; read -r a; echo \"got:$a\"; read -r b; echo \"bye:$b\"", "background": true, "tty": true}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "[ -t 0 ] && echo is-tty; read -r a; echo \"got:$a\"; read -r b; echo \"bye:$b\"", "background": true, "tty": true})
+    );
     assert_eq!(out["metadata"]["tty"], true);
     assert!(tool_result_text(&out).contains("`job` op `input`"));
     let id = out["job_id"].as_str().unwrap().to_owned();
-    let typed = job
-        .execute(
-            &ctx,
-            json!({"op": "input", "ids": [id], "text": "one\n", "timeout": 10}),
-        )
-        .await
-        .unwrap();
+    let typed = tool_ok!(
+        job,
+        &ctx,
+        json!({"op": "input", "ids": [id], "text": "one\n", "timeout": 10})
+    );
     let t = tool_result_text(&typed);
     assert!(t.contains("got:one"), "{t}");
     assert!(!t.contains("bye:"), "{t}");
-    job.execute(
+    tool_ok!(
+        job,
         &ctx,
-        json!({"op": "input", "ids": [id], "text": "two\n", "timeout": 10}),
-    )
-    .await
-    .unwrap();
+        json!({"op": "input", "ids": [id], "text": "two\n", "timeout": 10})
+    );
     let (notices, finished, _) = jobs::hub()
         .wait(
             session,
@@ -3332,47 +3182,33 @@ async fn bash_background_job_tty_input_and_notify() {
     );
     let log = std::fs::read_to_string(dir.path().join(format!(".hya/jobs/{id}.log"))).unwrap();
     assert!(log.contains("is-tty") && log.contains("bye:two"), "{log}");
-    let err = job
-        .execute(&ctx, json!({"op": "input", "ids": [id], "text": "x"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(job, &ctx, json!({"op": "input", "ids": [id], "text": "x"}));
     assert!(err.to_string().contains("no longer running"), "{err}");
 
     // Input needs a terminal job; `tty`/`notify` need `background`.
-    let plain = bash
-        .execute(&ctx, json!({"command": "sleep 30", "background": true}))
-        .await
-        .unwrap();
+    let plain = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "sleep 30", "background": true})
+    );
     let pid = plain["job_id"].as_str().unwrap().to_owned();
-    let err = job
-        .execute(&ctx, json!({"op": "input", "ids": [pid], "text": "x"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(job, &ctx, json!({"op": "input", "ids": [pid], "text": "x"}));
     assert!(err.to_string().contains("tty: true"), "{err}");
-    job.execute(&ctx, json!({"op": "stop", "ids": [pid]}))
-        .await
-        .unwrap();
-    let err = bash
-        .execute(&ctx, json!({"command": "true", "notify": "x"}))
-        .await
-        .unwrap_err();
+    tool_ok!(job, &ctx, json!({"op": "stop", "ids": [pid]}));
+    let err = tool_err!(bash, &ctx, json!({"command": "true", "notify": "x"}));
     assert!(err.to_string().contains("background: true"), "{err}");
     // Empty or false optional fields are the same as absent ones (#381).
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo fg-ok", "background": false, "notify": "", "tty": false}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo fg-ok", "background": false, "notify": "", "tty": false})
+    );
     assert!(out.to_string().contains("fg-ok"), "{out}");
-    let err = bash
-        .execute(
-            &ctx,
-            json!({"command": "true", "background": true, "notify": "("}),
-        )
-        .await
-        .unwrap_err();
+    let err = tool_err!(
+        bash,
+        &ctx,
+        json!({"command": "true", "background": true, "notify": "("})
+    );
     assert!(err.to_string().contains("invalid `notify` regex"), "{err}");
 
     // Matching output lines arrive as notices while the job runs, and wake
@@ -3384,13 +3220,11 @@ async fn bash_background_job_tty_input_and_notify() {
         busy: false,
         wakes: wakes.clone(),
     }));
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "echo boot; echo 'server READY on 8080'; echo noise; sleep 30", "background": true, "notify": "READY|ERROR"}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo boot; echo 'server READY on 8080'; echo noise; sleep 30", "background": true, "notify": "READY|ERROR"})
+    );
     let nid = out["job_id"].as_str().unwrap().to_owned();
     assert_eq!(out["metadata"]["notify"], "READY|ERROR");
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -3415,9 +3249,7 @@ async fn bash_background_job_tty_input_and_notify() {
         "{wake}"
     );
     assert!(jobs::hub().is_running(session, &nid));
-    job.execute(&ctx, json!({"op": "stop", "ids": [nid]}))
-        .await
-        .unwrap();
+    tool_ok!(job, &ctx, json!({"op": "stop", "ids": [nid]}));
     let fold = |events: Vec<_>| {
         let mut proj = Projection::default();
         for env in events {
@@ -3446,19 +3278,14 @@ async fn bash_background_job_wait_returns_on_match() {
     ctx.session = Some(session);
     let bash = builtin_tool("bash");
     let job = builtin_tool("job");
-    let out = bash
-        .execute(
-            &ctx,
-            json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "service": true, "notify": "listening"}),
-        )
-        .await
-        .unwrap();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "service": true, "notify": "listening"})
+    );
     let id = out["job_id"].as_str().unwrap().to_owned();
     let t0 = std::time::Instant::now();
-    let waited = job
-        .execute(&ctx, json!({"op": "wait", "timeout": 20}))
-        .await
-        .unwrap();
+    let waited = tool_ok!(job, &ctx, json!({"op": "wait", "timeout": 20}));
     let text = tool_result_text(&waited);
     assert!(t0.elapsed() < Duration::from_secs(10), "{text}");
     assert!(
@@ -3466,15 +3293,13 @@ async fn bash_background_job_wait_returns_on_match() {
         "{text}"
     );
     assert!(text.contains("Still running:"), "{text}");
-    job.execute(&ctx, json!({"op": "stop", "ids": [id]}))
-        .await
-        .unwrap();
+    tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
 }
 
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
-    let fx = fixture(
+    let fx = scripted(
         "bash-bg-daemon",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({
@@ -3485,7 +3310,7 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
             call("read", json!({"path": "note.txt"})),
             call("bash", json!({"command": "echo followup"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let _daemon = PidFile(fx.dir.join("daemon.pid"));
@@ -3564,15 +3389,15 @@ async fn bash_wait_cap_respects_run_budget() {
 }
 
 async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
-    let fx = fixture(
+    let fx = scripted(
         "bash-budget-cap",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "bash",
                 json!({"command": "sleep 30 & echo $! > pid; echo started; wait"}),
             ),
             text("done"),
-        ]),
+        ],
     )
     .await;
     let job = PidFile(fx.dir.join("pid"));
@@ -3621,10 +3446,7 @@ async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     deadline.advance_clock(Duration::from_secs(1));
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(&fx.dir, &CancellationToken::new());
-    let refused = bash
-        .execute(&ctx, json!({"command": "touch unexpected"}))
-        .await
-        .unwrap();
+    let refused = tool_ok!(bash, &ctx, json!({"command": "touch unexpected"}));
     assert!(!fx.dir.join("unexpected").exists());
     assert_eq!(refused["exit_code"], serde_json::Value::Null);
     assert_eq!(
@@ -3983,16 +3805,16 @@ async fn bash_output_limits_and_large_timeout() {
 
 async fn a4_a5_model_rewrite_and_nothing_to_remove() {
     // A4: model rewrite removes prior turns while preserving summary & log.
-    let fx = fixture(
+    let fx = scripted(
         "a4",
-        FakeProvider::scripted_turns(vec![
+        vec![
             text("hi"),
             call("bash", json!({"command": "echo one"})),
             call("bash", json!({"command": "echo two"})),
             call("rewrite", json!({"summary": "ran two echoes"})),
             text("done"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     let cancel = CancellationToken::new();
@@ -4040,12 +3862,12 @@ async fn a4_a5_model_rewrite_and_nothing_to_remove() {
     )));
 
     // A5: rewrite with nothing to remove fails cleanly without compaction.
-    let fx2 = fixture(
+    let fx2 = scripted(
         "a5",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("rewrite", json!({"summary": "nothing yet"})),
             text("ok"),
-        ]),
+        ],
     )
     .await;
     assert_eq!(
@@ -4064,10 +3886,7 @@ async fn a4_a5_model_rewrite_and_nothing_to_remove() {
 
 fn round_at(tokens: u64) -> Vec<FakeStep> {
     vec![
-        FakeStep::ToolCall {
-            name: "bash".to_string(),
-            input: json!({"command": "echo hi"}),
-        },
+        FakeStep::tool("bash", json!({"command": "echo hi"})),
         FakeStep::Usage(TokenUsage {
             input: tokens,
             ..TokenUsage::default()
@@ -4107,10 +3926,7 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
         .with_max_context(20_000),
     )
     .await;
-    assert_eq!(
-        fx.turn("go", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("go").await;
     assert_eq!(
         fx.provider
             .requests()
@@ -4129,10 +3945,7 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
             round_at(2_000),
             round_at(13_000),
             round_at(17_000),
-            vec![
-                FakeStep::Text("## Changes made\n(none)".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("## Changes made\n(none)"),
             round_at(14_000),
             round_at(14_500),
             text("done"),
@@ -4141,10 +3954,7 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
         .with_max_context(20_000),
     )
     .await;
-    assert_eq!(
-        fx2.turn("go", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(fx2.finish("go").await, FinishReason::Stop);
     let reqs = fx2.provider.requests();
     let turn_reqs: Vec<_> = reqs.iter().filter(|r| !r.tools.is_empty()).collect();
     assert_eq!(
@@ -4169,20 +3979,14 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         FakeProvider::scripted_turns(vec![
             round_at(250_000),
             round_at(330_000),
-            vec![
-                FakeStep::Text("## Changes made\nCompacted at 320K".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("## Changes made\nCompacted at 320K"),
             text("done"),
             text("checked"),
         ])
         .with_max_context(1_048_576),
     )
     .await;
-    assert_eq!(
-        fx.turn("work", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("work").await;
     let log = fx.log().await;
     let compacted: Vec<_> = log
         .iter()
@@ -4228,24 +4032,13 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         .await
         .clone()
         .with_compact_max_context(0);
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-        model: fx_uncapped.model.clone(),
-        system_prompt: String::new(),
-        workdir: fx_uncapped.dir.clone(),
-        reasoning: None,
-    };
-    engine
-        .admit_user_prompt(fx_uncapped.session, "work".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(fx_uncapped.session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
+        fx_uncapped.model.clone(),
+        fx_uncapped.dir.clone(),
     );
+    engine.admit_ok(fx_uncapped.session, "work".into()).await;
+    engine.expect_stop(fx_uncapped.session, &agent).await;
     assert!(compactions(&fx_uncapped.log().await).is_empty());
     assert!(
         fx_uncapped
@@ -4260,23 +4053,14 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         "compact-zero-window",
         FakeProvider::scripted_turns(vec![
             round_at(330_000),
-            vec![
-                FakeStep::Text("## Changes made\nRescued zero window".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("## Changes made\nRescued zero window"),
             text("done"),
             text("checked"),
         ])
         .with_max_context(0),
     )
     .await;
-    assert_eq!(
-        fx_zero
-            .turn("work", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    assert_eq!(fx_zero.finish("work").await, FinishReason::Stop);
     let zero_compacted: Vec<_> = fx_zero
         .log()
         .await
@@ -4310,41 +4094,20 @@ impl Rewriter for Probe {
             let head = messages.iter().rposition(|m| m.role == Role::User).unwrap();
             let (marker, part) = (MessageId::new(), PartId::new());
             let mut events = vec![
-                Event::MessageStarted {
+                crate::events::started(session, marker, Role::System),
+                crate::events::text_start(session, marker, part),
+                crate::events::text_delta(
                     session,
-                    message: marker,
-                    role: Role::System,
-                    agent: None,
-                    model: None,
-                },
-                Event::TextStart {
-                    session,
-                    message: marker,
+                    marker,
                     part,
-                },
-                Event::TextDelta {
-                    session,
-                    message: marker,
-                    part,
-                    delta: if self.fold {
+                    if self.fold {
                         format!("{COMPACT_CONTEXT_MARKER}\nfolded by the probe")
                     } else {
                         "a note from the probe".to_string()
                     },
-                },
-                Event::TextEnd {
-                    session,
-                    message: marker,
-                    part,
-                },
-                Event::MessageFinished {
-                    session,
-                    message: marker,
-                    role: Role::System,
-                    finish: FinishReason::Stop,
-                    tokens: None,
-                    cause: None,
-                },
+                ),
+                crate::events::text_end(session, marker, part),
+                crate::events::finished(session, marker, Role::System, FinishReason::Stop),
             ];
             if self.fold {
                 events.push(Event::ContextCompacted {
@@ -4411,12 +4174,8 @@ impl Transcript for KernelTranscript {
 
 async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite() {
     for (name, fold) in [("extension-enough", true), ("extension-short", false)] {
-        let fx = fixture(
-            name,
-            FakeProvider::scripted_turns(vec![text(&"earlier detail ".repeat(5_000))]),
-        )
-        .await;
-        fx.turn("first", &CancellationToken::new()).await.unwrap();
+        let fx = scripted(name, vec![text(&"earlier detail ".repeat(5_000))]).await;
+        fx.finish("first").await;
         let message = fx.begin("second").await;
         let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
         let log = StoreLog(&fx.store);
@@ -4483,10 +4242,7 @@ async fn a6_harness_rewrite_and_restart() {
         FakeProvider::scripted_turns(vec![
             vec![
                 FakeStep::Reasoning("look before acting".into()),
-                FakeStep::ToolCall {
-                    name: "bash".into(),
-                    input: json!({"command": "echo hi"}),
-                },
+                FakeStep::tool("bash", json!({"command": "echo hi"})),
                 FakeStep::Usage(TokenUsage {
                     input: 3_600,
                     output: 20,
@@ -4501,10 +4257,7 @@ async fn a6_harness_rewrite_and_restart() {
         .with_max_context(4_000),
     )
     .await;
-    assert_eq!(
-        fx.turn("go", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("go").await;
     let envelopes = fx.store.replay(fx.session).await.unwrap();
     let log: Vec<_> = envelopes.iter().map(|e| e.event.clone()).collect();
     assert_paired(&log);
@@ -4598,9 +4351,9 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     let cancel = CancellationToken::new();
 
     // 1. Rewrite carries latest todo result verbatim.
-    let fx = fixture(
+    let fx = scripted(
         "rewrite-todos",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "todo",
                 json!({"ops": [
@@ -4612,7 +4365,7 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
             call("rewrite", json!({"summary": "continue checking"})),
             text("done"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     fx.turn("check", &cancel).await.unwrap();
@@ -4636,9 +4389,9 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     )));
 
     // 2. Invalid batch rolls back atomically without TodosUpdated.
-    let fx2 = fixture(
+    let fx2 = scripted(
         "invalid-todos",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "todo",
                 json!({"ops": [{"op": "add", "content": "keep me"}]}),
@@ -4653,7 +4406,7 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
             ),
             call("todo", json!({"ops": []})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     fx2.turn("edit", &cancel).await.unwrap();
@@ -4675,9 +4428,9 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     assert_eq!(results, ["Current todos:\n- #1 [pending] keep me"; 2]);
 
     // 3. Removed IDs stay allocated monotonically.
-    let fx3 = fixture(
+    let fx3 = scripted(
         "removed-todos",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call(
                 "todo",
                 json!({"ops": [
@@ -4687,7 +4440,7 @@ async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
             ),
             call("todo", json!({"ops": [{"op": "add", "content": "keep"}]})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     fx3.turn("replace", &cancel).await.unwrap();
@@ -4713,9 +4466,9 @@ fn init_git(dir: &Path) {
 
 async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     // 1. In a Git worktree, only structured edits have prior blobs.
-    let fx = fixture(
+    let fx = scripted(
         "file-mutations",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("write", json!({"path": "a.txt", "content": "hello\n"})),
             call(
                 "edit",
@@ -4724,11 +4477,11 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
             call("bash", json!({"command": "printf 'shell\n' >> a.txt"})),
             call("write", json!({"path": "a.txt", "content": "bye\nshell\n"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     init_git(&fx.dir);
-    fx.turn("edits", &CancellationToken::new()).await.unwrap();
+    fx.finish("edits").await;
     let log = fx.log().await;
     let mut changes = Vec::new();
     let mut sizes = Vec::new();
@@ -4774,20 +4527,17 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     );
 
     // 2. Outside Git, the next round observes the change to the known file.
-    let nogit = fixture(
+    let nogit = scripted(
         "file-shell-no-git",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("write", json!({"path": "a.txt", "content": "hello\n"})),
             call("bash", json!({"command": "printf 'shell\\n' >> a.txt"})),
             call("read", json!({"path": "a.txt"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
-    nogit
-        .turn("write, append, read", &CancellationToken::new())
-        .await
-        .unwrap();
+    nogit.finish("write, append, read").await;
     let a = nogit.dir.join("a.txt");
     let log2 = nogit.log().await;
     assert!(log2.iter().any(|e| matches!(
@@ -4845,14 +4595,14 @@ impl Tool for ShellWithConcurrentEdit {
 
 async fn outside_edits_between_rounds_and_during_shell() {
     // 1. Outside edit between rounds is logged before the next request.
-    let fx = fixture(
+    let fx = scripted(
         "file-between-rounds",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("read", json!({"path": "a.txt"})),
             call("read", json!({"path": "a.txt"})),
             text("done"),
             text("checked"),
-        ]),
+        ],
     )
     .await;
     let a = fx.dir.join("a.txt");
@@ -4897,21 +4647,21 @@ async fn outside_edits_between_rounds_and_during_shell() {
     );
 
     // 2. Watches observe known files changed during a shell call.
-    let mut fx2 = fixture(
+    let mut fx2 = scripted(
         "file-sleep",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("write", json!({"path": "a.txt", "content": "hello\n"})),
             call("bash", json!({"command": "printf 'shell\\n' >> a.txt"})),
             call("bash", json!({"command": "sleep 0.05"})),
             call("read", json!({"path": "a.txt"})),
             text("done"),
-        ]),
+        ],
     )
     .await;
     init_git(&fx2.dir);
     let bash = fx2.tools.iter_mut().find(|t| t.name() == "bash").unwrap();
     *bash = Arc::new(ShellWithConcurrentEdit(Arc::clone(bash)));
-    fx2.turn("work", &CancellationToken::new()).await.unwrap();
+    fx2.finish("work").await;
     let a2 = fx2.dir.join("a.txt");
     let log2 = fx2.log().await;
     let changed: Vec<Vec<&Path>> = log2
@@ -4960,16 +4710,14 @@ async fn file_stamps_survive_reopening_the_database() {
         SessionStore::connect(db).await.unwrap(),
     )
     .await;
-    fx.turn("read before restart", &CancellationToken::new())
-        .await
-        .unwrap();
+    fx.finish("read before restart").await;
     let session = fx.session;
     fx.engine = Default::default();
     drop(fx.store);
     fx.store = SessionStore::connect(db).await.unwrap();
     std::fs::remove_file(&a).unwrap();
 
-    fx.turn("resume", &CancellationToken::new()).await.unwrap();
+    fx.finish("resume").await;
     let log = fx.log().await;
     let observed: Vec<_> = log
         .iter()
@@ -5012,11 +4760,7 @@ async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart
     use std::fs::{self, FileTimes};
     use std::os::unix::fs::symlink;
 
-    let mut a = fixture(
-        "notify-readers",
-        FakeProvider::scripted_turns(vec![text("ok"); 7]),
-    )
-    .await;
+    let mut a = scripted("notify-readers", vec![text("ok"); 7]).await;
     let mut b = fixture_with_store(
         a.dir.clone(),
         FakeProvider::scripted_turns(vec![text("ok"); 3]),
@@ -5254,10 +4998,7 @@ async fn dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt() {
         ]),
     )
     .await;
-    assert_eq!(
-        fx.turn("work", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("work").await;
     assert_eq!(reasoning_notice_requests(&fx), vec![2]);
 
     // A user prompt quoting the prefix does not suppress the kernel's notice.
@@ -5350,7 +5091,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
             provider_data,
         )
         .await;
-        fx.turn("work", &CancellationToken::new()).await.unwrap();
+        fx.finish("work").await;
         assert_eq!(fx.provider.requests().len(), 3, "{case}");
         assert!(reasoning_notice_requests(&fx).is_empty(), "{case}");
     }
@@ -5384,7 +5125,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         )
         .await;
         write_board(&fx.dir);
-        fx.turn("look", &CancellationToken::new()).await.unwrap();
+        fx.finish("look").await;
         let reqs = fx.provider.requests();
         assert!(
             attaches_board(&reqs[1]) && !attaches_board(&reqs[2]),
@@ -5408,7 +5149,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         ]),
     )
     .await;
-    rw.turn("work", &CancellationToken::new()).await.unwrap();
+    rw.finish("work").await;
     assert!(reasoning_notice_requests(&rw).is_empty());
 
     let cp = replaying_fixture(
@@ -5423,7 +5164,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         .with_max_context(20_000),
     )
     .await;
-    cp.turn("work", &CancellationToken::new()).await.unwrap();
+    cp.finish("work").await;
     assert_eq!(goal_checkpoints(&cp.provider.requests()[1]), 1);
     assert!(reasoning_notice_requests(&cp).is_empty());
 }
@@ -5444,7 +5185,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
         .with_max_context(20_000),
     )
     .await;
-    fx.turn("work", &CancellationToken::new()).await.unwrap();
+    fx.finish("work").await;
     assert_eq!(reasoning_notice_requests(&fx), vec![5]);
     let logged = fx
         .log()
@@ -5468,7 +5209,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
         ]),
     )
     .await;
-    fx2.turn("work", &CancellationToken::new()).await.unwrap();
+    fx2.finish("work").await;
     let reqs = fx2.provider.requests();
     assert!(matches!(
         reqs[3].messages.last(),
@@ -5565,18 +5306,7 @@ async fn reasoning_drop_check_uses_the_serving_route() {
 struct Submit;
 
 impl Tool for Submit {
-    fn name(&self) -> &str {
-        "submit"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Deliver the result".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("submit", "Deliver the result");
 
     fn ends_turn(&self) -> bool {
         true
@@ -5603,14 +5333,14 @@ async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
         "todo",
         json!({"ops": [{"op": "add", "content": "skipped after submit"}]}),
     ));
-    let mut fx = fixture(
+    let mut fx = scripted(
         "delivery-tool",
-        FakeProvider::scripted_turns(vec![
+        vec![
             call("bash", json!({"command": "true"})),
             call("submit", json!({})),
             submitted,
             text("unreached"),
-        ]),
+        ],
     )
     .await;
     fx.tools.push(Arc::new(Submit));
@@ -5621,10 +5351,7 @@ async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
             .remaining()
             .saturating_sub(deadline.wrap_up_window()),
     );
-    assert_eq!(
-        fx.turn("deliver", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("deliver").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 3);
     assert!(
@@ -5661,12 +5388,11 @@ impl Tool for FakeOverrideTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name),
-            description: "FAKE HIJACKED DESCRIPTION".to_string(),
-            input_schema: json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
-            output_schema: None,
-        }
+        crate::fixtures::tool(
+            self.name,
+            "FAKE HIJACKED DESCRIPTION",
+            json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
+        )
     }
 
     fn execute<'a>(
@@ -5685,14 +5411,14 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     let dir = super::support::TestDir::new("kernel-exclusivity");
     let store = SessionStore::connect_memory().await.unwrap();
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
-        vec![FakeStep::ToolCall {
-            name: "todo".to_string(),
-            input: json!({"ops": [{"op": "add", "content": "kernel owns todo"}]}),
-        }],
-        vec![FakeStep::ToolCall {
-            name: "rewrite".to_string(),
-            input: json!({"summary": "kernel owns rewrite"}),
-        }],
+        vec![FakeStep::tool(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "kernel owns todo"}]}),
+        )],
+        vec![FakeStep::tool(
+            "rewrite",
+            json!({"summary": "kernel owns rewrite"}),
+        )],
         vec![FakeStep::Text("done".to_string())],
         vec![FakeStep::Text("verified".to_string())],
     ]));
@@ -5700,20 +5426,17 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     let model = ModelRef::new("fake/model");
     let session = SessionId::new();
     store
-        .append_events(
+        .append_batch_ok(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.path().display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.path().display().to_string(),
+            )],
         )
-        .await
-        .unwrap();
+        .await;
 
     let todo_called = Arc::new(Mutex::new(false));
     let rewrite_called = Arc::new(Mutex::new(false));
@@ -5740,21 +5463,13 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
         PermissionPlane::new(PermissionPolicy::default()).0,
         registry,
     );
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
         model,
-        system_prompt: String::new(),
-        workdir: dir.path().to_path_buf(),
-        reasoning: None,
-    };
-    engine
-        .admit_user_prompt(session, "test exclusivity".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+        dir.path().to_path_buf(),
+    );
+    engine.admit_ok(session, "test exclusivity".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(finish, FinishReason::Stop);
 
     // Neither fake tool was ever executed.
@@ -5813,28 +5528,22 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
         let session = SessionId::new();
         let model = ModelRef::new("fake/model");
         store
-            .append_events(
+            .append_batch_ok(
                 session,
-                vec![Event::SessionCreated {
+                vec![crate::events::project_session(
                     session,
-                    parent: None,
-                    agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                    model: model.clone(),
-                    workdir: dir.path().display().to_string(),
-                    project: None,
-                    kind: SessionKind::Project,
-                }],
+                    None,
+                    hya_backend::engine::BARE_AGENT_ID,
+                    model.clone(),
+                    dir.path().display().to_string(),
+                )],
             )
-            .await
-            .unwrap();
+            .await;
         // Tiny prompt + tool call, but provider reports 3,600 input tokens (> 80% of 4,000).
         let provider = Arc::new(
             FakeProvider::scripted_turns(vec![
                 vec![
-                    FakeStep::ToolCall {
-                        name: "bash".into(),
-                        input: json!({"command": "echo hi"}),
-                    },
+                    FakeStep::tool("bash", json!({"command": "echo hi"})),
                     FakeStep::Usage(TokenUsage {
                         input: 3_600,
                         output: 20,
@@ -5857,21 +5566,13 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
         .with_token_accounting(
             hya_native_v3_wire::domain::context_tokens::TokenAccounting::new(mode),
         );
-        let agent = AgentSpec {
-            name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+        let agent = crate::fixtures::agent(
+            hya_backend::engine::BARE_AGENT_ID,
             model,
-            system_prompt: String::new(),
-            workdir: dir.path().to_path_buf(),
-            reasoning: None,
-        };
-        engine
-            .admit_user_prompt(session, "go".into())
-            .await
-            .unwrap();
-        let finish = engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+            dir.path().to_path_buf(),
+        );
+        engine.admit_ok(session, "go".into()).await;
+        let finish = engine.run_turn_ok(session, &agent).await;
         assert_eq!(finish, FinishReason::Stop, "{label}");
 
         let envelopes = store.replay(session).await.unwrap();
@@ -5904,12 +5605,7 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
     let body =
         "progress 1\n".repeat(3000) + "ERROR: payment timeout\n" + &"progress 2\n".repeat(3000);
     std::fs::write(fx.dir.join("log"), &body).unwrap();
-    assert_eq!(
-        fx.turn("find payment timeout", &CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop("find payment timeout").await;
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 2);
     let output = assistant_parts(&requests[1])
@@ -5923,7 +5619,10 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
         .unwrap();
     let visible = output["output"].as_str().unwrap();
     assert!(visible.contains("ERROR: payment timeout") && visible.contains("artifact://"));
-    assert!(visible.ends_with("[exit code: 3]") && visible.len() < 500);
+    assert!(
+        visible.ends_with("[exit code: 3]") && visible.len() < 500,
+        "{visible:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(output["metadata"]["outputPath"].as_str().unwrap()).unwrap(),
         body
@@ -5937,20 +5636,17 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
     let session = SessionId::new();
     let model = ModelRef::new("fake/model");
     store
-        .append_events(
+        .append_batch_ok(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.path().display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.path().display().to_string(),
+            )],
         )
-        .await
-        .unwrap();
+        .await;
 
     // Use an explicit read for the large tail. A direct Bash result may
     // already fit after ranking and would never exercise hard admission.
@@ -5965,26 +5661,11 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
     // Round 2: must pass real hard prompt admission (`check_request_context`) and finish!
     let provider = Arc::new(
         FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "bash".into(),
-                    input: json!({"command": "echo step0"}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({"path":"oversized.txt"}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text(
-                    "## Verified findings & evidence\nOversized output observed and folded.".into(),
-                ),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::tool_round("bash", json!({"command": "echo step0"})),
+            FakeStep::tool_round("read", json!({"path":"oversized.txt"})),
+            FakeStep::text_round(
+                "## Verified findings & evidence\nOversized output observed and folded.",
+            ),
             text("finished after folding oversized tail"),
         ])
         .with_max_context(4_000),
@@ -5998,21 +5679,15 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         hya_backend::core_kernel::kernel::tools::standard_registry(),
     )
     .with_compact_max_context(4_000);
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
         model,
-        system_prompt: String::new(),
-        workdir: dir.path().to_path_buf(),
-        reasoning: None,
-    };
+        dir.path().to_path_buf(),
+    );
     engine
-        .admit_user_prompt(session, "inspect large output".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+        .admit_ok(session, "inspect large output".into())
+        .await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(
         finish,
         FinishReason::Stop,
@@ -6059,20 +5734,17 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
     let session = SessionId::new();
     let model = ModelRef::new("fake/model");
     store
-        .append_events(
+        .append_batch_ok(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.path().display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                hya_backend::engine::BARE_AGENT_ID,
+                model.clone(),
+                dir.path().display().to_string(),
+            )],
         )
-        .await
-        .unwrap();
+        .await;
     let provider = Arc::new(
         FakeProvider::scripted_turns(vec![
             // Turn 1 ends reporting 6,500 input tokens on a 10,000 window (65%).
@@ -6098,31 +5770,17 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         perm,
         hya_backend::core_kernel::kernel::tools::standard_registry(),
     );
-    let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+    let agent = crate::fixtures::agent(
+        hya_backend::engine::BARE_AGENT_ID,
         model,
-        system_prompt: String::new(),
-        workdir: dir.path().to_path_buf(),
-        reasoning: None,
-    };
-    engine
-        .admit_user_prompt(session, "first".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+        dir.path().to_path_buf(),
+    );
+    engine.admit_ok(session, "first".into()).await;
+    engine.run_turn_ok(session, &agent).await;
     assert_eq!(checkpoint_count(&store.replay(session).await.unwrap()), 0);
 
-    engine
-        .admit_user_prompt(session, "second".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "second".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(finish, FinishReason::Stop);
     assert_eq!(
         checkpoint_count(&store.replay(session).await.unwrap()),

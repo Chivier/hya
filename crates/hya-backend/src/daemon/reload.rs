@@ -16,11 +16,11 @@ use tokio::sync::Mutex;
 
 use crate::app::control::{ApiError as V2Error, McpMap};
 
+use super::launch::{DaemonSpec, upgrade_with_relay};
+use crate::app::RunFlags;
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
-use crate::daemon::{DaemonSpec, upgrade_with_relay};
 use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TTL_SECS};
-use crate::headless::RunFlags;
 use crate::server::{AppState, ServerReloadControl};
 
 // Keep existing user log filters working after moving reload orchestration.
@@ -122,7 +122,7 @@ impl ServerReloader {
         let idle = values
             .pointer("/bundles/session_idle_secs")
             .and_then(serde_json::Value::as_u64);
-        crate::admin::redact_config_json(&mut values);
+        crate::app::config::redact_config_json(&mut values);
         if let Some(seconds) = idle {
             values["bundles"]["session_idle_secs"] = seconds.into();
         }

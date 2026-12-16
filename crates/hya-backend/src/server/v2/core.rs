@@ -1,17 +1,16 @@
 //! `/v2` core endpoints: process/bootstrap/hydrate, project/trust/VCS, sessions, and turns.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use futures::stream::StreamExt as _;
-use hashlink::LinkedHashMap;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, create_turn_request::Kind};
 use hya_native_v3_wire::domain::{
@@ -30,21 +29,24 @@ use crate::engine::{
 };
 use crate::provider::ReasoningEffort;
 use crate::server::runtime::{CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait};
+use crate::server::session_cache::{
+    CachedRootMeta, EffortPrefs, MetadataEpoch, ScannedRow, SessionEntry,
+};
 use crate::server::support::{CatalogPlace, expand_session_prompt};
-use crate::server::{AppState, ServerState, lock};
-use crate::store::{Project, SessionInfo, normalize_project_path};
+use crate::server::{AppState, ServerState, SharedState};
+use crate::store::{Project, normalize_project_path};
 use crate::tool::ProjectTrust;
 use crate::tool::host_runtime::TurnStart;
 
 use super::{
-    Json, QMap, V2Error, V2Res, catalog, catalog_scope, convert, drain, enum_i32, ep, extra,
-    paginate, parse_msg, parse_project, parse_session, query_request, query_request_pairs,
-    request_scope, scope_directory,
+    Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, enum_i32,
+    ep, extra, paginate, parse_msg, parse_project, parse_session, query_request,
+    query_request_pairs, request_scope, scope_directory,
 };
 
 // --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
 
-ep!(get health(st) -> pb::GetHealthResponse {
+ep!(health(st) -> pb::GetHealthResponse {
     if st.streams.is_closing() { return Err(V2Error::unavailable("the server is shutting down")); }
     pb::GetHealthResponse {
         ok: true,
@@ -79,26 +81,14 @@ pub(super) fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::Locat
         tui_web_build_id: st.tui_web_build_id(),
     }
 }
-pub(super) async fn location(
-    State(st): State<ServerState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::LocationInfo> {
-    let req: pb::GetLocationRequest = query_request(&[], &q)?;
-    Ok(Json(location_info(
-        &st,
-        request_scope(&req.directory)?.as_deref(),
-    )))
-}
+ep!(location(st, query req: pb::GetLocationRequest) -> pb::LocationInfo {
+    location_info(&st, request_scope(&req.directory)?.as_deref())
+});
 pub(super) async fn reload_server(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::ReloadServerResponse> {
-    let req = if body.is_empty() {
-        pb::ReloadServerRequest::default()
-    } else {
-        serde_json::from_slice::<pb::ReloadServerRequest>(&body)
-            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
-    };
+    let req: pb::ReloadServerRequest = body_or_default(&body)?;
     let dir = (!req.directory.is_empty()).then_some(req.directory);
     if let Some(ctrl) = st.reload_control() {
         return Ok(Json(ctrl.reload_server(dir, req.binary).await?));
@@ -123,671 +113,13 @@ pub(super) async fn reload_server(
     }))
 }
 
-// --- System Update (`/v2/system/update/*`) ---
-
-const VALID_BUNDLES_MODES: &[&str] = &["profile", "compat", "all", "none"];
-
-fn validate_bundles_mode(raw: &str) -> Result<Option<&str>, V2Error> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if VALID_BUNDLES_MODES.contains(&trimmed) {
-        Ok(Some(trimmed))
-    } else {
-        Err(V2Error::invalid_argument(format!(
-            "invalid bundles_mode `{trimmed}` (expected one of: profile, compat, all, none)"
-        )))
-    }
-}
-
-fn detect_previous_release() -> (bool, String) {
-    let exe = crate::install_layout::active_bin_hya()
-        .ok()
-        .or_else(|| std::env::current_exe().ok())
-        .and_then(|p| p.canonicalize().ok().or(Some(p)));
-    let Some(exe) = exe else {
-        return (false, String::new());
-    };
-    let Ok(prefix) = crate::install_layout::resolve_install_prefix(&exe) else {
-        return (false, String::new());
-    };
-    let prev = crate::install_layout::previous_link(&prefix);
-    let Ok(target) = prev.canonicalize() else {
-        return (false, String::new());
-    };
-    if !target.is_dir() || !target.join("bin/hya").is_file() {
-        return (false, String::new());
-    }
-    if let Ok(Some(manifest)) = crate::install_layout::read_release_manifest(&target)
-        && !manifest.version.is_empty()
-    {
-        return (true, manifest.version);
-    }
-    let fallback = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|name| name.split('-').next().unwrap_or(name).to_owned())
-        .unwrap_or_default();
-    (true, fallback)
-}
-
-fn prepare_detached_update_cmd(exe: &Path) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV)
-        .env_remove(crate::core_kernel::kernel::tools::tool_owner::CAPTURE_SCOPE_ENV);
-    if let Some(dir) = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .filter(|h| h.is_dir())
-    {
-        cmd.current_dir(dir);
-    }
-    #[cfg(unix)]
-    {
-        // SAFETY: `setsid()` is async-signal-safe and detaches the updater child into its own
-        // session so it runs outside any `HYA_TOOL_OWNER` process group.
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::setsid();
-                Ok(())
-            });
-        }
-    }
-    cmd
-}
-
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct CliCheckUpdateOutput {
-    current_version: String,
-    target_version: String,
-    update_available: bool,
-    online_handoff: Option<bool>,
-    handoff_note: String,
-    bundles_update_needed: Option<bool>,
-    bundles_to_update: Vec<String>,
-    bundles_summary: String,
-    release_url: String,
-    summary: String,
-    rollback_available: Option<bool>,
-    previous_version: Option<String>,
-    manifest: Option<crate::install_layout::ReleaseManifest>,
-}
-
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct CliUpdateProgressLine {
-    phase: String,
-    percent: u32,
-    version: String,
-    detail: String,
-    done: bool,
-    error: Option<String>,
-}
-
-fn evaluate_manifest_handoff_compat(
-    manifest: &crate::install_layout::ReleaseManifest,
-) -> (bool, String) {
-    let current_schema = crate::store::SessionStore::compiled_schema_version();
-    let current_codec = crate::store::SessionStore::EVENT_CODEC_VERSION;
-    if manifest.store_schema.version > 0 && manifest.store_schema.version < current_schema {
-        return (
-            false,
-            format!(
-                "target schema v{} is older than running schema v{current_schema}",
-                manifest.store_schema.version
-            ),
-        );
-    }
-    if manifest.store_schema.migration_class == "breaking_requires_drain"
-        && manifest.store_schema.version > current_schema
-    {
-        return (
-            false,
-            format!(
-                "target release requires a breaking SQLite migration to v{}; wait for active sessions to drain",
-                manifest.store_schema.version
-            ),
-        );
-    }
-    if manifest.handoff.event_codec_version > 0
-        && manifest.handoff.event_codec_version < current_codec
-    {
-        return (
-            false,
-            format!(
-                "target event codec v{} is older than running codec v{current_codec}",
-                manifest.handoff.event_codec_version
-            ),
-        );
-    }
-    (true, String::new())
-}
-
-fn check_local_file_releases_url(
-    requested_version: &str,
-) -> Option<crate::install_layout::ReleaseManifest> {
-    let raw = std::env::var("HYA_RELEASES_URL").ok()?;
-    let base = raw.strip_prefix("file://")?;
-    let base_dir = PathBuf::from(base);
-    let mut candidates = Vec::new();
-    let trimmed = requested_version.trim().trim_start_matches('v');
-    if !trimmed.is_empty() {
-        candidates.push(base_dir.join(format!("download/v{trimmed}")));
-        candidates.push(base_dir.join(format!("v{trimmed}")));
-        candidates.push(base_dir.join(trimmed));
-    } else {
-        candidates.push(base_dir.join("latest/download"));
-    }
-    candidates.push(base_dir);
-    for dir in candidates {
-        if let Ok(Some(m)) = crate::install_layout::read_release_manifest(&dir) {
-            return Some(m);
-        }
-    }
-    None
-}
-
-fn check_update_from_manifest(
-    manifest: crate::install_layout::ReleaseManifest,
-    current_version: String,
-    bundles_mode: Option<&str>,
-    rollback_available: bool,
-    previous_version: String,
-    in_progress: bool,
-) -> pb::CheckUpdateResponse {
-    let target_version = if manifest.version.is_empty() {
-        current_version.clone()
-    } else {
-        manifest.version.clone()
-    };
-    let update_available = match (
-        semver::Version::parse(&current_version),
-        semver::Version::parse(&target_version),
-    ) {
-        (Ok(cur), Ok(tgt)) => tgt != cur,
-        _ => target_version != current_version,
-    };
-    let (online_handoff, handoff_note) = evaluate_manifest_handoff_compat(&manifest);
-    let bundles_to_update: Vec<String> = if bundles_mode == Some("none") {
-        Vec::new()
-    } else {
-        manifest
-            .bundles
-            .min_official_versions
-            .keys()
-            .cloned()
-            .collect()
-    };
-    let bundles_update_needed = !bundles_to_update.is_empty();
-    let release_url = if !manifest.tag.is_empty() {
-        format!(
-            "https://github.com/chrono-foundry/hya/releases/tag/{}",
-            manifest.tag
-        )
-    } else {
-        String::new()
-    };
-    let summary = if update_available {
-        format!("hya {target_version} available (current {current_version})")
-    } else {
-        format!("hya {current_version} is up to date")
-    };
-    pb::CheckUpdateResponse {
-        current_version,
-        target_version,
-        update_available,
-        online_handoff,
-        handoff_note,
-        bundles_update_needed,
-        bundles_to_update,
-        release_url,
-        summary,
-        rollback_available,
-        previous_version,
-        in_progress,
-    }
-}
-
-fn normalize_cli_check_update_output(
-    parsed: CliCheckUpdateOutput,
-    current_version: String,
-    bundles_mode: Option<&str>,
-    local_rollback_available: bool,
-    local_previous_version: String,
-    in_progress: bool,
-) -> pb::CheckUpdateResponse {
-    let resolved_current = if parsed.current_version.is_empty() {
-        current_version
-    } else {
-        parsed.current_version
-    };
-    let target_version = if parsed.target_version.is_empty() {
-        resolved_current.clone()
-    } else {
-        parsed.target_version
-    };
-    let (manifest_handoff, manifest_note) = parsed
-        .manifest
-        .as_ref()
-        .map_or((true, String::new()), evaluate_manifest_handoff_compat);
-    let online_handoff = parsed.online_handoff.unwrap_or(true) && manifest_handoff;
-    let handoff_note = if !parsed.handoff_note.is_empty() {
-        parsed.handoff_note
-    } else {
-        manifest_note
-    };
-    let skip_bundles = bundles_mode == Some("none") || parsed.bundles_summary.trim() == "mode=none";
-    let bundles_to_update = if skip_bundles {
-        Vec::new()
-    } else if !parsed.bundles_to_update.is_empty() {
-        parsed.bundles_to_update
-    } else {
-        parsed
-            .manifest
-            .as_ref()
-            .map(|m| m.bundles.min_official_versions.keys().cloned().collect())
-            .unwrap_or_default()
-    };
-    let bundles_update_needed = if skip_bundles {
-        false
-    } else {
-        parsed
-            .bundles_update_needed
-            .unwrap_or(!bundles_to_update.is_empty())
-    };
-    let release_url = if !parsed.release_url.is_empty() {
-        parsed.release_url
-    } else {
-        parsed
-            .manifest
-            .as_ref()
-            .filter(|m| !m.tag.is_empty())
-            .map(|m| {
-                format!(
-                    "https://github.com/chrono-foundry/hya/releases/tag/{}",
-                    m.tag
-                )
-            })
-            .unwrap_or_default()
-    };
-    let summary = if !parsed.summary.is_empty() {
-        parsed.summary
-    } else if parsed.update_available {
-        format!("hya {target_version} available (current {resolved_current})")
-    } else {
-        format!("hya {resolved_current} is up to date")
-    };
-    let rollback_available = parsed
-        .rollback_available
-        .unwrap_or(local_rollback_available);
-    let previous_version = parsed
-        .previous_version
-        .filter(|v| !v.is_empty())
-        .unwrap_or(local_previous_version);
-    pb::CheckUpdateResponse {
-        current_version: resolved_current,
-        target_version,
-        update_available: parsed.update_available,
-        online_handoff,
-        handoff_note,
-        bundles_update_needed,
-        bundles_to_update,
-        release_url,
-        summary,
-        rollback_available,
-        previous_version,
-        in_progress,
-    }
-}
-
-fn canonical_or_abs_path(p: &Path) -> PathBuf {
-    p.canonicalize()
-        .or_else(|_| std::path::absolute(p))
-        .unwrap_or_else(|_| p.to_path_buf())
-}
-
-fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bool {
-    let needle = canonical_or_abs_path(db_path);
-    profile_dbs
-        .iter()
-        .any(|(_, pdb)| canonical_or_abs_path(Path::new(pdb)) == needle)
-}
-
-/// Return `--db <path>` when the serving daemon runs on a custom database outside
-/// `profile_dbs()`, so `hya update` / `hya update --rollback` upgrades this daemon
-/// instead of skipping it. When the daemon's DB is a standard profile DB, returns
-/// `None` so all active profile daemons upgrade together.
-fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
-    let db_path = &st.store().paths()?.database;
-    let profiles = crate::profile_dbs().unwrap_or_default();
-    if is_db_in_profile_list(db_path, &profiles) {
-        None
-    } else {
-        Some(db_path.to_string_lossy().into_owned())
-    }
-}
-
-pub(super) async fn check_update(
-    State(st): State<ServerState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::CheckUpdateResponse> {
-    let req: pb::CheckUpdateRequest = query_request(&[], &q)?;
-    let bundles_mode = validate_bundles_mode(&req.bundles_mode)?;
-    let current_version = crate::version::BACKEND_VERSION.to_owned();
-    let (local_rollback_available, local_previous_version) = detect_previous_release();
-    let in_progress = st.is_update_in_progress();
-
-    let exe = crate::install_layout::active_bin_hya()
-        .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
-    let mut cmd = prepare_detached_update_cmd(&exe);
-    cmd.args(["update", "--check", "--json"]);
-    let requested_version = req.version.trim();
-    if !requested_version.is_empty() {
-        cmd.arg("--version").arg(requested_version);
-    }
-    if let Some(mode) = bundles_mode {
-        cmd.arg("--bundles").arg(mode);
-    }
-
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .map_err(|_| V2Error::unavailable("update check timed out"))?
-        .map_err(|e| V2Error::internal(format!("spawn update check: {e}")))?;
-
-    if output.status.success()
-        && let Ok(parsed) = serde_json::from_slice::<CliCheckUpdateOutput>(&output.stdout)
-    {
-        return Ok(Json(normalize_cli_check_update_output(
-            parsed,
-            current_version,
-            bundles_mode,
-            local_rollback_available,
-            local_previous_version,
-            in_progress,
-        )));
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let unsupported_cli = stderr.contains("unexpected argument '--check'")
-        || stderr.contains("unrecognized")
-        || stderr.contains("wasn't expected");
-    let missing_file_sums = std::env::var("HYA_RELEASES_URL")
-        .is_ok_and(|u| u.starts_with("file://"))
-        && stderr.contains("SHA256SUMS")
-        && (stderr.contains("No such file")
-            || stderr.contains("NotFound")
-            || stderr.contains("os error 2"));
-    if unsupported_cli || missing_file_sums {
-        if let Some(manifest) = check_local_file_releases_url(requested_version) {
-            return Ok(Json(check_update_from_manifest(
-                manifest,
-                current_version,
-                bundles_mode,
-                local_rollback_available,
-                local_previous_version,
-                in_progress,
-            )));
-        }
-        if unsupported_cli {
-            return Ok(Json(pb::CheckUpdateResponse {
-                target_version: current_version.clone(),
-                summary: format!("hya {current_version} (local check)"),
-                current_version,
-                update_available: false,
-                online_handoff: true,
-                handoff_note: String::new(),
-                bundles_update_needed: false,
-                bundles_to_update: Vec::new(),
-                release_url: String::new(),
-                rollback_available: local_rollback_available,
-                previous_version: local_previous_version,
-                in_progress,
-            }));
-        }
-    }
-
-    Err(V2Error::unavailable(format!(
-        "update check failed: {}",
-        stderr.trim()
-    )))
-}
-
-fn spawn_update_stream_task(
-    st: ServerState,
-    mut child: tokio::process::Child,
-    guard: crate::server::runtime::UpdateInProgressGuard,
-    initial_phase: &'static str,
-    target_version: String,
-    initial_detail: String,
-) {
-    st.notify_update_progress(pb::UpdateProgress {
-        phase: initial_phase.into(),
-        percent: 0,
-        version: target_version.clone(),
-        detail: initial_detail,
-        done: false,
-        error: String::new(),
-    });
-
-    tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
-        let _guard = guard;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(err) = stderr {
-                let mut limited = err.take(8192);
-                let _ = limited.read_to_end(&mut buf).await;
-            }
-            String::from_utf8_lossy(&buf).trim().to_owned()
-        });
-
-        let mut saw_terminal = false;
-        let mut last_version = target_version;
-        if let Some(out) = stdout {
-            let mut lines = tokio::io::BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(parsed) = serde_json::from_str::<CliUpdateProgressLine>(trimmed) {
-                    if !parsed.version.is_empty() {
-                        last_version.clone_from(&parsed.version);
-                    }
-                    let err_text = parsed.error.unwrap_or_default();
-                    let done = parsed.done || !err_text.is_empty();
-                    if done {
-                        saw_terminal = true;
-                    }
-                    st.notify_update_progress(pb::UpdateProgress {
-                        phase: if parsed.phase.is_empty() {
-                            if done {
-                                "done".into()
-                            } else {
-                                "updating".into()
-                            }
-                        } else {
-                            parsed.phase
-                        },
-                        percent: parsed.percent.min(100),
-                        version: last_version.clone(),
-                        detail: parsed.detail,
-                        done,
-                        error: err_text,
-                    });
-                }
-            }
-        }
-
-        let status = child.wait().await;
-        let stderr_text = stderr_task.await.unwrap_or_default();
-        if !saw_terminal {
-            match status {
-                Ok(s) if s.success() => {
-                    st.notify_update_progress(pb::UpdateProgress {
-                        phase: "done".into(),
-                        percent: 100,
-                        version: last_version,
-                        detail: "completed".into(),
-                        done: true,
-                        error: String::new(),
-                    });
-                }
-                Ok(s) => {
-                    let msg = if stderr_text.is_empty() {
-                        format!("update command exited with status {s}")
-                    } else {
-                        stderr_text
-                    };
-                    st.notify_update_progress(pb::UpdateProgress {
-                        phase: "failed".into(),
-                        percent: 100,
-                        version: last_version,
-                        detail: "update failed".into(),
-                        done: true,
-                        error: msg,
-                    });
-                }
-                Err(err) => {
-                    st.notify_update_progress(pb::UpdateProgress {
-                        phase: "failed".into(),
-                        percent: 100,
-                        version: last_version,
-                        detail: "update failed".into(),
-                        done: true,
-                        error: err.to_string(),
-                    });
-                }
-            }
-        }
-    });
-}
-
-pub(super) async fn apply_update(
-    State(st): State<ServerState>,
-    body: axum::body::Bytes,
-) -> V2Res<pb::ApplyUpdateResponse> {
-    let req = if body.is_empty() {
-        pb::ApplyUpdateRequest::default()
-    } else {
-        serde_json::from_slice::<pb::ApplyUpdateRequest>(&body)
-            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
-    };
-    let bundles_mode = validate_bundles_mode(&req.bundles_mode)?;
-    let Some(guard) = st.try_start_update() else {
-        return Err(V2Error::failed_precondition(
-            "an update or rollback is already in progress",
-        ));
-    };
-    let exe = crate::install_layout::active_bin_hya()
-        .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
-    let mut cmd = prepare_detached_update_cmd(&exe);
-    if let Some(custom_db) = custom_db_arg_for_update(&st) {
-        cmd.arg("--db").arg(custom_db);
-    }
-    cmd.args(["update", "--json-progress"]);
-    let version = req.version.trim();
-    if !version.is_empty() {
-        cmd.arg("--version").arg(version);
-    }
-    if let Some(mode) = bundles_mode {
-        cmd.arg("--bundles").arg(mode);
-    }
-    if req.force {
-        cmd.arg("--force");
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| V2Error::internal(format!("spawn detached updater {}: {e}", exe.display())))?;
-    let target_version = if version.is_empty() {
-        "latest".to_owned()
-    } else {
-        version.to_owned()
-    };
-    spawn_update_stream_task(
-        st,
-        child,
-        guard,
-        "checking",
-        target_version.clone(),
-        format!("starting update to {target_version}"),
-    );
-    Ok(Json(pb::ApplyUpdateResponse {
-        started: true,
-        target_version: target_version.clone(),
-        message: format!("started update to {target_version}"),
-    }))
-}
-
-pub(super) async fn rollback_update(
-    State(st): State<ServerState>,
-    body: axum::body::Bytes,
-) -> V2Res<pb::RollbackUpdateResponse> {
-    let req = if body.is_empty() {
-        pb::RollbackUpdateRequest::default()
-    } else {
-        serde_json::from_slice::<pb::RollbackUpdateRequest>(&body)
-            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
-    };
-    let (rollback_available, previous_version) = detect_previous_release();
-    if !rollback_available {
-        return Err(V2Error::failed_precondition(
-            "no previous release is available on disk to roll back to",
-        ));
-    }
-    let Some(guard) = st.try_start_update() else {
-        return Err(V2Error::failed_precondition(
-            "an update or rollback is already in progress",
-        ));
-    };
-    let exe = crate::install_layout::active_bin_hya()
-        .map_err(|e| V2Error::internal(format!("resolve active hya executable: {e}")))?;
-    let mut cmd = prepare_detached_update_cmd(&exe);
-    if let Some(custom_db) = custom_db_arg_for_update(&st) {
-        cmd.arg("--db").arg(custom_db);
-    }
-    cmd.args(["update", "--rollback", "--json-progress"]);
-    if req.force {
-        cmd.arg("--force");
-    }
-    let child = cmd.spawn().map_err(|e| {
-        V2Error::internal(format!("spawn detached rollback {}: {e}", exe.display()))
-    })?;
-    let target_version = previous_version;
-    spawn_update_stream_task(
-        st,
-        child,
-        guard,
-        "rolling_back",
-        target_version.clone(),
-        format!("rolling back to {target_version}"),
-    );
-    Ok(Json(pb::RollbackUpdateResponse {
-        started: true,
-        target_version: target_version.clone(),
-        message: format!("started rollback to {target_version}"),
-    }))
-}
 pub(super) async fn reload_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::ReloadSessionResponse> {
     let s = parse_session(&id)?;
-    let req = if body.is_empty() {
-        pb::ReloadSessionRequest::default()
-    } else {
-        serde_json::from_slice::<pb::ReloadSessionRequest>(&body)
-            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
-    };
+    let req: pb::ReloadSessionRequest = body_or_default(&body)?;
     st.require_session(s).await?;
     let latest_gen = st.server_generation();
 
@@ -834,23 +166,14 @@ pub(super) async fn reload_session(
 
     // Case 2: Request hit draining predecessor ($G_{old}$) directly.
     if st.is_draining() {
-        let tree = st.collect_session_tree(s).await;
-        let any_busy = tree.iter().any(|&sid| st.is_busy(sid));
-        if any_busy {
-            if !req.force_cancel {
-                return Err(V2Error::failed_precondition(
+        let tree = st
+            .prepare_reload_tree(s, req.force_cancel)
+            .await
+            .ok_or_else(|| {
+                V2Error::failed_precondition(
                     "session has an active turn; pass force_cancel=true or cancel it first",
-                ));
-            }
-            for &sid in &tree {
-                let _ = st.cancel_run(sid).await;
-            }
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                st.runs.wait_sessions_idle(&tree),
-            )
-            .await;
-        }
+                )
+            })?;
         st.notify_session_handoff(&tree);
         if let Some(dc) = st.drain_client() {
             dc.unpin_sessions(tree).await;
@@ -874,19 +197,7 @@ pub(super) async fn reload_session(
         ));
     }
     if req.force_cancel {
-        // Match Case 2: cancel the full session tree (root plus subagents) so
-        // the generation rebind below does not fail on busy descendants.
-        let tree = st.collect_session_tree(s).await;
-        if tree.iter().any(|&sid| st.is_busy(sid)) {
-            for &sid in &tree {
-                let _ = st.cancel_run(sid).await;
-            }
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                st.runs.wait_sessions_idle(&tree),
-            )
-            .await;
-        }
+        st.prepare_reload_tree(s, true).await;
     }
     let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
         Ok(pair) => pair,
@@ -927,7 +238,7 @@ pub(super) async fn reload_session(
         target_url: String::new(),
     }))
 }
-ep!(get_q get_config(st, _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
+ep!(get_config(st, query _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
     pb::GetConfigResponse { values: Some(convert::to_struct(st.config.read().await.clone())) }
 });
 fn merge_obj(base: Value, patch: Value) -> Value {
@@ -945,7 +256,7 @@ fn merge_obj(base: Value, patch: Value) -> Value {
         (_, p) => p,
     }
 }
-ep!(json update_config(st, req: pb::UpdateConfigRequest) -> pb::GetConfigResponse {
+ep!(update_config(st, json req: pb::UpdateConfigRequest) -> pb::GetConfigResponse {
     let patch = req.patch.as_ref().map(convert::from_struct).unwrap_or_else(|| Value::Object(Default::default()));
     if !patch.is_object() { return Err(V2Error::invalid_argument("config patch must be an object")); }
     let mut g = st.config.write().await;
@@ -990,7 +301,7 @@ async fn build_bootstrap(
         context_files: context_files(st, place.workdir()),
     }
 }
-ep!(get_q bootstrap(st, req: pb::GetBootstrapRequest) -> pb::Bootstrap {
+ep!(bootstrap(st, query req: pb::GetBootstrapRequest) -> pb::Bootstrap {
     let place = catalog_scope(&st, &req.directory).await?.with_trust(&st).await?;
     let (agents, cmds, rules) = tokio::try_join!(
         catalog::agent_rows(&st, &place),
@@ -1000,7 +311,6 @@ ep!(get_q bootstrap(st, req: pb::GetBootstrapRequest) -> pb::Bootstrap {
     build_bootstrap(&st, &place, agents, cmds.0, catalog::skill_listing(&st, &place).0, Vec::new(), rules).await
 });
 
-type ScannedRow = (SessionInfo, Arc<Projection>);
 fn pick_newest<'a>(it: impl IntoIterator<Item = &'a ScannedRow>) -> Option<&'a ScannedRow> {
     it.into_iter().fold(None, |b, e| match b {
         Some(c) if c.0.updated_millis >= e.0.updated_millis => Some(c),
@@ -1018,9 +328,7 @@ async fn build_session_infos(
     ctx: &mut SessionInfoContext,
 ) -> Result<Vec<pb::SessionInfo>, V2Error> {
     let epoch = st.metadata_epoch();
-    let cached = st
-        .session_cache
-        .get_sessions_batch(epoch, rows, |s| st.is_busy(s));
+    let cached = st.cache.get_sessions_batch(epoch, rows, |s| st.is_busy(s));
     let mut missing = Vec::new();
     for (idx, hit) in cached.iter().enumerate() {
         if hit.is_none() {
@@ -1038,26 +346,13 @@ async fn build_session_infos(
         if let Some(info) = hit {
             out.push(info);
         } else {
-            let info = proj_info(
-                st,
-                r.session,
-                p,
-                (r.started_millis, r.updated_millis),
-                Some(ctx),
-            )
-            .await?;
-            to_cache.push((
-                r.session,
-                Arc::downgrade(p),
-                p.last_seq,
-                r.started_millis,
-                r.updated_millis,
-                info.clone(),
-            ));
+            let times = (r.started_millis, r.updated_millis);
+            let info = proj_info(st, r.session, p, times, Some(ctx)).await?;
+            to_cache.push((r.session, SessionEntry::new(p, times, info.clone())));
             out.push(info);
         }
     }
-    st.session_cache.put_sessions_batch(epoch, to_cache);
+    st.cache.put_sessions_batch(epoch, to_cache);
     attach_session_costs(st, rows, out).await
 }
 
@@ -1190,7 +485,7 @@ fn pick_project_default<'a>(
 }
 
 pub(super) async fn hydrate_tui(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::HydrateTuiRequest>,
 ) -> V2Res<pb::HydrateTuiResponse> {
     let known = catalog::validate_known_digests(&req.known_extensions)?;
@@ -1410,7 +705,7 @@ pub(super) async fn hydrate_tui(
                 msgs,
                 more,
                 cur,
-                Some(extra::todo_list(
+                Some(convert::todo_list(
                     p.session.todos.as_deref().unwrap_or_default(),
                 )),
             )
@@ -1522,33 +817,33 @@ async fn ensure_project_for_path(st: &ServerState, path: &str) -> Result<(Projec
     Ok((p, created))
 }
 
-ep!(get_q list_projects(st, req: pb::ListProjectsRequest) -> pb::ListProjectsResponse {
+ep!(list_projects(st, query req: pb::ListProjectsRequest) -> pb::ListProjectsResponse {
     let (projects, page) = paginate(all_project_infos(&st).await?, &req.page)?;
     pb::ListProjectsResponse { projects, page: Some(page) }
 });
-ep!(get_q current_project(st, req: pb::GetCurrentProjectRequest) -> pb::ProjectInfo {
+ep!(current_project(st, query req: pb::GetCurrentProjectRequest) -> pb::ProjectInfo {
     let dir = scope_directory(&req.directory)?;
     let p = resolve_proj(st.store(), &dir).await?.ok_or_else(|| V2Error::not_found(format!("no project contains {}", dir.display())))?;
     project_info(&st, &p, None).await?
 });
-ep!(get_q resolve_project(st, req: pb::ResolveProjectRequest) -> pb::ResolveProjectResponse {
+ep!(resolve_project(st, query req: pb::ResolveProjectRequest) -> pb::ResolveProjectResponse {
     let path = canonical_workdir(req.path.trim())?;
     let project = match resolve_proj(st.store(), Path::new(&path)).await? { Some(p) => Some(project_info(&st, &p, None).await?), None => None };
     pb::ResolveProjectResponse { project }
 });
-ep!(json ensure_project(st, req: pb::EnsureProjectForPathRequest) -> pb::EnsureProjectForPathResponse {
+ep!(ensure_project(st, json req: pb::EnsureProjectForPathRequest) -> pb::EnsureProjectForPathResponse {
     let (p, created) = ensure_project_for_path(&st, &req.path).await?;
     pb::EnsureProjectForPathResponse { project: Some(project_info(&st, &p, None).await?), created }
 });
-ep!(json create_project(st, req: pb::CreateProjectRequest) -> pb::ProjectInfo {
+ep!(create_project(st, json req: pb::CreateProjectRequest) -> pb::ProjectInfo {
     let p = st.store().create_project(&req.name, &req.roots).await?;
     st.notify_projects_updated();
     project_info(&st, &p, Some(0)).await?
 });
-ep!(path get_project(st, id) -> pb::ProjectInfo {
+ep!(get_project(st, path id) -> pb::ProjectInfo {
     project_info(&st, &load_project(&st, parse_project(&id)?).await?, None).await?
 });
-ep!(path_json update_project(st, id, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
+ep!(update_project(st, path id, json req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let id = parse_project(&id)?;
     let roots = (!req.roots.is_empty()).then_some(req.roots.as_slice());
     let prev = match roots { Some(_) => Some(load_project(&st, id).await?.roots), None => None };
@@ -1558,7 +853,7 @@ ep!(path_json update_project(st, id, req: pb::UpdateProjectRequest) -> pb::Proje
     if prev.is_some_and(|old| old != p.roots) { st.engine.invalidate_catalog_scope(id); }
     project_info(&st, &p, None).await?
 });
-ep!(path delete_project(st, id) -> pb::DeleteProjectResponse {
+ep!(delete_project(st, path id) -> pb::DeleteProjectResponse {
     let id = parse_project(&id)?;
     if !st.store().delete_project(id).await? { return Err(V2Error::not_found(format!("project not found: {id}"))); }
     st.bump_metadata_epoch();
@@ -1566,10 +861,10 @@ ep!(path delete_project(st, id) -> pb::DeleteProjectResponse {
     st.engine.invalidate_catalog_scope(id);
     pb::DeleteProjectResponse {}
 });
-ep!(path list_project_directories(st, id) -> pb::ListProjectDirectoriesResponse {
+ep!(list_project_directories(st, path id) -> pb::ListProjectDirectoriesResponse {
     pb::ListProjectDirectoriesResponse { directories: load_project(&st, parse_project(&id)?).await?.roots }
 });
-ep!(path init_project_git(st, id) -> pb::InitProjectGitResponse {
+ep!(init_project_git(st, path id) -> pb::InitProjectGitResponse {
     let p = load_project(&st, parse_project(&id)?).await?;
     let w = p.roots.first().map(PathBuf::from).ok_or_else(|| V2Error::internal("project has no roots"))?;
     let initialized = tokio::task::spawn_blocking(move || -> Result<bool, V2Error> {
@@ -1643,14 +938,10 @@ fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>,
     Ok(items)
 }
 
-pub(super) async fn get_vcs_status(
-    State(st): State<ServerState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::VcsStatus> {
-    let req: pb::GetVcsStatusRequest = query_request(&[], &q)?;
+ep!(get_vcs_status(st, query req: pb::GetVcsStatusRequest) -> pb::VcsStatus {
     let w = scope_directory(&req.directory)?;
     check_trust(&st, &w.to_string_lossy())?;
-    let snap = tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
+    tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
         let branch = git_run(&w, &["branch", "--show-current"])
             .ok()
             .map(|s| s.trim().to_owned())
@@ -1686,12 +977,11 @@ pub(super) async fn get_vcs_status(
         })
     })
     .await
-    .map_err(|e| V2Error::internal(format!("read VCS status: {e}")))??;
-    Ok(Json(snap))
-}
+    .map_err(|e| V2Error::internal(format!("read VCS status: {e}")))??
+});
 
 pub(super) async fn get_vcs_diff(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<Vec<(String, String)>>,
 ) -> V2Res<pb::GetVcsDiffResponse> {
     let req: pb::GetVcsDiffRequest =
@@ -1758,7 +1048,7 @@ pub(super) async fn get_vcs_diff(
 }
 
 pub(super) async fn apply_patch(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::ApplyPatchRequest>,
 ) -> V2Res<pb::ApplyPatchResponse> {
     let w = scope_directory(&req.directory)?;
@@ -1814,7 +1104,7 @@ fn check_placement(st: &ServerState, workdir: &str, roots: &[String]) -> Result<
     Ok(())
 }
 fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
-    if let Some(c) = &st.permissions_control
+    if let Some(c) = &st.controls.rules
         && c.get_project_trust(Path::new(path))
             .map_err(V2Error::internal)?
             .trust
@@ -1831,7 +1121,7 @@ fn project_trust_view(
     st: &ServerState,
     path: &str,
 ) -> Result<Option<pb::GetProjectTrustResponse>, V2Error> {
-    let Some(c) = &st.permissions_control else {
+    let Some(c) = &st.controls.rules else {
         return Ok(None);
     };
     let v = c
@@ -1843,13 +1133,13 @@ fn project_trust_view(
         detected_artifacts: v.detected_artifacts,
     }))
 }
-ep!(get_q get_project_trust(st, req: pb::GetProjectTrustRequest) -> pb::GetProjectTrustResponse {
+ep!(get_project_trust(st, query req: pb::GetProjectTrustRequest) -> pb::GetProjectTrustResponse {
     project_trust_view(&st, &req.path)?.ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?
 });
-ep!(json set_project_trust(st, req: pb::SetProjectTrustRequest) -> pb::SetProjectTrustResponse {
+ep!(set_project_trust(st, json req: pb::SetProjectTrustRequest) -> pb::SetProjectTrustResponse {
     let p = normalize_project_path(&req.path)?;
     let trust = ProjectTrust::parse(&req.trust).ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
-    let ctrl = st.permissions_control.as_deref().ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?;
+    let ctrl = st.controls.rules.as_deref().ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?;
     let canon = ctrl.set_project_trust(Path::new(&p), trust).await.map_err(V2Error::internal)?;
     st.notify_catalog_updated();
     pb::SetProjectTrustResponse { canonical_path: canon.to_string_lossy().into_owned(), trust: trust.as_str().into() }
@@ -1876,11 +1166,11 @@ pub(crate) struct AcpSessionDefaultsResponse {
 }
 
 pub(super) async fn acp_session_defaults(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> V2Res<AcpSessionDefaultsResponse> {
-    extra::require_local_owner(request.extensions(), &headers)?;
+    super::access::require_local_owner(request.extensions(), &headers)?;
     let Json(req) =
         <Json<AcpSessionDefaultsRequest> as axum::extract::FromRequest<_>>::from_request(
             request, &st,
@@ -1914,7 +1204,7 @@ pub(super) async fn acp_session_defaults(
     modes.extend(binding.published_permission_modes());
     Ok(Json(AcpSessionDefaultsResponse {
         permission_mode,
-        model: catalog::model_ref(&model.to_string()),
+        model: convert::model_ref(&model.to_string()),
         modes: modes
             .into_iter()
             .map(catalog::permission_mode_summary)
@@ -1923,7 +1213,7 @@ pub(super) async fn acp_session_defaults(
 }
 
 pub(super) async fn create_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::CreateSessionRequest>,
 ) -> V2Res<pb::CreateSessionResponse> {
     SessionEngine::validate_session_instructions(req.instructions.as_deref())?;
@@ -2129,212 +1419,11 @@ fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2
     Ok(workdir)
 }
 
-const MAX_CACHED_SESSIONS: usize = 512;
-const MAX_CACHED_ROOT_META: usize = 256;
-
-type MetadataEpoch = (u64, u64);
-
-#[derive(Default)]
-struct EffortPrefs {
-    agent: BTreeMap<String, ReasoningEffort>,
-    model: BTreeMap<(String, String), ReasoningEffort>,
-}
-
-#[derive(Clone)]
-struct CachedRootMeta {
-    epoch: MetadataEpoch,
-    outdated: bool,
-    binding: TurnBinding,
-    perm_mode: Option<String>,
-}
-
-struct CachedSessionInfo {
-    epoch: MetadataEpoch,
-    proj: Weak<Projection>,
-    last_seq: u64,
-    started_millis: i64,
-    updated_millis: i64,
-    info: pb::SessionInfo,
-}
-
-#[derive(Default)]
-struct SessionMetadataCacheInner {
-    effort_prefs: Option<(MetadataEpoch, Arc<EffortPrefs>)>,
-    root_meta: LinkedHashMap<(SessionId, Option<ProjectId>, String), CachedRootMeta>,
-    sessions: LinkedHashMap<SessionId, CachedSessionInfo>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct SessionMetadataCache {
-    inner: Arc<Mutex<SessionMetadataCacheInner>>,
-}
-
-impl SessionMetadataCache {
-    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
-        if sessions.is_empty() {
-            return;
-        }
-        let mut g = lock(&self.inner);
-        for s in sessions {
-            g.sessions.remove(s);
-        }
-        g.root_meta
-            .retain(|(root, _, _), _| !sessions.contains(root));
-    }
-
-    fn get_effort_prefs(&self, epoch: MetadataEpoch) -> Option<Arc<EffortPrefs>> {
-        let g = lock(&self.inner);
-        g.effort_prefs
-            .as_ref()
-            .filter(|(e, _)| *e == epoch)
-            .map(|(_, p)| Arc::clone(p))
-    }
-
-    fn put_effort_prefs(&self, epoch: MetadataEpoch, prefs: Arc<EffortPrefs>) {
-        let mut g = lock(&self.inner);
-        g.effort_prefs = Some((epoch, prefs));
-    }
-
-    fn get_root_meta(
-        &self,
-        epoch: MetadataEpoch,
-        key: &(SessionId, Option<ProjectId>, String),
-    ) -> Option<CachedRootMeta> {
-        let mut g = lock(&self.inner);
-        let entry = g.root_meta.to_back(key)?;
-        (entry.epoch == epoch).then(|| entry.clone())
-    }
-
-    fn put_root_meta(&self, key: (SessionId, Option<ProjectId>, String), meta: CachedRootMeta) {
-        let mut g = lock(&self.inner);
-        g.root_meta.insert(key, meta);
-        while g.root_meta.len() > MAX_CACHED_ROOT_META {
-            g.root_meta.pop_front();
-        }
-    }
-
-    fn set_root_perm_mode(
-        &self,
-        epoch: MetadataEpoch,
-        key: &(SessionId, Option<ProjectId>, String),
-        mode: String,
-    ) {
-        let mut g = lock(&self.inner);
-        if let Some(entry) = g.root_meta.get_mut(key)
-            && entry.epoch == epoch
-        {
-            entry.perm_mode = Some(mode);
-        }
-    }
-
-    fn get_session(
-        &self,
-        epoch: MetadataEpoch,
-        session: SessionId,
-        proj: &Arc<Projection>,
-        (started, updated): (i64, i64),
-        busy: bool,
-    ) -> Option<pb::SessionInfo> {
-        let mut g = lock(&self.inner);
-        let entry = g.sessions.to_back(&session)?;
-        if entry.epoch == epoch
-            && entry.last_seq == proj.last_seq
-            && entry.started_millis == started
-            && entry.updated_millis == updated
-            && Weak::ptr_eq(&entry.proj, &Arc::downgrade(proj))
-        {
-            let mut info = entry.info.clone();
-            info.busy = busy;
-            Some(info)
-        } else {
-            None
-        }
-    }
-
-    fn get_sessions_batch(
-        &self,
-        epoch: MetadataEpoch,
-        rows: &[&ScannedRow],
-        is_busy: impl Fn(SessionId) -> bool,
-    ) -> Vec<Option<pb::SessionInfo>> {
-        let mut g = lock(&self.inner);
-        rows.iter()
-            .map(|(r, p)| {
-                let entry = g.sessions.to_back(&r.session)?;
-                if entry.epoch == epoch
-                    && entry.last_seq == p.last_seq
-                    && entry.started_millis == r.started_millis
-                    && entry.updated_millis == r.updated_millis
-                    && Weak::ptr_eq(&entry.proj, &Arc::downgrade(p))
-                {
-                    let mut info = entry.info.clone();
-                    info.busy = is_busy(r.session);
-                    Some(info)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    fn put_session(
-        &self,
-        epoch: MetadataEpoch,
-        session: SessionId,
-        proj: &Arc<Projection>,
-        (started_millis, updated_millis): (i64, i64),
-        info: pb::SessionInfo,
-    ) {
-        let mut g = lock(&self.inner);
-        g.sessions.insert(
-            session,
-            CachedSessionInfo {
-                epoch,
-                proj: Arc::downgrade(proj),
-                last_seq: proj.last_seq,
-                started_millis,
-                updated_millis,
-                info,
-            },
-        );
-        while g.sessions.len() > MAX_CACHED_SESSIONS {
-            g.sessions.pop_front();
-        }
-    }
-
-    fn put_sessions_batch(
-        &self,
-        epoch: MetadataEpoch,
-        entries: Vec<(SessionId, Weak<Projection>, u64, i64, i64, pb::SessionInfo)>,
-    ) {
-        if entries.is_empty() {
-            return;
-        }
-        let mut g = lock(&self.inner);
-        for (session, proj, last_seq, started_millis, updated_millis, info) in entries {
-            g.sessions.insert(
-                session,
-                CachedSessionInfo {
-                    epoch,
-                    proj,
-                    last_seq,
-                    started_millis,
-                    updated_millis,
-                    info,
-                },
-            );
-        }
-        while g.sessions.len() > MAX_CACHED_SESSIONS {
-            g.sessions.pop_front();
-        }
-    }
-}
-
 async fn load_effort_prefs(
     st: &ServerState,
     epoch: MetadataEpoch,
 ) -> Result<Arc<EffortPrefs>, V2Error> {
-    if let Some(prefs) = st.session_cache.get_effort_prefs(epoch) {
+    if let Some(prefs) = st.cache.get_effort_prefs(epoch) {
         return Ok(prefs);
     }
     let (a, m) = tokio::join!(
@@ -2356,7 +1445,7 @@ async fn load_effort_prefs(
             })
             .collect(),
     });
-    st.session_cache.put_effort_prefs(epoch, Arc::clone(&prefs));
+    st.cache.put_effort_prefs(epoch, Arc::clone(&prefs));
     Ok(prefs)
 }
 
@@ -2401,9 +1490,9 @@ impl SessionInfoContext {
                 continue;
             }
             let w = p.session.workdir.as_deref().unwrap_or(".").to_owned();
-            if let Some(root) = st.frames.fast_root(st, s) {
+            if let Some(root) = st.parents.fast_root(st.store(), s) {
                 let rk = (root, p.session.project, w);
-                if let Some(cached) = st.session_cache.get_root_meta(self.epoch, &rk) {
+                if let Some(cached) = st.cache.get_root_meta(self.epoch, &rk) {
                     self.outdated_by_root.insert(rk.0, cached.outdated);
                     if let Some(mode) = cached.perm_mode {
                         self.root_perm_mode.insert(rk.0, mode);
@@ -2434,7 +1523,7 @@ impl SessionInfoContext {
                 .await
             {
                 let (rk, outdated, binding) = r?;
-                st.session_cache.put_root_meta(
+                st.cache.put_root_meta(
                     rk.clone(),
                     CachedRootMeta {
                         epoch: self.epoch,
@@ -2480,15 +1569,12 @@ async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::Ses
         .map_or((0, 0), |r| (r.started_millis, r.updated_millis));
     let proj = st.proj(session).await?;
     let busy = st.is_busy(session);
-    if let Some(info) = st
-        .session_cache
-        .get_session(epoch, session, &proj, times, busy)
-    {
+    if let Some(info) = st.cache.get_session(epoch, session, &proj, times, busy) {
         return attach_session_cost(st, &proj, info).await;
     }
     let mut ctx = SessionInfoContext::load(st).await?;
     let info = proj_info(st, session, &proj, times, Some(&mut ctx)).await?;
-    st.session_cache
+    st.cache
         .put_session(epoch, session, &proj, times, info.clone());
     attach_session_cost(st, &proj, info).await
 }
@@ -2502,12 +1588,12 @@ async fn proj_info(
     let epoch = ctx
         .as_deref()
         .map_or_else(|| st.metadata_epoch(), |c| c.epoch);
-    let root = st.frames.fast_root(st, session);
+    let root = st.parents.fast_root(st.store(), session);
     let w = proj.session.workdir.as_deref().unwrap_or(".");
     let root_key = root.map(|r| (r, proj.session.project, w.to_owned()));
     let cached_root = root_key
         .as_ref()
-        .and_then(|rk| st.session_cache.get_root_meta(epoch, rk));
+        .and_then(|rk| st.cache.get_root_meta(epoch, rk));
     let outdated = if let (Some(r), Some(c)) = (root, ctx.as_deref())
         && let Some(&cached) = c.outdated_by_root.get(&r)
     {
@@ -2555,7 +1641,7 @@ async fn proj_info(
                 .bind_session_metadata(session, proj, Path::new(w))
                 .await?;
             if let Some(rk) = &root_key {
-                st.session_cache.put_root_meta(
+                st.cache.put_root_meta(
                     rk.clone(),
                     CachedRootMeta {
                         epoch,
@@ -2615,7 +1701,7 @@ async fn proj_info(
             c.root_perm_mode.insert(session, m.clone());
         }
         if let Some(rk) = &root_key {
-            st.session_cache.set_root_perm_mode(epoch, rk, m.clone());
+            st.cache.set_root_perm_mode(epoch, rk, m.clone());
         }
         m
     } else if let (Some(r), Some(c)) = (root, ctx.as_deref())
@@ -2636,7 +1722,7 @@ async fn proj_info(
             c.root_perm_mode.insert(r, m.clone());
         }
         if let Some(rk) = &root_key {
-            st.session_cache.set_root_perm_mode(epoch, rk, m.clone());
+            st.cache.set_root_perm_mode(epoch, rk, m.clone());
         }
         m
     };
@@ -2675,7 +1761,7 @@ pub(crate) async fn get_session_info(
 }
 
 pub(super) async fn get_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, V2Error> {
@@ -2723,7 +1809,7 @@ pub(super) async fn list_sessions_filtered(
             }
             store_rows.reverse();
             if let Some(pf) = parent_filter {
-                store_rows.retain(|r| match st.frames.fast_parent(st, r.session) {
+                store_rows.retain(|r| match st.parents.fast_parent(st.store(), r.session) {
                     Some(known) => known == Some(pf),
                     None => true,
                 });
@@ -2791,7 +1877,7 @@ pub(super) async fn list_sessions_filtered(
 }
 
 pub(super) async fn list_sessions(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Query(q): Query<QMap>,
     headers: HeaderMap,
 ) -> Result<Response, V2Error> {
@@ -2802,7 +1888,7 @@ pub(super) async fn list_sessions(
     Ok(super::json_etag_response(&headers, &etag, body))
 }
 pub(super) async fn update_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::UpdateSessionRequest>,
 ) -> V2Res<pb::SessionInfo> {
@@ -2863,7 +1949,8 @@ pub(super) async fn update_session(
         }
         if let Some(mode) = req.permission_mode {
             let root = st.engine.set_permission_mode(s, &mode).await?;
-            st.permission_requests
+            st.controls
+                .permissions
                 .reevaluate_tree(&st.engine, root)
                 .await;
         }
@@ -2890,12 +1977,12 @@ pub(super) async fn update_session(
         st.store().with_interactive_reads(op).await
     }
 }
-ep!(path delete_session(st, id) -> pb::DeleteSessionResponse {
+ep!(delete_session(st, path id) -> pb::DeleteSessionResponse {
     if !st.delete_session(parse_session(&id)?).await? { return Err(V2Error::session_not_found(&id)); }
     pb::DeleteSessionResponse {}
 });
 pub(super) async fn fork_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::ForkSessionRequest>,
 ) -> V2Res<pb::ForkSessionResponse> {
@@ -2904,7 +1991,7 @@ pub(super) async fn fork_session(
     if envs.is_empty() {
         return Err(V2Error::session_not_found(&id));
     }
-    let proj = Projection::from_events(&envs);
+    let mut proj = Projection::from_events(&envs);
     let workdir = canonical_workdir(
         proj.session
             .workdir
@@ -2923,10 +2010,20 @@ pub(super) async fn fork_session(
     } else {
         ForkAt::Head
     };
-    let before = fork_cut(&envs, &proj, at).map_err(|e| match e {
+    let before = fork_cut(&envs, &mut proj, at).map_err(|e| match e {
         ForkError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
         ForkError::NotUserMessage(_) => V2Error::invalid_argument(e.to_string()),
     })?;
+    // A fork has no writer to finish an open reply. Check the exact snapshot we copy.
+    if proj
+        .session
+        .messages
+        .iter()
+        .take_while(|m| Some(m.id) != before)
+        .any(|m| m.role == Role::Assistant && m.finish.is_none())
+    {
+        return Err(V2Error::session_busy());
+    }
     let prompt_text = match at {
         ForkAt::Message(cut) => proj
             .session
@@ -3021,7 +2118,7 @@ fn map_session_err(id: &str, err: CoreError) -> V2Error {
         other => V2Error::from(other),
     }
 }
-ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
+ep!(compact_session(st, path id, json _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
     let s = parse_session(&id)?;
     let marker = st.engine.summarize_session(s).await.map_err(|e| map_session_err(&id, e))?;
     let strategy = st
@@ -3037,7 +2134,7 @@ ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::Comp
         .ok_or_else(|| V2Error::invalid_argument("compaction record missing"))?;
     pb::CompactSessionResponse { compacted_until_seq: st.proj(s).await?.last_seq, strategy: strategy.as_str().into() }
 });
-ep!(path_json refresh_session_context(st, id, _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
+ep!(refresh_session_context(st, path id, json _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
     let s = parse_session(&id)?;
     st.require_session(s).await?;
     if st.is_busy(s) { return Err(V2Error::session_busy()); }
@@ -3045,7 +2142,7 @@ ep!(path_json refresh_session_context(st, id, _r: pb::RefreshSessionContextReque
     pb::RefreshSessionContextResponse { pending: st.engine.refresh_initial_context(s).await.map_err(|e| map_session_err(&id, e))? }
 });
 pub(super) async fn revert_session(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::RevertSessionRequest>,
 ) -> V2Res<pb::RevertSessionResponse> {
@@ -3091,19 +2188,6 @@ pub(super) async fn revert_session(
 
 // --- Turns ---
 
-pub(crate) async fn session_workdir(
-    st: &ServerState,
-    session: SessionId,
-) -> Result<PathBuf, CoreError> {
-    st.store()
-        .read_projection_core(session)
-        .await?
-        .session
-        .workdir
-        .as_ref()
-        .map(PathBuf::from)
-        .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))
-}
 async fn session_agent(
     st: &ServerState,
     session: SessionId,
@@ -3231,7 +2315,7 @@ async fn admit(
 }
 
 async fn spawn_turn_run(
-    st: &ServerState,
+    st: &SharedState,
     session: SessionId,
     run: RunGuard,
     agent: AgentSpec,
@@ -3447,7 +2531,7 @@ fn running_info(session: SessionId, turn: &str) -> pb::TurnInfo {
 }
 
 async fn run_shell_turn(
-    st: &ServerState,
+    st: &SharedState,
     session: SessionId,
     message: MessageId,
     shell: pb::ShellTurn,
@@ -3520,7 +2604,7 @@ async fn run_shell_turn(
 }
 
 pub(super) async fn create_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(mut req): Json<pb::CreateTurnRequest>,
 ) -> V2Res<pb::CreateTurnResponse> {
@@ -3585,7 +2669,7 @@ pub(super) async fn create_turn(
 }
 
 pub(super) async fn get_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
 ) -> V2Res<pb::TurnInfo> {
     let s = parse_session(&id)?;
@@ -3602,7 +2686,7 @@ pub(super) async fn get_turn(
     )))
 }
 pub(super) async fn wait_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::TurnInfo> {
@@ -3652,7 +2736,7 @@ pub(super) async fn wait_turn_info(
     }
 }
 pub(super) async fn cancel_turn(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
     body: axum::body::Bytes,
 ) -> V2Res<pb::TurnInfo> {
@@ -3744,80 +2828,4 @@ pub(super) async fn cancel_turn(
         Ok(Json(info))
     })
     .await
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod update_endpoint_tests {
-    use super::*;
-
-    #[test]
-    fn cli_check_update_bundles_summary_does_not_force_bundles_needed_or_overwrite_summary() {
-        let parsed = CliCheckUpdateOutput {
-            current_version: "0.63.1".into(),
-            target_version: "0.63.1".into(),
-            update_available: false,
-            online_handoff: Some(true),
-            bundles_summary: "mode=none".into(),
-            manifest: Some(crate::install_layout::ReleaseManifest {
-                version: "0.63.1".into(),
-                tag: "v0.63.1".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let resp = normalize_cli_check_update_output(
-            parsed,
-            "0.63.1".into(),
-            Some("none"),
-            false,
-            String::new(),
-            false,
-        );
-        assert!(!resp.bundles_update_needed);
-        assert!(resp.bundles_to_update.is_empty());
-        assert_eq!(resp.summary, "hya 0.63.1 is up to date");
-    }
-
-    #[test]
-    fn cli_check_update_profile_mode_with_no_min_official_versions_reports_no_bundles_needed() {
-        let parsed = CliCheckUpdateOutput {
-            current_version: "0.63.1".into(),
-            target_version: "0.64.0".into(),
-            update_available: true,
-            online_handoff: Some(true),
-            bundles_summary: "mode=profile".into(),
-            manifest: Some(crate::install_layout::ReleaseManifest {
-                version: "0.64.0".into(),
-                tag: "v0.64.0".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let resp = normalize_cli_check_update_output(
-            parsed,
-            "0.63.1".into(),
-            Some("profile"),
-            false,
-            String::new(),
-            false,
-        );
-        assert!(!resp.bundles_update_needed);
-        assert_eq!(resp.summary, "hya 0.64.0 available (current 0.63.1)");
-    }
-
-    #[test]
-    fn custom_db_detection_distinguishes_profile_dbs_from_custom_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let default_db = dir.path().join("state/hya/sessions.db");
-        let work_db = dir.path().join("state/hya/profiles/work/sessions.db");
-        let custom_db = dir.path().join("data/hya/sessions.db");
-        let profiles = vec![
-            ("default".into(), default_db.to_string_lossy().into_owned()),
-            ("work".into(), work_db.to_string_lossy().into_owned()),
-        ];
-        assert!(is_db_in_profile_list(&default_db, &profiles));
-        assert!(is_db_in_profile_list(&work_db, &profiles));
-        assert!(!is_db_in_profile_list(&custom_db, &profiles));
-    }
 }

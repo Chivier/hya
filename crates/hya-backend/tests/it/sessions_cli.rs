@@ -2,7 +2,7 @@
 //! Live-server routed archive/unarchive is covered in `db_writers.rs`.
 
 use hya_backend::store::SessionStore;
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId};
+use hya_native_v3_wire::domain::SessionId;
 
 use crate::common::{Scratch, TestResult, assert_success};
 
@@ -15,15 +15,7 @@ async fn seed(
     store
         .append_event(
             session,
-            &Event::SessionCreated {
-                session,
-                parent,
-                agent: AgentName::new("hya-main"),
-                model: ModelRef::new("fake"),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(session, parent, "hya-main", "fake", "/tmp"),
         )
         .await?;
     Ok(session)

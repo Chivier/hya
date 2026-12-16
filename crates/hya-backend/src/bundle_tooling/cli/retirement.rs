@@ -60,7 +60,10 @@ async fn reconcile(
     for (id, retired) in &mut status {
         *retired = !listed.contains(id) && client.bundle(id).await?.is_none();
     }
-    let mut profiles: BTreeSet<_> = crate::profile_dbs()?.into_iter().map(|(p, _)| p).collect();
+    let mut profiles: BTreeSet<_> = crate::app::config::state::profile_dbs()?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
     profiles.insert(crate::app::config::state_profile()?);
     let changed = local
         .reconcile_retirements(generation, &profiles, &status)

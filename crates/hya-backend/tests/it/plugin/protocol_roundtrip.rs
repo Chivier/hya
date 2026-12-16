@@ -8,9 +8,7 @@ use hya_backend::plugin::messages::{
     PluginInfo, PluginKindWire, SkillContribution, ToolCallParams, ToolCallReply, ToolInfo,
 };
 use hya_backend::plugin::protocol::{Frame, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
-use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId,
-};
+use hya_native_v3_wire::domain::{Envelope, EventSeq, MessageId, Role, SessionId, ToolCallId};
 use serde_json::json;
 
 fn reparse<T>(value: &T) -> T
@@ -281,13 +279,7 @@ fn event_notification_roundtrip() {
         envelope: Envelope {
             seq: EventSeq(1),
             ts_millis: 123,
-            event: Event::MessageStarted {
-                session: SessionId::new(),
-                message: MessageId::new(),
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(SessionId::new(), MessageId::new(), Role::Assistant),
         },
     };
     assert_eq!(params, reparse(&params));

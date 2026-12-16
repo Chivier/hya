@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::*;
+use crate::app::{installed_bundle_refresh::ActiveBundles, provider_loader::load_from_active};
 use crate::bundle::{BundleSource, PreparedCatalog, SourceFile, prepare::prepare_package};
 
 const GOOD_PY: &str = r#"import json, sys
@@ -43,15 +43,11 @@ fn process_bundle(name: &str, py: &str) -> PreparedCatalog {
 #[tokio::test]
 async fn failing_provider_bundle_is_skipped_and_marked_unavailable() {
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![
             process_bundle("good-prov", GOOD_PY),
             process_bundle("bad-prov", CRASH_PY),
         ],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = tokio::time::timeout(
         std::time::Duration::from_secs(60),

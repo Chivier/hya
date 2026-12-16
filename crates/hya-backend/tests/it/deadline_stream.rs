@@ -40,32 +40,17 @@ impl Turn {
         let mut events = vec![
             (
                 at,
-                Event::ReasoningStart {
-                    session,
-                    message,
-                    part,
-                    reason: None,
-                },
+                crate::events::reasoning_start(session, message, part, None),
             ),
             (
                 at,
-                Event::ReasoningDelta {
-                    session,
-                    message,
-                    part,
-                    delta: text.to_string(),
-                },
+                crate::events::reasoning_delta(session, message, part, text.to_string()),
             ),
         ];
         if close {
             events.push((
                 at,
-                Event::ReasoningEnd {
-                    session,
-                    message,
-                    part,
-                    provider_data: None,
-                },
+                crate::events::reasoning_end(session, message, part, None),
             ));
         }
         events
@@ -81,12 +66,7 @@ impl Turn {
         (1..).map(move |n| {
             (
                 from + secs(5 * n),
-                Event::ReasoningDelta {
-                    session,
-                    message,
-                    part,
-                    delta: delta.to_string(),
-                },
+                crate::events::reasoning_delta(session, message, part, delta.to_string()),
             )
         })
     }
@@ -95,31 +75,12 @@ impl Turn {
         let Self { session, message } = self;
         let part = PartId::new();
         vec![
+            (at, crate::events::text_start(session, message, part)),
             (
                 at,
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::text_delta(session, message, part, body.to_string()),
             ),
-            (
-                at,
-                Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: body.to_string(),
-                },
-            ),
-            (
-                at,
-                Event::TextEnd {
-                    session,
-                    message,
-                    part,
-                },
-            ),
+            (at, crate::events::text_end(session, message, part)),
         ]
     }
 
@@ -129,13 +90,7 @@ impl Turn {
         vec![
             (
                 start,
-                Event::ToolInputStart {
-                    session,
-                    message,
-                    part,
-                    call,
-                    name: name.clone(),
-                },
+                crate::events::tool_input_start(session, message, part, call, name.clone()),
             ),
             (
                 requested,
@@ -157,14 +112,7 @@ impl Turn {
         let Self { session, message } = self;
         (
             at,
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, finish),
         )
     }
 }

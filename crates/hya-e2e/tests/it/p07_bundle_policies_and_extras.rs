@@ -153,7 +153,7 @@ for line in sys.stdin:
     env.prompt(s1, "search for EXTRA_BUNDLE_QUERY_MARKER")
         .await
         .unwrap();
-    let root_reqs = env.fake.route_requests(ROOT).unwrap().unwrap();
+    let root_reqs = env.fake.route_requests(ROOT).unwrap();
     let f1 = fake_requests_from(&root_reqs, 1);
     assert!(
         f1.contains("ZG_FAKE_RESULT")
@@ -163,22 +163,20 @@ for line in sys.stdin:
     );
 
     // 2. The child agent can call its own bundle-local MCP server.
-    env.fake
-        .route_session(
-            SCOUT_PROMPT,
-            [
-                tool_step(
-                    "zvec-grep__zvec_grep_search",
-                    json!({"root": "/workspace/marker", "query": "SCOUT_QUERY_MARKER"}),
-                ),
-                text_step("SCOUT_REPORT_OK src/marker.rs:1 ZG_FAKE_RESULT"),
-            ],
-        )
-        .unwrap();
+    env.fake.route_session(
+        SCOUT_PROMPT,
+        [
+            tool_step(
+                "zvec-grep__zvec_grep_search",
+                json!({"root": "/workspace/marker", "query": "SCOUT_QUERY_MARKER"}),
+            ),
+            text_step("SCOUT_REPORT_OK src/marker.rs:1 ZG_FAKE_RESULT"),
+        ],
+    );
     let s2 = env.create_child_session(s1, "scout").await.unwrap();
     let turn = env.prompt(s2, SCOUT_PROMPT).await.unwrap();
     assert_eq!(turn.state, pb::TurnState::Finished as i32, "{turn:?}");
-    let scout_reqs = env.fake.route_requests(SCOUT_PROMPT).unwrap().unwrap();
+    let scout_reqs = env.fake.route_requests(SCOUT_PROMPT).unwrap();
     assert!(scout_reqs.len() >= 2);
     let sf = fake_requests_from(&scout_reqs, 1);
     assert!(
@@ -284,14 +282,12 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     .unwrap();
     install_extra(&env, tmp.path(), "jev-model-router");
 
-    env.fake
-        .push_scripts([
-            text_step("J0"),
-            text_step("J1"),
-            text_step("J2"),
-            text_step("J3"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        text_step("J0"),
+        text_step("J1"),
+        text_step("J2"),
+        text_step("J3"),
+    ]);
     let s1 = env.create_session().await.unwrap();
     assert!(
         env.prompt(s1, "JEV_FIRST_PROMPT redesign")
@@ -336,7 +332,6 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     let jev_models: Vec<String> = env
         .fake
         .requests()
-        .unwrap()
         .iter()
         .map(|r| r["model"].as_str().unwrap_or_default().to_string())
         .collect();
@@ -356,44 +351,39 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     .unwrap();
     install_extra(&env, tmp.path(), "model-fallback");
 
-    let before_fb = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([text_step("RECOVERED_ON_FALLBACK")])
-        .unwrap();
+    let before_fb = env.fake.request_count();
+    env.fake.push_scripts([text_step("RECOVERED_ON_FALLBACK")]);
     let s_fb_ok = create_session_with_model(&env, "ghost/unrouted").await;
     let turn_ok = env.prompt(s_fb_ok, "route me").await.unwrap();
     assert!(turn_ok.error_message.is_empty());
     assert_eq!(turn_ok.state, pb::TurnState::Finished as i32);
-    assert_eq!(env.fake.requests().unwrap().len(), before_fb + 1);
+    assert_eq!(env.fake.request_count(), before_fb + 1);
 
     let s_fb_fail = create_session_with_model(&env, "ghost/no-chain").await;
     let turn_fail = env.prompt(s_fb_fail, "no chain").await.unwrap();
     assert_eq!(turn_fail.state, pb::TurnState::Failed as i32);
-    assert_eq!(env.fake.requests().unwrap().len(), before_fb + 1);
+    assert_eq!(env.fake.request_count(), before_fb + 1);
     uninstall_bundle(&env, "hya-extra/model-fallback");
 
     // --- Phase C: T2.30 hya-extra/token-summary ---
     const PROMPT: u64 = 100;
     const COMPLETION: u64 = 20;
     const REASONING: u64 = 5;
-    env.fake.set_usage(PROMPT, COMPLETION, REASONING).unwrap();
+    env.fake.set_usage(PROMPT, COMPLETION, REASONING);
     const ROOT_PROMPT: &str = "summarize tree usage";
     const CHILD_PROMPT: &str = "do child work for the token summary";
+    env.fake.route_session(
+        ROOT_PROMPT,
+        [
+            tool_step(
+                "token-summary__token_summary",
+                json!({ "scope": "tree", "format": "table" }),
+            ),
+            text_step("PARENT_FINAL"),
+        ],
+    );
     env.fake
-        .route_session(
-            ROOT_PROMPT,
-            [
-                tool_step(
-                    "token-summary__token_summary",
-                    json!({ "scope": "tree", "format": "table" }),
-                ),
-                text_step("PARENT_FINAL"),
-            ],
-        )
-        .unwrap();
-    env.fake
-        .route_session(CHILD_PROMPT, [text_step("CHILD_TOKEN_SUMMARY_OK")])
-        .unwrap();
+        .route_session(CHILD_PROMPT, [text_step("CHILD_TOKEN_SUMMARY_OK")]);
     install_extra(&env, tmp.path(), "token-summary");
 
     let s_ts = env.create_session().await.unwrap();
@@ -401,7 +391,7 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     let child_turn = env.prompt(child, CHILD_PROMPT).await.unwrap();
     assert_eq!(child_turn.state, pb::TurnState::Finished as i32);
 
-    let before_ts = env.fake.requests().unwrap().len();
+    let before_ts = env.fake.request_count();
     let ts_turn = env.prompt(s_ts, ROOT_PROMPT).await.unwrap();
     assert_eq!(ts_turn.state, pb::TurnState::Finished as i32, "{ts_turn:?}");
 
@@ -441,7 +431,7 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
         .unwrap();
     assert_eq!(bad.status().as_u16(), 400);
 
-    let followup = fake_requests_from(&env.fake.requests().unwrap(), before_ts + 1);
+    let followup = env.fake.request_text_from(before_ts + 1);
     assert!(
         followup.contains("fake/model")
             && followup.contains("cache creation")
@@ -478,14 +468,12 @@ async fn code_mode_only_with_tools_and_default() {
     let config_path = env.backend.xdg_config_home().join("hya/config.toml");
 
     // 1. T2.50: `only` mode.
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step(TOOL, json!({ "script": READ_PROGRAM })),
-            tool_step("read", json!({ "path": "notes.txt" })),
-            text_step("ONLY_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step(TOOL, json!({ "script": READ_PROGRAM })),
+        tool_step("read", json!({ "path": "notes.txt" })),
+        text_step("ONLY_DONE"),
+    ]);
     let s1 = env.create_session().await.unwrap();
     assert!(
         env.prompt(s1, "read notes")
@@ -494,7 +482,7 @@ async fn code_mode_only_with_tools_and_default() {
             .error_message
             .is_empty()
     );
-    let reqs = env.fake.requests().unwrap();
+    let reqs = env.fake.requests();
     let (names, desc) = offered(&reqs[before]);
     assert_eq!(names, [TOOL, "rewrite", "todo"]);
     let desc = desc.unwrap();
@@ -515,14 +503,12 @@ async fn code_mode_only_with_tools_and_default() {
     )
     .unwrap();
     env.reopen().expect("reopen with_tools");
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step(TOOL, json!({ "script": READ_PROGRAM })),
-            tool_step("read", json!({ "path": "notes.txt" })),
-            text_step("WITH_TOOLS_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step(TOOL, json!({ "script": READ_PROGRAM })),
+        tool_step("read", json!({ "path": "notes.txt" })),
+        text_step("WITH_TOOLS_DONE"),
+    ]);
     let s2 = env.create_session().await.unwrap();
     assert!(
         env.prompt(s2, "read notes both ways")
@@ -531,7 +517,7 @@ async fn code_mode_only_with_tools_and_default() {
             .error_message
             .is_empty()
     );
-    let reqs = env.fake.requests().unwrap();
+    let reqs = env.fake.requests();
     let (names, desc) = offered(&reqs[before]);
     for name in [TOOL, "read", "bash", "edit"] {
         assert!(names.iter().any(|n| n == name), "missing {name}");
@@ -552,8 +538,8 @@ async fn code_mode_only_with_tools_and_default() {
     )
     .unwrap();
     env.reopen().expect("reopen normal");
-    let before = env.fake.requests().unwrap().len();
-    env.fake.push_scripts([text_step("NORMAL_DONE")]).unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([text_step("NORMAL_DONE")]);
     let s3 = env.create_session().await.unwrap();
     assert!(
         env.prompt(s3, "normal mode")
@@ -562,7 +548,7 @@ async fn code_mode_only_with_tools_and_default() {
             .error_message
             .is_empty()
     );
-    let (names, desc) = offered(&env.fake.requests().unwrap()[before]);
+    let (names, desc) = offered(&env.fake.requests()[before]);
     assert!(names.iter().any(|n| n == "read"));
     assert_eq!(desc, None);
     let listed =

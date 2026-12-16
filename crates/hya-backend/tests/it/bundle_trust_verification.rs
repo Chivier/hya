@@ -12,19 +12,7 @@ use rcgen::{CertificateParams, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use sigstore::{extension, leaf_params, signed_fixture};
-
-const BUNDLE_CLAIMS: [(u64, &str); 6] = [
-    (8, "https://token.actions.githubusercontent.com"),
-    (17, "338064108"),
-    (12, "https://github.com/chrono-foundry/hya-bundles"),
-    (
-        9,
-        "https://github.com/chrono-foundry/hya-bundles/.github/workflows/release-official-bundle.yml@refs/tags/v1",
-    ),
-    (14, "refs/tags/v1"),
-    (11, "github-hosted"),
-];
+use sigstore::{ADVISORY_CLAIMS, BUNDLE_CLAIMS, extension, leaf_params, signed_fixture};
 
 fn parse_leaf(params: CertificateParams) -> Result<FulcioExtensions, TrustError> {
     let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
@@ -101,6 +89,7 @@ fn verifies_dsse_and_message_signatures_against_artifact_bytes() {
     let policy = OfficialPolicy::hya_official_bundles();
     for dsse in [false, true] {
         let (root, bundle) = signed_fixture(artifact, BUNDLE_CLAIMS, dsse);
+        let root = serde_json::from_str(&root).unwrap();
         let provenance =
             verify_artifact_bundle(Sha256::digest(artifact).into(), &bundle, &root, &policy)
                 .unwrap();
@@ -123,10 +112,8 @@ fn verifies_signed_advisories_and_rejects_yanked_digest() {
         }]
     })
     .to_string();
-    let mut claims = BUNDLE_CLAIMS;
-    claims[2].1 = "https://github.com/chrono-foundry/hya-registry";
-    claims[3].1 = "https://github.com/chrono-foundry/hya-registry/.github/workflows/release-advisories.yml@refs/tags/v1";
-    let (root, bundle) = signed_fixture(bytes.as_bytes(), claims, true);
+    let (root, bundle) = signed_fixture(bytes.as_bytes(), ADVISORY_CLAIMS, true);
+    let root = serde_json::from_str(&root).unwrap();
     let policy = OfficialPolicy::hya_official_advisories();
     let advisories = verify_advisories(bytes.as_bytes(), &bundle, &root, &policy).unwrap();
     assert!(
@@ -158,51 +145,44 @@ fn verifies_signed_advisories_and_rejects_yanked_digest() {
 
 #[tokio::test]
 async fn root_override_cache_and_embedded_precedence() {
-    crate::common::run_isolated_subproc(
-        "bundle_trust_verification::root_override_cache_and_embedded_precedence",
-        "bundle_trust_verification::root_override_cache_and_embedded_precedence",
-        || async {
-            struct RestoreEnv(Option<std::ffi::OsString>);
-            impl Drop for RestoreEnv {
-                fn drop(&mut self) {
-                    match &self.0 {
-                        Some(v) => unsafe { std::env::set_var("HYA_SIGSTORE_TRUSTED_ROOT", v) },
-                        None => unsafe { std::env::remove_var("HYA_SIGSTORE_TRUSTED_ROOT") },
-                    }
-                }
+    crate::common::isolate!(root_override_cache_and_embedded_precedence);
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("HYA_SIGSTORE_TRUSTED_ROOT", v) },
+                None => unsafe { std::env::remove_var("HYA_SIGSTORE_TRUSTED_ROOT") },
             }
-            let _restore = RestoreEnv(std::env::var_os("HYA_SIGSTORE_TRUSTED_ROOT"));
+        }
+    }
+    let _restore = RestoreEnv(std::env::var_os("HYA_SIGSTORE_TRUSTED_ROOT"));
 
-            let dir = tempfile::tempdir().unwrap();
-            let cache = dir.path().join("trusted_root.json");
-            let override_path = dir.path().join("override.json");
-            let mut embedded: Value =
-                serde_json::from_str(sigstore_trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT)
-                    .unwrap();
-            let ca = &mut embedded["certificateAuthorities"][0]["uri"];
-            let original_uri = ca.as_str().unwrap().to_owned();
-            *ca = json!("https://cache.example");
-            std::fs::write(&cache, embedded.to_string()).unwrap();
-            embedded["certificateAuthorities"][0]["uri"] = json!("https://override.example");
-            std::fs::write(&override_path, embedded.to_string()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("trusted_root.json");
+    let override_path = dir.path().join("override.json");
+    let mut embedded: Value =
+        serde_json::from_str(sigstore_trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
+    let ca = &mut embedded["certificateAuthorities"][0]["uri"];
+    let original_uri = ca.as_str().unwrap().to_owned();
+    *ca = json!("https://cache.example");
+    std::fs::write(&cache, embedded.to_string()).unwrap();
+    embedded["certificateAuthorities"][0]["uri"] = json!("https://override.example");
+    std::fs::write(&override_path, embedded.to_string()).unwrap();
 
-            let check = |value: &std::ffi::OsStr, expected: Option<&str>| {
-                // SAFETY: isolated inside `run_isolated_subproc` with no concurrent env readers.
-                unsafe { std::env::set_var("HYA_SIGSTORE_TRUSTED_ROOT", value) };
-                let root = load_trusted_root(Some(dir.path()));
-                match expected {
-                    Some(uri) => assert_eq!(root.unwrap().certificate_authorities[0].uri, uri),
-                    None => assert!(matches!(root, Err(TrustError::TrustedRoot { .. }))),
-                }
-            };
-            check(override_path.as_os_str(), Some("https://override.example"));
-            check("".as_ref(), Some("https://cache.example"));
-            std::fs::write(&override_path, "{}").unwrap();
-            check(override_path.as_os_str(), None);
-            check(dir.path().join("missing.json").as_os_str(), None);
-            std::fs::write(&cache, "invalid").unwrap();
-            check("".as_ref(), Some(&original_uri));
-        },
-    )
-    .await;
+    let check = |value: &std::ffi::OsStr, expected: Option<&str>| {
+        // SAFETY: isolated inside `run_isolated_subproc` with no concurrent env readers.
+        unsafe { std::env::set_var("HYA_SIGSTORE_TRUSTED_ROOT", value) };
+        let root = load_trusted_root(Some(dir.path()));
+        match expected {
+            Some(uri) => assert_eq!(root.unwrap().certificate_authorities[0].uri, uri),
+            None => assert!(matches!(root, Err(TrustError::TrustedRoot { .. }))),
+        }
+    };
+    check(override_path.as_os_str(), Some("https://override.example"));
+    check("".as_ref(), Some("https://cache.example"));
+    std::fs::write(&override_path, "{}").unwrap();
+    check(override_path.as_os_str(), None);
+    check(dir.path().join("missing.json").as_os_str(), None);
+    std::fs::write(&cache, "invalid").unwrap();
+    check("".as_ref(), Some(&original_uri));
 }

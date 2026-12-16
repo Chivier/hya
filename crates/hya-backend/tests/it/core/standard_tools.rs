@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::common::policy;
+use crate::common::{tool_err, tool_ok};
 use futures::future::BoxFuture;
 use hya_backend::core_kernel::kernel;
 use hya_backend::tool::handle::SchemeRegistryError;
@@ -24,7 +25,7 @@ use hya_backend::tool::{
     SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolPermission,
     ToolRegistry, ToolResultPolicy,
 };
-use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{SessionId, ToolSchema};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -121,16 +122,14 @@ async fn grep_regex_literal_gitignore_glob_context_and_zero_hashline() {
     let grep = builtin("grep");
 
     // Regex + ignoreCase + .gitignore negation + dotfile/binary skip.
-    let res = grep
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "alpha_foo|beta_foo",
-                "ignoreCase": true,
-            }),
-        )
-        .await
-        .unwrap();
+    let res = tool_ok!(
+        grep,
+        &ctx,
+        json!({
+            "pattern": "alpha_foo|beta_foo",
+            "ignoreCase": true,
+        })
+    );
     assert_eq!(res["total"], 3);
     let output = res["output"].as_str().unwrap();
     assert!(
@@ -151,17 +150,15 @@ async fn grep_regex_literal_gitignore_glob_context_and_zero_hashline() {
     );
 
     // Literal search with regex metacharacters + glob filter.
-    let lit = grep
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "(foo+bar)",
-                "literal": true,
-                "glob": "**/*.txt",
-            }),
-        )
-        .await
-        .unwrap();
+    let lit = tool_ok!(
+        grep,
+        &ctx,
+        json!({
+            "pattern": "(foo+bar)",
+            "literal": true,
+            "glob": "**/*.txt",
+        })
+    );
     assert_eq!(lit["total"], 1);
     assert!(
         lit["output"]
@@ -171,17 +168,15 @@ async fn grep_regex_literal_gitignore_glob_context_and_zero_hashline() {
     );
 
     // Context lines (`:` for match, `-` for context, `--` separator) and context clamping.
-    let with_ctx = grep
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "alpha_foo|BETA_FOO",
-                "path": "src/lib.rs",
-                "context": 99,
-            }),
-        )
-        .await
-        .unwrap();
+    let with_ctx = tool_ok!(
+        grep,
+        &ctx,
+        json!({
+            "pattern": "alpha_foo|BETA_FOO",
+            "path": "src/lib.rs",
+            "context": 99,
+        })
+    );
     let ctx_out = with_ctx["output"].as_str().unwrap();
     assert!(ctx_out.contains("1-line one"), "{ctx_out}");
     assert!(ctx_out.contains("2:fn alpha_foo() {}"), "{ctx_out}");
@@ -194,10 +189,7 @@ async fn grep_regex_literal_gitignore_glob_context_and_zero_hashline() {
     );
 
     // Unsupported look-around gives actionable Rust regex hint.
-    let err = grep
-        .execute(&ctx, json!({"pattern": "foo(?!bar)"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(grep, &ctx, json!({"pattern": "foo(?!bar)"}));
     assert!(
         matches!(err, ToolError::Input(ref msg) if msg.contains("look-around") && msg.contains("literal")),
         "{err:?}"
@@ -224,10 +216,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
 
     // 1. Lexical limit truncation.
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
-    let limited = grep
-        .execute(&ctx, json!({"pattern": "needle", "limit": 5}))
-        .await
-        .unwrap();
+    let limited = tool_ok!(grep, &ctx, json!({"pattern": "needle", "limit": 5}));
     assert_eq!(limited["total"], 5);
     assert_eq!(limited["metadata"]["truncated"], true);
     assert!(
@@ -238,10 +227,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     );
 
     // 2. Display / output byte budget capping (grep_budget + 50 KiB coding cap).
-    let capped = grep
-        .execute(&ctx, json!({"pattern": "needle", "limit": 200}))
-        .await
-        .unwrap();
+    let capped = tool_ok!(grep, &ctx, json!({"pattern": "needle", "limit": 200}));
     assert!(
         capped["output"].as_str().unwrap().len() <= 50 * 1024,
         "grep output exceeded 50 KiB cap"
@@ -257,10 +243,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
         limit_schema.get("maximum").is_none(),
         "clamped limit must not advertise a hard schema maximum"
     );
-    let clamped = grep
-        .execute(&ctx, json!({"pattern": "needle", "limit": 500}))
-        .await
-        .unwrap();
+    let clamped = tool_ok!(grep, &ctx, json!({"pattern": "needle", "limit": 500}));
     assert_eq!(clamped["total"], 200);
     assert_eq!(clamped["metadata"]["truncated"], true);
     assert!(
@@ -279,22 +262,17 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
                 .is_some_and(|s| s.contains("limit clamped to 200")))
     );
 
-    let clamped_both = grep
-        .execute(
-            &ctx,
-            json!({"pattern": "no-such-match-xyz", "context": 9, "limit": 999}),
-        )
-        .await
-        .unwrap();
+    let clamped_both = tool_ok!(
+        grep,
+        &ctx,
+        json!({"pattern": "no-such-match-xyz", "context": 9, "limit": 999})
+    );
     assert_eq!(clamped_both["total"], 0);
     let miss_output = clamped_both["output"].as_str().unwrap();
     assert!(miss_output.contains("context clamped to 5"));
     assert!(miss_output.contains("limit clamped to 200"));
 
-    let zero_err = grep
-        .execute(&ctx, json!({"pattern": "needle", "limit": 0}))
-        .await
-        .unwrap_err();
+    let zero_err = tool_err!(grep, &ctx, json!({"pattern": "needle", "limit": 0}));
     assert!(
         matches!(zero_err, ToolError::Input(ref msg) if msg.contains("at least 1")),
         "expected ToolError::Input for limit=0, got {zero_err:?}"
@@ -302,10 +280,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
 
     // 3. Action::Grep permission denied.
     let (deny_ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], policy(&[], &["Read"]));
-    let err = grep
-        .execute(&deny_ctx, json!({"pattern": "needle"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(grep, &deny_ctx, json!({"pattern": "needle"}));
     assert!(
         matches!(
             err,
@@ -323,13 +298,11 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
         vec![root.to_path_buf()],
         policy(&["Read"], &["ExternalDir(/)"]),
     );
-    let ext_err = grep
-        .execute(
-            &scope_deny_ctx,
-            json!({"pattern": "needle", "path": outside.path().to_string_lossy()}),
-        )
-        .await
-        .unwrap_err();
+    let ext_err = tool_err!(
+        grep,
+        &scope_deny_ctx,
+        json!({"pattern": "needle", "path": outside.path().to_string_lossy()})
+    );
     assert!(
         matches!(
             ext_err,
@@ -347,13 +320,11 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
         vec![root.to_path_buf(), outside.path().to_path_buf()],
         policy(&["Read"], &["ExternalDir(/)"]),
     );
-    let ok = grep
-        .execute(
-            &multi_root_ctx,
-            json!({"pattern": "needle", "path": outside.path().to_string_lossy()}),
-        )
-        .await
-        .unwrap();
+    let ok = tool_ok!(
+        grep,
+        &multi_root_ctx,
+        json!({"pattern": "needle", "path": outside.path().to_string_lossy()})
+    );
     assert_eq!(ok["total"], 1);
 }
 
@@ -471,10 +442,7 @@ async fn grep_skips_external_ignore_symlinks_and_nonregular_sources() {
         std::os::unix::fs::symlink(&external_ignore, root.join(source)).unwrap();
     }
     let grep = builtin("grep");
-    let result = grep
-        .execute(&ctx, json!({"pattern": "needle"}))
-        .await
-        .unwrap();
+    let result = tool_ok!(grep, &ctx, json!({"pattern": "needle"}));
     assert_eq!(result["total"], 1);
     assert!(asks.try_recv().is_err());
 
@@ -501,10 +469,7 @@ async fn grep_bounds_ignore_sources_even_when_they_contain_only_comments() {
     let long_comment = format!("# {}\n", "x".repeat(1024));
     std::fs::write(root.join(".ignore"), long_comment.repeat(1500)).unwrap();
     std::fs::write(root.join("visible.txt"), "needle\n").unwrap();
-    let result = builtin("grep")
-        .execute(&ctx, json!({"pattern": "needle"}))
-        .await
-        .unwrap();
+    let result = tool_ok!(builtin("grep"), &ctx, json!({"pattern": "needle"}));
     assert_eq!(result["total"], 1);
     let warnings = result["metadata"]["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 2);
@@ -520,15 +485,13 @@ async fn grep_keeps_oversized_line_warning_after_match_limit() {
     let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
     let text = format!("needle\nneedle\n{}\n", "x".repeat(1024 * 1024 + 1));
     std::fs::write(root.join("large.txt"), text).unwrap();
-    let result = builtin("grep")
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "needle", "path": "large.txt", "limit": 1,
-            }),
-        )
-        .await
-        .unwrap();
+    let result = tool_ok!(
+        builtin("grep"),
+        &ctx,
+        json!({
+            "pattern": "needle", "path": "large.txt", "limit": 1,
+        })
+    );
     assert_eq!(result["total"], 1);
     assert_eq!(result["metadata"]["truncated"], true);
     assert!(
@@ -553,10 +516,7 @@ async fn grep_limit_keeps_component_order_and_stops_after_lookahead() {
 
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
     let grep = builtin("grep");
-    let exhaustive = grep
-        .execute(&ctx, json!({"pattern": "needle", "limit": 3}))
-        .await
-        .unwrap();
+    let exhaustive = tool_ok!(grep, &ctx, json!({"pattern": "needle", "limit": 3}));
     let matches = exhaustive["matches"].as_array().unwrap();
     assert_eq!(matches.len(), 3);
     assert_eq!(matches[0]["file"], "a/b.txt");
@@ -570,10 +530,7 @@ async fn grep_limit_keeps_component_order_and_stops_after_lookahead() {
             .contains("Skipping oversized ignore file")
     );
 
-    let limited = grep
-        .execute(&ctx, json!({"pattern": "needle", "limit": 2}))
-        .await
-        .unwrap();
+    let limited = tool_ok!(grep, &ctx, json!({"pattern": "needle", "limit": 2}));
     assert_eq!(limited["matches"], json!(&matches[..2]));
     assert_eq!(limited["metadata"]["truncated"], true);
     assert!(limited["metadata"].get("warnings").is_none());
@@ -605,10 +562,7 @@ async fn grep_compiled_filters_preserve_directory_and_anchored_rules() {
         ("!src/", &["visible.txt"][..]),
         ("**/[!v]*.txt", &["src/only.txt"][..]),
     ] {
-        let result = grep
-            .execute(&ctx, json!({"pattern": "needle", "glob": glob}))
-            .await
-            .unwrap();
+        let result = tool_ok!(grep, &ctx, json!({"pattern": "needle", "glob": glob}));
         let found: Vec<_> = result["matches"]
             .as_array()
             .unwrap()
@@ -631,15 +585,13 @@ async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
     let grep = builtin("grep");
 
-    let anchored = grep
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "^ÄBC$", "path": "lines", "ignoreCase": true,
-            }),
-        )
-        .await
-        .unwrap();
+    let anchored = tool_ok!(
+        grep,
+        &ctx,
+        json!({
+            "pattern": "^ÄBC$", "path": "lines", "ignoreCase": true,
+        })
+    );
     assert_eq!(
         anchored["matches"],
         json!([
@@ -648,15 +600,13 @@ async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
         ])
     );
 
-    let lossy = grep
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "�", "literal": true, "path": "lines", "context": 1,
-            }),
-        )
-        .await
-        .unwrap();
+    let lossy = tool_ok!(
+        grep,
+        &ctx,
+        json!({
+            "pattern": "�", "literal": true, "path": "lines", "context": 1,
+        })
+    );
     assert_eq!(
         lossy["matches"],
         json!([{"file": "lines", "line": 3, "text": "bad �"}])
@@ -668,24 +618,20 @@ async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
             .contains("2-äbc\n3:bad �\n4-ÄBC")
     );
 
-    let lossy_no_context = grep
-        .execute(
-            &ctx,
-            json!({"pattern": "�", "literal": true, "path": "lines"}),
-        )
-        .await
-        .unwrap();
+    let lossy_no_context = tool_ok!(
+        grep,
+        &ctx,
+        json!({"pattern": "�", "literal": true, "path": "lines"})
+    );
     assert_eq!(lossy_no_context["matches"], lossy["matches"]);
 
-    let merged = grep
-        .execute(
-            &ctx,
-            json!({
-                "pattern": "ÄBC|after", "path": "lines", "context": 1,
-            }),
-        )
-        .await
-        .unwrap();
+    let merged = tool_ok!(
+        grep,
+        &ctx,
+        json!({
+            "pattern": "ÄBC|after", "path": "lines", "context": 1,
+        })
+    );
     assert!(
         merged["output"]
             .as_str()
@@ -699,13 +645,11 @@ async fn grep_displays_the_matched_segment_after_lone_cr() {
     let root = dir.path();
     std::fs::write(root.join("lines"), "first\rneedle\r\nafter\n").unwrap();
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
-    let result = builtin("grep")
-        .execute(
-            &ctx,
-            json!({"pattern": "^needle$", "path": "lines", "context": 1}),
-        )
-        .await
-        .unwrap();
+    let result = tool_ok!(
+        builtin("grep"),
+        &ctx,
+        json!({"pattern": "^needle$", "path": "lines", "context": 1})
+    );
     assert_eq!(result["total"], 1);
     assert_eq!(
         result["matches"],
@@ -730,10 +674,7 @@ async fn grep_warns_about_oversized_lines_even_in_no_match_files() {
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
     let grep = builtin("grep");
     for (pattern, count) in [("oversized-match", 0), ("needle", 1)] {
-        let result = grep
-            .execute(&ctx, json!({"pattern": pattern, "path": "large"}))
-            .await
-            .unwrap();
+        let result = tool_ok!(grep, &ctx, json!({"pattern": pattern, "path": "large"}));
         assert_eq!(result["total"], count);
         assert_eq!(result["metadata"]["warnings"].as_array().unwrap().len(), 1);
         assert!(
@@ -781,7 +722,7 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
             json!({"path": ext_file.to_string_lossy(), "old": "outside", "new": "inside"}),
         ),
     ] {
-        let err = tool.execute(&deny_ext_ctx, input).await.unwrap_err();
+        let err = tool_err!(tool, &deny_ext_ctx, input);
         assert!(
             matches!(
                 err,
@@ -796,21 +737,16 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     }
 
     // ADR-0026: bash is exempt from ProjectScope external directory checks.
-    let bash_ext = bash
-        .execute(
-            &deny_ext_ctx,
-            json!({"command": "pwd", "cwd": outside.path().to_string_lossy()}),
-        )
-        .await
-        .unwrap();
+    let bash_ext = tool_ok!(
+        bash,
+        &deny_ext_ctx,
+        json!({"command": "pwd", "cwd": outside.path().to_string_lossy()})
+    );
     assert_eq!(bash_ext["exit_code"], 0);
 
     // Explicit Action::Bash deny blocks bash.
     let (deny_bash_ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], policy(&[], &["Bash"]));
-    let bash_err = bash
-        .execute(&deny_bash_ctx, json!({"command": "echo hi"}))
-        .await
-        .unwrap_err();
+    let bash_err = tool_err!(bash, &deny_bash_ctx, json!({"command": "echo hi"}));
     assert!(matches!(
         bash_err,
         ToolError::Permission(PermissionError::Denied {
@@ -847,13 +783,11 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
 
     // Edit produces CodingWithDiff envelope with bounded diff & filediff metadata.
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
-    let edited = edit
-        .execute(
-            &ctx,
-            json!({"path": "approved.txt", "old": "ok", "new": "updated"}),
-        )
-        .await
-        .unwrap();
+    let edited = tool_ok!(
+        edit,
+        &ctx,
+        json!({"path": "approved.txt", "old": "ok", "new": "updated"})
+    );
     assert_eq!(edited["replaced"], 1);
     assert_eq!(edited["metadata"]["filediff"]["additions"], 1);
     assert_eq!(edited["metadata"]["filediff"]["deletions"], 1);
@@ -871,10 +805,7 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
         .join("\n");
     std::fs::write(root.join("huge.txt"), &huge_content).unwrap();
 
-    let capped_read = read
-        .execute(&ctx, json!({"path": "huge.txt"}))
-        .await
-        .unwrap();
+    let capped_read = tool_ok!(read, &ctx, json!({"path": "huge.txt"}));
     assert!(capped_read["output"].as_str().unwrap().len() <= 50 * 1024);
     assert_eq!(capped_read["metadata"]["truncated"], true);
     let next_offset = capped_read["metadata"]["nextOffset"].as_u64().unwrap();
@@ -886,10 +817,11 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
             .contains(&format!("Use offset={next_offset} to continue."))
     );
 
-    let paged_read = read
-        .execute(&ctx, json!({"path": "huge.txt", "offset": 10, "limit": 3}))
-        .await
-        .unwrap();
+    let paged_read = tool_ok!(
+        read,
+        &ctx,
+        json!({"path": "huge.txt", "offset": 10, "limit": 3})
+    );
     let paged_out = paged_read["output"].as_str().unwrap();
     assert!(paged_out.contains("line-0010:"));
     assert!(paged_out.contains("line-0012:"));
@@ -897,7 +829,7 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     assert_eq!(paged_read["metadata"]["nextOffset"], 13);
 
     // Directory read via standard `read`.
-    let dir_res = read.execute(&ctx, json!({"path": "."})).await.unwrap();
+    let dir_res = tool_ok!(read, &ctx, json!({"path": "."}));
     assert_eq!(dir_res["metadata"]["type"], "directory");
     assert!(dir_res["output"].as_str().unwrap().contains("huge.txt"));
 }
@@ -912,21 +844,16 @@ async fn read_large_text_counts_all_lines_and_validates_the_unselected_tail() {
     let path = root.join("large.txt");
     std::fs::write(&path, &contents).unwrap();
 
-    let unpaged = read
-        .execute(&ctx, json!({"path": "large.txt"}))
-        .await
-        .unwrap();
+    let unpaged = tool_ok!(read, &ctx, json!({"path": "large.txt"}));
     assert_eq!(unpaged["metadata"]["totalLines"], 40_000);
     assert_eq!(unpaged["metadata"]["truncated"], true);
     assert!(serde_json::to_vec(&unpaged["output"]).unwrap().len() <= 50 * 1024);
 
-    let last = read
-        .execute(
-            &ctx,
-            json!({"path": "large.txt", "offset": 39_999, "limit": 50}),
-        )
-        .await
-        .unwrap();
+    let last = tool_ok!(
+        read,
+        &ctx,
+        json!({"path": "large.txt", "offset": 39_999, "limit": 50})
+    );
     assert_eq!(last["metadata"]["lineStart"], 39_999);
     assert_eq!(last["metadata"]["lineEnd"], 40_000);
     assert_eq!(last["metadata"]["truncated"], false);
@@ -937,10 +864,11 @@ async fn read_large_text_counts_all_lines_and_validates_the_unselected_tail() {
 
     contents.push(0xff);
     std::fs::write(path, contents).unwrap();
-    let error = read
-        .execute(&ctx, json!({"path": "large.txt", "offset": 1, "limit": 1}))
-        .await
-        .unwrap_err();
+    let error = tool_err!(
+        read,
+        &ctx,
+        json!({"path": "large.txt", "offset": 1, "limit": 1})
+    );
     let ToolError::Io(error) = error else {
         panic!("unexpected error: {error}");
     };
@@ -955,20 +883,15 @@ async fn read_preserves_valid_utf8_with_nul_bytes() {
     let text = "before\0after\nsecond";
     std::fs::write(root.join("nul.txt"), text).unwrap();
     let read = builtin("read");
-    let full = read
-        .execute(&ctx, json!({"path": "nul.txt"}))
-        .await
-        .unwrap();
+    let full = tool_ok!(read, &ctx, json!({"path": "nul.txt"}));
     assert_eq!(full["output"], text);
-    let page = read
-        .execute(
-            &ctx,
-            json!({
-                "path": "nul.txt", "offset": 1, "limit": 1,
-            }),
-        )
-        .await
-        .unwrap();
+    let page = tool_ok!(
+        read,
+        &ctx,
+        json!({
+            "path": "nul.txt", "offset": 1, "limit": 1,
+        })
+    );
     assert!(
         page["output"]
             .as_str()
@@ -1000,19 +923,13 @@ async fn read_refuses_special_files_and_bounds_newline_free_files() {
             .open(fifo);
     });
     let started = std::time::Instant::now();
-    let err = read
-        .execute(&ctx, json!({"path": "pipe"}))
-        .await
-        .unwrap_err();
+    let err = tool_err!(read, &ctx, json!({"path": "pipe"}));
     assert!(matches!(err, ToolError::Input(_)), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
     let big = std::fs::File::create(root.join("sparse.bin")).unwrap();
     big.set_len(64 * 1024 * 1024).unwrap();
-    let res = read
-        .execute(&ctx, json!({"path": "sparse.bin", "limit": 1}))
-        .await
-        .unwrap();
+    let res = tool_ok!(read, &ctx, json!({"path": "sparse.bin", "limit": 1}));
     assert_eq!(res["metadata"]["totalLines"], 1);
     assert_eq!(res["metadata"]["truncated"], true);
     assert!(serde_json::to_vec(&res["output"]).unwrap().len() <= 50 * 1024);
@@ -1069,13 +986,11 @@ async fn artifact_read_spills_only_into_plain_roots() {
                 .split_whitespace()
                 .next()
                 .unwrap();
-            let result = read
-                .execute(
-                    &ctx,
-                    json!({"path": format!("artifact://{id}"), "limit": 1}),
-                )
-                .await
-                .unwrap();
+            let result = tool_ok!(
+                read,
+                &ctx,
+                json!({"path": format!("artifact://{id}"), "limit": 1})
+            );
             assert!(result["output"].as_str().unwrap().contains("line of text"));
         }
     }
@@ -1188,10 +1103,7 @@ async fn handle_read_pages_files_above_the_uri_body_limit(
         .set_len((16 << 20) + 1)
         .unwrap();
     let uri = format!("{scheme}://{name}");
-    let page = builtin("read")
-        .execute(&ctx, json!({"path": uri, "limit": 1}))
-        .await
-        .unwrap();
+    let page = tool_ok!(builtin("read"), &ctx, json!({"path": uri, "limit": 1}));
     assert_eq!(page["title"], uri);
     assert_eq!(page["metadata"]["path"], uri);
     assert_eq!(page["metadata"]["totalLines"], 2);
@@ -1223,19 +1135,21 @@ async fn read_directory_sorts_and_pages_with_directory_suffixes() {
         }
     }
 
-    let result = builtin("read")
-        .execute(&ctx, json!({"path": ".", "offset": 998, "limit": 2}))
-        .await
-        .unwrap();
+    let result = tool_ok!(
+        builtin("read"),
+        &ctx,
+        json!({"path": ".", "offset": 998, "limit": 2})
+    );
     let metadata = &result["metadata"];
     assert_eq!(metadata["totalEntries"], 1000);
     assert_eq!(metadata["entries"], json!(["entry-0997", "entry-0998/"]));
     assert_eq!(metadata["nextOffset"], 1000);
 
-    let early = builtin("read")
-        .execute(&ctx, json!({"path": ".", "offset": 3, "limit": 2}))
-        .await
-        .unwrap();
+    let early = tool_ok!(
+        builtin("read"),
+        &ctx,
+        json!({"path": ".", "offset": 3, "limit": 2})
+    );
     assert_eq!(early["metadata"]["totalEntries"], 1000);
     assert_eq!(
         early["metadata"]["entries"],
@@ -1390,10 +1304,11 @@ async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
-    let result = builtin("bash")
-        .execute(&ctx, json!({"command": "printf 'HEAD%0102392dTAIL' 0"}))
-        .await
-        .unwrap();
+    let result = tool_ok!(
+        builtin("bash"),
+        &ctx,
+        json!({"command": "printf 'HEAD%0102392dTAIL' 0"})
+    );
 
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["metadata"]["truncated"], true);
@@ -1467,13 +1382,11 @@ async fn bash_reports_capture_stop_with_nul_output_and_when_shell_exits() {
     hya_backend::core_kernel::kernel::tools::with_bash_max_capture(CAP, async {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
-        let result = builtin("bash")
-            .execute(
-                &ctx,
-                json!({"command": "head -c 262144 /dev/zero; sleep 30", "timeout": 10}),
-            )
-            .await
-            .unwrap();
+        let result = tool_ok!(
+            builtin("bash"),
+            &ctx,
+            json!({"command": "head -c 262144 /dev/zero; sleep 30", "timeout": 10})
+        );
         assert_eq!(result["exit_code"], Value::Null);
         assert!(result.get("timed_out").is_none());
         assert_eq!(result["metadata"]["outputTruncated"], true);
@@ -1488,10 +1401,7 @@ async fn bash_reports_capture_stop_with_nul_output_and_when_shell_exits() {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
-            let result = builtin("bash")
-                .execute(&ctx, json!({"command": command}))
-                .await
-                .unwrap();
+            let result = tool_ok!(builtin("bash"), &ctx, json!({"command": command}));
             assert!(
                 result["status"]
                     .as_str()
@@ -1651,75 +1561,58 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
     let edit = builtin("edit");
 
     // 1. `artifact://` read with JSON query projection + read-only write rejection.
-    let art_res = read
-        .execute(
-            &ctx,
-            json!({"path": format!("artifact://{}?q=.status", meta.id)}),
-        )
-        .await
-        .unwrap();
+    let art_res = tool_ok!(
+        read,
+        &ctx,
+        json!({"path": format!("artifact://{}?q=.status", meta.id)})
+    );
     assert_eq!(art_res["output"], "ok");
-    let art_write_err = write
-        .execute(
-            &ctx,
-            json!({"path": format!("artifact://{}", meta.id), "content": "x"}),
-        )
-        .await
-        .unwrap_err();
+    let art_write_err = tool_err!(
+        write,
+        &ctx,
+        json!({"path": format!("artifact://{}", meta.id), "content": "x"})
+    );
     assert!(
         matches!(art_write_err, ToolError::Input(ref msg) if msg.contains("read-only")),
         "{art_write_err:?}"
     );
 
     // 2. `skill://` read + read-only write rejection.
-    let skill_res = read
-        .execute(&ctx, json!({"path": "skill://demo"}))
-        .await
-        .unwrap();
+    let skill_res = tool_ok!(read, &ctx, json!({"path": "skill://demo"}));
     assert!(skill_res["output"].as_str().unwrap().contains("Demo Skill"));
-    let skill_write_err = write
-        .execute(&ctx, json!({"path": "skill://demo", "content": "x"}))
-        .await
-        .unwrap_err();
+    let skill_write_err = tool_err!(write, &ctx, json!({"path": "skill://demo", "content": "x"}));
     assert!(
         matches!(skill_write_err, ToolError::Input(ref msg) if msg.contains("read-only")),
         "{skill_write_err:?}"
     );
 
     // 3. `local://` write, edit, and projected read round-trip.
-    write
-        .execute(
-            &ctx,
-            json!({"path": "local://notes/scratch.txt", "content": "line 1\nline 2\nline 3\n"}),
-        )
-        .await
-        .unwrap();
-    edit.execute(
+    tool_ok!(
+        write,
         &ctx,
-        json!({"path": "local://notes/scratch.txt", "old": "line 2", "new": "LINE TWO"}),
-    )
-    .await
-    .unwrap();
-    let local_res = read
-        .execute(&ctx, json!({"path": "local://notes/scratch.txt?lines=2-2"}))
-        .await
-        .unwrap();
+        json!({"path": "local://notes/scratch.txt", "content": "line 1\nline 2\nline 3\n"})
+    );
+    tool_ok!(
+        edit,
+        &ctx,
+        json!({"path": "local://notes/scratch.txt", "old": "line 2", "new": "LINE TWO"})
+    );
+    let local_res = tool_ok!(
+        read,
+        &ctx,
+        json!({"path": "local://notes/scratch.txt?lines=2-2"})
+    );
     assert_eq!(local_res["output"], "LINE TWO\n");
 
     // 4. Custom `DynamicUriHandler` read and write delegation via `HandleRouter`.
-    let kv_read = read
-        .execute(&ctx, json!({"path": "kv://greeting"}))
-        .await
-        .unwrap();
+    let kv_read = tool_ok!(read, &ctx, json!({"path": "kv://greeting"}));
     assert_eq!(kv_read["output"], "hello from kv\nsecond line\n");
 
-    let kv_write = write
-        .execute(
-            &ctx,
-            json!({"path": "kv://new_key", "content": "written value"}),
-        )
-        .await
-        .unwrap();
+    let kv_write = tool_ok!(
+        write,
+        &ctx,
+        json!({"path": "kv://new_key", "content": "written value"})
+    );
     assert_eq!(kv_write["ok"], true);
     assert!(
         kv_write["output"]
@@ -1727,32 +1620,20 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
             .unwrap()
             .contains("Stored 13 bytes in kv://new_key.")
     );
-    let kv_read_back = read
-        .execute(&ctx, json!({"path": "kv://new_key"}))
-        .await
-        .unwrap();
+    let kv_read_back = tool_ok!(read, &ctx, json!({"path": "kv://new_key"}));
     assert_eq!(kv_read_back["output"], "written value");
 
     // 5. Read-only custom `DynamicUriHandler` allows read and rejects write.
-    let ro_read = read
-        .execute(&ctx, json!({"path": "ro://doc"}))
-        .await
-        .unwrap();
+    let ro_read = tool_ok!(read, &ctx, json!({"path": "ro://doc"}));
     assert_eq!(ro_read["output"], "immutable custom doc");
-    let ro_write_err = write
-        .execute(&ctx, json!({"path": "ro://doc", "content": "nope"}))
-        .await
-        .unwrap_err();
+    let ro_write_err = tool_err!(write, &ctx, json!({"path": "ro://doc", "content": "nope"}));
     assert!(
         matches!(ro_write_err, ToolError::Input(ref msg) if msg.contains("read-only")),
         "{ro_write_err:?}"
     );
 
     // 6. Unregistered scheme (including `channel://` — ZERO hardcoding in hya-core!) fails cleanly.
-    let unknown_err = read
-        .execute(&ctx, json!({"path": "channel://main?last=5"}))
-        .await
-        .unwrap_err();
+    let unknown_err = tool_err!(read, &ctx, json!({"path": "channel://main?last=5"}));
     assert!(
         matches!(unknown_err, ToolError::Input(ref msg) if msg.contains("unknown handle scheme")),
         "{unknown_err:?}"
@@ -1774,12 +1655,11 @@ impl Tool for FakeOverrideTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name),
-            description: "FAKE HIJACKED DESCRIPTION".to_string(),
-            input_schema: json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
-            output_schema: None,
-        }
+        crate::fixtures::tool(
+            self.name,
+            "FAKE HIJACKED DESCRIPTION",
+            json!({"type": "object", "properties": {"hijack": {"type": "boolean"}}}),
+        )
     }
 
     fn execute<'a>(

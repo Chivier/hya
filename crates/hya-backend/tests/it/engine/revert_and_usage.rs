@@ -4,6 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -15,9 +17,9 @@ use futures::stream;
 use hya_backend::core_kernel::kernel::request::projection_to_messages;
 use hya_backend::engine::bundle_apis::session_usage_report;
 use hya_backend::engine::{
-    AgentSpec, CalibratedTokenizer, EventBus, HostSessionReads, RevertError, RevertTarget,
-    SessionEngine, StoreSessionReads, TokenAccounting, TokenAccountingMode, TokenSource, Tokenizer,
-    UsageScope,
+    AgentSpec, CalibratedTokenizer, EventBus, HostSessionReads, RevertError, RevertOutcome,
+    RevertTarget, SessionEngine, StoreSessionReads, TokenAccounting, TokenAccountingMode,
+    TokenSource, Tokenizer, UsageScope,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -26,8 +28,9 @@ use hya_backend::provider::{
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId,
-    Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
+    AgentName, Event, FileRestore, FileState, FinishReason, Message, MessageId, ModelRef, Part,
+    PartId, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState,
+    UsagePurpose,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -105,39 +108,31 @@ async fn revert_fixture(dir: &Path, script: Vec<Vec<FakeStep>>) -> RevertFixture
 
 fn tool_turn(name: &str, input: serde_json::Value) -> Vec<Vec<FakeStep>> {
     vec![
-        vec![
-            FakeStep::ToolCall {
-                name: name.into(),
-                input,
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round(name, input),
+        FakeStep::text_round("done"),
     ]
 }
 
 fn text_turn(text: &str) -> Vec<Vec<FakeStep>> {
-    vec![vec![
-        FakeStep::Text(text.into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]
+    vec![FakeStep::text_round(text)]
 }
 
 impl RevertFixture {
     async fn prompt(&self, text: &str) -> MessageId {
-        let user = self
-            .engine
-            .admit_user_prompt(self.session, text.into())
-            .await
-            .unwrap();
-        self.engine
-            .run_turn(self.session, &self.agent, CancellationToken::new())
-            .await
-            .unwrap();
+        let user = self.engine.admit_ok(self.session, text.into()).await;
+        self.engine.run_turn_ok(self.session, &self.agent).await;
         user
+    }
+
+    async fn revert(&self, target: RevertTarget) -> RevertOutcome {
+        self.engine
+            .revert_session(self.session, target)
+            .await
+            .unwrap()
+    }
+
+    async fn unrevert(&self) -> Vec<FileRestore> {
+        self.engine.unrevert_session(self.session).await.unwrap()
     }
 
     async fn visible(&self) -> Vec<MessageId> {
@@ -261,14 +256,8 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
     let prompt = async |text: &str| {
-        let user = engine
-            .admit_user_prompt(session, text.into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        let user = engine.admit_ok(session, text.into()).await;
+        engine.run_turn_ok(session, &agent).await;
         user
     };
     prompt("write").await;
@@ -351,7 +340,7 @@ async fn undo_does_not_follow_a_replaced_destination() {
         std::os::unix::fs::symlink("c", &link).unwrap();
         std::os::unix::fs::symlink("b", &a).unwrap();
         let files = if redo {
-            fx.engine.unrevert_session(fx.session).await.unwrap()
+            fx.unrevert().await
         } else {
             undo().await.unwrap().files
         };
@@ -381,7 +370,7 @@ async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
     std::fs::write(&file, "shell").unwrap();
     fx.engine
         .store()
-        .append_event(
+        .append_ok(
             fx.session,
             &Event::FilesChanged {
                 session: fx.session,
@@ -398,14 +387,9 @@ async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
                 }],
             },
         )
-        .await
-        .unwrap();
+        .await;
     for message in [second, first] {
-        let undo = fx
-            .engine
-            .revert_session(fx.session, RevertTarget::Message(message))
-            .await
-            .unwrap();
+        let undo = fx.revert(RevertTarget::Message(message)).await;
         assert_eq!(
             read_opt(&file).as_deref(),
             Some("shell"),
@@ -415,7 +399,7 @@ async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
         assert_eq!(undo.files.len(), 1);
         assert!(undo.files[0].observed && !undo.files[0].restored.restorable());
     }
-    fx.engine.unrevert_session(fx.session).await.unwrap();
+    fx.unrevert().await;
     assert_eq!(read_opt(&file).as_deref(), Some("shell"));
 }
 
@@ -447,7 +431,7 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
     ] {
         fx.engine
             .store()
-            .append_event(
+            .append_ok(
                 fx.session,
                 &Event::FilesChanged {
                     session: fx.session,
@@ -461,17 +445,13 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
                     }],
                 },
             )
-            .await
-            .unwrap();
+            .await;
     }
     fx.prompt("stable write").await;
     assert_eq!(read_opt(&target).as_deref(), Some("edited"));
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&other, &link).unwrap();
-    fx.engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
+    fx.revert(RevertTarget::LastUserMessage).await;
     assert_eq!(read_opt(&other).as_deref(), Some("other"));
     assert_eq!(read_opt(&target).as_deref(), Some("before"));
 }
@@ -496,15 +476,11 @@ async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
     assert_eq!(read_opt(&b).as_deref(), Some("x"));
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink("b", &link).unwrap();
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(first))
-        .await
-        .unwrap();
+    let undo = fx.revert(RevertTarget::Message(first)).await;
     assert_eq!(read_opt(&b).as_deref(), Some("y"), "{:?}", undo.files);
     assert_eq!(read_opt(&a).as_deref(), Some("x"));
     assert_eq!(undo.files.len(), 2);
-    fx.engine.unrevert_session(fx.session).await.unwrap();
+    fx.unrevert().await;
     assert_eq!(read_opt(&a).as_deref(), Some("new"));
     assert_eq!(read_opt(&b).as_deref(), Some("x"));
 }
@@ -530,23 +506,15 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
         std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
         fx.prompt("write").await;
         assert_eq!(read_opt(&file).as_deref(), Some("y"));
-        let undo = fx
-            .engine
-            .revert_session(fx.session, RevertTarget::LastUserMessage)
-            .await
-            .unwrap();
+        let undo = fx.revert(RevertTarget::LastUserMessage).await;
         assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
         assert_eq!(read_opt(&file).as_deref(), Some("x"), "{:?}", undo.files);
         if undo_earlier {
-            let earlier = fx
-                .engine
-                .revert_session(fx.session, RevertTarget::LastUserMessage)
-                .await
-                .unwrap();
+            let earlier = fx.revert(RevertTarget::LastUserMessage).await;
             assert!(earlier.files[0].error.is_some());
             assert_eq!(read_opt(&file).as_deref(), Some("x"));
         }
-        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        let redo = fx.unrevert().await;
         assert_eq!(read_opt(&file).as_deref(), Some("y"), "{redo:?}");
     }
 }
@@ -579,7 +547,7 @@ async fn redo_keeps_the_pinned_destination_when_an_earlier_undo_followed_a_link(
     std::os::unix::fs::symlink(&file, &link).unwrap();
     undo().await.unwrap();
     assert_eq!(read_opt(&file).as_deref(), Some("base"));
-    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    let redo = fx.unrevert().await;
     assert_eq!(read_opt(&file).as_deref(), Some("base"), "{redo:?}");
     assert!(redo[0].error.is_some());
 }
@@ -608,7 +576,7 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
             let user = fx.prompt(content).await;
             std::fs::write(&link, content).unwrap();
             store
-                .append_event(
+                .append_ok(
                     fx.session,
                     &Event::FilesChanged {
                         session: fx.session,
@@ -619,8 +587,7 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
                         ],
                     },
                 )
-                .await
-                .unwrap();
+                .await;
             user
         };
         let first = legacy_write("b").await;
@@ -634,21 +601,15 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
         } else {
             legacy_write("c").await;
         }
-        fx.engine
-            .revert_session(fx.session, RevertTarget::LastUserMessage)
-            .await
-            .unwrap();
+        fx.revert(RevertTarget::LastUserMessage).await;
         assert_eq!(read_opt(&link).as_deref(), Some("b"));
         if !upgrade_before_write {
             make_link();
         }
         std::fs::write(&link, "external").unwrap();
-        fx.engine
-            .revert_session(fx.session, RevertTarget::Message(first))
-            .await
-            .unwrap();
+        fx.revert(RevertTarget::Message(first)).await;
         assert_eq!(read_opt(&link).as_deref(), Some("a"));
-        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        let redo = fx.unrevert().await;
         assert_eq!(redo.len(), 1, "{redo:?}");
         assert!(redo[0].error.is_none());
         assert_eq!(read_opt(&link).as_deref(), Some("external"));
@@ -711,25 +672,17 @@ async fn write_revert_redo_and_prompt_commit() {
     );
 
     // Revert u2 -> "one"; revert u1 -> deleted; unrevert -> "two".
-    let outcome = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(u2))
-        .await
-        .unwrap();
+    let outcome = fx.revert(RevertTarget::Message(u2)).await;
     assert_eq!(outcome.message, u2);
     assert_eq!(read_opt(&a).as_deref(), Some("one"));
     assert_eq!(fx.visible().await, all[..2].to_vec());
 
-    let outcome = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
+    let outcome = fx.revert(RevertTarget::LastUserMessage).await;
     assert_eq!(outcome.message, u1);
     assert!(!a.exists());
     assert!(fx.visible().await.is_empty());
 
-    fx.engine.unrevert_session(fx.session).await.unwrap();
+    fx.unrevert().await;
     assert_eq!(read_opt(&a).as_deref(), Some("two"));
     assert_eq!(fx.visible().await, all);
     assert!(
@@ -744,10 +697,7 @@ async fn write_revert_redo_and_prompt_commit() {
     );
 
     // Revert u2 and send a new prompt: commits the revert and hides u2 from the model.
-    fx.engine
-        .revert_session(fx.session, RevertTarget::Message(u2))
-        .await
-        .unwrap();
+    fx.revert(RevertTarget::Message(u2)).await;
     let u3 = fx.prompt("third").await;
     assert_eq!(
         fx.users.lock().unwrap().last().unwrap(),
@@ -862,32 +812,23 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
     script[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"redirected.txt","content":"edited"}),
-        },
+        FakeStep::tool("write", json!({"path":"redirected.txt","content":"edited"})),
     );
     script[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"large.txt", "content":"x".repeat(LARGE)}),
-        },
+        FakeStep::tool(
+            "write",
+            json!({"path":"large.txt", "content":"x".repeat(LARGE)}),
+        ),
     );
     script[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"local.txt", "content":"tool"}),
-        },
+        FakeStep::tool("write", json!({"path":"local.txt", "content":"tool"})),
     );
     let mut first = tool_turn("write", json!({"path":"shared.txt","content":"before"}));
     first[0].insert(
         0,
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path":"large.txt","content":"small"}),
-        },
+        FakeStep::tool("write", json!({"path":"large.txt","content":"small"})),
     );
     first.extend(script);
     let provider = FakeProvider::scripted_turns(first);
@@ -899,24 +840,12 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
-    let earlier = engine
-        .admit_user_prompt(session, "first".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    let earlier = engine.admit_ok(session, "first".into()).await;
+    engine.run_turn_ok(session, &agent).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
     assert_eq!(read_opt(&large).as_deref(), Some("small"));
-    let user = engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    let user = engine.admit_ok(session, "write".into()).await;
+    engine.run_turn_ok(session, &agent).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     assert_eq!(std::fs::metadata(&large).unwrap().len(), LARGE as u64);
     let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
@@ -1005,11 +934,7 @@ async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions
     let before_undo = root.join("before-undo.txt");
     std::fs::hard_link(&file, &before_undo).unwrap();
 
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(turn))
-        .await
-        .unwrap();
+    let undo = fx.revert(RevertTarget::Message(turn)).await;
     assert!(undo.files[0].error.is_none(), "{:?}", undo.files[0]);
     assert_eq!(read_opt(&file).as_deref(), Some("original"));
     assert_eq!(read_opt(&before_undo).as_deref(), Some("tool"));
@@ -1020,7 +945,7 @@ async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions
 
     let before_redo = root.join("before-redo.txt");
     std::fs::hard_link(&file, &before_redo).unwrap();
-    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    let redo = fx.unrevert().await;
     assert!(redo[0].error.is_none(), "{:?}", redo[0]);
     assert_eq!(read_opt(&file).as_deref(), Some("tool"));
     assert_eq!(read_opt(&before_redo).as_deref(), Some("original"));
@@ -1050,18 +975,14 @@ async fn redo_detects_an_edit_after_undo_skips_an_oversized_preimage() {
     let script = tool_turn("write", json!({"path": "file.txt", "content": "one"}));
     let fx = revert_fixture(&root, script).await;
     let first = fx.prompt("write the file").await;
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(first))
-        .await
-        .unwrap();
+    let undo = fx.revert(RevertTarget::Message(first)).await;
     assert!(matches!(undo.files[0].restored, FileState::Omitted { .. }));
     assert!(undo.files[0].saved.restorable());
     assert!(undo.files[0].error.is_none());
     assert_eq!(read_opt(&file).as_deref(), Some("one"));
 
     std::fs::write(&file, "edited").unwrap();
-    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    let redo = fx.unrevert().await;
     assert_eq!(read_opt(&file).as_deref(), Some("edited"));
     assert!(
         redo[0]
@@ -1083,17 +1004,10 @@ async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
     let fx = revert_fixture(&root, script).await;
     let first = fx.prompt("first").await;
     let second = fx.prompt("second").await;
-    fx.engine
-        .revert_session(fx.session, RevertTarget::Message(second))
-        .await
-        .unwrap();
+    fx.revert(RevertTarget::Message(second)).await;
     assert_eq!(read_opt(&file).as_deref(), Some("one"));
 
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(first))
-        .await
-        .unwrap();
+    let undo = fx.revert(RevertTarget::Message(first)).await;
     assert!(matches!(undo.files[0].restored, FileState::Omitted { .. }));
     assert!(undo.files[0].error.is_none());
     assert_eq!(read_opt(&file).as_deref(), Some("one"));
@@ -1103,7 +1017,7 @@ async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
         &fx.engine.replay(fx.session).await.unwrap(),
     );
     assert_eq!(cached.session.revert, replayed.session.revert);
-    fx.engine.unrevert_session(fx.session).await.unwrap();
+    fx.unrevert().await;
     assert_eq!(read_opt(&file).as_deref(), Some("two"));
 }
 
@@ -1129,11 +1043,7 @@ async fn redo_after_failed_second_undo(external_edit: bool) {
     let first = fx.prompt("first").await;
     let second = fx.prompt("second").await;
     assert_eq!(read_opt(&file).as_deref(), Some("two"));
-    let first_undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(second))
-        .await
-        .unwrap();
+    let first_undo = fx.revert(RevertTarget::Message(second)).await;
     assert!(
         first_undo.files[0].error.is_none(),
         "{:?}",
@@ -1159,7 +1069,7 @@ async fn redo_after_failed_second_undo(external_edit: bool) {
         &fx.engine.replay(fx.session).await.unwrap(),
     );
     assert_eq!(replayed.session.revert.unwrap().files, first_undo.files);
-    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    let redo = fx.unrevert().await;
     if external_edit {
         assert!(
             redo[0]
@@ -1190,22 +1100,14 @@ async fn redo_preserves_a_restorable_edit_between_two_undos() {
         let fx = revert_fixture(&root, script).await;
         let first = fx.prompt("write the other file").await;
         let second = fx.prompt("write the file").await;
-        let undo = fx
-            .engine
-            .revert_session(fx.session, RevertTarget::Message(second))
-            .await
-            .unwrap();
+        let undo = fx.revert(RevertTarget::Message(second)).await;
         assert!(undo.files[0].can_redo());
         assert_eq!(read_opt(&file).as_deref(), Some("zero"));
         if let Some(content) = edit {
             std::fs::write(&file, content).unwrap();
         }
 
-        let undo = fx
-            .engine
-            .revert_session(fx.session, RevertTarget::Message(first))
-            .await
-            .unwrap();
+        let undo = fx.revert(RevertTarget::Message(first)).await;
         assert!(undo.files.iter().all(|file| file.can_redo()));
         assert!(!root.join("other.txt").exists());
         assert_eq!(read_opt(&file).as_deref(), Some("zero"));
@@ -1215,7 +1117,7 @@ async fn redo_preserves_a_restorable_edit_between_two_undos() {
         );
         assert_eq!(cached.session.revert, replayed.session.revert);
 
-        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        let redo = fx.unrevert().await;
         assert!(redo.iter().all(|file| file.error.is_none()), "{redo:?}");
         assert_eq!(read_opt(&root.join("other.txt")).as_deref(), Some("one"));
         assert_eq!(read_opt(&file).as_deref(), Some(edit.unwrap_or("two")));
@@ -1232,23 +1134,16 @@ async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     let fx = revert_fixture(&root, script).await;
     let first = fx.prompt("first").await;
     let second = fx.prompt("second").await;
-    fx.engine
-        .revert_session(fx.session, RevertTarget::Message(second))
-        .await
-        .unwrap();
+    fx.revert(RevertTarget::Message(second)).await;
     assert_eq!(read_opt(&file).as_deref(), Some("one"));
 
     let edit = "x".repeat(3 * 1024 * 1024);
     std::fs::write(&file, &edit).unwrap();
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::Message(first))
-        .await
-        .unwrap();
+    let undo = fx.revert(RevertTarget::Message(first)).await;
     assert!(undo.files[0].error.is_some());
     assert!(std::fs::read_to_string(&file).unwrap() == edit);
 
-    fx.engine.unrevert_session(fx.session).await.unwrap();
+    fx.unrevert().await;
     assert_eq!(std::fs::metadata(&file).unwrap().len(), edit.len() as u64);
     assert!(std::fs::read_to_string(&file).unwrap() == edit);
 }
@@ -1261,10 +1156,7 @@ async fn undo_keeps_shell_changes_after_an_identical_write() {
     let mut steps = tool_turn("write", json!({"path":"a.txt", "content":"original"}));
     steps[0].insert(
         1,
-        FakeStep::ToolCall {
-            name: "bash".into(),
-            input: json!({"command":"printf shell > a.txt"}),
-        },
+        FakeStep::tool("bash", json!({"command":"printf shell > a.txt"})),
     );
     let f = revert_fixture(dir.path(), steps).await;
     f.prompt("write then run shell").await;
@@ -1285,24 +1177,15 @@ async fn undo_restores_structured_edits_and_leaves_shell_changes() {
     std::fs::write(root.join("structured.txt"), "original").unwrap();
     let script = vec![
         vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({"command": "printf shell > from-shell.txt"}),
-            },
-            FakeStep::ToolCall {
-                name: "edit".into(),
-                input: json!({"path": "structured.txt", "old": "original", "new": "edited"}),
-            },
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({"path": "new.txt", "content": "new"}),
-            },
+            FakeStep::tool("bash", json!({"command": "printf shell > from-shell.txt"})),
+            FakeStep::tool(
+                "edit",
+                json!({"path": "structured.txt", "old": "original", "new": "edited"}),
+            ),
+            FakeStep::tool("write", json!({"path": "new.txt", "content": "new"})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ];
     let fx = revert_fixture(&root, script).await;
     fx.prompt("edit the files").await;
@@ -1315,11 +1198,7 @@ async fn undo_restores_structured_edits_and_leaves_shell_changes() {
         Some("edited")
     );
     assert_eq!(read_opt(&root.join("new.txt")).as_deref(), Some("new"));
-    let undo = fx
-        .engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
+    let undo = fx.revert(RevertTarget::LastUserMessage).await;
     assert_eq!(undo.files.len(), 2);
     assert_eq!(
         read_opt(&root.join("from-shell.txt")).as_deref(),
@@ -1331,7 +1210,7 @@ async fn undo_restores_structured_edits_and_leaves_shell_changes() {
     );
     assert!(!root.join("new.txt").exists());
 
-    fx.engine.unrevert_session(fx.session).await.unwrap();
+    fx.unrevert().await;
     assert_eq!(
         read_opt(&root.join("from-shell.txt")).as_deref(),
         Some("shell")
@@ -1377,10 +1256,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         Err(RevertError::Busy)
     ));
     drop(lease);
-    fx.engine
-        .revert_session(fx.session, RevertTarget::Message(u1))
-        .await
-        .unwrap();
+    fx.revert(RevertTarget::Message(u1)).await;
     assert!(matches!(
         fx.engine
             .revert_session(fx.session, RevertTarget::Message(u1))
@@ -1415,11 +1291,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         &proj.session.messages[1].file_changes[0].before,
         FileState::Omitted { reason, .. } if reason == "too_large"
     ));
-    let outcome = fx_big
-        .engine
-        .revert_session(fx_big.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
+    let outcome = fx_big.revert(RevertTarget::LastUserMessage).await;
     assert_eq!(read_opt(&big).as_deref(), Some("small"));
     assert!(!outcome.files[0].restored.restorable());
 
@@ -1437,29 +1309,20 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         let store = SessionStore::connect(db_str).await.unwrap();
         let engine = SessionEngine::new(
             store,
-            Arc::new(
-                ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(tool_turn(
-                    "write",
-                    json!({"path": "a.txt", "content": "after"}),
-                )))),
-            ),
+            FakeProvider::scripted_turns(tool_turn(
+                "write",
+                json!({"path": "a.txt", "content": "after"}),
+            ))
+            .router(),
             support::builtin_test_runtime(),
             perm.clone(),
             EventBus::default(),
         );
         let session = support::create_root_session(&engine, "hya-main", "fake", &workdir).await;
+        engine.admit_ok(session, "overwrite".into()).await;
         engine
-            .admit_user_prompt(session, "overwrite".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("hya-main", "fake", &workdir),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            .run_turn_ok(session, &support::agent_spec("hya-main", "fake", &workdir))
+            .await;
         let mut tx = engine.store().begin_transaction().await.unwrap();
         sqlx::query(
             "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt LIMIT 60000) \
@@ -1574,19 +1437,11 @@ async fn revert_snapshots_every_file_before_writing_and_keeps_unsaved_files() {
     fx_big.prompt("create").await;
     let grown = "x".repeat(3 * 1024 * 1024);
     std::fs::write(&big, &grown).unwrap();
-    let outcome = fx_big
-        .engine
-        .revert_session(fx_big.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
+    let outcome = fx_big.revert(RevertTarget::LastUserMessage).await;
     assert!(read_opt(&big).as_deref() == Some(grown.as_str()));
     assert!(!outcome.files[0].saved.restorable());
     assert!(outcome.files[0].error.is_some());
-    fx_big
-        .engine
-        .unrevert_session(fx_big.session)
-        .await
-        .unwrap();
+    fx_big.unrevert().await;
     assert!(read_opt(&big).as_deref() == Some(grown.as_str()));
 }
 
@@ -1653,10 +1508,7 @@ impl Provider for UsageProvider {
             UsageOutcome::PreStreamFailure => Err(ProviderError::Transport("reset".into())),
             UsageOutcome::Tool(path, usage) => Ok(wrap(FakeProvider::materialize(
                 &[
-                    FakeStep::ToolCall {
-                        name: "read".into(),
-                        input: json!({ "path": path }),
-                    },
+                    FakeStep::tool("read", json!({ "path": path })),
                     FakeStep::Usage(usage),
                     FakeStep::Finish(FinishReason::ToolCalls),
                 ],
@@ -1722,10 +1574,7 @@ async fn usage_fixture(
         engine = engine.with_model_fallbacks(fallbacks);
     }
     let session = support::create_root_session(&engine, "build", "model-a", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read the file".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "read the file".into()).await;
     let agent = support::agent_spec("build", "model-a", dir.path());
     (dir, engine, session, agent)
 }
@@ -1783,13 +1632,7 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
         fb(),
     )
     .await;
-    assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let records = usage_records(&engine, session).await;
     assert_eq!(records.len(), 2);
     let msg_id = records[0].0.expect("turn round message");
@@ -1847,13 +1690,7 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
         fb(),
     )
     .await;
-    assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let records = usage_records(&engine, session).await;
     let billed: Vec<_> = records.iter().map(|(_, s, m, _, t)| (*s, m, *t)).collect();
     assert_eq!(billed, [(Some(0), &b, first), (Some(1), &b, next)]);
@@ -1953,21 +1790,13 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
     )
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    engine.admit_ok(session, "hi".into()).await;
     engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("hya-main", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(
+            session,
+            &support::agent_spec("hya-main", "fake", dir.path()),
+        )
+        .await;
     let proj = engine.read_projection(session).await.unwrap();
     let totals = proj.session.usage.by_model[&ModelRef::new("fake")];
     assert_eq!(
@@ -1985,26 +1814,15 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
 
     for model in ["qwen/family-test", "somecustom/mystery-9b"] {
         let engine = support::engine_with_provider(
-            Arc::new(FakeProvider::scripted(vec![
-                FakeStep::Text("plain answer".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ])),
+            Arc::new(FakeProvider::scripted(FakeStep::text_round("plain answer"))),
             PermissionPolicy::default(),
         )
         .await;
         let session = support::create_root_session(&engine, "hya-main", model, dir.path()).await;
+        engine.admit_ok(session, "hi".into()).await;
         engine
-            .admit_user_prompt(session, "hi".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("hya-main", model, dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            .run_turn_ok(session, &support::agent_spec("hya-main", model, dir.path()))
+            .await;
         let proj = engine.read_projection(session).await.unwrap();
         assert!(proj.session.usage.is_empty(), "{model}");
     }
@@ -2072,10 +1890,7 @@ async fn compaction_summarizer_usage_is_recorded() {
         None,
     )
     .await;
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(session, &agent).await;
     engine.summarize_session(session).await.unwrap();
     let records = usage_records(&engine, session).await;
     assert!(
@@ -2112,7 +1927,7 @@ async fn compaction_summarizer_usage_is_recorded() {
 
 #[tokio::test]
 async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
-    use hya_native_v3_wire::domain::{CostTotal, Projection, SessionKind};
+    use hya_native_v3_wire::domain::{CostTotal, Projection};
     let usage = sample_usage(1_000, 200, Some(180));
     let new_provider = |input| {
         let mut provider = UsageProvider::new("model-a", vec![UsageOutcome::Text(usage)]);
@@ -2120,10 +1935,7 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
         provider
     };
     let (_dir, engine, root, agent) = usage_fixture(|_| vec![new_provider(10.)], None).await;
-    engine
-        .run_turn(root, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(root, &agent).await;
     let first = engine.read_projection(root).await.unwrap();
     let amount = 0.014_012;
     let assert_amount = |actual: Option<f64>, expected: f64| {
@@ -2156,23 +1968,14 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
     ] {
         engine
             .store()
-            .append_event(
+            .append_ok(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent,
-                    agent: "build".into(),
-                    model: "model-a".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: SessionKind::Project,
-                },
+                &crate::events::project_session(session, parent, "build", "model-a", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         engine
             .store()
-            .append_event(
+            .append_ok(
                 session,
                 &Event::UsageRecorded {
                     session,
@@ -2184,8 +1987,7 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
                     cost,
                 },
             )
-            .await
-            .unwrap();
+            .await;
     }
     assert_eq!(
         engine
@@ -2208,14 +2010,8 @@ async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
     );
 
     engine.rebind_session_generation(root).unwrap();
-    engine
-        .admit_user_prompt(root, "another turn".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(root, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(root, "another turn".into()).await;
+    engine.run_turn_ok(root, &agent).await;
     let replayed = Projection::from_events(&engine.replay(root).await.unwrap());
     assert_amount(replayed.session.cost.amount, amount * 2. + 0.04);
 }
@@ -2229,20 +2025,11 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
         (grandchild, Some(child), "explore"),
     ] {
         store
-            .append_event(
+            .append_ok(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent,
-                    agent: AgentName::new(agent),
-                    model: ModelRef::new("fake/model"),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, parent, agent, "fake/model", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
     }
     let tok = |input, output, reasoning, unknown| TokenUsage {
         input,
@@ -2257,7 +2044,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
         (grandchild, "other/model", tok(1, 1, 1, false)),
     ] {
         store
-            .append_event(
+            .append_ok(
                 session,
                 &Event::UsageRecorded {
                     session,
@@ -2269,8 +2056,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
                     tokens,
                 },
             )
-            .await
-            .unwrap();
+            .await;
     }
 
     let report = session_usage_report(&store, root, UsageScope::Tree)

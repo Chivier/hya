@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::bundle_source::bundle_source;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
     ApiMethod, ApiScope, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
@@ -28,12 +29,9 @@ fn skill_bundle(root: &str, bundle_id: &str, agent_id: &str, content: &str) -> B
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: {bundle_id}\n  version: 1.0.0\n  publisher: hya\nresources:\n  skills:\n    - id: docs\n      path: resources/skills/docs.md\nagents:\n  - id: {agent_id}\n    role: main\n"
     );
-    BundleSource::new(
-        root,
-        vec![
-            SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new("resources/skills/docs.md", content.as_bytes()),
-        ],
+    bundle_source!(root,
+        "bundle.yaml" => manifest,
+        "resources/skills/docs.md" => content.as_bytes(),
     )
 }
 
@@ -52,14 +50,11 @@ fn api_bundle(with_agents: bool, process: bool, apis: Option<&str>) -> BundleSou
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/api-demo\n  version: 1.0.0\n  publisher: hya\n{process}{apis}{body}"
     );
-    BundleSource::new(
-        "api-demo",
-        vec![
-            SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new("api.ts", b"// api process\n".as_slice()),
-            SourceFile::new("schemas/in.json", SCHEMA.as_bytes()),
-            SourceFile::new("schemas/bad.json", b"not json".as_slice()),
-        ],
+    bundle_source!("api-demo",
+        "bundle.yaml" => manifest,
+        "api.ts" => "// api process\n",
+        "schemas/in.json" => SCHEMA.as_bytes(),
+        "schemas/bad.json" => "not json",
     )
 }
 
@@ -87,13 +82,10 @@ fn mode_bundle(with_agents: bool, process: bool, hook: bool, modes: Option<&str>
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/approver\n  version: 1.0.0\n  publisher: hya\n{process}{hook}{modes}{body}"
     );
-    BundleSource::new(
-        "approver",
-        vec![
-            SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new("approver.ts", b"// approver process\n".as_slice()),
-            SourceFile::new("hooks/permission-approve.json", b"{}".as_slice()),
-        ],
+    bundle_source!("approver",
+        "bundle.yaml" => manifest,
+        "approver.ts" => "// approver process\n",
+        "hooks/permission-approve.json" => "{}",
     )
 }
 
@@ -193,15 +185,9 @@ fn catalog_indexes_mcp_and_rejects_unsupported_hook_or_duplicate_bundle() {
     );
 
     // Unsupported hook local_id rejected from prepared data.
-    let hook_prepared = prepare_package(BundleSource::new(
-        "catalog-hook",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/catalog-hook, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents: [{ id: catalog-hook, role: main, hook_refs: [bundle:hya/catalog-hook/hook/event] }]\n".as_slice(),
-            ),
-            SourceFile::new("extensions/runtime.js", b"export default {};\n".as_slice()),
-        ],
+    let hook_prepared = prepare_package(bundle_source!("catalog-hook",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/catalog-hook, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents: [{ id: catalog-hook, role: main, hook_refs: [bundle:hya/catalog-hook/hook/event] }]\n",
+        "extensions/runtime.js" => "export default {};\n",
     ))
     .expect("prepare hook");
     let mut forged = hook_prepared.bundles()[0].clone();
@@ -217,14 +203,10 @@ fn catalog_indexes_mcp_and_rejects_unsupported_hook_or_duplicate_bundle() {
 
     // Duplicate bundle identity rejected even with disjoint agent exports.
     let make_dup = |agent: &str| {
-        prepare_package(BundleSource::new(
-            agent,
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/duplicate-package, version: 1.0.0, publisher: hya }}\nagents: [{{ id: {agent}, role: main }}]\n"
-                ),
-            )],
+        prepare_package(bundle_source!(agent,
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/duplicate-package, version: 1.0.0, publisher: hya }}\nagents: [{{ id: {agent}, role: main }}]\n"
+            ),
         ))
         .expect("prepare dup")
     };
@@ -340,15 +322,9 @@ fn agent_bearing_bundles_with_explicit_process_may_declare_apis() {
     .expect("agent-bearing apis");
     assert_eq!(with_files.bundle_apis("hya/api-demo").len(), 1);
 
-    let with_js = prepare_package(BundleSource::new(
-        "decl-demo",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/decl-demo, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: process, entry: extensions/runtime.js, command: [bun, run, extensions/runtime.ts] }\napis:\n  - { id: usage, method: GET, scope: session, path: /usage, description: Token usage }\n  - { id: health, method: GET, scope: global, path: /health }\nagents: [{ id: decl-lead, role: main }]\n".as_slice(),
-            ),
-            SourceFile::new("extensions/runtime.js", b"export default {}".as_slice()),
-        ],
+    let with_js = prepare_package(bundle_source!("decl-demo",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/decl-demo, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: process, entry: extensions/runtime.js, command: [bun, run, extensions/runtime.ts] }\napis:\n  - { id: usage, method: GET, scope: session, path: /usage, description: Token usage }\n  - { id: health, method: GET, scope: global, path: /health }\nagents: [{ id: decl-lead, role: main }]\n",
+        "extensions/runtime.js" => "export default {}",
     ))
     .expect("agent + js + process apis");
     assert_eq!(

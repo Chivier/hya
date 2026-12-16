@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,10 +29,7 @@ use crate::server::harness::{
 use crate::server::support;
 
 fn parity_provider() -> FakeProvider {
-    FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("grpc parity hello".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]])
+    FakeProvider::scripted_turns(vec![FakeStep::text_round("grpc parity hello")])
 }
 
 async fn parity_state() -> AppState {
@@ -438,6 +436,61 @@ async fn vcs_diff_honors_paths_over_http_and_grpc() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+// The page transition and HTTP oracle are identical for every list method.
+// Erase only the client call, so this loop is compiled once.
+type ListRpc =
+    fn(tonic::transport::Channel, Value) -> futures::future::LocalBoxFuture<'static, Value>;
+
+async fn assert_pages(
+    app: &axum::Router,
+    ch: &tonic::transport::Channel,
+    id: &str,
+    path: &str,
+    mut body: Value,
+    fetch: ListRpc,
+) {
+    let mut prev = Value::Null;
+    for round in 0..2 {
+        if round == 1 {
+            if body.get("page").is_some() {
+                body["page"]["cursor"] = json!(prev["page"]["nextCursor"].as_str().unwrap_or(""));
+            }
+            if body.get("sinceSeq").is_some() {
+                body["sinceSeq"] = json!(prev["nextSeq"].as_str().unwrap_or("0"));
+            }
+        }
+        let q: Vec<String> = body
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                if k == "page" {
+                    format!("page.limit=1&page.cursor={}", v["cursor"].as_str().unwrap())
+                } else {
+                    format!(
+                        "{k}={}",
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    )
+                }
+            })
+            .collect();
+        let actual = fetch(ch.clone(), body.clone()).await;
+        let expected = ok_get(app, &format!("{path}?{}", q.join("&"))).await;
+        assert_eq!(actual, expected, "{id} round {round}");
+        if id == "Session.ListSessions" {
+            assert_eq!(actual["sessions"].as_array().unwrap().len(), 1);
+            if round == 0 {
+                assert!(actual["page"]["hasMore"].as_bool().unwrap());
+            } else {
+                assert_ne!(actual["sessions"], prev["sessions"]);
+            }
+        }
+        prev = actual;
+    }
+}
+
 async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::agent_models_client::AgentModelsClient;
     use pb::auth_client::AuthClient;
@@ -484,73 +537,33 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     let proj = id_str(&ok_get(&app, "/v2/projects").await["projects"][0]["id"]);
     let mut covered = std::collections::BTreeSet::new();
 
-    macro_rules! check {
-        ($cli:ident::$fn:ident, $req:ident, $id:literal, $path:expr, $body:expr) => {{
-            let mut body = $body;
-            let mut prev = Value::Null;
-            for round in 0..2 {
-                if round == 1 {
-                    if body.get("page").is_some() {
-                        body["page"]["cursor"] =
-                            json!(prev["page"]["nextCursor"].as_str().unwrap_or(""));
-                    }
-                    if body.get("sinceSeq").is_some() {
-                        body["sinceSeq"] = json!(prev["nextSeq"].as_str().unwrap_or("0"));
-                    }
-                }
-                let req: pb::$req = serde_json::from_value(body.clone()).unwrap();
-                let q: Vec<String> = body
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .map(|(k, v)| {
-                        if k == "page" {
-                            format!("page.limit=1&page.cursor={}", v["cursor"].as_str().unwrap())
-                        } else {
-                            format!(
-                                "{k}={}",
-                                v.as_str()
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| v.to_string())
-                            )
-                        }
-                    })
-                    .collect();
-                let actual = grpc_json($cli::new(ch.clone()).$fn(tonic::Request::new(req)).await);
-                let expected = ok_get(&app, &format!("{}?{}", $path, q.join("&"))).await;
-                assert_eq!(actual, expected, "{} round {round}", $id);
-                if $id == "Session.ListSessions" {
-                    assert_eq!(actual["sessions"].as_array().unwrap().len(), 1);
-                    if round == 0 {
-                        assert!(actual["page"]["hasMore"].as_bool().unwrap());
-                    } else {
-                        assert_ne!(actual["sessions"], prev["sessions"]);
-                    }
-                }
-                prev = actual;
-            }
+    macro_rules! pages {
+        ($($client:ident::$method:ident => $id:literal, $path:expr, $body:expr;)+) => {$(
+            assert_pages(&app, &ch, $id, $path, $body, |ch, body| Box::pin(async move {
+                let req = tonic::Request::new(serde_json::from_value(body).unwrap());
+                grpc_json($client::new(ch).$method(req).await)
+            })).await;
             covered.insert($id);
-        }};
+        )+};
+    }
+    macro_rules! unavailable {
+        ($($client:ident::$method:ident => $id:literal, $path:literal;)+) => {$(
+            assert_err(get_json(&app, $path).await, StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            let req = tonic::Request::new(Default::default());
+            assert_eq!(grpc_code($client::new(ch.clone()).$method(req).await), tonic::Code::Unavailable);
+            covered.insert($id);
+        )+};
     }
 
     let p = json!({"limit": 1, "cursor": ""});
     let dp = json!({"directory": dir, "page": p});
     let d = json!({"directory": dir});
     let sd = json!({"session": sess, "directory": dir});
-    check!(
-        SessionClient::list_sessions,
-        ListSessionsRequest,
-        "Session.ListSessions",
-        "/v2/sessions",
-        json!({"page": p})
-    );
-    check!(
-        AgentModelsClient::list_agent_models,
-        ListAgentModelsRequest,
-        "AgentModels.ListAgentModels",
-        "/v2/agent-models",
-        sd.clone()
-    );
+    pages! {
+        SessionClient::list_sessions => "Session.ListSessions", "/v2/sessions", json!({"page": p});
+        AgentModelsClient::list_agent_models => "AgentModels.ListAgentModels",
+            "/v2/agent-models", sd.clone();
+    }
     let rows = AgentModelsClient::new(ch.clone())
         .list_agent_models(pb::ListAgentModelsRequest::default())
         .await
@@ -559,190 +572,49 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         .agents;
     let general = rows.iter().find(|row| row.agent_id == "general").unwrap();
     assert_eq!(general.effort_source, pb::AgentEffortSource::None as i32);
-    check!(
-        CatalogClient::list_agents,
-        ListAgentsRequest,
-        "Catalog.ListAgents",
-        "/v2/agents",
-        dp.clone()
-    );
+    pages! {
+        CatalogClient::list_agents => "Catalog.ListAgents", "/v2/agents", dp.clone();
+    }
     // Without a provider or bundle manager both bindings report the same failure.
-    assert_err(
-        get_json(&app, "/v2/auth").await,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-    );
-    assert_eq!(
-        grpc_code(
-            AuthClient::new(ch.clone())
-                .list_provider_auth(pb::ListProviderAuthRequest::default())
-                .await
-        ),
-        tonic::Code::Unavailable,
-    );
-    covered.insert("Auth.ListProviderAuth");
-    assert_err(
-        get_json(&app, "/v2/auth/provider-types").await,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-    );
-    assert_eq!(
-        grpc_code(
-            AuthClient::new(ch.clone())
-                .list_provider_types(pb::ListProviderTypesRequest {})
-                .await
-        ),
-        tonic::Code::Unavailable,
-    );
-    covered.insert("Auth.ListProviderTypes");
-    check!(
-        BundleApiClient::list_bundle_apis,
-        ListBundleApisRequest,
-        "BundleApi.ListBundleApis",
-        "/v2/bundle-apis",
-        sd.clone()
-    );
-    assert_err(
-        get_json(&app, "/v2/bundle-registries").await,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-    );
-    assert_eq!(
-        grpc_code(
-            CatalogClient::new(ch.clone())
-                .list_bundle_registries(pb::ListBundleRegistriesRequest::default())
-                .await
-        ),
-        tonic::Code::Unavailable,
-    );
-    covered.insert("Catalog.ListBundleRegistries");
-    assert_err(
-        get_json(&app, "/v2/bundles").await,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-    );
-    assert_eq!(
-        grpc_code(
-            CatalogClient::new(ch.clone())
-                .list_bundles(pb::ListBundlesRequest::default())
-                .await
-        ),
-        tonic::Code::Unavailable,
-    );
-    covered.insert("Catalog.ListBundles");
-    check!(
-        CatalogClient::list_commands,
-        ListCommandsRequest,
-        "Catalog.ListCommands",
-        "/v2/commands",
-        dp.clone()
-    );
-    check!(
-        InteractionsClient::list_interactions,
-        ListInteractionsRequest,
-        "Interactions.ListInteractions",
-        "/v2/interactions",
-        json!({"session": sess, "directory": dir, "page": p})
-    );
-    check!(
-        AgentModelsClient::list_model_effort_preferences,
-        ListModelEffortPreferencesRequest,
-        "AgentModels.ListModelEffortPreferences",
-        "/v2/model-effort-preferences",
-        json!({})
-    );
-    check!(
-        CatalogClient::list_models,
-        ListModelsRequest,
-        "Catalog.ListModels",
-        "/v2/models",
-        dp.clone()
-    );
-    check!(
-        CatalogClient::list_permission_modes,
-        ListPermissionModesRequest,
-        "Catalog.ListPermissionModes",
-        "/v2/permission-modes",
-        sd
-    );
-    check!(
-        InteractionsClient::list_saved_rules,
-        ListSavedRulesRequest,
-        "Interactions.ListSavedRules",
-        "/v2/permissions/rules",
-        dp.clone()
-    );
-    check!(
-        ProjectClient::list_projects,
-        ListProjectsRequest,
-        "Project.ListProjects",
-        "/v2/projects",
-        json!({"page": p})
-    );
-    check!(
-        ProjectClient::list_project_directories,
-        ListProjectDirectoriesRequest,
-        "Project.ListProjectDirectories",
-        format!("/v2/projects/{proj}/directories"),
-        json!({"project": proj})
-    );
-    check!(
-        CatalogClient::list_providers,
-        ListProvidersRequest,
-        "Catalog.ListProviders",
-        "/v2/providers",
-        dp.clone()
-    );
-    check!(
-        PtyClient::list_shells,
-        ListShellsRequest,
-        "Pty.ListShells",
-        "/v2/pty/shells",
-        json!({})
-    );
-    check!(
-        EventsClient::list_events,
-        ListEventsRequest,
-        "Events.ListEvents",
-        format!("/v2/sessions/{sess}/events"),
-        json!({"session": sess, "limit": 1, "sinceSeq": "0"})
-    );
-    check!(
-        MessagesClient::list_messages,
-        ListMessagesRequest,
-        "Messages.ListMessages",
-        format!("/v2/sessions/{sess}/messages"),
-        json!({"session": sess, "page": p})
-    );
-    check!(
-        CatalogClient::list_skills,
-        ListSkillsRequest,
-        "Catalog.ListSkills",
-        "/v2/skills",
-        dp.clone()
-    );
-    check!(
-        CatalogClient::list_tools,
-        ListToolsRequest,
-        "Catalog.ListTools",
-        "/v2/tools",
-        dp.clone()
-    );
-    check!(
-        CatalogClient::list_tui_extensions,
-        ListTuiExtensionsRequest,
-        "Catalog.ListTuiExtensions",
-        "/v2/tui-extensions",
-        d.clone()
-    );
-
-    check!(
-        InteractionsClient::list_session_grants,
-        ListSessionGrantsRequest,
-        "Interactions.ListSessionGrants",
-        "/v2/permissions/grants",
-        json!({"session": sess, "page": p})
-    );
+    unavailable! {
+        AuthClient::list_provider_auth => "Auth.ListProviderAuth", "/v2/auth";
+        AuthClient::list_provider_types => "Auth.ListProviderTypes", "/v2/auth/provider-types";
+    }
+    pages! {
+        BundleApiClient::list_bundle_apis => "BundleApi.ListBundleApis", "/v2/bundle-apis", sd.clone();
+    }
+    unavailable! {
+        CatalogClient::list_bundle_registries => "Catalog.ListBundleRegistries",
+            "/v2/bundle-registries";
+        CatalogClient::list_bundles => "Catalog.ListBundles", "/v2/bundles";
+    }
+    pages! {
+        CatalogClient::list_commands => "Catalog.ListCommands", "/v2/commands", dp.clone();
+        InteractionsClient::list_interactions => "Interactions.ListInteractions",
+            "/v2/interactions", json!({"session": sess, "directory": dir, "page": p});
+        AgentModelsClient::list_model_effort_preferences => "AgentModels.ListModelEffortPreferences",
+            "/v2/model-effort-preferences", json!({});
+        CatalogClient::list_models => "Catalog.ListModels", "/v2/models", dp.clone();
+        CatalogClient::list_permission_modes => "Catalog.ListPermissionModes",
+            "/v2/permission-modes", sd;
+        InteractionsClient::list_saved_rules => "Interactions.ListSavedRules",
+            "/v2/permissions/rules", dp.clone();
+        ProjectClient::list_projects => "Project.ListProjects", "/v2/projects", json!({"page": p});
+        ProjectClient::list_project_directories => "Project.ListProjectDirectories",
+            &format!("/v2/projects/{proj}/directories"), json!({"project": proj});
+        CatalogClient::list_providers => "Catalog.ListProviders", "/v2/providers", dp.clone();
+        PtyClient::list_shells => "Pty.ListShells", "/v2/pty/shells", json!({});
+        EventsClient::list_events => "Events.ListEvents",
+            &format!("/v2/sessions/{sess}/events"), json!({"session": sess, "limit": 1, "sinceSeq": "0"});
+        MessagesClient::list_messages => "Messages.ListMessages",
+            &format!("/v2/sessions/{sess}/messages"), json!({"session": sess, "page": p});
+        CatalogClient::list_skills => "Catalog.ListSkills", "/v2/skills", dp.clone();
+        CatalogClient::list_tools => "Catalog.ListTools", "/v2/tools", dp.clone();
+        CatalogClient::list_tui_extensions => "Catalog.ListTuiExtensions",
+            "/v2/tui-extensions", d.clone();
+        InteractionsClient::list_session_grants => "Interactions.ListSessionGrants",
+            "/v2/permissions/grants", json!({"session": sess, "page": p});
+    }
 
     // Device management needs the loopback peer metadata that a listener
     // normally inserts. Use the same peer on the in-process HTTP request.
@@ -1034,7 +906,7 @@ async fn v2_grpc_parity_suite_1() {
 
 #[tokio::test]
 async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_length_replace() {
-    use hya_native_v3_wire::domain::{Event, MessageId, PartId, Role, SessionId, SessionKind};
+    use hya_native_v3_wire::domain::{Event, MessageId, PartId, Role, SessionId};
     use sqlx::Connection as _;
 
     let dir = std::env::temp_dir().join(format!("hya-msg-cache-parity-{}", SessionId::new()));
@@ -1052,36 +924,13 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
             .await
             .unwrap();
         seed_store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![
-                    Event::SessionCreated {
-                        session,
-                        parent: None,
-                        agent: "build".into(),
-                        model: "fake".into(),
-                        workdir: "/tmp".into(),
-                        project: None,
-                        kind: SessionKind::Project,
-                    },
-                    Event::MessageStarted {
-                        session,
-                        message: user_msg,
-                        role: Role::User,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::TextStart {
-                        session,
-                        message: user_msg,
-                        part: user_part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: user_msg,
-                        part: user_part,
-                        delta: "AAAA".into(),
-                    },
+                    crate::events::project_session(session, None, "build", "fake", "/tmp"),
+                    crate::events::started(session, user_msg, Role::User),
+                    crate::events::text_start(session, user_msg, user_part),
+                    crate::events::text_delta(session, user_msg, user_part, "AAAA".into()),
                     Event::MessageStarted {
                         session,
                         message: asst_msg,
@@ -1089,29 +938,12 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
                         agent: Some("build".into()),
                         model: None,
                     },
-                    Event::TextStart {
-                        session,
-                        message: asst_msg,
-                        part: asst_part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message: asst_msg,
-                        part: asst_part,
-                        delta: "1111".into(),
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message: asst_msg,
-                        role: Role::Assistant,
-                        finish: FinishReason::Stop,
-                        cause: None,
-                        tokens: None,
-                    },
+                    crate::events::text_start(session, asst_msg, asst_part),
+                    crate::events::text_delta(session, asst_msg, asst_part, "1111".into()),
+                    crate::events::finished(session, asst_msg, Role::Assistant, FinishReason::Stop),
                 ],
             )
-            .await
-            .unwrap();
+            .await;
         let _ = seed_store.drain_for_exit(Duration::from_secs(5)).await;
     }
 
@@ -1158,25 +990,14 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
     // Apply equal-byte-length `TextReplace` keeping `time_updated`, part ID,
     // parts count, and text byte length identical.
     store
-        .append_events(
+        .append_batch_ok(
             session,
             vec![
-                Event::TextReplace {
-                    session,
-                    message: user_msg,
-                    part: user_part,
-                    text: "BBBB".into(),
-                },
-                Event::TextReplace {
-                    session,
-                    message: asst_msg,
-                    part: asst_part,
-                    text: "2222".into(),
-                },
+                crate::events::text_replace(session, user_msg, user_part, "BBBB".into()),
+                crate::events::text_replace(session, asst_msg, asst_part, "2222".into()),
             ],
         )
-        .await
-        .unwrap();
+        .await;
 
     let http_after = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
     let grpc_after = grpc_json(

@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
 
 use std::collections::{HashMap, HashSet};
@@ -16,16 +17,16 @@ use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hya_backend::core_kernel::CoreError;
-use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
-    Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,
-    TodoStatus, TokenUsage, ToolPartState,
+    Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part, PartId,
+    PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem, TodoStatus,
+    TokenUsage, ToolPartState,
 };
 use serde_json::json;
 use tokio::sync::{Notify, broadcast};
@@ -48,36 +49,19 @@ async fn text_tool_result_text_round_trip_and_order() {
     let provider = FakeProvider::scripted_turns(vec![
         vec![
             FakeStep::Text("I'll read it".into()),
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: read_input.clone(),
-            },
+            FakeStep::tool("read", read_input.clone()),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("The file says 42 lines".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("The file says 42 lines"),
     ]);
     let engine =
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Read"], &[]))
             .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "read foo.txt".into()).await;
     engine
-        .admit_user_prompt(session, "read foo.txt".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
 
     let events = engine.store().replay(session).await.unwrap();
     assert!(events.iter().any(|res| {
@@ -118,37 +102,20 @@ async fn text_tool_result_text_round_trip_and_order() {
 async fn turn_continues_past_twenty_five_tool_rounds() {
     let dir = support::TestDir::new("turn-26-rounds");
     let mut scripts: Vec<_> = (0..26)
-        .map(|_| {
-            vec![
-                FakeStep::ToolCall {
-                    name: "unknown".into(),
-                    input: json!({}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ]
-        })
+        .map(|_| FakeStep::tool_round("unknown", json!({})))
         .collect();
-    scripts.push(vec![
-        FakeStep::Text("continued after twenty-five tool rounds".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    scripts.push(FakeStep::text_round(
+        "continued after twenty-five tool rounds",
+    ));
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted_turns(scripts)),
         PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    engine
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     assert_eq!(
         support::assistant_text(&engine, session).await,
         "continued after twenty-five tool rounds"
@@ -160,10 +127,9 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
 
     // 1. Pre-cancelled turn finishes Cancelled.
     let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(vec![vec![
-            FakeStep::Text("hi".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]])),
+        Arc::new(FakeProvider::scripted_turns(vec![FakeStep::text_round(
+            "hi",
+        )])),
         PermissionPolicy::default(),
     )
     .await;
@@ -202,13 +168,8 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let proj = engine.store().read_projection(session).await.unwrap();
     assert_eq!(
         proj.session
@@ -228,10 +189,7 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "no-such-model", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hello".into()).await;
     assert!(
         engine
             .run_turn(
@@ -258,22 +216,10 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let dir = support::TestDir::new("turn-rewrite");
     let provider = Arc::new(
         FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::Text("detail across the earlier turn ".repeat(7_000)),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("## Changes made\nCompacted first turn".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("second".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("third".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("detail across the earlier turn ".repeat(7_000)),
+            FakeStep::text_round("## Changes made\nCompacted first turn"),
+            FakeStep::text_round("second"),
+            FakeStep::text_round("third"),
         ])
         .with_max_context(40_000),
     );
@@ -282,14 +228,8 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let agent = support::agent_spec("build", "fake", dir.path());
 
     for prompt in ["ORIGINAL_PROMPT_0", "NEXT_PROMPT_1", "THIRD_PROMPT"] {
-        engine
-            .admit_user_prompt(session, prompt.into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.admit_ok(session, prompt.into()).await;
+        engine.run_turn_ok(session, &agent).await;
     }
 
     let envelopes = engine.replay(session).await.unwrap();
@@ -402,16 +342,16 @@ impl Provider for OpaqueReasoningRoute {
                 message,
                 part,
                 ..
-            }) => Ok(Event::ReasoningEnd {
+            }) => Ok(crate::events::reasoning_end(
                 session,
                 message,
                 part,
-                provider_data: Some(json!({
+                Some(json!({
                     "type": "reasoning",
                     "id": part.to_string(),
                     "encrypted_content": blob,
                 })),
-            }),
+            )),
             other => other,
         })))
     }
@@ -485,18 +425,12 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
         .map(|step| {
             vec![
                 FakeStep::Reasoning(format!("thinking step {step}")),
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({ "path": path }),
-                },
+                FakeStep::tool("read", json!({ "path": path })),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ]
         })
         .collect();
-    scripts.push(vec![
-        FakeStep::Text("done".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    scripts.push(FakeStep::text_round("done"));
     let route = CompactTokenizerRoute {
         inner: OpaqueReasoningRoute {
             inner: FakeProvider::scripted_turns(scripts),
@@ -508,21 +442,10 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
     let engine =
         support::engine_with_provider(Arc::new(route), crate::common::policy(&["Read"], &[])).await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "work".into()).await;
     engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     assert!(rewrite_count(&engine.replay(session).await.unwrap()) > 0);
 }
 
@@ -579,23 +502,11 @@ async fn invalid_tool_argument_json_fails_without_running() {
     let dir = support::TestDir::new("turn-bad-json");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: decoded(r#"{"filePath":"a"#),
-            },
+            FakeStep::tool("read", decoded(r#"{"filePath":"a"#)),
             FakeStep::Finish(FinishReason::Length),
         ],
-        vec![
-            FakeStep::ToolCall {
-                name: "optional".into(),
-                input: decoded(r#"{"note":"a"}}"#),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round("optional", decoded(r#"{"note":"a"}}"#)),
+        FakeStep::text_round("done"),
     ]));
     let tools = support::stand_in_registry();
     let optional = Arc::new(Optional::default());
@@ -607,21 +518,10 @@ async fn invalid_tool_argument_json_fails_without_running() {
     )
     .await;
     let session = support::create_root_session(&engine, "general", "fake", dir.path()).await;
+    engine.admit_ok(session, "call".into()).await;
     engine
-        .admit_user_prompt(session, "call".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("general", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(session, &support::agent_spec("general", "fake", dir.path()))
+        .await;
     assert_eq!(optional.0.load(Ordering::SeqCst), 0);
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
@@ -667,15 +567,7 @@ struct GatedDeltaProvider {
 
 #[async_trait]
 impl Provider for GatedDeltaProvider {
-    fn id(&self) -> &str {
-        "gated-delta"
-    }
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("gated-delta", streaming_tool_calls: true);
     async fn stream(
         &self,
         req: CompletionRequest,
@@ -685,36 +577,11 @@ impl Provider for GatedDeltaProvider {
         *self.request.lock().unwrap() = Some(req);
         let part = PartId::new();
         let events = vec![
-            Event::TextStart {
-                session,
-                message,
-                part,
-            },
-            Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: "hello".into(),
-            },
-            Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: " world".into(),
-            },
-            Event::TextEnd {
-                session,
-                message,
-                part,
-            },
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::text_start(session, message, part),
+            crate::events::text_delta(session, message, part, "hello".into()),
+            crate::events::text_delta(session, message, part, " world".into()),
+            crate::events::text_end(session, message, part),
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         ];
         let release = Arc::clone(&self.release);
         Ok(Box::pin(stream::unfold(
@@ -737,15 +604,7 @@ struct PartialFailureProvider;
 
 #[async_trait]
 impl Provider for PartialFailureProvider {
-    fn id(&self) -> &str {
-        "partial-failure"
-    }
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("partial-failure", streaming_tool_calls: true);
     async fn stream(
         &self,
         _req: CompletionRequest,
@@ -755,29 +614,22 @@ impl Provider for PartialFailureProvider {
         let reasoning = PartId::new();
         let part = PartId::new();
         Ok(Box::pin(stream::iter([
-            Ok(Event::ReasoningStart {
+            Ok(crate::events::reasoning_start(
+                session, message, reasoning, None,
+            )),
+            Ok(crate::events::reasoning_delta(
                 session,
                 message,
-                part: reasoning,
-                reason: None,
-            }),
-            Ok(Event::ReasoningDelta {
-                session,
-                message,
-                part: reasoning,
-                delta: "partial thought".into(),
-            }),
-            Ok(Event::TextStart {
-                session,
-                message,
-                part,
-            }),
-            Ok(Event::TextDelta {
+                reasoning,
+                "partial thought".into(),
+            )),
+            Ok(crate::events::text_start(session, message, part)),
+            Ok(crate::events::text_delta(
                 session,
                 message,
                 part,
-                delta: "partial".into(),
-            }),
+                "partial".into(),
+            )),
             Err(ProviderError::Decode("invalid event payload".into())),
         ])))
     }
@@ -811,26 +663,12 @@ async fn live_delta_flood_does_not_lag_host_observers() {
     let lifecycle = Envelope {
         seq: hya_native_v3_wire::domain::EventSeq(1),
         ts_millis: 0,
-        event: Event::TextStart {
-            session,
-            message,
-            part,
-        },
+        event: crate::events::text_start(session, message, part),
     };
     engine.publish_envelopes(vec![lifecycle.clone()]);
     let deltas = [
-        Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: "text".into(),
-        },
-        Event::ReasoningDelta {
-            session,
-            message,
-            part,
-            delta: "reason".into(),
-        },
+        crate::events::text_delta(session, message, part, "text".into()),
+        crate::events::reasoning_delta(session, message, part, "reason".into()),
         Event::ToolInputDelta {
             session,
             message,
@@ -875,10 +713,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
         .await,
     );
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "stream".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "stream".into()).await;
     let mut live = engine.bus().subscribe_stream();
     let runner = engine.clone();
     let agent = support::agent_spec("build", "fake", dir.path());
@@ -922,18 +757,10 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "reasoning".into()).await;
     engine
-        .admit_user_prompt(session, "reasoning".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let replay = engine.store().replay(session).await.unwrap();
     assert_eq!(
         replay
@@ -961,10 +788,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     .await;
     let session =
         support::create_root_session(&engine, "build", "partial-failure", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "fail".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "fail".into()).await;
     assert!(
         engine
             .run_turn(
@@ -1037,17 +861,8 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
     let resume = Arc::new(Notify::new());
     let provider = GatedArgsProvider {
         inner: FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: input.clone(),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::tool_round("read", input.clone()),
+            FakeStep::text_round("done"),
         ]),
         resume: Arc::clone(&resume),
     };
@@ -1056,10 +871,7 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
             .await,
     );
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "read".into()).await;
     let mut live = engine.bus().subscribe_stream();
     let runner = engine.clone();
     let agent = support::agent_spec("build", "fake", dir.path());
@@ -1177,18 +989,10 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
         .copy_messages_to_session(session, &source, None)
         .await
         .unwrap();
+    engine.admit_ok(session, "continue".into()).await;
     engine
-        .admit_user_prompt(session, "continue".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let captured = request.lock().unwrap();
     let sent = captured
         .as_ref()
@@ -1283,15 +1087,12 @@ async fn make_team_session(
     agent: &str,
 ) -> SessionId {
     engine
-        .create(CreateSession {
+        .create(crate::fixtures::project(
             parent,
-            agent: AgentName::new(agent),
-            model: ModelRef::new("hya/offline"),
-            workdir: "/tmp".into(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+            agent,
+            "hya/offline",
+            "/tmp",
+        ))
         .await
         .unwrap()
 }
@@ -1355,10 +1156,7 @@ async fn concurrent_turns_serialize_queued_cancel_and_claim_error() {
 
     // 2. Concurrent run_turn serializes; a queued turn can be cancelled before starting.
     provider.gate(root);
-    engine
-        .admit_user_prompt(root, "first".into())
-        .await
-        .unwrap();
+    engine.admit_ok(root, "first".into()).await;
     let first = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
@@ -1407,24 +1205,15 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     let store = SessionStore::connect_memory().await.unwrap();
     let call_todo = |input: serde_json::Value| {
         vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "todo".into(),
-                    input,
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text("ok".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::tool_round("todo", input),
+            FakeStep::text_round("ok"),
         ]
     };
     let make_engine = |script: Vec<Vec<FakeStep>>| {
         let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
         support::fixture_engine(
             store.clone(),
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(script)))),
+            FakeProvider::scripted_turns(script).router(),
             support::builtin_test_runtime(),
             perm,
             EventBus::default(),
@@ -1432,14 +1221,8 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     };
     async fn run(engine: &SessionEngine, session: SessionId, workdir: &Path) {
         let agent = support::agent_spec("build", "fake", workdir);
-        engine
-            .admit_user_prompt(session, "go".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "go".into()).await;
+        engine.run_turn_ok(session, &agent).await;
     }
 
     let first = make_engine(call_todo(json!({"ops": [
@@ -1494,12 +1277,7 @@ async fn slow_event_observer_does_not_block_append_events() {
     }
 
     impl hya_backend::engine::NativeHook for BlockingObserver {
-        fn id(&self) -> &str {
-            "blocking-observer"
-        }
-        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-            &[hya_backend::tool::host_runtime::HookPoint::EventObserve]
-        }
+        crate::doubles::hook!("blocking-observer", EventObserve);
         fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
             if matches!(envelope.event, Event::Extension { .. })
                 && let Some(tx) = self.entered_tx.lock().unwrap().take()
@@ -1529,12 +1307,7 @@ async fn slow_event_observer_does_not_block_append_events() {
         engine.emit_for_actor(
             None,
             session,
-            Event::Extension {
-                session,
-                bundle: "acme/slow".into(),
-                kind: "first".into(),
-                payload: json!({}),
-            },
+            crate::events::extension(session, "acme/slow".into(), "first".into(), json!({})),
         ),
     )
     .await
@@ -1553,12 +1326,7 @@ async fn slow_event_observer_does_not_block_append_events() {
         engine.emit_for_actor(
             None,
             session,
-            Event::Extension {
-                session,
-                bundle: "acme/slow".into(),
-                kind: "second".into(),
-                payload: json!({}),
-            },
+            crate::events::extension(session, "acme/slow".into(), "second".into(), json!({})),
         ),
     )
     .await

@@ -37,7 +37,6 @@ pub(super) fn registrations(
     oauth_flows: &Arc<Flows>,
 ) -> anyhow::Result<Vec<NativeKind>> {
     use w::handshake::registration::Descriptor;
-    let peer = Peer::new(loaded);
     let mut flows = std::collections::HashMap::new();
     for reg in &loaded.description.registrations {
         if let Some(Descriptor::Oauth(facts)) = &reg.descriptor {
@@ -76,8 +75,7 @@ pub(super) fn registrations(
             bundle.identity().id
         );
         let codec = Arc::new(Codec {
-            _gen: loaded.clone(),
-            peer: peer.clone(),
+            peer: Peer::Lazy(Arc::clone(loaded)),
             handle: reg.handle,
             facts: facts.clone(),
             replay: replay_policy(facts.reasoning_replay)?,
@@ -116,7 +114,6 @@ fn encode_err(e: impl std::fmt::Display) -> ProviderError {
 }
 
 struct Codec {
-    _gen: Arc<LazyLoaded>,
     peer: Peer,
     handle: u64,
     facts: p::ProtocolRegistration,
@@ -315,7 +312,6 @@ struct EncoderCache {
 }
 
 struct Encoder {
-    _gen: Arc<LazyLoaded>,
     peer: Peer,
     protocol: u64,
     cache: EncoderCache,
@@ -398,7 +394,6 @@ impl HostEncoder for Encoder {
 impl HostProtocol for Codec {
     fn encoder(&self) -> Box<dyn HostEncoder> {
         Box::new(Encoder {
-            _gen: self._gen.clone(),
             peer: self.peer.clone(),
             protocol: self.handle,
             cache: EncoderCache::default(),
@@ -419,7 +414,7 @@ impl HostProtocol for Codec {
             if handle == 0 { return Err(wire_err("native codec returned a zero decoder handle")); }
             let (client, encoding) = self.peer.resolve(true).await.map_err(wire_err)?;
             let mut dec = Decoder {
-                _gen: self._gen.clone(), peer: self.peer.clone(), client: client.clone(), encoding,
+                peer: self.peer.clone(), client: client.clone(), encoding,
                 session, message, handle, conduit: None, pending: None, runtime: tokio::runtime::Handle::current(),
             };
             let conduit = client.take_conduit(reply.message.durable_conduit).map_err(|c| wire_err(rpc_error(c.into())))?;
@@ -481,7 +476,6 @@ impl HostProtocol for Codec {
 }
 
 struct Decoder {
-    _gen: Arc<LazyLoaded>,
     peer: Peer,
     client: crate::tool_loader::V3Client,
     encoding: u32,
@@ -507,14 +501,8 @@ impl Drop for Decoder {
         if let Some(call) = self.pending.take() {
             self.client.cancel(call.id());
             drop(self.conduit.take());
-            let (peer, gen_, handle, session) = (
-                self.peer.clone(),
-                self._gen.clone(),
-                self.handle,
-                self.session,
-            );
+            let (peer, handle, session) = (self.peer.clone(), self.handle, self.session);
             self.runtime.spawn(async move {
-                let _g = gen_;
                 call.wait().await;
                 release_decoder(&peer, handle, session);
             });
@@ -774,7 +762,6 @@ mod oauth {
     }
 
     pub(super) struct Flow {
-        _gen: Arc<LazyLoaded>,
         peer: Peer,
         handle: u64,
         revision: u32,
@@ -831,8 +818,7 @@ mod oauth {
                 .map_or(1, |e| e.revision);
             Ok(Arc::new(Self {
                 revision,
-                peer: Peer::new(&gen_),
-                _gen: gen_,
+                peer: Peer::Lazy(gen_),
                 handle,
                 facts,
                 origins: Arc::new(origins),

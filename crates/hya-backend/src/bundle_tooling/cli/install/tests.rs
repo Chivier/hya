@@ -51,7 +51,7 @@ fn install_confirmation_and_preview_formatting() {
 }
 
 mod remote;
-mod sigstore_fixture;
+use crate::sigstore_fixture::{BUNDLE_CLAIMS, signed_fixture};
 
 #[tokio::test]
 async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
@@ -122,7 +122,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
         )
     };
     let archive = crate::bundle_tooling::write_public_package(&source(MANIFEST)).unwrap();
-    let (root, signature) = sigstore_fixture::signed_fixture(&archive);
+    let (root, signature) = signed_fixture(&archive, BUNDLE_CLAIMS, false);
     std::fs::write("root.json", root).unwrap();
     std::fs::write("good.sigstore.json", &signature).unwrap();
     std::fs::write("bad.sigstore.json", "{}").unwrap();

@@ -372,7 +372,7 @@ pub(super) fn notice(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, PartId, SessionId, ToolCallId};
+    use hya_native_v3_wire::domain::{Envelope, EventSeq, PartId, SessionId, ToolCallId};
     use serde_json::json;
 
     #[test]
@@ -427,13 +427,7 @@ mod tests {
         p.apply(&Envelope {
             seq: EventSeq(1),
             ts_millis: 1,
-            event: Event::MessageStarted {
-                session: SessionId::new(),
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(SessionId::new(), message, Role::Assistant),
         });
         let row = &mut p.session.messages[0];
         for parts in steps {
@@ -576,11 +570,7 @@ mod tests {
         assert!(hint.ends_with(RECALL));
         assert!(!hint.contains("EXAMPLE"));
         for event in system_message_events(session, MessageId::new(), hint) {
-            p.apply(&Envelope {
-                seq: EventSeq(p.last_seq + 1),
-                ts_millis: 2,
-                event,
-            });
+            p.apply(&crate::events::envelope(EventSeq(p.last_seq + 1), 2, event));
         }
         let args = (
             &"build".into(),
@@ -647,12 +637,11 @@ mod tests {
             *state = native("input");
         }
         let (p, m) = project(vec![vec![part]]);
-        let schema = ToolSchema {
-            name: "catalog".into(),
-            description: "UNTRUSTED".into(),
-            input_schema: json!({"properties":{"id":{},"size":{}},"required":["id"]}),
-            output_schema: None,
-        };
+        let schema = crate::fixtures::tool(
+            "catalog",
+            "UNTRUSTED",
+            json!({"properties":{"id":{},"size":{}},"required":["id"]}),
+        );
         let hint = notice(&p, m, &[schema]).unwrap();
         assert!(hint.contains("catalog(id, size?)"));
         assert!(!hint.contains("UNTRUSTED"));

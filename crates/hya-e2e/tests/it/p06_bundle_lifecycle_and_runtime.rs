@@ -113,9 +113,7 @@ async fn bundle_cli_agent_plugin_schemas_and_claude(env: E2eEnv) -> E2eEnv {
             .to_string()
             .contains(PUB_AGENT)
     );
-    env.fake
-        .push_scripts([text_step("BUNDLE_AGENT_OK")])
-        .unwrap();
+    env.fake.push_scripts([text_step("BUNDLE_AGENT_OK")]);
     let pub_session = env.create_session_with_agent(PUB_AGENT).await.unwrap();
     env.prompt(pub_session, "hello from bundle agent")
         .await
@@ -161,33 +159,31 @@ resources:
         ],
     );
     write_and_install(&env, tmp.path(), "plugin-e2e.hyabundle", &plugin_source);
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("skill", json!({"name": "plugin-help"})),
-            text_step("PLUGIN_SKILL_OK"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("skill", json!({"name": "plugin-help"})),
+        text_step("PLUGIN_SKILL_OK"),
+    ]);
     let s_plug = env.create_session().await.unwrap();
     env.prompt(s_plug, "load plugin-help").await.unwrap();
     assert!(
-        fake_requests_from(&env.fake.requests().unwrap(), before + 1)
+        env.fake
+            .request_text_from(before + 1)
             .contains("PLUGIN_STATIC_SKILL_MARKER")
     );
     uninstall(&env, "acme/plugin-e2e");
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("skill", json!({"name": "plugin-help"})),
-            text_step("PLUGIN_SKILL_GONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("skill", json!({"name": "plugin-help"})),
+        text_step("PLUGIN_SKILL_GONE"),
+    ]);
     let s_plug2 = env.create_session().await.unwrap();
     env.prompt(s_plug2, "load removed plugin-help")
         .await
         .unwrap();
     assert!(
-        fake_requests_from(&env.fake.requests().unwrap(), before + 1)
+        env.fake
+            .request_text_from(before + 1)
             .contains("skill not found: plugin-help")
     );
 
@@ -260,17 +256,16 @@ for line in sys.stdin:
     ] {
         assert!(info_schema.lines().any(|l| l == expected), "{info_schema}");
     }
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({"path": "db://rows/42"})),
-            text_step("SCHEMA_SURFACED"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({"path": "db://rows/42"})),
+        text_step("SCHEMA_SURFACED"),
+    ]);
     let s_schema = env.create_session_with_agent("schema-lead").await.unwrap();
     env.prompt(s_schema, "surface schema").await.unwrap();
     assert!(
-        fake_requests_from(&env.fake.requests().unwrap(), before + 1)
+        env.fake
+            .request_text_from(before + 1)
             .contains("BUNDLE_SCHEMA_READ_EXECUTED")
     );
     let runtime_schemas = env.get_json("/v2/runtime/schemas").await.unwrap();
@@ -327,45 +322,38 @@ for line in sys.stdin:
             claude_root.to_str().unwrap(),
         ])
         .unwrap();
-    assert!(
-        claude_install.status.success(),
-        "{}",
-        String::from_utf8_lossy(&claude_install.stderr)
-    );
+    crate::common::assert_success(&claude_install);
     std::fs::remove_dir_all(&claude_root).unwrap();
 
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({"path": "README.md"})),
-            tool_step("skill", json!({"name": "claude-help"})),
-            text_step("CLAUDE_IMPORTED"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({"path": "README.md"})),
+        tool_step("skill", json!({"name": "claude-help"})),
+        text_step("CLAUDE_IMPORTED"),
+    ]);
     let s_claude = env.create_session().await.unwrap();
     env.prompt(s_claude, "use imported hook and skill")
         .await
         .unwrap();
-    let claude_followup = fake_requests_from(&env.fake.requests().unwrap(), before + 2);
+    let claude_followup = env.fake.request_text_from(before + 2);
     assert!(
         claude_followup.contains("CLAUDE_PACKAGED_GUARD")
             && claude_followup.contains("CLAUDE_PACKAGED_SKILL"),
         "{claude_followup}"
     );
     uninstall(&env, "claude/claude-e2e");
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("skill", json!({"name": "claude-help"})),
-            text_step("CLAUDE_REMOVED"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("skill", json!({"name": "claude-help"})),
+        text_step("CLAUDE_REMOVED"),
+    ]);
     let s_claude2 = env.create_session().await.unwrap();
     env.prompt(s_claude2, "use removed claude skill")
         .await
         .unwrap();
     assert!(
-        fake_requests_from(&env.fake.requests().unwrap(), before + 1)
+        env.fake
+            .request_text_from(before + 1)
             .contains("skill not found: claude-help")
     );
     env
@@ -426,36 +414,32 @@ resources:
     assert!(activation.contains(&format!(
         "activation: published in the backend (pid {original_pid})"
     )));
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("process-fixture__echo", json!({"msg": "native"})),
-            tool_step(
-                "process-fixture__mcp__echo__group__ping",
-                json!({"msg": "BUNDLE_MCP_EXECUTED"}),
-            ),
-            text_step("BOTH_FINISHED"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("process-fixture__echo", json!({"msg": "native"})),
+        tool_step(
+            "process-fixture__mcp__echo__group__ping",
+            json!({"msg": "BUNDLE_MCP_EXECUTED"}),
+        ),
+        text_step("BOTH_FINISHED"),
+    ]);
     let s1 = env.create_session().await.unwrap();
     env.prompt(s1, "execute native + MCP").await.unwrap();
-    let followup = fake_requests_from(&env.fake.requests().unwrap(), before + 2);
+    let followup = env.fake.request_text_from(before + 2);
     assert!(
         followup.contains("BUNDLE_PROCESS_EXECUTED")
             && followup.contains("echo:BUNDLE_MCP_EXECUTED")
     );
     uninstall(&env, "acme/process-fixture");
 
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("process-fixture__echo", json!({})),
-            text_step("REMOVED"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("process-fixture__echo", json!({})),
+        text_step("REMOVED"),
+    ]);
     let s1_after = env.create_session().await.unwrap();
     env.prompt(s1_after, "removed tool").await.unwrap();
-    let after_rm = fake_requests_from(&env.fake.requests().unwrap(), before + 1);
+    let after_rm = env.fake.request_text_from(before + 1);
     assert!(
         !after_rm.contains("BUNDLE_PROCESS_EXECUTED")
             && (after_rm.contains("unknown tool") || after_rm.contains("not found"))
@@ -512,26 +496,24 @@ for line in sys.stdin:
         ],
     );
     write_and_install(&env, tmp.path(), "private.hyabundle", &private_source);
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("echo", json!({"msg": "PRIVATE_PROCESS_EXECUTED"})),
-            tool_step("remote__ping", json!({"msg": "PRIVATE_MCP_EXECUTED"})),
-            text_step("OWNER_DONE"),
-            tool_step("echo", json!({"msg": "QUIET_PROCESS_EXECUTED"})),
-            text_step("QUIET_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("echo", json!({"msg": "PRIVATE_PROCESS_EXECUTED"})),
+        tool_step("remote__ping", json!({"msg": "PRIVATE_MCP_EXECUTED"})),
+        text_step("OWNER_DONE"),
+        tool_step("echo", json!({"msg": "QUIET_PROCESS_EXECUTED"})),
+        text_step("QUIET_DONE"),
+    ]);
     let owner = env.create_session_with_agent("owner-agent").await.unwrap();
     env.prompt(owner, "owner turn").await.unwrap();
-    let owner_f = fake_requests_from(&env.fake.requests().unwrap(), before + 2);
+    let owner_f = env.fake.request_text_from(before + 2);
     assert!(
         owner_f.contains("OWNER_HOOK_EXECUTED") && owner_f.contains("echo:PRIVATE_MCP_EXECUTED")
     );
-    let quiet_before = env.fake.requests().unwrap().len();
+    let quiet_before = env.fake.request_count();
     let quiet = env.create_session_with_agent("quiet-agent").await.unwrap();
     env.prompt(quiet, "quiet turn").await.unwrap();
-    let quiet_f = fake_requests_from(&env.fake.requests().unwrap(), quiet_before + 1);
+    let quiet_f = env.fake.request_text_from(quiet_before + 1);
     assert!(quiet_f.contains("QUIET_PROCESS_EXECUTED") && !quiet_f.contains("OWNER_HOOK_EXECUTED"));
     uninstall(&env, "acme/private-process");
 
@@ -556,17 +538,16 @@ runtime: { kind: js, mode: managed, entry: extensions/runtime.js }
         ],
     );
     write_and_install(&env, tmp.path(), "js-plugin.hyabundle", &js_source);
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("js-plugin__echo", json!({})),
-            text_step("JS_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("js-plugin__echo", json!({})),
+        text_step("JS_DONE"),
+    ]);
     let s_js = env.create_session().await.unwrap();
     env.prompt(s_js, "run js plugin").await.unwrap();
     assert!(
-        fake_requests_from(&env.fake.requests().unwrap(), before + 1)
+        env.fake
+            .request_text_from(before + 1)
             .contains("AGENTLESS_JS_EXECUTED")
     );
     uninstall(&env, "acme/js-plugin");
@@ -614,15 +595,14 @@ for line in sys.stdin:
     );
     write_and_install(&env, tmp.path(), "lineage.hyabundle", &lineage_source);
     write_and_install(&env, tmp.path(), "team.hyabundle", &team_source);
-    let before = env.fake.requests().unwrap().len();
+    let before = env.fake.request_count();
     env.fake
-        .push_scripts([text_step("TEAM_DONE"), text_step("MAIN_DONE")])
-        .unwrap();
+        .push_scripts([text_step("TEAM_DONE"), text_step("MAIN_DONE")]);
     let s_team = env.create_session_with_agent("team-agent").await.unwrap();
     env.prompt(s_team, "bundle agent turn").await.unwrap();
     let s_main = env.create_session().await.unwrap();
     env.prompt(s_main, "main agent turn").await.unwrap();
-    let reqs = env.fake.requests().unwrap();
+    let reqs = env.fake.requests();
     assert!(
         reqs[before]
             .to_string()
@@ -678,13 +658,13 @@ for line in sys.stdin:
         ],
     );
     write_and_install(&env, tmp.path(), "fallback.hyabundle", &fallback_source);
-    let before = env.fake.requests().unwrap().len();
-    env.fake.push_scripts([text_step("RECOVERED")]).unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([text_step("RECOVERED")]);
     let s_fb = env.create_session().await.unwrap();
     let turn = env.prompt(s_fb, "route me").await.unwrap();
     assert!(turn.error_message.is_empty(), "{}", turn.error_message);
     assert!(
-        env.fake.requests().unwrap()[before]
+        env.fake.requests()[before]
             .to_string()
             .contains("ORIGINAL_MODEL=fake/model")
     );
@@ -711,18 +691,16 @@ for line in sys.stdin:
         original_config.replace("[plugins]", &declaration),
     )
     .unwrap();
-    let before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("live-config__echo", json!({})),
-            text_step("CONFIG_RELOADED"),
-            text_step("CONFIG_DISABLED"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("live-config__echo", json!({})),
+        text_step("CONFIG_RELOADED"),
+        text_step("CONFIG_DISABLED"),
+    ]);
     env.prompt(s1_after, "use newly configured tool")
         .await
         .unwrap();
-    let req_with_cfg = &env.fake.requests().unwrap()[before];
+    let req_with_cfg = &env.fake.requests()[before];
     assert!(
         req_with_cfg["tools"]
             .as_array()
@@ -738,7 +716,7 @@ for line in sys.stdin:
 
     std::fs::write(&config_path, original_config).unwrap();
     env.prompt(s1_after, "after config removal").await.unwrap();
-    let last_req = env.fake.requests().unwrap().last().unwrap().clone();
+    let last_req = env.fake.requests().last().unwrap().clone();
     assert!(
         !last_req["tools"]
             .as_array()
@@ -867,25 +845,22 @@ apis:
         ],
     );
 
-    let before = env.fake.requests().unwrap().len();
-    env.fake.set_usage(PROMPT, COMPLETION, REASONING).unwrap();
-    env.fake
-        .push_scripts([
-            tool_step("usage-apis__usage_probe", json!({})),
-            text_step("PARENT_PROBE_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.set_usage(PROMPT, COMPLETION, REASONING);
+    env.fake.push_scripts([
+        tool_step("usage-apis__usage_probe", json!({})),
+        text_step("PARENT_PROBE_DONE"),
+    ]);
     write_and_install(&env, tmp.path(), "usage-apis.hyabundle", &source);
 
     let session = env.create_session().await.unwrap();
     env.prompt(session, "probe usage").await.unwrap();
 
-    let followup = fake_requests_from(&env.fake.requests().unwrap(), before + 1);
+    let followup = env.fake.request_text_from(before + 1);
     assert!(followup.contains("USAGE_PROBE_OK") && followup.contains("tool_call"));
 
     env.fake
-        .route_session(CHILD_PROMPT, [text_step("CHILD_APIS_OK")])
-        .unwrap();
+        .route_session(CHILD_PROMPT, [text_step("CHILD_APIS_OK")]);
     let child = env.create_child_session(session, "hya-bare").await.unwrap();
     let child_turn = env.prompt(child, CHILD_PROMPT).await.unwrap();
     assert_eq!(child_turn.state, hya_api::v2::TurnState::Finished as i32);
@@ -906,7 +881,7 @@ apis:
     let usage_path = format!("/v2/sessions/{session}/bundles/{BUNDLE_SEGMENT}/usage");
     let (status, report) = call(&env, reqwest::Method::GET, &usage_path, None).await;
     assert_eq!(status, 200, "{report}");
-    let calls = (env.fake.requests().unwrap().len() - before) as u64;
+    let calls = (env.fake.request_count() - before) as u64;
     assert_eq!(report["scope"], "tree");
     let rows = report["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -1152,7 +1127,7 @@ async fn example_mini_agents_task_and_code_mode() {
         "turn error: {}",
         turn1.error_message
     );
-    let requests = env.fake.requests().unwrap();
+    let requests = env.fake.requests();
     assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
     assert_eq!(
         offered_tools(&requests[0]),
@@ -1214,7 +1189,7 @@ async fn example_mini_agents_task_and_code_mode() {
         "turn error: {}",
         turn2.error_message
     );
-    let requests = env.fake.requests().unwrap();
+    let requests = env.fake.requests();
     assert_eq!(requests.len(), 6, "{}", fake_requests_from(&requests, 3));
     let child_messages = requests[4]["messages"].as_array().unwrap();
     let child_prompt = child_messages.last().unwrap();

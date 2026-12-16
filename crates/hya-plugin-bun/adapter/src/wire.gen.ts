@@ -68,6 +68,26 @@ export type HookReplies = {
   readonly "model.fallback": ModelFallbackOutcomeWire
 }
 
+type MessageFields = SessionFields & { readonly message: MessageId }
+function hasMessageFields(value: unknown): value is Record<string, unknown> & MessageFields {
+  return hasSessionFields(value) && ("message" in value && isMessageId(value["message"]))
+}
+
+type PartFields = MessageFields & { readonly part: PartId }
+function hasPartFields(value: unknown): value is Record<string, unknown> & PartFields {
+  return hasMessageFields(value) && ("part" in value && isPartId(value["part"]))
+}
+
+type SessionFields = { readonly session: SessionId }
+function hasSessionFields(value: unknown): value is Record<string, unknown> & SessionFields {
+  return isRecord(value) && ("session" in value && isSessionId(value["session"]))
+}
+
+type ToolCallFields = PartFields & { readonly call: ToolCallId }
+function hasToolCallFields(value: unknown): value is Record<string, unknown> & ToolCallFields {
+  return hasPartFields(value) && ("call" in value && isToolCallId(value["call"]))
+}
+
 export type Action = string
 
 export type AgentName = string
@@ -147,8 +167,7 @@ export type Envelope = {
   readonly event: Event
 }
 
-export type Event = ({ readonly type: "session_created" } & {
-  readonly session: SessionId
+export type Event = ({ readonly type: "session_created" } & SessionFields & {
   readonly parent: SessionId | null
   readonly agent: AgentName
   readonly model: ModelRef
@@ -156,228 +175,138 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly project?: ProjectId | null
   readonly kind?: SessionKind
 }) |
-({ readonly type: "initial_context_recorded" } & {
-  readonly session: SessionId
+({ readonly type: "initial_context_recorded" } & SessionFields & {
   readonly text: string
 }) |
-({ readonly type: "initial_context_invalidated" } & {
-  readonly session: SessionId
-}) |
-({ readonly type: "session_agent_model_override_set" } & {
-  readonly session: SessionId
+({ readonly type: "initial_context_invalidated" } & SessionFields) |
+({ readonly type: "session_agent_model_override_set" } & SessionFields & {
   readonly agent: AgentName
   readonly model: ModelRef | null
 }) |
-({ readonly type: "session_permission_mode_set" } & {
-  readonly session: SessionId
+({ readonly type: "session_permission_mode_set" } & SessionFields & {
   readonly mode: string
 }) |
-({ readonly type: "session_titled" } & {
-  readonly session: SessionId
+({ readonly type: "session_titled" } & SessionFields & {
   readonly title: string
 }) |
-({ readonly type: "session_metadata_set" } & {
-  readonly session: SessionId
+({ readonly type: "session_metadata_set" } & SessionFields & {
   readonly metadata: unknown
 }) |
-({ readonly type: "session_instructions_set" } & {
-  readonly session: SessionId
+({ readonly type: "session_instructions_set" } & SessionFields & {
   readonly text: string | null
 }) |
-({ readonly type: "interaction_starter_recorded" } & {
-  readonly session: SessionId
+({ readonly type: "interaction_starter_recorded" } & SessionFields & {
   readonly bundle: string
 }) |
-({ readonly type: "session_archived" } & {
-  readonly session: SessionId
+({ readonly type: "session_archived" } & SessionFields & {
   readonly archived: number
 }) |
-({ readonly type: "session_unarchived" } & {
-  readonly session: SessionId
-}) |
-({ readonly type: "session_ephemeral_set" } & {
-  readonly session: SessionId
+({ readonly type: "session_unarchived" } & SessionFields) |
+({ readonly type: "session_ephemeral_set" } & SessionFields & {
   readonly ephemeral: boolean
 }) |
-({ readonly type: "session_roots_set" } & {
-  readonly session: SessionId
+({ readonly type: "session_roots_set" } & SessionFields & {
   readonly roots: ReadonlyArray<string>
 }) |
-({ readonly type: "agent_switched" } & {
-  readonly session: SessionId
+({ readonly type: "agent_switched" } & SessionFields & {
   readonly agent: AgentName
 }) |
-({ readonly type: "model_switched" } & {
-  readonly session: SessionId
+({ readonly type: "model_switched" } & SessionFields & {
   readonly model: ModelRef
 }) |
-({ readonly type: "command_executed" } & {
-  readonly session: SessionId
+({ readonly type: "command_executed" } & SessionFields & {
   readonly command: string
   readonly arguments: string
   readonly message: MessageId
 }) |
-({ readonly type: "message_started" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "message_started" } & MessageFields & {
   readonly role: Role
   readonly agent?: AgentName | null
   readonly model?: ModelRef | null
 }) |
-({ readonly type: "turn_binding_recorded" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "turn_binding_recorded" } & MessageFields & {
   readonly generation: ConfigGeneration
   readonly system_sha256?: string
   readonly tools_sha256?: string
 }) |
-({ readonly type: "user_prompt_context_recorded" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "user_prompt_context_recorded" } & MessageFields & {
   readonly files: ReadonlyArray<unknown>
   readonly agents: ReadonlyArray<unknown>
 }) |
-({ readonly type: "message_finished" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "message_finished" } & MessageFields & {
   readonly role: Role
   readonly finish: FinishReason
   readonly tokens?: TokenUsage | null
   readonly cause?: FinishCause | null
 }) |
-({ readonly type: "part_deleted" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-}) |
-({ readonly type: "step_started" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "part_deleted" } & PartFields) |
+({ readonly type: "step_started" } & MessageFields & {
   readonly step: number
   readonly view?: ViewRef | null
 }) |
-({ readonly type: "step_finished" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "step_finished" } & MessageFields & {
   readonly step: number
   readonly finish?: FinishReason
   readonly error?: string | null
 }) |
-({ readonly type: "permission_batch_decided" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-} & PermissionBatch) |
-({ readonly type: "permission_grant_issued" } & {
-  readonly session: SessionId
+({ readonly type: "permission_batch_decided" } & MessageFields & PermissionBatch) |
+({ readonly type: "permission_grant_issued" } & SessionFields & {
   readonly grant: PermissionGrant
 }) |
-({ readonly type: "permission_grant_budget_changed" } & {
-  readonly session: SessionId
+({ readonly type: "permission_grant_budget_changed" } & SessionFields & {
   readonly id: string
   readonly budget: number
 }) |
-({ readonly type: "permission_grant_revoked" } & {
-  readonly session: SessionId
+({ readonly type: "permission_grant_revoked" } & SessionFields & {
   readonly grant: PermissionGrant
   readonly reason: PermissionRevocation
 }) |
-({ readonly type: "text_start" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-}) |
-({ readonly type: "text_delta" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "text_start" } & PartFields) |
+({ readonly type: "text_delta" } & PartFields & {
   readonly delta: string
 }) |
-({ readonly type: "text_replace" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "text_replace" } & PartFields & {
   readonly text: string
 }) |
-({ readonly type: "text_end" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-}) |
-({ readonly type: "reasoning_start" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "text_end" } & PartFields) |
+({ readonly type: "reasoning_start" } & PartFields & {
   readonly reason?: string | null
 }) |
-({ readonly type: "reasoning_delta" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "reasoning_delta" } & PartFields & {
   readonly delta: string
 }) |
-({ readonly type: "reasoning_end" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "reasoning_end" } & PartFields & {
   readonly provider_data?: unknown | null
 }) |
-({ readonly type: "reasoning_replace" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "reasoning_replace" } & PartFields & {
   readonly text: string
 }) |
-({ readonly type: "tool_input_start" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-  readonly call: ToolCallId
+({ readonly type: "tool_input_start" } & ToolCallFields & {
   readonly name: ToolName
 }) |
-({ readonly type: "tool_input_delta" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-  readonly call: ToolCallId
+({ readonly type: "tool_input_delta" } & ToolCallFields & {
   readonly name: ToolName
   readonly delta: string
 }) |
-({ readonly type: "tool_call_requested" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-  readonly call: ToolCallId
+({ readonly type: "tool_call_requested" } & ToolCallFields & {
   readonly name: ToolName
   readonly input: unknown
   readonly provider_data?: unknown | null
 }) |
-({ readonly type: "tool_result" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-  readonly call: ToolCallId
+({ readonly type: "tool_result" } & ToolCallFields & {
   readonly output: unknown
   readonly time_ms: number
   readonly authorization?: ToolAuthorization | null
 }) |
-({ readonly type: "tool_error" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
-  readonly call: ToolCallId
+({ readonly type: "tool_error" } & ToolCallFields & {
   readonly message_text: string
   readonly value?: unknown | null
   readonly authorization?: ToolAuthorization | null
 }) |
-({ readonly type: "tool_part_updated" } & {
-  readonly session: SessionId
-  readonly message: MessageId
-  readonly part: PartId
+({ readonly type: "tool_part_updated" } & PartFields & {
   readonly state: ToolPartState
 }) |
-({ readonly type: "context_compacted" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "context_compacted" } & MessageFields & {
   readonly strategy: CompactionStrategy
   readonly from_message: MessageId
   readonly to_message: MessageId
@@ -386,13 +315,11 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly threshold: number
   readonly step_cut?: StepCut | null
 }) |
-({ readonly type: "session_forked" } & {
-  readonly session: SessionId
+({ readonly type: "session_forked" } & SessionFields & {
   readonly source: SessionId
   readonly before_message?: MessageId | null
 }) |
-({ readonly type: "usage_recorded" } & {
-  readonly session: SessionId
+({ readonly type: "usage_recorded" } & SessionFields & {
   readonly message?: MessageId | null
   readonly step?: number | null
   readonly model: ModelRef
@@ -400,23 +327,18 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly tokens: TokenUsage
   readonly cost?: number | null
 }) |
-({ readonly type: "todos_updated" } & {
-  readonly session: SessionId
+({ readonly type: "todos_updated" } & SessionFields & {
   readonly todos: ReadonlyArray<TodoItem>
 }) |
-({ readonly type: "files_changed" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "files_changed" } & MessageFields & {
   readonly call?: ToolCallId | null
   readonly files: ReadonlyArray<FileChange>
 }) |
-({ readonly type: "files_observed" } & {
-  readonly session: SessionId
+({ readonly type: "files_observed" } & SessionFields & {
   readonly external: boolean
   readonly files: ReadonlyArray<FileStamp>
 }) |
-({ readonly type: "job_started" } & {
-  readonly session: SessionId
+({ readonly type: "job_started" } & SessionFields & {
   readonly id: string
   readonly command: string
   readonly cwd: string
@@ -427,23 +349,18 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly service?: boolean
   readonly notify?: string | null
 }) |
-({ readonly type: "job_finished" } & {
-  readonly session: SessionId
+({ readonly type: "job_finished" } & SessionFields & {
   readonly id: string
   readonly exit_code?: number | null
   readonly reason: JobEndReason
 }) |
-({ readonly type: "job_notified" } & {
-  readonly session: SessionId
+({ readonly type: "job_notified" } & SessionFields & {
   readonly id: string
 }) |
-({ readonly type: "session_reverted" } & {
-  readonly session: SessionId
-  readonly message: MessageId
+({ readonly type: "session_reverted" } & MessageFields & {
   readonly files?: ReadonlyArray<FileRestore>
 }) |
-({ readonly type: "session_unreverted" } & {
-  readonly session: SessionId
+({ readonly type: "session_unreverted" } & SessionFields & {
   readonly files?: ReadonlyArray<FileRestore>
 }) |
 ({ readonly type: "error" } & {
@@ -452,8 +369,7 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly message: string
   readonly failed_message?: MessageId | null
 }) |
-({ readonly type: "extension" } & {
-  readonly session: SessionId
+({ readonly type: "extension" } & SessionFields & {
   readonly bundle: string
   readonly kind: string
   readonly payload: unknown
@@ -1202,60 +1118,60 @@ export function isEnvelope(value: unknown): value is Envelope {
 }
 
 export function isEvent(value: unknown): value is Event {
-  return (isRecord(value) && value["type"] === "session_created" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("parent" in value && (value["parent"] === null || isSessionId(value["parent"]))) && ("agent" in value && isAgentName(value["agent"])) && ("model" in value && isModelRef(value["model"])) && ("workdir" in value && typeof value["workdir"] === "string") && (value["project"] === undefined || (value["project"] === null || isProjectId(value["project"]))) && (value["kind"] === undefined || isSessionKind(value["kind"]))) ||
-    (isRecord(value) && value["type"] === "initial_context_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("text" in value && typeof value["text"] === "string")) ||
-    (isRecord(value) && value["type"] === "initial_context_invalidated" && isRecord(value) && ("session" in value && isSessionId(value["session"]))) ||
-    (isRecord(value) && value["type"] === "session_agent_model_override_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("agent" in value && isAgentName(value["agent"])) && ("model" in value && (value["model"] === null || isModelRef(value["model"])))) ||
-    (isRecord(value) && value["type"] === "session_permission_mode_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("mode" in value && typeof value["mode"] === "string")) ||
-    (isRecord(value) && value["type"] === "session_titled" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("title" in value && typeof value["title"] === "string")) ||
-    (isRecord(value) && value["type"] === "session_metadata_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("metadata" in value && true)) ||
-    (isRecord(value) && value["type"] === "session_instructions_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("text" in value && (value["text"] === null || typeof value["text"] === "string"))) ||
-    (isRecord(value) && value["type"] === "interaction_starter_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("bundle" in value && typeof value["bundle"] === "string")) ||
-    (isRecord(value) && value["type"] === "session_archived" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("archived" in value && (typeof value["archived"] === "number" && Number.isFinite(value["archived"])))) ||
-    (isRecord(value) && value["type"] === "session_unarchived" && isRecord(value) && ("session" in value && isSessionId(value["session"]))) ||
-    (isRecord(value) && value["type"] === "session_ephemeral_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("ephemeral" in value && typeof value["ephemeral"] === "boolean")) ||
-    (isRecord(value) && value["type"] === "session_roots_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("roots" in value && (Array.isArray(value["roots"]) && value["roots"].every((item: unknown) => typeof item === "string")))) ||
-    (isRecord(value) && value["type"] === "agent_switched" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("agent" in value && isAgentName(value["agent"]))) ||
-    (isRecord(value) && value["type"] === "model_switched" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("model" in value && isModelRef(value["model"]))) ||
-    (isRecord(value) && value["type"] === "command_executed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("command" in value && typeof value["command"] === "string") && ("arguments" in value && typeof value["arguments"] === "string") && ("message" in value && isMessageId(value["message"]))) ||
-    (isRecord(value) && value["type"] === "message_started" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("role" in value && isRole(value["role"])) && (value["agent"] === undefined || (value["agent"] === null || isAgentName(value["agent"]))) && (value["model"] === undefined || (value["model"] === null || isModelRef(value["model"])))) ||
-    (isRecord(value) && value["type"] === "turn_binding_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("generation" in value && isConfigGeneration(value["generation"])) && (value["system_sha256"] === undefined || typeof value["system_sha256"] === "string") && (value["tools_sha256"] === undefined || typeof value["tools_sha256"] === "string")) ||
-    (isRecord(value) && value["type"] === "user_prompt_context_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => true))) && ("agents" in value && (Array.isArray(value["agents"]) && value["agents"].every((item: unknown) => true)))) ||
-    (isRecord(value) && value["type"] === "message_finished" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("role" in value && isRole(value["role"])) && ("finish" in value && isFinishReason(value["finish"])) && (value["tokens"] === undefined || (value["tokens"] === null || isTokenUsage(value["tokens"]))) && (value["cause"] === undefined || (value["cause"] === null || isFinishCause(value["cause"])))) ||
-    (isRecord(value) && value["type"] === "part_deleted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"]))) ||
-    (isRecord(value) && value["type"] === "step_started" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && (value["view"] === undefined || (value["view"] === null || isViewRef(value["view"])))) ||
-    (isRecord(value) && value["type"] === "step_finished" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && (value["finish"] === undefined || isFinishReason(value["finish"])) && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string"))) ||
-    (isRecord(value) && value["type"] === "permission_batch_decided" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && isPermissionBatch(value)) ||
-    (isRecord(value) && value["type"] === "permission_grant_issued" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("grant" in value && isPermissionGrant(value["grant"]))) ||
-    (isRecord(value) && value["type"] === "permission_grant_budget_changed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string") && ("budget" in value && (typeof value["budget"] === "number" && Number.isInteger(value["budget"]) && value["budget"] >= 0))) ||
-    (isRecord(value) && value["type"] === "permission_grant_revoked" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("grant" in value && isPermissionGrant(value["grant"])) && ("reason" in value && isPermissionRevocation(value["reason"]))) ||
-    (isRecord(value) && value["type"] === "text_start" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"]))) ||
-    (isRecord(value) && value["type"] === "text_delta" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("delta" in value && typeof value["delta"] === "string")) ||
-    (isRecord(value) && value["type"] === "text_replace" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("text" in value && typeof value["text"] === "string")) ||
-    (isRecord(value) && value["type"] === "text_end" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"]))) ||
-    (isRecord(value) && value["type"] === "reasoning_start" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && (value["reason"] === undefined || (value["reason"] === null || typeof value["reason"] === "string"))) ||
-    (isRecord(value) && value["type"] === "reasoning_delta" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("delta" in value && typeof value["delta"] === "string")) ||
-    (isRecord(value) && value["type"] === "reasoning_end" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && (value["provider_data"] === undefined || (value["provider_data"] === null || true))) ||
-    (isRecord(value) && value["type"] === "reasoning_replace" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("text" in value && typeof value["text"] === "string")) ||
-    (isRecord(value) && value["type"] === "tool_input_start" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("name" in value && isToolName(value["name"]))) ||
-    (isRecord(value) && value["type"] === "tool_input_delta" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("name" in value && isToolName(value["name"])) && ("delta" in value && typeof value["delta"] === "string")) ||
-    (isRecord(value) && value["type"] === "tool_call_requested" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("name" in value && isToolName(value["name"])) && ("input" in value && true) && (value["provider_data"] === undefined || (value["provider_data"] === null || true))) ||
-    (isRecord(value) && value["type"] === "tool_result" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("output" in value && true) && ("time_ms" in value && (typeof value["time_ms"] === "number" && Number.isInteger(value["time_ms"]) && value["time_ms"] >= 0)) && (value["authorization"] === undefined || (value["authorization"] === null || isToolAuthorization(value["authorization"])))) ||
-    (isRecord(value) && value["type"] === "tool_error" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("message_text" in value && typeof value["message_text"] === "string") && (value["value"] === undefined || (value["value"] === null || true)) && (value["authorization"] === undefined || (value["authorization"] === null || isToolAuthorization(value["authorization"])))) ||
-    (isRecord(value) && value["type"] === "tool_part_updated" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("state" in value && isToolPartState(value["state"]))) ||
-    (isRecord(value) && value["type"] === "context_compacted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("strategy" in value && isCompactionStrategy(value["strategy"])) && ("from_message" in value && isMessageId(value["from_message"])) && ("to_message" in value && isMessageId(value["to_message"])) && ("folded_count" in value && (typeof value["folded_count"] === "number" && Number.isInteger(value["folded_count"]) && value["folded_count"] >= 0)) && ("input_tokens_est" in value && (typeof value["input_tokens_est"] === "number" && Number.isInteger(value["input_tokens_est"]) && value["input_tokens_est"] >= 0)) && ("threshold" in value && (typeof value["threshold"] === "number" && Number.isInteger(value["threshold"]) && value["threshold"] >= 0)) && (value["step_cut"] === undefined || (value["step_cut"] === null || isStepCut(value["step_cut"])))) ||
-    (isRecord(value) && value["type"] === "session_forked" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("source" in value && isSessionId(value["source"])) && (value["before_message"] === undefined || (value["before_message"] === null || isMessageId(value["before_message"])))) ||
-    (isRecord(value) && value["type"] === "usage_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && (value["message"] === undefined || (value["message"] === null || isMessageId(value["message"]))) && (value["step"] === undefined || (value["step"] === null || (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0))) && ("model" in value && isModelRef(value["model"])) && ("purpose" in value && isUsagePurpose(value["purpose"])) && ("tokens" in value && isTokenUsage(value["tokens"])) && (value["cost"] === undefined || (value["cost"] === null || (typeof value["cost"] === "number" && Number.isFinite(value["cost"]))))) ||
-    (isRecord(value) && value["type"] === "todos_updated" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("todos" in value && (Array.isArray(value["todos"]) && value["todos"].every((item: unknown) => isTodoItem(item))))) ||
-    (isRecord(value) && value["type"] === "files_changed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileChange(item))))) ||
-    (isRecord(value) && value["type"] === "files_observed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("external" in value && typeof value["external"] === "boolean") && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileStamp(item))))) ||
-    (isRecord(value) && value["type"] === "job_started" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string") && ("command" in value && typeof value["command"] === "string") && ("cwd" in value && typeof value["cwd"] === "string") && ("pgid" in value && (typeof value["pgid"] === "number" && Number.isInteger(value["pgid"]) && value["pgid"] >= 0)) && ("output_path" in value && typeof value["output_path"] === "string") && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && (value["tty"] === undefined || typeof value["tty"] === "boolean") && (value["service"] === undefined || typeof value["service"] === "boolean") && (value["notify"] === undefined || (value["notify"] === null || typeof value["notify"] === "string"))) ||
-    (isRecord(value) && value["type"] === "job_finished" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string") && (value["exit_code"] === undefined || (value["exit_code"] === null || (typeof value["exit_code"] === "number" && Number.isInteger(value["exit_code"])))) && ("reason" in value && isJobEndReason(value["reason"]))) ||
-    (isRecord(value) && value["type"] === "job_notified" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string")) ||
-    (isRecord(value) && value["type"] === "session_reverted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
-    (isRecord(value) && value["type"] === "session_unreverted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
+  return (isRecord(value) && value["type"] === "session_created" && hasSessionFields(value) && ("parent" in value && (value["parent"] === null || isSessionId(value["parent"]))) && ("agent" in value && isAgentName(value["agent"])) && ("model" in value && isModelRef(value["model"])) && ("workdir" in value && typeof value["workdir"] === "string") && (value["project"] === undefined || (value["project"] === null || isProjectId(value["project"]))) && (value["kind"] === undefined || isSessionKind(value["kind"]))) ||
+    (isRecord(value) && value["type"] === "initial_context_recorded" && hasSessionFields(value) && ("text" in value && typeof value["text"] === "string")) ||
+    (isRecord(value) && value["type"] === "initial_context_invalidated" && hasSessionFields(value)) ||
+    (isRecord(value) && value["type"] === "session_agent_model_override_set" && hasSessionFields(value) && ("agent" in value && isAgentName(value["agent"])) && ("model" in value && (value["model"] === null || isModelRef(value["model"])))) ||
+    (isRecord(value) && value["type"] === "session_permission_mode_set" && hasSessionFields(value) && ("mode" in value && typeof value["mode"] === "string")) ||
+    (isRecord(value) && value["type"] === "session_titled" && hasSessionFields(value) && ("title" in value && typeof value["title"] === "string")) ||
+    (isRecord(value) && value["type"] === "session_metadata_set" && hasSessionFields(value) && ("metadata" in value && true)) ||
+    (isRecord(value) && value["type"] === "session_instructions_set" && hasSessionFields(value) && ("text" in value && (value["text"] === null || typeof value["text"] === "string"))) ||
+    (isRecord(value) && value["type"] === "interaction_starter_recorded" && hasSessionFields(value) && ("bundle" in value && typeof value["bundle"] === "string")) ||
+    (isRecord(value) && value["type"] === "session_archived" && hasSessionFields(value) && ("archived" in value && (typeof value["archived"] === "number" && Number.isFinite(value["archived"])))) ||
+    (isRecord(value) && value["type"] === "session_unarchived" && hasSessionFields(value)) ||
+    (isRecord(value) && value["type"] === "session_ephemeral_set" && hasSessionFields(value) && ("ephemeral" in value && typeof value["ephemeral"] === "boolean")) ||
+    (isRecord(value) && value["type"] === "session_roots_set" && hasSessionFields(value) && ("roots" in value && (Array.isArray(value["roots"]) && value["roots"].every((item: unknown) => typeof item === "string")))) ||
+    (isRecord(value) && value["type"] === "agent_switched" && hasSessionFields(value) && ("agent" in value && isAgentName(value["agent"]))) ||
+    (isRecord(value) && value["type"] === "model_switched" && hasSessionFields(value) && ("model" in value && isModelRef(value["model"]))) ||
+    (isRecord(value) && value["type"] === "command_executed" && hasSessionFields(value) && ("command" in value && typeof value["command"] === "string") && ("arguments" in value && typeof value["arguments"] === "string") && ("message" in value && isMessageId(value["message"]))) ||
+    (isRecord(value) && value["type"] === "message_started" && hasMessageFields(value) && ("role" in value && isRole(value["role"])) && (value["agent"] === undefined || (value["agent"] === null || isAgentName(value["agent"]))) && (value["model"] === undefined || (value["model"] === null || isModelRef(value["model"])))) ||
+    (isRecord(value) && value["type"] === "turn_binding_recorded" && hasMessageFields(value) && ("generation" in value && isConfigGeneration(value["generation"])) && (value["system_sha256"] === undefined || typeof value["system_sha256"] === "string") && (value["tools_sha256"] === undefined || typeof value["tools_sha256"] === "string")) ||
+    (isRecord(value) && value["type"] === "user_prompt_context_recorded" && hasMessageFields(value) && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => true))) && ("agents" in value && (Array.isArray(value["agents"]) && value["agents"].every((item: unknown) => true)))) ||
+    (isRecord(value) && value["type"] === "message_finished" && hasMessageFields(value) && ("role" in value && isRole(value["role"])) && ("finish" in value && isFinishReason(value["finish"])) && (value["tokens"] === undefined || (value["tokens"] === null || isTokenUsage(value["tokens"]))) && (value["cause"] === undefined || (value["cause"] === null || isFinishCause(value["cause"])))) ||
+    (isRecord(value) && value["type"] === "part_deleted" && hasPartFields(value)) ||
+    (isRecord(value) && value["type"] === "step_started" && hasMessageFields(value) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && (value["view"] === undefined || (value["view"] === null || isViewRef(value["view"])))) ||
+    (isRecord(value) && value["type"] === "step_finished" && hasMessageFields(value) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && (value["finish"] === undefined || isFinishReason(value["finish"])) && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string"))) ||
+    (isRecord(value) && value["type"] === "permission_batch_decided" && hasMessageFields(value) && isPermissionBatch(value)) ||
+    (isRecord(value) && value["type"] === "permission_grant_issued" && hasSessionFields(value) && ("grant" in value && isPermissionGrant(value["grant"]))) ||
+    (isRecord(value) && value["type"] === "permission_grant_budget_changed" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string") && ("budget" in value && (typeof value["budget"] === "number" && Number.isInteger(value["budget"]) && value["budget"] >= 0))) ||
+    (isRecord(value) && value["type"] === "permission_grant_revoked" && hasSessionFields(value) && ("grant" in value && isPermissionGrant(value["grant"])) && ("reason" in value && isPermissionRevocation(value["reason"]))) ||
+    (isRecord(value) && value["type"] === "text_start" && hasPartFields(value)) ||
+    (isRecord(value) && value["type"] === "text_delta" && hasPartFields(value) && ("delta" in value && typeof value["delta"] === "string")) ||
+    (isRecord(value) && value["type"] === "text_replace" && hasPartFields(value) && ("text" in value && typeof value["text"] === "string")) ||
+    (isRecord(value) && value["type"] === "text_end" && hasPartFields(value)) ||
+    (isRecord(value) && value["type"] === "reasoning_start" && hasPartFields(value) && (value["reason"] === undefined || (value["reason"] === null || typeof value["reason"] === "string"))) ||
+    (isRecord(value) && value["type"] === "reasoning_delta" && hasPartFields(value) && ("delta" in value && typeof value["delta"] === "string")) ||
+    (isRecord(value) && value["type"] === "reasoning_end" && hasPartFields(value) && (value["provider_data"] === undefined || (value["provider_data"] === null || true))) ||
+    (isRecord(value) && value["type"] === "reasoning_replace" && hasPartFields(value) && ("text" in value && typeof value["text"] === "string")) ||
+    (isRecord(value) && value["type"] === "tool_input_start" && hasToolCallFields(value) && ("name" in value && isToolName(value["name"]))) ||
+    (isRecord(value) && value["type"] === "tool_input_delta" && hasToolCallFields(value) && ("name" in value && isToolName(value["name"])) && ("delta" in value && typeof value["delta"] === "string")) ||
+    (isRecord(value) && value["type"] === "tool_call_requested" && hasToolCallFields(value) && ("name" in value && isToolName(value["name"])) && ("input" in value && true) && (value["provider_data"] === undefined || (value["provider_data"] === null || true))) ||
+    (isRecord(value) && value["type"] === "tool_result" && hasToolCallFields(value) && ("output" in value && true) && ("time_ms" in value && (typeof value["time_ms"] === "number" && Number.isInteger(value["time_ms"]) && value["time_ms"] >= 0)) && (value["authorization"] === undefined || (value["authorization"] === null || isToolAuthorization(value["authorization"])))) ||
+    (isRecord(value) && value["type"] === "tool_error" && hasToolCallFields(value) && ("message_text" in value && typeof value["message_text"] === "string") && (value["value"] === undefined || (value["value"] === null || true)) && (value["authorization"] === undefined || (value["authorization"] === null || isToolAuthorization(value["authorization"])))) ||
+    (isRecord(value) && value["type"] === "tool_part_updated" && hasPartFields(value) && ("state" in value && isToolPartState(value["state"]))) ||
+    (isRecord(value) && value["type"] === "context_compacted" && hasMessageFields(value) && ("strategy" in value && isCompactionStrategy(value["strategy"])) && ("from_message" in value && isMessageId(value["from_message"])) && ("to_message" in value && isMessageId(value["to_message"])) && ("folded_count" in value && (typeof value["folded_count"] === "number" && Number.isInteger(value["folded_count"]) && value["folded_count"] >= 0)) && ("input_tokens_est" in value && (typeof value["input_tokens_est"] === "number" && Number.isInteger(value["input_tokens_est"]) && value["input_tokens_est"] >= 0)) && ("threshold" in value && (typeof value["threshold"] === "number" && Number.isInteger(value["threshold"]) && value["threshold"] >= 0)) && (value["step_cut"] === undefined || (value["step_cut"] === null || isStepCut(value["step_cut"])))) ||
+    (isRecord(value) && value["type"] === "session_forked" && hasSessionFields(value) && ("source" in value && isSessionId(value["source"])) && (value["before_message"] === undefined || (value["before_message"] === null || isMessageId(value["before_message"])))) ||
+    (isRecord(value) && value["type"] === "usage_recorded" && hasSessionFields(value) && (value["message"] === undefined || (value["message"] === null || isMessageId(value["message"]))) && (value["step"] === undefined || (value["step"] === null || (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0))) && ("model" in value && isModelRef(value["model"])) && ("purpose" in value && isUsagePurpose(value["purpose"])) && ("tokens" in value && isTokenUsage(value["tokens"])) && (value["cost"] === undefined || (value["cost"] === null || (typeof value["cost"] === "number" && Number.isFinite(value["cost"]))))) ||
+    (isRecord(value) && value["type"] === "todos_updated" && hasSessionFields(value) && ("todos" in value && (Array.isArray(value["todos"]) && value["todos"].every((item: unknown) => isTodoItem(item))))) ||
+    (isRecord(value) && value["type"] === "files_changed" && hasMessageFields(value) && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileChange(item))))) ||
+    (isRecord(value) && value["type"] === "files_observed" && hasSessionFields(value) && ("external" in value && typeof value["external"] === "boolean") && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileStamp(item))))) ||
+    (isRecord(value) && value["type"] === "job_started" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string") && ("command" in value && typeof value["command"] === "string") && ("cwd" in value && typeof value["cwd"] === "string") && ("pgid" in value && (typeof value["pgid"] === "number" && Number.isInteger(value["pgid"]) && value["pgid"] >= 0)) && ("output_path" in value && typeof value["output_path"] === "string") && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && (value["tty"] === undefined || typeof value["tty"] === "boolean") && (value["service"] === undefined || typeof value["service"] === "boolean") && (value["notify"] === undefined || (value["notify"] === null || typeof value["notify"] === "string"))) ||
+    (isRecord(value) && value["type"] === "job_finished" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string") && (value["exit_code"] === undefined || (value["exit_code"] === null || (typeof value["exit_code"] === "number" && Number.isInteger(value["exit_code"])))) && ("reason" in value && isJobEndReason(value["reason"]))) ||
+    (isRecord(value) && value["type"] === "job_notified" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string")) ||
+    (isRecord(value) && value["type"] === "session_reverted" && hasMessageFields(value) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
+    (isRecord(value) && value["type"] === "session_unreverted" && hasSessionFields(value) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
     (isRecord(value) && value["type"] === "error" && isRecord(value) && ("session" in value && (value["session"] === null || isSessionId(value["session"]))) && ("code" in value && typeof value["code"] === "string") && ("message" in value && typeof value["message"] === "string") && (value["failed_message"] === undefined || (value["failed_message"] === null || isMessageId(value["failed_message"])))) ||
-    (isRecord(value) && value["type"] === "extension" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("bundle" in value && typeof value["bundle"] === "string") && ("kind" in value && typeof value["kind"] === "string") && ("payload" in value && true))
+    (isRecord(value) && value["type"] === "extension" && hasSessionFields(value) && ("bundle" in value && typeof value["bundle"] === "string") && ("kind" in value && typeof value["kind"] === "string") && ("payload" in value && true))
 }
 
 export function isEventNotificationParams(value: unknown): value is EventNotificationParams {

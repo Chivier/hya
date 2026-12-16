@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
 
 use std::path::Path;
@@ -13,20 +14,18 @@ use std::time::Duration;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::engine::hooks::{
-    HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
+    NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
 use hya_backend::engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, HttpProvider, Provider, ProviderError,
-    ProviderRouter, RouteCredential,
+    CompletionRequest, EventStream, HttpProvider, Provider, ProviderError, RouteCredential,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
-    Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
-    ToolPartState,
+    Event, FinishReason, Message, MessageId, Part, PartProjection, Role, SessionId, ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -40,16 +39,7 @@ struct RecordingProvider {
 
 #[async_trait]
 impl Provider for RecordingProvider {
-    fn id(&self) -> &str {
-        "recording"
-    }
-
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("recording", streaming_tool_calls: true);
 
     async fn stream(
         &self,
@@ -59,14 +49,7 @@ impl Provider for RecordingProvider {
     ) -> Result<EventStream, ProviderError> {
         self.requests.lock().unwrap().push(req);
         Ok(Box::pin(futures::stream::iter([Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }
@@ -77,12 +60,7 @@ struct OversizedDirectResultHook {
 }
 
 impl NativeHook for OversizedDirectResultHook {
-    fn id(&self) -> &str {
-        "OversizedDirectResultHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-    }
+    crate::doubles::hook!("OversizedDirectResultHook", ToolExecuteAfter);
 
     fn tool_execute_after<'a>(
         &'a self,
@@ -123,7 +101,7 @@ async fn policy_shell_engine(
     support::TestDir,
 ) {
     let dir = support::TestDir::new("shell-policy");
-    let router = Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![]))));
+    let router = FakeProvider::scripted(vec![]).router();
     let (permission, asks) = PermissionPlane::new(policy);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
@@ -243,12 +221,7 @@ struct BangClaimer {
 }
 
 impl NativeHook for BangClaimer {
-    fn id(&self) -> &str {
-        "bang-claimer"
-    }
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("bang-claimer", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         input: NativeCommandBeforeInput,
@@ -270,12 +243,7 @@ impl NativeHook for BangClaimer {
 struct BangRewriter;
 
 impl NativeHook for BangRewriter {
-    fn id(&self) -> &str {
-        "bang-rewriter"
-    }
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("bang-rewriter", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         input: NativeCommandBeforeInput,
@@ -295,12 +263,7 @@ impl NativeHook for BangRewriter {
 struct ClaimAll;
 
 impl NativeHook for ClaimAll {
-    fn id(&self) -> &str {
-        "claim-all"
-    }
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
+    crate::doubles::hook!("claim-all", CommandExecuteBefore);
     fn command_execute_before<'a>(
         &'a self,
         _input: NativeCommandBeforeInput,
@@ -531,12 +494,7 @@ struct ShellBeforeHook {
 }
 
 impl NativeHook for ShellBeforeHook {
-    fn id(&self) -> &str {
-        "ShellBeforeHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore]
-    }
+    crate::doubles::hook!("ShellBeforeHook", ToolExecuteBefore);
 
     fn tool_execute_before<'a>(
         &'a self,
@@ -647,9 +605,8 @@ async fn prompt_media_and_file_context_replay_correctly() {
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     let message = engine
-        .admit_user_prompt(session, "inspect attached image".into())
-        .await
-        .unwrap();
+        .admit_ok(session, "inspect attached image".into())
+        .await;
     engine
         .record_user_prompt_context(
             session,
@@ -665,13 +622,8 @@ async fn prompt_media_and_file_context_replay_correctly() {
         .await
         .unwrap();
     engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     {
         let requests = requests.lock().unwrap();
         let Message::User { parts, .. } = &requests[0].messages[0] else {
@@ -699,10 +651,7 @@ async fn prompt_media_and_file_context_replay_correctly() {
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    let message = engine
-        .admit_user_prompt(session, "Read @notes.txt".into())
-        .await
-        .unwrap();
+    let message = engine.admit_ok(session, "Read @notes.txt".into()).await;
     engine
         .record_user_prompt_context(
             session,
@@ -837,14 +786,8 @@ async fn chat_refusal_finishes_without_reporting_an_error() {
         support::engine_with_provider(Arc::new(provider), PermissionPolicy::default()).await;
     let agent = support::agent_spec("build", "openai/model", dir.path());
     let session = support::create_root_session(&engine, "build", "openai/model", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "test refusal".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "test refusal".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     assert_eq!(finish, FinishReason::Refusal);
     assert_eq!(requests.lock().await.len(), 1);
 
@@ -892,10 +835,7 @@ async fn run_scripted_turns(
     let agent = support::agent_spec("hya-main", "fake", dir);
     let mut finishes = Vec::new();
     for prompt in prompts {
-        engine
-            .admit_user_prompt(session, (*prompt).into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, (*prompt).into()).await;
         let turn = engine.run_turn(session, &agent, CancellationToken::new());
         finishes.push(turn.await.unwrap());
     }
@@ -906,18 +846,12 @@ async fn run_scripted_turns(
 async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
     let dir = support::TestDir::new("refusal-context");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::Text("FIRST-REPLY".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("FIRST-REPLY"),
         vec![
             FakeStep::Text("REFUSAL-TEXT".into()),
             FakeStep::Finish(FinishReason::Refusal),
         ],
-        vec![
-            FakeStep::Text("THIRD-REPLY".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("THIRD-REPLY"),
     ]));
     let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
@@ -953,14 +887,32 @@ async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
 }
 
 #[tokio::test]
+async fn errored_round_skips_writes_and_preserves_the_error() {
+    let dir = support::TestDir::new("error-tool");
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path": "sample.txt", "content": "unfinished"}),
+            },
+            FakeStep::Finish(FinishReason::Error),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), crate::common::bypass()).await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let finishes = run_scripted_turns(&engine, session, dir.path(), &["test"]).await;
+    assert!(!dir.path().join("sample.txt").exists());
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(finishes, [FinishReason::Error]);
+}
+
+#[tokio::test]
 async fn refused_round_closes_its_tool_calls_as_refused() {
     let dir = support::TestDir::new("refusal-tool");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({ "path": "REFUSED-PATH" }),
-            },
+            FakeStep::tool("read", json!({ "path": "REFUSED-PATH" })),
             FakeStep::Finish(FinishReason::Refusal),
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
@@ -1024,9 +976,8 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let session =
         support::create_root_session(&engine, "build", "openai/gpt-5.6-luna", dir.path()).await;
     let first = engine
-        .admit_user_prompt(session, "inspect attached image".into())
-        .await
-        .unwrap();
+        .admit_ok(session, "inspect attached image".into())
+        .await;
     let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=";
     engine
         .record_user_prompt_context(
@@ -1042,18 +993,9 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
         )
         .await
         .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(session, "follow up".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(session, &agent).await;
+    engine.admit_ok(session, "follow up".into()).await;
+    engine.run_turn_ok(session, &agent).await;
 
     let requests = requests.lock().await;
     assert_eq!(requests.len(), 2);
@@ -1091,20 +1033,11 @@ async fn session_workdir_wins_over_agent_workdir_for_skills() {
     .await;
     let session =
         support::create_root_session(&engine, "hya-main", "fake", session_dir.path()).await;
-    engine
-        .admit_user_prompt(session, "record prompt".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "record prompt".into()).await;
     let mut agent = support::agent_spec("hya-main", "fake", agent_dir.path());
     agent.system_prompt = "base prompt".into();
 
-    assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    engine.expect_stop(session, &agent).await;
     let requests = requests.lock().unwrap();
     let system = requests[0].system.as_deref().unwrap();
     assert_eq!(
@@ -1139,33 +1072,19 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
 
     // 1. Model `bash` tool runs in session_dir.
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({ "command": "pwd" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("bash", json!({ "command": "pwd" })),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let engine = support::engine_with_provider(Arc::new(provider), bash_rules()).await;
     let session =
         support::create_root_session(&engine, "hya-main", "fake", session_dir.path()).await;
+    engine.admit_ok(session, "pwd please".into()).await;
     engine
-        .admit_user_prompt(session, "pwd please".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("hya-main", "fake", agent_dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(
+            session,
+            &support::agent_spec("hya-main", "fake", agent_dir.path()),
+        )
+        .await;
     let projection = engine.store().read_projection(session).await.unwrap();
     let out = projection
         .session

@@ -18,6 +18,13 @@ impl SessionEngine {
         if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".into()));
         }
+        // The compaction marker would commit the revert like a new turn.
+        if proj.session.revert.is_some() {
+            return Err(CoreError::Invalid(
+                "cannot compact while a revert is pending. Use /redo or start a new turn first"
+                    .into(),
+            ));
+        }
         let workdir = projection_workdir(&proj).ok_or_else(|| {
             CoreError::Invalid("session workdir required for summarize_session".into())
         })?;

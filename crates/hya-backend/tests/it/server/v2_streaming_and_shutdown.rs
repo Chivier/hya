@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::test_store::TestLog as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::engine::{EventBus, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
@@ -41,12 +42,7 @@ struct StreamingTextProvider {
 
 #[async_trait]
 impl Provider for StreamingTextProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         _: CompletionRequest,
@@ -61,30 +57,20 @@ impl Provider for StreamingTextProvider {
             });
         }
         let part = PartId::new();
-        let mut events = vec![Event::TextStart {
-            session,
-            message,
-            part,
-        }];
+        let mut events = vec![crate::events::text_start(session, message, part)];
         events.extend(CHUNKS.iter().map(|c| Event::TextDelta {
             session,
             message,
             part,
             delta: (*c).into(),
         }));
-        events.push(Event::TextEnd {
+        events.push(crate::events::text_end(session, message, part));
+        events.push(crate::events::finished(
             session,
             message,
-            part,
-        });
-        events.push(Event::MessageFinished {
-            session,
-            message,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        });
+            Role::Assistant,
+            FinishReason::Stop,
+        ));
         Ok(Box::pin(futures::stream::iter(events).then(
             |ev| async move {
                 tokio::task::yield_now().await;
@@ -533,6 +519,45 @@ async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Resul
     }
 }
 
+async fn delete_session_stops_background_job() {
+    let dir = support::tempdir("delete-job");
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: json!({"command": "sleep 30", "background": true}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![
+            FakeStep::Text("done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]);
+    let (state, _, engine) = crate::server::harness::state_with_rules(
+        provider,
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    let state = state.build();
+    let app = router(state.clone());
+    let id = create_session(&app, &dir).await;
+    let keep = create_session(&app, &dir).await;
+    run_prompt(&app, &id, "start job").await;
+    let session = id.parse().unwrap();
+    let hub = hya_backend::tool::jobs::hub();
+    assert_eq!(hub.running(session), 1);
+    public_delete(state, session, false).await.unwrap();
+    assert!(hub.list(session).is_empty());
+    assert!(engine.replay(session).await.unwrap().is_empty());
+    let listed = ok_get(&app, "/v2/sessions").await;
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], keep);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn delete_session_settles_inflight_root_turn() {
     for grpc in [false, true] {
         let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
@@ -880,7 +905,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        FakeProvider::scripted_turns(vec![]).router(),
         support::test_runtime(support::hashline_tools()),
         perm,
         bus.clone(),
@@ -908,7 +933,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
         }
         let session = id.parse().unwrap();
         let envelopes = store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![Event::UsageRecorded {
                     session,
@@ -923,8 +948,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
                     cost,
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         for envelope in envelopes {
             bus.publish(envelope);
         }
@@ -995,10 +1019,7 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
     };
     let provider = FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": dir.join("a.txt")}),
-            },
+            FakeStep::tool("read", json!({"path": dir.join("a.txt")})),
             FakeStep::Usage(usage(100, 1000, 50, 20)),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
@@ -1078,31 +1099,16 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
 async fn todo_tool_calls_stream_and_fold_into_todo_read() {
     let dir = support::tempdir("status-todo");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": [{"op": "add", "content": "first"}, {"op": "add", "content": "second"}]}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": [{"op": "status", "id": "1", "status": "in_progress"}]}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": []}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("planned".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "first"}, {"op": "add", "content": "second"}]}),
+        ),
+        FakeStep::tool_round(
+            "todo",
+            json!({"ops": [{"op": "status", "id": "1", "status": "in_progress"}]}),
+        ),
+        FakeStep::tool_round("todo", json!({"ops": []})),
+        FakeStep::text_round("planned"),
     ]);
     let state = status_state(provider, dir.clone()).await;
     let app = router(state.clone());
@@ -1153,12 +1159,7 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     let provider = FakeProvider::scripted_turns(
         ["one", "two", "summary-1", "three", "summary-2"]
             .into_iter()
-            .map(|t| {
-                vec![
-                    FakeStep::Text(t.into()),
-                    FakeStep::Finish(FinishReason::Stop),
-                ]
-            })
+            .map(FakeStep::text_round)
             .collect(),
     );
     let state = status_state(provider, dir.clone()).await;
@@ -1167,6 +1168,8 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     run_prompt(&app, &session, "first").await;
     run_prompt(&app, &session, "second").await;
 
+    let events = ok_get(&app, &format!("/v2/sessions/{session}/events")).await;
+    let cutoff = &events["events"].as_array().unwrap().last().unwrap()["seq"];
     let collector = collect_sse(
         &app,
         &format!("/v2/sessions/{session}/events/stream"),
@@ -1205,6 +1208,25 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
             "compactionApplied"
         ),
         applied
+    );
+
+    // The new summary sits between two turns that both started before the cutoff.
+    let fork = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/fork"),
+        json!({"untilSeq": cutoff}),
+    )
+    .await;
+    let fork_id = id_str(&fork["session"]["id"]);
+    let copied = ok_get(&app, &format!("/v2/sessions/{fork_id}/messages")).await;
+    assert_eq!(
+        copied["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| id_str(&m["role"]))
+            .collect::<Vec<_>>(),
+        ["ROLE_USER", "ROLE_ASSISTANT", "ROLE_USER", "ROLE_ASSISTANT"]
     );
 
     // gRPC CompactSession reports the same record.
@@ -1248,6 +1270,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     provider_failure_exposes_error_on_turn_message_stream_and_replay().await;
     global_stream_pushes_root_session_list_and_hides_children_over_sse_and_grpc().await;
     delete_session_settles_inflight_root_turn().await;
+    delete_session_stops_background_job().await;
 }
 
 #[tokio::test]

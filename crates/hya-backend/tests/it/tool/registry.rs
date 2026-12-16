@@ -10,7 +10,7 @@ use hya_backend::tool::{
     AliasVisibility, DuplicateName, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
     ToolRegistry, namespace_of, namespaced_name,
 };
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_native_v3_wire::domain::ToolSchema;
 use serde_json::{Value, json};
 
 struct NamedTestTool(&'static str);
@@ -21,12 +21,7 @@ impl Tool for NamedTestTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: "test".to_string(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, "test")
     }
 
     fn execute<'a>(

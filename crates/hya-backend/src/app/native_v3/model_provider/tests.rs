@@ -125,7 +125,6 @@ async fn http_route_flushes_pre_error_events_and_eof_reasoning() {
 
     for model in ["error", "eof"] {
         let req = CompletionRequest {
-            model: ModelRef::new(model),
             system: Some("be concise".into()),
             messages: vec![Message::User {
                 id: MessageId::new(),
@@ -134,13 +133,9 @@ async fn http_route_flushes_pre_error_events_and_eof_reasoning() {
                     text: "hello".into(),
                 }],
             }],
-            tools: Vec::new(),
             temperature: Some(0.2),
             max_output_tokens: Some(64),
-            reasoning: None,
-            headers: Default::default(),
-            account_selector: None,
-            skip_transient_retry: false,
+            ..crate::provider_test_support::request(model)
         };
         let mut stream = route
             .stream_batches(req, SessionId::new(), MessageId::new())
@@ -277,12 +272,34 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     assert!(!host_id.exists());
 }
 
-fn test_authority(purpose: Purpose) -> Authority<'static> {
-    Authority {
-        purpose,
-        has_bearer: true,
-        account_id: Some("fixture-account"),
-        gateway_partition: false,
+fn encode_input<'a>(
+    purpose: Purpose,
+    model: &'a ModelRef,
+    compat: &'a ModelCompat,
+    messages: &'a [Message],
+) -> EncodeInput<'a> {
+    EncodeInput {
+        model,
+        compat,
+        messages,
+        base_url: "http://127.0.0.1:9999",
+        authority: Authority {
+            purpose,
+            has_bearer: true,
+            account_id: Some("fixture-account"),
+            gateway_partition: false,
+        },
+        system: None,
+        unchanged_messages: 0,
+        tools: &[],
+        tool_revision: None,
+        output_limit: Some(4096),
+        max_output_tokens: None,
+        temperature: None,
+        reasoning: None,
+        images: false,
+        prompt_cache: false,
+        session: Some(SessionId::new()),
     }
 }
 
@@ -303,6 +320,7 @@ async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_en
     let codec = kinds.host_codec("fixture").unwrap().clone();
     let mut encoder = codec.encoder();
     let compat = ModelCompat::default();
+    let fixture_model = ModelRef::new("fixture-model");
     let system = "s".repeat(3000);
 
     // 1. 60 turns = 120 messages, each with ~940 B sub-1-KiB text/reasoning parts plus tool calls
@@ -365,22 +383,10 @@ async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_en
 
     let encoded = encoder
         .encode(EncodeInput {
-            model: &ModelRef::new("fixture-model"),
-            base_url: "http://127.0.0.1:9999",
-            authority: test_authority(Purpose::Completion),
-            compat: &compat,
             system: Some(&system),
-            messages: &messages,
-            unchanged_messages: 0,
-            tools: &[],
-            tool_revision: None,
-            output_limit: Some(4096),
             max_output_tokens: Some(256),
-            temperature: None,
-            reasoning: None,
-            images: false,
             prompt_cache: true,
-            session: Some(SessionId::new()),
+            ..encode_input(Purpose::Completion, &fixture_model, &compat, &messages)
         })
         .await
         .expect("60-turn history must encode without hitting RPC envelope limit");
@@ -401,22 +407,8 @@ async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_en
 
     let compact = codec
         .compact_request(EncodeInput {
-            model: &ModelRef::new("fixture-model"),
-            base_url: "http://127.0.0.1:9999",
-            authority: test_authority(Purpose::Compaction),
-            compat: &compat,
             system: Some(&system),
-            messages: &messages,
-            unchanged_messages: 0,
-            tools: &[],
-            tool_revision: None,
-            output_limit: Some(4096),
-            max_output_tokens: None,
-            temperature: None,
-            reasoning: None,
-            images: false,
-            prompt_cache: false,
-            session: Some(SessionId::new()),
+            ..encode_input(Purpose::Compaction, &fixture_model, &compat, &messages)
         })
         .await
         .expect("60-turn compact_request must succeed without hitting RPC envelope limit")
@@ -502,22 +494,13 @@ async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_en
 
     let encoded = encoder
         .encode(EncodeInput {
-            model: &ModelRef::new("fixture-model"),
-            base_url: "http://127.0.0.1:9999",
-            authority: test_authority(Purpose::Completion),
-            compat: &compat,
-            system: None,
-            messages: &short_messages,
-            unchanged_messages: 0,
-            tools: &[],
-            tool_revision: None,
-            output_limit: Some(4096),
             max_output_tokens: Some(64),
-            temperature: None,
-            reasoning: None,
-            images: false,
-            prompt_cache: false,
-            session: Some(SessionId::new()),
+            ..encode_input(
+                Purpose::Completion,
+                &fixture_model,
+                &compat,
+                &short_messages,
+            )
         })
         .await
         .expect("640-message history exceeding 64 KiB metadata must encode cleanly");
@@ -525,24 +508,12 @@ async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_en
     assert_eq!(body["messages"].as_array().unwrap().len(), total_messages);
 
     let compact = codec
-        .compact_request(EncodeInput {
-            model: &ModelRef::new("fixture-model"),
-            base_url: "http://127.0.0.1:9999",
-            authority: test_authority(Purpose::Compaction),
-            compat: &compat,
-            system: None,
-            messages: &short_messages,
-            unchanged_messages: 0,
-            tools: &[],
-            tool_revision: None,
-            output_limit: Some(4096),
-            max_output_tokens: None,
-            temperature: None,
-            reasoning: None,
-            images: false,
-            prompt_cache: false,
-            session: Some(SessionId::new()),
-        })
+        .compact_request(encode_input(
+            Purpose::Compaction,
+            &fixture_model,
+            &compat,
+            &short_messages,
+        ))
         .await
         .expect("640-message compact_request exceeding 64 KiB metadata must succeed")
         .expect("fixture supports compact_request");
@@ -567,17 +538,13 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
     let codec = kinds.host_codec("fixture").unwrap().clone();
     let mut encoder = codec.encoder();
     let compat = ModelCompat::default();
+    let fixture_model = ModelRef::new("fixture-model");
     let secret = "SECRET_SENTINEL_DO_NOT_LEAK_178";
 
     // Build tool schemas whose inline protobuf descriptions exceed PROVIDER_PROTOCOL_MESSAGE_BYTES (4 MiB).
     let desc_chunk = format!("{secret}:{}", "x".repeat(256 * 1024));
     let tools: Vec<ToolSchema> = (0..18)
-        .map(|i| ToolSchema {
-            name: format!("tool_{i}").into(),
-            description: desc_chunk.clone(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        })
+        .map(|i| crate::fixtures::object_tool(format!("tool_{i}"), desc_chunk.clone()))
         .collect();
     let messages = vec![Message::User {
         id: MessageId::new(),
@@ -588,22 +555,10 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
     }];
     let err = encoder
         .encode(EncodeInput {
-            model: &ModelRef::new("fixture-model"),
-            base_url: "http://127.0.0.1:9999",
-            authority: test_authority(Purpose::Completion),
-            compat: &compat,
             system: Some(secret),
-            messages: &messages,
-            unchanged_messages: 0,
             tools: &tools,
-            tool_revision: None,
-            output_limit: Some(4096),
             max_output_tokens: Some(64),
-            temperature: None,
-            reasoning: None,
-            images: false,
-            prompt_cache: false,
-            session: Some(SessionId::new()),
+            ..encode_input(Purpose::Completion, &fixture_model, &compat, &messages)
         })
         .await
         .err()
@@ -733,7 +688,7 @@ async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
         .unwrap(),
     );
     let normalizer = crate::app::native_v3::rewrite::Normalizer {
-        peer: Peer::new(&loaded),
+        peer: crate::app::native_v3::PeerSource::Eager(&loaded).peer(),
         handle: 4,
     };
     let dir = tempfile::tempdir().unwrap();

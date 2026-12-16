@@ -98,12 +98,7 @@ async fn reasoning_deadline_drains_at_most_sixteen_ready_frames() {
         events.extend((1..finish_frame).map(|_| {
             (
                 at,
-                Event::ReasoningDelta {
-                    session: turn.session,
-                    message: turn.message,
-                    part,
-                    delta: "x".into(),
-                },
+                crate::events::reasoning_delta(turn.session, turn.message, part, "x".into()),
             )
         }));
         let tokens = TokenUsage {
@@ -243,33 +238,14 @@ async fn round_reasoning_guard_cuts_and_disarms() {
         let mut events = turn.reasoning(secs(0), PartId::new(), "draft", true);
         let part = PartId::new();
         let Turn { session, message } = turn;
-        events.push((
-            secs(10),
-            Event::TextStart {
-                session,
-                message,
-                part,
-            },
-        ));
+        events.push((secs(10), crate::events::text_start(session, message, part)));
         events.extend((2..140).map(|n| {
             (
                 secs(5 * n),
-                Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: "word ".to_string(),
-                },
+                crate::events::text_delta(session, message, part, "word ".to_string()),
             )
         }));
-        events.push((
-            secs(700),
-            Event::TextEnd {
-                session,
-                message,
-                part,
-            },
-        ));
+        events.push((secs(700), crate::events::text_end(session, message, part)));
         events.push(turn.finished(secs(700), FinishReason::Stop));
         let (round, _) = collect(turn, events.into_iter()).await;
         assert!(deadline::current().unwrap().elapsed() >= secs(700));
@@ -311,12 +287,7 @@ async fn round_reasoning_guard_cuts_and_disarms() {
         events.push(turn.finished(secs(100), FinishReason::Length));
         events.push((
             secs(700),
-            Event::ReasoningDelta {
-                session,
-                message,
-                part,
-                delta: String::new(),
-            },
+            crate::events::reasoning_delta(session, message, part, String::new()),
         ));
         let (round, _) = collect(turn, events.into_iter()).await;
         assert!(deadline::current().unwrap().elapsed() >= secs(700));
@@ -390,12 +361,7 @@ async fn ready_output_at_reasoning_deadline_preserves_round() {
         let mut events = turn.reasoning(from, part, "look up the format", false);
         events.push((
             at,
-            Event::ReasoningEnd {
-                session,
-                message,
-                part,
-                provider_data: provider_data.clone(),
-            },
+            crate::events::reasoning_end(session, message, part, provider_data.clone()),
         ));
         let finish = if tool {
             events.extend(turn.tool_call(at, at));

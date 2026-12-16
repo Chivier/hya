@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::common::{
-    BackendExt as _, E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _,
-    fake_requests_from, text_step, tool_step, unique_temp_dir,
+    BackendExt as _, E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _, text_step,
+    tool_step, unique_temp_dir,
 };
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::SessionId;
@@ -120,20 +120,18 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
 
     // 1. T1.7: `once` permits disk side effect; `reject` blocks disk side effect.
     let perm_session = env.create_session().await.expect("perm session");
-    env.fake
-        .push_scripts([
-            tool_step(
-                "bash",
-                json!({ "command": "printf once-ok > e2e-perm-once.txt" }),
-            ),
-            text_step("PERM_ONCE_DONE"),
-            tool_step(
-                "bash",
-                json!({ "command": "printf reject-leak > e2e-perm-reject.txt" }),
-            ),
-            text_step("PERM_REJECT_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step(
+            "bash",
+            json!({ "command": "printf once-ok > e2e-perm-once.txt" }),
+        ),
+        text_step("PERM_ONCE_DONE"),
+        tool_step(
+            "bash",
+            json!({ "command": "printf reject-leak > e2e-perm-reject.txt" }),
+        ),
+        text_step("PERM_REJECT_DONE"),
+    ]);
     env.prompt_with_permission_reply(perm_session, "run once", "once", Duration::from_secs(30))
         .await
         .expect("once turn");
@@ -160,13 +158,11 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     let project1 = create_project(&env, "proj-scope-1", &[root_a.path(), root_b.path()]).await;
     let session1 = create_session_in_project(&env, &project1.id).await;
 
-    let before = env.fake_requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({ "path": in_b.display().to_string() })),
-            text_step("READ_B_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({ "path": in_b.display().to_string() })),
+        text_step("READ_B_DONE"),
+    ]);
     env.prompt(session1, "read in root b")
         .await
         .expect("in-root read must not ask");
@@ -175,15 +171,13 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         &env.list_permissions().await.unwrap(),
         "root #2 read must never ask",
     );
-    assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_B_MARKER"));
+    assert!(env.fake.request_text_from(before).contains("READ_B_MARKER"));
 
-    let before = env.fake_requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({ "path": outside_a.display().to_string() })),
-            text_step("READ_C_FOO_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({ "path": outside_a.display().to_string() })),
+        text_step("READ_C_FOO_DONE"),
+    ]);
     let (turn, ask) = prompt_capturing_ask(&env, session1, "read outside foo", "once").await;
     turn.expect("outside read answered once");
     let ask = ask.expect("outside read must ask ExternalDirectory");
@@ -197,17 +191,17 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         ))
     );
     assert!(
-        fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_C_FOO_MARKER")
+        env.fake
+            .request_text_from(before)
+            .contains("READ_C_FOO_MARKER")
     );
 
     let session2 = create_session_in_project(&env, &project1.id).await;
-    let before = env.fake_requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({ "path": outside_b.display().to_string() })),
-            text_step("READ_C_BAR_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({ "path": outside_b.display().to_string() })),
+        text_step("READ_C_BAR_DONE"),
+    ]);
     let (turn, ask) = prompt_capturing_ask(&env, session2, "read sibling bar", "once").await;
     turn.expect("sibling session outside read");
     assert!(
@@ -215,17 +209,17 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         "an unsaved outside read must ask again in a sibling session"
     );
     assert!(
-        fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_C_BAR_MARKER")
+        env.fake
+            .request_text_from(before)
+            .contains("READ_C_BAR_MARKER")
     );
 
     let project2 = create_project(&env, "proj-scope-2", &[root_d.path()]).await;
     let session3 = create_session_in_project(&env, &project2.id).await;
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({ "path": outside_a.display().to_string() })),
-            text_step("READ_C_FOO_AGAIN_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("read", json!({ "path": outside_a.display().to_string() })),
+        text_step("READ_C_FOO_AGAIN_DONE"),
+    ]);
     let (turn, ask) =
         prompt_capturing_ask(&env, session3, "read foo from different project", "once").await;
     turn.expect("different project outside read");
@@ -237,18 +231,16 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     // 4. T2.34: `bash` with cwd outside every root asks Action::Bash, NEVER ExternalDirectory.
     let project3 = create_project(&env, "proj-bash-cwd", &[bash_root.path()]).await;
     let bash_session = create_session_in_project(&env, &project3.id).await;
-    env.fake
-        .push_scripts([
-            tool_step(
-                "bash",
-                json!({
-                    "command": "printf bash-cwd-ok > marker.txt",
-                    "cwd": bash_outside.path().display().to_string(),
-                }),
-            ),
-            text_step("BASH_CWD_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step(
+            "bash",
+            json!({
+                "command": "printf bash-cwd-ok > marker.txt",
+                "cwd": bash_outside.path().display().to_string(),
+            }),
+        ),
+        text_step("BASH_CWD_DONE"),
+    ]);
     let mut seen_actions = Vec::new();
     let drain = async {
         loop {
@@ -291,20 +283,18 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         .await
         .unwrap();
     assert_eq!(info["permissionMode"], json!("default"));
-    env.fake
-        .push_scripts([
-            tool_step(
-                "bash",
-                json!({ "command": "printf first > e2e-yolo-first.txt" }),
-            ),
-            text_step("YOLO_FIRST_DONE"),
-            tool_step(
-                "bash",
-                json!({ "command": "printf second > e2e-yolo-second.txt" }),
-            ),
-            text_step("YOLO_SECOND_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step(
+            "bash",
+            json!({ "command": "printf first > e2e-yolo-first.txt" }),
+        ),
+        text_step("YOLO_FIRST_DONE"),
+        tool_step(
+            "bash",
+            json!({ "command": "printf second > e2e-yolo-second.txt" }),
+        ),
+        text_step("YOLO_SECOND_DONE"),
+    ]);
     let switch = async {
         let _ = env
             .wait_permission_id(Duration::from_secs(30))
@@ -349,13 +339,11 @@ async fn yolo_allows_external_directory() {
     // 1. T2.33: `--yolo` auto-approves reads outside every Project root without asking.
     let project = create_project(&env, "proj-yolo", &[root.path()]).await;
     let session = create_session_in_project(&env, &project.id).await;
-    let before = env.fake_requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("read", json!({ "path": target.display().to_string() })),
-            text_step("READ_YOLO_DONE"),
-        ])
-        .unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({ "path": target.display().to_string() })),
+        text_step("READ_YOLO_DONE"),
+    ]);
     env.prompt(session, "read outside file in yolo mode")
         .await
         .expect("yolo outside read");
@@ -364,7 +352,11 @@ async fn yolo_allows_external_directory() {
         &env.list_permissions().await.unwrap(),
         "yolo mode must not raise ExternalDirectory",
     );
-    assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_YOLO_MARKER"));
+    assert!(
+        env.fake
+            .request_text_from(before)
+            .contains("READ_YOLO_MARKER")
+    );
 }
 
 async fn create_session_at(env: &E2eEnv, workdir: &Path, agent: &str) -> SessionId {
@@ -420,16 +412,14 @@ exec git "$@"
                 ),
                 text_step("hold done"),
             ],
-        ).unwrap();
-    env.fake
-        .route_session(
-            "concurrent read",
-            vec![
-                tool_step("read", json!({"path": "README.md"})),
-                text_step("read done"),
-            ],
-        )
-        .unwrap();
+        );
+    env.fake.route_session(
+        "concurrent read",
+        vec![
+            tool_step("read", json!({"path": "README.md"})),
+            text_step("read done"),
+        ],
+    );
     env.fake.route_session(
             "shell batch",
             vec![
@@ -448,7 +438,7 @@ exec git "$@"
                 ]),
                 text_step("batch done"),
             ],
-        ).unwrap();
+        );
     assert!(
         std::process::Command::new("git")
             .args(["init", "-q"])
@@ -479,17 +469,21 @@ exec git "$@"
     read.expect("same-directory read must finish before the shell is released")
         .unwrap();
     assert!(
-        env.fake_requests()
-            .unwrap()
+        env.fake
+            .requests()
             .iter()
             .any(|r| r["messages"].to_string().contains("hya-e2e project")),
         "the read must return file content"
     );
 
-    let before = env.fake_requests().unwrap().len();
+    let before = env.fake.request_count();
     let batch = env.create_session().await.unwrap();
     env.prompt(batch, "shell batch").await.unwrap();
-    assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("first-finished"));
+    assert!(
+        env.fake
+            .request_text_from(before)
+            .contains("first-finished")
+    );
     let events = env.events(batch, None).await.unwrap();
     let read = events
         .iter()
@@ -516,29 +510,25 @@ exec git "$@"
 async fn batch_scheduling_leaves_other_sessions_free_during_questions() {
     let other = TempDir::new("batch-other");
     let mut env = E2eEnvBuilder::new().build_headless().await.unwrap();
-    env.fake
-        .route_session(
-            "hold ask_user",
-            vec![
-                tool_step(
-                    "ask_user",
-                    json!({"questions": [{
-                        "header": "Hold", "question": "Continue?", "options": [
-                            {"label": "Yes", "description": "Continue"},
-                            {"label": "No", "description": "Stop"}
-                        ],
-                    }]}),
-                ),
-                text_step("ask done"),
-            ],
-        )
-        .unwrap();
-    env.fake
-        .route_session(
-            "hold plan_exit",
-            vec![tool_step("plan_exit", json!({})), text_step("plan done")],
-        )
-        .unwrap();
+    env.fake.route_session(
+        "hold ask_user",
+        vec![
+            tool_step(
+                "ask_user",
+                json!({"questions": [{
+                    "header": "Hold", "question": "Continue?", "options": [
+                        {"label": "Yes", "description": "Continue"},
+                        {"label": "No", "description": "Stop"}
+                    ],
+                }]}),
+            ),
+            text_step("ask done"),
+        ],
+    );
+    env.fake.route_session(
+        "hold plan_exit",
+        vec![tool_step("plan_exit", json!({})), text_step("plan done")],
+    );
     for bundle in [
         "hya/core-agents",
         "hya/coding-extras@0.2.2",
@@ -570,21 +560,19 @@ async fn batch_scheduling_leaves_other_sessions_free_during_questions() {
         let marker = format!("same directory during {tool}");
         let other_marker = format!("different directory during {tool}");
         for prompt in [&marker, &other_marker] {
-            env.fake
-                .route_session(
-                    prompt,
-                    [
-                        tool_step(
-                            "bash",
-                            json!({"command": format!("printf done > {tool}-bash.txt")}),
-                        ),
-                        tool_step("mcp__scheduler__probe", json!({})),
-                        text_step("other done"),
-                    ],
-                )
-                .unwrap();
+            env.fake.route_session(
+                prompt,
+                [
+                    tool_step(
+                        "bash",
+                        json!({"command": format!("printf done > {tool}-bash.txt")}),
+                    ),
+                    tool_step("mcp__scheduler__probe", json!({})),
+                    text_step("other done"),
+                ],
+            );
         }
-        let before = env.fake_requests().unwrap().len();
+        let before = env.fake.request_count();
         let (held, other_calls) = tokio::join!(env.prompt(holder, format!("hold {tool}")), async {
             let question = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -634,7 +622,7 @@ async fn batch_scheduling_leaves_other_sessions_free_during_questions() {
             continue;
         };
         other_calls.unwrap();
-        let requests = fake_requests_from(&env.fake_requests().unwrap(), before);
+        let requests = env.fake.request_text_from(before);
         assert_eq!(
             requests.matches("scheduler-probe-ok").count(),
             2,

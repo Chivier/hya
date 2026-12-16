@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, State};
 use hya_api::error::Code;
 use hya_api::v2 as pb;
 
@@ -14,7 +13,7 @@ use crate::app::provider_login::{
 };
 use crate::provider::login::LoginWait;
 use crate::server::ServerState;
-use crate::server::v2::{Json, QMap, V2Error, V2Res, query_request};
+use crate::server::v2::{V2Error, ep};
 
 /// Longest long poll `GetProviderLogin` allows.
 const MAX_WAIT: Duration = Duration::from_secs(30);
@@ -389,19 +388,14 @@ fn to_pb(st: &ServerState, s: LoginSnapshot) -> pb::ProviderLogin {
     out
 }
 
-pub(super) async fn list_provider_types(
-    State(st): State<ServerState>,
-) -> V2Res<pb::ListProviderTypesResponse> {
+ep!(list_provider_types(st) -> pb::ListProviderTypesResponse {
     let kinds = manager(&st)?.shared_kinds().load_full();
-    Ok(Json(pb::ListProviderTypesResponse {
+    pb::ListProviderTypesResponse {
         types: provider_types(&kinds),
-    }))
-}
+    }
+});
 
-pub(super) async fn start_provider_login(
-    State(st): State<ServerState>,
-    Json(req): Json<pb::StartProviderLoginRequest>,
-) -> V2Res<pb::ProviderLogin> {
+ep!(start_provider_login(st, json req: pb::StartProviderLoginRequest) -> pb::ProviderLogin {
     let m = manager(&st)?;
     let notify = st.clone();
     let snap = m
@@ -424,43 +418,31 @@ pub(super) async fn start_provider_login(
             move || notify.notify_catalog_updated(),
         )
         .map_err(api_error)?;
-    Ok(Json(to_pb(&st, snap)))
-}
+    to_pb(&st, snap)
+});
 
-pub(super) async fn get_provider_login(
-    State(st): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::ProviderLogin> {
-    let req: pb::GetProviderLoginRequest = query_request(&[("loginId", &id)], &q)?;
+ep!(get_provider_login(st, path id as "loginId", query req: pb::GetProviderLoginRequest) -> pb::ProviderLogin {
     let wait = Duration::from_millis(req.wait_ms).min(MAX_WAIT);
     let snap = manager(&st)?
         .logins()
         .get(&req.login_id, req.after, wait)
         .await
         .map_err(api_error)?;
-    Ok(Json(to_pb(&st, snap)))
-}
+    to_pb(&st, snap)
+});
 
-pub(super) async fn answer_provider_login(
-    State(st): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<pb::AnswerProviderLoginRequest>,
-) -> V2Res<pb::ProviderLogin> {
+ep!(answer_provider_login(st, path id, json req: pb::AnswerProviderLoginRequest) -> pb::ProviderLogin {
     let snap = manager(&st)?
         .logins()
         .answer(&id, req.values.into_iter().collect())
         .map_err(api_error)?;
-    Ok(Json(to_pb(&st, snap)))
-}
+    to_pb(&st, snap)
+});
 
-pub(super) async fn cancel_provider_login(
-    State(st): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-) -> V2Res<pb::ProviderLogin> {
+ep!(cancel_provider_login(st, path id) -> pb::ProviderLogin {
     let snap = manager(&st)?.logins().cancel(&id).map_err(api_error)?;
-    Ok(Json(to_pb(&st, snap)))
-}
+    to_pb(&st, snap)
+});
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

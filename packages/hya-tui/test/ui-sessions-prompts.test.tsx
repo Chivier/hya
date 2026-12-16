@@ -67,6 +67,74 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     }
   })
 
+  test("a projected reply finishes the turn even when CreateTurn returns late", async () => {
+    const gate = Promise.withResolvers<void>()
+    const prompts: string[] = []
+    app = await renderApp({ seed: { onTurn: async (id, body, backend) => {
+      const text = (body.prompt as { text: string }).text
+      prompts.push(text)
+      if (text === "first") {
+        backend.emitReply(id, text, { text: "done" }, "u1")
+        await gate.promise
+      }
+      return { id: text === "first" ? "u1" : "u2", state: "TURN_STATE_RUNNING" }
+    } } })
+    const s = app.store.state, pending = app.controller.submit("first")
+    try {
+      await app.waitFor(() => s.messages.some((m) => m.role === "ROLE_ASSISTANT" && !!m.finish))
+    } finally { gate.resolve(); await pending }
+    expect(s.running).toBe(false)
+    expect(s.turnId).toBe("")
+    await app.controller.submit("second")
+    expect(prompts).toEqual(["first", "second"])
+    expect(s.queued).toHaveLength(0)
+    expect(s.turnId).toBe("u2")
+  })
+
+  test("reopening the active session keeps queued input until its turn finishes", async () => {
+    app = await renderApp({ startup: { session: "s1", continue: false }, seed: { sessions: [{ ...promptSession }] } })
+    const s = app.store.state, backend = app.backend
+    const posts = () => backend.calls.filter((c) => c.path.endsWith("/turns")).map((c) => c.body)
+    await app.controller.submit("first")
+    const first = s.turnId
+    backend.sessions[0]!.busy = true
+    await app.submit("second")
+    await app.waitFor(() => s.queued.length === 1)
+    await app.controller.submit("/open s1")
+    expect(s.queued.map((q) => q.text)).toEqual(["second"])
+    expect(s.turnId).toBe(first)
+    expect(posts()).toHaveLength(1)
+    backend.sessions[0]!.busy = false
+    backend.emitReply("s1", "first", { text: "done" }, first)
+    backend.emitGlobal({ session: "s1", sessionUpdated: { busy: false } })
+    await app.waitFor(() => s.queued.length === 0 && s.turnId !== first)
+    expect(posts()).toEqual([{ prompt: { text: "first" } }, { prompt: { text: "second" } }])
+  })
+
+  test("reopening a paginated turn picks up a completed reply missed by the stream", async () => {
+    app = await renderApp({ startup: { session: "s1", continue: false }, seed: { sessions: [{ ...promptSession }] } })
+    const s = app.store.state
+    await app.controller.submit("first")
+    const first = s.turnId
+    await app.controller.submit("second")
+    app.backend.messages.set("s1", [
+      { id: first, role: "ROLE_USER", finish: "FINISH_REASON_STOP" },
+      ...Array.from({ length: 49 }, (_, i) => ({ id: `tool${i}`, role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS" })),
+      { id: "answer", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP" },
+    ])
+    await app.controller.submit("/open s1")
+    await app.waitFor(() => s.queued.length === 0)
+    const second = s.turnId, backend = app.backend
+    await app.controller.submit("third")
+    // The stream catches up after the projection has already ended the first turn.
+    backend.emitSession("s1", { messageStarted: { message: "answer", role: "ROLE_ASSISTANT" } })
+    backend.emitSession("s1", { messageFinished: { message: "answer", finish: "FINISH_REASON_STOP" } })
+    await app.waitFor(() => app!.store.fold.lastSeq === backend.sessions[0]!.lastSeq)
+    expect(s.turnId).toBe(second)
+    expect(s.queued.map((q) => q.text)).toEqual(["third"])
+    expect(app.backend.calls.filter((c) => c.path.endsWith("/turns"))).toHaveLength(2)
+  })
+
   test("a late transcript cannot replace the stream opened by /new", async () => {
     app = await renderApp({ seed: { sessions: [promptSession, { ...promptSession, id: "older" }] } })
     const { controller, client, store, backend } = app

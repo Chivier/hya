@@ -961,10 +961,10 @@ impl SessionStore {
         session: SessionId,
     ) -> Result<projection_cache::Base, StoreError> {
         loop {
-            let reg_id = self.projections.registry_for(session).id();
+            let reg_id = self.projections.registry_id(session);
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
-            if self.projections.registry_for(session).id() == reg_id {
+            if self.projections.registry_id(session) == reg_id {
                 return result;
             }
         }
@@ -1133,31 +1133,22 @@ impl SessionStore {
         sessions
     }
 
-    /// Sessions present in the event log, newest-updated first.
-    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) = self.session_index.list_sessions(None) {
-                return Ok(sessions);
+    async fn session_listing_index(&self) -> Result<Option<&SessionSummaryIndex>, StoreError> {
+        if self.handoff.is_delegated() {
+            return Ok(None);
+        }
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
             }
         }
-        let rows = self
-            .run_read_bounded("list_sessions", async |conn| {
-                Ok(sqlx::query(
-                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
-             FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
-                )
-                .fetch_all(conn)
-                .await?)
-            })
-            .await?;
-        session_infos(rows)
+        Ok(Some(&self.session_index))
+    }
+
+    /// Sessions present in the event log, newest-updated first.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
+        self.list_sessions_in(None).await
     }
 
     /// [`SessionStore::list_sessions`], optionally narrowed to the sessions
@@ -1167,34 +1158,31 @@ impl SessionStore {
         &self,
         project: Option<ProjectId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        let Some(project) = project else {
-            return self.list_sessions().await;
-        };
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
-                return Ok(sessions);
-            }
+        if let Some(index) = self.session_listing_index().await?
+            && let Some(sessions) = index.list_sessions(project)
+        {
+            return Ok(sessions);
         }
-        let rows = self
-            .run_read_bounded("list_sessions_in", async |conn| {
-                Ok(sqlx::query(
-            "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-             FROM event_log e JOIN session s ON s.id = e.session_id \
-             WHERE s.project_id = ? \
-             GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
-        )
-        .bind(project.to_string())
-        .fetch_all(conn)
-        .await?)
-            })
-            .await?;
+        let operation = if project.is_some() {
+            "list_sessions_in"
+        } else {
+            "list_sessions"
+        };
+        let rows = self.run_read_bounded(operation, async |conn| {
+            let query = match project {
+                None => sqlx::query(
+                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+                     FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
+                ),
+                Some(id) => sqlx::query(
+                    "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
+                     FROM event_log e JOIN session s ON s.id = e.session_id \
+                     WHERE s.project_id = ? \
+                     GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
+                ).bind(id.to_string()),
+            };
+            Ok(query.fetch_all(conn).await?)
+        }).await?;
         session_infos(rows)
     }
 
@@ -1208,20 +1196,11 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) =
-                self.session_index
-                    .list_sessions_in_since(project, since_millis, limit, exclude)
-            {
-                return Ok(sessions);
-            }
+        if let Some(index) = self.session_listing_index().await?
+            && let Some(sessions) =
+                index.list_sessions_in_since(project, since_millis, limit, exclude)
+        {
+            return Ok(sessions);
         }
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self

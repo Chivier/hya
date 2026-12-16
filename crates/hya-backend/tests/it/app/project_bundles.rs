@@ -3,40 +3,30 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use super::support::{project, project_harness};
+use crate::fixtures::TestTurn as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
 };
 use hya_backend::engine::{
-    CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
-    TurnBinding,
+    CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeSourceId, SessionEngine, TurnBinding,
 };
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
-    ReasoningEffort,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter, ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_native_v3_wire::domain::{ModelRef, ProjectId};
+use hya_native_v3_wire::domain::ModelRef;
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 
 fn temp_path(suffix: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "hya-project-bundles-{nanos}-{}-{id}-{suffix}",
-        std::process::id()
-    ));
+    let path = crate::common::fixture_path!("hya-project-bundles-{nanos}-{pid}-{id}-{suffix}");
     std::fs::create_dir_all(&path).unwrap();
     path
 }
@@ -137,70 +127,6 @@ fn installed_agent_source(
     )
 }
 
-struct Harness {
-    engine: Arc<SessionEngine>,
-    runtime: Arc<RuntimeRegistry>,
-    refresh: Arc<hya_backend::app::ProjectScopeRefresh>,
-}
-
-impl Harness {
-    async fn new(state: &Path, roots: &[&Path]) -> Self {
-        let runtime = Arc::new(RuntimeRegistry::new(
-            hya_backend::tool::ToolRegistry::default(),
-            hya_backend::app::builtin_agent_catalog().unwrap(),
-        ));
-        let config = state.join("config.toml");
-        for root in roots {
-            hya_backend::app::config::set_project_trust(
-                &config,
-                root,
-                hya_backend::app::config::ProjectTrust::All,
-            )
-            .unwrap();
-        }
-        let installed = Arc::new(
-            hya_backend::app::InstalledBundleRefresh::new(state.join("registry.db"))
-                .with_config_file(config),
-        );
-        let refresh = Arc::new(hya_backend::app::ProjectScopeRefresh::new(installed));
-        let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
-        let engine = Arc::new(
-            SessionEngine::new(
-                SessionStore::connect_memory().await.unwrap(),
-                Arc::new(ProviderRouter::new()),
-                Arc::clone(&runtime),
-                permission,
-                EventBus::default(),
-            )
-            .with_catalog_refresh(refresh.clone()),
-        );
-        Self {
-            engine,
-            runtime,
-            refresh,
-        }
-    }
-
-    async fn bind(&self, scope: &CatalogScope) -> TurnBinding {
-        let workdir = scope
-            .roots()
-            .first()
-            .cloned()
-            .unwrap_or_else(std::env::temp_dir);
-        self.engine
-            .bind_scope_runtime(scope, &workdir)
-            .await
-            .unwrap()
-    }
-}
-
-fn project(roots: &[&Path]) -> CatalogScope {
-    CatalogScope::Project {
-        id: ProjectId::new(),
-        roots: roots.iter().map(|r| r.to_path_buf()).collect(),
-    }
-}
-
 fn prompt_of(binding: &TurnBinding, agent: &str) -> String {
     binding
         .resolve_agent(agent)
@@ -286,7 +212,7 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
     )
     .await;
 
-    let h = Harness::new(&state, &[&root_a, &root_b]).await;
+    let (h, _refresh) = project_harness(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
     let a = h.bind(&scope_a).await;
@@ -357,7 +283,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     )
     .unwrap();
 
-    let h = Harness::new(&state, &[&root_a, &root_b, &empty_root]).await;
+    let (h, refresh) = project_harness(&state, &[&root_a, &root_b, &empty_root]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
     let scope_empty = project(&[&empty_root]);
@@ -366,7 +292,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     let first_b = h.bind(&scope_b).await;
     let first_empty = h.bind(&scope_empty).await;
     assert!(prompt_of(&first_a, "live-agent").contains("Version one"));
-    assert!(!h.refresh.refresh_scope(&h.runtime, &scope_a).await.unwrap());
+    assert!(!refresh.refresh_scope(&h.runtime, &scope_a).await.unwrap());
 
     // On Linux, steady re-binds perform zero filesystem reads on bundle files.
     #[cfg(target_os = "linux")]
@@ -473,7 +399,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
         .await
         .unwrap();
 
-    let h = Harness::new(&state, &[&root_a, &root_b]).await;
+    let (h, _refresh) = project_harness(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 
@@ -561,7 +487,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
         ),
     )
     .unwrap();
-    let h = Harness::new(&state, &[&first, &second]).await;
+    let (h, _refresh) = project_harness(&state, &[&first, &second]).await;
     let scope = project(&[&first, &second]);
     assert_eq!(prompt_of(&h.bind(&scope).await, "winner-agent"), "FIRST");
     assert!(
@@ -579,7 +505,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
     let first2 = temp_path("new-shadow-first");
     let second2 = temp_path("new-shadow-second");
     write_project_process(&second2, "loser", "acme/shared");
-    let h2 = Harness::new(&state2, &[&first2, &second2]).await;
+    let (h2, _refresh2) = project_harness(&state2, &[&first2, &second2]).await;
     let scope2 = project(&[&first2, &second2]);
     let b1 = h2.bind(&scope2).await;
     let pid = tool_pid(&b1, "shared__echo");
@@ -638,7 +564,7 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
 
     write_project_bundle(&bad, "kept", "acme/kept", "ORIGINAL");
     write_project_bundle(&good, "other", "acme/other", "BEFORE");
-    let h = Harness::new(&state, &[&bad, &good]).await;
+    let (h, refresh) = project_harness(&state, &[&bad, &good]).await;
     let scope = project(&[&bad, &good]);
     let before = h.bind(&scope).await;
     assert_eq!(prompt_of(&before, "readable-agent"), "R");
@@ -653,7 +579,7 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
     std::fs::create_dir(bad.join(".hya/bundles/kept/config.toml")).unwrap();
     write_project_bundle(&good, "other", "acme/other", "AFTER-1");
     assert!(
-        h.refresh
+        refresh
             .refresh_scope_explicit(&h.runtime, &scope)
             .await
             .is_err()
@@ -684,7 +610,7 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
     // Removing the broken bundle directory cleanly removes its agent.
     std::fs::remove_file(bad.join(".hya/bundles")).unwrap();
     std::fs::create_dir_all(bad.join(".hya/bundles")).unwrap();
-    let _ = h.refresh.refresh_scope_explicit(&h.runtime, &scope).await;
+    let _ = refresh.refresh_scope_explicit(&h.runtime, &scope).await;
     assert!(
         h.runtime
             .bind_scoped(&scope, &bad)
@@ -712,7 +638,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
     );
     std::fs::write(root.join(".hya/bundles/proc/runtime.py"), script).unwrap();
 
-    let h = Harness::new(&state, &[&root]).await;
+    let (h, _refresh) = project_harness(&state, &[&root]).await;
     let scope = project(&[&root]);
     let first = h.bind(&scope).await;
     let original = tool_pid(&first, "proj-proc__echo");
@@ -754,17 +680,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     struct Recording(std::sync::Mutex<Vec<CompletionRequest>>);
     #[async_trait::async_trait]
     impl Provider for Recording {
-        fn id(&self) -> &str {
-            "p"
-        }
-        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-            Some(Capabilities {
-                reasoning_request: true,
-                streaming_tool_calls: true,
-                max_context: 200_000,
-                ..Capabilities::default()
-            })
-        }
+        crate::doubles::provider!("p", reasoning_request: true, streaming_tool_calls: true, max_context: 200_000);
         async fn stream(
             &self,
             request: CompletionRequest,
@@ -774,18 +690,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
             self.0.lock().unwrap().push(request);
             Provider::stream(
                 &FakeProvider::scripted(vec![FakeStep::Text("done".into())]),
-                CompletionRequest {
-                    model: ModelRef::new("unused"),
-                    system: None,
-                    messages: vec![],
-                    tools: vec![],
-                    temperature: None,
-                    max_output_tokens: None,
-                    reasoning: None,
-                    headers: Default::default(),
-                    account_selector: None,
-                    skip_transient_retry: false,
-                },
+                crate::provider_test_support::request("unused"),
                 session,
                 message,
             )
@@ -806,7 +711,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     )
     .unwrap();
 
-    let h = Harness::new(&state, &[&root_a, &root_b]).await;
+    let (h, refresh) = project_harness(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 
@@ -827,7 +732,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
             permission,
             EventBus::default(),
         )
-        .with_catalog_refresh(h.refresh.clone()),
+        .with_catalog_refresh(refresh.clone()),
     );
     let control = hya_backend::app::PersistentAgentModelControl::load(
         store.clone(),
@@ -867,10 +772,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         })
         .await
         .unwrap();
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hello".into()).await;
     engine
         .run_turn(
             session,

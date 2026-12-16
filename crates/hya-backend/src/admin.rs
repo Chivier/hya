@@ -1,7 +1,6 @@
 //! Admin CLI subcommands: auth, provider, model, session, agent, config, trust, permissions, profile, doctor, completions.
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -19,219 +18,18 @@ use crate::app::config::{
     validate_models_file,
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
-use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use crate::app::{auth, provider_kinds};
+use crate::app::{auth, files::env_path, open_ro_store, provider_kinds};
 use crate::cli_args::*;
+use crate::cli_io::{ask, print_json, read_stdin_key, write_stdout_ok};
 use crate::daemon::{self, Writer};
 use crate::jobj;
 use crate::provider::{ProviderCatalogSnapshot, ProviderModel};
 
 mod login_menu;
+mod providers;
 
-pub(crate) fn print_json(v: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
-    Ok(())
-}
-
-pub(crate) async fn open_ro_store(db: &str) -> Result<crate::store::SessionStore> {
-    crate::store::SessionStore::connect_read_only(db)
-        .await
-        .with_context(|| format!("open existing database read-only at {db}"))
-}
-
-pub(crate) fn write_stdout_ok(bytes: &[u8], ctx: &str) -> Result<()> {
-    match std::io::stdout().lock().write_all(bytes) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(e).context(ctx.to_owned()),
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn read_secret_prompt(prompt: &str, line: &mut String) -> Result<usize> {
-    let mut stdin = std::io::stdin().lock();
-    let echo = hidden_terminal::EchoOff::new(false).context("disable terminal echo")?;
-    {
-        let mut stderr = std::io::stderr().lock();
-        write!(stderr, "{prompt}")?;
-        stderr.flush()?;
-    }
-    let read = stdin.read_line(line);
-    drop(echo);
-    eprintln!();
-    Ok(read?)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn read_secret_prompt(_prompt: &str, _line: &mut String) -> Result<usize> {
-    bail!("hidden terminal input is unavailable")
-}
-
-#[cfg(unix)]
-mod hidden_terminal {
-    use std::io;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-    static LOCKED: AtomicBool = AtomicBool::new(false);
-    static mut SAVED: Option<Saved> = None;
-
-    struct Saved {
-        termios: libc::termios,
-        actions: [Option<libc::sigaction>; SIGNALS.len()],
-    }
-
-    impl Saved {
-        fn restore(&self) {
-            // SAFETY: The terminal settings and dispositions were saved by libc.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.termios);
-                for (signal, action) in SIGNALS.into_iter().zip(&self.actions) {
-                    if let Some(action) = action {
-                        libc::sigaction(signal, action, std::ptr::null_mut());
-                    }
-                }
-            }
-        }
-    }
-
-    fn with_saved<T>(f: impl FnOnce(&mut Option<Saved>) -> T) -> T {
-        // Block cancellation on this thread before taking the lock. A handler
-        // on another thread can wait for the terminal transition to finish.
-        // SAFETY: The masks are valid for pthread_sigmask, and SAVED is only
-        // accessed while holding the lock. The handler uses no Rust locks.
-        unsafe {
-            let mut mask = std::mem::zeroed();
-            let mut previous = std::mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            for signal in SIGNALS {
-                libc::sigaddset(&mut mask, signal);
-            }
-            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut previous);
-            while LOCKED.swap(true, Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            let saved = &raw mut SAVED;
-            let result = f(&mut *saved);
-            LOCKED.store(false, Ordering::Release);
-            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
-            result
-        }
-    }
-
-    extern "C" fn cancel(signal: libc::c_int) {
-        with_saved(|saved| {
-            if let Some(saved) = saved {
-                saved.restore();
-            }
-            // SAFETY: The handler received a valid signal. These calls are
-            // async-signal-safe. The original disposition is now installed.
-            unsafe {
-                let mut mask = std::mem::zeroed();
-                libc::sigemptyset(&mut mask);
-                libc::sigaddset(&mut mask, signal);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
-                libc::raise(signal);
-                libc::_exit(128 + signal);
-            }
-        });
-    }
-
-    pub(super) struct EchoOff;
-
-    impl EchoOff {
-        pub(super) fn new(character_mode: bool) -> io::Result<Self> {
-            with_saved(|slot| {
-                // SAFETY: All termios and sigaction pointers refer to local
-                // storage, and cancel has the ABI of a one-argument handler.
-                unsafe {
-                    let mut termios = std::mem::zeroed();
-                    if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let mut saved = Saved {
-                        termios,
-                        actions: [None; SIGNALS.len()],
-                    };
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = cancel as *const () as libc::sighandler_t;
-                    libc::sigfillset(&mut action.sa_mask);
-                    for (signal, previous) in SIGNALS.into_iter().zip(&mut saved.actions) {
-                        let mut old: libc::sigaction = std::mem::zeroed();
-                        let get = libc::sigaction(signal, std::ptr::null(), &mut old);
-                        if get == 0 && old.sa_sigaction == libc::SIG_IGN {
-                            continue;
-                        }
-                        if get != 0 || libc::sigaction(signal, &action, &mut old) != 0 {
-                            let error = io::Error::last_os_error();
-                            saved.restore();
-                            return Err(error);
-                        }
-                        *previous = Some(old);
-                    }
-                    termios.c_lflag &= !libc::ECHO;
-                    if character_mode {
-                        termios.c_lflag &= !(libc::ICANON | libc::ECHONL);
-                        termios.c_cc[libc::VMIN] = 1;
-                        termios.c_cc[libc::VTIME] = 0;
-                    }
-                    if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
-                        let error = io::Error::last_os_error();
-                        saved.restore();
-                        return Err(error);
-                    }
-                    *slot = Some(saved);
-                    Ok(Self)
-                }
-            })
-        }
-    }
-
-    impl Drop for EchoOff {
-        fn drop(&mut self) {
-            with_saved(|saved| {
-                if let Some(saved) = saved.take() {
-                    saved.restore();
-                }
-            });
-        }
-    }
-}
-
-fn ask(q: &str, hidden: bool) -> Result<Option<String>> {
-    let (stdin, mut stderr) = (std::io::stdin(), std::io::stderr());
-    let mut line = String::new();
-    let n = if hidden && stdin.is_terminal() {
-        read_secret_prompt(q, &mut line)?
-    } else {
-        write!(stderr, "{q}")?;
-        stderr.flush()?;
-        stdin.lock().read_line(&mut line)?
-    };
-    if n == 0 {
-        eprintln!();
-        return Ok(None);
-    }
-    Ok(Some(line.trim().to_owned()))
-}
-
-fn ask_req(q: &str, flag: &str, hidden: bool) -> Result<String> {
-    ask(q, hidden)?.with_context(|| format!("no answer on stdin; pass {flag}"))
-}
-
-fn ask_until<T>(q: &str, flag: &str, mut f: impl FnMut(String) -> Result<T, String>) -> Result<T> {
-    loop {
-        match f(ask_req(q, flag, false)?) {
-            Ok(v) => return Ok(v),
-            Err(e) => eprintln!("{e}"),
-        }
-    }
-}
-
-fn confirm(q: &str) -> Result<bool> {
-    Ok(ask(&format!("{q} [y/N] "), false)?
-        .is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes")))
-}
+pub(crate) use providers::cmd_provider;
+use providers::{load_catalog, sync_running_backend};
 
 fn cwd_or(p: Option<PathBuf>) -> std::io::Result<PathBuf> {
     p.map_or_else(std::env::current_dir, Ok)
@@ -259,7 +57,7 @@ pub(crate) fn cmd_profile(cmd: ProfileCommand) -> Result<()> {
                 println!("# {l}");
             }
             let mut eff = serde_json::to_value(&p.effective)?;
-            redact_config_json(&mut eff);
+            config::redact_config_json(&mut eff);
             print_json(&eff)?;
         }
         ProfileCommand::Create { name } => {
@@ -321,61 +119,6 @@ pub(crate) async fn cmd_agent(cmd: AgentCommand, rt: &crate::app::RuntimeFlags) 
         }
     }
     write_stdout_ok(out.as_bytes(), "write agent list")
-}
-
-async fn load_catalog(
-    db: &str,
-    only: Option<&str>,
-    refresh: bool,
-    bootstrap: bool,
-    flags: &crate::app::RuntimeFlags,
-) -> Result<std::sync::Arc<ProviderCatalogSnapshot>> {
-    if bootstrap {
-        config::first_run_config_bootstrap(false)?;
-    }
-    let refreshed = if refresh && !flags.bare && flags.bundles.is_none() && !flags.pure {
-        refresh_through_backend(db, only).await?
-    } else {
-        None
-    };
-    let (router, mut catalog, kinds, mut pending) = if bootstrap {
-        let rt = crate::app::resolve_runtime(None, flags.clone()).await?;
-        (rt.router, rt.catalog, rt.kinds, rt.pending_discovery)
-    } else {
-        let kinds =
-            provider_kinds::load_for_selection(flags.bare, flags.bundles.as_deref(), flags.pure)
-                .await?;
-        let res =
-            config::resolve(config::parse()?.context("models.toml is missing")?, &kinds).await?;
-        (res.router, res.catalog, kinds, Vec::new())
-    };
-    if let Some(ref r) = refreshed {
-        pending.retain(|e| !r.contains(&e.provider_id));
-    }
-    if refresh && refreshed.is_none() {
-        let ids = only.map(|id| BTreeSet::from([id.to_owned()]));
-        let reb = config::rebuild_providers(
-            ids.as_ref(),
-            config::DiscoverMode::Always,
-            catalog.as_ref(),
-            &router,
-            &kinds,
-        )
-        .await?;
-        if bootstrap {
-            for (pid, d) in &reb.discovery {
-                if let Some(e) = d.error_message() {
-                    eprintln!("hya: {pid}: model list {}: {e}", d.label());
-                }
-            }
-        }
-        catalog = reb.catalog;
-    } else if !pending.is_empty() {
-        catalog = config::refresh_pending_catalogs(pending, catalog.as_ref(), &router)
-            .await?
-            .1;
-    }
-    Ok(catalog)
 }
 
 pub(crate) async fn cmd_model_list(
@@ -546,7 +289,7 @@ pub(crate) async fn cmd_session_list_all_profiles(
     json: bool,
 ) -> Result<()> {
     let mut rows = Vec::new();
-    for (profile, db) in crate::profile_dbs()? {
+    for (profile, db) in config::state::profile_dbs()? {
         if !Path::new(&db)
             .try_exists()
             .with_context(|| format!("check {db}"))?
@@ -602,7 +345,7 @@ pub(crate) async fn cmd_session(db: String, cmd: SessionCommand) -> Result<()> {
                         })?;
                 }
                 Writer::Direct(store) => {
-                    let mut sigs = crate::headless::StopSignals::install()?;
+                    let mut sigs = crate::signals::Signals::install()?;
                     let work = async {
                         store.claim_runtime_owner(crate::store::OwnerRunId::new())?;
                         let proj = store.read_projection_shared(session).await?;
@@ -616,7 +359,7 @@ pub(crate) async fn cmd_session(db: String, cmd: SessionCommand) -> Result<()> {
                     };
                     let (out, stop) = tokio::select! { o = work => (o, None), s = sigs.recv() => (Ok(()), Some(s)) };
                     sigs.drain_store_on_exit(&store, stop.is_some()).await;
-                    crate::headless::exit_if_stopped(stop);
+                    crate::signals::exit_if_stopped(stop);
                     out?;
                 }
             }
@@ -665,60 +408,6 @@ async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>
         .unwrap_or_default())
 }
 
-pub(crate) fn redact_config_json(eff: &mut Value) {
-    if let Some(bs) = eff.get_mut("bundles").and_then(Value::as_object_mut) {
-        for (id, v) in bs {
-            if id != "builtin" {
-                redact_val(v, true);
-            }
-        }
-    }
-    if let Some(ps) = eff.get_mut("plugins").and_then(Value::as_object_mut) {
-        for p in ps.values_mut() {
-            if let Some(c) = p.get_mut("config") {
-                redact_val(c, true);
-            }
-        }
-    }
-    redact_val(eff, false);
-}
-
-fn redact_val(v: &mut Value, sens: bool) {
-    const KEYS: &[&str] = &[
-        "apikey",
-        "token",
-        "secret",
-        "password",
-        "authorization",
-        "credential",
-        "privatekey",
-        "cookie",
-    ];
-    match v {
-        Value::Object(t) => {
-            for (k, val) in t {
-                let n = k.to_ascii_lowercase().replace(['-', '_'], "");
-                let sec = n != "tokenaccounting"
-                    && (KEYS.iter().any(|w| n.contains(w))
-                        || matches!(
-                            n.as_str(),
-                            "key" | "env" | "headers" | "command" | "url" | "baseurl"
-                        ));
-                redact_val(val, sens || sec);
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| redact_val(x, sens)),
-        Value::String(s)
-            if s.strip_prefix("{env:")
-                .and_then(|n| n.strip_suffix('}'))
-                .is_some_and(|n| {
-                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                }) => {}
-        _ if sens => *v = json!("<redacted>"),
-        _ => {}
-    }
-}
-
 pub(crate) async fn cmd_config(
     cmd: ConfigCommand,
     db: Result<String>,
@@ -733,10 +422,10 @@ pub(crate) async fn cmd_config(
         .as_deref()
         .unwrap_or(Path::new(".local/state/hya"));
     // An unknown profile or broken config.toml is what `config validate` reports.
-    let db = db.map(crate::absolute_db);
+    let db = db.map(config::state::absolute_db);
     let cfg = active_config_path();
-    let tui = crate::env_path("HYA_TUI_TOML")
-        .or_else(|| crate::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
+    let tui = env_path("HYA_TUI_TOML")
+        .or_else(|| env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
         .unwrap_or_else(|| {
             paths
                 .config_dir
@@ -792,7 +481,7 @@ pub(crate) async fn cmd_config(
             rep.apply_cli(model, bare, bundles, yolo)
                 .map_err(|_| anyhow::anyhow!("invalid CLI configuration override"))?;
             let mut eff = serde_json::to_value(rep.table)?;
-            redact_config_json(&mut eff);
+            config::redact_config_json(&mut eff);
             let prov: Vec<_> = rep
                 .provenance
                 .into_iter()
@@ -832,12 +521,12 @@ pub(crate) async fn cmd_config(
         ConfigCommand::Paths(jf) => {
             let (rep, roots) = load(None, false).await?;
             let (ap, root) = (rep.settings.active_profile(), roots.first());
-            let prof_state = crate::profile_state_dir(state, &config::state_profile()?);
-            let tui_st = crate::env_path("HYA_TUI_STATE")
-                .or_else(|| crate::env_path("HYA_TUI_CONFIG"))
+            let prof_state = config::state::profile_state_dir(state, &config::state_profile()?);
+            let tui_st = env_path("HYA_TUI_STATE")
+                .or_else(|| env_path("HYA_TUI_CONFIG"))
                 .unwrap_or_else(|| prof_state.join("tui-state.json"));
             let vals = jobj! {
-                "hya_home": crate::env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
+                "hya_home": env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
                 "state_dir": state, "profile_state_dir": prof_state, "cache_dir": paths.cache_dir, "config_file": cfg,
                 "models_file": models_path_from_report(&cfg, &rep), "permissions_file": config::permissions_path_from_report(&cfg, &rep),
                 "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,
@@ -858,30 +547,6 @@ pub(crate) async fn cmd_config(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn preflight_trust(dir: &Path, cli_trust: Option<ProjectTrust>) -> Result<()> {
-    preflight_trust_at(&active_config_path(), dir, cli_trust)
-}
-
-pub(crate) fn preflight_trust_at(
-    config_path: &Path,
-    dir: &Path,
-    cli_trust: Option<ProjectTrust>,
-) -> Result<()> {
-    let v = config::inspect_project_trust(config_path, dir)?;
-    ensure!(
-        v.trust != Some(ProjectTrust::None),
-        "project {} is blocked by permissions.toml; run `hya trust <path> limited|all` to allow opening",
-        v.canonical_path.display()
-    );
-    if v.trust.is_none() && cli_trust != Some(ProjectTrust::All) && !v.detected_artifacts.is_empty()
-    {
-        eprintln!(
-            "hya: project trust is undecided; opening in limited mode (see `hya trust --help`)"
-        );
     }
     Ok(())
 }
@@ -992,7 +657,7 @@ pub(crate) async fn cmd_permissions(cmd: PermissionsCommand, db: &str) -> Result
             if let Some(s) = session {
                 let grants = match exp {
                     Some(g) => g,
-                    None if backend.is_none() => match daemon::running(db).await {
+                    None if backend.is_none() => match crate::discovery::running(db).await {
                         Some(d) => {
                             match live_grants(&Sdk::for_local_daemon(d.url, "")?, s).await? {
                                 Some(g) => g,
@@ -1225,7 +890,7 @@ pub(crate) async fn cmd_doctor(
             format!("{e:#}"),
             Some("fix `profile` in config.toml, or create the profile with `hya profile create`"),
         ),
-        Ok(db) => match daemon::running(db).await {
+        Ok(db) => match crate::discovery::running(db).await {
             Some(f) => (
                 true,
                 format!(
@@ -1479,24 +1144,6 @@ fn account_choices(p: &str, accs: &[auth::SavedAccount]) -> String {
         .collect();
     format!("{} (`hya auth logout {p} <id>`)", s.join(", "))
 }
-fn read_stdin_key(non_empty: bool) -> Result<String> {
-    let mut b = String::new();
-    std::io::stdin().read_to_string(&mut b)?;
-    let t = b.trim().to_owned();
-    ensure!(!non_empty || !t.is_empty(), "empty API key on stdin");
-    Ok(t)
-}
-fn provider_auth_label(id: &str, inline_api_key: bool, json: bool) -> Result<&'static str> {
-    let (a, b) = match auth::load_credential(id)? {
-        Some(c) if !c.signed_in() => ("signed_out", "signed out"),
-        Some(c) if c.oauth().is_some() => ("oauth", "oauth"),
-        Some(_) => ("saved_key", "saved key"),
-        None if inline_api_key => ("config_api_key", "config api_key"),
-        None => ("none", "no key"),
-    };
-    Ok(if json { a } else { b })
-}
-
 pub(crate) fn oauth_login_summary(r: &oauth::OAuthLoginResult) -> String {
     let provider_url = r
         .provider_base_url
@@ -1526,12 +1173,7 @@ pub(crate) async fn cmd_acp_login(
             .into_iter()
             .find(|d| d.id == provider);
         if let Some(d) = declaration {
-            let kinds = provider_kinds::load_for_selection(
-                flags.bare,
-                flags.bundles.as_deref(),
-                flags.pure,
-            )
-            .await?;
+            let kinds = flags.load_provider_kinds().await?;
             if let Some(protocol) = kinds.protocol(&d.kind) {
                 oauth_type = kinds
                     .oauth_types()
@@ -1641,12 +1283,7 @@ pub(crate) async fn cmd_auth(
             base_url,
             ..
         } => {
-            let kinds = provider_kinds::load_for_selection(
-                flags.bare,
-                flags.bundles.as_deref(),
-                flags.pure,
-            )
-            .await?;
+            let kinds = flags.load_provider_kinds().await?;
             let (provider, ot, loopback, browser) = if let Some(id) = provider {
                 (
                     id,
@@ -1746,9 +1383,7 @@ pub(crate) async fn cmd_auth(
             })?;
             let lbl = cred_label(logout.credential());
             let kinds = if logout.credential().oauth().is_some() {
-                provider_kinds::load_for_selection(flags.bare, flags.bundles.as_deref(), flags.pure)
-                    .await
-                    .ok()
+                flags.load_provider_kinds().await.ok()
             } else {
                 None
             };
@@ -1874,419 +1509,6 @@ pub(crate) async fn cmd_auth(
     Ok(())
 }
 
-fn check_provider_id(id: &str) -> Result<(), String> {
-    if crate::provider::valid_provider_id(id) && id != "hya" {
-        Ok(())
-    } else {
-        Err(format!(
-            "invalid provider id `{id}`: use letters, digits, `-`, or `_` (not `hya`)"
-        ))
-    }
-}
-
-fn suggested_id(base_url: &str) -> String {
-    let host = reqwest::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
-    if host.is_empty()
-        || host == "localhost"
-        || host.parse::<std::net::IpAddr>().is_ok()
-        || host.starts_with('[')
-    {
-        return "local".into();
-    }
-    let id: String = host
-        .split('.')
-        .find(|l| !matches!(*l, "api" | "www" | "gateway"))
-        .unwrap_or("provider")
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if check_provider_id(&id).is_ok() {
-        id
-    } else {
-        "provider".into()
-    }
-}
-
-pub(crate) async fn cmd_provider(
-    cmd: ProviderCommand,
-    db: String,
-    flags: &crate::app::RuntimeFlags,
-) -> Result<()> {
-    let confirm_rep = |id: &str, yes: bool| -> Result<()> {
-        if let Some(ex) = config::provider_declarations()?
-            .into_iter()
-            .find(|p| p.id == id)
-        {
-            ensure!(
-                yes || confirm(&format!(
-                    "Provider `{id}` exists ({}, {}). Replace it?",
-                    ex.kind, ex.base_url
-                ))?,
-                "provider `{id}` left unchanged"
-            );
-        }
-        Ok(())
-    };
-    match cmd {
-        ProviderCommand::Add(args) => {
-            let named = match &args.name {
-                Some(n) => {
-                    check_provider_id(n).map_err(anyhow::Error::msg)?;
-                    confirm_rep(n, args.yes)?;
-                    Some(n.clone())
-                }
-                None => None,
-            };
-            let kinds = provider_kinds::load_for_selection(
-                flags.bare,
-                flags.bundles.as_deref(),
-                flags.pure,
-            )
-            .await?;
-            let given = args
-                .protocol
-                .as_deref()
-                .map(|l| {
-                    kinds
-                        .protocol(l)
-                        .map(|p| p.kind().to_owned())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("--protocol: {}", config::unknown_kind(l, &kinds))
-                        })
-                })
-                .transpose()?;
-            let proxy = args
-                .proxy
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned);
-            if let Some(p) = &proxy {
-                crate::provider::validate_proxy_url(p)
-                    .map_err(|e| anyhow::anyhow!("--proxy: {e}"))?;
-            }
-            let base_url = match args.base_url {
-                Some(u) => {
-                    config::validate_base_url(&u).map_err(anyhow::Error::msg)?;
-                    u.trim_end_matches('/').to_owned()
-                }
-                None if given.as_deref().is_some_and(|k| kinds.endpoint_optional(k)) => {
-                    String::new()
-                }
-                None => ask_until(
-                    "Base URL (e.g. https://api.openai.com/v1): ",
-                    "--base-url",
-                    |u| config::validate_base_url(&u).map(|()| u.trim_end_matches('/').to_owned()),
-                )?,
-            };
-            let protocol = match given {
-                Some(p) => p,
-                None => {
-                    let menu: Vec<_> = kinds
-                        .labels()
-                        .filter_map(|l| {
-                            kinds
-                                .protocol(l)
-                                .filter(|p| p.kind() == l)
-                                .map(|p| (l, p.description()))
-                        })
-                        .collect();
-                    let guess = menu
-                        .iter()
-                        .position(|(l, _)| base_url.contains(l))
-                        .or_else(|| menu.iter().position(|(l, _)| *l == "openai"))
-                        .unwrap_or(0);
-                    let w = menu.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
-                    eprintln!("Protocol:");
-                    for (i, (l, d)) in menu.iter().enumerate() {
-                        eprintln!("  {}) {l:<w$}  {d}", i + 1);
-                    }
-                    ask_until(&format!("Choose [{}]: ", guess + 1), "--protocol", |a| {
-                        let ch = if a.is_empty() {
-                            menu.get(guess)
-                        } else {
-                            a.parse::<usize>()
-                                .ok()
-                                .and_then(|n| n.checked_sub(1))
-                                .and_then(|i| menu.get(i))
-                                .or_else(|| menu.iter().find(|(l, _)| *l == a))
-                        };
-                        ch.map(|(l, _)| (*l).to_owned())
-                            .ok_or_else(|| format!("choose 1-{} or a kind label", menu.len()))
-                    })?
-                }
-            };
-            let self_auth = kinds.endpoint_optional(&protocol)
-                && kinds
-                    .process_provider(&protocol)
-                    .is_some_and(|p| p.info().supports_subscription_auth);
-            let keep_key = self_auth && !args.api_key_stdin && args.api_key.is_none();
-            let raw_key = if args.api_key_stdin {
-                read_stdin_key(false)?
-            } else if let Some(k) = args.api_key {
-                k
-            } else if self_auth {
-                String::new()
-            } else {
-                ask_req(
-                    "API key (input hidden; empty for none): ",
-                    "--api-key-stdin",
-                    true,
-                )?
-            };
-            let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
-            let id = match named {
-                Some(id) => id,
-                None => {
-                    let sug = suggested_id(&base_url);
-                    let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
-                        let id = if a.is_empty() { sug.clone() } else { a };
-                        check_provider_id(&id).map(|()| id)
-                    })?;
-                    confirm_rep(&id, args.yes)?;
-                    id
-                }
-            };
-            let probe_proxy = match &proxy {
-                Some(p) => Some(p.clone()),
-                None => config::configured_proxy(&active_config_path(), &id)?,
-            };
-            if base_url.is_empty() {
-                eprintln!("Fetching models from {protocol} …");
-            } else {
-                eprintln!("Fetching models from {base_url}/models …");
-            }
-            let key_op = if keep_key {
-                SavedProviderKey::Keep
-            } else {
-                api_key
-                    .as_deref()
-                    .map_or(SavedProviderKey::Remove, SavedProviderKey::Set)
-            };
-            let disc = config::probe_provider(
-                &id,
-                &protocol,
-                &base_url,
-                key_op,
-                probe_proxy.as_deref(),
-                &kinds,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let ids = disc.model_ids();
-            if disc.ok() {
-                println!(
-                    "Found {} model{}:",
-                    ids.len(),
-                    if ids.len() == 1 { "" } else { "s" }
-                );
-                if !ids.is_empty() {
-                    println!(
-                        "  {}",
-                        ids.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
-                    );
-                    if ids.len() > 20 {
-                        println!("  … and {} more (`hya model list`)", ids.len() - 20);
-                    }
-                }
-            } else {
-                let reason = match disc.label() {
-                    "auth_rejected" => "the endpoint rejected the API key".into(),
-                    "auth_required" => "the endpoint requires an API key".into(),
-                    l => l.replace('_', " "),
-                };
-                eprintln!(
-                    "Could not list models: {reason}{}.",
-                    disc.error_message()
-                        .map(|m| format!(" ({m})"))
-                        .unwrap_or_default()
-                );
-                ensure!(
-                    confirm("Save the provider anyway?")?,
-                    "provider not saved: {reason}"
-                );
-            }
-            persist_provider_upsert(
-                &active_config_path(),
-                &id,
-                &protocol,
-                &base_url,
-                key_op,
-                proxy.as_deref(),
-                Some(&disc),
-                &kinds,
-            )
-            .await?;
-            let endpoint = if base_url.is_empty() {
-                String::new()
-            } else {
-                format!(", {base_url}")
-            };
-            println!(
-                "Saved provider `{id}` ({protocol}{endpoint}) to {}",
-                config::active_models_path()?.display()
-            );
-            if api_key.is_some()
-                && let Some(p) = auth::auth_file_path()
-            {
-                println!("Saved its key to {}", p.display());
-            }
-            if let Some(first) = ids.first() {
-                println!(
-                    "Use a model with `hya -m {id}/{first}`, or set it default via `hya model default {id}/{first}`"
-                );
-            }
-            sync_running_backend(&db, &id, true).await;
-        }
-        ProviderCommand::List { refresh, json } => {
-            let decls = config::provider_declarations()?;
-            let orphans: Vec<_> = auth::list_tokens()?
-                .into_iter()
-                .filter(|id| !decls.iter().any(|p| &p.id == id))
-                .collect();
-            if !json && decls.is_empty() && orphans.is_empty() {
-                println!("No providers configured. Add one with `hya provider add`.");
-                return Ok(());
-            }
-            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-            if !decls.is_empty() {
-                let cat = load_catalog(&db, None, refresh, false, flags).await?;
-                for m in cat.models() {
-                    *counts.entry(m.provider_id.clone()).or_default() += 1;
-                }
-            }
-            if json {
-                let mut rows = Vec::with_capacity(decls.len());
-                for p in &decls {
-                    rows.push(jobj! { "id": p.id, "protocol": p.kind, "base_url": p.base_url, "auth": provider_auth_label(&p.id, p.inline_api_key, true)?, "models": counts.get(&p.id).copied().unwrap_or(0) });
-                }
-                return print_json(&jobj! { "providers": rows, "orphan_credentials": orphans });
-            }
-            for p in &decls {
-                let n = counts.get(&p.id).copied().unwrap_or(0);
-                println!(
-                    "{}  {}  {}  {}  ({n} model{})",
-                    p.id,
-                    p.kind,
-                    p.base_url,
-                    provider_auth_label(&p.id, p.inline_api_key, false)?,
-                    if n == 1 { "" } else { "s" }
-                );
-            }
-            if !decls.is_empty() {
-                println!("Run `hya model list [<provider>]` to inspect individual models.");
-            }
-            if !orphans.is_empty() {
-                if !decls.is_empty() {
-                    println!();
-                }
-                println!(
-                    "Saved credentials without a provider in models.toml (`hya auth logout <id> --forget` deletes one):"
-                );
-                orphans.iter().for_each(|id| println!("  {id}"));
-            }
-        }
-        ProviderCommand::Remove { id, yes } => {
-            let p = config::provider_declarations()?
-                .into_iter()
-                .find(|p| p.id == id)
-                .with_context(|| {
-                    format!("provider `{id}` is not configured (see `hya provider list`)")
-                })?;
-            ensure!(
-                yes || confirm(&format!(
-                    "Remove provider `{id}` ({}, {}) with its saved key and cached models?",
-                    p.kind, p.base_url
-                ))?,
-                "provider `{id}` left unchanged"
-            );
-            config::remove_provider_entry(&active_config_path(), &id)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("Removed provider `{id}`");
-            for path in config::provider_model_references(&id)? {
-                println!("warning: `{path}` in config.toml still names a model of `{id}`");
-            }
-            sync_running_backend(&db, &id, false).await;
-        }
-    }
-    Ok(())
-}
-
-async fn sync_running_backend(db: &str, id: &str, rebuild: bool) {
-    let Some(f) = daemon::running(db).await else {
-        return;
-    };
-    let url = f.url.trim_end_matches('/');
-    let (m, path, body) = if rebuild {
-        (
-            reqwest::Method::POST,
-            format!("/v2/providers/{id}/refresh"),
-            Some(json!({})),
-        )
-    } else {
-        (reqwest::Method::DELETE, format!("/v2/auth/{id}"), None)
-    };
-    match crate::relay::call(url, m, &path, body).await {
-        Ok(_) => println!("Updated the running backend at {url}"),
-        Err(e) => eprintln!(
-            "warning: could not update the running backend at {url} ({e}); `hya server restart` applies the change"
-        ),
-    }
-}
-
-pub(crate) async fn refresh_through_backend(
-    db: &str,
-    only: Option<&str>,
-) -> Result<Option<BTreeSet<String>>> {
-    let Some(f) = daemon::running(db).await else {
-        return Ok(None);
-    };
-    let (url, client, mut done) = (
-        f.url.trim_end_matches('/'),
-        reqwest::Client::builder().no_proxy().build()?,
-        BTreeSet::new(),
-    );
-    for p in config::provider_declarations()? {
-        if only.is_some_and(|o| o != p.id) {
-            continue;
-        }
-        let resp = client
-            .post(format!("{url}/v2/providers/{}/refresh", p.id))
-            .json(&json!({}))
-            .timeout(std::time::Duration::from_secs(120))
-            .send()
-            .await?;
-        let st = resp.status();
-        let body: Value = resp.json().await?;
-        ensure!(
-            st.is_success(),
-            "the backend at {url} answered {st} refreshing `{}`: {body}",
-            p.id
-        );
-        if let Some(err) = body["discovery"]["errorMessage"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-        {
-            eprintln!(
-                "hya: {}: model list {}: {err}",
-                p.id,
-                body["discovery"]["result"].as_str().unwrap_or("failed")
-            );
-        }
-        done.insert(p.id);
-    }
-    Ok((!done.is_empty()).then_some(done))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -2295,6 +1517,7 @@ mod tests {
 
     #[test]
     fn suggested_id_and_completions_work() {
+        use providers::suggested_id;
         assert_eq!(suggested_id("https://api.openai.com/v1"), "openai");
         assert_eq!(suggested_id("http://127.0.0.1:8080/v1"), "local");
         assert_eq!(suggested_id("https://api.hya.dev/v1"), "provider");

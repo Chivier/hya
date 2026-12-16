@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,8 +29,8 @@ use hya_backend::tool::permission::{
 };
 use hya_backend::tool::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use hya_native_v3_wire::domain::{
-    Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
-    PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
+    Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part, PermissionRequestId,
+    QuestionRequestId, Role, SessionId, ToolCallId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -626,15 +627,13 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     let other = create_session(&app, &dir).await;
 
     for invalid in ["strict", "acme/approver/careful", "careful"] {
-        assert_err(
+        assert_bad(
             patch(
                 &app,
                 &format!("/v2/sessions/{root}"),
                 json!({"permissionMode": invalid}),
             )
             .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
         );
     }
 
@@ -851,7 +850,7 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
     let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store,
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
+        FakeProvider::scripted(vec![]).router(),
         support::test_runtime(support::hashline_tools()),
         plane.clone(),
         EventBus::default(),
@@ -923,20 +922,11 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
     std::fs::write(&present, "hello tool output").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": present}),
-            },
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": missing}),
-            },
+            FakeStep::tool("read", json!({"path": present})),
+            FakeStep::tool("read", json!({"path": missing})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ]);
     let (state, _, _) =
         state_with_rules(provider, crate::common::policy(&["Read"], &[]), dir.clone()).await;
@@ -1103,13 +1093,10 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
 async fn permission_interactions_name_tool_and_correlate_call_id() {
     let dir = support::tempdir("tool-perm");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({"command": "printf guarded", "timeout": 5000}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round(
+            "bash",
+            json!({"command": "printf guarded", "timeout": 5000}),
+        ),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let (state, asks, _) = state_with_rules(
@@ -1222,16 +1209,10 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
     let emit = |ev: Event| {
         let engine = engine.clone();
         async move {
-            let (seq, ts_millis) = engine
-                .store()
-                .append_event(ev.session().unwrap(), &ev)
-                .await
-                .unwrap();
-            engine.bus().publish(Envelope {
-                seq,
-                ts_millis,
-                event: ev,
-            });
+            let (seq, ts_millis) = engine.store().append_ok(ev.session().unwrap(), &ev).await;
+            engine
+                .bus()
+                .publish(crate::events::envelope(seq, ts_millis, ev));
         }
     };
 
@@ -1325,9 +1306,8 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
         if !archived {
             engine
                 .store()
-                .append_event(root, &reg(child, "helper", Some("main/lead")))
-                .await
-                .unwrap();
+                .append_ok(root, &reg(child, "helper", Some("main/lead")))
+                .await;
         }
         emit(ev).await;
         let json = serde_json::to_value(
@@ -1421,14 +1401,7 @@ impl Provider for RecordingVisionProvider {
     ) -> Result<EventStream, ProviderError> {
         self.requests.lock().unwrap().push(req);
         Ok(Box::pin(futures::stream::iter([Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }
@@ -1552,15 +1525,13 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
         json!({"text": "t", "attachments": [{"name": "", "mime": "image/png", "data": b64_encode(PNG)}]}),
         json!({"text": "t", "attachments": [{"name": "huge.png", "mime": "image/png", "data": b64_encode(&eleven)}]}),
     ] {
-        assert_err(
+        assert_bad(
             post(
                 &app,
                 &format!("/v2/sessions/{s3}/turns"),
                 json!({"prompt": bad}),
             )
             .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
         );
     }
     assert!(
@@ -1584,7 +1555,7 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
         .build(),
     );
     let nv_s = create_session(&nv_app, &dir).await;
-    assert_err(post(&nv_app, &format!("/v2/sessions/{nv_s}/turns"), json!({"prompt": {"text": "t", "attachments": [{"name": "a.png", "mime": "image/png", "data": b64_encode(PNG)}]}})).await, StatusCode::BAD_REQUEST, "invalid_argument");
+    assert_bad(post(&nv_app, &format!("/v2/sessions/{nv_s}/turns"), json!({"prompt": {"text": "t", "attachments": [{"name": "a.png", "mime": "image/png", "data": b64_encode(PNG)}]}})).await);
     assert!(nv_requests.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1704,13 +1675,7 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
     let file = dir.join("nested.txt");
     std::fs::write(&file, "nested read succeeded").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "nested_read".into(),
-                input: json!({"path": file}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("nested_read", json!({"path": file})),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let tools = support::hashline_tools();

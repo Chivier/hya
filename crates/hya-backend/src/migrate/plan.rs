@@ -1,6 +1,6 @@
 //! Migration plan types, context resolution, secret redaction, and shared parsing helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -93,9 +93,7 @@ pub struct MigrationContext {
 impl MigrationContext {
     /// Resolve migration paths from the active process environment and optional `--dir`.
     pub fn from_env(project_dir: Option<PathBuf>, scope: Scope) -> anyhow::Result<Self> {
-        let home_dir = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let home_dir = crate::app::files::env_path("HOME");
         let config_file = config::active_config_path();
         let config_dir = config_file
             .parent()
@@ -190,10 +188,7 @@ impl MigrationContext {
 }
 
 fn resolve_models_file(config_file: &Path) -> PathBuf {
-    if let Some(env_models) = std::env::var_os("HYA_MODELS_CONFIG")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(env_models) = crate::app::files::env_path("HYA_MODELS_CONFIG") {
         return env_models;
     }
     if let Ok(rep) = config::load_existing_layers(config_file, &[]) {
@@ -312,142 +307,72 @@ impl MigratedProvider {
     }
 }
 
-/// A typed, atomic migration action produced by a source adapter.
-#[derive(Clone, Debug)]
-pub enum MigrationAction {
-    SetDefaultModel {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        model: String,
-    },
-    SetReasoning {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        effort: String,
-    },
-    UpsertMcpServer {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        name: String,
-        config: MigratedMcpServer,
-    },
-    UpsertProvider {
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        provider: MigratedProvider,
-    },
-    SaveCredential {
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
+// All actions carry the same provenance. A variant without an explicit
+// scope is user-only. Keep the report key and payload alongside its name.
+macro_rules! migration_actions {
+    (@scope) => { ActionScope::User };
+    (@scope $scope:ident) => { *$scope };
+    ($($name:ident $(($scope:ident))? => $key:literal { $($payload:tt)* })+) => {
+        /// A typed, atomic migration action produced by a source adapter.
+        #[derive(Clone, Debug)]
+        pub enum MigrationAction {
+            $($name {
+                $($scope: ActionScope,)?
+                source: SourceKind,
+                source_path: PathBuf,
+                target_path: PathBuf,
+                $($payload)*
+            },)+
+        }
+
+        impl MigrationAction {
+            #[must_use]
+            pub const fn source(&self) -> SourceKind {
+                match self { $(Self::$name { source, .. } => *source,)+ }
+            }
+
+            #[must_use]
+            pub const fn scope(&self) -> ActionScope {
+                match self { $(Self::$name { $($scope,)? .. } => migration_actions!(@scope $($scope)?),)+ }
+            }
+
+            #[must_use]
+            pub fn source_path(&self) -> &Path {
+                match self { $(Self::$name { source_path, .. } => source_path,)+ }
+            }
+
+            #[must_use]
+            pub fn target_path(&self) -> &Path {
+                match self { $(Self::$name { target_path, .. } => target_path,)+ }
+            }
+
+            #[must_use]
+            pub const fn kind_str(&self) -> &'static str {
+                match self { $(Self::$name { .. } => $key,)+ }
+            }
+        }
+    };
+}
+
+migration_actions! {
+    SetDefaultModel(scope) => "set_default_model" { model: String }
+    SetReasoning(scope) => "set_reasoning" { effort: String }
+    UpsertMcpServer(scope) => "upsert_mcp_server" { name: String, config: MigratedMcpServer }
+    UpsertProvider => "upsert_provider" { provider: MigratedProvider }
+    SaveCredential => "save_credential" {
         provider_id: String,
         token: SecretString,
         note: String,
         /// True when the credential came from a provider route definition in the same run
         /// and must be skipped if that provider route is skipped due to conflict.
         requires_provider_route: bool,
-    },
-    MergeContextMarkdown {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        source_label: String,
-        content: String,
-    },
-    CopyCommandFile {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        name: String,
-    },
-    CopySkillDir {
-        scope: ActionScope,
-        source: SourceKind,
-        source_path: PathBuf,
-        target_path: PathBuf,
-        name: String,
-    },
+    }
+    MergeContextMarkdown(scope) => "import_context_markdown" { source_label: String, content: String }
+    CopyCommandFile(scope) => "copy_command" { name: String }
+    CopySkillDir(scope) => "copy_skill" { name: String }
 }
 
 impl MigrationAction {
-    #[must_use]
-    pub const fn source(&self) -> SourceKind {
-        match self {
-            Self::SetDefaultModel { source, .. }
-            | Self::SetReasoning { source, .. }
-            | Self::UpsertMcpServer { source, .. }
-            | Self::UpsertProvider { source, .. }
-            | Self::SaveCredential { source, .. }
-            | Self::MergeContextMarkdown { source, .. }
-            | Self::CopyCommandFile { source, .. }
-            | Self::CopySkillDir { source, .. } => *source,
-        }
-    }
-
-    #[must_use]
-    pub const fn scope(&self) -> ActionScope {
-        match self {
-            Self::SetDefaultModel { scope, .. }
-            | Self::SetReasoning { scope, .. }
-            | Self::UpsertMcpServer { scope, .. }
-            | Self::MergeContextMarkdown { scope, .. }
-            | Self::CopyCommandFile { scope, .. }
-            | Self::CopySkillDir { scope, .. } => *scope,
-            Self::UpsertProvider { .. } | Self::SaveCredential { .. } => ActionScope::User,
-        }
-    }
-
-    #[must_use]
-    pub fn source_path(&self) -> &Path {
-        match self {
-            Self::SetDefaultModel { source_path, .. }
-            | Self::SetReasoning { source_path, .. }
-            | Self::UpsertMcpServer { source_path, .. }
-            | Self::UpsertProvider { source_path, .. }
-            | Self::SaveCredential { source_path, .. }
-            | Self::MergeContextMarkdown { source_path, .. }
-            | Self::CopyCommandFile { source_path, .. }
-            | Self::CopySkillDir { source_path, .. } => source_path,
-        }
-    }
-
-    #[must_use]
-    pub fn target_path(&self) -> &Path {
-        match self {
-            Self::SetDefaultModel { target_path, .. }
-            | Self::SetReasoning { target_path, .. }
-            | Self::UpsertMcpServer { target_path, .. }
-            | Self::UpsertProvider { target_path, .. }
-            | Self::SaveCredential { target_path, .. }
-            | Self::MergeContextMarkdown { target_path, .. }
-            | Self::CopyCommandFile { target_path, .. }
-            | Self::CopySkillDir { target_path, .. } => target_path,
-        }
-    }
-
-    #[must_use]
-    pub const fn kind_str(&self) -> &'static str {
-        match self {
-            Self::SetDefaultModel { .. } => "set_default_model",
-            Self::SetReasoning { .. } => "set_reasoning",
-            Self::UpsertMcpServer { .. } => "upsert_mcp_server",
-            Self::UpsertProvider { .. } => "upsert_provider",
-            Self::SaveCredential { .. } => "save_credential",
-            Self::MergeContextMarkdown { .. } => "import_context_markdown",
-            Self::CopyCommandFile { .. } => "copy_command",
-            Self::CopySkillDir { .. } => "copy_skill",
-        }
-    }
-
     /// Key uniquely identifying the setting/artifact targeted by this action.
     #[must_use]
     pub fn conflict_key(&self) -> String {
@@ -1176,228 +1101,6 @@ pub(crate) fn sanitize_mcp_name(raw: &str) -> Option<String> {
     }
     let cleaned = collapsed.trim_matches('-').to_owned();
     valid_server_name(&cleaned).then_some(cleaned)
-}
-
-/// Collect validated native relative paths of `.md` files beneath `root`, staying strictly
-/// within `root`, skipping directory symlinks, and guarding against directory cycles.
-pub(crate) fn collect_markdown_files(root: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut out = Vec::new();
-    let Ok(canon_root) = root.canonicalize() else {
-        return out;
-    };
-    let mut visited = BTreeSet::new();
-    visited.insert(canon_root.clone());
-    collect_markdown_inner(
-        &canon_root,
-        &canon_root,
-        Path::new(""),
-        &mut visited,
-        &mut out,
-    );
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-fn collect_markdown_inner(
-    boundary: &Path,
-    dir: &Path,
-    rel: &Path,
-    visited: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<(PathBuf, PathBuf)>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        let name = entry.file_name();
-        let next_rel = rel.join(&name);
-        if !is_safe_relative_path(&next_rel) {
-            continue;
-        }
-        if ft.is_symlink() {
-            // Never follow directory symlinks during discovery (prevents cycles and escapes).
-            if path.canonicalize().is_ok_and(|c| c.is_dir()) {
-                continue;
-            }
-        }
-        let Ok(canon) = path.canonicalize() else {
-            continue;
-        };
-        if !canon.starts_with(boundary) {
-            continue;
-        }
-        if canon.is_dir() {
-            if visited.insert(canon.clone()) {
-                collect_markdown_inner(boundary, &canon, &next_rel, visited, out);
-            }
-        } else if canon.is_file()
-            && canon
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
-            out.push((next_rel, path));
-        }
-    }
-}
-
-/// Shallow, non-recursive existence probe for markdown command/prompt directories.
-/// Skips symlinks and never recurses, preventing hangs or stack overflow on directory cycles.
-#[must_use]
-pub(crate) fn has_markdown_entry_shallow(root: &Path) -> bool {
-    const MAX_SHALLOW_ENTRIES: usize = 128;
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return false;
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
-    };
-    for entry in entries.flatten().take(MAX_SHALLOW_ENTRIES) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if ft.is_file()
-            && Path::new(name_str)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
-            return true;
-        }
-        if ft.is_dir()
-            && let Ok(sub_entries) = std::fs::read_dir(entry.path())
-        {
-            for sub in sub_entries.flatten().take(MAX_SHALLOW_ENTRIES) {
-                let Ok(sub_ft) = sub.file_type() else {
-                    continue;
-                };
-                if sub_ft.is_symlink() || !sub_ft.is_file() {
-                    continue;
-                }
-                if sub
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Shallow, non-recursive existence probe for skill directories.
-#[must_use]
-pub(crate) fn has_skill_entry_shallow(root: &Path) -> bool {
-    const MAX_SHALLOW_ENTRIES: usize = 128;
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return false;
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
-    };
-    for entry in entries.flatten().take(MAX_SHALLOW_ENTRIES) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if ft.is_dir()
-            || (ft.is_file()
-                && Path::new(name_str)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md")))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Collect direct skill entries (subdirectories or `.md` files) under `root`.
-pub(crate) fn collect_skill_entries(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    let Ok(canon_root) = root.canonicalize() else {
-        return out;
-    };
-    let Ok(entries) = std::fs::read_dir(&canon_root) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name.starts_with('.') || !is_safe_relative_path(Path::new(&name)) {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_symlink() && path.canonicalize().is_ok_and(|c| c.is_dir()) {
-            continue;
-        }
-        let Ok(canon) = path.canonicalize() else {
-            continue;
-        };
-        if !canon.starts_with(&canon_root) {
-            continue;
-        }
-        if canon.is_dir()
-            || (canon.is_file()
-                && canon
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md")))
-        {
-            out.push((name, path));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-/// Display name for a validated relative command path (uses `/` separator).
-#[must_use]
-pub(crate) fn relative_path_display(rel: &Path) -> String {
-    rel.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// Strict relative path validator: requires one or more `Component::Normal` UTF-8 components

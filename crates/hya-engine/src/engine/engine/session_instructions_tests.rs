@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, Projection, SessionId, SessionKind};
+use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, Projection, SessionId};
 use sha2::{Digest as _, Sha256};
-use tokio_util::sync::CancellationToken;
 
 use crate::engine::{
     AgentSpec, CreateSession, EventBus, MAX_SESSION_INSTRUCTIONS_BYTES, SessionEngine,
@@ -38,26 +38,17 @@ async fn fixture() -> (SessionEngine, Arc<FakeProvider>, AgentSpec) {
 }
 
 fn spec(agent: &AgentSpec, parent: Option<SessionId>) -> CreateSession {
-    CreateSession {
+    crate::fixtures::project(
         parent,
-        agent: agent.name.clone(),
-        model: agent.model.clone(),
-        workdir: agent.workdir.to_string_lossy().into_owned(),
-        project: None,
-        kind: SessionKind::Project,
-        additional_roots: Vec::new(),
-    }
+        agent.name.clone(),
+        agent.model.clone(),
+        agent.workdir.to_string_lossy().into_owned(),
+    )
 }
 
 async fn run(engine: &SessionEngine, session: SessionId, agent: &AgentSpec) {
-    engine
-        .admit_user_prompt(session, "Hello".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "Hello".into()).await;
+    engine.run_turn_ok(session, agent).await;
 }
 
 #[tokio::test]

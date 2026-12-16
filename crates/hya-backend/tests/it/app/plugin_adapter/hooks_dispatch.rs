@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,6 @@ use hya_backend::engine::hooks::{
     NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_backend::plugin::PluginHost;
-use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::PluginKindWire;
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, ToolCallId,
 };
@@ -297,21 +295,18 @@ for line in sys.stdin:
     elif "id" in msg:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
 "#;
-    let make = |tag: &str, delay: &str| PluginSpec {
-        id: tag.into(),
-        kind: PluginKindWire::Rust,
-        command: vec![
-            "python3".into(),
-            "-c".into(),
-            script.into(),
-            tag.into(),
-            delay.into(),
-        ],
-        timeout_ms: Some(4000),
-        env: BTreeMap::new(),
-        config: Default::default(),
-        plugin_dir: None,
-        launch: Default::default(),
+    let make = |tag: &str, delay: &str| {
+        crate::plugin::spec(
+            tag,
+            vec![
+                "python3".into(),
+                "-c".into(),
+                script.into(),
+                tag.into(),
+                delay.into(),
+            ],
+            4000,
+        )
     };
     let host = Arc::new(
         PluginHost::connect_all(
@@ -663,29 +658,18 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use crate::provider_test_support::{FakeProvider, FakeStep};
     use futures::future::BoxFuture;
     use hya_backend::engine::hooks::{HookChain, HookEntry};
-    use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+    use hya_backend::engine::{EventBus, SessionEngine};
     use hya_backend::provider::ProviderRouter;
     use hya_backend::tool::{
         PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     };
-    use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
+
     use serde_json::Value;
     use tokio::sync::Barrier;
 
     struct ParallelReads(Barrier);
     impl Tool for ParallelReads {
-        fn name(&self) -> &str {
-            "read"
-        }
-
-        fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: "read".into(),
-                description: "Read a test path".into(),
-                input_schema: json!({"type": "object"}),
-                output_schema: None,
-            }
-        }
+        crate::doubles::object_tool!("read", "Read a test path");
 
         fn execute<'a>(
             &'a self,
@@ -750,10 +734,7 @@ for line in sys.stdin:
         let provider = Arc::new(FakeProvider::scripted_turns(vec![
             ["a", "b"]
                 .into_iter()
-                .map(|path| FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({"path": path}),
-                })
+                .map(|path| FakeStep::tool("read", json!({"path": path})))
                 .collect(),
             vec![FakeStep::Text("done".into())],
         ]));
@@ -772,23 +753,18 @@ for line in sys.stdin:
             adapter.clone(),
             adapter,
         )]));
-        let agent = AgentSpec {
-            name: hya_backend::engine::MAIN_AGENT_ID.into(),
-            model: "fake".into(),
-            workdir: workdir.path().to_owned(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent(
+            hya_backend::engine::MAIN_AGENT_ID,
+            "fake",
+            workdir.path().to_owned(),
+        );
         let session = engine
-            .create(CreateSession {
-                parent: None,
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: agent.workdir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-                additional_roots: Vec::new(),
-            })
+            .create(crate::fixtures::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.display().to_string(),
+            ))
             .await
             .unwrap();
         tokio::time::timeout(

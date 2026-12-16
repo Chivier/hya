@@ -7,14 +7,15 @@
 mod apply;
 mod claude;
 mod codex;
+mod inspect;
 mod pi;
 pub mod plan;
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use inspect::Inspection;
 pub use plan::{
     ActionDisposition, ActionScope, CredentialNote, CredentialNoteKind, DetectedSource,
     InteroperableNote, MigratedMcpServer, MigratedModelEntry, MigratedProvider, MigrationAction,
@@ -32,34 +33,54 @@ pub trait MigrationAdapter: Send + Sync {
     fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery>;
 }
 
+/// Each source owns its file formats. The driver visits home before project
+/// so that notes and conflicting actions retain their original order.
+trait Builtin: Send + Sync {
+    const SOURCE: SourceKind;
+    fn files(ctx: &MigrationContext) -> Vec<PathBuf>;
+    fn inspect_home(ctx: &MigrationContext, scope: Scope, out: &mut Inspection);
+    fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection);
+}
+
+impl<T: Builtin> MigrationAdapter for T {
+    fn source(&self) -> SourceKind {
+        T::SOURCE
+    }
+
+    fn display_name(&self) -> &'static str {
+        T::SOURCE.display_name()
+    }
+
+    fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
+        T::files(ctx)
+    }
+
+    fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery> {
+        let mut out = Inspection::new(T::SOURCE);
+        T::inspect_home(ctx, scope, &mut out);
+        if scope.includes_project()
+            && let Some(proj) = &ctx.project_dir
+        {
+            T::inspect_project(ctx, proj, &mut out);
+        }
+        Ok(out.found)
+    }
+}
+
+const PRIORITY: [SourceKind; 3] = [SourceKind::Claude, SourceKind::Codex, SourceKind::Pi];
+
+fn adapter(kind: SourceKind) -> Box<dyn MigrationAdapter> {
+    match kind {
+        SourceKind::Claude => Box::new(claude::ClaudeAdapter),
+        SourceKind::Codex => Box::new(codex::CodexAdapter),
+        SourceKind::Pi => Box::new(pi::PiAdapter),
+    }
+}
+
 /// Built-in migration adapters in default discovery priority order.
 #[must_use]
 pub fn all_adapters() -> Vec<Box<dyn MigrationAdapter>> {
-    vec![
-        Box::new(claude::ClaudeAdapter),
-        Box::new(codex::CodexAdapter),
-        Box::new(pi::PiAdapter),
-    ]
-}
-
-fn select_adapters(requested: &[SourceKind]) -> Vec<Box<dyn MigrationAdapter>> {
-    if requested.is_empty() {
-        return all_adapters();
-    }
-    let mut seen = BTreeSet::new();
-    let mut out: Vec<Box<dyn MigrationAdapter>> = Vec::new();
-    for &kind in requested {
-        if !seen.insert(kind) {
-            continue;
-        }
-        let adapter: Box<dyn MigrationAdapter> = match kind {
-            SourceKind::Claude => Box::new(claude::ClaudeAdapter),
-            SourceKind::Codex => Box::new(codex::CodexAdapter),
-            SourceKind::Pi => Box::new(pi::PiAdapter),
-        };
-        out.push(adapter);
-    }
-    out
+    PRIORITY.map(adapter).into()
 }
 
 /// Fast, non-blocking detector for existing Pi, Codex, and Claude Code configurations.
@@ -80,7 +101,7 @@ pub fn detect_migratable_sources(
         project_dir: project_dir.map(Path::to_path_buf),
     };
     let mut found = Vec::new();
-    for adapter in all_adapters() {
+    for adapter in PRIORITY.map(adapter) {
         let mut files = adapter.detect(&ctx);
         if !files.is_empty() {
             files.sort();
@@ -109,21 +130,18 @@ pub fn first_run_migration_hint(home: Option<&Path>, project_dir: Option<&Path>)
     ))
 }
 
-pub(crate) fn first_run_migration_hint_from_env() -> Option<String> {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let cwd = std::env::current_dir().ok();
-    first_run_migration_hint(home.as_deref(), cwd.as_deref())
-}
-
 /// Inspect requested (or all) external sources and produce a complete, read-only [`MigrationPlan`].
 pub fn plan_migration(ctx: &MigrationContext, opts: &MigrationOptions) -> Result<MigrationPlan> {
-    let adapters = select_adapters(&opts.sources);
-    let mut discoveries = Vec::with_capacity(adapters.len());
-    for adapter in adapters {
-        let disc = adapter.inspect(ctx, opts.scope)?;
-        discoveries.push((adapter.source(), disc));
+    let requested = if opts.sources.is_empty() {
+        &PRIORITY[..]
+    } else {
+        &opts.sources
+    };
+    let mut discoveries = Vec::with_capacity(requested.len().min(PRIORITY.len()));
+    for &kind in requested {
+        if !discoveries.iter().any(|(seen, _)| *seen == kind) {
+            discoveries.push((kind, adapter(kind).inspect(ctx, opts.scope)?));
+        }
     }
     apply::build_plan(ctx, opts, discoveries)
 }
@@ -158,7 +176,7 @@ pub(crate) fn cmd_migrate(args: crate::cli_args::MigrateArgs) -> Result<()> {
     };
     let report = run_migration(&ctx, &opts)?;
     if args.json {
-        crate::admin::print_json(&report.to_json_value())?;
+        crate::cli_io::print_json(&report.to_json_value())?;
     } else {
         print!("{}", report.render_text(&sources));
     }

@@ -216,7 +216,7 @@ impl RegistryConfig {
     pub(crate) fn upsert(e: RegistryEntry) -> anyhow::Result<()> {
         e.validate()?;
         let path = cfg_path();
-        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let _lock = crate::app::files::lock_for(&path)?;
         let mut cfg = Self::load()?;
         match cfg.registries.iter_mut().find(|r| r.name == e.name) {
             Some(s) => *s = e,
@@ -226,7 +226,7 @@ impl RegistryConfig {
     }
     pub(crate) fn remove(name: &str) -> anyhow::Result<Option<Vec<RegistryEntry>>> {
         let path = cfg_path();
-        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let _lock = crate::app::files::lock_for(&path)?;
         let mut cfg = Self::load()?;
         if !cfg.entries().iter().any(|r| r.name == name) {
             return Ok(None);
@@ -820,9 +820,7 @@ impl SelectedBundle {
     }
     pub(crate) fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let (cat, files) = crate::bundle::read_public_package(bytes)?;
-        let [b] = cat.bundles() else {
-            bail!("package must contain one bundle");
-        };
+        let b = cat.bundle();
         crate::bundle_tooling::package::validate_packaged_native(b, &files)?;
         self.check_bundle_identity(b)
     }
@@ -899,9 +897,7 @@ impl SelectedBundle {
         );
         let bytes = source_build::build(rec, std::slice::from_ref(&self.registry), opts).await?;
         let cat = crate::bundle::inspect_public_package(&bytes)?;
-        let [b] = cat.bundles() else {
-            bail!("expected one native bundle");
-        };
+        let b = cat.bundle();
         let id = b.identity();
         ensure!(
             id.id == self.manifest.id
@@ -1148,7 +1144,7 @@ pub(crate) fn validate_url(url: &Url) -> anyhow::Result<()> {
     Ok(())
 }
 fn cfg_path() -> PathBuf {
-    crate::app::config::expected_config_path().with_file_name("bundle-registries.json")
+    crate::app::config::active_config_path().with_file_name("bundle-registries.json")
 }
 pub(crate) fn segment(v: &str) -> anyhow::Result<()> {
     ensure!(
@@ -1525,7 +1521,7 @@ fn check_prereqs(
             &crate::bundle::validation::digest_bytes(inst_b),
         )
         .ok()
-        .and_then(|c| c.bundles().first().map(|b| b.requires().to_vec()))
+        .map(|c| c.bundle().requires().to_vec())
         .unwrap_or_default()
         .into_iter()
         .collect()
@@ -1870,7 +1866,7 @@ pub(crate) async fn stage_native_replacement(
     let (bytes, prov) = b.acquire(opts, req_off).await?;
     let public = crate::bundle_tooling::admin::stage_and_inspect(&bytes)?;
     let prov = prov.map(|p| p.with_verified_prepared_digest(public.prepared.digest().into()));
-    let repl = &public.prepared.bundles()[0];
+    let repl = public.prepared.bundle();
     if b.artifact.is_some() {
         b.check_bundle_identity(repl)?;
     }
@@ -2212,7 +2208,7 @@ pub(crate) mod source_build {
                 std::io::stdin().is_terminal(),
                 "{sum}source builds require -y"
             );
-            crate::bundle_tooling::cli::confirm(&sum, "build", false)?;
+            crate::bundle_tooling::prompt::confirm(&sum, "build", false)?;
         }
         let (cache, tc) = (
             hya_cache_dir()?,

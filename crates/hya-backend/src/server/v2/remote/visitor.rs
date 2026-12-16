@@ -1,8 +1,9 @@
 //! Every visitor operation starts here, including the gRPC binding's unary
 //! requests. Scope is resolved on the host; unrecognised operations are denied.
-use super::{Principal, denied, failure, manager};
+use super::super::access::{Scope, denied, failure, manager, missing};
+use super::Principal;
 use crate::server::{
-    ServerState,
+    ServerState, SharedState,
     v2::{self, Json, QMap, V2Error, catalog, convert, core, extra, parse_session, query_request},
 };
 use axum::{
@@ -12,66 +13,11 @@ use axum::{
 };
 use hya_api::v2::{self as pb, remote_scope::Resource};
 use serde::de::DeserializeOwned;
-use std::collections::HashSet;
 
 mod events;
-pub(in crate::server::v2) mod sandbox;
 pub(in crate::server::v2) use events::frames;
 
-fn missing() -> V2Error {
-    V2Error::not_found("resource not found")
-}
-
-enum Scope {
-    Sessions(HashSet<String>),
-    Project(String),
-}
 impl Scope {
-    async fn load(st: &ServerState, p: &Principal) -> Result<Self, V2Error> {
-        if !p.valid() || p.owner() {
-            return Err(denied());
-        }
-        let resource = p
-            .grant
-            .scope
-            .as_ref()
-            .and_then(|s| s.resource.as_ref())
-            .ok_or_else(denied)?;
-        match resource {
-            Resource::ProjectId(id) => Ok(Self::Project(id.clone())),
-            Resource::SessionId(id) => {
-                let mut ids: HashSet<_> = manager(st)?
-                    .forks(p)
-                    .await
-                    .map_err(|_| denied())?
-                    .into_iter()
-                    .collect();
-                ids.insert(id.clone());
-                Ok(Self::Sessions(ids))
-            }
-        }
-    }
-    async fn check(&self, st: &ServerState, id: &str) -> Result<(), V2Error> {
-        let sid = parse_session(id).map_err(|_| missing())?;
-        if sid.to_string() != id {
-            return Err(missing());
-        }
-        match self {
-            Self::Sessions(ids) => {
-                if !ids.contains(id) {
-                    return Err(missing());
-                }
-                st.require_session(sid).await.map_err(|_| missing())?;
-            }
-            Self::Project(project) => {
-                let proj = st.require_proj_core(sid).await.map_err(|_| missing())?;
-                if proj.session.project != Some(v2::parse_project(project)?) {
-                    return Err(missing());
-                }
-            }
-        }
-        Ok(())
-    }
     fn project(&self) -> Option<&str> {
         match self {
             Self::Project(p) => Some(p),
@@ -122,7 +68,7 @@ impl Scope {
         }
         Ok(result)
     }
-    async fn projects(&self, st: &ServerState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
+    async fn projects(&self, st: &SharedState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
         match self.project() {
             Some(id) => Ok(vec![
                 core::get_project(State(st.clone()), Path(id.to_owned()))
@@ -134,7 +80,7 @@ impl Scope {
     }
     async fn hydrate(
         &self,
-        st: &ServerState,
+        st: &SharedState,
         p: &Principal,
         r: pb::HydrateTuiRequest,
     ) -> Result<pb::HydrateTuiResponse, V2Error> {
@@ -264,7 +210,7 @@ pub(in crate::server::v2) async fn authorize_pty(
     scope.check(st, &sid).await
 }
 pub(super) async fn dispatch(
-    st: &ServerState,
+    st: &SharedState,
     p: Principal,
     req: Request,
     next: Next,
@@ -296,7 +242,7 @@ pub(super) async fn dispatch(
                 r.session
             };
             scope.check(st, &id).await?;
-            let wd = core::session_workdir(st, parse_session(&id)?).await?;
+            let wd = v2::session_workdir(st, parse_session(&id)?).await?;
             if !matches!(r.shell.as_str(), "" | "bash" | "/bin/bash")
                 || !r.env.is_empty()
                 || [&r.directory, &r.cwd]
@@ -328,7 +274,7 @@ pub(super) async fn dispatch(
                 r.r#type(),
                 pb::InteractionType::Question | pb::InteractionType::Unspecified
             ) {
-                for q in st.question_requests.list().await {
+                for q in st.controls.questions.list().await {
                     let id = q.session.to_string();
                     if (r.session.is_empty() || r.session == id)
                         && scope.check(st, &id).await.is_ok()
@@ -351,7 +297,8 @@ pub(super) async fn dispatch(
                 return Err(denied());
             }
             let sid = st
-                .question_requests
+                .controls
+                .questions
                 .session_for(id)
                 .await
                 .ok_or_else(missing)?;
@@ -476,18 +423,21 @@ pub(super) async fn dispatch(
                 _ => return Err(denied()),
             }
             turn.session = id.to_owned();
-            let wd = core::session_workdir(st, sid).await?;
-            let tools = sandbox::tools(
+            let wd = v2::session_workdir(st, sid).await?;
+            let tools = v2::visitor_sandbox::tools(
                 wd,
                 p.cancel.clone(),
                 p.grant.allow_bash,
                 scope.project().is_some() || p.grant.allow_bash,
             );
-            let mut restricted = st.clone();
+            // Keep the capability-limited engine local to this visitor.
+            let mut restricted = (**st).clone();
             restricted.engine = std::sync::Arc::new(st.engine.for_visitor(tools, p.cancel));
-            Ok(core::create_turn(State(restricted), path, Json(turn))
-                .await?
-                .into_response())
+            Ok(
+                core::create_turn(State(std::sync::Arc::new(restricted)), path, Json(turn))
+                    .await?
+                    .into_response(),
+            )
         }
         ("PATCH", []) => {
             let r: pb::UpdateSessionRequest = body(st, req).await?;

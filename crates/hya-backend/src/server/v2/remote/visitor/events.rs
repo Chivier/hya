@@ -1,4 +1,4 @@
-use super::{Principal, Scope, ServerState, V2Error, convert, missing, parse_session, pb};
+use super::{Principal, Scope, SharedState, V2Error, convert, missing, parse_session, pb};
 use axum::response::{
     IntoResponse, Response, Sse,
     sse::{Event, KeepAlive},
@@ -40,7 +40,7 @@ pub(super) fn sanitize(ev: &mut pb::StreamEvent) -> bool {
 /// Filter the typed frame, before either wire encoding. In particular a
 /// server-wide catalog event must never be projected onto a session stream.
 pub(in crate::server::v2) async fn frames(
-    st: ServerState,
+    st: SharedState,
     p: Principal,
     session: Option<String>,
     since: u64,
@@ -102,7 +102,7 @@ pub(in crate::server::v2) async fn frames(
         }))
 }
 pub(super) async fn sse(
-    st: &ServerState,
+    st: &SharedState,
     p: Principal,
     session: Option<String>,
     since: u64,

@@ -30,6 +30,7 @@ use crate::bundle_tooling::registry::{
     find_profile, parse_sha256, pin_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
+use crate::cli_io::print_json;
 use anyhow::{Context as _, bail, ensure};
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use semver::Version;
@@ -41,6 +42,7 @@ use super::{
     post_refresh, project_bundles_dir, project_dir, refresh_daemon, refresh_other_profiles,
     report_refresh_errors_for, stage_claude_source,
 };
+use crate::bundle_tooling::prompt::{confirm, confirm_from};
 
 const BUILTIN_SCOPE: &str = "builtin";
 const DOWNLOAD_CONCURRENCY: usize = 12;
@@ -87,10 +89,6 @@ pub(super) struct RegOpts<'a> {
     pub(super) cli_activation: Option<(&'a str, &'a FindBackend)>,
 }
 
-fn print_json(v: &impl serde::Serialize) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
-    Ok(())
-}
 pub(super) fn report_self_check(chk: SelfCheck) {
     match chk {
         SelfCheck::None => println!("self-check: none declared"),
@@ -105,37 +103,6 @@ pub(super) fn action_label(a: &BundleInstallAction) -> String {
         }
         BundleInstallAction::Unchanged => "unchanged".into(),
     }
-}
-pub(crate) fn confirm(summary: &str, verb: &str, yes: bool) -> anyhow::Result<()> {
-    confirm_from(
-        summary,
-        verb,
-        yes,
-        std::io::stdin().lock(),
-        std::io::stderr().lock(),
-    )
-}
-fn confirm_from(
-    summary: &str,
-    verb: &str,
-    yes: bool,
-    mut r: impl std::io::BufRead,
-    mut w: impl std::io::Write,
-) -> anyhow::Result<()> {
-    if yes {
-        return Ok(());
-    }
-    write!(w, "{summary}Proceed? [y/N] ")?;
-    w.flush()?;
-    let mut ans = String::new();
-    if r.read_line(&mut ans)? == 0 {
-        let _ = writeln!(w);
-        bail!("bundle {verb} cancelled: no answer on stdin (pass -y to skip)");
-    }
-    check(
-        matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
-        format!("bundle {verb} cancelled"),
-    )
 }
 fn to_row(l: BundleListing) -> Row {
     let mut hay = l.id.to_lowercase();
@@ -212,7 +179,7 @@ fn print_info(cat: &PreparedCatalog, m: InfoMeta<'_>, is_json: bool) -> anyhow::
     fn rids(rs: &[crate::bundle::PreparedResource]) -> Vec<&str> {
         rs.iter().map(|r| r.stable_id.as_str()).collect()
     }
-    let b = &cat.bundles()[0];
+    let b = cat.bundle();
     let id = &b.identity().id;
     let doc = json!({
         "name": id, "version": b.identity().version, "publisher": b.identity().publisher, "origin": m.origin, "scope": m.scope, "format": m.format, "path": m.path,
@@ -614,9 +581,7 @@ pub(super) async fn preview_install(
                     .pop()
                     .context("install batch returned no plan")?
             } else {
-                let [inc] = public.prepared.bundles() else {
-                    bail!("package must contain one bundle");
-                };
+                let inc = public.prepared.bundle();
                 crate::app::bundle_registry::check_reserved_agents(inc, &resv)?;
                 BundleInstallPlan {
                     action: BundleInstallAction::Install,
@@ -845,9 +810,7 @@ pub(super) async fn info(
 pub(super) async fn schema(name: &str, scope: ReadScope, is_json: bool) -> anyhow::Result<()> {
     let rows = if name.ends_with(".hyabundle") && Path::new(name).is_file() {
         let p = bundle_admin::inspect_installable(Path::new(name))?;
-        let [b] = p.prepared.bundles() else {
-            bail!("package must contain one bundle");
-        };
+        let b = p.prepared.bundle();
         p.prepared.bundle_schemas(&b.identity().id).to_vec()
     } else {
         match resolve_scoped(name, scope).await? {
@@ -1043,9 +1006,7 @@ fn prepare_inspected_bundle(
     scope: WriteScope,
     provenance: Option<BundleInstallProvenance>,
 ) -> anyhow::Result<AcquiredBundle> {
-    let [b] = public.prepared.bundles() else {
-        bail!("package must contain one bundle");
-    };
+    let b = public.prepared.bundle();
     if let Some(selected) = selected {
         if selected.artifact.is_some() {
             selected.check_bundle_identity(b)?;
@@ -1604,6 +1565,7 @@ async fn install_acquired(
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
 }
+#[derive(Default)]
 pub(super) struct TargetOpts {
     pub(super) claude: Option<PathBuf>,
     pub(super) profile: Option<String>,
@@ -1612,77 +1574,33 @@ pub(super) struct TargetOpts {
     pub(super) from_source: bool,
     pub(super) auto_toolchain: bool,
     pub(super) no_deps: bool,
-    /// Every target is a registry id, never a local archive, even when a
-    /// file of that name exists in the working directory.
-    pub(super) registry_only: bool,
+    /// Parsed registry targets never participate in local path detection.
+    pub(super) roots: Vec<BundleSpec>,
 }
 
-/// Installs one bundle from the bundle registries into the user registry
-/// for a server request: `hya bundle install [--registry NAME] SPEC -y`
-/// without the activation check, which the calling server makes by
-/// refreshing itself and the other profiles afterwards.
-///
-/// * `spec` - `publisher/name`, optionally `@version`.
-/// * `registry` - registry name to install from; `None` tries every one.
-/// * `policy` - how namespace conflicts with installed bundles are handled.
-///
-/// Returns the installed bundle's id.
-pub(crate) async fn install_from_registry(
-    spec: &str,
+/// A server request confirms its targets and performs activation separately.
+pub(crate) async fn install_registry(
+    roots: Vec<BundleSpec>,
     registry: Option<&str>,
     policy: NamespaceInstallPolicy,
-) -> anyhow::Result<String> {
-    let mut ids = install_many_from_registry(&[spec], registry, policy).await?;
-    ids.pop()
-        .with_context(|| format!("installing {spec} returned no bundle id"))
-}
-
-/// Installs several bundles from the bundle registries into the user
-/// registry for a server request, as `hya bundle install [--registry NAME]
-/// SPEC... -y` does: the targets and their prerequisites are resolved
-/// together and written in one registry transaction, so either all of them
-/// install or none does. The activation check is left to the calling
-/// server, which refreshes itself and the other profiles once afterwards.
-///
-/// * `specs` - `publisher/name`, each optionally `@version`.
-/// * `registry` - registry name to install from; `None` tries every one.
-/// * `policy` - how namespace conflicts with installed bundles are handled.
-///
-/// Returns the installed bundles' ids in `specs` order.
-pub(crate) async fn install_many_from_registry(
-    specs: &[&str],
-    registry: Option<&str>,
-    policy: NamespaceInstallPolicy,
-) -> anyhow::Result<Vec<String>> {
-    let ids = specs
-        .iter()
-        .map(|spec| spec.parse::<BundleSpec>().map(|p| p.id))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+) -> anyhow::Result<()> {
     install_targets(
-        specs.iter().map(PathBuf::from).collect(),
+        Vec::new(),
         TargetOpts {
-            claude: None,
-            profile: None,
             registry: registry.map(str::to_owned),
-            sigstore: None,
-            from_source: false,
-            auto_toolchain: false,
-            no_deps: false,
-            registry_only: true,
+            roots,
+            ..Default::default()
         },
         &RegOpts {
             policy,
             scope: WriteScope::User,
             require_official: false,
-            // The request is the confirmation; a client shows the bundles,
-            // their registries and trust tiers before it sends one.
             yes: true,
             profile_setup: None,
             cli_activation: None,
         },
     )
-    .await?;
-    Ok(ids)
+    .await
 }
 
 pub(super) async fn install_targets(
@@ -1691,14 +1609,13 @@ pub(super) async fn install_targets(
     o: &RegOpts<'_>,
 ) -> anyhow::Result<()> {
     ensure!(
-        !targets.is_empty() || t.claude.is_some() || t.profile.is_some(),
+        !t.roots.is_empty() || !targets.is_empty() || t.claude.is_some() || t.profile.is_some(),
         "install requires one or more bundle targets, --claude, or --profile"
     );
     let is_git = |path: &Path| path.to_str().is_some_and(|s| s.starts_with("git:"));
     let is_archive = |path: &Path| {
-        !t.registry_only
-            && (path.extension().is_some_and(|ext| ext == "hyabundle")
-                || (t.registry.is_none() && !o.require_official && path.is_file()))
+        path.extension().is_some_and(|ext| ext == "hyabundle")
+            || (t.registry.is_none() && !o.require_official && path.is_file())
     };
     ensure!(
         t.sigstore.is_none()
@@ -1712,7 +1629,8 @@ pub(super) async fn install_targets(
     );
 
     let target = ArtifactTarget::current()?;
-    let needs_registry = t.profile.is_some()
+    let needs_registry = !t.roots.is_empty()
+        || t.profile.is_some()
         || t.registry.is_some()
         || targets.iter().any(|p| is_git(p) || !is_archive(p));
     let mut clients = if needs_registry {
@@ -1721,7 +1639,7 @@ pub(super) async fn install_targets(
         Vec::new()
     };
     let mut req_off = o.require_official;
-    let mut roots = Vec::new();
+    let mut roots = t.roots;
     let mut local = Vec::new();
     if let Some(name) = t.profile.as_deref() {
         let (pos, prof) = find_profile(&clients, name).await?;
@@ -1775,7 +1693,7 @@ pub(super) async fn install_targets(
         && !t.no_deps
         && local
             .iter()
-            .any(|(pkg, _)| !pkg.prepared.bundles()[0].requires().is_empty())
+            .any(|(pkg, _)| !pkg.prepared.bundle().requires().is_empty())
     {
         clients = RegistryConfig::load()?.clients(None)?;
     }
@@ -1789,10 +1707,7 @@ pub(super) async fn install_targets(
     } else {
         Vec::new()
     };
-    let local_bundles: Vec<_> = local
-        .iter()
-        .map(|(pkg, _)| &pkg.prepared.bundles()[0])
-        .collect();
+    let local_bundles: Vec<_> = local.iter().map(|(pkg, _)| pkg.prepared.bundle()).collect();
     // Project overlays can only reuse bundles from the user catalog that its
     // own scope can satisfy. Disabled bundles still count for installation.
     let user_catalog = (!t.no_deps && o.scope == WriteScope::Project).then(|| {
@@ -1817,12 +1732,14 @@ pub(super) async fn install_targets(
         no_deps: true,
         ..ResolveOptions::default()
     };
-    let pinned = if roots.len() > 1 && !t.no_deps {
-        pin_roots(&clients, &roots, &target, t.from_source).await?
+    let pinned;
+    let specs = if roots.len() > 1 && !t.no_deps {
+        pinned = pin_roots(&clients, &roots, &target, t.from_source).await?;
+        &pinned
     } else {
-        roots.clone()
+        &roots
     };
-    let selected = resolve_selected(&clients, &pinned, &target, t.from_source, &targets_only)
+    let selected = resolve_selected(&clients, specs, &target, t.from_source, &targets_only)
         .await
         .map_err(install_resolution_error)?
         .bundles;

@@ -141,37 +141,19 @@ mod tests {
         store
             .append_event(
                 session,
-                &Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                &crate::events::started(session, message, Role::Assistant),
             )
             .await?;
         let initial = store.read_projection_shared(session).await?.last_seq;
         let mut cursor = store.track_transcript(session);
         store
-            .append_event(
-                session,
-                &Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
-            )
+            .append_event(session, &crate::events::text_start(session, message, part))
             .await?;
         let started = store.read_projection_shared(session).await?.last_seq;
         store
             .append_event(
                 session,
-                &Event::TextReplace {
-                    session,
-                    message,
-                    part,
-                    text: "first".into(),
-                },
+                &crate::events::text_replace(session, message, part, "first".into()),
             )
             .await?;
         let replaced = store.read_projection_shared(session).await?.last_seq;

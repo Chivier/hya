@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::bundle_source::bundle_source;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
     BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog, SourceFile, TrustTier,
@@ -22,9 +23,8 @@ fn agent_source(root: &str, bundle_id: &str, stable_id: &str, can_spawn: &[&str]
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: {bundle_id}\n  version: 1.0.0\n  publisher: hya\nagents:\n  - id: {stable_id}\n    role: main\n    can_spawn:\n{can_spawn}\n"
     );
-    BundleSource::new(
-        root,
-        vec![SourceFile::new("bundle.yaml", manifest.into_bytes())],
+    bundle_source!(root,
+        "bundle.yaml" => manifest,
     )
 }
 
@@ -46,12 +46,9 @@ fn namespace_source(namespace: Option<&str>, id: &str) -> BundleSource {
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: {id}\n  version: 1.0.0\n  publisher: hya\n{ns_line}agents:\n  - id: lead\n    role: main\n    prompt: prompts/lead.md\n"
     );
-    BundleSource::new(
-        "ns-test",
-        vec![
-            SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new("prompts/lead.md", b"You are the lead.\n".as_slice()),
-        ],
+    bundle_source!("ns-test",
+        "bundle.yaml" => manifest,
+        "prompts/lead.md" => "You are the lead.\n",
     )
 }
 
@@ -82,15 +79,9 @@ fn namespaces_trust_tiers_and_removed_v2_keys() {
 
 fn resource_view_aliases_cross_bundle_rejection_and_canonicalization() {
     // Alias cannot collide with a bundle-local short name.
-    let collision = prepare_package(BundleSource::new(
-        "alias-conflict",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/test, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: local-docs, path: resources/skills/local-docs.md }]\nagents:\n  - id: lead\n    role: main\n    resource_view:\n      aliases:\n        local-docs: bundle:hya/test/skill/local-docs\n".as_slice(),
-            ),
-            SourceFile::new("resources/skills/local-docs.md", b"# Local\n".as_slice()),
-        ],
+    let collision = prepare_package(bundle_source!("alias-conflict",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/test, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: local-docs, path: resources/skills/local-docs.md }]\nagents:\n  - id: lead\n    role: main\n    resource_view:\n      aliases:\n        local-docs: bundle:hya/test/skill/local-docs\n",
+        "resources/skills/local-docs.md" => "# Local\n",
     ));
     assert_eq!(
         collision.err(),
@@ -101,12 +92,8 @@ fn resource_view_aliases_cross_bundle_rejection_and_canonicalization() {
     );
 
     // Cross-bundle resource reference rejected.
-    let cross = prepare_package(BundleSource::new(
-        "alpha",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/alpha, version: 1.0.0, publisher: hya }\nagents:\n  - id: alpha-lead\n    role: main\n    resource_view:\n      aliases:\n        beta-docs: bundle:hya/beta/skill/docs\n".as_slice(),
-        )],
+    let cross = prepare_package(bundle_source!("alpha",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/alpha, version: 1.0.0, publisher: hya }\nagents:\n  - id: alpha-lead\n    role: main\n    resource_view:\n      aliases:\n        beta-docs: bundle:hya/beta/skill/docs\n",
     ));
     assert_eq!(
         cross.err(),
@@ -118,15 +105,9 @@ fn resource_view_aliases_cross_bundle_rejection_and_canonicalization() {
     );
 
     // Local & qualified allow/deny entries canonicalize & deduplicate.
-    let canon = prepare_package(BundleSource::new(
-        "canonical-view",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/canonical-view, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: docs, path: resources/skills/docs.md }]\nagents:\n  - id: canonical-lead\n    role: main\n    resource_view:\n      allow: [docs, bundle:hya/canonical-view/skill/docs]\n      deny: [docs]\n".as_slice(),
-            ),
-            SourceFile::new("resources/skills/docs.md", b"# Docs\n".as_slice()),
-        ],
+    let canon = prepare_package(bundle_source!("canonical-view",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/canonical-view, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: docs, path: resources/skills/docs.md }]\nagents:\n  - id: canonical-lead\n    role: main\n    resource_view:\n      allow: [docs, bundle:hya/canonical-view/skill/docs]\n      deny: [docs]\n",
+        "resources/skills/docs.md" => "# Docs\n",
     ))
     .expect("canonical view");
     let view = &canon.bundles()[0].agents()[0].resource_view;
@@ -181,16 +162,14 @@ fn can_spawn_verbatim_sorting_catalog_id_shadowing_and_duplicates() {
         .unwrap()
         .replace("kind: Bundle", "kind: UnsupportedBundle");
     assert!(matches!(
-        prepare_package(BundleSource::new(
-            "wrong-kind",
-            vec![SourceFile::new("bundle.yaml", wrong_kind.into_bytes())],
+        prepare_package(bundle_source!("wrong-kind",
+            "bundle.yaml" => wrong_kind,
         )),
         Err(BundleError::WrongKind { .. })
     ));
     assert!(matches!(
-        prepare_package(BundleSource::new(
-            "parent-path",
-            vec![SourceFile::new("../bundle.yaml", minimal_manifest(""))],
+        prepare_package(bundle_source!("parent-path",
+            "../bundle.yaml" => minimal_manifest(""),
         )),
         Err(BundleError::InvalidSourcePath { .. })
     ));
@@ -199,12 +178,8 @@ fn can_spawn_verbatim_sorting_catalog_id_shadowing_and_duplicates() {
 fn unsupported_features_unknown_fields_and_missing_references_fail_typed() {
     // Unsupported resource_profile.
     assert_eq!(
-        prepare_package(BundleSource::new(
-            "resource-profile",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/profile, version: 1.0.0, publisher: hya }\nagents:\n  - id: lead\n    role: main\n    resource_profile: { max_depth: 2, per_team_turn_budget: 8 }\n".as_slice(),
-            )],
+        prepare_package(bundle_source!("resource-profile",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/profile, version: 1.0.0, publisher: hya }\nagents:\n  - id: lead\n    role: main\n    resource_profile: { max_depth: 2, per_team_turn_budget: 8 }\n",
         ))
         .err(),
         Some(BundleError::UnsupportedBundleFeature {
@@ -235,9 +210,8 @@ fn unsupported_features_unknown_fields_and_missing_references_fail_typed() {
     ] {
         assert!(
             matches!(
-                prepare_package(BundleSource::new(
-                    "unknown-field",
-                    vec![SourceFile::new("bundle.yaml", minimal_manifest(fragment))],
+                prepare_package(bundle_source!("unknown-field",
+                    "bundle.yaml" => minimal_manifest(fragment),
                 )),
                 Err(BundleError::InvalidManifest { .. })
             ),
@@ -247,12 +221,8 @@ fn unsupported_features_unknown_fields_and_missing_references_fail_typed() {
 
     // Missing prompt reference.
     assert_eq!(
-        prepare_package(BundleSource::new(
-            "missing-prompt",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                minimal_manifest("  prompt: prompts/missing.md\n"),
-            )],
+        prepare_package(bundle_source!("missing-prompt",
+            "bundle.yaml" => minimal_manifest("  prompt: prompts/missing.md\n"),
         ))
         .err(),
         Some(BundleError::MissingReference {
@@ -267,9 +237,8 @@ fn unsupported_features_unknown_fields_and_missing_references_fail_typed() {
         "extensions:\n  rust:\n    - id: runtime\n      path: extensions/runtime\nagents:\n",
     );
     assert!(matches!(
-        prepare_package(BundleSource::new(
-            "extensions.rust",
-            vec![SourceFile::new("bundle.yaml", manifest.into_bytes())],
+        prepare_package(bundle_source!("extensions.rust",
+            "bundle.yaml" => manifest,
         )),
         Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("unknown field `extensions`")
     ));
@@ -284,15 +253,9 @@ fn executable_resource_extension_join_ambiguity_and_reachability() {
     let js = b"export const runtime = true;\n".as_slice();
 
     // Positive exact-path join with runtime.entry.
-    let ok = prepare_package(BundleSource::new(
-        "join-ok",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                manifest("extensions/runtime.js", "extensions/runtime.js"),
-            ),
-            SourceFile::new("extensions/runtime.js", js),
-        ],
+    let ok = prepare_package(bundle_source!("join-ok",
+        "bundle.yaml" => manifest("extensions/runtime.js", "extensions/runtime.js"),
+        "extensions/runtime.js" => js,
     ))
     .expect("exact-path join");
     assert_eq!(
@@ -301,16 +264,10 @@ fn executable_resource_extension_join_ambiguity_and_reachability() {
     );
 
     // Mismatched non-descriptor path rejected.
-    let mismatch = prepare_package(BundleSource::new(
-        "join-mismatch",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                manifest("tools/echo.js", "extensions/runtime.js"),
-            ),
-            SourceFile::new("tools/echo.js", js),
-            SourceFile::new("extensions/runtime.js", js),
-        ],
+    let mismatch = prepare_package(bundle_source!("join-mismatch",
+        "bundle.yaml" => manifest("tools/echo.js", "extensions/runtime.js"),
+        "tools/echo.js" => js,
+        "extensions/runtime.js" => js,
     ));
     assert!(matches!(
         mismatch,
@@ -318,15 +275,9 @@ fn executable_resource_extension_join_ambiguity_and_reachability() {
     ));
 
     // Unreachable/duplicate asset collision with runtime entry rejected or unreachable.
-    let unmatched = prepare_package(BundleSource::new(
-        "unmatched-tool",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nresources:\n  tools: [{ id: echo, path: tools/echo.js }]\nagents: [{ id: lead, role: main }]\n".as_slice(),
-            ),
-            SourceFile::new("tools/echo.js", js),
-        ],
+    let unmatched = prepare_package(bundle_source!("unmatched-tool",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nresources:\n  tools: [{ id: echo, path: tools/echo.js }]\nagents: [{ id: lead, role: main }]\n",
+        "tools/echo.js" => js,
     ));
     assert_eq!(
         unmatched.err(),
@@ -338,15 +289,9 @@ fn executable_resource_extension_join_ambiguity_and_reachability() {
 }
 
 fn js_bundle_resources_prepare_decode_and_resolve_canonically() {
-    let prepared = prepare_package(BundleSource::new(
-        "js-resources",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  tools: [{ id: echo, path: extensions/runtime.js, aliases: [say] }]\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents:\n  - id: lead\n    role: main\n    resource_view:\n      allow: [echo]\n    hook_refs: [bundle:hya/executable/hook/event]\n".as_slice(),
-            ),
-            SourceFile::new("extensions/runtime.js", b"export const runtime = true;\n".as_slice()),
-        ],
+    let prepared = prepare_package(bundle_source!("js-resources",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  tools: [{ id: echo, path: extensions/runtime.js, aliases: [say] }]\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents:\n  - id: lead\n    role: main\n    resource_view:\n      allow: [echo]\n    hook_refs: [bundle:hya/executable/hook/event]\n",
+        "extensions/runtime.js" => "export const runtime = true;\n",
     ))
     .expect("JS resources prepare");
     let bundle = &prepared.bundles()[0];
@@ -399,12 +344,9 @@ fn hook_local_ids_limit_protocol_names_even_when_unreferenced() {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/executable, version: 1.0.0, publisher: hya }}\nruntime: {{ kind: js, mode: managed, entry: extensions/runtime.js }}\nresources:\n  hooks: [{{ id: {local_id}, path: extensions/runtime.js }}]\nagents:\n  - id: lead\n    role: main\n{refs}"
         );
-        prepare_package(BundleSource::new(
-            format!("hook-{local_id}"),
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new("extensions/runtime.js", b"export default {};\n".as_slice()),
-            ],
+        prepare_package(bundle_source!(format!("hook-{local_id}"),
+            "bundle.yaml" => manifest,
+            "extensions/runtime.js" => "export default {};\n",
         ))
     };
     for local_id in ["event", "tool.execute.before", "tool.execute.after"] {
@@ -431,15 +373,9 @@ fn hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates() {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/executable, version: 1.0.0, publisher: hya }}\nruntime: {{ kind: js, mode: managed, entry: extensions/runtime.js }}\nresources:\n  hooks: [{{ id: event, path: extensions/runtime.js, aliases: [notify] }}]\nagents:\n  - id: lead\n    role: main\n    hook_refs: [{hook_ref}]\n"
         );
-        let prepared = prepare_package(BundleSource::new(
-            "hook-ref",
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new(
-                    "extensions/runtime.js",
-                    b"export const event = true;\n".as_slice(),
-                ),
-            ],
+        let prepared = prepare_package(bundle_source!("hook-ref",
+            "bundle.yaml" => manifest,
+            "extensions/runtime.js" => "export const event = true;\n",
         ))
         .expect("hook ref");
         assert_eq!(
@@ -458,15 +394,9 @@ fn hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates() {
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/executable, version: 1.0.0, publisher: hya }}\nruntime: {{ kind: js, mode: managed, entry: extensions/runtime.js }}\nresources:\n  hooks: [{{ id: event, path: extensions/runtime.js, aliases: [notify] }}]\nagents:\n  - id: lead\n    role: main\n    hook_refs: [{first}, {second}]\n"
         );
         assert_eq!(
-            prepare_package(BundleSource::new(
-                "dup-hook",
-                vec![
-                    SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                    SourceFile::new(
-                        "extensions/runtime.js",
-                        b"export const event = true;\n".as_slice()
-                    ),
-                ],
+            prepare_package(bundle_source!("dup-hook",
+                "bundle.yaml" => manifest,
+                "extensions/runtime.js" => "export const event = true;\n",
             ))
             .err(),
             Some(BundleError::AliasCollision {
@@ -478,15 +408,9 @@ fn hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates() {
 
     // Cross-kind ambiguous short name rejected as AliasCollision.
     assert_eq!(
-        prepare_package(BundleSource::new(
-            "ambiguous-hook",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  tools: [{ id: shared, path: extensions/runtime.js }]\n  hooks: [{ id: event, path: extensions/runtime.js, aliases: [shared] }]\nagents: [{ id: lead, role: main, hook_refs: [shared] }]\n".as_slice(),
-                ),
-                SourceFile::new("extensions/runtime.js", b"export const shared = true;\n".as_slice()),
-            ],
+        prepare_package(bundle_source!("ambiguous-hook",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  tools: [{ id: shared, path: extensions/runtime.js }]\n  hooks: [{ id: event, path: extensions/runtime.js, aliases: [shared] }]\nagents: [{ id: lead, role: main, hook_refs: [shared] }]\n",
+            "extensions/runtime.js" => "export const shared = true;\n",
         ))
         .err(),
         Some(BundleError::AliasCollision {
@@ -497,15 +421,9 @@ fn hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates() {
 }
 
 fn hook_refs_reject_unknown_wrong_kind_and_harness_prefixed() {
-    let err_unknown = prepare_package(BundleSource::new(
-        "unknown-hook",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents: [{ id: lead, role: main, hook_refs: [missing] }]\n".as_slice(),
-            ),
-            SourceFile::new("extensions/runtime.js", b"export default {};\n".as_slice()),
-        ],
+    let err_unknown = prepare_package(bundle_source!("unknown-hook",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents: [{ id: lead, role: main, hook_refs: [missing] }]\n",
+        "extensions/runtime.js" => "export default {};\n",
     ));
     assert_eq!(
         err_unknown.err(),
@@ -516,15 +434,9 @@ fn hook_refs_reject_unknown_wrong_kind_and_harness_prefixed() {
         })
     );
 
-    let err_kind = prepare_package(BundleSource::new(
-        "wrong-kind-hook",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  tools: [{ id: echo, path: extensions/runtime.js }]\nagents: [{ id: lead, role: main, hook_refs: [bundle:hya/executable/tool/echo] }]\n".as_slice(),
-            ),
-            SourceFile::new("extensions/runtime.js", b"export default {};\n".as_slice()),
-        ],
+    let err_kind = prepare_package(bundle_source!("wrong-kind-hook",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/executable, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  tools: [{ id: echo, path: extensions/runtime.js }]\nagents: [{ id: lead, role: main, hook_refs: [bundle:hya/executable/tool/echo] }]\n",
+        "extensions/runtime.js" => "export default {};\n",
     ));
     assert_eq!(
         err_kind.err(),
@@ -547,9 +459,8 @@ fn hook_refs_reject_unknown_wrong_kind_and_harness_prefixed() {
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/executable, version: 1.0.0, publisher: hya }}\nagents: [{{ id: lead, role: main, hook_refs: [\"{raw_ref}\"] }}]\n"
         );
         assert_eq!(
-            prepare_package(BundleSource::new(
-                "harness-hook",
-                vec![SourceFile::new("bundle.yaml", manifest.into_bytes())],
+            prepare_package(bundle_source!("harness-hook",
+                "bundle.yaml" => manifest,
             ))
             .err(),
             Some(BundleError::UnknownResourceReference {
@@ -561,12 +472,8 @@ fn hook_refs_reject_unknown_wrong_kind_and_harness_prefixed() {
     }
 
     assert_eq!(
-        prepare_package(BundleSource::new(
-            "harness-rv",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                minimal_manifest("  resource_view:\n    allow:\n      - harness:hook/event\n"),
-            )],
+        prepare_package(bundle_source!("harness-rv",
+            "bundle.yaml" => minimal_manifest("  resource_view:\n    allow:\n      - harness:hook/event\n"),
         ))
         .err(),
         Some(BundleError::UnknownResourceReference {
@@ -633,19 +540,10 @@ fn namespace_defaults_explicit_empty_and_declared_namespace() {
         assert_eq!(cat.bundles()[0].namespace.as_deref(), Some(expected));
     }
 
-    let wf = prepare_package(BundleSource::new(
-        "ns-flow",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/flow-pack, version: 1.0.0, publisher: hya }\nnamespace: flow\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n".as_slice(),
-            ),
-            SourceFile::new(
-                "workflows/demo.hya.md",
-                b"---\nkind: Workflow\nname: demo\ndescription: demo\nnodes:\n  execute:\n    agent: worker\n    directive: Work.\n---\nflowchart TD\n  execute\n".as_slice(),
-            ),
-            SourceFile::new("prompts/worker.md", b"Work.\n".as_slice()),
-        ],
+    let wf = prepare_package(bundle_source!("ns-flow",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/flow-pack, version: 1.0.0, publisher: hya }\nnamespace: flow\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n",
+        "workflows/demo.hya.md" => "---\nkind: Workflow\nname: demo\ndescription: demo\nnodes:\n  execute:\n    agent: worker\n    directive: Work.\n---\nflowchart TD\n  execute\n",
+        "prompts/worker.md" => "Work.\n",
     ))
     .expect("declared namespace");
     assert_eq!(wf.bundles()[0].namespace.as_deref(), Some("flow"));
@@ -672,16 +570,9 @@ fn namespace_rejects_invalid_reserved_and_invalid_default_tokens() {
 
 fn v2_bundles_reject_exposure_yaml_undeclared_and_under_assets() {
     let exposure = b"schema_version: 1\nidentity: acme/demo\nprotected_names: []\ntools: []\n";
-    let undeclared = prepare_package(BundleSource::new(
-        "it-undeclared-exposure",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo, version: 1.0.0, publisher: acme }\n"
-                    .as_slice(),
-            ),
-            SourceFile::new("exposure.yaml", exposure.as_slice()),
-        ],
+    let undeclared = prepare_package(bundle_source!("it-undeclared-exposure",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo, version: 1.0.0, publisher: acme }\n",
+        "exposure.yaml" => exposure.as_slice(),
     ));
     assert!(matches!(
         undeclared,
@@ -689,16 +580,9 @@ fn v2_bundles_reject_exposure_yaml_undeclared_and_under_assets() {
             if detail.contains("exposure.yaml") && detail.contains("removed")
     ));
 
-    let under_assets = prepare_package(BundleSource::new(
-        "it-asset-exposure",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo, version: 1.0.0, publisher: acme }\nassets:\n  - { id: exposure, path: exposure.yaml }\n"
-                    .as_slice(),
-            ),
-            SourceFile::new("exposure.yaml", exposure.as_slice()),
-        ],
+    let under_assets = prepare_package(bundle_source!("it-asset-exposure",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo, version: 1.0.0, publisher: acme }\nassets:\n  - { id: exposure, path: exposure.yaml }\n",
+        "exposure.yaml" => exposure.as_slice(),
     ));
     assert!(matches!(
         under_assets,

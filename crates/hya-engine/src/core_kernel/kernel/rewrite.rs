@@ -715,45 +715,61 @@ mod tests {
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
-        AgentName, Envelope, EventSeq, ModelRef, Part, PartId, TodoItem, TodoStatus, TokenUsage,
-        ToolCallId, ToolName,
+        AgentName, EventSeq, ModelRef, Part, PartId, TodoItem, TodoStatus, TokenUsage, ToolCallId,
+        ToolName,
     };
     use serde_json::json;
     use std::path::Path;
     use std::sync::Mutex;
 
+    fn model_window(max_context: u32, usage_reporting: bool) -> ModelWindow {
+        ModelWindow {
+            max_context,
+            usage_reporting,
+            reasoning_replay: ReasoningReplayPolicy::None,
+            sends_tool_images: false,
+        }
+    }
+
+    fn context<'a>(
+        session: SessionId,
+        message: MessageId,
+        model: &'a ModelRef,
+        projection: &'a Projection,
+        log: &'a dyn SessionLog,
+        transcript: &'a dyn Transcript,
+    ) -> RewriteCtx<'a> {
+        RewriteCtx {
+            session,
+            message,
+            model,
+            projection,
+            log,
+            transcript,
+            token_accounting: TokenAccountingMode::Estimate,
+            workdir: Path::new("/w"),
+            pressure: None,
+            window: None,
+            overhead_tokens: 0,
+            hooks: None,
+            models: None,
+            todo_offered: false,
+        }
+    }
+
     struct MemLog(Mutex<Projection>);
     impl MemLog {
         fn push_user(&self, session: SessionId, text: String) {
             let (message, part) = (MessageId::new(), PartId::new());
-            self.push(Event::MessageStarted {
-                session,
-                message,
-                role: Role::User,
-                agent: None,
-                model: None,
-            });
-            self.push(Event::TextStart {
-                session,
-                message,
-                part,
-            });
-            self.push(Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: text,
-            });
+            self.push(crate::events::started(session, message, Role::User));
+            self.push(crate::events::text_start(session, message, part));
+            self.push(crate::events::text_delta(session, message, part, text));
         }
 
         fn push(&self, event: Event) {
             let mut p = self.0.lock().unwrap();
             let seq = EventSeq(p.last_seq + 1);
-            p.apply(&Envelope {
-                seq,
-                ts_millis: 1,
-                event,
-            });
+            p.apply(&crate::events::envelope(seq, 1, event));
         }
         fn snap(&self) -> Projection {
             self.0.lock().unwrap().clone()
@@ -843,32 +859,16 @@ mod tests {
         mut push: impl FnMut(Event),
     ) -> (MessageId, MessageId) {
         let (u1, p1) = (MessageId::new(), PartId::new());
-        push(Event::MessageStarted {
+        push(crate::events::started(session, u1, Role::User));
+        push(crate::events::text_start(session, u1, p1));
+        push(crate::events::text_delta(
             session,
-            message: u1,
-            role: Role::User,
-            agent: None,
-            model: None,
-        });
-        push(Event::TextStart {
-            session,
-            message: u1,
-            part: p1,
-        });
-        push(Event::TextDelta {
-            session,
-            message: u1,
-            part: p1,
-            delta: "first request ".repeat(80),
-        });
+            u1,
+            p1,
+            "first request ".repeat(80),
+        ));
         let (a1, rp) = (MessageId::new(), PartId::new());
-        push(Event::MessageStarted {
-            session,
-            message: a1,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        });
+        push(crate::events::started(session, a1, Role::Assistant));
         push(Event::ToolCallRequested {
             session,
             message: a1,
@@ -888,32 +888,16 @@ mod tests {
             authorization: None,
         });
         let (u2, p2) = (MessageId::new(), PartId::new());
-        push(Event::MessageStarted {
+        push(crate::events::started(session, u2, Role::User));
+        push(crate::events::text_start(session, u2, p2));
+        push(crate::events::text_delta(
             session,
-            message: u2,
-            role: Role::User,
-            agent: None,
-            model: None,
-        });
-        push(Event::TextStart {
-            session,
-            message: u2,
-            part: p2,
-        });
-        push(Event::TextDelta {
-            session,
-            message: u2,
-            part: p2,
-            delta: "second request".into(),
-        });
+            u2,
+            p2,
+            "second request".into(),
+        ));
         let a2 = MessageId::new();
-        push(Event::MessageStarted {
-            session,
-            message: a2,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        });
+        push(crate::events::started(session, a2, Role::Assistant));
         push(Event::TodosUpdated {
             session,
             todos: vec![TodoItem {
@@ -1051,25 +1035,10 @@ mod tests {
             let (stalled, summarizer) = (StalledSummarizer, FakeSummarizer(None));
             let models: &dyn ModelHost = if aborted { &stalled } else { &summarizer };
             let cx = RewriteCtx {
-                session,
-                message,
-                model: &model,
-                projection: &proj,
-                window: Some(ModelWindow {
-                    max_context: 100,
-                    usage_reporting: false,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                pressure: None,
-                overhead_tokens: 0,
-                token_accounting: TokenAccountingMode::Estimate,
-                log: &failing,
-                transcript: &transcript,
+                window: Some(model_window(100, false)),
                 models: Some(models),
                 hooks: Some(&engine),
-                todo_offered: false,
-                workdir: Path::new("/w"),
+                ..context(session, message, &model, &proj, &failing, &transcript)
             };
             // A stream client other than the caller of the compaction.
             let mut stream = engine.bus().subscribe_session_arc(session);
@@ -1122,13 +1091,7 @@ mod tests {
             }];
             let message = if empty {
                 let message = MessageId::new();
-                events.push(Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                });
+                events.push(crate::events::started(session, message, Role::Assistant));
                 message
             } else {
                 seed_two_turns_with(session, |e| events.push(e)).1
@@ -1137,25 +1100,10 @@ mod tests {
             log.append(session, events).await.unwrap();
             let proj = log.projection(session).await.unwrap();
             let cx = RewriteCtx {
-                session,
-                message,
-                model: &model,
-                projection: &proj,
-                window: Some(ModelWindow {
-                    max_context: 100,
-                    usage_reporting: false,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                pressure: None,
-                overhead_tokens: 0,
-                token_accounting: TokenAccountingMode::Estimate,
-                log: &log,
-                transcript: &transcript,
+                window: Some(model_window(100, false)),
                 models: Some(&summarizer),
                 hooks: Some(&engine),
-                todo_offered: false,
-                workdir: Path::new("/w"),
+                ..context(session, message, &model, &proj, &log, &transcript)
             };
             let mut stream = engine.bus().subscribe_session_arc(session);
             let mut durable = engine.bus().subscribe();
@@ -1243,25 +1191,12 @@ mod tests {
 
         let proj = log.snap();
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message: a2,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &proj,
-            pressure: None,
-            window: Some(ModelWindow {
-                max_context: 500,
-                usage_reporting: false,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
+            window: Some(model_window(500, false)),
             overhead_tokens: 180,
-            token_accounting: TokenAccountingMode::Estimate,
             hooks: Some(&hooks),
             models: Some(&summarizer),
             todo_offered: true,
+            ..context(session, a2, &model, &proj, &log, &transcript)
         };
         assert!(before_round(cx, &[]).await.unwrap());
         assert!(
@@ -1276,12 +1211,7 @@ mod tests {
         let proj = log.snap();
         let cx_over = RewriteCtx {
             projection: &proj,
-            window: Some(ModelWindow {
-                max_context: 100,
-                usage_reporting: false,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
+            window: Some(model_window(100, false)),
             ..cx
         };
         assert!(before_round(cx_over, &[]).await.unwrap());
@@ -1307,20 +1237,9 @@ mod tests {
         let log = MemLog(Mutex::new(Projection::default()));
         let answer = |text: &str, read: Option<&str>, input: u64, finish: FinishReason| {
             let (message, part) = (MessageId::new(), PartId::new());
-            log.push(Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            });
+            log.push(crate::events::started(session, message, Role::Assistant));
             if let Some(path) = read {
-                log.push(Event::StepStarted {
-                    session,
-                    message,
-                    step: 0,
-                    view: None,
-                });
+                log.push(crate::events::step_started(session, message, 0));
                 let (part, call) = (PartId::new(), ToolCallId::new());
                 log.push(Event::ToolCallRequested {
                     session,
@@ -1340,24 +1259,15 @@ mod tests {
                     time_ms: 1,
                     authorization: None,
                 });
-                log.push(Event::StepStarted {
-                    session,
-                    message,
-                    step: 1,
-                    view: None,
-                });
+                log.push(crate::events::step_started(session, message, 1));
             }
-            log.push(Event::TextStart {
+            log.push(crate::events::text_start(session, message, part));
+            log.push(crate::events::text_delta(
                 session,
                 message,
                 part,
-            });
-            log.push(Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: text.into(),
-            });
+                text.into(),
+            ));
             log.push(Event::UsageRecorded {
                 session,
                 message: Some(message),
@@ -1370,14 +1280,12 @@ mod tests {
                 },
                 cost: None,
             });
-            log.push(Event::MessageFinished {
+            log.push(crate::events::finished(
                 session,
                 message,
-                role: Role::Assistant,
+                Role::Assistant,
                 finish,
-                tokens: None,
-                cause: None,
-            });
+            ));
             message
         };
         log.push_user(session, "NORMAL-PROMPT".into());
@@ -1437,13 +1345,7 @@ mod tests {
         }
         log.push_user(session, "CURRENT-PROMPT".into());
         let current = MessageId::new();
-        log.push(Event::MessageStarted {
-            session,
-            message: current,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        });
+        log.push(crate::events::started(session, current, Role::Assistant));
 
         let proj = log.snap();
         assert_eq!(recorded_pressure(&proj, Some(1_000)).unwrap().used, 100);
@@ -1477,50 +1379,17 @@ mod tests {
         let first_sum = FakeSummarizer(Some("handoff v1".into()));
         let proj = log.snap();
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message: a2,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &proj,
-            pressure: None,
-            window: None,
-            overhead_tokens: 0,
-            token_accounting: TokenAccountingMode::Estimate,
-            hooks: None,
             models: Some(&first_sum),
-            todo_offered: false,
+            ..context(session, a2, &model, &proj, &log, &transcript)
         };
         assert!(rewrite_now(cx, &[]).await.unwrap());
 
         let (u3, p3) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
-            session,
-            message: u3,
-            role: Role::User,
-            agent: None,
-            model: None,
-        });
-        log.push(Event::TextStart {
-            session,
-            message: u3,
-            part: p3,
-        });
-        log.push(Event::TextDelta {
-            session,
-            message: u3,
-            part: p3,
-            delta: "third".into(),
-        });
+        log.push(crate::events::started(session, u3, Role::User));
+        log.push(crate::events::text_start(session, u3, p3));
+        log.push(crate::events::text_delta(session, u3, p3, "third".into()));
         let a3 = MessageId::new();
-        log.push(Event::MessageStarted {
-            session,
-            message: a3,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        });
+        log.push(crate::events::started(session, a3, Role::Assistant));
         let failing = FakeSummarizer(None);
         let proj2 = log.snap();
         assert!(
@@ -1577,17 +1446,8 @@ mod tests {
                         agent: None,
                         model: Some(model.clone()),
                     },
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
-                    Event::TextDelta {
-                        session,
-                        message,
-                        part,
-                        delta: "short reply".into(),
-                    },
+                    crate::events::text_start(session, message, part),
+                    crate::events::text_delta(session, message, part, "short reply".into()),
                     Event::MessageFinished {
                         session,
                         message,
@@ -1644,25 +1504,9 @@ mod tests {
                     .unwrap();
                 let forked = engine.read_projection(fork).await.unwrap();
                 let cx = RewriteCtx {
-                    log: &log,
-                    transcript: &transcript,
-                    session: fork,
-                    message: retained,
-                    model: &model,
-                    workdir: Path::new("/w"),
-                    projection: &forked,
-                    pressure: None,
-                    window: Some(ModelWindow {
-                        max_context: 10_000,
-                        usage_reporting: true,
-                        reasoning_replay: ReasoningReplayPolicy::None,
-                        sends_tool_images: false,
-                    }),
-                    overhead_tokens: 0,
+                    window: Some(model_window(10_000, true)),
                     token_accounting: TokenAccountingMode::Provider,
-                    hooks: None,
-                    models: None,
-                    todo_offered: false,
+                    ..context(fork, retained, &model, &forked, &log, &transcript)
                 };
                 let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
                 assert_eq!(pressure.used, expected as u64);
@@ -1714,22 +1558,9 @@ mod tests {
         };
         let text = |message, delta| {
             let part = PartId::new();
-            log.push(Event::TextStart {
-                session,
-                message,
-                part,
-            });
-            log.push(Event::TextDelta {
-                session,
-                message,
-                part,
-                delta,
-            });
-            log.push(Event::TextEnd {
-                session,
-                message,
-                part,
-            });
+            log.push(crate::events::text_start(session, message, part));
+            log.push(crate::events::text_delta(session, message, part, delta));
+            log.push(crate::events::text_end(session, message, part));
         };
         let compact = |message| {
             let (events, _) = rewrite_events(&log.snap(), session, message, Initiator::Model, None)
@@ -1767,12 +1598,7 @@ mod tests {
         let folded = start_turn();
         let folded_text = "folded step output from the earlier tool call here\n".repeat(1_000);
         text(folded, folded_text.clone());
-        log.push(Event::StepStarted {
-            session,
-            message: folded,
-            step: 1,
-            view: None,
-        });
+        log.push(crate::events::step_started(session, folded, 1));
         compact(folded);
         finish(folded, 500);
         finish(start_turn(), 600);
@@ -1799,25 +1625,16 @@ mod tests {
         let forked = engine.read_projection(fork).await.unwrap();
         let transcript = MemTranscript(model.clone());
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session: fork,
-            message: forked.session.messages.last().unwrap().id,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &forked,
-            pressure: None,
-            window: Some(ModelWindow {
-                max_context: 10_000,
-                usage_reporting: true,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
-            overhead_tokens: 0,
+            window: Some(model_window(10_000, true)),
             token_accounting: TokenAccountingMode::Provider,
-            hooks: None,
-            models: None,
-            todo_offered: false,
+            ..context(
+                fork,
+                forked.session.messages.last().unwrap().id,
+                &model,
+                &forked,
+                &log,
+                &transcript,
+            )
         };
         let messages = transcript.messages(&forked).await.unwrap();
         let resends_folded = messages.iter().any(|message| {
@@ -1882,61 +1699,33 @@ mod tests {
         let folded_text = "folded step contents ".repeat(3_000);
         if step_fold {
             let part = PartId::new();
-            log.push(Event::TextStart {
+            log.push(crate::events::text_start(session, message, part));
+            log.push(crate::events::text_delta(
                 session,
                 message,
                 part,
-            });
-            log.push(Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: folded_text.clone(),
-            });
-            log.push(Event::StepStarted {
-                session,
-                message,
-                step: 1,
-                view: None,
-            });
+                folded_text.clone(),
+            ));
+            log.push(crate::events::step_started(session, message, 1));
         }
         let transcript = MemTranscript(model.clone());
         let summarizer = FakeSummarizer(Some("handoff".into()));
         let before = log.snap();
         let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &before,
-            pressure: None,
-            window: Some(ModelWindow {
-                max_context: 10_000,
-                usage_reporting: true,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            }),
-            overhead_tokens: 0,
+            window: Some(model_window(10_000, true)),
             token_accounting: TokenAccountingMode::Provider,
-            hooks: None,
             models: Some(&summarizer),
-            todo_offered: false,
+            ..context(session, message, &model, &before, &log, &transcript)
         };
         assert!(rewrite_now(cx, &[]).await.unwrap());
         let part = PartId::new();
-        log.push(Event::TextStart {
+        log.push(crate::events::text_start(session, message, part));
+        log.push(crate::events::text_delta(
             session,
             message,
             part,
-        });
-        log.push(Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: "short reply".into(),
-        });
+            "short reply".into(),
+        ));
         if record_rounds {
             record(500);
         }
@@ -2011,27 +1800,11 @@ mod tests {
             let transcript = MemTranscript(model.clone());
             let summarizer = FakeSummarizer(Some("handoff".into()));
             let proj = log.snap();
-            let window = ModelWindow {
-                max_context: 10_000,
-                usage_reporting: true,
-                reasoning_replay: ReasoningReplayPolicy::None,
-                sends_tool_images: false,
-            };
             let cx = RewriteCtx {
-                log: &log,
-                transcript: &transcript,
-                session,
-                message: a2,
-                model: &model,
-                workdir: Path::new("/w"),
-                projection: &proj,
-                pressure: None,
-                window: Some(window),
-                overhead_tokens: 0,
+                window: Some(model_window(10_000, true)),
                 token_accounting: TokenAccountingMode::Auto,
-                hooks: None,
                 models: Some(&summarizer),
-                todo_offered: false,
+                ..context(session, a2, &model, &proj, &log, &transcript)
             };
             assert!(
                 measure(&cx, &proj, false, None)
@@ -2042,13 +1815,7 @@ mod tests {
             );
             assert!(rewrite_now(cx, &[]).await.unwrap());
             let a3 = MessageId::new();
-            log.push(Event::MessageStarted {
-                session,
-                message: a3,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            });
+            log.push(crate::events::started(session, a3, Role::Assistant));
             let after = log.snap();
             let cx = RewriteCtx {
                 message: a3,
@@ -2070,17 +1837,13 @@ mod tests {
             let (_, message) = seed_two_turns(session, &log);
             let model = ModelRef::new("p/m");
             let stream_text = |part| {
-                log.push(Event::TextStart {
+                log.push(crate::events::text_start(session, message, part));
+                log.push(crate::events::text_delta(
                     session,
                     message,
                     part,
-                });
-                log.push(Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: "short answer".into(),
-                });
+                    "short answer".into(),
+                ));
             };
             let record_usage = |input| {
                 log.push(Event::UsageRecorded {
@@ -2108,25 +1871,9 @@ mod tests {
             let after = log.snap();
             let transcript = MemTranscript(model.clone());
             let cx = RewriteCtx {
-                log: &log,
-                transcript: &transcript,
-                session,
-                message,
-                model: &model,
-                workdir: Path::new("/w"),
-                projection: &after,
-                pressure: None,
-                window: Some(ModelWindow {
-                    max_context: 10_000,
-                    usage_reporting: true,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                overhead_tokens: 0,
+                window: Some(model_window(10_000, true)),
                 token_accounting: TokenAccountingMode::Provider,
-                hooks: None,
-                models: None,
-                todo_offered: false,
+                ..context(session, message, &model, &after, &log, &transcript)
             };
             assert!(recorded_pressure(&after, Some(10_000)).is_none());
             let pressure = measure(&cx, &after, false, None).await.unwrap().unwrap();
@@ -2136,14 +1883,12 @@ mod tests {
             );
 
             stream_text(PartId::from_uuid(uuid::Uuid::from_u128(u128::MAX)));
-            log.push(Event::MessageFinished {
+            log.push(crate::events::finished(
                 session,
                 message,
-                role: Role::Assistant,
-                finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
-                tokens: None,
-                cause: None,
-            });
+                Role::Assistant,
+                hya_native_v3_wire::domain::FinishReason::Cancelled,
+            ));
             let cancelled = log.snap();
             let pressure = measure(&cx, &cancelled, false, None)
                 .await
@@ -2199,11 +1944,7 @@ mod tests {
             let log = MemLog(Mutex::new(Projection::default()));
             let (_, earlier_assistant) = seed_two_turns(session, &log);
             let part = PartId::new();
-            log.push(Event::TextStart {
-                session,
-                message: earlier_assistant,
-                part,
-            });
+            log.push(crate::events::text_start(session, earlier_assistant, part));
             log.push(Event::TextDelta {
                 session,
                 message: earlier_assistant,

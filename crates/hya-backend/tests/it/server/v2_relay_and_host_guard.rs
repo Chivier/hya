@@ -1044,20 +1044,27 @@ async fn relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots() 
     let _ = ok_h1(&mut first, "GET", "/v2/health", None).await;
 
     let client = RelayClient::from_link(&link, ClientConfig::default()).unwrap();
-    let stalled_a = tokio::time::timeout(WAIT, client.open(link.room_id()))
+    // Dropping a sender only asks the HTTP task to close. The next handshake
+    // needs a free serving slot when its notification arrives at the host.
+    let open_stalled = || async {
+        tokio::time::timeout(WAIT, async {
+            while backend.relay.status().active_streams != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.open(link.room_id()).await
+        })
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+    };
+    let stalled_a = open_stalled().await;
     let mut second = tokio::time::timeout(Duration::from_secs(5), http_tunnel(&link))
         .await
         .expect("serving slot free");
     let _ = ok_h1(&mut second, "GET", "/v2/health", None).await;
     drop(second);
 
-    let stalled_b = tokio::time::timeout(WAIT, client.open(link.room_id()))
-        .await
-        .unwrap()
-        .unwrap();
+    let stalled_b = open_stalled().await;
     let _ = ok_h1(&mut first, "GET", "/v2/health", None).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut third = http_tunnel(&link).await;

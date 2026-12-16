@@ -5,8 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy,
@@ -22,16 +20,7 @@ const DENY: NamespaceInstallPolicy = NamespaceInstallPolicy::DenyConflicts;
 const OVERWRITE: NamespaceInstallPolicy = NamespaceInstallPolicy::OverwriteConflicts;
 
 fn temp_project() -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "hya-project-install-{}-{nanos}-{id}",
-        std::process::id()
-    ));
+    let root = crate::common::fixture_path!("hya-project-install-{pid}-{nanos}-{id}");
     std::fs::create_dir_all(&root).unwrap();
     root
 }
