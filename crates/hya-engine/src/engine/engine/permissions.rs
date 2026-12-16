@@ -1,5 +1,8 @@
 use super::SessionEngine;
-use super::locks::{lock as mlock, rlock, wlock};
+use super::locks::{lock as mlock, rlock};
+use super::permission_state::{
+    SessionPermissions, SessionPolicy, SessionPolicyCell, StepApprovalBatch, StepView,
+};
 use super::scoped_grants::LiveParentRoots;
 use crate::core_kernel::CoreError;
 use crate::engine::TurnBinding;
@@ -10,8 +13,7 @@ use crate::engine::permission_mode::{
 };
 use crate::engine::store_bridge::commit_permission_change;
 use crate::tool::permission_batch::{
-    ApprovalGroupKey, ApprovalScope, BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk,
-    ScopedGrant,
+    ApprovalGroupKey, ApprovalScope, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
 };
 use crate::tool::{
     Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
@@ -22,38 +24,21 @@ use hya_domain::domain::{
     ActorClaim, AgentName, Event, Role, SessionId, ToolCallId,
     permission::{PermissionGrantRef, PermissionRevocation},
 };
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
-type StepView = (u64, PermissionPlane, Arc<dyn BatchSnapshot>);
-type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
-type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
 fn with_builtin_modes(extra: Vec<PublishedPermissionMode>) -> Vec<PublishedPermissionMode> {
     let mut modes = builtin_permission_modes();
     modes.extend(extra);
     modes
 }
-#[derive(Default)]
-pub(super) struct SessionPermissions {
-    pub(super) recorded: super::recorded_modes::RecordedModes,
-    sessions: Mutex<HashMap<SessionId, SessionPolicyCell>>,
-    pub(super) grants: Arc<super::scoped_grants::ScopedGrants>,
-    step_approvals: RwLock<Option<mpsc::UnboundedSender<StepApprovalBatch>>>,
-}
-pub struct StepApprovalBatch {
-    pub asks: Vec<GroupedAsk>,
-    pub finished: CancellationToken,
-    pub published: oneshot::Sender<()>,
-    pub policy_current: Box<dyn Fn() -> bool + Send>,
-}
-
 #[derive(Default)]
 struct CanonicalPathCache(HashMap<OsString, (u64, u64)>);
 impl CanonicalPathCache {
@@ -82,20 +67,6 @@ impl CanonicalPathCache {
     }
 }
 
-struct SessionPolicy {
-    root: SessionId,
-    binding: TurnBinding,
-    workdir: PathBuf,
-    roots: Vec<PathBuf>,
-    scope: ProjectScope,
-    external_dirs: Vec<PathBuf>,
-    grant_base: Vec<PathBuf>,
-    additional_roots: Vec<PathBuf>,
-    grant_scope: GrantScope,
-    view: Arc<dyn Fn() -> StepView + Send + Sync>,
-    scan: ScanView,
-    ask_hooks: Option<Arc<HookChain>>,
-}
 pub(super) struct ToolPermission {
     current: PolicyView,
     step: Arc<dyn Fn() -> StepView + Send + Sync>,
@@ -330,17 +301,6 @@ impl ToolPermission {
     }
 }
 
-impl SessionPermissions {
-    pub(super) fn remove(&self, sessions: &[SessionId]) {
-        self.grants.remove(sessions);
-        let mut cached = mlock(&self.sessions);
-        self.recorded.remove(sessions);
-        for s in sessions {
-            cached.remove(s);
-        }
-    }
-}
-
 /// A recorded mode this release cannot parse runs as `default`.
 struct LivePermissionAsk(SessionPolicyCell, AgentName);
 impl LivePermissionAsk {
@@ -418,14 +378,6 @@ impl PermissionInterceptor for LiveModeApprover {
                 .intercept(Some(self.session), c, a, r)
                 .await
         })
-    }
-}
-
-#[derive(Clone, Default)]
-pub(super) struct ModeRevisions(Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<u64>>>>>);
-impl ModeRevisions {
-    fn for_root(&self, root: SessionId) -> Arc<tokio::sync::Mutex<u64>> {
-        mlock(&self.0).entry(root).or_default().clone()
     }
 }
 
@@ -622,10 +574,7 @@ impl SessionEngine {
         Ok(root)
     }
     async fn permission_root(&self, session: SessionId) -> Result<SessionId, CoreError> {
-        if let Some(root) = mlock(&self.session_permissions.sessions)
-            .get(&session)
-            .map(|e| rlock(e).root)
-        {
+        if let Some(root) = self.session_permissions.cached_root(session) {
             return Ok(root);
         }
         let (root, _) = self.session_lineage(session).await?;
@@ -673,9 +622,7 @@ impl SessionEngine {
         Ok(derive_plane(&plane, &mode, approver))
     }
     pub fn attach_step_approvals(&self) -> mpsc::UnboundedReceiver<StepApprovalBatch> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        *wlock(&self.session_permissions.step_approvals) = Some(tx);
-        rx
+        self.session_permissions.attach_step_approvals()
     }
     pub(super) async fn publish_step_approvals(
         &self,
@@ -685,7 +632,7 @@ impl SessionEngine {
         asks: Vec<GroupedAsk>,
         finished: CancellationToken,
     ) {
-        let send = rlock(&self.session_permissions.step_approvals).clone();
+        let send = self.session_permissions.step_approvals();
         if let Some(send) = send {
             let ((published, ack), current) = (oneshot::channel(), perm.current.clone());
             if send
@@ -738,33 +685,30 @@ impl SessionEngine {
         self.load_session_grants(session).await?;
         let ledger = &self.session_permissions.grants;
         let lock = ledger.mutation_for(session).lock_owned().await;
-        let entry = {
-            let sessions = mlock(&self.session_permissions.sessions);
-            let Some(cell) = sessions.get(&session) else {
-                return Ok(None);
-            };
-            let policy = rlock(cell);
-            grant.issued_at_generation = (policy.view)().0;
-            let project = match &policy.grant_scope {
-                GrantScope::Project(p)
-                    if !grant
-                        .selector()
-                        .file_target()
-                        .is_some_and(|path| (policy.view)().1.is_session_root_path(path)) =>
-                {
-                    p.parse().ok()
-                }
-                _ => None,
-            };
-            ledger.prepare_issue(
-                session,
-                grant,
-                call,
-                turn,
-                policy.scope.roots().to_vec(),
-                project,
-            )
-        };
+        let entry =
+            self.session_permissions
+                .with_policy(session, |policy| {
+                    grant.issued_at_generation = (policy.view)().0;
+                    let project = match &policy.workspace.grant_scope {
+                        GrantScope::Project(p)
+                            if !grant.selector().file_target().is_some_and(|path| {
+                                (policy.view)().1.is_session_root_path(path)
+                            }) =>
+                        {
+                            p.parse().ok()
+                        }
+                        _ => None,
+                    };
+                    ledger.prepare_issue(
+                        session,
+                        grant,
+                        call,
+                        turn,
+                        policy.scope.roots().to_vec(),
+                        project,
+                    )
+                })
+                .flatten();
         let Some(entry) = entry else {
             return Ok(None);
         };
@@ -926,39 +870,22 @@ impl SessionEngine {
             SessionPolicy {
                 root,
                 binding: binding.clone(),
-                workdir: binding.workdir().to_path_buf(),
-                roots: workspace.roots.clone(),
+                workspace: workspace.clone(),
                 scope: ProjectScope::new(binding.workdir(), &workspace.roots),
                 external_dirs: external_dirs.to_vec(),
-                grant_base: workspace.grant_base.clone(),
-                additional_roots: workspace.additional_roots.clone(),
-                grant_scope: workspace.grant_scope.clone(),
                 view,
                 scan,
                 ask_hooks: activation_hooks.cloned(),
             }
         };
-        let cell = match mlock(&self.session_permissions.sessions).entry(session) {
-            Entry::Occupied(e) => {
-                let cell = e.get();
-                let mut cur = wlock(cell);
-                if cur.binding.generation() <= binding.generation()
-                    && (cur.binding.generation() != binding.generation()
-                        || cur.workdir != binding.workdir()
-                        || cur.roots != workspace.roots
-                        || cur.external_dirs != external_dirs
-                        || cur.grant_scope != workspace.grant_scope
-                        || cur.grant_base != workspace.grant_base
-                        || cur.additional_roots != workspace.additional_roots)
-                {
-                    *cur = make_policy();
-                } else if cur.binding.generation() == binding.generation() {
-                    cur.ask_hooks = activation_hooks.cloned();
-                }
-                cell.clone()
-            }
-            Entry::Vacant(e) => e.insert(Arc::new(RwLock::new(make_policy()))).clone(),
-        };
+        let cell = self.session_permissions.bind(
+            session,
+            binding,
+            workspace,
+            external_dirs,
+            activation_hooks,
+            make_policy,
+        );
         let c1 = Arc::clone(&cell);
         let step: Arc<dyn Fn() -> StepView + Send + Sync> = Arc::new(move || (rlock(&c1).view)());
         let s1 = Arc::clone(&step);

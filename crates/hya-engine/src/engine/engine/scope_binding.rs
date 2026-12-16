@@ -1,11 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::scope_work::{ScopeInvalidations, SessionScopeWorkLease};
 use super::{SessionEngine, locks::lock as mlock, turn_gate::TurnLease};
 use crate::core_kernel::CoreError as E;
 use crate::engine::bundle_apis::{BundleApiCall, BundleApiOutcome, PublishedBundleApis};
@@ -14,18 +12,13 @@ use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{BundleApiError, RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
 use crate::provider::ModelRouting;
-use futures::future::BoxFuture;
 use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
 };
 use tokio::sync::broadcast;
-use tokio_util::sync::CancellationToken;
 
 type R<T> = Result<T, E>;
-type F<'a, T> = BoxFuture<'a, R<T>>;
-type WorkMap = Arc<Mutex<HashMap<Sid, (usize, CancellationToken, CancellationToken)>>>;
-
 macro_rules! delegate {
     ($($v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $($f:ident).+ :: $m:ident($($ma:expr),*);)*) => {
         $($v fn $n(&self $(, $a: $t)*) $(-> $r)? { self.$($f).+.$m($($ma),*) })*
@@ -53,20 +46,6 @@ impl<'a> BindOpts<'a> {
             hooks,
         }
     }
-}
-pub(crate) struct ScopeInvalidations {
-    invalidated: broadcast::Sender<ScopeKey>,
-    inputs: AtomicU64,
-    service_waiters: Arc<Mutex<HashSet<(Sid, ScopeKey)>>>,
-    admitted_work: WorkMap,
-}
-#[must_use = "dropping the lease ends the work's scope and busy admission"]
-pub struct SessionScopeWorkLease {
-    binding: TurnBinding,
-    session: Sid,
-    work: WorkMap,
-    cancel: CancellationToken,
-    _bundle_work: super::bundle_sessions::BundleWork,
 }
 pub struct BundleRefresh {
     pub binding: TurnBinding,
@@ -99,61 +78,12 @@ fn session_workdir(s: Sid, p: &Projection) -> R<PathBuf> {
         .map(PathBuf::from)
         .ok_or_else(|| E::Invalid(format!("session has no workdir: {s}")))
 }
-impl ScopeInvalidations {
-    pub(crate) fn new() -> Self {
-        Self {
-            invalidated: broadcast::channel(64).0,
-            inputs: AtomicU64::new(0),
-            service_waiters: Arc::default(),
-            admitted_work: Arc::default(),
-        }
-    }
-}
-impl SessionScopeWorkLease {
-    pub(crate) fn binding(&self) -> &TurnBinding {
-        &self.binding
-    }
-    pub fn cancellation(&self) -> &CancellationToken {
-        &self.cancel
-    }
-}
-impl Drop for SessionScopeWorkLease {
-    fn drop(&mut self) {
-        let done = {
-            let mut w = mlock(&self.work);
-            let e = w
-                .get_mut(&self.session)
-                .unwrap_or_else(|| unreachable!("work admitted"));
-            e.0 -= 1;
-            (e.0 == 0).then(|| e.2.clone()).inspect(|_| {
-                w.remove(&self.session);
-            })
-        };
-        if let Some(f) = done {
-            f.cancel();
-        }
-    }
-}
-impl ScopeInvalidations {
-    fn admitted(&self, s: Sid) -> bool {
-        mlock(&self.admitted_work).contains_key(&s)
-    }
-}
 impl ServiceWork {
     fn active(&self, s: Sid) -> bool {
         self.scope_invalidations.admitted(s) || self.service_leases.contains(s)
     }
-    async fn wait_admitted_scope_work(&self, s: Sid) {
-        loop {
-            let d = mlock(&self.scope_invalidations.admitted_work)
-                .get(&s)
-                .map(|e| e.2.clone());
-            let Some(d) = d else { return };
-            d.cancelled().await;
-        }
-    }
     async fn wait_idle(&self, s: Sid) -> R<()> {
-        self.wait_admitted_scope_work(s).await;
+        self.scope_invalidations.wait_admitted(s).await;
         let services = super::pinned::pinned(&self.sessions, s)
             .unwrap_or_else(|| self.current.load_full())
             .snapshot
@@ -219,7 +149,7 @@ impl SessionEngine {
         self.store.unpin_session_reducers(ss);
     }
     delegate! {
-        pub fn subscribe_catalog_scope_invalidations() -> broadcast::Receiver<ScopeKey> => scope_invalidations.invalidated::subscribe();
+        pub fn subscribe_catalog_scope_invalidations() -> broadcast::Receiver<ScopeKey> => scope_invalidations::subscribe();
         pub fn set_catalog_scope_cache_config(c: CatalogScopeCacheConfig) => runtime::set_catalog_scope_cache_config(c);
         pub fn tool_schemas() -> Vec<ToolSchema> => runtime::tool_schemas();
         pub fn runtime_registry() -> Arc<RuntimeRegistry> => runtime::clone();
@@ -243,10 +173,7 @@ impl SessionEngine {
         self.service_work().wait_idle(s).await
     }
     pub(super) fn admitted_scope_sessions(&self) -> HashSet<Sid> {
-        mlock(&self.scope_invalidations.admitted_work)
-            .keys()
-            .copied()
-            .collect()
+        self.scope_invalidations.sessions()
     }
     pub fn validate_scope_trust(&self, w: &Path, rs: &[PathBuf]) -> R<()> {
         self.catalog_refresh
@@ -260,10 +187,7 @@ impl SessionEngine {
         b.semantic_fingerprint_v1(b.scoped_permission().unwrap_or(&self.permission))
     }
     pub(super) fn cancel_admitted_scope_work(&self, s: Sid) -> bool {
-        let tok = mlock(&self.scope_invalidations.admitted_work)
-            .get(&s)
-            .map(|e| e.1.clone());
-        tok.inspect(CancellationToken::cancel).is_some()
+        self.scope_invalidations.cancel(s)
     }
     pub async fn catalog_scope_for_session(&self, s: Sid) -> R<CatalogScope> {
         Ok(self.catalog_place_for_session(s).await?.0)
@@ -325,7 +249,7 @@ impl SessionEngine {
     }
     #[doc(hidden)]
     pub fn catalog_input_generation(&self) -> Option<(u64, u64)> {
-        let g = self.scope_invalidations.inputs.load(Ordering::Acquire);
+        let g = self.scope_invalidations.generation();
         Some((
             g,
             self.catalog_refresh
@@ -337,16 +261,14 @@ impl SessionEngine {
         if let Some(r) = &self.catalog_refresh {
             r.invalidate_inputs();
         }
-        self.scope_invalidations
-            .inputs
-            .fetch_add(1, Ordering::Release);
+        self.scope_invalidations.advance();
     }
     pub fn invalidate_catalog_scope(&self, project: ProjectId) {
         self.invalidate_catalog_inputs();
         let key = ScopeKey::Project(project);
         self.runtime.drop_scope(&key);
         self.release_scope_session_hooks(&key);
-        let _ = self.scope_invalidations.invalidated.send(key);
+        self.scope_invalidations.notify(key);
     }
     pub(super) async fn refresh_catalog_for_bundle_api(&self) {
         if let Some(r) = &self.catalog_refresh
@@ -528,7 +450,7 @@ impl SessionEngine {
         // Strict generation isolation: mid-turn rounds never cross to a newer
         // RuntimeGeneration. Only intra-session changes (e.g. model overrides)
         // refresh while keeping `b`'s pinned RuntimeSnapshot.
-        let cur = Some((self.scope_invalidations.inputs.load(Ordering::Acquire), 0));
+        let cur = Some((self.scope_invalidations.generation(), 0));
         if !pchanged && *obs == cur {
             return Ok(None);
         }
@@ -626,9 +548,7 @@ impl SessionEngine {
             },
         )
         .await?;
-        self.scope_invalidations
-            .inputs
-            .fetch_add(1, Ordering::Release);
+        self.scope_invalidations.advance();
         Ok(())
     }
     pub async fn admit_session_scope_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
@@ -637,22 +557,7 @@ impl SessionEngine {
         let (scope, w) = self.catalog_place_for_session(session).await?;
         let opts = BindOpts::new(BundleBind::Work, true, true);
         let binding = self.bind_selected(&scope, &w, session, root, opts).await?;
-        let work = &self.scope_invalidations.admitted_work;
-        let cancel = {
-            let mut m = mlock(work);
-            let e = m
-                .entry(session)
-                .or_insert_with(|| (0, CancellationToken::new(), CancellationToken::new()));
-            e.0 += 1;
-            e.1.clone()
-        };
-        Ok(SessionScopeWorkLease {
-            binding,
-            session,
-            work: Arc::clone(work),
-            cancel,
-            _bundle_work: bw,
-        })
+        Ok(self.scope_invalidations.admit(session, binding, bw))
     }
     async fn refresh_pair(&self, scope: &CatalogScope, w: &Path, explicit: bool) -> R<Vec<E>> {
         let Some(r) = &self.catalog_refresh else {
@@ -810,43 +715,6 @@ impl SessionEngine {
         apis.invoke(call).await
     }
 }
-pub trait RuntimeCatalogRefresh: Send + Sync {
-    fn refresh_if_changed<'a>(&'a self, rt: &'a RuntimeRegistry) -> F<'a, bool>;
-    fn input_generation(&self) -> Option<u64> {
-        None
-    }
-    fn detach_scope(&self, _key: &ScopeKey) -> Option<Box<dyn Send>> {
-        None
-    }
-    fn watch_scope(&self, _rt: &RuntimeRegistry, _scope: &CatalogScope, _w: &Path) {}
-    fn invalidate_inputs(&self) {}
-    fn enforces_project_trust(&self) -> bool {
-        false
-    }
-    fn validate_scope_trust(&self, _w: &Path, _roots: &[PathBuf]) -> R<()> {
-        Ok(())
-    }
-    fn validate_additional_root_trust(&self, root: &Path) -> R<()> {
-        self.validate_scope_trust(root, &[])
-    }
-    fn refresh_explicit<'a>(&'a self, rt: &'a RuntimeRegistry) -> F<'a, bool> {
-        self.refresh_if_changed(rt)
-    }
-    fn refresh_scope_explicit<'a>(
-        &'a self,
-        rt: &'a RuntimeRegistry,
-        s: &'a CatalogScope,
-    ) -> F<'a, bool> {
-        self.refresh_scope(rt, s)
-    }
-    fn refresh_scope<'a>(&'a self, _rt: &'a RuntimeRegistry, _s: &'a CatalogScope) -> F<'a, bool> {
-        Box::pin(async { Ok(false) })
-    }
-    fn diagnostics<'a>(&'a self, _s: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
-        Box::pin(async { Vec::new() })
-    }
-}
-
 #[cfg(test)]
 #[tokio::test]
 #[allow(clippy::unwrap_used)]

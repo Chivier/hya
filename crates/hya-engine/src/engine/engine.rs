@@ -3,11 +3,13 @@ mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
 mod events;
+mod handle;
 mod hook_captures;
 mod host_runtime;
 mod lineage;
 mod locks;
 mod observers;
+mod permission_state;
 mod permissions;
 mod pinned;
 #[cfg(test)]
@@ -18,12 +20,14 @@ mod roots;
 #[cfg(test)]
 mod round_rebind_tests;
 mod scope_binding;
+mod scope_work;
 mod scoped_grants;
 mod session_hooks;
 #[cfg(test)]
 mod session_instructions_tests;
 mod session_state;
 mod sidecars;
+pub use handle::SessionEngine;
 pub use sidecars::{DrivenTurnEnd, FencedSidecars};
 mod shell;
 mod stream_governor;
@@ -50,8 +54,8 @@ use crate::core_kernel::{
 use crate::engine::generation::publish_generation;
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, GenerationId,
-    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeInput, RuntimeRegistry,
-    SessionRebindError, TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
+    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeInput, SessionRebindError,
+    TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
     hooks::NativeTextCompleteInput, resolve_effort, runtime_registry::CompiledResourceView,
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
@@ -59,7 +63,7 @@ use crate::provider::{
     CompletionRequest, ModelRouting, ProviderCatalogSnapshot, ProviderError, ReasoningEffort,
 };
 use crate::storage::{EngineStorage, StoragePorts};
-use crate::store::ports::{EffortPreferences, ProjectCatalog};
+use crate::store::ports::ProjectCatalog;
 use crate::tool::{
     AgentDef, InteractionPlane, PermissionPlane, ResolvedTool, ToolError, handle::ArtifactPlane,
 };
@@ -80,10 +84,11 @@ use std::time::Duration;
 pub(crate) use lineage::projection_workdir;
 use lineage::session_workdir;
 pub use {
+    crate::engine::catalog_scope::RuntimeCatalogRefresh,
     admission::AdmittedTurn,
     host_runtime::StoreHostAdapter,
-    permissions::StepApprovalBatch,
-    scope_binding::{BundleRefresh, CatalogScopeCacheConfig, RuntimeCatalogRefresh},
+    permission_state::StepApprovalBatch,
+    scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
     scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
     session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
     shell::{ClaimedUserTool, ShellTurnOutcome},
@@ -244,53 +249,6 @@ fn model_fallbacks(
     )
 }
 
-#[derive(Clone)]
-pub struct SessionEngine {
-    workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
-    turn_caches: Arc<turn_cache::TurnCaches>,
-    store: Arc<dyn EngineStorage>,
-    projects: Arc<dyn ProjectCatalog>,
-    preferences: Arc<dyn EffortPreferences>,
-    pure_context: bool,
-    action_mode: Option<crate::core_kernel::kernel::request::ActionView>,
-    // An explicit, closed execution surface on a per-request engine clone.
-    // Never install these capabilities in the shared runtime registry.
-    visitor: Option<(
-        Arc<CompiledResourceView>,
-        tokio_util::sync::CancellationToken,
-    )>,
-    _runtime_subscription: Arc<super::runtime_registry::SnapshotObserver>,
-    generation: Arc<ArcSwap<RuntimeGeneration>>,
-    model_fallbacks: Arc<HashMap<ModelRef, Vec<ModelRef>>>,
-    global_reasoning: Option<ReasoningEffort>,
-    code_tool: Option<CodeTool>,
-    model_categories: Arc<CategoryRegistry>,
-    runtime: Arc<RuntimeRegistry>,
-    catalog_refresh: Option<Arc<dyn RuntimeCatalogRefresh>>,
-    scope_invalidations: Arc<scope_binding::ScopeInvalidations>,
-    permission: Arc<PermissionPlane>,
-    session_permissions: Arc<permissions::SessionPermissions>,
-    interaction: InteractionPlane,
-    service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
-    artifacts: ArtifactPlane,
-    bus: EventBus,
-    token_accounting: TokenAccounting,
-    hooks: Arc<HookChain>,
-    session_bundle_hooks: Arc<hook_captures::SessionHookMap>,
-    transient_state: host_runtime::TransientState,
-    staged_events: host_runtime::StagedEvents,
-    tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
-    sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
-    fenced_sidecars: Arc<FencedSidecars>,
-    runtime_owner: OwnerRunId,
-    turn_gate: Arc<turn_gate::TurnGate>,
-    stream_governor: Arc<stream_governor::StreamGovernor>,
-    permission_mode_revisions: permissions::ModeRevisions,
-    round_retry_waits: &'static [Duration],
-    event_observers: Arc<observers::EventObserverDispatcher>,
-    job_sink: Arc<std::sync::OnceLock<Arc<dyn crate::tool::jobs::JobSink>>>,
-}
-
 macro_rules! getters {
     ($($vis:vis fn $fn:ident(&$self:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
         $($vis fn $fn(&$self $(, $a: $t)*) $(-> $ret)? { $($body)* })*
@@ -348,7 +306,7 @@ impl SessionEngine {
         let runtime = runtime.attach();
         let ((interaction, _rx), session_permissions) = (
             InteractionPlane::new(),
-            Arc::<permissions::SessionPermissions>::default(),
+            Arc::<permission_state::SessionPermissions>::default(),
         );
         let StoragePorts {
             log: store,
@@ -413,7 +371,7 @@ impl SessionEngine {
             model_categories,
             runtime,
             catalog_refresh: None,
-            scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
+            scope_invalidations: Arc::new(scope_work::ScopeInvalidations::new()),
             permission: Arc::new(permission),
             session_permissions,
             interaction,

@@ -3,13 +3,7 @@ use crate::{core_kernel::CoreError, tool::GrantScope};
 use hya_domain::domain::{Projection, SessionId, SessionKind};
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone)]
-pub(crate) struct SessionWorkspace {
-    pub(crate) roots: Vec<PathBuf>,
-    pub(crate) grant_scope: GrantScope,
-    pub(crate) grant_base: Vec<PathBuf>,
-    pub(crate) additional_roots: Vec<PathBuf>,
-}
+pub(crate) use super::permission_state::SessionWorkspace;
 
 impl SessionEngine {
     pub(crate) async fn session_workspace(

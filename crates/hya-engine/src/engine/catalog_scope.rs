@@ -1,5 +1,8 @@
+use crate::core_kernel::CoreError;
+use crate::engine::runtime_registry::RuntimeRegistry;
+use futures::future::BoxFuture;
 pub use hya_runtime_catalog::catalog_scope::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub async fn resolve_project(
     store: &dyn crate::store::ports::ProjectCatalog,
@@ -32,4 +35,52 @@ pub async fn resolve_project(
         }
     }
     Ok(best)
+}
+
+/// Catalog refresh and trust checks supplied by the host for each scope.
+pub trait RuntimeCatalogRefresh: Send + Sync {
+    fn refresh_if_changed<'a>(
+        &'a self,
+        rt: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>>;
+    fn input_generation(&self) -> Option<u64> {
+        None
+    }
+    fn detach_scope(&self, _key: &ScopeKey) -> Option<Box<dyn Send>> {
+        None
+    }
+    fn watch_scope(&self, _rt: &RuntimeRegistry, _scope: &CatalogScope, _w: &Path) {}
+    fn invalidate_inputs(&self) {}
+    fn enforces_project_trust(&self) -> bool {
+        false
+    }
+    fn validate_scope_trust(&self, _w: &Path, _roots: &[PathBuf]) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn validate_additional_root_trust(&self, root: &Path) -> Result<(), CoreError> {
+        self.validate_scope_trust(root, &[])
+    }
+    fn refresh_explicit<'a>(
+        &'a self,
+        rt: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        self.refresh_if_changed(rt)
+    }
+    fn refresh_scope_explicit<'a>(
+        &'a self,
+        rt: &'a RuntimeRegistry,
+        s: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        self.refresh_scope(rt, s)
+    }
+    fn refresh_scope<'a>(
+        &'a self,
+        _rt: &'a RuntimeRegistry,
+        _s: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn diagnostics<'a>(&'a self, _s: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async { Vec::new() })
+    }
 }
