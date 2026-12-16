@@ -83,6 +83,13 @@ pub trait SessionLifecycle: Send + Sync {
         owner: OwnerRunId,
         suffix: Option<&str>,
     ) -> Result<Option<(MessageId, Vec<Envelope>)>, StoreError>;
+    /// Remove a single session only if its sequence is unchanged and it has
+    /// no children. Check both conditions in the same transaction as removal.
+    async fn delete_session_leaf_at(
+        &self,
+        session: SessionId,
+        last_seq: EventSeq,
+    ) -> Result<bool, StoreError>;
     async fn delete_session_tree(
         &self,
         session: SessionId,

@@ -134,6 +134,35 @@ async fn delete_session_cascades_descendants_without_touching_unrelated_sessions
 }
 
 #[tokio::test]
+async fn reap_rechecks_both_the_sequence_and_the_leaf_in_one_transaction() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let root = SessionId::new();
+    let child = SessionId::new();
+    let (observed, _) = store.append_ok(root, &created(root, None)).await;
+    let (grown, _) = store
+        .append_ok(root, &crate::events::title(root, "updated".into()))
+        .await;
+    assert!(!store.delete_session_leaf_at(root, observed).await.unwrap());
+    assert!(store.list_child_sessions(root).await.unwrap().is_empty());
+
+    // A child commits between the reaper's read and write. No root event.
+    let (child_seq, _) = store.append_ok(child, &created(child, Some(root))).await;
+    assert!(!store.delete_session_leaf_at(root, grown).await.unwrap());
+    assert_eq!(store.replay(root).await.unwrap().len(), 2);
+    assert_eq!(store.list_child_sessions(root).await.unwrap(), vec![child]);
+    assert_eq!(store.replay(child).await.unwrap().len(), 1);
+
+    assert!(
+        store
+            .delete_session_leaf_at(child, child_seq)
+            .await
+            .unwrap()
+    );
+    assert!(store.delete_session_leaf_at(root, grown).await.unwrap());
+    assert!(!store.delete_session_leaf_at(root, grown).await.unwrap());
+}
+
+#[tokio::test]
 async fn delete_session_at_guards_root_growth_and_cascades_children() {
     let store = SessionStore::connect_memory().await.unwrap();
     let root = SessionId::new();

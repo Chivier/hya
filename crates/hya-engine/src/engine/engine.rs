@@ -82,7 +82,7 @@ pub use {
     permissions::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig, RuntimeCatalogRefresh},
     scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
-    session_state::{CreateSession, MAX_SESSION_INSTRUCTIONS_BYTES},
+    session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
     shell::{ClaimedUserTool, ShellTurnOutcome},
     stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
     turn::{

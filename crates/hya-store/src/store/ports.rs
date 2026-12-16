@@ -97,6 +97,13 @@ impl SessionLifecycle for SessionStore {
     ) -> Result<Option<(MessageId, Vec<Envelope>)>, StoreError> {
         SessionStore::take_restart_resume_with_suffix(self, session, owner, suffix).await
     }
+    async fn delete_session_leaf_at(
+        &self,
+        session: SessionId,
+        last_seq: EventSeq,
+    ) -> Result<bool, StoreError> {
+        SessionStore::delete_session_leaf_at(self, session, last_seq).await
+    }
     async fn delete_session_tree(
         &self,
         session: SessionId,

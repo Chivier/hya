@@ -170,6 +170,13 @@ impl Drop for BoundedReader {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DeleteCondition {
+    Tree,
+    TreeAt(EventSeq),
+    LeafAt(EventSeq),
+}
+
 impl SessionStore {
     /// Current domain `Event` JSON codec version understood by this store binary.
     pub const EVENT_CODEC_VERSION: u32 = migration_compat::EVENT_CODEC_VERSION;
@@ -595,7 +602,9 @@ impl SessionStore {
     /// Delete all state owned by a session and every descendant in one
     /// transaction; returns whether the root itself had event rows.
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, StoreError> {
-        let (deleted, _) = self.delete_session_where(session, None).await?;
+        let (deleted, _) = self
+            .delete_session_where(session, DeleteCondition::Tree)
+            .await?;
         Ok(deleted)
     }
 
@@ -605,35 +614,49 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<(bool, Vec<SessionId>), StoreError> {
-        self.delete_session_where(session, None).await
+        self.delete_session_where(session, DeleteCondition::Tree)
+            .await
     }
 
     /// Conditional tree deletion with the removed session IDs for live indexes.
-    /// Uses the same sequence comparison as [`Self::delete_session_at`].
+    /// Only delete the tree if its root is still at `last_seq`.
     pub async fn delete_session_tree_at(
         &self,
         session: SessionId,
         last_seq: EventSeq,
     ) -> Result<(bool, Vec<SessionId>), StoreError> {
-        self.delete_session_where(session, Some(last_seq)).await
+        self.delete_session_where(session, DeleteCondition::TreeAt(last_seq))
+            .await
+    }
+
+    /// Reaping must never cascade into a child created after the idle check.
+    pub async fn delete_session_leaf_at(
+        &self,
+        session: SessionId,
+        last_seq: EventSeq,
+    ) -> Result<bool, StoreError> {
+        let (deleted, _) = self
+            .delete_session_where(session, DeleteCondition::LeafAt(last_seq))
+            .await?;
+        Ok(deleted)
     }
 
     async fn delete_session_where(
         &self,
         session: SessionId,
-        last_seq: Option<EventSeq>,
+        condition: DeleteCondition,
     ) -> Result<(bool, Vec<SessionId>), StoreError> {
         let key = session.storage_key();
         let mut tx = self.begin_transaction().await?;
         // The event log goes first: its conditional delete is the check (and
         // takes the write lock), so the cascade below only goes with it.
-        let result = match last_seq {
-            None => sqlx::query("DELETE FROM event_log WHERE session_id = ?")
+        let result = match condition {
+            DeleteCondition::Tree => sqlx::query("DELETE FROM event_log WHERE session_id = ?")
                 .bind(key.clone())
                 .execute(&mut *tx)
                 .await
                 .map_err(sqlite)?,
-            Some(last_seq) => sqlx::query(
+            DeleteCondition::TreeAt(last_seq) | DeleteCondition::LeafAt(last_seq) => sqlx::query(
                 "DELETE FROM event_log WHERE session_id = ? \
                      AND (SELECT MAX(seq) FROM event_log WHERE session_id = ?) = ?",
             )
@@ -645,7 +668,7 @@ impl SessionStore {
             .map_err(sqlite)?,
         };
         let deleted = result.rows_affected() > 0;
-        if !deleted && last_seq.is_some() {
+        if !deleted && !matches!(condition, DeleteCondition::Tree) {
             tx.rollback().await?;
             return Ok((false, Vec::new()));
         }
@@ -666,6 +689,13 @@ impl SessionStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(sqlite)?;
+        // The root's sequence can stay unchanged when a child is inserted.
+        // We hold the write lock. Roll back the tentative log delete before
+        // touching any descendant or invalidating live indexes.
+        if matches!(condition, DeleteCondition::LeafAt(_)) && tree_keys.len() != 1 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
         let sessions = tree_keys
             .iter()
             .map(|key| decode_session_key(key))

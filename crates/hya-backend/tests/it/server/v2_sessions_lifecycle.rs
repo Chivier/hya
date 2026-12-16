@@ -1793,6 +1793,44 @@ async fn v2_sessions_lifecycle_suite_1() {
 }
 
 #[tokio::test]
+async fn reaping_a_stale_candidate_preserves_live_session_state() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let create = || {
+        crate::fixtures::project(
+            None,
+            "build",
+            "fake",
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        )
+    };
+    let s = engine.create(create()).await.unwrap();
+    assert!(engine.prepare_ephemeral_reap(s).await.unwrap().is_none());
+    engine.set_session_ephemeral(s, true).await.unwrap();
+    let candidate = engine.prepare_ephemeral_reap(s).await.unwrap().unwrap();
+    engine.set_title(s, "used".into()).await.unwrap();
+    assert!(!candidate.commit().await.unwrap());
+    assert_eq!(
+        engine
+            .read_projection(s)
+            .await
+            .unwrap()
+            .session
+            .title
+            .as_deref(),
+        Some("used")
+    );
+    assert!(engine.prepare_ephemeral_reap(s).await.unwrap().is_none());
+
+    let leaf = engine.create(create()).await.unwrap();
+    engine.set_session_ephemeral(leaf, true).await.unwrap();
+    let candidate = engine.prepare_ephemeral_reap(leaf).await.unwrap().unwrap();
+    assert!(candidate.commit().await.unwrap());
+    assert!(!store.session_exists(leaf).await.unwrap());
+    assert!(store.session_exists(s).await.unwrap());
+}
+
+#[tokio::test]
 async fn ephemeral_reap_retries_after_transient_store_error() {
     use sqlx::Connection as _;
     let dir = support::tempdir("ephemeral-reap-retry");

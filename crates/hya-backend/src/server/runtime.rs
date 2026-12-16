@@ -17,9 +17,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Uri, header};
 use hya_api::error::Code;
 use hya_api::v2::TurnInfo;
-use hya_native_v3_wire::domain::{
-    Event, EventSeq, FinishCause, MessageId, ProjectId, Projection, SessionId,
-};
+use hya_native_v3_wire::domain::{Event, FinishCause, MessageId, ProjectId, Projection, SessionId};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
@@ -721,49 +719,27 @@ async fn reap(st: &ServerState, c: Check) {
             st.watchers.schedule(c.session, Wait::Unwatched);
             return;
         };
-        let p = match st.store().read_projection_core(c.session).await {
-            Ok(p) => p,
+        let candidate = match st.engine.prepare_ephemeral_reap(c.session).await {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => {
+                st.watchers.forget(&c);
+                return;
+            }
             Err(error) => {
-                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a read failure");
+                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after an eligibility check failure");
                 st.watchers.schedule(c.session, Wait::Unwatched);
                 return;
             }
         };
-        if !p.session.ephemeral {
-            return;
-        }
-        // Older databases can contain ephemeral roots with persistent children.
-        match st.store().list_child_sessions(c.session).await {
-            Ok(children) if children.is_empty() => {}
-            Ok(_) => {
-                if let Err(error) = st.engine.set_session_ephemeral(c.session, false).await {
-                    tracing::warn!(session = %c.session, %error, "failed to retain ephemeral parent");
-                    st.watchers.schedule(c.session, Wait::Unwatched);
-                } else {
-                    st.watchers.forget(&c);
-                }
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a child lookup failure");
-                st.watchers.schedule(c.session, Wait::Unwatched);
-                return;
-            }
-        }
         let Some(mut r) = st.watchers.begin_reap(&c) else {
             return;
         };
-        match st
-            .store()
-            .delete_session_tree_at(c.session, EventSeq(p.last_seq))
-            .await
-        {
-            Ok((true, rem)) => {
+        match candidate.commit().await {
+            Ok(true) => {
                 r.2 = true;
-                st.engine.forget_deleted_session_scopes(&rem);
-                st.forget_sessions(&rem);
+                st.forget_sessions(&[c.session]);
             }
-            Ok((false, _)) => {
+            Ok(false) => {
                 drop(r);
                 st.watchers.schedule(c.session, Wait::Unwatched);
             }
