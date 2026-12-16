@@ -37,6 +37,7 @@ hya-protojson = { path = "crates/hya-protojson" }
 hya-relay-net = { path = "crates/hya-relay-net" }
 hya-runtime-catalog = { path = "crates/hya-runtime-catalog" }
 hya-session = { path = "crates/hya-session" }
+hya-sqlite-migrations = { path = "crates/hya-sqlite-migrations" }
 hya-store = { path = "crates/hya-store" }
 hya-install-layout = { path = "crates/hya-install-layout" }
 hya-model = { path = "crates/hya-model" }

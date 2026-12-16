@@ -59,7 +59,7 @@ pub use stateful_reducer::{
 };
 
 use connect::MemoryFallbackInfo;
-pub use connect::{EmbeddedMigrations, embedded_migrator};
+pub use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
 use io::run_on_detached_thread;
 use preference_cache::PreferenceCache;
 use runtime_owner::RuntimeOwnerState;

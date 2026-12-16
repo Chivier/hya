@@ -38,6 +38,7 @@ hya-builtins.workspace = true
 hya-engine = { workspace = true }
 hya-native-v3-loader.workspace = true
 hya-session.workspace = true
+hya-sqlite-migrations.workspace = true
 hya-store = { workspace = true }
 hya-code-mode.workspace = true
 hya-plugin-host.workspace = true

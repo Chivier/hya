@@ -67,7 +67,7 @@ pub fn show_notices_here() {
     SHOW_NOTICES.store(true, Ordering::Relaxed);
 }
 const NATIVE_ABI_MAJOR: i64 = 3;
-const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
+const BUNDLE_MIGRATIONS: hya_sqlite_migrations::EmbeddedMigrations = &[
     (
         1,
         "init",
@@ -2012,7 +2012,7 @@ impl BundleRegistry {
         let (version, profiled, has_opt_ins): (i64, bool, bool) =
             sqlx::query_as(MIGRATION_STATE).fetch_one(&mut *tx).await?;
         if version != SCHEMA_VERSION {
-            crate::store::embedded_migrator(BUNDLE_MIGRATIONS)
+            hya_sqlite_migrations::embedded_migrator(BUNDLE_MIGRATIONS)
                 .await?
                 .run_direct(&mut *tx)
                 .await?;
@@ -2091,7 +2091,7 @@ async fn checkpoint_wal_truncate(pool: &sqlx::SqlitePool) {
 }
 
 fn bundle_sigstore_cache_dir() -> Option<PathBuf> {
-    crate::store::user_cache_dir().map(|p| p.join("sigstore"))
+    crate::version::paths::cache_dir().map(|p| p.join("sigstore"))
 }
 
 pub fn cached_bundle_verifier()

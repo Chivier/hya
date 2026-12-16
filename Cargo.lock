@@ -1644,6 +1644,7 @@ dependencies = [
  "hya-plugin-host",
  "hya-providers",
  "hya-session",
+ "hya-sqlite-migrations",
  "hya-store",
  "hya-tool-runtime",
  "hya-version",
@@ -2243,6 +2244,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-sqlite-migrations"
+version = "0.0.0"
+dependencies = [
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "hya-store"
 version = "0.0.0"
 dependencies = [
@@ -2258,6 +2268,7 @@ dependencies = [
  "hya-database-paths",
  "hya-domain",
  "hya-session",
+ "hya-sqlite-migrations",
  "hya-version",
  "libc",
  "libsqlite3-sys",

@@ -8,8 +8,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sqlx::error::BoxDynError;
-use sqlx::migrate::{MigrateError, Migration, MigrationSource, MigrationType, Migrator};
+use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
+use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::store::migration_compat::{
@@ -31,9 +31,6 @@ use crate::store::{
 
 // A busy disk can delay both pool acquisition and release of SQLite locks.
 const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// SQL migrations embedded as `(version, description, sql)` in version order.
-pub type EmbeddedMigrations = &'static [(i64, &'static str, &'static str)];
 
 pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
     (1, "init", include_str!("../../migrations/0001_init.sql")),
@@ -73,38 +70,6 @@ pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
         include_str!("../../migrations/0008_perf_event_log_indexes.sql"),
     ),
 ];
-
-/// Build a migrator from embedded migrations. Each version, description and
-/// SHA-384 checksum equals what `sqlx::migrate!` recorded in `_sqlx_migrations`
-/// for the same `<version>_<description>.sql` file, so existing databases
-/// still validate.
-pub async fn embedded_migrator(migrations: EmbeddedMigrations) -> Result<Migrator, MigrateError> {
-    #[derive(Debug)]
-    struct Embedded(EmbeddedMigrations);
-    impl MigrationSource<'static> for Embedded {
-        fn resolve(
-            self,
-        ) -> std::pin::Pin<
-            Box<dyn Future<Output = Result<Vec<Migration>, BoxDynError>> + Send + 'static>,
-        > {
-            let migrations = self
-                .0
-                .iter()
-                .map(|&(version, description, sql)| {
-                    Migration::new(
-                        version,
-                        description.into(),
-                        MigrationType::Simple,
-                        sql.into(),
-                        false,
-                    )
-                })
-                .collect();
-            Box::pin(std::future::ready(Ok(migrations)))
-        }
-    }
-    Migrator::new(Embedded(migrations)).await
-}
 
 use super::io::run_on_detached_thread;
 

@@ -56,6 +56,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-native-v3-loader",
         "hya-relay-net",
         "hya-session",
+        "hya-sqlite-migrations",
         "hya-store",
         "hya-bundle-catalog",
         "hya-bundle-package",
@@ -328,6 +329,13 @@ fn implementations_are_imported_via_cargo() {
             !source.contains("hya-native-v3-wire/src/codec.rs"),
             "{path} must use the wire crate, not compile a private copy of its codec"
         );
+    }
+}
+
+#[test]
+fn migration_helper_is_independent_of_application_schemas() {
+    for dep in normal_dependencies("hya-sqlite-migrations") {
+        assert!(!dep.starts_with("hya-"), "migration helper pulled in {dep}");
     }
 }
 
