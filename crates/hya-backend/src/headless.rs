@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Projection, SessionId};
+use hya_native_v3_wire::domain::{
+    Envelope, Event, FinishCause, FinishReason, Projection, SessionId,
+};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -824,7 +826,10 @@ async fn cmd_exec(
     let (turn, stop) = body?;
     shut?;
     exit_if_stopped(stop);
-    turn?;
+    ensure!(
+        turn? != FinishReason::Error,
+        "run turn: provider returned an error"
+    );
     Ok(())
 }
 
