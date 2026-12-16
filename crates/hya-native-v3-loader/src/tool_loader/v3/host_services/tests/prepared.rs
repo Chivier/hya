@@ -204,3 +204,72 @@ async fn ordinary_calls_and_prepared_grants_are_disjoint_and_generation_scoped()
     assert_eq!(host.append_batch(request).await.unwrap_err(), expected);
     assert_eq!(commits.0.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn batch_price_ceiling_is_checked_before_storage_in_both_encodings() {
+    let session = SessionId::new();
+    for encoding in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
+        for purpose in [p::UsagePurpose::Title, p::UsagePurpose::Compaction] {
+            let event = p::Event::UsageRecorded {
+                session,
+                message: None,
+                step: None,
+                model: format!("demo/{}", "m".repeat(540)).into(),
+                purpose,
+                tokens: p::TokenUsage::default(),
+                cost: None,
+            };
+            let priced = dry_envelope(
+                &event,
+                i64::MAX as u64,
+                1_700_000_000_000,
+                Some(0.01234567890123456),
+            );
+            let mut dry = Request::<h::AppendBatchResponse>::default();
+            let item = bounded_envelope(&mut dry, &priced, encoding).unwrap();
+            assert!(dry.attachments.is_empty());
+            let bytes = |count| {
+                Request::new(h::AppendBatchResponse {
+                    envelopes: vec![item.clone(); count],
+                    acquired: Vec::new(),
+                })
+                .encode(encoding)
+                .unwrap()
+                .message
+                .len()
+            };
+            let count = (BATCH_MESSAGE_BYTES - bytes(1)) / (bytes(2) - bytes(1)) + 2;
+            assert!(count <= MAX_BATCH_WRITES);
+            assert!(bytes(count - 1) <= BATCH_MESSAGE_BYTES);
+            assert!(bytes(count) > BATCH_MESSAGE_BYTES);
+            let commits = Arc::new(FailingStore::default());
+            let host = ports::HostPorts {
+                commits: commits.clone(),
+                ..ports::HostPorts::from_runtime(Arc::new(abi::NoHost))
+            };
+            let rpc = runtime_host_rpc_with_ports("test/caller", host, None, None);
+            let call = Incoming::for_test(CallOptions {
+                interface_id: session_store::ID,
+                method_id: session_store::APPEND_BATCH.id.method,
+                encoding,
+                context_token: 0,
+                budget_ns: 0,
+                deadline_mono_ns: 0,
+            });
+            let mut pkt = Request::<h::AppendBatchRequest>::default();
+            for _ in 0..count {
+                let wire = encode_event(&mut pkt, &event).unwrap();
+                pkt.message.events.push(h::EventWrite {
+                    session: session.to_string(),
+                    event: Some(wire),
+                    capability: None,
+                });
+            }
+            let input = pkt.encode(encoding).unwrap();
+            assert!(input.message.len() <= BATCH_MESSAGE_BYTES);
+            let reply = rpc.dispatch.unwrap()(call, input).await;
+            assert_eq!(reply.code, STATUS_RESOURCE_EXHAUSTED);
+            assert_eq!(commits.0.load(Ordering::SeqCst), 0);
+        }
+    }
+}

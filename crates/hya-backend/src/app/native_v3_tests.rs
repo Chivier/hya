@@ -425,6 +425,134 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
 }
 
 #[tokio::test]
+async fn failed_host_batches_keep_leases_and_history_and_publish_nothing() {
+    use crate::tool::host_runtime::{AppendBatch, BundleClaimRequest};
+    use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, UsagePurpose};
+
+    let f = Fixture::build_without_direct_load().await;
+    let host = f.host.ports();
+    let s = f.root;
+    let before = f.engine.store().replay(s).await.unwrap();
+    let last = before.last().unwrap().seq;
+    let mut live = f.engine.bus().subscribe();
+    let claim = |key: &str| BundleClaimRequest {
+        bundle: ID.into(),
+        resource_key: key.into(),
+        owner_id: "test-owner".into(),
+        ttl_millis: 60_000,
+        metadata: Value::Null,
+    };
+    let held = host.claims.acquire_claim(claim("old")).await.unwrap();
+    let event = |bundle: &str| Event::Extension {
+        session: s,
+        bundle: bundle.into(),
+        kind: "push".into(),
+        payload: json!({"test":1}),
+    };
+    let batch = AppendBatch {
+        expect: vec![(s, last)],
+        acquire: vec![claim("new")],
+        release: vec![held.clone()],
+        events: vec![(s, event(ID)), (s, event(ID))],
+        ..Default::default()
+    };
+    let mut stale = batch.clone();
+    stale.fence = Some(ActorClaim {
+        actor_id: s,
+        epoch: ActorEpoch::from_storage(1),
+        owner_run_id: OwnerRunId::new(),
+    });
+    let mut conflict = batch.clone();
+    conflict.expect[0].1 = EventSeq(last.0 + 1);
+    let mut invalid = batch.clone();
+    invalid.events[1].1 = event("");
+    for (failed, kind) in [
+        (conflict, "sequence"),
+        (stale, "fence"),
+        (invalid, "second event"),
+    ] {
+        let error = host.commits.append_batch(failed).await.unwrap_err();
+        assert!(
+            matches!(
+                (kind, &error),
+                ("sequence", HostError::Conflict(_))
+                    | ("fence", HostError::StaleClaim(_))
+                    | ("second event", HostError::InvalidInput(_))
+            ),
+            "{kind}: {error}"
+        );
+        assert_eq!(f.engine.store().replay(s).await.unwrap(), before);
+        assert_eq!(
+            host.claims.read_claim(ID, "old").await.unwrap().as_ref(),
+            Some(&held)
+        );
+        assert!(host.claims.read_claim(ID, "new").await.unwrap().is_none());
+        assert!(matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+    let committed = host.append_batch(batch).await.unwrap();
+    assert_eq!(committed.acquired.len(), 1);
+    assert!(host.claims.read_claim(ID, "old").await.unwrap().is_none());
+    assert_eq!(
+        host.claims.read_claim(ID, "new").await.unwrap().as_ref(),
+        committed.acquired.first()
+    );
+    for envelope in committed.envelopes {
+        assert_eq!(live.try_recv().unwrap(), envelope);
+    }
+    host.commits
+        .publish_extension(s, ID, "published", Value::Null)
+        .await
+        .unwrap();
+    let history = f.engine.store().replay(s).await.unwrap();
+    assert_eq!(history.len(), before.len() + 3);
+    assert_eq!(&live.try_recv().unwrap(), history.last().unwrap());
+    assert!(matches!(
+        live.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    // The fake provider has no price. Neither append path may trust a
+    // caller-supplied estimate for a host-priced side call.
+    for purpose in [UsagePurpose::Title, UsagePurpose::Compaction] {
+        let usage = Event::UsageRecorded {
+            session: s,
+            message: None,
+            step: None,
+            model: "fake".into(),
+            purpose,
+            tokens: Default::default(),
+            cost: Some(99.0),
+        };
+        let result = if purpose == UsagePurpose::Title {
+            host.commits
+                .append_events(s, None, vec![usage])
+                .await
+                .unwrap()
+        } else {
+            host.commits
+                .append_batch(AppendBatch {
+                    events: vec![(s, usage)],
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .envelopes
+        };
+        assert!(matches!(
+            result[0].event,
+            Event::UsageRecorded { cost: None, .. }
+        ));
+        assert_eq!(live.try_recv().unwrap(), result[0]);
+        assert_eq!(
+            f.engine.store().replay(s).await.unwrap().last(),
+            result.first()
+        );
+    }
+}
+
+#[tokio::test]
 async fn append_batch_and_events_create_child_session_and_reject_duplicates_atomically() {
     let f = Fixture::build(Vec::new(), false).await;
     let child = SessionId::new();
