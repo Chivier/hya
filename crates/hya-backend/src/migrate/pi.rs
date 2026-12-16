@@ -2,34 +2,26 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use serde_json::{Map, Value};
 
-use super::MigrationAdapter;
+use super::Builtin;
 use super::inspect::{
     Directory::{Markdown, Skills},
     Inspection, Settings, probe,
 };
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
-    MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    classify_api_key,
+    MigrationAction, MigrationContext, Scope, SecretClassification, SourceKind, classify_api_key,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
 
-pub(crate) struct PiAdapter;
+pub(super) struct PiAdapter;
 
-impl MigrationAdapter for PiAdapter {
-    fn source(&self) -> SourceKind {
-        SourceKind::Pi
-    }
+impl Builtin for PiAdapter {
+    const SOURCE: SourceKind = SourceKind::Pi;
 
-    fn display_name(&self) -> &'static str {
-        SourceKind::Pi.display_name()
-    }
-
-    fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
+    fn files(ctx: &MigrationContext) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some(dir) = ctx.pi_agent_dir() {
             probe(
@@ -56,22 +48,52 @@ impl MigrationAdapter for PiAdapter {
         files
     }
 
-    fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery> {
-        let mut out = Inspection::new(self.source());
-
+    fn inspect_home(ctx: &MigrationContext, scope: Scope, out: &mut Inspection) {
         if scope.includes_user()
             && let Some(dir) = ctx.pi_agent_dir()
         {
-            inspect_user(ctx, &dir, &mut out);
+            inspect_user(ctx, &dir, out);
+        }
+    }
+
+    fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
+        let pi_dir = proj.join(".pi");
+        if !pi_dir.is_dir() {
+            return;
         }
 
-        if scope.includes_project()
-            && let Some(proj) = &ctx.project_dir
-        {
-            inspect_project(ctx, proj, &mut out);
+        if let Some(target_cfg) = ctx.project_config_file() {
+            let settings_path = pi_dir.join("settings.json");
+            if let Some(obj) = out.json_object(&settings_path) {
+                parse_pi_settings(&obj, ActionScope::Project, &settings_path, &target_cfg, out);
+            }
         }
 
-        Ok(out.found)
+        let proj_models = pi_dir.join("models.json");
+        if proj_models.is_file() {
+            out.found.files.push(proj_models.clone());
+            out.unsupported(
+                proj_models,
+                ".pi/models.json".into(),
+                "provider declarations are user-level in Hya `models.toml`".into(),
+                Some("Move custom providers into `~/.config/hya/models.toml`.".into()),
+            );
+        }
+
+        if let Some(target) = ctx.project_agents_md() {
+            out.context(
+                ActionScope::Project,
+                pi_dir.join("SYSTEM.md"),
+                &target,
+                "Pi .pi/SYSTEM.md",
+            );
+        }
+        if let Some(target) = ctx.project_skills_dir() {
+            out.skills(ActionScope::Project, &pi_dir.join("skills"), &target);
+        }
+        if let Some(target) = ctx.project_commands_dir() {
+            out.commands(ActionScope::Project, &pi_dir.join("prompts"), &target);
+        }
     }
 }
 
@@ -118,46 +140,6 @@ fn inspect_user(ctx: &MigrationContext, pi_dir: &Path, out: &mut Inspection) {
         &pi_dir.join("prompts"),
         &ctx.user_commands_dir(),
     );
-}
-
-fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
-    let pi_dir = proj.join(".pi");
-    if !pi_dir.is_dir() {
-        return;
-    }
-
-    if let Some(target_cfg) = ctx.project_config_file() {
-        let settings_path = pi_dir.join("settings.json");
-        if let Some(obj) = out.json_object(&settings_path) {
-            parse_pi_settings(&obj, ActionScope::Project, &settings_path, &target_cfg, out);
-        }
-    }
-
-    let proj_models = pi_dir.join("models.json");
-    if proj_models.is_file() {
-        out.found.files.push(proj_models.clone());
-        out.unsupported(
-            proj_models,
-            ".pi/models.json".into(),
-            "provider declarations are user-level in Hya `models.toml`".into(),
-            Some("Move custom providers into `~/.config/hya/models.toml`.".into()),
-        );
-    }
-
-    if let Some(target) = ctx.project_agents_md() {
-        out.context(
-            ActionScope::Project,
-            pi_dir.join("SYSTEM.md"),
-            &target,
-            "Pi .pi/SYSTEM.md",
-        );
-    }
-    if let Some(target) = ctx.project_skills_dir() {
-        out.skills(ActionScope::Project, &pi_dir.join("skills"), &target);
-    }
-    if let Some(target) = ctx.project_commands_dir() {
-        out.commands(ActionScope::Project, &pi_dir.join("prompts"), &target);
-    }
 }
 
 fn parse_pi_settings(

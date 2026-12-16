@@ -2,32 +2,25 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use serde_json::Value as JV;
 use toml::Value as TV;
 
-use super::MigrationAdapter;
+use super::Builtin;
 use super::inspect::{Directory::Skills, Inspection, Settings, probe};
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedProvider,
-    MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
-    classify_api_key, format_toml_error, is_env_var_name,
+    MigrationAction, MigrationContext, Scope, SecretClassification, SourceKind, classify_api_key,
+    format_toml_error, is_env_var_name,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
 
-pub(crate) struct CodexAdapter;
+pub(super) struct CodexAdapter;
 
-impl MigrationAdapter for CodexAdapter {
-    fn source(&self) -> SourceKind {
-        SourceKind::Codex
-    }
+impl Builtin for CodexAdapter {
+    const SOURCE: SourceKind = SourceKind::Codex;
 
-    fn display_name(&self) -> &'static str {
-        SourceKind::Codex.display_name()
-    }
-
-    fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
+    fn files(ctx: &MigrationContext) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some(dir) = ctx.codex_dir() {
             probe(
@@ -43,22 +36,31 @@ impl MigrationAdapter for CodexAdapter {
         files
     }
 
-    fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery> {
-        let mut out = Inspection::new(self.source());
-
+    fn inspect_home(ctx: &MigrationContext, scope: Scope, out: &mut Inspection) {
         if scope.includes_user()
             && let Some(dir) = ctx.codex_dir()
         {
-            inspect_user(ctx, &dir, &mut out);
+            inspect_user(ctx, &dir, out);
         }
+    }
 
-        if scope.includes_project()
-            && let Some(proj) = &ctx.project_dir
+    fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
+        let proj_codex = proj.join(".codex/config.toml");
+        if proj_codex.is_file()
+            && let Some(target_cfg) = ctx.project_config_file()
         {
-            inspect_project(ctx, proj, &mut out);
+            inspect_codex_toml(ctx, &proj_codex, ActionScope::Project, &target_cfg, out);
         }
 
-        Ok(out.found)
+        let proj_agents = proj.join("AGENTS.md");
+        if proj_agents.is_file() && !out.found.files.is_empty() {
+            out.found.already_interoperable.push(InteroperableNote {
+                source: SourceKind::Codex,
+                source_path: proj_agents,
+                item: "AGENTS.md".into(),
+                note: "Hya natively loads `AGENTS.md` files directly; no migration needed.".into(),
+            });
+        }
     }
 }
 
@@ -77,25 +79,6 @@ fn inspect_user(ctx: &MigrationContext, codex_dir: &Path, out: &mut Inspection) 
         "Codex ~/.codex/AGENTS.md",
     );
     out.native_skills(codex_dir.join("skills"), "~/.codex/skills");
-}
-
-fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
-    let proj_codex = proj.join(".codex/config.toml");
-    if proj_codex.is_file()
-        && let Some(target_cfg) = ctx.project_config_file()
-    {
-        inspect_codex_toml(ctx, &proj_codex, ActionScope::Project, &target_cfg, out);
-    }
-
-    let proj_agents = proj.join("AGENTS.md");
-    if proj_agents.is_file() && !out.found.files.is_empty() {
-        out.found.already_interoperable.push(InteroperableNote {
-            source: SourceKind::Codex,
-            source_path: proj_agents,
-            item: "AGENTS.md".into(),
-            note: "Hya natively loads `AGENTS.md` files directly; no migration needed.".into(),
-        });
-    }
 }
 
 fn inspect_codex_toml(

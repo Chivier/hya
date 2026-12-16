@@ -3,33 +3,26 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use serde_json::{Map, Value};
 
-use super::MigrationAdapter;
+use super::Builtin;
 use super::inspect::{
     Directory::{Markdown, Skills},
     Inspection, Settings, probe,
 };
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedProvider, MigrationAction,
-    MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind, classify_api_key,
+    MigrationContext, Scope, SecretClassification, SourceKind, classify_api_key,
     validate_migration_url,
 };
 use crate::provider::{ReasoningEffort, SecretString};
 
-pub(crate) struct ClaudeAdapter;
+pub(super) struct ClaudeAdapter;
 
-impl MigrationAdapter for ClaudeAdapter {
-    fn source(&self) -> SourceKind {
-        SourceKind::Claude
-    }
+impl Builtin for ClaudeAdapter {
+    const SOURCE: SourceKind = SourceKind::Claude;
 
-    fn display_name(&self) -> &'static str {
-        SourceKind::Claude.display_name()
-    }
-
-    fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf> {
+    fn files(ctx: &MigrationContext) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some(home) = &ctx.home_dir {
             probe(&mut files, home, &[".claude.json"], &[]);
@@ -64,25 +57,58 @@ impl MigrationAdapter for ClaudeAdapter {
         files
     }
 
-    fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery> {
-        let mut out = Inspection::new(self.source());
-
+    fn inspect_home(ctx: &MigrationContext, scope: Scope, out: &mut Inspection) {
         if scope.includes_user() {
-            inspect_user(ctx, scope, &mut out);
+            inspect_user(ctx, scope, out);
         } else if scope.includes_project()
             && let Some(home) = &ctx.home_dir
         {
             // Project-only scope still checks project-keyed MCP entries inside `~/.claude.json`.
-            inspect_claude_json_project_mcp(ctx, &home.join(".claude.json"), &mut out);
+            inspect_claude_json_project_mcp(ctx, &home.join(".claude.json"), out);
         }
+    }
 
-        if scope.includes_project()
-            && let Some(proj) = &ctx.project_dir
+    fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
+        let Some(proj_cfg) = ctx.project_config_file() else {
+            return;
+        };
+
+        let mcp_json = proj.join(".mcp.json");
+        if let Some(obj) = out.json_object(&mcp_json)
+            && let Some(servers) = obj.get("mcpServers").and_then(Value::as_object)
         {
-            inspect_project(ctx, proj, &mut out);
+            parse_mcp_servers(servers, ActionScope::Project, &mcp_json, &proj_cfg, out);
         }
 
-        Ok(out.found)
+        inspect_settings_pair(
+            &proj.join(".claude/settings.json"),
+            &proj.join(".claude/settings.local.json"),
+            ActionScope::Project,
+            ctx,
+            &proj_cfg,
+            out,
+        );
+
+        if let Some(target) = ctx.project_agents_md() {
+            for (path, label) in [
+                ("CLAUDE.md", "Claude Code project CLAUDE.md"),
+                (".claude/CLAUDE.md", "Claude Code .claude/CLAUDE.md"),
+            ] {
+                if out.context(ActionScope::Project, proj.join(path), &target, label) {
+                    break;
+                }
+            }
+        }
+        if let Some(target) = ctx.project_commands_dir() {
+            out.commands(
+                ActionScope::Project,
+                &proj.join(".claude/commands"),
+                &target,
+            );
+        }
+        if let Some(target) = ctx.project_skills_dir() {
+            out.skills(ActionScope::Project, &proj.join(".claude/skills"), &target);
+        }
     }
 }
 
@@ -220,49 +246,6 @@ fn extract_claude_json_project_mcp(
         if matches && let Some(servers) = val.get("mcpServers").and_then(Value::as_object) {
             parse_mcp_servers(servers, ActionScope::Project, claude_json, &proj_cfg, out);
         }
-    }
-}
-
-fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection) {
-    let Some(proj_cfg) = ctx.project_config_file() else {
-        return;
-    };
-
-    let mcp_json = proj.join(".mcp.json");
-    if let Some(obj) = out.json_object(&mcp_json)
-        && let Some(servers) = obj.get("mcpServers").and_then(Value::as_object)
-    {
-        parse_mcp_servers(servers, ActionScope::Project, &mcp_json, &proj_cfg, out);
-    }
-
-    inspect_settings_pair(
-        &proj.join(".claude/settings.json"),
-        &proj.join(".claude/settings.local.json"),
-        ActionScope::Project,
-        ctx,
-        &proj_cfg,
-        out,
-    );
-
-    if let Some(target) = ctx.project_agents_md() {
-        for (path, label) in [
-            ("CLAUDE.md", "Claude Code project CLAUDE.md"),
-            (".claude/CLAUDE.md", "Claude Code .claude/CLAUDE.md"),
-        ] {
-            if out.context(ActionScope::Project, proj.join(path), &target, label) {
-                break;
-            }
-        }
-    }
-    if let Some(target) = ctx.project_commands_dir() {
-        out.commands(
-            ActionScope::Project,
-            &proj.join(".claude/commands"),
-            &target,
-        );
-    }
-    if let Some(target) = ctx.project_skills_dir() {
-        out.skills(ActionScope::Project, &proj.join(".claude/skills"), &target);
     }
 }
 
