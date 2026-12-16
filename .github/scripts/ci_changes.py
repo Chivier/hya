@@ -117,6 +117,8 @@ CONTRACT_PREFIXES = (
     "crates/hya-backend/src/frontend.rs",
     "crates/hya-tools/src/tool/permission/",
     "crates/hya-backend/tests/fixtures/plugin/",
+    "tests/fixtures/hook-wire.json",
+    "packages/hya-plugin-protocol/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
     "crates/hya-domain/src/",

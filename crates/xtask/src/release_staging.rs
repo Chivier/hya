@@ -1,6 +1,6 @@
 //! Stage the release package and the source installer's Bun programs.
 
-use crate::adapters::{BUN, CLAUDE, SHARED};
+use crate::adapters::{BUN, CLAUDE, PROTOCOL, SHARED};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -270,10 +270,10 @@ fn stage_runtime(root: &Path, package: &Path, bun: &Path, runtime: &Runtime) -> 
         crate::copy_tree(&src.join(d), &dst.join(d), true)?;
     }
     // Replace checkout re-exports before either bundling or installing sources.
-    if runtime.src_rel == CLAUDE {
+    if matches!(runtime.post_stage, PostStage::Adapter) {
         for module in SHARED {
             let file = format!("src/{module}.ts");
-            crate::copy_file(&root.join(BUN).join(&file), &dst.join(file))?;
+            crate::copy_file(&root.join(PROTOCOL).join(&file), &dst.join(file))?;
         }
     }
     if matches!(runtime.post_stage, PostStage::Tui) {
@@ -1196,8 +1196,10 @@ mod tests {
 
         for module in SHARED {
             let file = format!("src/{module}.ts");
-            crate::write_file(&fake_root.join(BUN).join(&file), module).unwrap();
-            crate::write_file(&fake_root.join(CLAUDE).join(file), "re-export").unwrap();
+            crate::write_file(&fake_root.join(PROTOCOL).join(&file), module).unwrap();
+            for adapter in [BUN, CLAUDE] {
+                crate::write_file(&fake_root.join(adapter).join(&file), "re-export").unwrap();
+            }
         }
         let sdk = fake_root.join("packages/hya-tui-sdk");
         crate::write_file(&sdk.join("package.json"), with_dep_pkg).unwrap();
@@ -1371,8 +1373,10 @@ esac
         let programs = dir.path().join("programs-pkg");
         stage_bun_programs(&fake_root, &programs, &fake_bun).unwrap();
         for module in SHARED {
-            let file = programs.join(format!("lib/hya/claude-adapter/src/{module}.ts"));
-            assert_eq!(fs::read_to_string(file).unwrap(), module);
+            for adapter in ["bun-adapter", "claude-adapter"] {
+                let file = programs.join(format!("lib/hya/{adapter}/src/{module}.ts"));
+                assert_eq!(fs::read_to_string(file).unwrap(), module);
+            }
         }
         let prog_invocations: BTreeSet<String> = crate::sorted_entries(&log_dir)
             .unwrap()

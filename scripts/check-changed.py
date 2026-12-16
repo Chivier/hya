@@ -33,6 +33,7 @@ BUN_TEST_DEPS = {
 # Compiled inputs outside a consumer's crate directory, including test fixtures.
 NATIVE_HEADER = "crates/hya-native-v3-wire/include/hya_bundle.h"
 CONSUMERS = {
+    "packages/hya-plugin-protocol/*": ("xtask",),
     "public/schema/v3/*.json": ("hya-backend",),
     "scripts/hya-install.sh": ("hya-backend", "xtask"),
     "versions.toml": ("hya-version", "xtask"),
@@ -44,6 +45,7 @@ CONSUMERS = {
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/bundle_source.rs": ("hya-backend", "hya-store"),
     "tests/fixtures/counting_allocator.rs": ("hya-engine", "hya-store"),
+    "tests/fixtures/hook-wire.json": ("hya-backend",),
     "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
     "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine"),
     "tests/fixtures/engine.rs": ("hya-backend", "hya-engine", "hya-native-v3-loader"),
@@ -66,10 +68,11 @@ def changed(base: str) -> list[str]:
 
 def commands(files: list[str]) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    # Claude re-exports the Bun adapter's wire and transport modules.
-    shared_bun = any(f"crates/hya-plugin-bun/adapter/src/{m}.ts" in files for m in ("wire.gen", "protocol", "stdio"))
+    shared_protocol = "tests/fixtures/hook-wire.json" in files or any(
+        f.startswith("packages/hya-plugin-protocol/") for f in files
+    )
     for pkg, cmd in BUN.items():
-        if (shared_bun and pkg == "crates/hya-plugin-claude/adapter") or any(f.startswith(pkg + "/") for f in files):
+        if (shared_protocol and pkg.startswith("crates/hya-plugin-")) or any(f.startswith(pkg + "/") for f in files):
             deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile --network-concurrency=16) && "
                            for d in BUN_TEST_DEPS.get(pkg, []))
             out.append((pkg, f"{deps}bun install --frozen-lockfile --network-concurrency=16 && {cmd}"))

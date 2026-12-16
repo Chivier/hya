@@ -117,7 +117,8 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-backend/src/frontend.rs",
             "crates/hya-tools/src/plugin/messages.rs",
             "crates/hya-tools/src/tool/permission/mod.rs",
-            "crates/hya-backend/tests/fixtures/plugin/hook-wire.json",
+            "tests/fixtures/hook-wire.json",
+            "packages/hya-plugin-protocol/src/stdio.ts",
             "crates/hya-plugin-bun/adapter/src/main.ts",
             "crates/hya-plugin-claude/adapter/src/main.ts",
             "versions.toml",
@@ -691,6 +692,7 @@ class WorkflowTests(unittest.TestCase):
             },
             "tests/fixtures/bundle_source.rs": {"hya-backend", "hya-store"},
             "tests/fixtures/counting_allocator.rs": {"hya-engine", "hya-store"},
+            "tests/fixtures/hook-wire.json": {"hya-backend"},
             "tests/fixtures/event_script.rs": {"hya-backend", "hya-native-v3-wire"},
             "tests/fixtures/stand_ins.rs": {"hya-backend", "hya-engine"},
             "crates/hya-protojson/src/lib.rs": {"hya-api", "hya-native-v3-wire", "hya-protojson"},
@@ -706,7 +708,10 @@ class WorkflowTests(unittest.TestCase):
                 self.assertCountEqual([cmd.split()[3] for cmd in cmds], expected)
         bun, claude = "crates/hya-plugin-bun/adapter", "crates/hya-plugin-claude/adapter"
         for name in ("wire.gen", "protocol", "stdio"):
-            self.assertEqual([d for d, _ in commands([f"{bun}/src/{name}.ts"])], [bun, claude])
+            changed = commands([f"packages/hya-plugin-protocol/src/{name}.ts"])
+            self.assertEqual([d for d, _ in changed if d != "."], [bun, claude])
+            self.assertTrue(any("cargo test -p xtask --all-features" in cmd for _, cmd in changed))
+            self.assertEqual([d for d, _ in commands([f"{bun}/src/{name}.ts"])], [bun])
         self.assertEqual([d for d, _ in commands([f"{bun}/src/index.ts"])], [bun])
         codec = "crates/hya-native-v3-wire/src/codec.rs"
         self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd

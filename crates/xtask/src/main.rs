@@ -17,6 +17,7 @@ mod gen_plugin;
 mod adapters {
     pub const BUN: &str = "crates/hya-plugin-bun/adapter";
     pub const CLAUDE: &str = "crates/hya-plugin-claude/adapter";
+    pub const PROTOCOL: &str = "packages/hya-plugin-protocol";
     pub const SHARED: [&str; 3] = ["wire.gen", "protocol", "stdio"];
 }
 mod matrix_check;

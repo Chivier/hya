@@ -11,7 +11,7 @@ fn roundtrip<T: Serialize + DeserializeOwned>(value: &Value) {
 
 fn every_hook_keeps_its_wire_shape() {
     let fixtures: Value =
-        serde_json::from_str(include_str!("../../fixtures/plugin/hook-wire.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../../tests/fixtures/hook-wire.json")).unwrap();
     for (name, fixture) in fixtures.as_object().unwrap() {
         let hook = HookName::from_wire(name).unwrap();
         assert_eq!(serde_json::to_value(hook).unwrap(), *name);

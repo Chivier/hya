@@ -51,7 +51,7 @@ test("parseJsonRpcRequest and response serialization cover requests, notificatio
 })
 
 test("wire guards accept Rust golden payloads, explicit nulls, and reject invalid nested fields", async () => {
-  const fixtures = await Bun.file(new URL("../../../hya-backend/tests/fixtures/plugin/hook-wire.json", import.meta.url)).json()
+  const fixtures = await Bun.file(new URL("../../../../tests/fixtures/hook-wire.json", import.meta.url)).json()
   expect(Object.keys(fixtures).sort()).toEqual([...HOOK_NAMES].sort())
   for (const name of HOOK_NAMES) {
     for (const params of [fixtures[name].params, ...(fixtures[name].other_params ?? [])]) {
