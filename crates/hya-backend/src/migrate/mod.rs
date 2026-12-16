@@ -110,14 +110,6 @@ pub fn first_run_migration_hint(home: Option<&Path>, project_dir: Option<&Path>)
     ))
 }
 
-pub(crate) fn first_run_migration_hint_from_env() -> Option<String> {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let cwd = std::env::current_dir().ok();
-    first_run_migration_hint(home.as_deref(), cwd.as_deref())
-}
-
 /// Inspect requested (or all) external sources and produce a complete, read-only [`MigrationPlan`].
 pub fn plan_migration(ctx: &MigrationContext, opts: &MigrationOptions) -> Result<MigrationPlan> {
     let adapters = select_adapters(&opts.sources);

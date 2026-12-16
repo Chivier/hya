@@ -740,8 +740,11 @@ impl BundleManager {
     pub(crate) fn refresh_other_profiles(&self) {
         let db = self.db.clone();
         tokio::spawn(async move {
-            crate::bundle_tooling::cli::refresh_other_profiles(&db, &crate::daemon::find_backend)
-                .await;
+            crate::bundle_tooling::cli::refresh_other_profiles(
+                &db,
+                &crate::bundle_tooling::cli::find_backend,
+            )
+            .await;
         });
     }
     pub(crate) async fn list(

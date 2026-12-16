@@ -15,6 +15,7 @@ use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use hya_daemon::discovery::{DiscoveredLaunch, ProfileLaunchSource};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -41,6 +42,7 @@ use crate::cli_args::{
 use crate::install_layout::{
     self, COMPLETE_MARKER, LEASE_FILE, RELEASE_MANIFEST_FILE, ReleaseManifest, STAGING_PREFIX,
 };
+use crate::release::{UpdateProgressLine, previous_release, versions_differ};
 
 const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
 const PROCEED: u8 = 1;
@@ -55,19 +57,6 @@ const HYA_TOOL_OWNER_ENV: &str = "HYA_TOOL_OWNER";
 // ---------------------------------------------------------------------------
 // Progress & Check Output
 // ---------------------------------------------------------------------------
-
-/// One JSON line on the updater's stdout. The emitter borrows its strings,
-/// while the server reads owned values and accepts older, partial lines.
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-pub(crate) struct UpdateProgressLine<S = String> {
-    pub phase: S,
-    pub percent: u32,
-    pub version: S,
-    pub detail: S,
-    pub done: bool,
-    pub error: Option<S>,
-}
 
 struct ProgressEmitter {
     json_progress: bool,
@@ -1070,7 +1059,7 @@ async fn freeze_running_daemons(servers: &[Running], ttl_secs: u64) {
         "ttl_secs": ttl_secs,
     });
     for s in servers {
-        let Some(paths) = crate::daemon::paths(&s.db) else {
+        let Some(paths) = hya_daemon::discovery::paths(&s.db) else {
             continue;
         };
         if !paths.control_socket.exists() {
@@ -1103,7 +1092,7 @@ async fn freeze_running_daemons(servers: &[Running], ttl_secs: u64) {
 async fn thaw_running_daemons(servers: &[Running]) {
     let frame = serde_json::json!({ "type": "update_thaw" });
     for s in servers {
-        let Some(paths) = crate::daemon::paths(&s.db) else {
+        let Some(paths) = hya_daemon::discovery::paths(&s.db) else {
             continue;
         };
         if !paths.control_socket.exists() {
@@ -1119,20 +1108,20 @@ async fn thaw_running_daemons(servers: &[Running]) {
 
 #[derive(Clone)]
 struct Running {
-    launch: crate::daemon::DiscoveredLaunch,
+    launch: DiscoveredLaunch,
     db: String,
     pid: u32,
 }
 
-fn legacy_launch(profile: Option<String>) -> Result<crate::daemon::DiscoveredLaunch> {
+fn legacy_launch(profile: Option<String>) -> Result<DiscoveredLaunch> {
     let config = crate::app::config::selected_config_path()
         .map(|c| std::path::absolute(&c))
         .transpose()?;
-    Ok(crate::daemon::DiscoveredLaunch {
+    Ok(DiscoveredLaunch {
         profile_source: if profile.is_some() {
-            crate::daemon::ProfileLaunchSource::Cli
+            ProfileLaunchSource::Cli
         } else {
-            crate::daemon::ProfileLaunchSource::Base
+            ProfileLaunchSource::Base
         },
         explicit_profile: profile,
         config,
@@ -1142,13 +1131,12 @@ fn legacy_launch(profile: Option<String>) -> Result<crate::daemon::DiscoveredLau
 async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
     let dbs = match db {
         Some(d) => vec![(
-            crate::app::config::cli_profile()
-                .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty())),
-            crate::absolute_db(d.to_owned()),
+            crate::app::config::cli_profile().or_else(crate::app::config::env_profile),
+            crate::app::config::state::absolute_db(d.to_owned()),
         )],
         None => {
             let base = crate::app::config::base_profile()?;
-            crate::profile_dbs()?
+            crate::app::config::state::profile_dbs()?
                 .into_iter()
                 .map(|(p, d)| ((p != base).then_some(p), d))
                 .collect()
@@ -1156,7 +1144,7 @@ async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
     };
     let mut out = Vec::new();
     for (fallback_profile, db) in dbs {
-        if let Some(f) = crate::daemon::running(&db).await {
+        if let Some(f) = crate::discovery::running(&db).await {
             let launch = match f.launch {
                 Some(l) => l,
                 None => legacy_launch(fallback_profile)?,
@@ -1179,10 +1167,10 @@ fn build_daemon_command(exe: &Path, s: &Running) -> Result<Command> {
         cmd.arg("--config").arg(std::path::absolute(c)?);
     }
     match (s.launch.profile_source, &s.launch.explicit_profile) {
-        (crate::daemon::ProfileLaunchSource::Cli, Some(p)) => {
+        (ProfileLaunchSource::Cli, Some(p)) => {
             cmd.args(["--profile", p]);
         }
-        (crate::daemon::ProfileLaunchSource::Env, Some(p)) => {
+        (ProfileLaunchSource::Env, Some(p)) => {
             cmd.env("HYA_PROFILE", p);
         }
         _ => {}
@@ -1212,10 +1200,10 @@ fn spawn_detached_restart(exe: &Path, s: &Running) -> Result<()> {
         cmd.arg("--config-file").arg(std::path::absolute(c)?);
     }
     match (s.launch.profile_source, &s.launch.explicit_profile) {
-        (crate::daemon::ProfileLaunchSource::Cli, Some(p)) => {
+        (ProfileLaunchSource::Cli, Some(p)) => {
             cmd.args(["--profile-name", p]);
         }
-        (crate::daemon::ProfileLaunchSource::Env, Some(p)) => {
+        (ProfileLaunchSource::Env, Some(p)) => {
             cmd.args(["--profile-name", p, "--profile-via-env"]);
         }
         _ => {}
@@ -1356,7 +1344,7 @@ async fn reverse_hot_rollback_servers(
 ) -> Result<()> {
     let mut errs = Vec::new();
     for s in servers.iter().rev() {
-        let state = crate::daemon::running(&s.db).await;
+        let state = crate::discovery::running(&s.db).await;
         match state {
             Some(f) if f.pid == s.pid => continue,
             Some(_) => {
@@ -2035,28 +2023,6 @@ pub(crate) async fn run(
         );
     }
     res
-}
-
-pub(crate) fn versions_differ(current: &str, target: &str) -> bool {
-    match (Version::parse(current), Version::parse(target)) {
-        (Ok(cur), Ok(tgt)) => tgt != cur,
-        _ => target != current,
-    }
-}
-
-/// Only the CLI may run the previous binary to recover a missing version.
-/// HTTP checks use the directory name instead.
-pub(crate) fn previous_release(prefix: &Path) -> Option<(PathBuf, Option<String>)> {
-    let dir = install_layout::previous_link(prefix).canonicalize().ok()?;
-    if !dir.is_dir() || !dir.join("bin/hya").is_file() {
-        return None;
-    }
-    let version = install_layout::read_release_manifest(&dir)
-        .ok()
-        .flatten()
-        .map(|m| m.version)
-        .filter(|v| !v.is_empty());
-    Some((dir, version))
 }
 
 async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -> Result<()> {
@@ -3052,8 +3018,8 @@ async fn run_upgrade(
         crate::bundle_tooling::cli::retirement::check(
             None,
             args.registry.as_deref(),
-            &crate::resolve_default_db(db)?,
-            &crate::daemon::find_backend,
+            &crate::app::config::state::resolve_default_db(db)?,
+            &crate::bundle_tooling::cli::find_backend,
         )
         .await;
     }
@@ -3742,8 +3708,8 @@ mod tests {
     #[tokio::test]
     async fn in_session_cold_restart_is_blocked_without_opt_in() {
         let dummy = Running {
-            launch: crate::daemon::DiscoveredLaunch {
-                profile_source: crate::daemon::ProfileLaunchSource::Base,
+            launch: DiscoveredLaunch {
+                profile_source: ProfileLaunchSource::Base,
                 explicit_profile: None,
                 config: None,
             },

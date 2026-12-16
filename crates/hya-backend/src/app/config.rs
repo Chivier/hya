@@ -31,6 +31,7 @@ use crate::tool::{PermissionModel as PM, PermissionPolicy};
 pub(crate) mod permissions_file;
 mod provider;
 mod redaction;
+pub(crate) mod state;
 pub(crate) mod user_settings;
 
 pub(crate) use redaction::redact_config_json;
@@ -403,7 +404,7 @@ pub(super) fn parse_toml_err<T: serde::de::DeserializeOwned>(
         .map_err(|e| anyhow::anyhow!("parse {label}: {}", format_toml_error(&e, raw)))
 }
 
-pub(super) fn env_path(k: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(k: &str) -> Option<PathBuf> {
     std::env::var_os(k)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -446,10 +447,10 @@ pub(crate) fn configured_builtin_bundles_for_profile(
         .builtin)
 }
 
-pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
+pub(crate) fn first_run_config_bootstrap() -> anyhow::Result<Option<PathBuf>> {
     let path = active_config_path();
     if path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let created = (|| -> anyhow::Result<bool> {
         let _l = lock_for(&path)?;
@@ -460,16 +461,7 @@ pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()
         Ok(true)
     })()
     .context("create default hya config")?;
-    if created && interactive {
-        eprintln!(
-            "hya: created default config at {}\nhya: edit the starter config to add a provider",
-            path.display()
-        );
-        if let Some(hint) = crate::migrate::first_run_migration_hint_from_env() {
-            eprintln!("hya: {hint}");
-        }
-    }
-    Ok(())
+    Ok(created.then_some(path))
 }
 
 fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
@@ -707,11 +699,13 @@ pub(crate) fn base_profile() -> anyhow::Result<String> {
     }
 }
 
+pub(crate) fn env_profile() -> Option<String> {
+    std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty())
+}
+
 pub(crate) fn state_profile() -> anyhow::Result<String> {
     let cfg = active_config_path();
-    let name = match cli_profile()
-        .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|n| !n.is_empty()))
-    {
+    let name = match cli_profile().or_else(env_profile) {
         Some(n) => n,
         None => base_profile()?,
     };
@@ -1065,12 +1059,7 @@ fn profile_override(profile: Option<&str>) -> Option<(String, CS)> {
         .map(str::to_owned)
         .or_else(cli_profile)
         .map(|n| (n, CS::Cli("--profile".into())))
-        .or_else(|| {
-            std::env::var("HYA_PROFILE")
-                .ok()
-                .filter(|n| !n.is_empty())
-                .map(|n| (n, CS::Env("HYA_PROFILE".into())))
-        })
+        .or_else(|| env_profile().map(|n| (n, CS::Env("HYA_PROFILE".into()))))
 }
 
 // A pending edit must resolve relative paths and profiles against the real config path.

@@ -572,7 +572,7 @@ impl Backend {
         let Some(spec) = &self.spec else {
             return Ok(cur);
         };
-        if daemon::probe(&cur, Duration::from_secs(2)).await {
+        if crate::discovery::probe(&cur, Duration::from_secs(2)).await {
             return Ok(cur);
         }
         let url = if start {
@@ -582,7 +582,7 @@ impl Backend {
                 .discovery
                 .url
         } else {
-            daemon::running(&spec.db)
+            crate::discovery::running(&spec.db)
                 .await
                 .ok_or_else(|| Error::internal_error().data("the hya daemon is not running"))?
                 .url

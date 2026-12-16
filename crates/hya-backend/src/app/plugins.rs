@@ -127,12 +127,6 @@ fn resolve_exe_lib_hya(exe: &Path, rel: &str, check: impl Fn(&Path) -> bool) -> 
     check(&fallback).then_some(fallback)
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
 #[cfg(windows)]
 const BUN_NAMES: &[&str] = &["bun.exe", "bun.cmd", "bun.bat", "bun"];
 #[cfg(not(windows))]
@@ -150,7 +144,7 @@ pub(crate) fn bun_program() -> std::io::Result<PathBuf> {
 }
 
 fn explicit_bun() -> std::io::Result<Option<PathBuf>> {
-    if let Some(bun) = env_path("BUN") {
+    if let Some(bun) = super::config::env_path("BUN") {
         if bun.is_relative() && bun.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
             return Ok(Some(std::env::current_dir()?.join(bun)));
         }
@@ -201,7 +195,7 @@ pub(crate) fn claude_adapter_dir() -> PathBuf {
 }
 
 fn adapter_dir(env_name: &str, lib_name: &str, workspace_rel: &str) -> PathBuf {
-    if let Some(dir) = env_path(env_name) {
+    if let Some(dir) = super::config::env_path(env_name) {
         return dir;
     }
     if let Ok(exe) = std::env::current_exe()

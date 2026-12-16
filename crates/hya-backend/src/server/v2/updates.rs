@@ -10,8 +10,8 @@ use hya_api::v2 as pb;
 use tokio::process::Command;
 
 use crate::install_layout::{self, ReleaseManifest};
+use crate::release::{UpdateProgressLine, previous_release, versions_differ};
 use crate::server::{ServerState, SharedState};
-use crate::update::{UpdateProgressLine, previous_release, versions_differ};
 
 use super::{Json, QMap, V2Error, V2Res, body_or_default, query_request};
 
@@ -54,11 +54,7 @@ fn detached_command() -> Result<(PathBuf, Command), V2Error> {
         .stderr(Stdio::piped())
         .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV)
         .env_remove(crate::core_kernel::kernel::tools::tool_owner::CAPTURE_SCOPE_ENV);
-    if let Some(dir) = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .filter(|h| h.is_dir())
-    {
+    if let Some(dir) = crate::app::config::env_path("HOME").filter(|h| h.is_dir()) {
         cmd.current_dir(dir);
     }
     #[cfg(unix)]
@@ -274,7 +270,7 @@ fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bo
 /// `None` so all active profile daemons upgrade together.
 fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
     let db_path = &st.store().paths()?.database;
-    let profiles = crate::profile_dbs().unwrap_or_default();
+    let profiles = crate::app::config::state::profile_dbs().unwrap_or_default();
     if is_db_in_profile_list(db_path, &profiles) {
         None
     } else {

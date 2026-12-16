@@ -56,7 +56,7 @@ impl HeadlessRt {
                 rt.settings.set_builtin_bundles(sel);
                 (rt, false, false)
             } else {
-                crate::app::config::first_run_config_bootstrap(false)?;
+                crate::app::config::first_run_config_bootstrap()?;
                 let rt = crate::app::resolve_runtime(flags.model, flags.runtime).await?;
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 (rt, flags.yolo, true)
@@ -886,7 +886,7 @@ pub(crate) async fn cmd_database_api(
     args: serde_json::Value,
     flags: RunFlags,
 ) -> Result<()> {
-    let db_path = crate::resolve_default_db(cli.db.as_deref())?;
+    let db_path = crate::app::config::state::resolve_default_db(cli.db.as_deref())?;
     crate::store::validate_database_arg(&db_path)?;
     let cmd = db_cfg.command.as_str();
     if db_cfg.read {

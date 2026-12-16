@@ -18,7 +18,6 @@ use tokio_util::task::TaskTracker;
 use crate::cli_args::{
     BridgeArgs, LinkSource, ProxyArgs, RelayCommand, RelayDoctorArgs, RelayFlags, parse_transport,
 };
-use crate::daemon::{self, DiscoveredRelay};
 use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
 use crate::relay_net::device::Device;
@@ -28,6 +27,7 @@ use crate::relay_net::proxy::{ProxyLimits, STREAM_IDLE_MESSAGE};
 use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
 use crate::server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
+use hya_daemon::discovery::DiscoveredRelay;
 
 pub(crate) const LINK_ENV: &str = "HYA_RELAY_LINK";
 pub(crate) const TOKEN_HEADER: &str = "x-hya-bridge-token";
@@ -889,7 +889,7 @@ pub(crate) fn settings(f: &RelayFlags) -> Result<Option<RelaySettings>> {
 }
 pub(crate) fn host_config(db: &str, f: &RelayFlags) -> RelayHostConfig {
     let mut cfg = RelayHostConfig {
-        identity_path: daemon::paths(db).map(|p| p.relay_identity),
+        identity_path: hya_daemon::discovery::paths(db).map(|p| p.relay_identity),
         ..Default::default()
     };
     if let Some(s) = f.relay_heartbeat {
@@ -1009,7 +1009,7 @@ fn print_status(st: &Value) {
 }
 
 pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
-    let Some(found) = daemon::running(db).await else {
+    let Some(found) = crate::discovery::running(db).await else {
         eprintln!("no hya server is running on {db}");
         std::process::exit(1);
     };

@@ -162,7 +162,7 @@ async fn load_catalog(
     flags: &crate::app::RuntimeFlags,
 ) -> Result<std::sync::Arc<ProviderCatalogSnapshot>> {
     if bootstrap {
-        config::first_run_config_bootstrap(false)?;
+        config::first_run_config_bootstrap()?;
     }
     let refreshed = if refresh && !flags.bare && flags.bundles.is_none() && !flags.pure {
         refresh_through_backend(db, only).await?
@@ -377,7 +377,7 @@ pub(crate) async fn cmd_session_list_all_profiles(
     json: bool,
 ) -> Result<()> {
     let mut rows = Vec::new();
-    for (profile, db) in crate::profile_dbs()? {
+    for (profile, db) in config::state::profile_dbs()? {
         if !Path::new(&db)
             .try_exists()
             .with_context(|| format!("check {db}"))?
@@ -510,10 +510,10 @@ pub(crate) async fn cmd_config(
         .as_deref()
         .unwrap_or(Path::new(".local/state/hya"));
     // An unknown profile or broken config.toml is what `config validate` reports.
-    let db = db.map(crate::absolute_db);
+    let db = db.map(config::state::absolute_db);
     let cfg = active_config_path();
-    let tui = crate::env_path("HYA_TUI_TOML")
-        .or_else(|| crate::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
+    let tui = config::env_path("HYA_TUI_TOML")
+        .or_else(|| config::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
         .unwrap_or_else(|| {
             paths
                 .config_dir
@@ -609,12 +609,12 @@ pub(crate) async fn cmd_config(
         ConfigCommand::Paths(jf) => {
             let (rep, roots) = load(None, false).await?;
             let (ap, root) = (rep.settings.active_profile(), roots.first());
-            let prof_state = crate::profile_state_dir(state, &config::state_profile()?);
-            let tui_st = crate::env_path("HYA_TUI_STATE")
-                .or_else(|| crate::env_path("HYA_TUI_CONFIG"))
+            let prof_state = config::state::profile_state_dir(state, &config::state_profile()?);
+            let tui_st = config::env_path("HYA_TUI_STATE")
+                .or_else(|| config::env_path("HYA_TUI_CONFIG"))
                 .unwrap_or_else(|| prof_state.join("tui-state.json"));
             let vals = jobj! {
-                "hya_home": crate::env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
+                "hya_home": config::env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
                 "state_dir": state, "profile_state_dir": prof_state, "cache_dir": paths.cache_dir, "config_file": cfg,
                 "models_file": models_path_from_report(&cfg, &rep), "permissions_file": config::permissions_path_from_report(&cfg, &rep),
                 "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,
@@ -745,7 +745,7 @@ pub(crate) async fn cmd_permissions(cmd: PermissionsCommand, db: &str) -> Result
             if let Some(s) = session {
                 let grants = match exp {
                     Some(g) => g,
-                    None if backend.is_none() => match daemon::running(db).await {
+                    None if backend.is_none() => match crate::discovery::running(db).await {
                         Some(d) => {
                             match live_grants(&Sdk::for_local_daemon(d.url, "")?, s).await? {
                                 Some(g) => g,
@@ -978,7 +978,7 @@ pub(crate) async fn cmd_doctor(
             format!("{e:#}"),
             Some("fix `profile` in config.toml, or create the profile with `hya profile create`"),
         ),
-        Ok(db) => match daemon::running(db).await {
+        Ok(db) => match crate::discovery::running(db).await {
             Some(f) => (
                 true,
                 format!(
@@ -1975,7 +1975,7 @@ pub(crate) async fn cmd_provider(
 }
 
 async fn sync_running_backend(db: &str, id: &str, rebuild: bool) {
-    let Some(f) = daemon::running(db).await else {
+    let Some(f) = crate::discovery::running(db).await else {
         return;
     };
     let url = f.url.trim_end_matches('/');
@@ -2000,7 +2000,7 @@ pub(crate) async fn refresh_through_backend(
     db: &str,
     only: Option<&str>,
 ) -> Result<Option<BTreeSet<String>>> {
-    let Some(f) = daemon::running(db).await else {
+    let Some(f) = crate::discovery::running(db).await else {
         return Ok(None);
     };
     let (url, client, mut done) = (

@@ -16,8 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::future::BoxFuture;
 pub(crate) use hya_daemon::discovery::{
-    DiscoveredLaunch, DiscoveredRelay, Discovery, ProfileLaunchSource, log_path, paths,
-    read_discovery,
+    DiscoveredLaunch, Discovery, ProfileLaunchSource, log_path, paths, read_discovery,
 };
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
@@ -35,6 +34,7 @@ use crate::daemon_handoff::{
     owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request, send_json_with_fds,
     verify_peer_uid,
 };
+use crate::discovery::{holder, running};
 use crate::relay;
 use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build_id};
 use crate::signals::Signals;
@@ -73,7 +73,7 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
 pub(crate) fn current_launch() -> DiscoveredLaunch {
     let (profile_source, explicit_profile) = if let Some(p) = crate::app::config::cli_profile() {
         (ProfileLaunchSource::Cli, Some(p))
-    } else if let Some(p) = std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty()) {
+    } else if let Some(p) = crate::app::config::env_profile() {
         (ProfileLaunchSource::Env, Some(p))
     } else {
         (ProfileLaunchSource::Base, None)
@@ -105,56 +105,8 @@ impl Drop for DbLock {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Busy {
-    pub(crate) db: String,
-    pub(crate) paths: DatabasePaths,
-    pub(crate) holder_pid: Option<u32>,
-    pub(crate) discovery: Option<Discovery>,
-}
-
 fn pid_text(pid: Option<u32>) -> String {
     pid.map_or_else(|| "unknown".into(), |p| p.to_string())
-}
-
-pub(crate) fn holder(db: &str) -> std::io::Result<Option<Busy>> {
-    use std::fs::TryLockError;
-    let Some(paths) = crate::store::database_paths(db)? else {
-        return Ok(None);
-    };
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = match opts.open(&paths.lock) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let locked = |f: &std::fs::File| match f.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(e)) => Err(e),
-    };
-    if !locked(&file)? {
-        return Ok(None);
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let holder_pid = text.trim().parse().ok().filter(|p| *p > 0);
-    let discovery = read_discovery(&paths.discovery).filter(|d| Some(d.pid) == holder_pid);
-    if !locked(&file)? {
-        return Ok(None);
-    }
-    Ok(Some(Busy {
-        db: db.into(),
-        paths,
-        holder_pid,
-        discovery,
-    }))
 }
 
 pub(crate) fn connect_url(a: SocketAddr) -> String {
@@ -164,27 +116,6 @@ pub(crate) fn connect_url(a: SocketAddr) -> String {
         ip => ip,
     };
     format!("http://{}", SocketAddr::new(ip, a.port()))
-}
-
-pub(crate) async fn probe(url: &str, timeout: Duration) -> bool {
-    if !url.starts_with("http://") {
-        return false;
-    }
-    let Ok(c) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .build()
-    else {
-        return false;
-    };
-    let Ok(r) = c
-        .get(format!("{}/v2/health", url.trim_end_matches('/')))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    r.status() == 200 && r.json::<Value>().await.is_ok_and(|v| v["ok"] == true)
 }
 
 pub(crate) enum Writer {
@@ -253,15 +184,10 @@ pub(crate) struct Ready {
     pub(crate) started: bool,
 }
 
-pub(crate) async fn running(db: &str) -> Option<Discovery> {
-    let f = holder(db).ok()??.discovery?;
-    probe(&f.url, Duration::from_secs(2)).await.then_some(f)
-}
-
 /// `hya server list`: the running server of each profile, read from discovery files only.
 pub(crate) async fn cmd_server_list(json: bool) -> Result<()> {
     let mut rows = Vec::new();
-    for (profile, db) in crate::profile_dbs()? {
+    for (profile, db) in crate::app::config::state::profile_dbs()? {
         if let Some(f) = running(&db).await {
             rows.push((profile, db, f));
         }
@@ -281,19 +207,6 @@ pub(crate) async fn cmd_server_list(json: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn find_backend(
-    db: &str,
-) -> futures::future::BoxFuture<'_, Option<crate::bundle_tooling::cli::RunningBackend>> {
-    Box::pin(async move {
-        running(db)
-            .await
-            .map(|d| crate::bundle_tooling::cli::RunningBackend {
-                url: d.url,
-                pid: d.pid,
-            })
-    })
 }
 
 pub(crate) async fn start(spec: &DaemonSpec, wait: Duration) -> Result<Ready> {
@@ -453,9 +366,7 @@ fn spawn(
             "cloexec"
         );
     }
-    let dir = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    let dir = crate::app::config::env_path("HOME")
         .filter(|h| h.is_dir())
         .unwrap_or_else(|| PathBuf::from("/"));
     let mut cmd = Command::new(&spec.exe);
@@ -1064,7 +975,7 @@ pub(crate) async fn cmd_serve(
     // Phase A (for Tier 2 upgrade): pre-warm config/runtime/profile/relay config BEFORE
     // contacting $G_{old}$ so any non-DB error aborts cleanly while $G_{old}$ stays untouched.
     let (store, pre_cfg, mut adopted) = if let Some(ctl_sock) = upgrade_from {
-        crate::app::config::first_run_config_bootstrap(false)?;
+        crate::app::config::first_run_config_bootstrap()?;
         let _ = crate::app::config::state_profile()?;
         let _ = relay::host_config(&db, &rf);
         let yolo = flags.yolo;
@@ -1133,7 +1044,7 @@ pub(crate) async fn cmd_serve(
         let cfg = match pre_cfg {
             Some(c) => c,
             None => {
-                crate::app::config::first_run_config_bootstrap(false)?;
+                crate::app::config::first_run_config_bootstrap()?;
                 let c = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
                     .await?
                     .with_yolo(yolo);
@@ -2460,7 +2371,7 @@ mod tests {
         );
         assert_eq!(connect_url("[::]:80".parse().unwrap()), "http://[::1]:80");
         assert_eq!(human_duration(Duration::from_secs(3_725)), "1h 2m");
-        assert!(!probe("not a url", Duration::from_secs(1)).await);
+        assert!(!crate::discovery::probe("not a url", Duration::from_secs(1)).await);
         let spec = DaemonSpec {
             db: String::new(),
             flags: Default::default(),

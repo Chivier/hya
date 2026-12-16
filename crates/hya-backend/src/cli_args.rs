@@ -279,6 +279,20 @@ cli_enums! {
 
 pub(crate) type Cli = Root<Command>;
 
+impl Cli {
+    pub(crate) fn run_flags(&self) -> anyhow::Result<crate::app::RunFlags> {
+        Ok(crate::app::RunFlags {
+            model: merge_model_effort(self.model.clone(), self.effort.clone())?,
+            yolo: self.yolo,
+            runtime: crate::app::RuntimeFlags {
+                bare: self.bare,
+                bundles: self.bundles.clone(),
+                pure: self.pure,
+            },
+        })
+    }
+}
+
 macro_rules! root_commands {
     ($( $(#[$attr:meta])* $variant:ident $(($args:ty))? $({ $field:ident: $nested:ty })?, )* ; $($other:tt)*) => {
         cli_enums! {

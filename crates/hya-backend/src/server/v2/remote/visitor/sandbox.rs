@@ -55,7 +55,7 @@ fn root_dir(root: &Path) -> Result<File> {
     );
     for blocked in [
         std::env::var_os("HOME").map(PathBuf::from),
-        Some(crate::state_dir_path()),
+        Some(crate::app::config::state::state_dir_path()),
         Some(crate::app::config::active_config_path()),
     ]
     .into_iter()

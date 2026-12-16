@@ -104,7 +104,8 @@ fn id(s: &str) -> Result<&str> {
     Ok(s)
 }
 pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
-    let vault = Vault::new(crate::active_state_dir()?.join("remote-devices.v2"));
+    let vault =
+        Vault::new(crate::app::config::state::active_state_dir()?.join("remote-devices.v2"));
     let mut devices: Devices = vault.load()?.unwrap_or_default();
     let action = match args.command {
         Action::Join {
@@ -202,8 +203,8 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
                 db: String::new(),
                 backend: None,
                 resume: None,
-                flags: crate::run_flags(cli)?,
-                state_dir: crate::active_state_dir()?,
+                flags: cli.run_flags()?,
+                state_dir: crate::app::config::state::active_state_dir()?,
                 profile: Some(crate::app::config::state_profile()?),
                 connect: None,
                 connect_relay_ca: None,
@@ -220,12 +221,12 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
     };
     let url = if let Some(b) = &bridge {
         b.url()
-    } else if let Some(d) = daemon::running(db).await {
+    } else if let Some(d) = crate::discovery::running(db).await {
         d.url
     } else if matches!(action, Action::Enable { .. }) {
         let spec = daemon::DaemonSpec {
             db: db.into(),
-            flags: crate::run_flags(cli)?,
+            flags: cli.run_flags()?,
             allow_hosts: vec![],
             exe: std::env::current_exe()?,
         };

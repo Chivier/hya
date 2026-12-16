@@ -205,6 +205,16 @@ pub(crate) struct RunningBackend {
 pub(crate) type FindBackend =
     dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBackend>> + Sync;
 
+pub(crate) fn find_backend(db: &str) -> BoxFuture<'_, Option<RunningBackend>> {
+    Box::pin(async move {
+        let d = crate::discovery::running(db).await?;
+        Some(RunningBackend {
+            url: d.url,
+            pid: d.pid,
+        })
+    })
+}
+
 impl WriteScope {
     fn as_str(self) -> &'static str {
         match self {
@@ -811,7 +821,7 @@ async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow:
 /// refresh the other profiles' running servers too. The change itself already succeeded, so
 /// anything that goes wrong here only warns.
 pub(crate) async fn refresh_other_profiles(db: &str, fb: &FindBackend) {
-    let profiles = match crate::profile_dbs() {
+    let profiles = match crate::app::config::state::profile_dbs() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("warning: cannot list profiles to refresh their servers: {e:#}");

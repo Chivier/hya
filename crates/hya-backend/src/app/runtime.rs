@@ -654,9 +654,9 @@ pub(super) fn resolve_host_runtime_context(
         .parent()
         .context("the hya config file must have a parent directory")?
         .to_path_buf();
-    let state_dir =
-        std::path::absolute(crate::state_dir_path()).context("resolve the hya state directory")?;
-    let profile_state_dir = crate::profile_state_dir(&state_dir, &profile);
+    let state_dir = std::path::absolute(config::state::state_dir_path())
+        .context("resolve the hya state directory")?;
+    let profile_state_dir = config::state::profile_state_dir(&state_dir, &profile);
     Ok(HostRuntimeContext {
         profile,
         config_file,
