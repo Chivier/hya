@@ -1,12 +1,11 @@
 //! Conversions between `hya_domain` and `hya.v2` wire types, plus event replay and SSE/gRPC streaming.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::Write as _;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
@@ -32,7 +31,7 @@ use crate::app::pending::{InteractionClient, PendingEvent, PendingReceiver};
 use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
-use crate::server::{ServerState, SharedState, rlock, wlock};
+use crate::server::{ServerState, SharedState};
 
 pub(crate) fn finish_reason(f: FinishReason) -> i32 {
     use pb::FinishReason as R;
@@ -660,62 +659,6 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
 
 // --- Event Hub, Replay, SSE & gRPC Stream ---
 
-#[derive(Clone, Default)]
-pub(crate) struct FrameHub {
-    parents: Arc<RwLock<HashMap<SessionId, Option<SessionId>>>>,
-}
-impl FrameHub {
-    pub(crate) fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
-        if rlock(&self.parents).contains_key(&s) {
-            return;
-        }
-        wlock(&self.parents).entry(s).or_insert(p);
-    }
-    pub(crate) fn forget_session(&self, s: SessionId) {
-        wlock(&self.parents).remove(&s);
-    }
-    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
-        let mut p = wlock(&self.parents);
-        for s in sessions {
-            p.remove(s);
-        }
-    }
-    pub(crate) fn fast_parent(
-        &self,
-        st: &ServerState,
-        session: SessionId,
-    ) -> Option<Option<SessionId>> {
-        if let Some(&p) = rlock(&self.parents).get(&session) {
-            return Some(p);
-        }
-        st.store().cached_parent_fast(session)
-    }
-    pub(crate) fn fast_root(&self, st: &ServerState, session: SessionId) -> Option<SessionId> {
-        let mut cur = session;
-        for _ in 0..32 {
-            match self.fast_parent(st, cur)? {
-                Some(parent) => cur = parent,
-                None => return Some(cur),
-            }
-        }
-        None
-    }
-    pub(crate) async fn resolve_parent(
-        &self,
-        st: &ServerState,
-        session: SessionId,
-    ) -> Option<Option<SessionId>> {
-        if let Some(p) = self.fast_parent(st, session) {
-            return Some(p);
-        }
-        let proj = st.store().read_projection_core(session).await.ok()?;
-        proj.session.id?;
-        let p = proj.session.parent;
-        wlock(&self.parents).entry(session).or_insert(p);
-        Some(p)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StreamScope {
     Global {
@@ -948,9 +891,10 @@ fn bus_event_allowed_sync(
                 | Event::ModelSwitched { session, .. }
                 | Event::SessionPermissionModeSet { session, .. }
                 | Event::SessionArchived { session, .. }
-                | Event::SessionUnarchived { session, .. } => {
-                    st.frames.fast_parent(st, *session).map(|p| p.is_none())
-                }
+                | Event::SessionUnarchived { session, .. } => st
+                    .parents
+                    .fast_parent(st.store(), *session)
+                    .map(|p| p.is_none()),
                 _ => Some(false),
             }
         }
@@ -1331,7 +1275,7 @@ pub(crate) fn frame_stream(
 async fn is_descendant(st: &ServerState, mut session: SessionId, ancestor: SessionId) -> bool {
     let mut seen = std::collections::HashSet::new();
     while seen.insert(session) {
-        let Some(Some(parent)) = st.frames.resolve_parent(st, session).await else {
+        let Some(Some(parent)) = st.parents.resolve_parent(st.store(), session).await else {
             break;
         };
         if parent == ancestor {
@@ -1354,7 +1298,7 @@ async fn bus_frame_allowed(
                 session, parent, ..
             } = &env.event
             {
-                st.frames.record_parent(*session, *parent);
+                st.parents.record_parent(*session, *parent);
             }
             match bus_event_allowed_sync(st, scope, since_seq, env) {
                 Some(ok) => ok,
@@ -1409,7 +1353,7 @@ async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
         | Event::SessionPermissionModeSet { session, .. }
         | Event::SessionArchived { session, .. }
         | Event::SessionUnarchived { session, .. } => {
-            st.frames.resolve_parent(st, *session).await == Some(None)
+            st.parents.resolve_parent(st.store(), *session).await == Some(None)
         }
         _ => false,
     }
@@ -1441,7 +1385,7 @@ async fn session_matches(
         return cur == target;
     }
     for _ in 0..32 {
-        let Some(Some(parent)) = st.frames.resolve_parent(st, cur).await else {
+        let Some(Some(parent)) = st.parents.resolve_parent(st.store(), cur).await else {
             return false;
         };
         if parent == target {

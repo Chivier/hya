@@ -17,9 +17,11 @@ use std::path::PathBuf;
 use crate::app::control::ApiError;
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, OptionalFromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, patch, post, put};
 pub(crate) use hya_api::cursor::paginate;
@@ -30,16 +32,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::server::support::CatalogPlace;
-use crate::server::{ServerState, SharedState};
+use crate::server::{AppState, ServerState, SharedState, runtime};
+use runtime::{REMOVED_DIRECTORY_HEADER, removed_directory_header};
 
 pub use grpc::V2Grpc;
 
 pub(crate) type V2Res<T> = Result<Json<T>, V2Error>;
 pub(crate) type QMap = BTreeMap<String, String>;
-
-pub(crate) const REMOVED_DIRECTORY_HEADER: &str = "x-hya-directory";
-pub(crate) const REMOVED_DIRECTORY_HEADER_MESSAGE: &str =
-    "the x-hya-directory header is no longer supported; set the request's directory field";
 
 // Erase the function type before Axum builds its service stack. Each endpoint
 // still uses its original extractors, rejection handling and boxed response.
@@ -112,14 +111,24 @@ macro_rules! ep {
 }
 pub(crate) use {enum_i32, ep};
 
-pub(crate) fn removed_directory_header(headers: &HeaderMap) -> Result<(), V2Error> {
-    if headers.contains_key(REMOVED_DIRECTORY_HEADER) {
-        return Err(V2Error::invalid_argument(REMOVED_DIRECTORY_HEADER_MESSAGE));
+async fn admit_http(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
+    if let Err(err) = runtime::admit(&app.hosts, req.headers(), req.uri(), req.extensions())
+        .and_then(|()| removed_directory_header(req.headers()))
+    {
+        return err.into_response();
     }
-    Ok(())
+    req.extensions_mut().insert(app.handlers.clone());
+    remote::guard(&app.state, req, next).await
 }
 
-pub(super) fn router() -> Router<SharedState> {
+/// Build the full HTTP app: `/v2` routes behind the Host/browser admission guard.
+pub fn router(state: AppState) -> Router {
+    routes()
+        .with_state(state.server_state())
+        .layer(from_fn_with_state(state, admit_http))
+}
+
+fn routes() -> Router<SharedState> {
     fn any_b(h: Endpoint) -> MethodRouter<SharedState> {
         get(h).post(h).put(h).patch(h).delete(h)
     }
@@ -374,12 +383,6 @@ pub(crate) fn json_bytes_etag<T: Serialize>(
 }
 
 pub(crate) type V2Error = ApiError;
-
-impl ApiError {
-    pub(crate) fn grpc_status(&self) -> tonic::Status {
-        self.code.grpc_status(self.message.clone())
-    }
-}
 
 impl From<crate::core_kernel::CoreError> for V2Error {
     fn from(error: crate::core_kernel::CoreError) -> Self {

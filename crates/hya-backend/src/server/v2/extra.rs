@@ -20,11 +20,10 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, he
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, Stream, StreamExt, stream};
-use hashlink::LinkedHashMap;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
 use hya_native_v3_wire::domain::{
-    MessageId, MessageProjection, PartId, Projection, Role, SessionId, TodoItem, TodoStatus,
+    MessageId, MessageProjection, PartId, Role, SessionId, TodoItem, TodoStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -41,6 +40,7 @@ use crate::plugin::mcp::{
     McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager,
 };
 use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
+use crate::server::session_cache::MessagesQueryKey;
 use crate::server::{Origin, ServerState, SharedState, lock};
 use crate::tool::ToolPermission;
 use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
@@ -323,120 +323,7 @@ ep!(revoke_session_grant(st, path id as "grant", query req: pb::RevokeSessionGra
 
 // --- Messages & Todos ---
 
-const MAX_CACHED_MESSAGE_RESPONSES: usize = 64;
-const MAX_CACHED_MESSAGE_JSONS: usize = 1024;
 const MAX_CACHED_SINGLE_MESSAGE_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct MessagesQueryKey {
-    session: SessionId,
-    tail: u32,
-    before: String,
-    cursor: String,
-    limit: u32,
-}
-
-struct CachedResponse {
-    proj: Weak<Projection>,
-    last_seq: u64,
-    etag: String,
-    body: Bytes,
-}
-
-struct CachedMessage {
-    /// Exact projected message snapshot used to produce `json`. Comparing the
-    /// full `MessageProjection` prevents stale HTTP cache hits on same-ms
-    /// equal-length `TextReplace` or any other in-place part/metadata mutation.
-    message: MessageProjection,
-    json: Bytes,
-}
-
-#[derive(Default)]
-struct MessageCacheInner {
-    responses: LinkedHashMap<MessagesQueryKey, CachedResponse>,
-    messages: LinkedHashMap<(SessionId, MessageId), CachedMessage>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct MessageResponseCache {
-    inner: Arc<std::sync::Mutex<MessageCacheInner>>,
-}
-
-impl MessageResponseCache {
-    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
-        if sessions.is_empty() {
-            return;
-        }
-        let mut g = lock(&self.inner);
-        g.responses.retain(|k, _| !sessions.contains(&k.session));
-        g.messages.retain(|(s, _), _| !sessions.contains(s));
-    }
-
-    fn get_response(
-        &self,
-        key: &MessagesQueryKey,
-        proj: &Arc<Projection>,
-    ) -> Option<(Bytes, String)> {
-        let mut g = lock(&self.inner);
-        let entry = g.responses.to_back(key)?;
-        if entry.last_seq == proj.last_seq && Weak::ptr_eq(&entry.proj, &Arc::downgrade(proj)) {
-            Some((entry.body.clone(), entry.etag.clone()))
-        } else {
-            None
-        }
-    }
-
-    fn get_messages_batch(
-        &self,
-        session: SessionId,
-        slice: &[MessageProjection],
-        cacheable: &[bool],
-    ) -> Vec<Option<Bytes>> {
-        let mut g = lock(&self.inner);
-        slice
-            .iter()
-            .zip(cacheable)
-            .map(|(m, &can_cache)| {
-                if !can_cache {
-                    return None;
-                }
-                let entry = g.messages.to_back(&(session, m.id))?;
-                (entry.message == *m).then(|| entry.json.clone())
-            })
-            .collect()
-    }
-
-    fn put_response_and_messages(
-        &self,
-        session: SessionId,
-        new_messages: Vec<(MessageId, MessageProjection, Bytes)>,
-        key: MessagesQueryKey,
-        proj: &Arc<Projection>,
-        etag: String,
-        body: Bytes,
-    ) {
-        let mut g = lock(&self.inner);
-        for (id, message, json) in new_messages {
-            g.messages
-                .insert((session, id), CachedMessage { message, json });
-        }
-        while g.messages.len() > MAX_CACHED_MESSAGE_JSONS {
-            g.messages.pop_front();
-        }
-        g.responses.insert(
-            key,
-            CachedResponse {
-                proj: Arc::downgrade(proj),
-                last_seq: proj.last_seq,
-                etag,
-                body,
-            },
-        );
-        while g.responses.len() > MAX_CACHED_MESSAGE_RESPONSES {
-            g.responses.pop_front();
-        }
-    }
-}
 
 fn with_sid(sid: &str, m: &MessageProjection) -> pb::MessageInfo {
     let mut i = msg_info(m);
@@ -565,7 +452,7 @@ pub(super) async fn list_messages(
             .map_or_else(String::new, |pg| pg.cursor.clone()),
         limit: req.page.as_ref().map_or(0, |pg| pg.limit),
     };
-    if let Some((body, etag)) = st.msg_cache.get_response(&key, &p) {
+    if let Some((body, etag)) = st.cache.get_response(&key, &p) {
         return Ok(super::json_etag_response(&headers, &etag, body));
     }
     let (slice, page) = message_slice(&p.session.messages, &req)?;
@@ -583,7 +470,7 @@ pub(super) async fn list_messages(
             .iter()
             .map(|m| m.finish.is_some() || m.role != Role::Assistant)
             .collect();
-        let cached = st.msg_cache.get_messages_batch(s, slice, &cacheable);
+        let cached = st.cache.get_messages_batch(s, slice, &cacheable);
         let mut cap = 64usize;
         for hit in &cached {
             cap = cap.saturating_add(match hit {
@@ -627,7 +514,7 @@ pub(super) async fn list_messages(
     out.hash(&mut etag_hasher);
     let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
     let body = Bytes::from(out);
-    st.msg_cache
+    st.cache
         .put_response_and_messages(s, new_messages, key, &p, etag.clone(), body.clone());
     Ok(super::json_etag_response(&headers, &etag, body))
 }

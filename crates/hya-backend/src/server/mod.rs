@@ -3,16 +3,11 @@
 pub(crate) mod assembly;
 pub mod relay_host;
 mod runtime;
-use crate::app::control::publish_catalog_updated;
+mod session_cache;
 mod support;
 mod v2;
 
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-use axum::Router;
-use axum::extract::{Request, State};
-use axum::middleware::{Next, from_fn_with_state};
-use axum::response::{IntoResponse as _, Response};
+use std::sync::Arc;
 
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
@@ -26,13 +21,13 @@ pub(crate) use runtime::{
 };
 pub use runtime::{
     AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, Server, ServerReloadControl,
-    ShutdownReason, StreamShutdown, build,
+    ShutdownReason, StreamShutdown,
 };
-pub use v2::V2Grpc;
 pub(crate) use v2::catalog_scope;
 pub(crate) use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
+pub use v2::{V2Grpc, router};
 
 pub(crate) const MAX_TURN_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TURN_GRPC_MESSAGE_BYTES: usize = MAX_TURN_REQUEST_BYTES / 4 * 3;
@@ -64,53 +59,18 @@ macro_rules! with_lock {
 pub(crate) use {str_enum, with_lock};
 
 pub(crate) use crate::app::lock_unpoison as lock;
-pub(crate) fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    m.read().unwrap_or_else(PoisonError::into_inner)
-}
-pub(crate) fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    m.write().unwrap_or_else(PoisonError::into_inner)
-}
-
 // Background drivers share the routing state. AppState owns handler cancellation.
 type SharedState = Arc<ServerState>;
 
-async fn admit_http(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
-    if let Err(err) = runtime::admit(&app.hosts, req.headers(), req.uri(), req.extensions())
-        .and_then(|()| v2::removed_directory_header(req.headers()))
-    {
-        return err.into_response();
+/// Share the route table with the gRPC binding for unary HTTP-backed calls.
+#[must_use]
+pub fn build(app: AppState) -> Server {
+    let policy = app.hosts.clone();
+    let draining_peers = app.draining_peers.clone();
+    let inner = V2Grpc::new(app);
+    Server {
+        router: inner.http_router(),
+        grpc: runtime::GrpcHostGuard { inner, policy },
+        draining_peers,
     }
-    req.extensions_mut().insert(app.handlers.clone());
-    v2::remote::guard(&app.state, req, next).await
-}
-
-/// Build the full HTTP app: `/v2` routes behind the Host/browser admission guard.
-pub fn router(state: AppState) -> Router {
-    v2::router()
-        .with_state(state.server_state())
-        .layer(from_fn_with_state(state, admit_http))
-}
-
-pub(crate) fn spawn_background_drivers(
-    state: &SharedState,
-    busy_updates: tokio::sync::mpsc::UnboundedReceiver<runtime::BusyUpdate>,
-) {
-    runtime::spawn_busy_tracker(state, busy_updates);
-    let mut inv = state.engine.subscribe_catalog_scope_invalidations();
-    let notices = state.controls.catalog_updates.clone();
-    let meta_epoch = state.controls.metadata_epoch.clone();
-    state.spawn_background(async move {
-        use std::sync::atomic::Ordering;
-        use tokio::sync::broadcast::error::RecvError;
-        loop {
-            let project = match inv.recv().await {
-                Ok(crate::engine::ScopeKey::Project(p)) => Some(p),
-                Ok(_) | Err(RecvError::Lagged(_)) => None,
-                Err(RecvError::Closed) => break,
-            };
-            meta_epoch.fetch_add(1, Ordering::AcqRel);
-            publish_catalog_updated(&notices, project);
-        }
-    });
-    runtime::spawn_reaper(state.clone());
 }

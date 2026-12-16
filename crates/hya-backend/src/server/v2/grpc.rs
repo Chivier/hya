@@ -44,12 +44,16 @@ struct Binding {
 type Fields = Map<String, Value>;
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl V2Grpc {
+    pub(in crate::server) fn http_router(&self) -> axum::Router {
+        self.0.router.clone()
+    }
+
     #[must_use]
     pub fn new(app: AppState) -> Self {
         Self(Arc::new(Binding {
             hosts: (*app.hosts).clone(),
             state: app.server_state(),
-            router: crate::server::router(app),
+            router: super::router(app),
         }))
     }
 }

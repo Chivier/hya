@@ -1,6 +1,7 @@
 //! Consolidated server runtime: infra, host guard, ephemeral reaper, run registry, busy index, state.
 
 use super::SharedState;
+use super::session_cache::{SessionCache, SessionParents};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -34,10 +35,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tower::{Layer as _, ServiceExt as _};
+use tower::ServiceExt as _;
 
 use crate::app::config::user_settings::SettingsContext;
-use crate::app::control::publish_catalog_updated_gen;
+use crate::app::control::{publish_catalog_updated, publish_catalog_updated_gen};
 use crate::app::tasks::{TaskGroup, cancel_and_join, spawn_cancellable};
 use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager, pending};
 use crate::bundle_tooling::admin::BundleManager;
@@ -47,7 +48,7 @@ use crate::engine::{
     TurnDrainReport,
 };
 use crate::server::relay_host::RelayHost;
-use crate::server::v2::{V2Error, V2Grpc};
+use crate::server::v2::V2Grpc;
 use crate::server::{
     ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, v2, with_lock,
 };
@@ -84,7 +85,9 @@ pub trait ServerReloadControl: Send + Sync {
         &self,
         directory: Option<String>,
         binary: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<hya_api::v2::ReloadServerResponse, V2Error>> + Send + '_>>;
+    ) -> Pin<
+        Box<dyn Future<Output = Result<hya_api::v2::ReloadServerResponse, ApiError>> + Send + '_>,
+    >;
 
     /// Pause background filesystem-watch reloads until `ttl` elapses or
     /// [`Self::thaw_updates`] is called. Returns the effective clamped TTL in seconds.
@@ -370,18 +373,9 @@ impl StreamShutdown {
 
 #[derive(Clone)]
 pub struct Server {
-    router: Router,
-    grpc: GrpcHostGuard<V2Grpc>,
-    draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
-}
-
-#[must_use]
-pub fn build(app: AppState) -> Server {
-    Server {
-        router: crate::server::router(app.clone()),
-        draining_peers: Arc::clone(&app.draining_peers),
-        grpc: GrpcHostLayer(app.hosts.clone()).layer(V2Grpc::new(app)),
-    }
+    pub(super) router: Router,
+    pub(super) grpc: GrpcHostGuard<V2Grpc>,
+    pub(super) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
 }
 
 impl Server {
@@ -686,10 +680,10 @@ pub(crate) fn admit(
     h: &HeaderMap,
     uri: &Uri,
     ext: &Extensions,
-) -> Result<(), V2Error> {
+) -> Result<(), ApiError> {
     check_host(policy, h, uri, ext, false)
         .map(|_| ())
-        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
+        .map_err(|m| ApiError::new(Code::PermissionDenied, m))
 }
 pub(crate) fn percent_encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
     text.bytes()
@@ -703,21 +697,27 @@ pub(crate) fn percent_encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
         .collect()
 }
 
-#[derive(Clone, Debug)]
-struct GrpcHostLayer(Arc<HostPolicy>);
-impl<S> tower::Layer<S> for GrpcHostLayer {
-    type Service = GrpcHostGuard<S>;
-    fn layer(&self, inner: S) -> Self::Service {
-        GrpcHostGuard {
-            inner,
-            policy: self.0.clone(),
-        }
+pub(crate) const REMOVED_DIRECTORY_HEADER: &str = "x-hya-directory";
+pub(crate) const REMOVED_DIRECTORY_HEADER_MESSAGE: &str =
+    "the x-hya-directory header is no longer supported; set the request's directory field";
+
+pub(crate) fn removed_directory_header(headers: &HeaderMap) -> Result<(), ApiError> {
+    if headers.contains_key(REMOVED_DIRECTORY_HEADER) {
+        return Err(ApiError::invalid_argument(REMOVED_DIRECTORY_HEADER_MESSAGE));
+    }
+    Ok(())
+}
+
+impl ApiError {
+    pub(crate) fn grpc_status(&self) -> tonic::Status {
+        self.code.grpc_status(self.message.clone())
     }
 }
+
 #[derive(Clone, Debug)]
-pub(crate) struct GrpcHostGuard<S> {
-    inner: S,
-    policy: Arc<HostPolicy>,
+pub(super) struct GrpcHostGuard<S> {
+    pub(super) inner: S,
+    pub(super) policy: Arc<HostPolicy>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct GrpcAuthority(pub(crate) HeaderValue);
@@ -743,8 +743,8 @@ where
             req.extensions(),
             true,
         )
-        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
-        .and_then(|first| v2::removed_directory_header(req.headers()).map(|()| first));
+        .map_err(|m| ApiError::new(Code::PermissionDenied, m))
+        .and_then(|first| removed_directory_header(req.headers()).map(|()| first));
         match res {
             Err(err) => Box::pin(async move { Ok(err.grpc_status().into_http()) }),
             Ok(first) => {
@@ -885,7 +885,7 @@ with_lock!(SessionWatchers, |s| &s.0.watches => {
     }
 });
 
-pub(crate) fn spawn_reaper(state: SharedState) {
+fn spawn_reaper(state: SharedState) {
     let Some(mut checks) = state.watchers.claim_receiver() else {
         return;
     };
@@ -964,9 +964,7 @@ async fn reap(st: &ServerState, c: Check) {
             Ok((true, rem)) => {
                 r.2 = true;
                 st.engine.forget_deleted_session_scopes(&rem);
-                st.frames.forget_sessions(&rem);
-                st.msg_cache.forget_sessions(&rem);
-                st.session_cache.forget_sessions(&rem);
+                st.forget_sessions(&rem);
             }
             Ok((false, _)) => {
                 drop(r);
@@ -1286,16 +1284,13 @@ impl BusyIndex {
     }
 }
 
-pub(crate) fn spawn_busy_tracker(
-    state: &SharedState,
-    mut updates: mpsc::UnboundedReceiver<BusyUpdate>,
-) {
+fn spawn_busy_tracker(state: &SharedState, mut updates: mpsc::UnboundedReceiver<BusyUpdate>) {
     let tx = state.busy_updates.clone();
-    let frames = state.frames.clone();
+    let parents = state.parents.clone();
     let placement: Arc<SessionPlacementObserver> = Arc::new(move |c| {
         match c {
-            SessionPlacementChange::Created(s, par, _) => frames.record_parent(s, par),
-            SessionPlacementChange::Deleted(s) => frames.forget_session(s),
+            SessionPlacementChange::Created(s, par, _) => parents.record_parent(s, par),
+            SessionPlacementChange::Deleted(s) => parents.forget_session(s),
             SessionPlacementChange::Archived(_, _, _) => {}
         }
         let _ = tx.send(BusyUpdate::Placement(c));
@@ -1370,6 +1365,29 @@ pub(crate) fn spawn_busy_tracker(
     });
 }
 
+fn spawn_background_drivers(
+    state: &SharedState,
+    busy_updates: mpsc::UnboundedReceiver<BusyUpdate>,
+) {
+    spawn_busy_tracker(state, busy_updates);
+    let mut inv = state.engine.subscribe_catalog_scope_invalidations();
+    let notices = state.controls.catalog_updates.clone();
+    let meta_epoch = state.controls.metadata_epoch.clone();
+    state.spawn_background(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let project = match inv.recv().await {
+                Ok(crate::engine::ScopeKey::Project(p)) => Some(p),
+                Ok(_) | Err(RecvError::Lagged(_)) => None,
+                Err(RecvError::Closed) => break,
+            };
+            meta_epoch.fetch_add(1, Ordering::AcqRel);
+            publish_catalog_updated(&notices, project);
+        }
+    });
+    spawn_reaper(state.clone());
+}
+
 // --- AppState, AppStateBuilder, ServerState ---
 
 #[derive(Clone)]
@@ -1387,9 +1405,8 @@ pub struct AppStateBuilder {
 pub struct ServerState {
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
-    pub(crate) frames: v2::convert::FrameHub,
-    pub(crate) msg_cache: v2::extra::MessageResponseCache,
-    pub(crate) session_cache: v2::core::SessionMetadataCache,
+    pub(super) parents: SessionParents,
+    pub(super) cache: Arc<SessionCache>,
     pub engine: Arc<SessionEngine>,
     pub agent: Arc<AgentSpec>,
     pub(crate) runs: RunRegistry,
@@ -1479,9 +1496,8 @@ impl AppState {
             state: ServerState {
                 tasks: handlers.tasks.clone(),
                 stop: handlers.stop.clone(),
-                frames: v2::convert::FrameHub::default(),
-                msg_cache: v2::extra::MessageResponseCache::default(),
-                session_cache: v2::core::SessionMetadataCache::default(),
+                parents: SessionParents::default(),
+                cache: Arc::default(),
                 runs: RunRegistry::default(),
                 controls: HostControls {
                     permissions: pending::PermissionRequests::new(store),
@@ -1564,7 +1580,7 @@ macro_rules! builder_with {
 impl AppStateBuilder {
     pub fn build(self) -> AppState {
         let state = Arc::new(self.state);
-        crate::server::spawn_background_drivers(&state, self.busy_updates);
+        spawn_background_drivers(&state, self.busy_updates);
         AppState {
             handlers: self.handlers,
             state,
@@ -1611,33 +1627,41 @@ impl ServerState {
         *lock(&self.default_agent) = agent;
     }
 
+    fn forget_sessions(&self, sessions: &[SessionId]) {
+        self.parents.forget_sessions(sessions);
+        self.cache.forget_sessions(sessions);
+    }
+
     pub(crate) fn store(&self) -> &SessionStore {
         self.engine.store()
     }
-    pub(crate) async fn proj(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
+    pub(crate) async fn proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.engine.read_projection_shared(s).await?)
     }
-    pub(crate) async fn proj_core(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
+    pub(crate) async fn proj_core(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.store().read_projection_core(s).await?)
     }
-    pub(crate) async fn require_session(&self, s: SessionId) -> Result<(), V2Error> {
+    pub(crate) async fn require_session(&self, s: SessionId) -> Result<(), ApiError> {
         if self.engine.session_exists(s).await? {
             Ok(())
         } else {
-            Err(V2Error::session_not_found(&s.to_string()))
+            Err(ApiError::session_not_found(&s.to_string()))
         }
     }
-    pub(crate) async fn require_proj(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
+    pub(crate) async fn require_proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
         let p = self.proj(s).await?;
         if p.session.id.is_none() {
-            return Err(V2Error::session_not_found(&s.to_string()));
+            return Err(ApiError::session_not_found(&s.to_string()));
         }
         Ok(p)
     }
-    pub(crate) async fn require_proj_core(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
+    pub(crate) async fn require_proj_core(
+        &self,
+        s: SessionId,
+    ) -> Result<Arc<Projection>, ApiError> {
         let p = self.proj_core(s).await?;
         if p.session.id.is_none() {
-            return Err(V2Error::session_not_found(&s.to_string()));
+            return Err(ApiError::session_not_found(&s.to_string()));
         }
         Ok(p)
     }
@@ -1655,12 +1679,12 @@ impl ServerState {
     }
     pub(crate) async fn interactive<T>(
         &self,
-        op: impl Future<Output = Result<T, V2Error>>,
-    ) -> Result<T, V2Error> {
+        op: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
         let _p = self
             .interactive
             .try_acquire()
-            .map_err(|_| V2Error::unavailable("interactive request capacity exhausted"))?;
+            .map_err(|_| ApiError::unavailable("interactive request capacity exhausted"))?;
         self.store().with_interactive_reads(op).await
     }
     pub(crate) fn spawn_background(&self, fut: impl Future<Output = ()> + Send + 'static) {
@@ -1817,7 +1841,10 @@ impl ServerState {
     }
     /// Return whether `session` is a root session (has no parent).
     pub(crate) async fn is_root_session(&self, session: SessionId) -> bool {
-        matches!(self.frames.resolve_parent(self, session).await, Some(None))
+        matches!(
+            self.parents.resolve_parent(self.store(), session).await,
+            Some(None)
+        )
     }
     pub(crate) fn set_reload_control(&self, control: Arc<dyn ServerReloadControl>) {
         let _ = self.reload_control.set(control);
@@ -1896,9 +1923,7 @@ impl ServerState {
         let deleted = self.engine.delete_session(session).await?;
         if deleted {
             deleting.deleted();
-            self.frames.forget_sessions(&sessions);
-            self.msg_cache.forget_sessions(&sessions);
-            self.session_cache.forget_sessions(&sessions);
+            self.forget_sessions(&sessions);
         }
         Ok(deleted)
     }
