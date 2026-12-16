@@ -166,8 +166,10 @@ The environment variable `HYA_JOB_ID` holds the job id.
   and rejects `tty: true` and `timeout`. Bash reports the flag as `metadata.service`.
   Check readiness in a separate foreground call, for example by curling the server's port.
 - **Managed jobs.** A session can have up to 16 running jobs. Session archive and
-  graceful `hya server` shutdown stop all tracked jobs, including services. While hya
-  supervises a service, `job` can list, wait for, and stop it.
+  graceful `hya server` shutdown stop all tracked jobs, including services.
+  When you delete a session, the server stops tracked jobs in that session and
+  its children and waits for their final event writes before removing the sessions.
+  While hya supervises a service, `job` can list, wait for, and stop it.
 - **Output notices (`notify`).** `{"command":"npm run dev","background":true,"notify":"ready|error"}`
   watches the job's output while it runs. Each output line that matches the regex
   ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
