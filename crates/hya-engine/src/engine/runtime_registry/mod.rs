@@ -501,6 +501,7 @@ impl RuntimeSource {
         with_schemas(schemas: Vec<SourceSchema>)
     );
     getters!(val pub is_stateful -> bool : stateful;);
+    getters!(val pub declaration_digest -> [u8; 32] : declaration_digest;);
     getters! {
         pub id -> &RuntimeSourceId : id;
         pub permission_modes -> &[RuntimePermissionMode] : permission_modes;

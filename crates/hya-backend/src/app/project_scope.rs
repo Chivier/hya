@@ -20,7 +20,7 @@ use crate::app::project_bundles::{
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
-use crate::app::runtime_reconcile::{ReconcileError, RuntimeReconciler};
+use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};

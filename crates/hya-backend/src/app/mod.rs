@@ -58,6 +58,7 @@ pub(crate) mod provider_login;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
 mod runtime_reconcile;
+mod runtime_source;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
 pub(crate) mod startup_trace;
 pub(crate) mod tasks;

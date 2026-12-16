@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::app::runtime_reconcile::{PreparedResult, ReconcileError, SourceId, update_bytes};
+use crate::app::runtime_source::{PreparedResult, ReconcileError, SourceId, update_bytes};
 use crate::engine::hooks::{self as eh, ChatParamsHook, GUARD_FAILED_SAFE, HostHook, HostToolHook};
 use crate::engine::runtime_registry::RuntimeSourceSkill;
 use crate::engine::{self as eng, HookPoint, NativeHook, RuntimeSource, RuntimeSourceExport};
@@ -481,7 +481,7 @@ pub(crate) async fn prepare_plugin_source(id: SourceId, spec: PluginSpec) -> Pre
     if let Some(e) = fails.into_values().next() {
         return Err((id, format!("PLUGIN_START_FAILED: {e}")));
     }
-    prepared_plugin_host_with_digest(host).map_err(|e| (id, e.to_string()))
+    prepared_plugin_host(host).map_err(|e| (id, e.to_string()))
 }
 
 pub(crate) fn parse_skill_contribution(
@@ -515,12 +515,6 @@ pub(crate) fn parse_skill_contribution(
 }
 
 pub(crate) fn prepared_plugin_host(host: PluginHost) -> Result<RuntimeSource, ReconcileError> {
-    prepared_plugin_host_with_digest(host).map(|(s, _)| s)
-}
-
-fn prepared_plugin_host_with_digest(
-    host: PluginHost,
-) -> Result<(RuntimeSource, [u8; 32]), ReconcileError> {
     let plugin = host.prepared_plugins().into_iter().next().ok_or_else(|| {
         ReconcileError::InvalidPrepared("plugin host has no prepared plugin".into())
     })?;
@@ -570,12 +564,9 @@ fn prepared_plugin_host_with_digest(
     let d: [u8; 32] = digest.finalize().into();
     let src = RuntimeSource::new(SourceId::plugin(plugin.id()), d, owner.clone(), exports)
         .with_skills(skills);
-    Ok((
-        if !contribs.hooks.is_empty() {
-            src.with_hooks(owner)
-        } else {
-            src
-        },
-        d,
-    ))
+    Ok(if contribs.hooks.is_empty() {
+        src
+    } else {
+        src.with_hooks(owner)
+    })
 }

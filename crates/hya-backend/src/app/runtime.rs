@@ -20,9 +20,8 @@ use crate::app::installed_bundle_refresh::{
 use crate::app::project_plugins::ProjectPluginSettings;
 use crate::app::project_scope::RuntimePermissions;
 use crate::app::provider_kinds::ProviderKinds;
-use crate::app::runtime_reconcile::{
-    DesiredSource, RuntimeMcpControl, RuntimeReconciler, SourceId,
-};
+use crate::app::runtime_reconcile::{DesiredSource, RuntimeMcpControl, RuntimeReconciler};
+use crate::app::runtime_source::SourceId;
 use crate::app::{
     InstalledBundleRefresh, ProjectScopeRefresh, ProviderManager, bundle_registry_path, code_mode,
     plugins, startup_trace,
