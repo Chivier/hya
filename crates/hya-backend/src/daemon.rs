@@ -35,9 +35,9 @@ use crate::daemon_handoff::{
     owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request, send_json_with_fds,
     verify_peer_uid,
 };
-use crate::headless::HangupSignals;
 use crate::relay;
 use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build_id};
+use crate::signals::Signals;
 use crate::store::{DatabasePaths, DelegatedWriteTransport, MigrationCompat, SessionStore};
 
 pub(crate) const EXIT_DB_IN_USE: i32 = 75;
@@ -236,6 +236,17 @@ pub(crate) struct DaemonSpec {
     pub(crate) exe: PathBuf,
 }
 
+impl DaemonSpec {
+    fn paths(&self) -> Result<DatabasePaths> {
+        crate::store::database_paths(&self.db)?.with_context(|| {
+            format!(
+                "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
+                self.db
+            )
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Ready {
     pub(crate) discovery: Discovery,
@@ -294,12 +305,7 @@ pub(crate) async fn start_with_relay(
     rf: &RelayFlags,
     wait: Duration,
 ) -> Result<Ready> {
-    let Some(paths) = crate::store::database_paths(&spec.db)? else {
-        bail!(
-            "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
-            spec.db
-        );
-    };
+    let paths = spec.paths()?;
     if let Some(d) = paths.lock.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -308,11 +314,6 @@ pub(crate) async fn start_with_relay(
         tokio::time::Instant::now(),
     );
     let (mut child, mut poll) = (None::<Child>, Duration::from_millis(1));
-    let reap = |mut c: Child| {
-        std::thread::spawn(move || {
-            let _ = c.wait();
-        });
-    };
     loop {
         if let Some(discovery) = running(&spec.db).await {
             let started = child.as_ref().is_some_and(|c| c.id() == discovery.pid);
@@ -333,12 +334,7 @@ pub(crate) async fn start_with_relay(
             }
         }
         if child.is_none() && holder(&spec.db)?.is_none() {
-            let (ours, rd) = spawn(spec, rf, &paths.log, None)?;
-            let read = tokio::task::spawn_blocking(move || {
-                let mut line = String::new();
-                let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
-                serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
-            });
+            let (ours, read) = spawn(spec, rf, &paths.log, None)?;
             if let Ok(Ok(Some(discovery))) = tokio::time::timeout_at(dl, read).await {
                 reap(ours);
                 return Ok(Ready {
@@ -424,12 +420,18 @@ pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+fn reap(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 fn spawn(
     spec: &DaemonSpec,
     r: &RelayFlags,
     log: &Path,
     upgrade_from: Option<&Path>,
-) -> Result<(Child, OwnedFd)> {
+) -> Result<(Child, tokio::task::JoinHandle<Option<Discovery>>)> {
     let mut file = open_log(log)?;
     let _ = writeln!(
         file,
@@ -527,7 +529,12 @@ fn spawn(
         .spawn()
         .with_context(|| format!("start {} serve", spec.exe.display()))?;
     drop(wr);
-    Ok((ch, rd))
+    let read = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
+        serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
+    });
+    Ok((ch, read))
 }
 
 /// Take the readiness pipe named by [`READY_FD_ENV`] and remove the
@@ -603,12 +610,7 @@ pub(crate) async fn upgrade_with_relay(
     rf: &RelayFlags,
     wait: Duration,
 ) -> Result<Option<Ready>> {
-    let Some(paths) = crate::store::database_paths(&spec.db)? else {
-        bail!(
-            "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
-            spec.db
-        );
-    };
+    let paths = spec.paths()?;
     if !paths.control_socket.exists() {
         return Ok(None);
     }
@@ -616,17 +618,7 @@ pub(crate) async fn upgrade_with_relay(
         std::fs::create_dir_all(d)?;
     }
     let dl = tokio::time::Instant::now() + wait;
-    let (mut child, rd) = spawn(spec, rf, &paths.log, Some(&paths.control_socket))?;
-    let read = tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
-        serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
-    });
-    let reap = |mut c: Child| {
-        std::thread::spawn(move || {
-            let _ = c.wait();
-        });
-    };
+    let (mut child, read) = spawn(spec, rf, &paths.log, Some(&paths.control_socket))?;
     match tokio::time::timeout_at(dl, read).await {
         Ok(Ok(Some(discovery))) => {
             reap(child);
@@ -815,6 +807,44 @@ impl DrainControlHandler for ServerDrainHandler {
                 unpinned_sessions: tree,
             }
         })
+    }
+}
+
+async fn reply_error(stream: &mut UnixStream, code: &str, message: String) {
+    let error = ControlResponse::Error {
+        code: code.into(),
+        message,
+    };
+    let _ = send_json_with_fds(stream, &error, &[]).await;
+}
+
+// Evaluate both before quiescing and after suspending peers. The session count
+// can change in between. Breaking migrations take precedence over codec errors.
+fn drain_required(
+    migration_class: MigrationCompat,
+    schema_version: i64,
+    event_codec_version: u32,
+    total_pinned: usize,
+) -> Option<(&'static str, String)> {
+    if total_pinned == 0 {
+        None
+    } else if migration_class == MigrationCompat::BreakingRequiresDrain {
+        Some((
+            "schema_migration_requires_drain",
+            format!(
+                "successor requires a breaking schema migration to v{schema_version} while {total_pinned} active session(s) are pinned"
+            ),
+        ))
+    } else if event_codec_version < SessionStore::EVENT_CODEC_VERSION {
+        Some((
+            "codec_downgrade_requires_drain",
+            format!(
+                "successor event codec v{event_codec_version} is older than running codec v{} while {total_pinned} active session(s) are pinned",
+                SessionStore::EVENT_CODEC_VERSION
+            ),
+        ))
+    } else {
+        None
     }
 }
 
@@ -1024,7 +1054,7 @@ pub(crate) async fn cmd_serve(
 ) -> Result<()> {
     let relay_settings = relay::settings(&rf)?;
     let hosts = crate::cli_args::serve_host_policy(&bind, &allow_hosts)?;
-    let mut signals = HangupSignals::install()?;
+    let mut signals = Signals::install()?;
     crate::app::startup_trace::mark("backend_start", None);
 
     let instance_id = uuid::Uuid::now_v7().to_string();
@@ -1535,15 +1565,7 @@ pub(crate) async fn cmd_serve(
                                         ..
                                     } => {
                                         if st.is_draining() {
-                                            let _ = send_json_with_fds(
-                                                &mut stream,
-                                                &ControlResponse::Error {
-                                                    code: "already_draining".into(),
-                                                    message: "server is already draining".into(),
-                                                },
-                                                &[],
-                                            )
-                                            .await;
+                                            reply_error(&mut stream, "already_draining", "server is already draining".into()).await;
                                             return;
                                         }
                                         let _ = tx
@@ -1565,15 +1587,7 @@ pub(crate) async fn cmd_serve(
                                     }
                                     ControlRequest::HandoffCommit { .. }
                                     | ControlRequest::HandoffAbort { .. } => {
-                                        let _ = send_json_with_fds(
-                                            &mut stream,
-                                            &ControlResponse::Error {
-                                                code: "invalid_state".into(),
-                                                message: "unexpected handoff control message".into(),
-                                            },
-                                            &[],
-                                        )
-                                        .await;
+                                        reply_error(&mut stream, "invalid_state", "unexpected handoff control message".into()).await;
                                     }
                                 }
                             });
@@ -1696,33 +1710,22 @@ pub(crate) async fn cmd_serve(
                     min_protocol_version,
                     max_protocol_version,
                 ) else {
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "protocol_mismatch".into(),
-                            message: format!(
+                    reply_error(&mut stream, "protocol_mismatch", format!(
                                 "unsupported handoff protocol {protocol_version} (supported {HANDOFF_MIN_PROTOCOL_VERSION}..={HANDOFF_MAX_PROTOCOL_VERSION})"
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
+                            )).await;
                     main_lis = cur_main;
                     extra_lis = cur_extra;
                     continue;
                 };
                 let negotiated_capabilities = negotiate_capabilities(&capabilities);
                 if schema_version < SessionStore::compiled_schema_version() {
-                    let _ = send_json_with_fds(
+                    reply_error(
                         &mut stream,
-                        &ControlResponse::Error {
-                            code: "schema_downgrade".into(),
-                            message: format!(
-                                "successor schema {schema_version} is older than running schema {}",
-                                SessionStore::compiled_schema_version()
-                            ),
-                        },
-                        &[],
+                        "schema_downgrade",
+                        format!(
+                            "successor schema {schema_version} is older than running schema {}",
+                            SessionStore::compiled_schema_version()
+                        ),
                     )
                     .await;
                     main_lis = cur_main;
@@ -1736,49 +1739,23 @@ pub(crate) async fn cmd_serve(
                 let pre_pinned = collect_pinned_sessions(rt.app_state()).await;
                 let inherited_pinned_count = draining_peers.pinned_session_count();
                 let pre_total_pinned = pre_pinned.len() + inherited_pinned_count;
-                if migration_class == MigrationCompat::BreakingRequiresDrain && pre_total_pinned > 0
-                {
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "schema_migration_requires_drain".into(),
-                            message: format!(
-                                "successor requires a breaking schema migration to v{schema_version} while {pre_total_pinned} active session(s) are pinned"
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
-                    main_lis = cur_main;
-                    extra_lis = cur_extra;
-                    continue;
-                }
-                if event_codec_version < SessionStore::EVENT_CODEC_VERSION && pre_total_pinned > 0 {
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "codec_downgrade_requires_drain".into(),
-                            message: format!(
-                                "successor event codec v{event_codec_version} is older than running codec v{} while {pre_total_pinned} active session(s) are pinned",
-                                SessionStore::EVENT_CODEC_VERSION
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
+                if let Some((code, message)) = drain_required(
+                    migration_class,
+                    schema_version,
+                    event_codec_version,
+                    pre_total_pinned,
+                ) {
+                    reply_error(&mut stream, code, message).await;
                     main_lis = cur_main;
                     extra_lis = cur_extra;
                     continue;
                 }
 
                 let Some(owner) = rt.owner_run_id() else {
-                    let _ = send_json_with_fds(
+                    reply_error(
                         &mut stream,
-                        &ControlResponse::Error {
-                            code: "no_owner".into(),
-                            message: "server does not hold a runtime owner claim".into(),
-                        },
-                        &[],
+                        "no_owner",
+                        "server does not hold a runtime owner claim".into(),
                     )
                     .await;
                     main_lis = cur_main;
@@ -1795,13 +1772,10 @@ pub(crate) async fn cmd_serve(
                 };
                 if suspended.len() + 1 + usize::from(cur_extra.is_some()) > MAX_HANDOFF_FDS {
                     resume_after_abort(suspended);
-                    let _ = send_json_with_fds(
+                    reply_error(
                         &mut stream,
-                        &ControlResponse::Error {
-                            code: "too_many_peers".into(),
-                            message: "too many draining peers to transfer".into(),
-                        },
-                        &[],
+                        "too_many_peers",
+                        "too many draining peers to transfer".into(),
                     )
                     .await;
                     main_lis = cur_main;
@@ -1811,15 +1785,7 @@ pub(crate) async fn cmd_serve(
                 let quiesce_guard = match rt.app_state().store().quiesce_for_handoff(owner).await {
                     Ok(g) => g,
                     Err(err) => {
-                        let _ = send_json_with_fds(
-                            &mut stream,
-                            &ControlResponse::Error {
-                                code: "quiesce_failed".into(),
-                                message: err.to_string(),
-                            },
-                            &[],
-                        )
-                        .await;
+                        reply_error(&mut stream, "quiesce_failed", err.to_string()).await;
                         resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
@@ -1831,15 +1797,7 @@ pub(crate) async fn cmd_serve(
                     Ok(l) => l,
                     Err(err) => {
                         let _ = quiesce_guard.abort();
-                        let _ = send_json_with_fds(
-                            &mut stream,
-                            &ControlResponse::Error {
-                                code: "drain_bind_failed".into(),
-                                message: err.to_string(),
-                            },
-                            &[],
-                        )
-                        .await;
+                        reply_error(&mut stream, "drain_bind_failed", err.to_string()).await;
                         resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
@@ -1853,38 +1811,14 @@ pub(crate) async fn cmd_serve(
                         .iter()
                         .map(|(meta, _)| meta.pinned_sessions.len())
                         .sum::<usize>();
-                if migration_class == MigrationCompat::BreakingRequiresDrain && total_pinned > 0 {
+                if let Some((code, message)) = drain_required(
+                    migration_class,
+                    schema_version,
+                    event_codec_version,
+                    total_pinned,
+                ) {
                     let _ = quiesce_guard.abort();
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "schema_migration_requires_drain".into(),
-                            message: format!(
-                                "successor requires a breaking schema migration to v{schema_version} while {total_pinned} active session(s) are pinned"
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
-                    resume_after_abort(suspended);
-                    main_lis = cur_main;
-                    extra_lis = cur_extra;
-                    continue;
-                }
-                if event_codec_version < SessionStore::EVENT_CODEC_VERSION && total_pinned > 0 {
-                    let _ = quiesce_guard.abort();
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "codec_downgrade_requires_drain".into(),
-                            message: format!(
-                                "successor event codec v{event_codec_version} is older than running codec v{} while {total_pinned} active session(s) are pinned",
-                                SessionStore::EVENT_CODEC_VERSION
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
+                    reply_error(&mut stream, code, message).await;
                     resume_after_abort(suspended);
                     main_lis = cur_main;
                     extra_lis = cur_extra;
@@ -2330,13 +2264,13 @@ pub(crate) async fn cmd_server_action(
                 out.push_str(l);
                 out.push('\n');
             }
-            crate::admin::write_stdout_ok(out.as_bytes(), "write server log output")?;
+            crate::cli_io::write_stdout_ok(out.as_bytes(), "write server log output")?;
             if !follow {
                 return Ok(());
             }
             let mut pos = std::fs::metadata(&path).map_or(text.len() as u64, |m| m.len());
             let (mut sigs, mut tick) = (
-                HangupSignals::install()?,
+                Signals::install()?,
                 tokio::time::interval(Duration::from_millis(200)),
             );
             loop {

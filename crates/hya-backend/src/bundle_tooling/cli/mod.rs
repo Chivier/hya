@@ -1033,7 +1033,7 @@ async fn verify(
         if let Some(sd) = src_dig {
             obj["source_digest"] = sd.into();
         }
-        println!("{}", serde_json::to_string_pretty(&obj)?);
+        crate::cli_io::print_json(&obj)?;
     } else {
         println!(
             "verified {} {}\nformat={fmt}\nkind={}",

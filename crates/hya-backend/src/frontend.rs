@@ -740,7 +740,7 @@ pub(crate) async fn run_with_bridge(
 
     let log_file = req.state_dir.join("hya.log");
     let log = std::fs::create_dir_all(&req.state_dir).and_then(|()| daemon::open_log(&log_file))?;
-    let mut signals = crate::headless::HangupSignals::install()?;
+    let mut signals = crate::signals::Signals::install()?;
     let launch_dir = tempfile::Builder::new().prefix("hya-launch-").tempdir()?;
     #[cfg(unix)]
     {
@@ -1162,7 +1162,7 @@ async fn run_tui(
     b: &BackendLink,
     profile: Option<&str>,
     web_slot: &Arc<tokio::sync::Mutex<Option<Child>>>,
-    signals: &mut crate::headless::HangupSignals,
+    signals: &mut crate::signals::Signals,
     tmp: &Path,
 ) -> Result<TuiRunOutcome> {
     ensure!(

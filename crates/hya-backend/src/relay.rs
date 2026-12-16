@@ -82,7 +82,7 @@ pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
 pub(crate) fn read_target_line(prompt: &str) -> Result<String> {
     let (stdin, mut line) = (std::io::stdin(), String::new());
     if stdin.is_terminal() {
-        crate::admin::read_secret_prompt(&format!("{prompt} (input hidden): "), &mut line)?;
+        crate::cli_io::read_secret_prompt(&format!("{prompt} (input hidden): "), &mut line)?;
     } else {
         stdin.lock().read_line(&mut line)?;
     }
@@ -559,7 +559,7 @@ pub(crate) async fn serve_bridge(
     json: bool,
     stdin_closed: CancellationToken,
 ) -> Result<()> {
-    let mut signals = crate::headless::HangupSignals::install()?;
+    let mut signals = crate::signals::Signals::install()?;
     if json {
         println!(
             "{}",
@@ -615,7 +615,7 @@ pub(crate) async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     }
     let prefix = cfg.prefix().to_owned();
     let (addr, serve) = RelayServer::bind(cfg, async {
-        match crate::headless::HangupSignals::install() {
+        match crate::signals::Signals::install() {
             Ok(mut s) => {
                 s.recv_sig().await;
             }
@@ -728,7 +728,7 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
     if args.json {
         let ij =
             idle.map(|(s, c)| jobj! { "survived_secs": s, "cut_secs": c, "scope": IDLE_SCOPE });
-        crate::admin::print_json(
+        crate::cli_io::print_json(
             &jobj! { "target": shown, "secure": addr.is_secure(), "reachable": reach, "grpc": pj(&grpc), "ws": pj(&ws), "prefix_ok": prefix_ok, "recommended_transport": rec, "advice": advice, "idle": ij },
         )?;
     } else {

@@ -30,6 +30,7 @@ use crate::bundle_tooling::registry::{
     find_profile, parse_sha256, pin_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
+use crate::cli_io::print_json;
 use anyhow::{Context as _, bail, ensure};
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use semver::Version;
@@ -87,10 +88,6 @@ pub(super) struct RegOpts<'a> {
     pub(super) cli_activation: Option<(&'a str, &'a FindBackend)>,
 }
 
-fn print_json(v: &impl serde::Serialize) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
-    Ok(())
-}
 pub(super) fn report_self_check(chk: SelfCheck) {
     match chk {
         SelfCheck::None => println!("self-check: none declared"),

@@ -243,7 +243,7 @@ fn masked_key(prompt: &str) -> Result<String> {
     #[cfg(unix)]
     {
         let mut input = io::stdin().lock();
-        let _guard = super::hidden_terminal::EchoOff::new(true).context("disable terminal echo")?;
+        let _guard = crate::cli_io::EchoOff::new(true).context("disable terminal echo")?;
         let mut output = io::stderr().lock();
         write!(output, "{prompt}")?;
         output.flush()?;

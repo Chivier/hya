@@ -1,4 +1,4 @@
-//! Headless execution: signals, runtime composition, JSONL streaming, routed SDK, and drivers.
+//! Headless execution, runtime composition, JSONL streaming, routed SDK and drivers.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Read as _, Write};
@@ -8,110 +8,17 @@ use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Projection, SessionId};
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
 use crate::cli_args::Cli;
 use crate::engine::{AgentSpec, CreateSession, render_transcript};
-use crate::plugin::child_io::exit_with_child_cleanup;
+use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::{bundle_cli, daemon, jobj};
 
 const POLL: Duration = Duration::from_millis(250);
-const SIGQUIT_EXIT_CODE: i32 = 128 + libc::SIGQUIT;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StopSignal {
-    Interrupt,
-    Terminate,
-}
-impl StopSignal {
-    fn cause(self) -> FinishCause {
-        if self == Self::Interrupt {
-            FinishCause::UserCancel
-        } else {
-            FinishCause::Shutdown
-        }
-    }
-    fn code(self) -> i32 {
-        if self == Self::Interrupt { 130 } else { 143 }
-    }
-}
-pub(crate) fn exit_stopped(s: StopSignal) -> ! {
-    let _ = std::io::stdout().flush();
-    exit_with_child_cleanup(s.code());
-}
-pub(crate) fn exit_if_stopped(s: Option<StopSignal>) {
-    if let Some(s) = s {
-        exit_stopped(s);
-    }
-}
-
-pub(crate) struct Signals {
-    int: Signal,
-    term: Signal,
-    quit: Signal,
-    hup: Option<Signal>,
-}
-pub(crate) type StopSignals = Signals;
-pub(crate) type HangupSignals = Signals;
-
-impl Signals {
-    pub(crate) fn install() -> Result<Self> {
-        Ok(Self {
-            int: signal(SignalKind::interrupt())?,
-            term: signal(SignalKind::terminate())?,
-            quit: signal(SignalKind::quit())?,
-            hup: signal(SignalKind::hangup()).ok(),
-        })
-    }
-    pub(crate) async fn recv(&mut self) -> StopSignal {
-        if self.recv_sig().await == libc::SIGINT {
-            StopSignal::Interrupt
-        } else {
-            StopSignal::Terminate
-        }
-    }
-    pub(crate) async fn recv_sig(&mut self) -> i32 {
-        tokio::select! {
-            _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = self.int.recv() => libc::SIGINT,
-            _ = self.term.recv() => libc::SIGTERM,
-            _ = async { if let Some(h) = &mut self.hup { h.recv().await; } else { std::future::pending::<()>().await; } } => libc::SIGHUP,
-        }
-    }
-    pub(crate) async fn guard_drain<T>(
-        &mut self,
-        st: &SessionStore,
-        already: bool,
-        fut: impl Future<Output = T>,
-    ) -> T {
-        tokio::select! {
-            biased;
-            sig = self.recv() => {
-                if already && sig == StopSignal::Interrupt {
-                    eprintln!("hya: interrupted again; exiting without finishing the drain");
-                }
-                let _ = std::io::stdout().flush();
-                crate::tool::deadline::shutdown_background_jobs().await;
-                st.drain_and_report_exit(Duration::ZERO).await;
-                exit_stopped(sig);
-            }
-            out = fut => out,
-        }
-    }
-    pub(crate) async fn drain_store_on_exit(&mut self, st: &SessionStore, already: bool) {
-        self.guard_drain(
-            st,
-            already,
-            st.drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT),
-        )
-        .await;
-    }
-}
-
 struct HeadlessRt {
     built: BuiltSessionEngine,
     agent: AgentSpec,
@@ -272,17 +179,15 @@ impl HeadlessRt {
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
         let st = self.built.engine().store().clone();
-        let out = tokio::select! {
-            (out, _, ()) = async { tokio::join!(&mut work, self.built.drain_turns(stop.cause()), crate::tool::deadline::shutdown_background_jobs()) } => out,
-            _ = sigs.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = sigs.int.recv() => {
-                eprintln!("hya: interrupted again; exiting without finishing the drain");
-                let _ = std::io::stdout().flush();
-                crate::tool::deadline::shutdown_background_jobs().await;
-                st.drain_and_report_exit(Duration::ZERO).await;
-                exit_stopped(StopSignal::Interrupt);
-            }
-        };
+        let (out, _, ()) = sigs
+            .guard_turns(&st, async {
+                tokio::join!(
+                    &mut work,
+                    self.built.drain_turns(stop.cause()),
+                    crate::tool::deadline::shutdown_background_jobs()
+                )
+            })
+            .await;
         (out, Some(stop))
     }
 

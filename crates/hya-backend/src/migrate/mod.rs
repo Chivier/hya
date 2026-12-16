@@ -159,7 +159,7 @@ pub(crate) fn cmd_migrate(args: crate::cli_args::MigrateArgs) -> Result<()> {
     };
     let report = run_migration(&ctx, &opts)?;
     if args.json {
-        crate::admin::print_json(&report.to_json_value())?;
+        crate::cli_io::print_json(&report.to_json_value())?;
     } else {
         print!("{}", report.render_text(&sources));
     }

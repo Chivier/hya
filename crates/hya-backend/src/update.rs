@@ -2102,7 +2102,7 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
     };
 
     if args.json || args.json_progress {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli_io::print_json(&report)?;
     } else if report.update_available {
         println!(
             "Update available: hya {} -> {} (online_handoff={}, bundles={})",

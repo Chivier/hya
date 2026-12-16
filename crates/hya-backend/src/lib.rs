@@ -29,6 +29,7 @@ mod acp;
 mod admin;
 mod bundle_cli;
 mod cli_args;
+mod cli_io;
 mod daemon;
 use hya_daemon::handoff as daemon_handoff;
 mod frontend;
@@ -36,6 +37,7 @@ mod headless;
 mod private_store;
 mod relay;
 mod remote;
+mod signals;
 mod update;
 
 use std::io::IsTerminal as _;
@@ -173,7 +175,7 @@ fn print_abi_info(json: bool) -> Result<()> {
         .collect();
     if json {
         info["interface_table"] = serde_json::Value::Array(table);
-        return admin::print_json(&info);
+        return cli_io::print_json(&info);
     }
     for (k, v) in info.as_object().into_iter().flatten() {
         println!("{k}={}", v.as_str().unwrap_or(&v.to_string()));
