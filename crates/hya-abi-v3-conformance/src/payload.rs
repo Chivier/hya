@@ -94,6 +94,27 @@ pub enum Attachment {
     Slab(Slab),
 }
 
+impl hya_native_v3_wire::codec::CodecAttachment for Attachment {
+    fn owned(media: u32, bytes: Vec<u8>) -> Self {
+        Self::Slab(Slab::new(media, bytes.into_boxed_slice()))
+    }
+    fn borrowed(media: u32, data: Vec<u8>) -> Self {
+        Self::Bytes { media, data }
+    }
+    fn media(&self) -> u32 {
+        match self {
+            Self::Bytes { media, .. } => *media,
+            Self::Slab(s) => s.media(),
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes { data, .. } => data,
+            Self::Slab(s) => s.bytes(),
+        }
+    }
+}
+
 /// A transferred slab. Reading its range does not copy the backing buffer.
 #[derive(Debug)]
 pub struct Slab {

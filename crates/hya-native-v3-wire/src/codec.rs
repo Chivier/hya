@@ -1,18 +1,18 @@
 //! Conversions between the domain model and the generated v3 transport.
 
-use super::{Attachment, domain as p};
-use hya_native_v3_wire::ffi::{
+use crate::domain as p;
+use crate::ffi::{
     MEDIA_JSON, MEDIA_OPAQUE, MEDIA_TEXT, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
     STATUS_RESOURCE_EXHAUSTED,
 };
-use hya_native_v3_wire::rpc::{CallError, Packet};
-use hya_native_v3_wire::wire::{self as w, host as h};
+use crate::rpc::{CallError, Packet};
+use crate::wire::{self as w, host as h};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-type Request<M> = Packet<M, Attachment>;
 type Result<T> = std::result::Result<T, CallError>;
-const INLINE_TEXT_BYTES: usize = 1024;
+/// Largest single text part that can stay inline.
+pub const INLINE_TEXT_BYTES: usize = 1024;
 /// Default cumulative inline text budget across a single encoded packet.
 pub const PACKET_INLINE_TEXT_BUDGET: usize = 16 * 1024;
 
@@ -52,37 +52,40 @@ where
 {
     v.parse().map_err(|e: T::Err| invalid(e.to_string()))
 }
-fn push_att(atts: &mut Vec<Attachment>, a: Attachment) -> Result<w::AttachmentRef> {
+fn push_att<A: CodecAttachment>(atts: &mut Vec<A>, a: A) -> Result<w::AttachmentRef> {
     let index = u32::try_from(atts.len()).map_err(|_| STATUS_RESOURCE_EXHAUSTED)?;
     atts.push(a);
     Ok(w::AttachmentRef { index })
 }
-fn get_att<'a>(atts: &'a [Attachment], r: &w::AttachmentRef) -> Result<(u32, &'a [u8])> {
+fn get_att<'a>(atts: &'a [impl CodecAttachment], r: &w::AttachmentRef) -> Result<(u32, &'a [u8])> {
     let d = atts
         .get(r.index as usize)
         .ok_or_else(|| CallError::from(STATUS_INVALID_ARGUMENT))?;
     Ok((d.media(), d.bytes()))
 }
 /// Resolve a reference to its media tag and bytes.
-pub fn attachment<'a, M>(pkt: &'a Request<M>, r: &w::AttachmentRef) -> Result<(u32, &'a [u8])> {
+pub fn attachment<'a, M>(
+    pkt: &'a Packet<M, impl CodecAttachment>,
+    r: &w::AttachmentRef,
+) -> Result<(u32, &'a [u8])> {
     get_att(&pkt.attachments, r)
 }
 fn attach_json_bytes(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     b: Vec<u8>,
     borrowed: bool,
 ) -> Result<w::AttachmentRef> {
     push_att(
         atts,
         if borrowed {
-            Attachment::borrowed(MEDIA_JSON, b)
+            CodecAttachment::borrowed(MEDIA_JSON, b)
         } else {
-            Attachment::owned(MEDIA_JSON, b)
+            CodecAttachment::owned(MEDIA_JSON, b)
         },
     )
 }
 fn attach_json(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     v: &impl Serialize,
     borrowed: bool,
 ) -> Result<w::AttachmentRef> {
@@ -90,7 +93,7 @@ fn attach_json(
     attach_json_bytes(atts, b, borrowed)
 }
 fn opt_json(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     v: &Option<impl Serialize>,
     borrowed: bool,
 ) -> Result<Option<w::AttachmentRef>> {
@@ -98,15 +101,18 @@ fn opt_json(
         .map(|x| attach_json(atts, x, borrowed))
         .transpose()
 }
-fn json_atts(atts: &mut Vec<Attachment>, v: &impl Serialize) -> Result<w::AttachmentRef> {
+fn json_atts(atts: &mut Vec<impl CodecAttachment>, v: &impl Serialize) -> Result<w::AttachmentRef> {
     attach_json(atts, v, false)
 }
 /// Attach a serializable value as an exact JSON payload.
-pub fn json<M>(pkt: &mut Request<M>, v: &impl Serialize) -> Result<w::AttachmentRef> {
+pub fn json<M>(
+    pkt: &mut Packet<M, impl CodecAttachment>,
+    v: &impl Serialize,
+) -> Result<w::AttachmentRef> {
     json_atts(&mut pkt.attachments, v)
 }
 fn decode_body_atts<T: DeserializeOwned>(
-    atts: &[Attachment],
+    atts: &[impl CodecAttachment],
     r: &Option<w::AttachmentRef>,
 ) -> Result<Option<T>> {
     r.as_ref()
@@ -121,19 +127,22 @@ fn decode_body_atts<T: DeserializeOwned>(
 }
 /// Read a JSON attachment, checking its media tag and reference.
 pub fn decode_body<M, T: DeserializeOwned>(
-    pkt: &Request<M>,
+    pkt: &Packet<M, impl CodecAttachment>,
     r: &Option<w::AttachmentRef>,
 ) -> Result<Option<T>> {
     decode_body_atts(&pkt.attachments, r)
 }
-fn body_atts(atts: &[Attachment], r: &Option<w::AttachmentRef>) -> Result<Value> {
+fn body_atts(atts: &[impl CodecAttachment], r: &Option<w::AttachmentRef>) -> Result<Value> {
     Ok(decode_body_atts(atts, r)?.unwrap_or(Value::Null))
 }
 /// Read an optional JSON attachment, `null` when absent.
-pub fn body<M>(pkt: &Request<M>, r: &Option<w::AttachmentRef>) -> Result<Value> {
+pub fn body<M>(
+    pkt: &Packet<M, impl CodecAttachment>,
+    r: &Option<w::AttachmentRef>,
+) -> Result<Value> {
     body_atts(&pkt.attachments, r)
 }
-fn decode_envelope_atts(atts: &[Attachment], v: w::Envelope) -> Result<p::Envelope> {
+fn decode_envelope_atts(atts: &[impl CodecAttachment], v: w::Envelope) -> Result<p::Envelope> {
     Ok(p::Envelope {
         seq: p::EventSeq(v.seq),
         ts_millis: v.timestamp_millis,
@@ -141,10 +150,16 @@ fn decode_envelope_atts(atts: &[Attachment], v: w::Envelope) -> Result<p::Envelo
     })
 }
 /// Decode an event-log envelope in the enclosing packet's attachment scope.
-pub fn decode_envelope<M>(pkt: &Request<M>, v: w::Envelope) -> Result<p::Envelope> {
+pub fn decode_envelope<M>(
+    pkt: &Packet<M, impl CodecAttachment>,
+    v: w::Envelope,
+) -> Result<p::Envelope> {
     decode_envelope_atts(&pkt.attachments, v)
 }
-fn encode_envelope_atts(atts: &mut Vec<Attachment>, v: &p::Envelope) -> Result<w::Envelope> {
+fn encode_envelope_atts(
+    atts: &mut Vec<impl CodecAttachment>,
+    v: &p::Envelope,
+) -> Result<w::Envelope> {
     Ok(w::Envelope {
         session: v
             .event
@@ -157,11 +172,17 @@ fn encode_envelope_atts(atts: &mut Vec<Attachment>, v: &p::Envelope) -> Result<w
     })
 }
 /// Encode a log envelope and append any referenced attachments.
-pub fn encode_envelope<M>(pkt: &mut Request<M>, v: &p::Envelope) -> Result<w::Envelope> {
+pub fn encode_envelope<M>(
+    pkt: &mut Packet<M, impl CodecAttachment>,
+    v: &p::Envelope,
+) -> Result<w::Envelope> {
     encode_envelope_atts(&mut pkt.attachments, v)
 }
 /// Read the complete prepared asset model.
-pub fn decode_bundle<M>(pkt: &Request<M>, b: &h::BundleDescriptor) -> Result<p::bundle::Bundle> {
+pub fn decode_bundle<M>(
+    pkt: &Packet<M, impl CodecAttachment>,
+    b: &h::BundleDescriptor,
+) -> Result<p::bundle::Bundle> {
     required(
         decode_body_atts(&pkt.attachments, &b.manifest)?,
         "prepared bundle manifest",
@@ -184,7 +205,11 @@ pub fn model_ref(v: &w::ModelRef) -> p::ModelRef {
         format!("{}/{}", v.provider, v.model).into()
     }
 }
-fn attached_event_atts(atts: &mut Vec<Attachment>, kind: &str, v: &p::Event) -> Result<w::Event> {
+fn attached_event_atts(
+    atts: &mut Vec<impl CodecAttachment>,
+    kind: &str,
+    v: &p::Event,
+) -> Result<w::Event> {
     Ok(w::Event {
         payload: Some(w::event::Payload::AttachedEvent(w::AttachedEvent {
             kind: kind.to_owned(),
@@ -193,7 +218,11 @@ fn attached_event_atts(atts: &mut Vec<Attachment>, kind: &str, v: &p::Event) -> 
     })
 }
 /// Encode an event as its JSON body tagged with the event kind.
-pub fn attached_event<M>(pkt: &mut Request<M>, kind: &str, v: &p::Event) -> Result<w::Event> {
+pub fn attached_event<M>(
+    pkt: &mut Packet<M, impl CodecAttachment>,
+    kind: &str,
+    v: &p::Event,
+) -> Result<w::Event> {
     attached_event_atts(&mut pkt.attachments, kind, v)
 }
 
@@ -207,8 +236,8 @@ macro_rules! enum_codec {
             match W::try_from(value).ok() { $(Some(W::$v) => Ok(D::$v),)+ _ => Err(invalid(concat!("invalid ", stringify!($wire)))) }
         }
         impl WireField<i32> for $dom {
-            fn to_wire(&self, _: &mut Vec<Attachment>) -> Result<i32> { Ok($enc(*self)) }
-            fn from_wire(_: &[Attachment], w: i32) -> Result<Self> { $dec(w) }
+            fn to_wire(&self, _: &mut Vec<impl CodecAttachment>) -> Result<i32> { Ok($enc(*self)) }
+            fn from_wire(_: &[impl CodecAttachment], w: i32) -> Result<Self> { $dec(w) }
         }
     )*};
 }
@@ -247,7 +276,11 @@ fn utf8(v: Vec<u8>) -> Result<String> {
 fn nz<T>(raw: i32, f: fn(i32) -> Result<T>) -> Result<Option<T>> {
     (raw != 0).then(|| f(raw)).transpose()
 }
-fn decode_text(atts: &[Attachment], inline: &str, r: &Option<w::AttachmentRef>) -> Result<String> {
+fn decode_text(
+    atts: &[impl CodecAttachment],
+    inline: &str,
+    r: &Option<w::AttachmentRef>,
+) -> Result<String> {
     let Some(r) = r else {
         return Ok(inline.to_owned());
     };
@@ -258,7 +291,7 @@ fn decode_text(atts: &[Attachment], inline: &str, r: &Option<w::AttachmentRef>) 
     utf8(data.to_vec())
 }
 fn borrowed_text(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     v: &str,
     inline_budget: &mut usize,
 ) -> Result<(String, Option<w::AttachmentRef>)> {
@@ -270,7 +303,7 @@ fn borrowed_text(
             String::new(),
             Some(push_att(
                 atts,
-                Attachment::borrowed(MEDIA_TEXT, v.as_bytes().to_vec()),
+                CodecAttachment::borrowed(MEDIA_TEXT, v.as_bytes().to_vec()),
             )?),
         ))
     }
@@ -278,14 +311,14 @@ fn borrowed_text(
 
 /// Encode a projected tool state with optional bodies.
 pub fn tool_state<M>(
-    pkt: &mut Request<M>,
+    pkt: &mut Packet<M, impl CodecAttachment>,
     s: &p::ToolPartState,
     bodies: bool,
 ) -> Result<w::ToolPartState> {
     encode_tool_state(&mut pkt.attachments, s, bodies, false)
 }
 fn encode_tool_state(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     state: &p::ToolPartState,
     bodies: bool,
     borrowed: bool,
@@ -320,7 +353,7 @@ fn encode_tool_state(
     Ok(wire)
 }
 fn decode_tool_state(
-    atts: &[Attachment],
+    atts: &[impl CodecAttachment],
     state: &w::ToolPartState,
     empty_err: bool,
 ) -> Result<p::ToolPartState> {
@@ -360,7 +393,11 @@ enum WirePart {
     ),
     Media(p::PartId, String, String, Option<String>),
 }
-fn decode_part(atts: &[Attachment], part: &w::MessagePart, empty_err: bool) -> Result<WirePart> {
+fn decode_part(
+    atts: &[impl CodecAttachment],
+    part: &w::MessagePart,
+    empty_err: bool,
+) -> Result<WirePart> {
     use w::message_part::Content;
     let id = parse(&part.part_id)?;
     Ok(match required(part.content.as_ref(), "message part")? {
@@ -391,7 +428,7 @@ fn decode_part(atts: &[Attachment], part: &w::MessagePart, empty_err: bool) -> R
 }
 
 fn encode_part(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     part: &p::Part,
     inline_budget: &mut usize,
 ) -> Result<w::MessagePart> {
@@ -429,7 +466,7 @@ fn encode_part(
                 filename: filename.clone(),
                 data: Some(push_att(
                     atts,
-                    Attachment::borrowed(MEDIA_TEXT, data.as_bytes().to_vec()),
+                    CodecAttachment::borrowed(MEDIA_TEXT, data.as_bytes().to_vec()),
                 )?),
                 ..Default::default()
             }),
@@ -479,7 +516,7 @@ fn decode_head(v: &w::Message) -> Result<MsgHead> {
 }
 
 fn encode_message_atts(
-    atts: &mut Vec<Attachment>,
+    atts: &mut Vec<impl CodecAttachment>,
     value: &p::Message,
     inline_budget: &mut usize,
 ) -> Result<w::Message> {
@@ -537,7 +574,7 @@ fn encode_message_atts(
 /// Encode a normalized message, spilling bodies beyond the per-part limit or
 /// remaining packet inline text budget into call attachments.
 pub fn encode_message_with_budget<M>(
-    pkt: &mut Request<M>,
+    pkt: &mut Packet<M, impl CodecAttachment>,
     value: &p::Message,
     inline_budget: &mut usize,
 ) -> Result<w::Message> {
@@ -545,12 +582,15 @@ pub fn encode_message_with_budget<M>(
 }
 
 /// Encode a normalized message, putting large bodies in call attachments.
-pub fn encode_message<M>(pkt: &mut Request<M>, value: &p::Message) -> Result<w::Message> {
+pub fn encode_message<M>(
+    pkt: &mut Packet<M, impl CodecAttachment>,
+    value: &p::Message,
+) -> Result<w::Message> {
     let mut inline_budget = PACKET_INLINE_TEXT_BUDGET;
     encode_message_atts(&mut pkt.attachments, value, &mut inline_budget)
 }
 
-fn decode_message_atts(atts: &[Attachment], v: &w::Message) -> Result<p::Message> {
+fn decode_message_atts(atts: &[impl CodecAttachment], v: &w::Message) -> Result<p::Message> {
     let h = decode_head(v)?;
     let parts = v
         .parts
@@ -607,7 +647,10 @@ fn decode_message_atts(atts: &[Attachment], v: &w::Message) -> Result<p::Message
 }
 
 /// Decode a native message with its local attachment table.
-pub fn decode_message<M>(pkt: &Request<M>, v: &w::Message) -> Result<p::Message> {
+pub fn decode_message<M>(
+    pkt: &Packet<M, impl CodecAttachment>,
+    v: &w::Message,
+) -> Result<p::Message> {
     decode_message_atts(&pkt.attachments, v)
 }
 
@@ -652,7 +695,7 @@ mod views {
 
     /// Decode a bounded projection view.
     pub fn decode_projection<M>(
-        pkt: &Request<M>,
+        pkt: &Packet<M, impl CodecAttachment>,
         view: h::ProjectionView,
         enc: w::Encoding,
     ) -> Result<p::Projection> {
@@ -660,7 +703,7 @@ mod views {
     }
 
     fn decode_projection_atts(
-        atts: &[Attachment],
+        atts: &[impl CodecAttachment],
         view: h::ProjectionView,
         enc: w::Encoding,
     ) -> Result<p::Projection> {
@@ -739,14 +782,14 @@ mod views {
     fn decode_recorded_cost(cost: Option<h::RecordedCost>) -> Result<p::CostTotal> {
         cost.map_or(Ok(p::CostTotal::default()), |cost| {
             Ok(p::CostTotal {
-                amount: WireField::from_wire(&[], cost.amount)?,
+                amount: cost.amount.map(cost_amount).transpose()?,
                 partial: cost.partial,
             })
         })
     }
 
     fn projected_message(
-        atts: &[Attachment],
+        atts: &[impl CodecAttachment],
         row: h::ProjectedMessage,
         enc: w::Encoding,
     ) -> Result<p::MessageProjection> {
@@ -765,7 +808,7 @@ mod views {
                         "projected message media does not match call encoding",
                     ));
                 }
-                hya_native_v3_wire::rpc::decode_message(bytes, enc as u32)?
+                crate::rpc::decode_message(bytes, enc as u32)?
             }
             _ => return Err(invalid("expected one projected message body")),
         };
@@ -845,42 +888,42 @@ mod views {
 }
 
 trait WireField<W>: Sized {
-    fn to_wire(&self, atts: &mut Vec<Attachment>) -> Result<W>;
-    fn from_wire(atts: &[Attachment], w: W) -> Result<Self>;
+    fn to_wire(&self, atts: &mut Vec<impl CodecAttachment>) -> Result<W>;
+    fn from_wire(atts: &[impl CodecAttachment], w: W) -> Result<Self>;
 }
 impl<T: WireField<W>, W> WireField<Vec<W>> for Vec<T> {
-    fn to_wire(&self, a: &mut Vec<Attachment>) -> Result<Vec<W>> {
+    fn to_wire(&self, a: &mut Vec<impl CodecAttachment>) -> Result<Vec<W>> {
         self.iter().map(|x| x.to_wire(a)).collect()
     }
-    fn from_wire(a: &[Attachment], w: Vec<W>) -> Result<Self> {
+    fn from_wire(a: &[impl CodecAttachment], w: Vec<W>) -> Result<Self> {
         w.into_iter().map(|x| T::from_wire(a, x)).collect()
     }
 }
 impl<T: WireField<W>, W> WireField<Option<W>> for Option<T> {
-    fn to_wire(&self, a: &mut Vec<Attachment>) -> Result<Option<W>> {
+    fn to_wire(&self, a: &mut Vec<impl CodecAttachment>) -> Result<Option<W>> {
         self.as_ref().map(|x| x.to_wire(a)).transpose()
     }
-    fn from_wire(a: &[Attachment], w: Option<W>) -> Result<Self> {
+    fn from_wire(a: &[impl CodecAttachment], w: Option<W>) -> Result<Self> {
         w.map(|x| T::from_wire(a, x)).transpose()
     }
 }
 impl<T: WireField<W>, W> WireField<W> for Box<T> {
-    fn to_wire(&self, a: &mut Vec<Attachment>) -> Result<W> {
+    fn to_wire(&self, a: &mut Vec<impl CodecAttachment>) -> Result<W> {
         (**self).to_wire(a)
     }
-    fn from_wire(a: &[Attachment], w: W) -> Result<Self> {
+    fn from_wire(a: &[impl CodecAttachment], w: W) -> Result<Self> {
         T::from_wire(a, w).map(Box::new)
     }
 }
 
 macro_rules! wire_fields {
     (clone: [$($t:ty),*]; id: [$($id:ty),*]; nt: [$($nt:ty),*]; structs: [$($ds:path => $ws:ident { $($f:ident),+ }),* $(,)?];) => {
-        $(impl WireField<$t> for $t { fn to_wire(&self, _: &mut Vec<Attachment>) -> Result<$t> { Ok(self.clone()) } fn from_wire(_: &[Attachment], w: $t) -> Result<Self> { Ok(w) } })*
-        $(impl WireField<String> for $id { fn to_wire(&self, _: &mut Vec<Attachment>) -> Result<String> { Ok(self.to_string()) } fn from_wire(_: &[Attachment], w: String) -> Result<Self> { parse(&w) } })*
-        $(impl WireField<String> for $nt { fn to_wire(&self, _: &mut Vec<Attachment>) -> Result<String> { Ok(self.0.clone()) } fn from_wire(_: &[Attachment], w: String) -> Result<Self> { Ok(w.into()) } })*
+        $(impl WireField<$t> for $t { fn to_wire(&self, _: &mut Vec<impl CodecAttachment>) -> Result<$t> { Ok(self.clone()) } fn from_wire(_: &[impl CodecAttachment], w: $t) -> Result<Self> { Ok(w) } })*
+        $(impl WireField<String> for $id { fn to_wire(&self, _: &mut Vec<impl CodecAttachment>) -> Result<String> { Ok(self.to_string()) } fn from_wire(_: &[impl CodecAttachment], w: String) -> Result<Self> { parse(&w) } })*
+        $(impl WireField<String> for $nt { fn to_wire(&self, _: &mut Vec<impl CodecAttachment>) -> Result<String> { Ok(self.0.clone()) } fn from_wire(_: &[impl CodecAttachment], w: String) -> Result<Self> { Ok(w.into()) } })*
         $(impl WireField<w::$ws> for $ds {
-            fn to_wire(&self, a: &mut Vec<Attachment>) -> Result<w::$ws> { Ok(w::$ws { $($f: self.$f.to_wire(a)?),+ }) }
-            fn from_wire(a: &[Attachment], w: w::$ws) -> Result<Self> { Ok(Self { $($f: WireField::from_wire(a, w.$f)?),+ }) }
+            fn to_wire(&self, a: &mut Vec<impl CodecAttachment>) -> Result<w::$ws> { Ok(w::$ws { $($f: self.$f.to_wire(a)?),+ }) }
+            fn from_wire(a: &[impl CodecAttachment], w: w::$ws) -> Result<Self> { Ok(Self { $($f: WireField::from_wire(a, w.$f)?),+ }) }
         })*
     };
 }
@@ -901,13 +944,21 @@ wire_fields! {
 macro_rules! wire_impl {
     ($($dom:ty => $wire:ty { |$s:ident, $ep:ident| $enc:expr; |$dp:ident, $w:ident| $dec:expr })*) => {$(
         impl WireField<$wire> for $dom {
-            fn to_wire(&self, $ep: &mut Vec<Attachment>) -> Result<$wire> { let $s = self; $enc }
-            fn from_wire($dp: &[Attachment], $w: $wire) -> Result<Self> { $dec }
+            fn to_wire(&self, $ep: &mut Vec<impl CodecAttachment>) -> Result<$wire> { let $s = self; $enc }
+            fn from_wire($dp: &[impl CodecAttachment], $w: $wire) -> Result<Self> { $dec }
         }
     )*};
 }
+fn cost_amount(value: f64) -> Result<f64> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(invalid("invalid recorded cost"))
+    }
+}
+
 wire_impl! {
-    f64 => f64 { |s, _a| Ok(*s); |_a, w| if w.is_finite() && w >= 0.0 { Ok(w) } else { Err(invalid("invalid recorded cost")) } }
+    f64 => f64 { |s, _a| Ok(*s); |_a, w| cost_amount(w) }
     String => Vec<u8> { |s, _a| Ok(s.as_bytes().to_vec()); |_a, w| utf8(w) }
     p::EventSeq => u64 { |s, _a| Ok(s.0); |_a, w| Ok(p::EventSeq(w)) }
     p::ModelRef => w::ModelRef { |s, _a| Ok(model(s)); |_a, w| Ok(model_ref(&w)) }
@@ -941,7 +992,7 @@ macro_rules! event_codec {
     (@mk $atts:ident, $wt:ident; $($f:ident),*) => { w::$wt { $($f: $f.to_wire($atts)?,)* } };
     (@mk $atts:ident, $_dv:ident $wt:ident; $($f:ident),*) => { w::$wt { $($f: $f.to_wire($atts)?,)* } };
     (empty: [$($ev:ident),*]; attached: [$($av:ident => $ak:literal),*]; structs: [$($dv:ident $(($wt:ident))?: [$($f:ident),*]),* $(,)?];) => {
-        fn encode_event_atts(atts: &mut Vec<Attachment>, value: &p::Event) -> Result<w::Event> {
+        fn encode_event_atts(atts: &mut Vec<impl CodecAttachment>, value: &p::Event) -> Result<w::Event> {
             use w::event::Payload;
             let payload = match value {
                 $(p::Event::$ev { .. } => Payload::$ev(w::Empty {}),)*
@@ -953,10 +1004,10 @@ macro_rules! event_codec {
             Ok(w::Event { payload: Some(payload) })
         }
         /// Encode an event and append any referenced attachments.
-        pub fn encode_event<M>(pkt: &mut Request<M>, value: &p::Event) -> Result<w::Event> {
+        pub fn encode_event<M>(pkt: &mut Packet<M, impl CodecAttachment>, value: &p::Event) -> Result<w::Event> {
             encode_event_atts(&mut pkt.attachments, value)
         }
-        fn decode_event_atts(atts: &[Attachment], session: p::SessionId, value: w::Event) -> Result<p::Event> {
+        fn decode_event_atts(atts: &[impl CodecAttachment], session: p::SessionId, value: w::Event) -> Result<p::Event> {
             use w::event::Payload;
             Ok(match required(value.payload, "event payload")? {
                 $(Payload::$ev(_) => p::Event::$ev { session },)*
@@ -974,7 +1025,7 @@ macro_rules! event_codec {
             })
         }
         /// Decode a native event in the supplied session scope.
-        pub fn decode_event<M>(pkt: &Request<M>, session: p::SessionId, value: w::Event) -> Result<p::Event> {
+        pub fn decode_event<M>(pkt: &Packet<M, impl CodecAttachment>, session: p::SessionId, value: w::Event) -> Result<p::Event> {
             decode_event_atts(&pkt.attachments, session, value)
         }
     };

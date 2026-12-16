@@ -10,7 +10,6 @@ use crate::tool::{
     QuestionOption, QuestionPrompt, Resource, SkillCatalogOrigin, ToolError,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain;
 use hya_native_v3_wire::domain::{
     self as p, ActorClaim, ActorEpoch, MessageId, SESSION_FENCE_CLAIMS, SessionId, TurnId,
 };
@@ -32,26 +31,34 @@ use tokio_util::sync::CancellationToken;
 use super::exports::{Reservation, ToolScope};
 use super::{Attachment, CallOptions, HostRpc, Incoming, Reply, Slab};
 
-#[expect(
-    dead_code,
-    unused_imports,
-    reason = "host never decodes bundle-only projections"
-)]
-#[path = "../../../../hya-native-v3-wire/src/codec.rs"]
-mod shared;
+use hya_native_v3_wire::codec as shared;
 pub use shared::cause as wire_finish_cause;
 use shared::*;
-pub use shared::{
-    PACKET_INLINE_TEXT_BUDGET, decode_message as decode_v3_message,
-    encode_message as encode_v3_message,
-    encode_message_with_budget as encode_v3_message_with_budget, model as wire_model_ref,
-};
+pub use shared::{PACKET_INLINE_TEXT_BUDGET, model as wire_model_ref};
+
+/// Decode a message using the host attachment table.
+pub fn decode_v3_message<M>(pkt: &Request<M>, message: &w::Message) -> Result<p::Message> {
+    shared::decode_message(pkt, message)
+}
+
+/// Encode one standalone message with a fresh text budget.
+pub fn encode_v3_message<M>(pkt: &mut Request<M>, message: &p::Message) -> Result<w::Message> {
+    shared::encode_message(pkt, message)
+}
+
+/// Encode another message within the same packet's text budget.
+pub fn encode_v3_message_with_budget<M>(
+    pkt: &mut Request<M>,
+    message: &p::Message,
+    budget: &mut usize,
+) -> Result<w::Message> {
+    shared::encode_message_with_budget(pkt, message, budget)
+}
 pub(super) use shared::{attachment, body};
 
 /// Maximum encoded control message or counted frame, excluding attachments.
 pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
 const BATCH_MESSAGE_BYTES: usize = 1024 * 1024;
-const INLINE_TEXT_BYTES: usize = 1024;
 const PAGE_ITEMS: usize = 32;
 const MAX_BATCH_WRITES: usize = 2048;
 const FENCE_NAMESPACE: &str = "hya.session.turn_fence";
@@ -76,27 +83,6 @@ pub(super) type EventSource = dyn Fn(Arc<EventInterest>) -> std::result::Result<
     + Send
     + Sync;
 pub(super) type EventInterest = dyn Fn(&p::Envelope) -> bool + Send + Sync;
-
-impl CodecAttachment for Attachment {
-    fn owned(media: u32, bytes: Vec<u8>) -> Self {
-        Self::Slab(Slab::new(media, bytes.into_boxed_slice()))
-    }
-    fn borrowed(media: u32, data: Vec<u8>) -> Self {
-        Self::Bytes { media, data }
-    }
-    fn media(&self) -> u32 {
-        match self {
-            Self::Bytes { media, .. } => *media,
-            Self::Slab(s) => s.media(),
-        }
-    }
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Bytes { data, .. } => data,
-            Self::Slab(s) => s.bytes(),
-        }
-    }
-}
 
 /// Decode a native event appended by a bundle in the supplied session scope.
 pub fn decode_v3_event<M>(
@@ -478,41 +464,56 @@ pub fn event_kind(event: &p::Event) -> &'static str {
     }
 }
 
-/// Encode an envelope using worst-case `seq` and `ts_millis` lengths while
-/// making the inline-vs-attachment decision using minimum `seq=0, ts=0` size.
-/// This guarantees the resulting dry-run envelope is at least as large as the
-/// actual post-commit `bounded_envelope` in both protobuf and protojson.
+fn exceeds_inline_limit(res: &w::Envelope, encoding: u32) -> Result<bool> {
+    Ok(res.encoded_len() > INLINE_TEXT_BYTES
+        || (encoding == ENCODING_PROTOJSON
+            && serde_json::to_vec(res)
+                .map_err(|e| error(STATUS_INTERNAL, e.to_string()))?
+                .len()
+                > INLINE_TEXT_BYTES))
+}
+
+// AppHostRuntime can replace a side call's reported price, including changing
+// Some to None. Check both extremes without pricing or changing the real event.
+fn dry_envelope(event: &p::Event, seq: u64, ts_millis: i64, price: Option<f64>) -> p::Envelope {
+    let mut event = event.clone();
+    if let p::Event::UsageRecorded {
+        purpose: p::UsagePurpose::Title | p::UsagePurpose::Compaction,
+        cost,
+        ..
+    } = &mut event
+    {
+        *cost = price;
+    }
+    p::Envelope {
+        seq: p::EventSeq(seq),
+        ts_millis,
+        event,
+    }
+}
+
+/// Choose attachment-only encoding only if even the smallest envelope must
+/// spill. In all other cases budget for full-width sequence, time and price.
 fn worst_case_bounded_envelope<M>(
     pkt: &mut Request<M>,
     event: &p::Event,
     encoding: u32,
 ) -> Result<w::Envelope> {
-    let min_item = p::Envelope {
-        seq: p::EventSeq(0),
-        ts_millis: 0,
-        event: event.clone(),
-    };
+    // Earlier envelopes might not actually spill. Start the minimum at index 0.
+    let mut scratch = Request::<()>::default();
+    let min = encode_envelope(&mut scratch, &dry_envelope(event, 0, 0, None))?;
     let cp = pkt.attachments.len();
-    let min_res = encode_envelope(pkt, &min_item)?;
-    let always_attaches = if encoding == ENCODING_PROTOBUF {
-        min_res.encoded_len() > INLINE_TEXT_BYTES
-    } else {
-        min_res.encoded_len() > INLINE_TEXT_BYTES
-            || serde_json::to_vec(&min_res)
-                .map_err(|e| error(STATUS_INTERNAL, e.to_string()))?
-                .len()
-                > INLINE_TEXT_BYTES
-    };
-    pkt.attachments.truncate(cp);
-    let max_item = p::Envelope {
-        seq: p::EventSeq(u64::MAX),
-        ts_millis: i64::MIN,
-        event: event.clone(),
-    };
-    let mut res = encode_envelope(pkt, &max_item)?;
-    if always_attaches {
+    // A non-negative finite double uses at most a 17-digit significand and
+    // three exponent digits in protojson, or one fixed64 field in protobuf.
+    let max = dry_envelope(event, u64::MAX, i64::MIN, Some(f64::MAX));
+    let mut res = encode_envelope(pkt, &max)?;
+    if exceeds_inline_limit(&min, encoding)? {
         pkt.attachments.truncate(cp);
         res.event = Some(attached_event(pkt, event_kind(event), event)?);
+    } else if pkt.attachments.len() == cp && exceeds_inline_limit(&res, encoding)? {
+        // A spill would add one attachment. Reserve its index so a subsequent
+        // reference never costs more bytes than the dry run allowed for.
+        pkt.attach(Attachment::borrowed(MEDIA_JSON, Vec::new()))?;
     }
     Ok(res)
 }
@@ -580,16 +581,7 @@ pub(in crate::tool_loader::v3) fn bounded_envelope<M>(
 ) -> Result<w::Envelope> {
     let cp = pkt.attachments.len();
     let mut res = encode_envelope(pkt, item)?;
-    let over = if encoding == ENCODING_PROTOBUF {
-        res.encoded_len() > INLINE_TEXT_BYTES
-    } else {
-        res.encoded_len() > INLINE_TEXT_BYTES
-            || serde_json::to_vec(&res)
-                .map_err(|e| error(STATUS_INTERNAL, e.to_string()))?
-                .len()
-                > INLINE_TEXT_BYTES
-    };
-    if over {
+    if exceeds_inline_limit(&res, encoding)? {
         pkt.attachments.truncate(cp);
         res.event = Some(attached_event(pkt, event_kind(&item.event), &item.event)?);
     }
@@ -2000,473 +1992,7 @@ rpc_impl! { tool {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn unconfigured_host_retains_negotiation_and_default_outcomes() {
-        use abi::HostRuntime as _;
-        let host = Arc::new(abi::NoHost);
-        let rpc = runtime_host_rpc("test/bundle", host.clone(), None);
-        assert_eq!(
-            rpc.interfaces,
-            [
-                ("hya.native.v3.host.SessionStore", 1, 1),
-                ("hya.native.v3.host.BundleStorage", 2, 1),
-                ("hya.native.v3.host.TurnRunner", 3, 2),
-                ("hya.native.v3.host.ModelCaller", 4, 1),
-                ("hya.native.v3.host.EventBus", 5, 1),
-                ("hya.native.v3.host.CatalogReader", 6, 2),
-                ("hya.native.v3.host.ExtensionRegistry", 7, 1),
-                ("hya.native.v3.host.ToolHost", 13, 2),
-                ("hya.native.v3.host.BusyLeases", 10, 1),
-                ("hya.native.v3.host.ProviderAccounts", 14, 1),
-                ("hya.native.v3.host.Interactions", 15, 1),
-            ]
-        );
-        let id = SessionId::new();
-        assert!(!host.session_exists(id).await.unwrap());
-        assert!(host.session_metadata(id).await.unwrap().is_none());
-        assert!(host.read_events(id, None, None).await.unwrap().is_empty());
-        assert!(matches!(
-            host.turn_status(id).await,
-            Ok(abi::TurnStatus::Idle)
-        ));
-        assert!(matches!(
-            host.append_events(id, None, vec![]).await,
-            Err(abi::HostError::Unavailable(_))
-        ));
-        let caller = p::AgentName::new("caller");
-        host.authorize_agent_run(id, &caller, &caller)
-            .await
-            .unwrap();
-        assert!(matches!(
-            host.authorize_permission(Action::Tool, Resource::Tool("probe".into()), None, true)
-                .await,
-            Err(abi::HostError::PermissionDenied(_))
-        ));
-        let dispatch = rpc.dispatch.unwrap();
-        for (bundle, expected) in [
-            ("", STATUS_OK),
-            ("test/bundle", STATUS_OK),
-            ("other/bundle", STATUS_PERMISSION_DENIED),
-        ] {
-            let call = Incoming::for_test(CallOptions {
-                interface_id: catalog_reader::ID,
-                method_id: catalog_reader::BUNDLE_CONFIG.id.method,
-                encoding: ENCODING_PROTOBUF,
-                context_token: 0,
-                budget_ns: 0,
-                deadline_mono_ns: 0,
-            });
-            let pkt = Packet::<_, Attachment>::new(h::BundleConfigRequest {
-                bundle: bundle.into(),
-                ..Default::default()
-            })
-            .encode(ENCODING_PROTOBUF)
-            .unwrap();
-            assert_eq!(dispatch(call, pkt).await.code, expected);
-        }
-    }
-
-    struct CountingHost {
-        appended: Arc<AtomicUsize>,
-    }
-
-    impl abi::HostRuntime for CountingHost {
-        fn append_extension_event<'a>(
-            &'a self,
-            session: SessionId,
-            bundle: &'a str,
-            kind: &'a str,
-            payload: Value,
-            claim: Option<ActorClaim>,
-        ) -> BoxFuture<'a, std::result::Result<p::Envelope, abi::HostError>> {
-            assert_eq!(claim.unwrap().actor_id, session);
-            let event = p::Event::Extension {
-                session,
-                bundle: bundle.into(),
-                kind: kind.into(),
-                payload,
-            };
-            Box::pin(async move {
-                Ok(self
-                    .append_events(session, claim, vec![event])
-                    .await?
-                    .remove(0))
-            })
-        }
-
-        fn append_events<'a>(
-            &'a self,
-            _session: SessionId,
-            _claim: Option<p::ActorClaim>,
-            events: Vec<p::Event>,
-        ) -> BoxFuture<'a, std::result::Result<Vec<p::Envelope>, abi::HostError>> {
-            let appended = Arc::clone(&self.appended);
-            Box::pin(async move {
-                let start = appended.fetch_add(events.len(), Ordering::SeqCst) as u64;
-                Ok(events
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, event)| p::Envelope {
-                        seq: p::EventSeq(start + idx as u64 + 1),
-                        ts_millis: 1_700_000_000_000,
-                        event,
-                    })
-                    .collect())
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_uri_effect_keeps_only_the_earlier_local_write() {
-        use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy, ToolCtx};
-
-        let dir = tempfile::tempdir().unwrap();
-        let wd = dir.path().canonicalize().unwrap();
-        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let scope = ToolScope {
-            ctx: ToolCtx::new(
-                wd.clone(),
-                PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
-                CancellationToken::new(),
-            ),
-            name: "test".into(),
-            metadata: Default::default(),
-            expired: CancellationToken::new(),
-            reserve: None,
-            extend: Some(Arc::new({
-                let captured = captured.clone();
-                move |targets, write| {
-                    assert!(write);
-                    for target in targets {
-                        let path = PathBuf::from(target);
-                        if path.is_absolute() {
-                            assert!(!path.exists());
-                            captured.lock().unwrap().push(path);
-                        }
-                    }
-                    Box::pin(async { Ok(()) })
-                }
-            })),
-            effects: Default::default(),
-            reverse_calls: Default::default(),
-            permit: Default::default(),
-        };
-        let call = Incoming::for_test(CallOptions::default());
-        let mut req = Request::default();
-        let mut reply = Request::default();
-        let first = text_att(&mut req, "partial".into()).unwrap();
-        let second = json(&mut req, &serde_json::json!({})).unwrap();
-        for (uri, content) in [("local://first", first), ("local://second", second)] {
-            let effect = h::tool_effect::Effect::WriteUri(h::UriWriteEffect {
-                uri: uri.into(),
-                content: Some(content),
-            });
-            let result = apply_effect(&call, &scope, &mut req, &mut reply, Some(effect)).await;
-            if uri == "local://first" {
-                result.unwrap();
-            } else {
-                assert_eq!(result.unwrap_err().code, STATUS_INVALID_ARGUMENT);
-            }
-        }
-        let first = wd.join(".hya/local/first");
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "partial");
-        assert_eq!(*captured.lock().unwrap(), [first]);
-    }
-
-    #[tokio::test]
-    async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
-        use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
-
-        let id = "third-party/tool";
-        let session = SessionId::new();
-        let claim = ActorClaim {
-            actor_id: session,
-            epoch: ActorEpoch::from_storage(3),
-            owner_run_id: p::OwnerRunId::new(),
-        };
-        let fence = super::super::exports::wire_actor_claim(claim, id);
-        let mut ctx = ToolCtx::new(
-            std::env::temp_dir(),
-            PermissionPlane::new(PermissionPolicy::default()).0,
-            CancellationToken::new(),
-        );
-        ctx.session = Some(session);
-        ctx.operation = ctx.operation.with_actor_claim(Some(claim));
-        let tool = Arc::new(ToolScope {
-            ctx,
-            name: "test".into(),
-            metadata: bundle::ToolCallContext {
-                session: session.to_string(),
-                fence: Some(fence.clone()),
-                ..Default::default()
-            },
-            expired: CancellationToken::new(),
-            reserve: None,
-            extend: None,
-            effects: Default::default(),
-            reverse_calls: Default::default(),
-            permit: Default::default(),
-        });
-        let appended = Arc::new(AtomicUsize::new(0));
-        let host = Arc::new(CountingHost {
-            appended: appended.clone(),
-        });
-        let dispatch = runtime_host_rpc(id, host, None).dispatch.unwrap();
-        let append = |target: SessionId, bundle: &str, fence: w::SessionFence| {
-            let call = Incoming::for_test(CallOptions {
-                interface_id: session_store::ID,
-                method_id: session_store::APPEND_EXTENSION_EVENT.id.method,
-                encoding: ENCODING_PROTOBUF,
-                context_token: 1,
-                budget_ns: 0,
-                deadline_mono_ns: 0,
-            });
-            call.set_test_scope(super::super::control::Scope {
-                tool: Some(tool.clone()),
-                ..Default::default()
-            });
-            let mut pkt = Packet::<_, Attachment>::new(h::AppendExtensionEventRequest {
-                session: target.to_string(),
-                bundle: bundle.into(),
-                kind: "note".into(),
-                fence: Some(fence),
-                payload: None,
-            });
-            pkt.message.payload = Some(json(&mut pkt, &serde_json::json!({})).unwrap());
-            dispatch(call, pkt.encode(ENCODING_PROTOBUF).unwrap())
-        };
-        assert_eq!(append(session, id, fence.clone()).await.code, STATUS_OK);
-        assert_ne!(
-            append(SessionId::new(), id, fence.clone()).await.code,
-            STATUS_OK
-        );
-        assert_eq!(
-            append(session, "other/tool", fence.clone()).await.code,
-            STATUS_PERMISSION_DENIED
-        );
-        let mut stale = fence.clone();
-        stale.epoch -= 1;
-        assert_ne!(append(session, id, stale).await.code, STATUS_OK);
-        tool.expired.cancel();
-        assert_eq!(append(session, id, fence).await.code, STATUS_CANCELLED);
-        assert_eq!(appended.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn append_events_denies_kernel_owned_events_and_accepts_extensions() {
-        use w::event::Payload;
-
-        let appended = Arc::new(AtomicUsize::new(0));
-        let host: Arc<dyn abi::HostRuntime> = Arc::new(CountingHost {
-            appended: Arc::clone(&appended),
-        });
-        let rpc = runtime_host_rpc("third-party/bundle", host, None);
-        let dispatch = rpc.dispatch.expect("dispatch installed");
-        let sess = SessionId::new();
-        let append = |payload: Option<Payload>| {
-            let mut pkt = Packet::<_, Attachment>::new(h::AppendEventsRequest {
-                session: sess.to_string(),
-                fence: None,
-                events: vec![],
-            });
-            let payload = payload.unwrap_or_else(|| {
-                Payload::Extension(w::EventExtension {
-                    bundle: "third-party/bundle".into(),
-                    kind: "note".into(),
-                    payload: Some(
-                        pkt.attach(Attachment::Bytes {
-                            media: MEDIA_JSON,
-                            data: b"{}".to_vec(),
-                        })
-                        .unwrap(),
-                    ),
-                })
-            });
-            pkt.message.events.push(w::Event {
-                payload: Some(payload),
-            });
-            let call = Incoming::for_test(CallOptions {
-                interface_id: session_store::ID,
-                method_id: session_store::APPEND_EVENTS.id.method,
-                encoding: ENCODING_PROTOBUF,
-                context_token: 0,
-                budget_ns: 0,
-                deadline_mono_ns: 0,
-            });
-            dispatch(call, pkt.encode(ENCODING_PROTOBUF).unwrap())
-        };
-        for payload in [
-            Payload::SessionPermissionModeSet(w::SessionPermissionModeSet {
-                mode: "yolo".into(),
-            }),
-            Payload::SessionArchived(w::SessionArchived::default()),
-            Payload::SessionUnarchived(w::Empty {}),
-            Payload::TurnBindingRecorded(w::TurnBindingRecorded::default()),
-        ] {
-            let denied = append(Some(payload)).await;
-            assert_eq!(denied.code, STATUS_PERMISSION_DENIED, "{}", denied.message);
-            assert_eq!(appended.load(Ordering::SeqCst), 0);
-        }
-        assert_eq!(append(None).await.code, STATUS_OK);
-        assert_eq!(appended.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn append_events_rejects_oversized_response_before_persisting() {
-        let appended = Arc::new(AtomicUsize::new(0));
-        let host: Arc<dyn abi::HostRuntime> = Arc::new(CountingHost {
-            appended: Arc::clone(&appended),
-        });
-        let rpc = runtime_host_rpc("test/bundle", host, None);
-        let dispatch = rpc.dispatch.expect("dispatch installed");
-        let sess = SessionId::new();
-
-        for encoding in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
-            // Many tiny `SessionTitled` events fit inside the 64 KiB request
-            // channel limit, yet their encoded `AppendEventsResponse` envelopes
-            // (adding seq + ts_millis + wrapper per event) exceed 64 KiB.
-            let count = if encoding == ENCODING_PROTOBUF {
-                1_800
-            } else {
-                900
-            };
-            let req = h::AppendEventsRequest {
-                session: sess.to_string(),
-                fence: None,
-                events: (0..count)
-                    .map(|_| w::Event {
-                        payload: Some(w::event::Payload::SessionTitled(w::SessionTitled {
-                            title: "t".into(),
-                        })),
-                    })
-                    .collect(),
-            };
-            let pkt = Packet::<_, Attachment>::new(req).encode(encoding).unwrap();
-            assert!(
-                pkt.message.len() <= HOST_MESSAGE_BYTES,
-                "request ({}) must fit inside 64 KiB limit for encoding {encoding}",
-                pkt.message.len()
-            );
-
-            let call = Incoming::for_test(CallOptions {
-                interface_id: session_store::ID,
-                method_id: session_store::APPEND_EVENTS.id.method,
-                encoding,
-                context_token: 0,
-                budget_ns: 0,
-                deadline_mono_ns: 0,
-            });
-            let reply = dispatch(call, pkt).await;
-            assert_eq!(
-                reply.code, STATUS_RESOURCE_EXHAUSTED,
-                "oversized append_events response must fail with RESOURCE_EXHAUSTED (encoding={encoding})"
-            );
-            assert_eq!(
-                appended.load(Ordering::SeqCst),
-                0,
-                "append_events must not persist any event when response would exceed 64 KiB (encoding={encoding})"
-            );
-        }
-
-        // A smaller batch that fits within the 64 KiB response budget succeeds.
-        let small_req = h::AppendEventsRequest {
-            session: sess.to_string(),
-            fence: None,
-            events: (0..5)
-                .map(|i| w::Event {
-                    payload: Some(w::event::Payload::SessionTitled(w::SessionTitled {
-                        title: format!("ok-{i}"),
-                    })),
-                })
-                .collect(),
-        };
-        let pkt = Packet::<_, Attachment>::new(small_req)
-            .encode(ENCODING_PROTOBUF)
-            .unwrap();
-        let call = Incoming::for_test(CallOptions {
-            interface_id: session_store::ID,
-            method_id: session_store::APPEND_EVENTS.id.method,
-            encoding: ENCODING_PROTOBUF,
-            context_token: 0,
-            budget_ns: 0,
-            deadline_mono_ns: 0,
-        });
-        let reply = dispatch(call, pkt).await;
-        assert_eq!(reply.code, STATUS_OK);
-        assert_eq!(appended.load(Ordering::SeqCst), 5);
-    }
-
-    #[tokio::test]
-    async fn bundle_event_subscription_never_sees_compaction_progress() {
-        use crate::tool::rewrite::CompactionHooks;
-
-        use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry, SessionEngine};
-        use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
-
-        let agents = AgentCatalog::new(Arc::new(crate::bundle::BundleCatalog::default())).unwrap();
-        let engine = SessionEngine::new(
-            crate::store::SessionStore::connect_memory().await.unwrap(),
-            Arc::new(hya_tools::provider::ProviderRouter::new()),
-            Arc::new(RuntimeRegistry::new(
-                ToolRegistry::default(),
-                Arc::new(agents),
-            )),
-            PermissionPlane::new(PermissionPolicy::default()).0,
-            EventBus::default(),
-        );
-        let session = SessionId::new();
-        // `event_bus.subscribe` without `event_kinds`, fed as the backend feeds it.
-        let filter = Arc::new(Filter {
-            sessions: HashSet::from([session]),
-            kinds: HashSet::new(),
-            owners: HashSet::new(),
-        });
-        let interest = Arc::clone(&filter);
-        let receiver = engine
-            .bus()
-            .subscribe_filtered(Arc::new(move |e| interest.matches(e)));
-        let mut obs = Observations {
-            receiver,
-            filter,
-            replay: None,
-            catching_up: false,
-            delivery: DELIVERY_LOSSLESS_ORDERED,
-            host: Arc::new(CountingHost {
-                appended: Arc::new(AtomicUsize::new(0)),
-            }),
-        };
-        let mut stream = engine.bus().subscribe_session_arc(session);
-
-        // One compaction: its start frame, then its end frame.
-        drop(CompactionHooks::before(&engine, session, 0, false).await);
-        engine.publish_envelopes(vec![p::Envelope {
-            seq: p::EventSeq(1),
-            ts_millis: 0,
-            event: p::Event::SessionTitled {
-                session,
-                title: "after compaction".into(),
-            },
-        }]);
-
-        let mut frames = 0;
-        while stream.try_recv().is_ok() {
-            frames += 1;
-        }
-        assert_eq!(frames, 3, "host stream: start, end, and the event");
-        let items = obs.next().await.unwrap();
-        assert_eq!(items.len(), 1, "bundle feed: only the event");
-        assert!(matches!(items[0].event, p::Event::SessionTitled { .. }));
-        self::ok_with(|out: &mut Request<stream::ObserverEvent>| {
-            out.message.envelope = Some(bounded_envelope(out, &items[0], ENCODING_PROTOBUF)?);
-            Ok(())
-        })
-        .expect("the subscription can encode everything it receives");
-    }
-}
+mod tests;
 
 fn to_v3_interaction(i: abi::PendingInteraction) -> h::PendingInteraction {
     use h::pending_interaction::Kind;

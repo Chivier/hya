@@ -140,6 +140,22 @@ fn core_crates_do_not_build_the_native_transport() {
 }
 
 #[test]
+fn native_codec_is_a_crate_api() {
+    for path in tracked_files()
+        .iter()
+        .filter(|p| p.starts_with("crates/") && p.ends_with(".rs"))
+    {
+        if path.ends_with("/xtask/src/repo_rules.rs") {
+            continue;
+        }
+        assert!(
+            !read(path).contains("hya-native-v3-wire/src/codec.rs"),
+            "{path} must use the wire crate, not compile a private copy of its codec"
+        );
+    }
+}
+
+#[test]
 fn native_loader_is_assembled_outside_the_engine() {
     for (name, imports) in [
         (

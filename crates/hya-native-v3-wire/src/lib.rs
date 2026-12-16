@@ -2,10 +2,6 @@
 
 #![deny(missing_docs)]
 
-extern crate self as hya_native_v3_wire;
-#[cfg(feature = "bundle-runtime")]
-use bundle_runtime::AttachmentData as Attachment;
-
 macro_rules! pub_struct {
     ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? };)*) => {$(
         #[doc = concat!("Type `", stringify!($name), "`.")]
@@ -17,9 +13,9 @@ macro_rules! pub_struct {
 /// Rust shim for bundle-owned workers and C entry points.
 #[cfg(feature = "bundle-runtime")]
 pub mod bundle_runtime;
+pub mod codec;
 /// Typed conversions between domain values and v3 messages for bundles.
 #[cfg(feature = "bundle-runtime")]
-#[path = "codec.rs"]
 pub mod conversion;
 /// Compatibility path for the shared domain types.
 pub use hya_domain::domain;
