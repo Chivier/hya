@@ -7,6 +7,8 @@ mod fixtures;
 pub mod journal;
 #[path = "../../../../tests/fixtures/offline_catalogs.rs"]
 mod offline_catalogs;
+#[path = "../support/private_home.rs"]
+mod private_home;
 
 use async_trait::async_trait;
 use hya_app::app::{
@@ -84,6 +86,7 @@ struct Profiles {
     generation: std::sync::atomic::AtomicU64,
     reads: std::sync::atomic::AtomicUsize,
     fail_once: std::sync::atomic::AtomicBool,
+    profiles: std::sync::Mutex<Vec<String>>,
 }
 
 use hya_app::app::{InstalledSource, RegistryRead, installed_source::VerifiedRegistrySnapshot};
@@ -94,7 +97,8 @@ impl RegistryRead for Profiles {
     async fn generation(&self) -> anyhow::Result<u64> {
         Ok(self.generation.load(SeqCst))
     }
-    async fn verified_profile(&self, _profile: &str) -> anyhow::Result<VerifiedRegistrySnapshot> {
+    async fn verified_profile(&self, profile: &str) -> anyhow::Result<VerifiedRegistrySnapshot> {
+        self.profiles.lock().unwrap().push(profile.to_owned());
         self.reads.fetch_add(1, SeqCst);
         if self.fail_once.swap(false, SeqCst) {
             anyhow::bail!("failed verification");
@@ -133,6 +137,125 @@ async fn a_host_injects_both_log_and_installed_catalog_and_retries_failed_verifi
     assert!(!installed.refresh_if_changed(&runtime).await?);
     assert_eq!(profiles.reads.load(SeqCst), 3);
     app.built.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_applications_keep_profiles_providers_and_permissions_separate() -> anyhow::Result<()> {
+    use hya_app::app::{config, resolve_runtime_at};
+    use std::fs;
+    use std::path::Path;
+
+    async fn start(
+        dir: &Path,
+        name: &str,
+    ) -> anyhow::Result<(
+        PreparedServer<Journal>,
+        Arc<Profiles>,
+        Arc<config::PermissionsStore>,
+    )> {
+        fs::create_dir_all(dir.join("profiles"))?;
+        let file = dir.join("config.toml");
+        fs::write(&file, format!("schema_version = 3\nprofile = '{name}'\n"))?;
+        fs::write(
+            config::profile_path(&file, name)?,
+            format!("models_file = '{name}-models.toml'\npermissions_file = '{name}-rules.toml'\n"),
+        )?;
+        fs::write(
+            dir.join(format!("profiles/{name}-rules.toml")),
+            format!(
+                "schema_version = 1\n[projects.'{}']\ntrust = 'limited'\n",
+                dir.display()
+            ),
+        )?;
+        fs::write(
+            dir.join(format!("profiles/{name}-models.toml")),
+            format!(
+                "schema_version = 1\n[catalog]\nmodels_dev = false\nlitellm = false\ndiscover_local = false\n\
+             [providers.{name}]\nkind = 'openai'\nbase_url = 'https://{name}.invalid/v1'\nmodels = ['one']\n"
+            ),
+        )?;
+        let registry = Arc::new(Profiles::default());
+        registry.generation.store(1, SeqCst);
+        let runtime = resolve_runtime_at(
+            &file,
+            None,
+            RuntimeFlags::default(),
+            InstalledSource::reader(registry.clone()),
+        )
+        .await?;
+        assert_eq!(runtime.settings.active_profile(), name);
+        let store = Arc::clone(runtime.settings.permissions_store().unwrap());
+        let permissions = store.snapshot();
+        assert!(
+            permissions
+                .projects
+                .contains_key(&dir.to_string_lossy().into_owned())
+        );
+        let app = PreparedServer::build(Journal::default(), runtime).await?;
+        Ok((app, registry, store))
+    }
+
+    // Trap reads of the executable's defaults without mutating the parent test process.
+    let Some(root) = private_home::run(
+        two_applications_keep_profiles_providers_and_permissions_separate,
+        |cmd, home| {
+            let invalid = home.join("unused.toml");
+            fs::write(&invalid, "invalid = [")?;
+            cmd.env("HYA_CONFIG", invalid)
+                .env_remove("HYA_MODEL")
+                .env_remove("HYA_BUILTIN_BUNDLES");
+            Ok(())
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    let (left, right) = (root.join("left"), root.join("right"));
+    let ((mut a, ra, pa), (mut b, rb, pb)) =
+        tokio::try_join!(start(&left, "red"), start(&right, "blue"))?;
+    let (ma, mb) = (a.built.provider_manager(), b.built.provider_manager());
+    assert_eq!(ma.list_settings().unwrap()[0].id, "red");
+    assert_eq!(mb.list_settings().unwrap()[0].id, "blue");
+    let initial = fs::read(right.join("profiles/blue-models.toml"))?;
+    let meta = config::ModelEntryOverride::default();
+    let (edited, unchanged) =
+        tokio::join!(ma.set_model("red", "left-only", &meta), mb.reload_catalog());
+    edited.unwrap();
+    assert!(!unchanged.unwrap());
+    assert!(fs::read_to_string(left.join("profiles/red-models.toml"))?.contains("left-only"));
+    assert_eq!(fs::read(right.join("profiles/blue-models.toml"))?, initial);
+    let edited_left = fs::read(left.join("profiles/red-models.toml"))?;
+    mb.set_model("blue", "right-only", &meta).await.unwrap();
+    assert!(fs::read_to_string(right.join("profiles/blue-models.toml"))?.contains("right-only"));
+    assert_eq!(
+        fs::read(left.join("profiles/red-models.toml"))?,
+        edited_left
+    );
+
+    let (ca, cb) = (a.built.catalog_refresh(), b.built.catalog_refresh());
+    let before = pb.snapshot();
+    fs::write(left.join("profiles/red-rules.toml"), "schema_version = 1\n")?;
+    let (changed, untouched) =
+        tokio::try_join!(ca.refresh_permission_slots(), cb.refresh_permission_slots())?;
+    assert!(changed && !untouched);
+    assert!(pa.snapshot().projects.is_empty());
+    assert!(Arc::ptr_eq(&before, &pb.snapshot()));
+    assert!(!left.join("models.toml").exists());
+    assert!(!right.join("models.toml").exists());
+    for (app, registry, profile) in [(&a, ra, "red"), (&b, rb, "blue")] {
+        registry.generation.store(2, SeqCst);
+        let runtime = app.built.engine().runtime_registry();
+        app.built
+            .catalog_refresh()
+            .installed()
+            .refresh_if_changed(&runtime)
+            .await?;
+        let reads = registry.profiles.lock().unwrap();
+        assert!(reads.len() >= 2);
+        assert!(reads.iter().all(|p| p == profile), "{reads:?}");
+    }
+    tokio::try_join!(a.built.shutdown(), b.built.shutdown())?;
     Ok(())
 }
 

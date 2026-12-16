@@ -396,7 +396,11 @@ pub fn available_provider_id(
 }
 
 pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
-    provider::load_models_at(&active_models_path()?)?
+    provider_declarations_at(&super::active_config_path())
+}
+
+pub(crate) fn provider_declarations_at(cfg: &Path) -> anyhow::Result<Vec<ProviderDeclaration>> {
+    provider::load_models_at(&provider::models_path(cfg)?)?
         .providers
         .into_iter()
         .filter(|(_, p)| p.enabled)

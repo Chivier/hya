@@ -299,7 +299,7 @@ impl ProjectScopeRefresh {
         if let Some(p) = &self.permissions {
             global.push((p.store.path().to_owned(), WatchPath::File));
         }
-        if let Ok(p) = crate::app::config::active_models_path() {
+        if let Ok(p) = crate::app::config::models_path(cfg) {
             global.push((p, WatchPath::File));
         }
         global

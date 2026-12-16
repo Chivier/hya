@@ -257,6 +257,7 @@ pub enum DiscoverMode {
 }
 
 getters!(ParsedConfig {
+    pub(crate) profile -> &str : |s| s.file.profile.as_deref().unwrap_or("default");
     pub(crate) permission_settings -> (Arc<PermissionsStore>, Option<String>) : |s| (s.permissions_store.clone(), s.file.permission_preset.clone());
     pub(crate) builtin_bundles -> &crate::bundle::BuiltinBundleSelection : |s| &s.file.bundles.builtin;
     pub default_model -> Option<&str> : |s| s.file.default_model.as_deref();
@@ -360,7 +361,7 @@ pub fn models_path_from_report(cfg: &Path, r: &EffectiveConfigReport) -> PathBuf
     )
 }
 
-pub(super) fn models_path(cfg: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn models_path(cfg: &Path) -> anyhow::Result<PathBuf> {
     Ok(models_path_from_report(
         cfg,
         &super::load_existing_layers(cfg, &[])?,
@@ -1899,12 +1900,15 @@ fn plan_one(
 }
 
 pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
-    let path = active_config_path();
-    let report = super::load_existing_layers(&path, &[])?;
-    let mpath = models_path_from_report(&path, &report);
-    let ppath = super::permissions_path_from_report(&path, &report);
+    parse_at(&active_config_path())
+}
+
+pub(crate) fn parse_at(path: &Path) -> anyhow::Result<Option<ParsedConfig>> {
+    let report = super::load_existing_layers(path, &[])?;
+    let mpath = models_path_from_report(path, &report);
+    let ppath = super::permissions_path_from_report(path, &report);
     let exists = path.try_exists()?
-        || super::profile_path(&path, report.settings.active_profile())?.try_exists()?
+        || super::profile_path(path, report.settings.active_profile())?.try_exists()?
         || mpath.try_exists()?
         || ppath.try_exists()?
         || report.settings.file.permission_preset.is_some();
@@ -1912,7 +1916,7 @@ pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
         return Ok(None);
     }
     Ok(Some(ParsedConfig {
-        path,
+        path: path.to_owned(),
         models: load_models_at(&mpath)?,
         permissions_store: Arc::new(PermissionsStore::with_preset(
             ppath,
@@ -2137,10 +2141,12 @@ pub async fn resolve(
 
 // Startup discovery can be queued while clients replace or delete a provider.
 // Resolve the queued IDs under the same lock as live catalog changes.
-pub(crate) fn update_pending(pending: &mut Vec<PendingCatalogDiscovery>) -> anyhow::Result<()> {
-    let cfg = active_config_path();
-    let report = super::load_existing_layers(&cfg, &[])?;
-    let mut models = load_models_at(&models_path_from_report(&cfg, &report))?;
+pub(crate) fn update_pending(
+    cfg: &Path,
+    pending: &mut Vec<PendingCatalogDiscovery>,
+) -> anyhow::Result<()> {
+    let report = super::load_existing_layers(cfg, &[])?;
+    let mut models = load_models_at(&models_path_from_report(cfg, &report))?;
     let ids = pending.iter().map(|e| e.provider_id.clone()).collect();
     let (local, implicit) = prep_local(&mut models);
     let mut current: BTreeMap<_, _> = resolve_providers_filtered(
@@ -2236,8 +2242,19 @@ pub async fn rebuild_providers(
     cur_router: &dyn ModelRouting,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
+    rebuild_providers_at(&active_config_path(), ids, mode, cur, cur_router, kinds).await
+}
+
+pub(crate) async fn rebuild_providers_at(
+    path: &Path,
+    ids: Option<&BTreeSet<String>>,
+    mode: DiscoverMode,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+    kinds: &ProviderKinds,
+) -> anyhow::Result<ProviderRebuild> {
     let (mut selected, mut local, mut implicit_local) = (Vec::new(), false, BTreeSet::new());
-    if let Some(mut parsed) = parse()? {
+    if let Some(mut parsed) = parse_at(path)? {
         (local, implicit_local) = prep_local(&mut parsed.models);
         selected = resolve_providers_filtered(
             &parsed.models,
@@ -2339,10 +2356,7 @@ fn account_store(path: Option<&Path>) -> Option<Arc<CachedAuth>> {
 fn account_providers(path: Option<&Path>, expand: bool) -> anyhow::Result<Vec<ParsedProvider>> {
     let file = match path {
         Some(path) => load_models_at(path)?,
-        None => match active_models_path() {
-            Ok(path) => load_models_at(&path)?,
-            Err(_) => ModelsFile::default(),
-        },
+        None => ModelsFile::default(),
     };
     resolve_providers_filtered(&file, None, None, expand)
 }

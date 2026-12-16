@@ -325,7 +325,21 @@ pub(crate) async fn resolve_active_bundles(
     pure: bool,
     source: &InstalledSource,
 ) -> anyhow::Result<ActiveBundles> {
-    let profile = &crate::app::config::state_profile()?;
+    resolve_profile_bundles(
+        selection,
+        pure,
+        source,
+        &crate::app::config::state_profile()?,
+    )
+    .await
+}
+
+pub(super) async fn resolve_profile_bundles(
+    selection: &BuiltinBundleSelection,
+    pure: bool,
+    source: &InstalledSource,
+    profile: &str,
+) -> anyhow::Result<ActiveBundles> {
     let target = if pure || selection.is_bare() {
         None
     } else {

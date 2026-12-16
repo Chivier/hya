@@ -52,11 +52,20 @@ fn map_process_probe_outcome(
     }
 }
 
+impl AppHostRuntime {
+    fn account_models(&self) -> Option<std::path::PathBuf> {
+        // Allow saved accounts to be managed even if the profile cannot be loaded.
+        self.models_file
+            .clone()
+            .or_else(|| crate::app::config::models_path(&self.config_file).ok())
+    }
+}
+
 impl ports::ProviderAccounts for AppHostRuntime {
     host_async! { self;
         list_provider_accounts(provider: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> {
             let auth_file = self.auth_file.clone();
-            let models_file = self.models_file.clone();
+            let models_file = self.account_models();
             let filter = provider.map(str::to_owned);
             self.on_host(async move {
                 crate::app::config::merged_provider_accounts(
@@ -70,7 +79,7 @@ impl ports::ProviderAccounts for AppHostRuntime {
         }
         set_active_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountCandidate {
             let auth_file = self.auth_file.clone();
-            let models_file = self.models_file.clone();
+            let models_file = self.account_models();
             let provider = provider.to_owned();
             let account_ref = account_ref.to_owned();
             self.on_host(async move {
@@ -113,7 +122,7 @@ impl ports::ProviderAccounts for AppHostRuntime {
         }
         probe_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountProbeResult {
             let auth_file = self.auth_file.clone();
-            let models_file = self.models_file.clone();
+            let models_file = self.account_models();
             let kinds = self
                 .provider_kinds
                 .get()

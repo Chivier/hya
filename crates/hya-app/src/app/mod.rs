@@ -93,6 +93,7 @@ pub use runtime::{
     ApplicationStorage, BuiltSessionEngine, EngineBuild, OfflineNotice, PreparedServer,
     RuntimeConfig, RuntimeFlags, agent_base_with_model, agent_with_model, bare_tool_registry,
     build_session_engine, builtin_agent_catalog, offline_router, resolve_runtime,
+    resolve_runtime_at,
 };
 pub use runtime::{
     agent_for_runtime, installed_agent_catalog, offline_runtime, resolve_headless_agent_name,

@@ -10,12 +10,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<Arc<ProviderKinds>> {
+    load_from_file(active, &crate::app::config::active_config_path()).await
+}
+
+pub(super) async fn load_from_file(
+    active: &ActiveBundles,
+    file: &std::path::Path,
+) -> anyhow::Result<Arc<ProviderKinds>> {
     let mut native_specs = Vec::new();
     let mut process_specs = Vec::new();
     // A bundle that fails to load is skipped and reported as unavailable.
     let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
-    let resolver =
-        BundleConfigResolver::new(crate::app::config::active_config_path(), BTreeMap::new());
+    let resolver = BundleConfigResolver::new(file.to_owned(), BTreeMap::new());
     for cat in &active.installed {
         let b = cat.bundle();
         let Some(rt) = b.runtime() else {

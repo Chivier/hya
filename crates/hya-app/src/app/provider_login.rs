@@ -193,9 +193,18 @@ impl ProviderLogins {
         &self,
         kinds: Arc<ProviderKinds>,
         start: LoginStart,
+        config_file: std::path::PathBuf,
         after: AfterLogin,
     ) -> Result<LoginSnapshot, LoginError> {
-        self.launch(kinds, start, LoginPaths::default(), after)
+        self.launch(
+            kinds,
+            start,
+            LoginPaths {
+                config_path: Some(config_file),
+                ..LoginPaths::default()
+            },
+            after,
+        )
     }
 
     /// Starts a sign-in with explicit flows, files and follow-up.

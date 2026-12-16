@@ -53,7 +53,8 @@ pub use provider::{
     validate_models_file,
 };
 pub(crate) use provider::{
-    discover_raw, merged_provider_accounts, require_endpoint, resolve_probe_target, resolve_secret,
+    discover_raw, merged_provider_accounts, models_path, parse_at, rebuild_providers_at,
+    require_endpoint, resolve_probe_target, resolve_secret,
     unavailable_bundles as unavailable_provider_bundles, update_pending, validated_proxy,
 };
 pub use schema::validate_tui_file;
@@ -347,6 +348,19 @@ impl EngineSettings {
 }
 
 impl EngineSettings {
+    pub(super) fn bind_config(&mut self, file: PathBuf, profile: String) {
+        self.config_file = Some(file);
+        self.file.profile = Some(profile);
+    }
+
+    pub(super) fn runtime_profile(&self) -> anyhow::Result<String> {
+        if self.config_file.is_some() {
+            Ok(self.active_profile().to_owned())
+        } else {
+            state_profile()
+        }
+    }
+
     pub fn permissions_store(&self) -> Option<&Arc<PermissionsStore>> {
         self.permissions_store.as_ref()
     }
@@ -1385,6 +1399,10 @@ pub fn set_default_model(cfg: &Path, model: &str) -> Result<(), ConfigEditError>
 }
 
 pub fn provider_model_references(pid: &str) -> anyhow::Result<Vec<String>> {
+    provider_model_references_at(&active_config_path(), pid)
+}
+
+pub(crate) fn provider_model_references_at(path: &Path, pid: &str) -> anyhow::Result<Vec<String>> {
     fn walk(item: &Item, path: &str, pre: &str, out: &mut Vec<String>) {
         if item.as_str().is_some_and(|t| t.trim().starts_with(pre)) {
             out.push(path.into());
@@ -1397,11 +1415,10 @@ pub fn provider_model_references(pid: &str) -> anyhow::Result<Vec<String>> {
             });
         }
     }
-    let path = active_config_path();
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let (doc, mut out, pre) = (read_document(&path)?, Vec::new(), format!("{pid}/"));
+    let (doc, mut out, pre) = (read_document(path)?, Vec::new(), format!("{pid}/"));
     doc.iter()
         .filter(|(k, _)| *k != "providers")
         .for_each(|(k, v)| walk(v, k, &pre, &mut out));

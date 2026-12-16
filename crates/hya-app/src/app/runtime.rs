@@ -15,7 +15,7 @@ use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 use crate::app::config;
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::installed_bundle_refresh::{
-    ActiveBundles, PreloadedRegistry, resolve_active_bundles,
+    ActiveBundles, PreloadedRegistry, resolve_active_bundles, resolve_profile_bundles,
 };
 use crate::app::project_plugins::ProjectPluginSettings;
 use crate::app::project_scope::RuntimePermissions;
@@ -273,7 +273,7 @@ impl RuntimeConfig {
     }
 
     pub fn with_active_permissions(mut self) -> anyhow::Result<Self> {
-        let path = config::active_config_path();
+        let path = self.settings.resolved_config_file();
         let report = config::load_existing_layers(&path, &[])?;
         let preset = report.settings.file.permission_preset.clone();
         let perm_path = config::permissions_path_from_report(&path, &report);
@@ -322,6 +322,15 @@ pub fn offline_runtime(
     kinds: Arc<ProviderKinds>,
     source: InstalledSource,
 ) -> RuntimeConfig {
+    offline_runtime_at(model_override, kinds, source, config::active_config_path())
+}
+
+fn offline_runtime_at(
+    model_override: Option<String>,
+    kinds: Arc<ProviderKinds>,
+    source: InstalledSource,
+    config_path: PathBuf,
+) -> RuntimeConfig {
     let (router, model) = offline_router(model_override);
     let catalog = Arc::new(ProviderCatalogSnapshot::build(
         Vec::new(),
@@ -336,9 +345,7 @@ pub fn offline_runtime(
         mcp: BTreeMap::new(),
         plugins: Vec::new(),
         default_agent: None,
-        offline_notice: Some(OfflineNotice {
-            config_path: config::active_config_path(),
-        }),
+        offline_notice: Some(OfflineNotice { config_path }),
         permission: PermissionModel::Default,
         pending_discovery: Vec::new(),
         settings: config::EngineSettings::default().with_installed_source(source),
@@ -352,27 +359,44 @@ pub async fn resolve_runtime(
     flags: RuntimeFlags,
     source: InstalledSource,
 ) -> anyhow::Result<RuntimeConfig> {
+    resolve_runtime_at(&config::active_config_path(), model_override, flags, source).await
+}
+
+/// Resolve an application using a specific config.toml. The selected file is
+/// also used by provider edits, bundle reloads and permission refreshes. Process
+/// defaults such as HYA_PROFILE and credential storage remain in effect.
+pub async fn resolve_runtime_at(
+    config_file: &Path,
+    model_override: Option<String>,
+    flags: RuntimeFlags,
+    source: InstalledSource,
+) -> anyhow::Result<RuntimeConfig> {
+    let config_file = std::path::absolute(config_file)?;
     let (overridden, parsed) = (
         config::selection_override(flags.bare, flags.bundles.as_deref())?,
-        config::parse()?,
+        config::parse_at(&config_file)?,
     );
+    let profile = parsed
+        .as_ref()
+        .map_or("default", config::ParsedConfig::profile)
+        .to_owned();
     let selection = overridden.clone().unwrap_or_else(|| {
         parsed
             .as_ref()
             .map_or_else(Default::default, |p| p.builtin_bundles().clone())
     });
-    let active_bundles = resolve_active_bundles(&selection, flags.pure, &source).await?;
-    let kinds = crate::app::provider_loader::load_from_active(&active_bundles).await?;
+    let active_bundles = resolve_profile_bundles(&selection, flags.pure, &source, &profile).await?;
+    let kinds = crate::app::provider_loader::load_from_file(&active_bundles, &config_file).await?;
     let perm_settings = parsed
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
     let mut runtime = match parsed {
-        None => offline_runtime(model_override, kinds, source.clone()),
+        None => offline_runtime_at(model_override, kinds, source.clone(), config_file.clone()),
         Some(p) => match configured_runtime(model_override.clone(), p, Arc::clone(&kinds)).await {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("hya: config error ({e:#}); using the offline provider");
-                offline_runtime(model_override, kinds, source.clone())
+                offline_runtime_at(model_override, kinds, source.clone(), config_file.clone())
             }
         },
     };
@@ -380,9 +404,9 @@ pub async fn resolve_runtime(
         let (store, preset) = match perm_settings {
             Some(sp) => sp,
             None => (
-                Arc::new(config::PermissionsStore::open(
-                    config::active_permissions_path()?,
-                )?),
+                Arc::new(config::PermissionsStore::open(config::path_for_config(
+                    &config_file,
+                )?)?),
                 None,
             ),
         };
@@ -392,6 +416,7 @@ pub async fn resolve_runtime(
     if overridden.is_some() {
         runtime.apply_selection(selection);
     }
+    runtime.settings.bind_config(config_file, profile);
     runtime.settings.startup_provider_kinds = Some(Arc::clone(&runtime.kinds));
     let mut runtime = runtime.with_flags(flags);
     runtime.settings.installed_source = source;
@@ -409,7 +434,7 @@ async fn configured_runtime(
         .or_else(|| std::env::var("HYA_MODEL").ok())
         .unwrap_or_else(|| cfg.default_model.clone());
     let offline_notice = cfg.catalog.notice().map(|_| OfflineNotice {
-        config_path: config::active_config_path(),
+        config_path: cfg.settings.resolved_config_file(),
     });
     Ok(RuntimeConfig {
         router: cfg.router,
@@ -722,7 +747,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         Arc::new(settings.categories()?),
         Arc::new(router),
     );
-    let profile = config::state_profile()?;
+    let profile = settings.runtime_profile()?;
     let config_file = settings.resolved_config_file();
     let mut app_host_runtime = AppHostRuntime::new(
         store.clone(),
@@ -875,9 +900,10 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             )
             .with_interaction(interaction),
     );
-    let provider_manager = Arc::new(ProviderManager::new(
+    let provider_manager = Arc::new(ProviderManager::for_config(
         Arc::clone(&engine),
         startup_provider_kinds.unwrap_or_else(|| Arc::new(ProviderKinds::core())),
+        config_file.clone(),
     ));
     installed_refresh.attach_providers(&provider_manager);
     app_host_runtime.attach_provider_kinds(provider_manager.shared_kinds());
@@ -1069,8 +1095,13 @@ impl<S: ApplicationStorage> PreparedServer<S> {
         let active = match runtime.active_bundles.take() {
             Some(active) => active,
             None => {
-                resolve_active_bundles(&selection, runtime.pure, &runtime.settings.installed_source)
-                    .await?
+                resolve_profile_bundles(
+                    &selection,
+                    runtime.pure,
+                    &runtime.settings.installed_source,
+                    &runtime.settings.runtime_profile()?,
+                )
+                .await?
             }
         };
         let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
