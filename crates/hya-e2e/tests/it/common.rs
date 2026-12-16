@@ -97,90 +97,87 @@ pub fn materialize_public_bundle(dest_dir: &Path) -> Result<PathBuf, E2eError> {
 }
 
 pub trait FakeExt {
-    fn requests(&self) -> Result<Vec<Value>, E2eError>;
-    fn remaining_scripts(&self) -> Result<usize, E2eError>;
-    fn push_scripts(&self, steps: impl IntoIterator<Item = ScriptStep>) -> Result<(), E2eError>;
-    fn route(&self, marker: impl Into<String>, steps: Vec<ScriptStep>) -> Result<(), E2eError>;
-    fn route_session(
-        &self,
-        prompt: impl Into<String>,
-        steps: impl IntoIterator<Item = ScriptStep>,
-    ) -> Result<(), E2eError>;
-    fn route_remaining(&self, marker: &str) -> Result<Option<usize>, E2eError>;
-    fn route_requests(&self, marker: &str) -> Result<Option<Vec<Value>>, E2eError>;
-    fn set_usage(&self, prompt: u64, completion: u64, reasoning: u64) -> Result<(), E2eError>;
-    fn set_title_reply(&self, title: impl Into<String>) -> Result<(), E2eError>;
-    fn title_requests(&self) -> Result<Vec<Value>, E2eError>;
-}
+    fn state(&self) -> std::sync::MutexGuard<'_, hya_e2e::FakeState>;
 
-impl FakeExt for FakeLlm {
-    fn requests(&self) -> Result<Vec<Value>, E2eError> {
-        Ok(self.state.lock().unwrap().requests.clone())
+    fn request_count(&self) -> usize {
+        self.state().requests.len()
     }
-    fn remaining_scripts(&self) -> Result<usize, E2eError> {
-        Ok(self.state.lock().unwrap().scripts.len())
+
+    fn request_text_from(&self, offset: usize) -> String {
+        let tail = self
+            .state()
+            .requests
+            .get(offset..)
+            .unwrap_or_default()
+            .to_vec();
+        fake_requests_from(&tail, 0)
     }
-    fn push_scripts(&self, steps: impl IntoIterator<Item = ScriptStep>) -> Result<(), E2eError> {
-        self.state.lock().unwrap().scripts.extend(steps);
-        Ok(())
+    fn requests(&self) -> Vec<Value> {
+        self.state().requests.clone()
     }
-    fn route(&self, marker: impl Into<String>, steps: Vec<ScriptStep>) -> Result<(), E2eError> {
-        self.state
-            .lock()
-            .unwrap()
+    fn remaining_scripts(&self) -> usize {
+        self.state().scripts.len()
+    }
+    fn push_scripts(&self, steps: impl IntoIterator<Item = ScriptStep>) {
+        self.state().scripts.extend(steps);
+    }
+    fn route(&self, marker: impl Into<String>, steps: Vec<ScriptStep>) {
+        self.state()
             .routes
             .push((marker.into(), false, steps.into(), Vec::new()));
-        Ok(())
     }
     fn route_session(
         &self,
         prompt: impl Into<String>,
         steps: impl IntoIterator<Item = ScriptStep>,
-    ) -> Result<(), E2eError> {
-        self.state.lock().unwrap().routes.push((
-            prompt.into(),
-            true,
-            steps.into_iter().collect(),
-            Vec::new(),
-        ));
-        Ok(())
+    ) {
+        self.state()
+            .routes
+            .push((prompt.into(), true, steps.into_iter().collect(), Vec::new()));
     }
-    fn route_remaining(&self, marker: &str) -> Result<Option<usize>, E2eError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
+    fn route_remaining(&self, marker: &str) -> Option<usize> {
+        self.state()
             .routes
             .iter()
             .find(|r| r.0 == marker)
-            .map(|r| r.2.len()))
+            .map(|r| r.2.len())
     }
-    fn route_requests(&self, marker: &str) -> Result<Option<Vec<Value>>, E2eError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
+    fn route_requests(&self, marker: &str) -> Option<Vec<Value>> {
+        self.state()
             .routes
             .iter()
             .find(|r| r.0 == marker)
-            .map(|r| r.3.clone()))
+            .map(|r| r.3.clone())
     }
-    fn set_usage(&self, prompt: u64, completion: u64, reasoning: u64) -> Result<(), E2eError> {
-        self.state.lock().unwrap().usage = Some(json!({
+    fn set_usage(&self, prompt: u64, completion: u64, reasoning: u64) {
+        self.state().usage = Some(json!({
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "total_tokens": prompt + completion,
             "completion_tokens_details": {"reasoning_tokens": reasoning},
         }));
-        Ok(())
     }
-    fn set_title_reply(&self, title: impl Into<String>) -> Result<(), E2eError> {
-        self.state.lock().unwrap().title_reply = Some(title.into());
-        Ok(())
+    fn set_title_reply(&self, title: impl Into<String>) {
+        self.state().title_reply = Some(title.into());
     }
-    fn title_requests(&self) -> Result<Vec<Value>, E2eError> {
-        Ok(self.state.lock().unwrap().title_requests.clone())
+    fn title_requests(&self) -> Vec<Value> {
+        self.state().title_requests.clone()
     }
+}
+
+impl FakeExt for FakeLlm {
+    fn state(&self) -> std::sync::MutexGuard<'_, hya_e2e::FakeState> {
+        self.state.lock().unwrap()
+    }
+}
+
+#[track_caller]
+pub fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 pub trait BackendExt {
@@ -376,7 +373,7 @@ impl E2eEnvBuilder {
         };
         let mut env = E2eEnv::start(spec, self.scripts).await?;
         for (marker, steps) in self.routes {
-            env.fake.route(marker, steps)?;
+            env.fake.route(marker, steps);
         }
         let project = env.backend.project();
         for (rel, body) in self.project_files {
@@ -524,7 +521,6 @@ pub trait EnvExt {
     ) -> Result<Vec<Envelope>, E2eError>;
     fn read_project_file(&self, relative: &str) -> Result<String, E2eError>;
     fn project_path(&self, relative: &str) -> PathBuf;
-    fn fake_requests(&self) -> Result<Vec<Value>, E2eError>;
     async fn get_json(&self, path: &str) -> Result<Value, E2eError>;
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, E2eError>;
     async fn patch_json(&self, path: &str, body: &Value) -> Result<Value, E2eError>;
@@ -601,9 +597,6 @@ impl EnvExt for E2eEnv {
     }
     fn project_path(&self, relative: &str) -> PathBuf {
         self.backend.project().join(relative)
-    }
-    fn fake_requests(&self) -> Result<Vec<Value>, E2eError> {
-        self.fake.requests()
     }
     async fn get_json(&self, path: &str) -> Result<Value, E2eError> {
         req_json(self, Method::GET, path, None).await
@@ -722,8 +715,8 @@ impl EnvExt for E2eEnv {
             "url={} project={} fake_requests={} remaining_scripts={}",
             self.backend.url,
             self.backend.project().display(),
-            self.fake.requests().map_or(0, |r| r.len()),
-            self.fake.remaining_scripts().unwrap_or(0),
+            self.fake.request_count(),
+            self.fake.remaining_scripts(),
         )
     }
 }

@@ -106,9 +106,9 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         std::fs::read_to_string(headless.backend.project().join("bare_notes.txt")).unwrap();
     assert_eq!(edited_disk, "alpha\nBARE_EDITED\ngamma\n");
 
-    let exec_reqs = headless.fake.requests().unwrap();
+    let exec_reqs = headless.fake.requests();
     // Bare loads no `hya/session-title`, so no session is titled.
-    assert!(headless.fake.title_requests().unwrap().is_empty());
+    assert!(headless.fake.title_requests().is_empty());
     assert!(!exec_reqs.is_empty());
     let exec_tools = offered_tool_names(&exec_reqs[0]);
     for core_tool in [
@@ -191,8 +191,8 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     );
     assert_eq!(turn.state, pb::TurnState::Finished as i32);
 
-    let serve_reqs = serve_env.fake.requests().unwrap();
-    assert!(serve_env.fake.title_requests().unwrap().is_empty());
+    let serve_reqs = serve_env.fake.requests();
+    assert!(serve_env.fake.title_requests().is_empty());
     let serve_tools = offered_tool_names(&serve_reqs[0]);
     for core_tool in [
         "read", "write", "edit", "bash", "grep", "job", "todo", "rewrite",
