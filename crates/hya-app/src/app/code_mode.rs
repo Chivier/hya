@@ -3,23 +3,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::app::config::{CodeJudgeConfig, CodeMode, resolve_secret};
-use crate::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig};
-use crate::tool::Tool;
+use crate::app::config::{CodeJudgeConfig, EngineSettings, resolve_secret};
+use crate::engine::RuntimeRegistry;
+use crate::tool::{Tool, ToolPermission};
 use anyhow::Context as _;
+use hya_code_mode::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, register};
 use secrecy::SecretString;
 
 #[must_use]
-pub(crate) fn config_dir(config_file: &Path) -> PathBuf {
+fn config_dir(config_file: &Path) -> PathBuf {
     config_file.with_file_name("code-mode")
 }
 
 #[must_use]
-pub(crate) fn build_tool(
+fn build_tool(
     config_file: &Path,
     judge: Option<CodeJudgeConfig>,
     agent_run: bool,
-) -> Arc<CodeModeTool> {
+) -> Arc<dyn Tool> {
     Arc::new(CodeModeTool::new(CodeModeConfig {
         config_dir: config_dir(config_file),
         agent_run,
@@ -31,15 +32,23 @@ pub(crate) fn build_tool(
     }))
 }
 
-#[must_use]
-pub(crate) fn tool_for_mode(
-    mode: CodeMode,
-    config_file: &Path,
-    judge: Option<CodeJudgeConfig>,
-    agent_run: bool,
-) -> Option<Arc<dyn Tool>> {
-    (!matches!(mode, CodeMode::Normal))
-        .then(|| build_tool(config_file, judge, agent_run) as Arc<dyn Tool>)
+pub(super) fn configure(
+    registry: RuntimeRegistry,
+    settings: &EngineSettings,
+) -> anyhow::Result<RuntimeRegistry> {
+    let path = settings.resolved_config_file();
+    let judge = settings.code_judge();
+    let tool = build_tool(&path, judge.cloned(), false);
+    let agent_tool = build_tool(&path, judge.cloned(), true);
+    Ok(registry.with_tool_configuration(move |reg| {
+        let chosen = if reg.has_permission(ToolPermission::Task) {
+            &agent_tool
+        } else {
+            &tool
+        };
+        register(reg, Arc::clone(chosen))?;
+        Ok(())
+    })?)
 }
 
 fn resolve_judge(j: &CodeJudgeConfig) -> anyhow::Result<JudgeConfig> {

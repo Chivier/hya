@@ -3,7 +3,6 @@
 
 pub mod app;
 use hya_bundle_package::bundle;
-use hya_code_mode::code_mode;
 use hya_engine::{core_kernel, engine};
 #[cfg(all(unix, feature = "native-v3"))]
 use hya_native_v3_loader::tool_loader;

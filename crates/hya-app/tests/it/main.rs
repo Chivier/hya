@@ -668,3 +668,58 @@ async fn catalog_queries_and_probes_need_no_server_or_credential_store() -> anyh
     app.built.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_tool_selection_respects_the_host_before_claiming_storage() -> anyhow::Result<()> {
+    use hya_app::app::config::{CodeMode, load_existing_layers};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "schema_version = 3\n[tools.code]\nmode = \"only\"\n")?;
+    let configured = |pure| -> anyhow::Result<RuntimeConfig> {
+        let mut cfg = runtime();
+        cfg.pure = pure;
+        cfg.settings = load_existing_layers(&path, &[])?.settings;
+        assert_eq!(cfg.settings.code_mode(), CodeMode::Only);
+        Ok(cfg)
+    };
+    assert!(CodeMode::Normal.active_tool(false)?.is_none());
+    assert!(CodeMode::WithTools.active_tool(true)?.is_none());
+    let log = Journal::default();
+    let built = PreparedServer::build(log.clone(), configured(false)?).await;
+    #[cfg(feature = "code-mode")]
+    {
+        let mut app = built?;
+        assert!(
+            app.built
+                .engine()
+                .tool_schemas()
+                .iter()
+                .any(|t| t.name.as_str() == CodeMode::TOOL)
+        );
+        assert_eq!(
+            CodeMode::WithTools.active_tool(false)?,
+            Some(CodeMode::TOOL)
+        );
+        app.built.shutdown().await?;
+    }
+    #[cfg(not(feature = "code-mode"))]
+    {
+        let Err(err) = built else {
+            anyhow::bail!("requested an unavailable code tool")
+        };
+        assert!(format!("{err:#}").contains("code-mode feature"), "{err:#}");
+        assert!(log.actions().is_empty());
+        assert!(CodeMode::WithTools.active_tool(false).is_err());
+    }
+    let mut pure = PreparedServer::build(log, configured(true)?).await?;
+    assert!(
+        !pure
+            .built
+            .engine()
+            .tool_schemas()
+            .iter()
+            .any(|t| t.name.as_str() == "code-mode__run")
+    );
+    pure.built.shutdown().await?;
+    Ok(())
+}

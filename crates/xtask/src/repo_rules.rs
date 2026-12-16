@@ -382,8 +382,8 @@ fn release_layout_is_independent_of_daemon_and_database() {
 fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
     for (package, allowed) in [
         ("hya-bundle-catalog", &["tool-descriptors"][..]),
-        ("hya-app", &["default", "native-v3"][..]),
-        ("hya-server", &["default", "native-v3"][..]),
+        ("hya-app", &["default", "code-mode", "native-v3"][..]),
+        ("hya-server", &["default", "code-mode", "native-v3"][..]),
     ] {
         let manifest = toml_file(&format!("crates/{package}/Cargo.toml"));
         let names: BTreeSet<_> = manifest["features"]
@@ -409,8 +409,11 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
                 .any(|r| r.starts_with("hya-native-v3-loader ")),
             "{package} lost native support by default"
         );
-        // Include build dependencies and test fixtures. A host opting out of
-        // native bundles must also be testable without building an ABI peer.
+        assert!(
+            default.lines().any(|r| r.starts_with("hya-code-mode ")),
+            "{package} lost code mode by default"
+        );
+        // Test fixtures and build scripts must also work without the adapters.
         let portable = dependency_tree(
             package,
             &["--no-default-features", "--edges", "normal,build,dev"],
@@ -420,9 +423,14 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
             assert!(
                 !matches!(
                     name,
-                    "hya-native-v3-loader" | "hya-native-v3-wire" | "hya-abi-v3-conformance"
-                ),
-                "{package} without native-v3 still builds {name}"
+                    "hya-native-v3-loader"
+                        | "hya-native-v3-wire"
+                        | "hya-abi-v3-conformance"
+                        | "hya-code-mode"
+                        | "rquickjs"
+                        | "rquickjs-sys"
+                ) && !name.starts_with("oxc_"),
+                "{package} without default features still builds {name}"
             );
         }
     }

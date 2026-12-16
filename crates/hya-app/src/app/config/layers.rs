@@ -183,7 +183,26 @@ pub enum CodeMode {
     Only,
 }
 impl CodeMode {
-    pub const TOOL: &'static str = crate::code_mode::TOOL_NAME;
+    #[cfg(feature = "code-mode")]
+    pub const TOOL: &'static str = hya_code_mode::code_mode::TOOL_NAME;
+
+    /// Startup and reload must agree on whether to expose the code tool.
+    /// Explicitly requested execution must never degrade to a different tool set.
+    pub fn active_tool(self, pure: bool) -> anyhow::Result<Option<&'static str>> {
+        if pure || self == Self::Normal {
+            return Ok(None);
+        }
+        #[cfg(feature = "code-mode")]
+        {
+            Ok(Some(Self::TOOL))
+        }
+        #[cfg(not(feature = "code-mode"))]
+        {
+            anyhow::bail!(
+                "tools.code.mode requires an application built with the code-mode feature"
+            )
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,10 +221,14 @@ getters!(EngineSettings {
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().map_or_else(CodeMode::default, |t| t.code.mode);
-    pub(crate) code_judge -> Option<&CodeJudgeConfig> : |s| s.file.tools.as_ref()?.code.judge.as_ref();
     pub(crate) plugin_ids -> Vec<String> : |s| s.file.plugins.keys().cloned().collect();
     pub(crate) token_accounting -> TokenAccountingMode : |s| std::env::var("HYA_TOKEN_ACCOUNTING").ok().and_then(|v| TokenAccountingMode::parse(&v)).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.token_accounting).unwrap_or_default());
     pub compact_max_context -> u32 : |s| std::env::var("HYA_COMPACT_MAX_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.compact_max_context).unwrap_or(crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT));
+});
+
+#[cfg(feature = "code-mode")]
+getters!(EngineSettings {
+    pub(crate) code_judge -> Option<&CodeJudgeConfig> : |s| s.file.tools.as_ref()?.code.judge.as_ref();
 });
 
 fn agent_configuration(

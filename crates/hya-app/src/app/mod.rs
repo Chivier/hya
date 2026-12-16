@@ -13,14 +13,15 @@ pub(crate) mod agent_model_control;
 /// Provider credential files under `~/.config/hya/auth/`.
 pub mod auth;
 mod bundle_cli;
-pub mod bundle_config;
 /// Per-bundle `config.toml` location, environment contract, and scope resolver.
+pub mod bundle_config;
 pub mod bundle_control;
 pub mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
-pub(crate) mod code_mode;
-/// `config.toml` load, first-run bootstrap, and Compat import.
+#[cfg(feature = "code-mode")]
+mod code_mode;
 pub mod commands;
+/// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
 pub mod control;
 mod file_changes;

@@ -23,8 +23,8 @@ use crate::app::provider_registry::ProviderKinds;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeMcpControl, RuntimeReconciler};
 use crate::app::runtime_source::SourceId;
 use crate::app::{
-    InstalledBundleRefresh, InstalledSource, ProjectScopeRefresh, ProviderManager, code_mode,
-    plugins, startup_trace,
+    InstalledBundleRefresh, InstalledSource, ProjectScopeRefresh, ProviderManager, plugins,
+    startup_trace,
 };
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, BundleError, PreparedCatalog};
 use crate::core_kernel::CoreError;
@@ -41,7 +41,7 @@ pub use super::host_info;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
 use crate::tool::{
     AskRequest, InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy,
-    QuestionRequest, ToolPermission,
+    QuestionRequest,
 };
 use hya_engine::storage::{EngineStorage, HostStorage};
 use hya_session::store::application::{AgentModelPreferences, RuntimeLifecycle};
@@ -719,6 +719,8 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     exclude_recovery: &HashSet<SessionId>,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
+    let code_mode = settings.code_mode();
+    let code_tool = code_mode.active_tool(options.pure)?;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
     let store = settings
         .file
@@ -778,34 +780,15 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
                 .filter(|id| !configured.contains(id)),
         )
     };
-    let (defer_mcp, code_mode) = (options.defer_mcp && !mcp.is_empty(), settings.code_mode());
-    let mut rt_reg = RuntimeRegistry::new(standard_registry(), catalog_from_prepared(&[])?)
+    let defer_mcp = options.defer_mcp && !mcp.is_empty();
+    let rt_reg = RuntimeRegistry::new(standard_registry(), catalog_from_prepared(&[])?)
         .with_skill_discovery(skill_catalog::discover, Vec::new);
-    if !options.pure
-        && let Some(tool) = code_mode::tool_for_mode(
-            code_mode,
-            &settings.resolved_config_file(),
-            settings.code_judge().cloned(),
-            false,
-        )
-    {
-        let agent_tool = code_mode::tool_for_mode(
-            code_mode,
-            &settings.resolved_config_file(),
-            settings.code_judge().cloned(),
-            true,
-        )
-        .context("configured code mode must offer an agent tool")?;
-        rt_reg = rt_reg.with_tool_configuration(move |reg| {
-            let chosen = if reg.has_permission(ToolPermission::Task) {
-                Arc::clone(&agent_tool)
-            } else {
-                Arc::clone(&tool)
-            };
-            crate::code_mode::register(reg, chosen)?;
-            Ok(())
-        })?;
-    }
+    #[cfg(feature = "code-mode")]
+    let rt_reg = if code_tool.is_some() {
+        super::code_mode::configure(rt_reg, &settings)?
+    } else {
+        rt_reg
+    };
     let runtime = Arc::new(rt_reg.with_pure_skills(options.pure));
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
@@ -894,8 +877,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             .with_token_accounting(TokenAccounting::new(settings.token_accounting()))
             .with_compact_max_context(settings.compact_max_context())
             .with_code_tool(
-                (!options.pure && code_mode != config::CodeMode::Normal)
-                    .then(|| config::CodeMode::TOOL.into()),
+                code_tool.map(String::from),
                 code_mode == config::CodeMode::Only,
             )
             .with_interaction(interaction),

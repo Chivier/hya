@@ -141,12 +141,8 @@ impl ServerReloader {
             compact_max_context: Some(settings.compact_max_context()),
             bundle_session_idle: Some(settings.bundle_session_idle()),
             code_tool: Some(
-                (!flags.runtime.pure && mode != config::CodeMode::Normal).then(|| {
-                    (
-                        config::CodeMode::TOOL.into(),
-                        mode == config::CodeMode::Only,
-                    )
-                }),
+                mode.active_tool(flags.runtime.pure)?
+                    .map(|name| (name.into(), mode == config::CodeMode::Only)),
             ),
         };
         Ok(Candidate {
