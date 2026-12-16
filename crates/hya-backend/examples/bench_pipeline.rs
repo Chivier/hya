@@ -9,7 +9,6 @@
 //!     cargo run --release -p hya-backend --example bench_pipeline -- --json
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -103,53 +102,9 @@ fn parse_args() -> Result<Config> {
     Ok(cfg)
 }
 
-#[derive(Clone, Debug, Default)]
-struct LatencyStats {
-    samples: usize,
-    p50_ms: f64,
-    p95_ms: f64,
-    p99_ms: f64,
-    max_ms: f64,
-    over_10ms: usize,
-}
-
-impl LatencyStats {
-    fn from_micros(mut samples: Vec<u64>) -> Self {
-        if samples.is_empty() {
-            return Self::default();
-        }
-        samples.sort_unstable();
-        let n = samples.len();
-        let at = |pct: f64| -> f64 {
-            let idx = ((n - 1) as f64 * pct).ceil() as usize;
-            samples[idx.min(n - 1)] as f64 / 1_000.0
-        };
-        let over_10ms = samples.iter().filter(|&&us| us >= 10_000).count();
-        Self {
-            samples: n,
-            p50_ms: at(0.50),
-            p95_ms: at(0.95),
-            p99_ms: at(0.99),
-            max_ms: samples[n - 1] as f64 / 1_000.0,
-            over_10ms,
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "samples": self.samples,
-            "p50_ms": round3(self.p50_ms),
-            "p95_ms": round3(self.p95_ms),
-            "p99_ms": round3(self.p99_ms),
-            "max_ms": round3(self.max_ms),
-            "over_10ms": self.over_10ms,
-        })
-    }
-}
-
-fn round3(v: f64) -> f64 {
-    (v * 1_000.0).round() / 1_000.0
-}
+#[path = "../../../tests/fixtures/benchmark.rs"]
+mod benchmark;
+use benchmark::{LatencyStats, marker_ns, round3, wal_bytes};
 
 fn read_rss_mib() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
@@ -164,28 +119,6 @@ fn read_rss_mib() -> f64 {
         1024.0
     };
     unsafe { usage.assume_init().ru_maxrss as f64 / units }
-}
-
-fn wal_bytes(db_path: &std::path::Path) -> u64 {
-    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-    std::fs::metadata(wal).map_or(0, |m| m.len())
-}
-
-fn parse_marker_ns(delta: &str) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut rest = delta;
-    while let Some(pos) = rest.find("~ts:") {
-        let after = &rest[pos + 4..];
-        if let Some(end) = after.find('~') {
-            if let Ok(ns) = after[..end].parse::<u64>() {
-                out.push(ns);
-            }
-            rest = &after[end + 1..];
-        } else {
-            break;
-        }
-    }
-    out
 }
 
 /// Fast in-process tool for measuring parallel dispatch overhead without subprocess noise.
@@ -861,7 +794,7 @@ async fn run_engine_scenario(
                                 delta.matches(" tok").count() + delta.matches("done ~ts:").count();
                             delivered_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
                             let now_ns = epoch.elapsed().as_nanos() as u64;
-                            for emit_ns in parse_marker_ns(delta) {
+                            for emit_ns in marker_ns(delta, "~ts:") {
                                 let lat_us = now_ns.saturating_sub(emit_ns) / 1_000;
                                 local.push(lat_us);
                             }
