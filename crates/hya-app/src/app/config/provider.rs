@@ -2130,12 +2130,7 @@ pub async fn resolve(
         plugins: file.plugins.clone(),
         permission,
         pending_discovery,
-        settings: EngineSettings {
-            file,
-            config_file: Some(path),
-            permissions_store: Some(permissions_store),
-            ..Default::default()
-        },
+        settings: EngineSettings::from_file(path, file, Some(permissions_store)),
     })
 }
 

@@ -72,7 +72,7 @@ impl SettingsContext {
                     r.settings.file.permission_preset.clone(),
                 ),
                 None => (
-                    super::env_path("HYA_PERMISSIONS_CONFIG")
+                    crate::app::files::env_path("HYA_PERMISSIONS_CONFIG")
                         .unwrap_or_else(|| config.with_file_name("permissions.toml")),
                     None,
                 ),

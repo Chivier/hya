@@ -6,9 +6,9 @@ use anyhow::Context as _;
 use toml::Value as TV;
 
 use super::{
-    CS, EffectiveConfigReport, PermissionsFile, PermissionsStore, add_external_bundles,
-    builtin_bundle_spec, load_existing_layers, parse_config, permissions_file,
-    permissions_path_from_report, resolve_mcp, set_builtin, set_path,
+    ConfigSource as CS, EffectiveConfigReport, PermissionsFile, PermissionsStore,
+    add_external_bundles, builtin_bundle_spec, load_existing_layers, parse_config,
+    permissions_file, permissions_path_from_report, resolve_mcp, set_builtin, set_path,
 };
 use crate::app::files::env_path;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};

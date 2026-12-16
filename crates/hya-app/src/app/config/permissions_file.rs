@@ -43,7 +43,7 @@ pub fn active_permissions_path() -> anyhow::Result<PathBuf> {
     path_for_config(&super::active_config_path())
 }
 pub fn path_for_config(cfg: &Path) -> anyhow::Result<PathBuf> {
-    if let Some(p) = super::env_path(PERMS_ENV) {
+    if let Some(p) = crate::app::files::env_path(PERMS_ENV) {
         return Ok(p);
     }
     Ok(permissions_path_from_report(
