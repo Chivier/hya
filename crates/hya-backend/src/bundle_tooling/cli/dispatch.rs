@@ -10,7 +10,6 @@ use super::{
 use crate::app::bundle_registry::NamespaceInstallPolicy;
 use crate::bundle::prepare::prepare_package;
 use crate::bundle_tooling::admin::install_policy;
-use anyhow::bail;
 
 #[cfg(test)]
 pub(crate) async fn run(cmd: BundleCommand, db: String, fb: &FindBackend) -> anyhow::Result<()> {
@@ -211,9 +210,7 @@ async fn verify(
     let (fmt, src_dig, prep_dig, public, smoke_st) = if pkg.is_dir() {
         let src = BundleSource::read_directory(pkg)?;
         let prep = prepare_package(src.clone())?;
-        let [b] = prep.bundles() else {
-            bail!("bundle source must contain one bundle");
-        };
+        let b = prep.bundle();
         let arch = write_public_package(&src)?;
         if crate::tool_loader::is_v3_bundle(b) {
             crate::tool_loader::load_bundle_v3(b)?;
@@ -241,9 +238,7 @@ async fn verify(
         )
     } else {
         let public = bundle_admin::inspect_installable(pkg)?;
-        let [b] = public.prepared.bundles() else {
-            bail!("package must contain one bundle");
-        };
+        let b = public.prepared.bundle();
         if let Some(art) = b.runtime().and_then(|r| r.native_artifact.as_ref()) {
             check(
                 art.target == crate::version::TARGET,
@@ -274,7 +269,7 @@ async fn verify(
         )
     };
     let (b, reg) = (
-        &public.prepared.bundles()[0],
+        public.prepared.bundle(),
         if scope == WriteScope::User {
             bundle_admin::existing_registry().await?
         } else {

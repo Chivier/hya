@@ -388,14 +388,11 @@ fn build_read_only_scope_snapshot(
                 match prepare_project_bundle_dir(&d) {
                     Ok(c) => {
                         let (id, ns) = (
-                            c.bundles()[0].identity().id.clone(),
-                            c.bundles()[0].namespace().to_string(),
+                            c.bundle().identity().id.clone(),
+                            c.bundle().namespace().to_string(),
                         );
-                        if !active
-                            .profile_overrides
-                            .allows_bundle(&profile, &c.bundles()[0])
-                        {
-                            blocked.add_disabled([&c], |c| bundle_requirements(&c.bundles()[0]));
+                        if !active.profile_overrides.allows_bundle(&profile, c.bundle()) {
+                            blocked.add_disabled([&c], |c| bundle_requirements(c.bundle()));
                         } else if !sids.contains(&id) && !sns.contains(&ns) {
                             sids.insert(id);
                             sns.insert(ns);
@@ -410,13 +407,13 @@ fn build_read_only_scope_snapshot(
             }
         }
     }
-    let pb: Vec<_> = pcats.iter().map(|c| &c.bundles()[0]).collect();
+    let pb: Vec<_> = pcats.iter().map(|c| c.bundle()).collect();
     let (refs, unsat) = retain_satisfied(
         active
             .installed
             .iter()
             .filter(|c| {
-                let b = &c.bundles()[0];
+                let b = c.bundle();
                 !pb.iter()
                     .any(|p| p.identity().id == b.identity().id || p.namespace() == b.namespace())
             })

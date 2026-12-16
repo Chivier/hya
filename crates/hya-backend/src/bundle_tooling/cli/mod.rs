@@ -304,9 +304,7 @@ fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
     bundle_admin::validate_package_path(output)?;
     let bytes = write_public_package(&BundleSource::read_directory(source)?)?;
     let ins = inspect_public_package(&bytes)?;
-    let [bundle] = ins.bundles() else {
-        bail!("packed package must contain one bundle");
-    };
+    let bundle = ins.bundle();
     let par = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -692,7 +690,7 @@ async fn installed_record_if_exists(
         .into_iter()
         .find(|l| l.record.bundle_id == id)
         .map(|l| {
-            let en = overrides.allows_bundle(&profile, &l.prepared.bundles()[0]);
+            let en = overrides.allows_bundle(&profile, l.prepared.bundle());
             (l, en)
         }))
 }

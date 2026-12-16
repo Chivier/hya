@@ -131,7 +131,7 @@ pub(crate) fn resolve_active_bundles_from(
     let (enabled, off) =
         partition_catalog_selection(all.iter(), selection, profile, &profile_overrides);
     let mut prerequisite_failures = PrerequisiteFailures::default();
-    prerequisite_failures.add_disabled(off, |c| bundle_requirements(&c.bundles()[0]));
+    prerequisite_failures.add_disabled(off, |c| bundle_requirements(c.bundle()));
     let (kept, unsatisfied) = retain_satisfied(enabled, &mut prerequisite_failures);
     ActiveBundles {
         installed: kept.into_iter().cloned().collect(),
@@ -292,8 +292,8 @@ pub(crate) fn partition_catalog_selection<'a>(
     overrides: &BundleProfileOverrides,
 ) -> (Vec<&'a PreparedCatalog>, Vec<&'a PreparedCatalog>) {
     catalogs.into_iter().partition(|c| {
-        let id = &c.bundles()[0].identity().id;
-        selection.is_enabled(id) && overrides.allows_bundle(profile, &c.bundles()[0])
+        let id = &c.bundle().identity().id;
+        selection.is_enabled(id) && overrides.allows_bundle(profile, c.bundle())
     })
 }
 
@@ -301,7 +301,7 @@ pub(crate) fn retain_satisfied<'a>(
     catalogs: Vec<&'a PreparedCatalog>,
     blocked: &mut PrerequisiteFailures,
 ) -> (Vec<&'a PreparedCatalog>, Unsatisfied) {
-    let req = |c: &'a PreparedCatalog| bundle_requirements(&c.bundles()[0]);
+    let req = |c: &'a PreparedCatalog| bundle_requirements(c.bundle());
     let (kept, unmet) = partition_prerequisites(catalogs, blocked, req);
     let warnings = unmet
         .into_iter()
@@ -959,7 +959,7 @@ impl InstalledBundleRefresh {
             h.governor().stage_owner_transfer(|id| {
                 self.builtin_selection.is_enabled(id)
                     && installed.iter().any(|c| {
-                        let bundle = &c.bundles()[0];
+                        let bundle = c.bundle();
                         bundle.identity().id == id
                             && profile_overrides.allows_bundle(&self.profile, bundle)
                     })
@@ -983,7 +983,7 @@ impl InstalledBundleRefresh {
         let mut provider_candidates: BTreeMap<String, Arc<BundleKinds>> = installed
             .iter()
             .filter_map(|c| {
-                let bundle = &c.bundles()[0];
+                let bundle = c.bundle();
                 let id = &bundle.identity().id;
                 let ok = profile_overrides.allows_bundle(&self.profile, bundle)
                     && self.builtin_selection.is_enabled(id);
@@ -995,7 +995,7 @@ impl InstalledBundleRefresh {
         let mut watched = Vec::new();
         let mut slots = Vec::with_capacity(installed.len());
         for catalog in installed {
-            let b = &catalog.bundles()[0];
+            let b = catalog.bundle();
             let id = b.identity().id.clone();
             if !profile_overrides.allows_bundle(&self.profile, b)
                 || !self.builtin_selection.is_enabled(&id)
@@ -1158,7 +1158,7 @@ impl InstalledBundleRefresh {
                 let Some(old) = previous
                     .installed
                     .iter()
-                    .find(|o| o.bundles()[0].identity().id == id)
+                    .find(|o| o.bundle().identity().id == id)
                 else {
                     return;
                 };
@@ -1197,9 +1197,9 @@ impl InstalledBundleRefresh {
             &profile_overrides,
         );
         let mut blocked = PrerequisiteFailures::default();
-        blocked.add_disabled(off, |c| bundle_requirements(&c.bundles()[0]));
+        blocked.add_disabled(off, |c| bundle_requirements(c.bundle()));
         let (enabled, unsat) = retain_satisfied(candidates, &mut blocked);
-        sources.retain(|(id, ..), _| enabled.iter().any(|c| c.bundles()[0].identity().id == *id));
+        sources.retain(|(id, ..), _| enabled.iter().any(|c| c.bundle().identity().id == *id));
         errors.extend(unsat);
         let bundles =
             Arc::new(BundleCatalog::from_verified_catalogs(&enabled).map_err(CoreError::bundle)?);

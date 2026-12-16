@@ -368,9 +368,7 @@ async fn read_tail(r: Option<impl AsyncRead + Unpin>, cap: usize) -> std::io::Re
 pub(crate) async fn run_install_check(
     public: &PublicPackageInspection,
 ) -> anyhow::Result<SelfCheck> {
-    let [b] = public.prepared.bundles() else {
-        return Err(invalid("package must contain one bundle").into());
-    };
+    let b = public.prepared.bundle();
     crate::tool_loader::check_bundle_v3_compatibility(b)?;
     if b.check().is_none() {
         return Ok(SelfCheck::None);
@@ -654,7 +652,7 @@ pub(crate) async fn inventory(
         });
     }
     for prep in &installed {
-        let (b, id) = (&prep.bundles()[0], &prep.bundles()[0].identity().id);
+        let (b, id) = (prep.bundle(), &prep.bundle().identity().id);
         let en = sel.is_enabled(id) && overrides.allows_bundle(profile, b);
         let state = if !en {
             off.push((rows.len(), b));

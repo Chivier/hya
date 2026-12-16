@@ -179,7 +179,7 @@ fn print_info(cat: &PreparedCatalog, m: InfoMeta<'_>, is_json: bool) -> anyhow::
     fn rids(rs: &[crate::bundle::PreparedResource]) -> Vec<&str> {
         rs.iter().map(|r| r.stable_id.as_str()).collect()
     }
-    let b = &cat.bundles()[0];
+    let b = cat.bundle();
     let id = &b.identity().id;
     let doc = json!({
         "name": id, "version": b.identity().version, "publisher": b.identity().publisher, "origin": m.origin, "scope": m.scope, "format": m.format, "path": m.path,
@@ -581,9 +581,7 @@ pub(super) async fn preview_install(
                     .pop()
                     .context("install batch returned no plan")?
             } else {
-                let [inc] = public.prepared.bundles() else {
-                    bail!("package must contain one bundle");
-                };
+                let inc = public.prepared.bundle();
                 crate::app::bundle_registry::check_reserved_agents(inc, &resv)?;
                 BundleInstallPlan {
                     action: BundleInstallAction::Install,
@@ -812,9 +810,7 @@ pub(super) async fn info(
 pub(super) async fn schema(name: &str, scope: ReadScope, is_json: bool) -> anyhow::Result<()> {
     let rows = if name.ends_with(".hyabundle") && Path::new(name).is_file() {
         let p = bundle_admin::inspect_installable(Path::new(name))?;
-        let [b] = p.prepared.bundles() else {
-            bail!("package must contain one bundle");
-        };
+        let b = p.prepared.bundle();
         p.prepared.bundle_schemas(&b.identity().id).to_vec()
     } else {
         match resolve_scoped(name, scope).await? {
@@ -1010,9 +1006,7 @@ fn prepare_inspected_bundle(
     scope: WriteScope,
     provenance: Option<BundleInstallProvenance>,
 ) -> anyhow::Result<AcquiredBundle> {
-    let [b] = public.prepared.bundles() else {
-        bail!("package must contain one bundle");
-    };
+    let b = public.prepared.bundle();
     if let Some(selected) = selected {
         if selected.artifact.is_some() {
             selected.check_bundle_identity(b)?;
@@ -1699,7 +1693,7 @@ pub(super) async fn install_targets(
         && !t.no_deps
         && local
             .iter()
-            .any(|(pkg, _)| !pkg.prepared.bundles()[0].requires().is_empty())
+            .any(|(pkg, _)| !pkg.prepared.bundle().requires().is_empty())
     {
         clients = RegistryConfig::load()?.clients(None)?;
     }
@@ -1713,10 +1707,7 @@ pub(super) async fn install_targets(
     } else {
         Vec::new()
     };
-    let local_bundles: Vec<_> = local
-        .iter()
-        .map(|(pkg, _)| &pkg.prepared.bundles()[0])
-        .collect();
+    let local_bundles: Vec<_> = local.iter().map(|(pkg, _)| pkg.prepared.bundle()).collect();
     // Project overlays can only reuse bundles from the user catalog that its
     // own scope can satisfy. Disabled bundles still count for installation.
     let user_catalog = (!t.no_deps && o.scope == WriteScope::Project).then(|| {

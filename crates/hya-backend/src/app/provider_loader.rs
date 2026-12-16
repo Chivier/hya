@@ -17,46 +17,44 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     let resolver =
         BundleConfigResolver::new(crate::app::config::active_config_path(), BTreeMap::new());
     for cat in &active.installed {
-        for b in cat.bundles() {
-            let Some(rt) = b.runtime() else {
-                continue;
-            };
-            if !rt
-                .capabilities
-                .contains(&PreparedNativeCapability::Providers)
-            {
-                continue;
-            }
-            let id = b.identity().id.clone();
-            match rt.kind {
-                PreparedRuntimeKind::Native => {
-                    let off = crate::bundle::require_native_abi(&id, rt.abi_version)
-                        .and_then(|()| crate::bundle::BundleCatalog::from_verified_catalogs(&[cat]))
-                        .map(|c| c.is_official(&id));
-                    match off {
-                        Ok(off) => native_specs.push((id, b.clone(), off)),
-                        Err(e) => failed.push((id, e.into())),
-                    }
+        let b = cat.bundle();
+        let Some(rt) = b.runtime() else {
+            continue;
+        };
+        if !rt
+            .capabilities
+            .contains(&PreparedNativeCapability::Providers)
+        {
+            continue;
+        }
+        let id = b.identity().id.clone();
+        match rt.kind {
+            PreparedRuntimeKind::Native => {
+                let off = crate::bundle::require_native_abi(&id, rt.abi_version)
+                    .and_then(|()| crate::bundle::BundleCatalog::from_verified_catalogs(&[cat]))
+                    .map(|c| c.is_official(&id));
+                match off {
+                    Ok(off) => native_specs.push((id, b.clone(), off)),
+                    Err(e) => failed.push((id, e.into())),
                 }
-                PreparedRuntimeKind::Js if rt.mode == Some(PreparedJsRuntimeMode::Process) => {
-                    let Some(proc) = cat.bundle_process(&id).cloned() else {
-                        let e = anyhow::anyhow!(
-                            "JS process provider bundle is missing process command"
-                        );
-                        failed.push((id, e));
-                        continue;
-                    };
-                    match resolver.location(&id) {
-                        Ok(loc) => {
-                            let cfg = BundleRuntimeConfig::capture(b, Some(&proc), loc);
-                            let official = cat.trust_tier == crate::bundle::TrustTier::Official;
-                            process_specs.push((id, b.clone(), proc, cfg, official));
-                        }
-                        Err(e) => failed.push((id, e)),
-                    }
-                }
-                _ => {}
             }
+            PreparedRuntimeKind::Js if rt.mode == Some(PreparedJsRuntimeMode::Process) => {
+                let Some(proc) = cat.bundle_process(&id).cloned() else {
+                    let e =
+                        anyhow::anyhow!("JS process provider bundle is missing process command");
+                    failed.push((id, e));
+                    continue;
+                };
+                match resolver.location(&id) {
+                    Ok(loc) => {
+                        let cfg = BundleRuntimeConfig::capture(b, Some(&proc), loc);
+                        let official = cat.trust_tier == crate::bundle::TrustTier::Official;
+                        process_specs.push((id, b.clone(), proc, cfg, official));
+                    }
+                    Err(e) => failed.push((id, e)),
+                }
+            }
+            _ => {}
         }
     }
     let mut bundles = BTreeMap::new();

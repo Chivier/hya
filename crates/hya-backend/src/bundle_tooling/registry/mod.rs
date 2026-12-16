@@ -820,9 +820,7 @@ impl SelectedBundle {
     }
     pub(crate) fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let (cat, files) = crate::bundle::read_public_package(bytes)?;
-        let [b] = cat.bundles() else {
-            bail!("package must contain one bundle");
-        };
+        let b = cat.bundle();
         crate::bundle_tooling::package::validate_packaged_native(b, &files)?;
         self.check_bundle_identity(b)
     }
@@ -899,9 +897,7 @@ impl SelectedBundle {
         );
         let bytes = source_build::build(rec, std::slice::from_ref(&self.registry), opts).await?;
         let cat = crate::bundle::inspect_public_package(&bytes)?;
-        let [b] = cat.bundles() else {
-            bail!("expected one native bundle");
-        };
+        let b = cat.bundle();
         let id = b.identity();
         ensure!(
             id.id == self.manifest.id
@@ -1525,7 +1521,7 @@ fn check_prereqs(
             &crate::bundle::validation::digest_bytes(inst_b),
         )
         .ok()
-        .and_then(|c| c.bundles().first().map(|b| b.requires().to_vec()))
+        .map(|c| c.bundle().requires().to_vec())
         .unwrap_or_default()
         .into_iter()
         .collect()
@@ -1870,7 +1866,7 @@ pub(crate) async fn stage_native_replacement(
     let (bytes, prov) = b.acquire(opts, req_off).await?;
     let public = crate::bundle_tooling::admin::stage_and_inspect(&bytes)?;
     let prov = prov.map(|p| p.with_verified_prepared_digest(public.prepared.digest().into()));
-    let repl = &public.prepared.bundles()[0];
+    let repl = public.prepared.bundle();
     if b.artifact.is_some() {
         b.check_bundle_identity(repl)?;
     }

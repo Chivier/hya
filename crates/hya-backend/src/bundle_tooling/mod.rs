@@ -69,9 +69,7 @@ pub(crate) mod package {
         }
         let source_digest = known_sha256.unwrap_or_else(|| Sha256::digest(bytes).into());
         let (prepared, files) = read_public_package(bytes)?;
-        let [bundle] = prepared.bundles() else {
-            return Err(BundleError::NonCanonicalPreparedCatalog);
-        };
+        let bundle = prepared.bundle();
         validate_packaged_native(bundle, &files)?;
         Ok(PublicPackageInspection {
             prepared,
@@ -250,9 +248,7 @@ pub(crate) mod package {
         rustc: &str,
     ) -> Result<Vec<u8>, BundleError> {
         let (prep, closure) = package_closure_with_prepared(src)?;
-        let [b] = prep.bundles() else {
-            return Err(BundleError::NonCanonicalPreparedCatalog);
-        };
+        let b = prep.bundle();
         let prep = if let Some(lib) = b.runtime().and_then(|r| r.library.as_deref()) {
             let bytes = lib_bytes(lib, &closure)?;
             io_at(Path::new(lib), validate_native_library_bytes(bytes, target))?;

@@ -627,11 +627,7 @@ impl VerifiedInstallCandidate {
         prepared: &PreparedCatalog,
         installed_at: i64,
     ) -> Result<Self, BundleRegistryError> {
-        let [bundle] = prepared.bundles() else {
-            return Err(data_err(
-                "install candidate must contain exactly one mutable installed bundle",
-            ));
-        };
+        let bundle = prepared.bundle();
         let stripped_bundle = crate::bundle::without_native_library_payload(bundle);
         let candidate = BundleInstallCandidate {
             source_digest,
@@ -852,7 +848,8 @@ impl BundleRegistry {
             .as_ref()
             .and_then(|record| decode_record(record).ok())
             .map(|prepared| {
-                prepared.bundles()[0]
+                prepared
+                    .bundle()
                     .profile()
                     .is_none_or(|p| p.name == profile)
             });
@@ -976,7 +973,7 @@ impl BundleRegistry {
             .map(|loaded| {
                 let record = loaded.record;
                 let bundle =
-                    crate::bundle::without_native_library_payload(&loaded.prepared.bundles()[0]);
+                    crate::bundle::without_native_library_payload(loaded.prepared.bundle());
                 (
                     record.bundle_id.clone(),
                     InstalledBundleSummary {
@@ -1591,7 +1588,7 @@ impl BundleRegistry {
                     PreparedCatalog::decode(&bytes, &digest)
                         .map_err(|e| e.to_string())
                         .and_then(|prep| {
-                            extract_native_library(&native_cache_dir, &prep.bundles()[0])
+                            extract_native_library(&native_cache_dir, prep.bundle())
                         })
                         .map_err(|e| data_err(format!(
                             "bundle install committed but native extraction for {bundle_id} failed: {e}"
@@ -1851,7 +1848,7 @@ impl BundleRegistry {
                 let prepared = decode_record(&record)
                     .map_err(|error| unreadable_record_ref(&record, &error))?
                     .into_runtime_metadata();
-                let json = listing_json(&prepared.bundles()[0]);
+                let json = listing_json(prepared.bundle());
                 Ok((record, prepared, json))
             })
         })
@@ -1903,7 +1900,7 @@ impl BundleRegistry {
             .bundles
             .into_iter()
             .map(|loaded| {
-                let bundle = &loaded.prepared.bundles()[0];
+                let bundle = loaded.prepared.bundle();
                 BundleCliCacheEntry {
                     bundle_id: loaded.record.bundle_id,
                     dedicated_profile: bundle.profile().map(|p| p.name.clone()),
@@ -2559,7 +2556,7 @@ fn plan_state_row(
         trust_tier: rec.trust_tier,
         archive_sha256: rec.archive_sha256,
         sigstore_bundle_json: rec.sigstore_bundle_json.clone(),
-        bundle: crate::bundle::without_native_library_payload(&prepared.bundles()[0]),
+        bundle: crate::bundle::without_native_library_payload(prepared.bundle()),
     }
 }
 
@@ -2669,7 +2666,7 @@ async fn runtime_records(
                 let record = &records[index];
                 let verified = decode(record, rowid, len)
                     .and_then(|p| check_record_identity(record, p).ok())
-                    .filter(|p| extract_native_library(&dir, &p.bundles()[0]).is_ok());
+                    .filter(|p| extract_native_library(&dir, p.bundle()).is_ok());
                 (rowid, index, verified)
             }) {
                 if let Some(p) = catalog {
@@ -2742,7 +2739,7 @@ async fn verify_records_parallel<T: Send + 'static>(
             .map_err(|error| unreadable_record_ref(&record, &error))?;
             prepared.set_verified_trust(trust_tier);
             if let Some(dir) = native_cache_dir.as_deref() {
-                match extract_native_library(dir, &prepared.bundles()[0]) {
+                match extract_native_library(dir, prepared.bundle()) {
                     Ok(_) => prepared = prepared.into_runtime_metadata(),
                     Err(error) => tracing::warn!(
                         bundle_id = %record.bundle_id,
@@ -2844,9 +2841,7 @@ fn check_record_identity(
     r: &BundleRegistryRecord,
     p: PreparedCatalog,
 ) -> Result<PreparedCatalog, String> {
-    let [b] = p.bundles() else {
-        return Err("prepared catalog must contain exactly one bundle".into());
-    };
+    let b = p.bundle();
     let id = b.identity();
     if id.id != r.bundle_id || id.version != r.version || id.publisher != r.publisher {
         return Err("registry metadata does not match the prepared catalog".into());
@@ -2895,11 +2890,7 @@ fn decode_candidate(
     c: &BundleInstallCandidate,
 ) -> Result<Bundle, BundleRegistryError> {
     let p = PreparedCatalog::decode(&c.prepared_bytes, &c.prepared_digest)?;
-    let [inc] = p.bundles() else {
-        return Err(data_err(
-            "install candidate must contain exactly one mutable installed bundle",
-        ));
-    };
+    let inc = p.bundle();
     check_reserved_agents(inc, resv)?;
     Ok(inc.clone())
 }

@@ -1548,7 +1548,7 @@ async fn preflight_plan(
         .bundles
         .iter()
         .filter(|l| {
-            let b = &l.prepared.bundles()[0];
+            let b = l.prepared.bundle();
             b.runtime().is_some_and(|rt| {
                 rt.kind == PreparedRuntimeKind::Native
                     && (rt.abi_version != Some(v3)
@@ -1739,7 +1739,7 @@ async fn preflight_plan(
                                 continue;
                             }
                         };
-                        let repl = &public.prepared.bundles()[0];
+                        let repl = public.prepared.bundle();
                         if selected.check_bundle_identity(repl).is_err() {
                             continue;
                         }
@@ -1934,7 +1934,7 @@ async fn prepare_native_legacy(
         .bundles
         .iter()
         .filter(|l| {
-            let b = &l.prepared.bundles()[0];
+            let b = l.prepared.bundle();
             b.runtime().is_some_and(|rt| {
                 rt.kind == PreparedRuntimeKind::Native
                     && (rt.abi_version != Some(v3)
