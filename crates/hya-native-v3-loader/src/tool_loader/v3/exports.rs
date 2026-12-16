@@ -559,7 +559,7 @@ fn prepare_tools(
             .iter()
             .find(|r| r.local_id == s.name)
             .ok_or_else(|| format!("{id}: undeclared tool {}", s.name))?;
-        let d = crate::tool_loader::tool_descriptors::descriptor_value(res)?;
+        let d = crate::bundle::tool_descriptor_value(res)?;
         let policy = match b::ToolResultPolicy::try_from(t.result_policy) {
             Ok(b::ToolResultPolicy::Unspecified | b::ToolResultPolicy::Default) => {
                 ToolResultPolicy::Default

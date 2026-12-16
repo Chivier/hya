@@ -2051,7 +2051,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "serde_norway",
  "sha2",
  "tempfile",
  "thiserror",

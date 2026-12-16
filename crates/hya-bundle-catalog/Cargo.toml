@@ -12,6 +12,11 @@ version-reference = "hya"
 [lints]
 workspace = true
 
+[features]
+# Hosts that interpret tool descriptors need YAML. Prepared catalogs used
+# by the engine already carry the validated resource payloads.
+tool-descriptors = ["dep:serde_norway"]
+
 [dependencies]
 base64 = { workspace = true }
 hex = "0.4"
@@ -20,6 +25,7 @@ hya-version = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_norway = { workspace = true, optional = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 

@@ -18,7 +18,7 @@ hex = "0.4"
 hya-abi-v3-conformance.workspace = true
 hya-domain.workspace = true
 hya-native-v3-wire.workspace = true
-hya-bundle-catalog.workspace = true
+hya-bundle-catalog = { workspace = true, features = ["tool-descriptors"] }
 hya-session.workspace = true
 hya-tool-runtime.workspace = true
 hya-version.workspace = true
@@ -27,7 +27,6 @@ prost.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_norway.workspace = true
 sha2.workspace = true
 tempfile = "3"
 thiserror.workspace = true

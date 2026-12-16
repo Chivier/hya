@@ -877,7 +877,7 @@ pub(crate) async fn prepare_source(
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
                 let effects =
-                    crate::tool_loader::tool_effect_selector(meta).map_err(CoreError::Invalid)?;
+                    crate::bundle::tool_effect_selector(meta).map_err(CoreError::Invalid)?;
                 exports.push(
                     RuntimeSourceExport::tool(
                         local,
@@ -1511,7 +1511,7 @@ pub(crate) mod sidecar {
         let bound: Vec<_> = selected
             .into_iter()
             .map(|r| {
-                let effects = crate::tool_loader::tool_effect_selector(r)
+                let effects = crate::bundle::tool_effect_selector(r)
                     .map_err(CoreError::Invalid)?
                     .or_else(|| {
                         decls

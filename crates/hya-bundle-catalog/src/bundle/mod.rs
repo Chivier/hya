@@ -11,7 +11,11 @@ use thiserror::Error;
 
 pub mod installed;
 mod native_payload;
+#[cfg(feature = "tool-descriptors")]
+mod tool_descriptor;
 pub use hya_domain::domain::bundle::*;
+#[cfg(feature = "tool-descriptors")]
+pub use tool_descriptor::{tool_descriptor_value, tool_effect_selector};
 
 #[doc(hidden)]
 #[macro_export]

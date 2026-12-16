@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::bundle::{Bundle, PreparedResource};
+use crate::bundle::{Bundle, tool_descriptor_value};
 use crate::tool::effects::{
     EffectClass, EffectQuery, EffectSelector, Exclusivity, ToolCallEffects, apply_patch_effects,
 };
@@ -53,38 +53,6 @@ struct ToolDescriptor {
     file_operations_rule: Option<String>,
 }
 
-pub(crate) fn descriptor_value(resource: &PreparedResource) -> Result<Value, String> {
-    let path = &resource.source_path;
-    let mut value: Value = if path.ends_with(".json") {
-        serde_json::from_slice(resource.content.as_bytes()).map_err(|e| format!("{path}: {e}"))?
-    } else {
-        serde_norway::from_str(&resource.content).map_err(|e| format!("{path}: {e}"))?
-    };
-    if let Some(tools) = value.get_mut("tools") {
-        return tools
-            .as_array_mut()
-            .and_then(|t| {
-                t.iter_mut()
-                    .find(|v| v.get("name").and_then(Value::as_str) == Some(&resource.local_id))
-            })
-            .map(Value::take)
-            .ok_or_else(|| format!("{path}: no entry for `{}`", resource.local_id));
-    }
-    Ok(value)
-}
-
-/// Read the effects declared by a tool descriptor in a prepared JS bundle.
-pub fn tool_effect_selector(resource: &PreparedResource) -> Result<Option<EffectSelector>, String> {
-    let path = resource.source_path.as_str();
-    if !(path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")) {
-        return Ok(None);
-    }
-    match descriptor_value(resource)?.get_mut("effects") {
-        Some(value) => serde_json::from_value(value.take()).map_err(|e| format!("{path}: {e}")),
-        None => Ok(None),
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct DeclaredTool {
     name: String,
@@ -105,7 +73,7 @@ pub(crate) fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, Strin
         .iter()
         .map(|res| {
             let path = &res.source_path;
-            let val = descriptor_value(res).map_err(|e| format!("{id}: {e}"))?;
+            let val = tool_descriptor_value(res).map_err(|e| format!("{id}: {e}"))?;
             let d: ToolDescriptor =
                 serde_json::from_value(val).map_err(|e| format!("{id}: {path}: {e}"))?;
             if d.name != res.local_id {

@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 base64.workspace = true
 hex = "0.4"
-hya-bundle-catalog.workspace = true
+hya-bundle-catalog = { workspace = true, features = ["tool-descriptors"] }
 hya-domain.workspace = true
 hya-version = { workspace = true }
 ring = { workspace = true }
