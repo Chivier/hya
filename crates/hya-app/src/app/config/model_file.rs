@@ -9,7 +9,7 @@ use super::{
     ConfigEditError, ModelEntryOverride, ProviderDeclaration, active_models_path, provider,
     read_opt, save_doc, set_value, stage_doc, table_at, validated_proxy,
 };
-use crate::app::{auth, files::lock_for, model_cache, provider_kinds::ProviderKinds};
+use crate::app::{auth, files::lock_for, model_cache, provider_registry::ProviderKinds};
 use crate::provider::OAuthError;
 
 pub fn parse_models_document(

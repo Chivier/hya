@@ -555,7 +555,7 @@ async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bear
         )
         .unwrap();
 
-    let mut kinds = crate::app::provider_kinds::ProviderKinds::core();
+    let mut kinds = crate::app::provider_registry::ProviderKinds::core();
     kinds
         .register(
             "test",

@@ -14,8 +14,8 @@ use crate::app::config::{
     self, ConfigEditError as CE, DiscoverMode as DM, PendingCatalogDiscovery, SavedProviderKey,
     str_enum,
 };
-use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
 use crate::app::provider_login::{AfterLogin, LoginError, LoginSnapshot, LoginStart};
+use crate::app::provider_registry::{BundleKinds, ProviderKinds};
 use crate::core_kernel::CoreError;
 use crate::engine::SessionEngine;
 

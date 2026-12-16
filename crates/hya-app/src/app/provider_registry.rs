@@ -6,7 +6,6 @@ use std::sync::Arc;
 use crate::app::files::DirGuard;
 #[cfg(unix)]
 use crate::app::native_generation::{Negotiated, model_provider::NativeKind};
-pub use crate::app::provider_loader::configured;
 use crate::bundle::Bundle;
 use crate::plugin::PluginHost;
 use crate::provider::http::host_codec::HostProtocol;

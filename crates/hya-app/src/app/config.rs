@@ -94,7 +94,7 @@ pub mod schema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::provider_kinds::ProviderKinds;
+    use crate::app::provider_registry::ProviderKinds;
 
     #[test]
     fn login_names_respect_protocols_disabled_entries_and_saved_keys() -> anyhow::Result<()> {
@@ -122,7 +122,7 @@ base_url = "https://example.invalid"
         )?;
         crate::app::auth::save_token("org-demo-3", "reserved")?;
         let kinds = ProviderKinds::core();
-        let name = crate::app::provider_kinds::suggested_oauth_id("org.demo-plan");
+        let name = crate::app::provider_registry::suggested_oauth_id("org.demo-plan");
         assert_eq!(name, "org-demo");
         assert_eq!(
             available_provider_id(&kinds, name.clone(), Some("openai"))?,

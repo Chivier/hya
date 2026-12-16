@@ -18,7 +18,7 @@ use crate::app::plugin_adapter::{
 use crate::app::runtime_source::ReconcileError;
 use crate::app::{
     files::DirGuard,
-    provider_kinds::{BundleKinds, ProcessProviderHost},
+    provider_registry::{BundleKinds, ProcessProviderHost},
 };
 use crate::bundle::{
     Bundle, PreparedApi, PreparedCatalog, PreparedProcessExtension, PreparedProcessKind,

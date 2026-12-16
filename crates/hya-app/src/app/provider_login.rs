@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::app::oauth::{self, OAuthLoginOptions};
-use crate::app::provider_kinds::ProviderKinds;
+use crate::app::provider_registry::ProviderKinds;
 use crate::provider::OAuthError;
 pub use crate::provider::login::LoginWait;
 use crate::provider::login::{LoginInteraction, LoginPrompt};

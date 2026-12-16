@@ -11,7 +11,7 @@ use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
 use crate::app::bundle_runtime::{
     BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource, NativeGeneration,
 };
-use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
+use crate::app::provider_registry::{BundleKinds, ProviderKinds};
 use crate::app::{ProviderManager, lock_unpoison};
 use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
 use crate::bundle::{BuiltinBundleSelection, Bundle, BundleCatalog, PreparedCatalog};

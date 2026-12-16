@@ -4,7 +4,7 @@ use crate::app::bundle_runtime::{BundleRuntimeConfig, start_process_provider_hos
 use crate::app::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles};
 #[cfg(unix)]
 use crate::app::native_generation::{Negotiated, descriptor_cache};
-use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
+use crate::app::provider_registry::{BundleKinds, ProviderKinds};
 use crate::bundle::{PreparedJsRuntimeMode, PreparedNativeCapability, PreparedRuntimeKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -127,7 +127,7 @@ impl ports::ProviderAccounts for AppHostRuntime {
                 .provider_kinds
                 .get()
                 .map(|s| s.load_full())
-                .unwrap_or_else(|| Arc::new(crate::app::provider_kinds::ProviderKinds::core()));
+                .unwrap_or_else(|| Arc::new(crate::app::provider_registry::ProviderKinds::core()));
             let provider = provider.to_owned();
             let account_ref = account_ref.to_owned();
             self.on_host(async move {

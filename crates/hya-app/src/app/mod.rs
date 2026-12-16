@@ -63,9 +63,15 @@ mod project_scope;
 pub mod projects;
 pub mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
-pub mod provider_kinds;
+pub mod provider_kinds {
+    pub use super::provider_loader::configured;
+    pub use super::provider_registry::{
+        ProviderKinds, provider_id_chars, suggested_oauth_id, suggested_provider_id,
+    };
+}
 pub mod provider_loader;
 pub mod provider_login;
+mod provider_registry;
 pub mod runs;
 /// Runtime assembly for storage, the engine and native bundles.
 pub mod runtime;

@@ -20,7 +20,7 @@ use crate::app::{
         cached_auth_file, merge_account_headers, refresh::ensure_token_for, validate_base_url,
     },
     model_cache::{self as mc, CachedModel, CatalogScope, LiteLlmPrices},
-    provider_kinds::ProviderKinds,
+    provider_registry::ProviderKinds,
 };
 use crate::plugin::{config::PluginEntry, mcp::McpServerConfig};
 use crate::provider::{

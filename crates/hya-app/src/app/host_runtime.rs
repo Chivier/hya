@@ -61,7 +61,7 @@ pub(crate) struct AppHostRuntime {
     engine: OnceLock<Weak<SessionEngine>>,
     interactions: OnceLock<Weak<HostControls>>,
     sidecar_environment: OnceLock<Arc<dyn SidecarEnvironment>>,
-    provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
+    provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_registry::ProviderKinds>>>,
     #[cfg(unix)]
     governor: super::governor::Control,
     #[cfg(test)]
@@ -205,7 +205,7 @@ impl AppHostRuntime {
 
     pub(crate) fn attach_provider_kinds(
         &self,
-        kinds: Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>,
+        kinds: Arc<arc_swap::ArcSwap<crate::app::provider_registry::ProviderKinds>>,
     ) {
         let _ = self.provider_kinds.set(kinds);
     }
@@ -213,7 +213,7 @@ impl AppHostRuntime {
     #[cfg(test)]
     pub(crate) fn with_provider_kinds(
         self,
-        kinds: Arc<crate::app::provider_kinds::ProviderKinds>,
+        kinds: Arc<crate::app::provider_registry::ProviderKinds>,
     ) -> Self {
         let _ = self
             .provider_kinds

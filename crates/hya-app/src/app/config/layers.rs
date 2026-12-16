@@ -10,7 +10,7 @@ use serde::Deserialize;
 use toml::Value as TV;
 
 use crate::app::files::env_path;
-use crate::app::provider_kinds::ProviderKinds;
+use crate::app::provider_registry::ProviderKinds;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
 use crate::engine::{
     AgentModelConfiguration, CatalogScopeCacheConfig, CategoryEntry, CategoryRegistry,

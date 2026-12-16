@@ -14,13 +14,13 @@ use hya_domain::domain::{FinishReason, Message, ModelRef, Part, PartId};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::app::provider_kinds::ProviderKinds;
+use crate::app::provider_registry::ProviderKinds;
 
 fn kinds() -> ProviderKinds {
     let bundle = &catalog().bundles()[0];
     ProviderKinds::from_bundles(BTreeMap::from([(
         bundle.identity().id.clone(),
-        Arc::new(crate::app::provider_kinds::BundleKinds::load(bundle, false).unwrap()),
+        Arc::new(crate::app::provider_registry::BundleKinds::load(bundle, false).unwrap()),
     )]))
     .unwrap()
 }

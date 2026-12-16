@@ -9,7 +9,7 @@ use crate::app::auth::{
     merge_account_headers,
 };
 use crate::app::config::{self};
-use crate::app::provider_kinds::ProviderKinds;
+use crate::app::provider_registry::ProviderKinds;
 pub(crate) use crate::provider::OAuthError;
 use crate::provider::{ExposeSecret, OAuthHttpClient, OAuthLoginRequest, SecretString};
 

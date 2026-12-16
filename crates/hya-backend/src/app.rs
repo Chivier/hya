@@ -15,7 +15,7 @@ pub(crate) use cli_index::{CliContribution, cli_contributions_for, cli_resolutio
 pub mod provider_kinds {
     pub use hya_app::app::provider_kinds::*;
     pub async fn configured() -> anyhow::Result<std::sync::Arc<ProviderKinds>> {
-        hya_app::app::provider_kinds::configured(&super::bundle_registry::installed()).await
+        hya_app::app::provider_loader::configured(&super::bundle_registry::installed()).await
     }
 }
 
