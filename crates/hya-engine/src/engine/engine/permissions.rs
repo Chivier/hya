@@ -1,4 +1,5 @@
 use super::SessionEngine;
+use super::scoped_grants::LiveParentRoots;
 use crate::core_kernel::CoreError;
 use crate::engine::TurnBinding;
 use crate::engine::hooks::HookChain;
@@ -17,7 +18,7 @@ use crate::tool::{
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{
-    ActorClaim, AgentName, Event, ProjectId, Role, SessionId, ToolCallId,
+    ActorClaim, AgentName, Event, Role, SessionId, ToolCallId,
     permission::{PermissionGrantRef, PermissionRevocation},
 };
 use std::collections::{HashMap, hash_map::Entry};
@@ -105,12 +106,6 @@ struct SessionPolicy {
     view: Arc<dyn Fn() -> StepView + Send + Sync>,
     scan: ScanView,
     ask_hooks: Option<Arc<HookChain>>,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct LiveParentRoots {
-    pub(super) project: Option<ProjectId>,
-    pub(super) roots: Vec<PathBuf>,
-    pub(super) workdir: Option<PathBuf>,
 }
 pub(super) struct ToolPermission {
     current: PolicyView,
@@ -237,7 +232,7 @@ impl ToolPermission {
         roots.extend(super::roots::intact_session_roots(
             &proj.session.additional_roots,
         ));
-        let workdir = super::session_state::projection_workdir(&proj).map(canon);
+        let workdir = super::lineage::projection_workdir(&proj).map(canon);
         Some(LiveParentRoots {
             project,
             roots,

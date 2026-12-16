@@ -1,4 +1,10 @@
-use super::permissions::LiveParentRoots;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LiveParentRoots {
+    pub(super) project: Option<ProjectId>,
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) workdir: Option<PathBuf>,
+}
+
 use crate::tool::ProjectScope;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,

@@ -497,6 +497,34 @@ impl Drop for Waiter {
 }
 
 impl SessionEngine {
+    pub(in crate::engine::engine) async fn admit_model_stream(
+        &self,
+        d: u32,
+        c: &CancellationToken,
+    ) -> Result<Permit, CoreError> {
+        self.stream_governor
+            .admit_turn_resource(Resource::Stream, d, c)
+            .await
+    }
+
+    pub(super) async fn admit_step(
+        &self,
+        res: Option<StepReservation>,
+        d: u32,
+        c: &CancellationToken,
+    ) -> Result<Permit, CoreError> {
+        match res {
+            Some(s) => self.stream_governor.redeem_step(s, c).await,
+            None => {
+                self.stream_governor
+                    .admit_turn_resource(Resource::Step, d, c)
+                    .await
+            }
+        }
+    }
+}
+
+impl SessionEngine {
     pub async fn admit_unbound_stream(
         &self,
         c: &CancellationToken,

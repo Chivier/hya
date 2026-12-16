@@ -13,14 +13,15 @@ use hya_domain::domain::{
     PartId, PartProjection, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName,
     ToolSchema,
 };
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::stream_governor::{Permit, Resource, StepReservation};
+use super::admission::AdmittedTurn;
+use super::sidecars::{DrivenTurnEnd, FencedSidecars, start_sidecar};
+use super::stream_governor::{Permit, StepReservation};
 use super::stream_round::TurnEmit;
 use super::tool_completion::lock;
 use super::turn_end::unstarted_answer;
-use super::turn_gate::{AdmittedTurn, TurnLease, scope_held_turn};
+use super::turn_gate::{TurnLease, scope_held_turn};
 use super::{
     AgentSpec, SessionEngine, TurnEffortFallback, agent_roster, agent_with_bound_skills,
     agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools, session_workdir,
@@ -33,14 +34,14 @@ use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
     ChatParamsContext, HookChain, HookPoint, ModelFailureClass, NativeModelFallbackInput,
     NativeProviderAccountSelectInput, NativeProviderAttemptError, NativeProviderAttemptObservation,
-    ToolVisibilityInput, ToolVisibilityOutcome, activation_hook_for, replace_activation_hooks,
-    scope_activation_hooks, scope_optional_activation_hooks,
+    ToolVisibilityOutcome, activation_hook_for, replace_activation_hooks, scope_activation_hooks,
+    scope_optional_activation_hooks,
 };
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
-use crate::engine::runtime_registry::{BundleSourceIdentity, CompiledResourceView};
-use crate::engine::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
+use crate::engine::runtime_registry::CompiledResourceView;
+use crate::engine::sidecar::SidecarStart;
 use crate::engine::{AgentResourcePolicy, TurnBinding};
 use crate::provider::RequestBodyCache;
 use crate::provider::router::{BatchEventStream, CompletionRequestView, ResolvedRoute};
@@ -269,11 +270,122 @@ pub(super) mod messages {
     pub(crate) use crate::core_kernel::kernel::request::map_parts;
     use crate::core_kernel::kernel::tools::{SKILL, SKILL_PROMPT};
     use crate::engine::engine::{AgentSpec, CodeTool};
-    use crate::engine::hooks::ToolVisibilityOutcome;
+    use crate::engine::hooks::{ToolVisibilityInput, ToolVisibilityOutcome};
     use crate::engine::runtime_registry::CompiledResourceView;
     use crate::provider::ReasoningEffort;
     use crate::tool::{NAMESPACE_SEPARATOR, ToolRegistrySnapshot};
+    use hya_domain::domain::{AgentName, SessionId};
 
+    pub(super) fn delivery_tool<'a>(
+        res: &CompiledResourceView,
+        offered: &'a [ToolSchema],
+    ) -> Option<&'a str> {
+        offered
+            .iter()
+            .map(|s| s.name.as_str())
+            .find(|n| res.resolve_tool(n).is_some_and(|t| t.tool.ends_turn()))
+    }
+
+    impl crate::engine::SessionEngine {
+        pub(in crate::engine::engine) async fn tool_visibility_outcome(
+            &self,
+            session: SessionId,
+            agent: Option<&AgentName>,
+            res: &CompiledResourceView,
+            depth: u32,
+        ) -> ToolVisibilityOutcome {
+            let Some(hooks) = self.active_hook_dispatcher(session) else {
+                return ToolVisibilityOutcome::Preserve;
+            };
+            let mut tools = Vec::new();
+            for s in res.tool_schemas() {
+                let c = res.resolve_tool(s.name.as_str()).map_or_else(
+                    || s.name.as_str().to_string(),
+                    |r| r.tool.name().to_string(),
+                );
+                if !tools.contains(&c) {
+                    tools.push(c);
+                }
+            }
+            hooks
+                .tool_visibility(ToolVisibilityInput {
+                    session,
+                    agent: agent.cloned(),
+                    candidate_tools: tools,
+                    interactive: self.interaction.is_available(),
+                    depth,
+                })
+                .await
+        }
+    }
+    use crate::core_kernel::CoreError;
+    use hya_domain::domain::{
+        Message, MessageProjection, PartProjection,
+        context::{COMPACT_CONTEXT_MARKER, TOOL_RECOVERY_NOTICE_PREFIX},
+    };
+    fn window_messages(proj: &Projection) -> &[MessageProjection] {
+        let prefix = format!("{COMPACT_CONTEXT_MARKER}\nPRIOR HANDOFF (generation ");
+        let start = proj
+            .session
+            .messages
+            .iter()
+            .rposition(|m| m.role == Role::System && collect_text(&m.parts).starts_with(&prefix))
+            .map_or(0, |i| i + 1);
+        &proj.session.messages[start..]
+    }
+
+    pub(super) fn summary_messages(proj: &Projection) -> Result<Vec<Message>, CoreError> {
+        if proj.session.id.is_none() {
+            return Err(CoreError::Invalid("session not found".into()));
+        }
+        let agent = proj
+            .session
+            .agent
+            .clone()
+            .unwrap_or_else(|| AgentName::new(crate::engine::MAIN_AGENT_ID));
+        let model = proj
+            .session
+            .model
+            .clone()
+            .unwrap_or_else(|| ModelRef::new("unknown"));
+        Ok(window_messages(proj)
+            .iter()
+            .filter(|m| {
+                m.role != Role::System
+                    || !collect_text(&m.parts).starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
+            })
+            .map(|m| match m.role {
+                Role::User => Message::User {
+                    id: m.id,
+                    parts: map_parts(&m.parts),
+                },
+                Role::Assistant => Message::Assistant {
+                    id: m.id,
+                    agent: agent.clone(),
+                    model: model.clone(),
+                    parts: map_parts(&m.parts),
+                    finish: m.finish,
+                    tokens: None,
+                    last_round: None,
+                    last_step_start: None,
+                },
+                Role::System => Message::System {
+                    id: m.id,
+                    content: collect_text(&m.parts),
+                },
+            })
+            .collect())
+    }
+
+    fn collect_text(parts: &[PartProjection]) -> String {
+        parts
+            .iter()
+            .filter_map(|p| match p {
+                PartProjection::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
     const DECLARATION_BUDGET: usize = 12_000;
 
     pub(super) fn attachment_blobs(
@@ -490,10 +602,10 @@ pub(super) mod rewrite_host {
     };
     use tokio_util::sync::CancellationToken;
 
-    use super::super::summary::summary_messages;
     use super::super::tool_completion::lock;
     use super::super::{AgentSpec, SessionEngine};
     use super::messages::AttachmentData;
+    use super::messages::summary_messages;
     use crate::core_kernel::{CoreError, kernel::request::projection_to_transcript};
     use crate::engine::bus::CompactionProgress;
     use crate::engine::hooks::{
@@ -824,184 +936,6 @@ pub struct DrivenTurn {
     pub admitted_prompt: Option<MessageId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DrivenTurnEnd {
-    Finished(FinishReason),
-    Skipped,
-    SidecarLost,
-    SidecarLostStopFailed(String),
-}
-
-struct FencedSidecar {
-    claim: ActorClaim,
-    agent: AgentName,
-    source: Option<(String, BundleSourceIdentity)>,
-    handle: Box<dyn SidecarHandle>,
-    tools: Arc<[ResolvedTool]>,
-    hooks: Option<Arc<HookChain>>,
-}
-type SharedSidecar = (
-    Arc<[ResolvedTool]>,
-    Option<Arc<HookChain>>,
-    Option<CancellationToken>,
-);
-impl FencedSidecar {
-    fn share(&self) -> SharedSidecar {
-        (
-            Arc::clone(&self.tools),
-            self.hooks.clone(),
-            self.handle.loss_token(),
-        )
-    }
-}
-
-enum SidecarSlot {
-    Starting {
-        claim: ActorClaim,
-        cancel: CancellationToken,
-        done: Arc<Notify>,
-    },
-    Ready(FencedSidecar),
-}
-
-struct StartGuard<'a> {
-    sidecars: &'a FencedSidecars,
-    session: SessionId,
-    claim: ActorClaim,
-    cancel: CancellationToken,
-    done: Arc<Notify>,
-    armed: bool,
-}
-impl Drop for StartGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        {
-            let mut slots = lock(&self.sidecars.slots);
-            if matches!(slots.get(&self.session), Some(SidecarSlot::Starting { claim, .. }) if *claim == self.claim)
-            {
-                slots.remove(&self.session);
-            }
-        }
-        self.done.notify_waiters();
-    }
-}
-
-#[derive(Default)]
-pub struct FencedSidecars {
-    slots: Mutex<HashMap<SessionId, SidecarSlot>>,
-}
-
-impl FencedSidecars {
-    fn take_if(
-        &self,
-        s: SessionId,
-        pred: impl FnOnce(&FencedSidecar) -> bool,
-    ) -> Option<FencedSidecar> {
-        let mut slots = lock(&self.slots);
-        if matches!(slots.get(&s), Some(SidecarSlot::Ready(k)) if pred(k))
-            && let Some(SidecarSlot::Ready(sc)) = slots.remove(&s)
-        {
-            Some(sc)
-        } else {
-            None
-        }
-    }
-
-    pub async fn release_checked(&self, claim: &ActorClaim) -> Result<(), CoreError> {
-        loop {
-            let (wait, stop) = {
-                let mut slots = lock(&self.slots);
-                match slots.get(&claim.actor_id) {
-                    Some(SidecarSlot::Starting {
-                        claim: c,
-                        cancel,
-                        done,
-                    }) if c == claim => {
-                        let (cancel, n) = (cancel.clone(), Arc::clone(done).notified_owned());
-                        drop(slots);
-                        cancel.cancel();
-                        (Some(n), None)
-                    }
-                    Some(SidecarSlot::Ready(k)) if k.claim == *claim => (
-                        None,
-                        match slots.remove(&claim.actor_id) {
-                            Some(SidecarSlot::Ready(s)) => Some(s),
-                            _ => None,
-                        },
-                    ),
-                    _ => return Ok(()),
-                }
-            };
-            if let Some(n) = wait {
-                n.await;
-            } else if let Some(mut sc) = stop {
-                return sc.handle.shutdown().await.inspect_err(|e| {
-                    tracing::warn!(session = %claim.actor_id, %e, "fenced sidecar did not stop")
-                });
-            }
-        }
-    }
-
-    pub async fn release(&self, claim: &ActorClaim) {
-        let _ = self.release_checked(claim).await;
-    }
-
-    pub async fn close_session(&self, s: SessionId) {
-        let c = match lock(&self.slots).get(&s) {
-            Some(SidecarSlot::Starting { claim, .. }) => Some(*claim),
-            Some(SidecarSlot::Ready(k)) => Some(k.claim),
-            None => None,
-        };
-        if let Some(c) = c {
-            self.release(&c).await;
-        }
-    }
-
-    async fn terminate_lost(&self, claim: ActorClaim) -> DrivenTurnEnd {
-        if let Some(mut l) = self.take_if(claim.actor_id, |k| k.claim == claim)
-            && let Err(e) = l.handle.terminate().await
-        {
-            tracing::warn!(session = %claim.actor_id, %e, "lost fenced sidecar did not terminate cleanly");
-            return DrivenTurnEnd::SidecarLostStopFailed(e.to_string());
-        }
-        DrivenTurnEnd::SidecarLost
-    }
-}
-
-async fn start_sidecar(
-    env: Option<&Arc<dyn SidecarEnvironment>>,
-    b: &TurnBinding,
-    sid: &str,
-    start: SidecarStart,
-    check_loss: bool,
-    cancel: &CancellationToken,
-) -> Result<Option<Box<dyn SidecarHandle>>, CoreError> {
-    let Some(factory) = env.map(|e| e.factory_for(b, sid)).transpose()?.flatten() else {
-        return Ok(None);
-    };
-    let mut handle = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(CoreError::Cancelled),
-        r = factory.start(start) => r?,
-    };
-    let ready = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(CoreError::Cancelled),
-        r = handle.ready() => r,
-    };
-    if let Err(e) = ready {
-        let _ = handle.terminate().await;
-        return Err(e);
-    }
-    if check_loss && handle.loss_token().is_some_and(|t| t.is_cancelled()) {
-        let _ = handle.terminate().await;
-        return Err(CoreError::Cancelled);
-    }
-    Ok(Some(handle))
-}
-
 #[derive(Clone, Debug)]
 pub(in crate::engine::engine) struct UserCall {
     pub(in crate::engine::engine) message: MessageId,
@@ -1069,16 +1003,6 @@ pub(super) enum TurnActivation {
     },
 }
 
-pub(super) fn delivery_tool<'a>(
-    res: &CompiledResourceView,
-    offered: &'a [ToolSchema],
-) -> Option<&'a str> {
-    offered
-        .iter()
-        .map(|s| s.name.as_str())
-        .find(|n| res.resolve_tool(n).is_some_and(|t| t.tool.ends_turn()))
-}
-
 struct TurnRoutes {
     router: Arc<ProviderRouter>,
     resolved: HashMap<ModelRef, Option<Arc<ResolvedRoute>>>,
@@ -1102,32 +1026,6 @@ impl TurnRoutes {
 }
 
 impl SessionEngine {
-    pub(in crate::engine::engine) async fn admit_model_stream(
-        &self,
-        d: u32,
-        c: &CancellationToken,
-    ) -> Result<Permit, CoreError> {
-        self.stream_governor
-            .admit_turn_resource(Resource::Stream, d, c)
-            .await
-    }
-
-    async fn admit_step(
-        &self,
-        res: Option<StepReservation>,
-        d: u32,
-        c: &CancellationToken,
-    ) -> Result<Permit, CoreError> {
-        match res {
-            Some(s) => self.stream_governor.redeem_step(s, c).await,
-            None => {
-                self.stream_governor
-                    .admit_turn_resource(Resource::Step, d, c)
-                    .await
-            }
-        }
-    }
-
     pub async fn run_turn(
         &self,
         s: SessionId,
@@ -1232,103 +1130,6 @@ impl SessionEngine {
     ) -> Result<DrivenTurnEnd, CoreError> {
         self.run_driven_turn_with_admission(s, t, sc, None, c, MessageId::new())
             .await
-    }
-
-    async fn ensure_fenced_sidecar(
-        &self,
-        session: SessionId,
-        binding: &TurnBinding,
-        agent: &AgentSpec,
-        claim: ActorClaim,
-        sidecars: &FencedSidecars,
-        cancel: &CancellationToken,
-    ) -> Result<Option<SharedSidecar>, CoreError> {
-        let source = binding.sidecar_source_identity(agent.name.as_str());
-        if let Some(mut stale) = sidecars.take_if(session, |k| {
-            k.claim != claim
-                || k.agent != agent.name
-                || k.source != source
-                || !k.handle.is_healthy()
-        }) {
-            let _ = stale.handle.terminate().await;
-        }
-        if let Some(kept) = lock(&sidecars.slots).get(&session).and_then(|s| match s {
-            SidecarSlot::Ready(sc) => Some(sc.share()),
-            _ => None,
-        }) {
-            return Ok(Some(kept));
-        }
-        let (sc_cancel, done) = (cancel.child_token(), Arc::new(Notify::new()));
-        lock(&sidecars.slots).insert(
-            session,
-            SidecarSlot::Starting {
-                claim,
-                cancel: sc_cancel.clone(),
-                done: Arc::clone(&done),
-            },
-        );
-        let mut guard = StartGuard {
-            sidecars,
-            session,
-            claim,
-            cancel: sc_cancel.clone(),
-            done,
-            armed: true,
-        };
-        let Some(handle) = start_sidecar(
-            self.sidecar_environment.as_ref(),
-            binding,
-            agent.name.as_str(),
-            SidecarStart::persistent(),
-            false,
-            &sc_cancel,
-        )
-        .await?
-        else {
-            drop(guard);
-            return Ok(None);
-        };
-        let sc = FencedSidecar {
-            claim,
-            agent: agent.name.clone(),
-            source,
-            tools: handle.tool_bindings(),
-            hooks: handle.hook_dispatcher().map(restricted_sidecar_hooks),
-            handle,
-        };
-        let res = {
-            guard.armed = false;
-            let mut slots = lock(&sidecars.slots);
-            let starting = matches!(
-                slots.get(&session),
-                Some(SidecarSlot::Starting { claim: c, .. }) if *c == claim
-            );
-            if guard.cancel.is_cancelled() || !starting {
-                if starting {
-                    slots.remove(&session);
-                }
-                Err(sc)
-            } else {
-                let shared = sc.share();
-                slots.insert(session, SidecarSlot::Ready(sc));
-                Ok(shared)
-            }
-        };
-        guard.done.notify_waiters();
-        let shared = match res {
-            Ok(s) => s,
-            Err(mut sc) => {
-                let _ = sc.handle.terminate().await;
-                return Err(CoreError::Cancelled);
-            }
-        };
-        if let Err(e) = self.validate_actor_claim(Some(&claim)).await {
-            if let Some(mut o) = sidecars.take_if(claim.actor_id, |k| k.claim == claim) {
-                let _ = o.handle.terminate().await;
-            }
-            return Err(e);
-        }
-        Ok(Some(shared))
     }
 
     pub async fn run_driven_turn_with_admission(
@@ -2265,37 +2066,6 @@ impl SessionEngine {
             })
             .or_else(|| proj.session.model.clone())
             .unwrap_or_else(|| agent.model.clone())
-    }
-
-    pub(super) async fn tool_visibility_outcome(
-        &self,
-        session: SessionId,
-        agent: Option<&AgentName>,
-        res: &CompiledResourceView,
-        depth: u32,
-    ) -> ToolVisibilityOutcome {
-        let Some(hooks) = self.active_hook_dispatcher(session) else {
-            return ToolVisibilityOutcome::Preserve;
-        };
-        let mut tools = Vec::new();
-        for s in res.tool_schemas() {
-            let c = res.resolve_tool(s.name.as_str()).map_or_else(
-                || s.name.as_str().to_string(),
-                |r| r.tool.name().to_string(),
-            );
-            if !tools.contains(&c) {
-                tools.push(c);
-            }
-        }
-        hooks
-            .tool_visibility(ToolVisibilityInput {
-                session,
-                agent: agent.cloned(),
-                candidate_tools: tools,
-                interactive: self.interaction.is_available(),
-                depth,
-            })
-            .await
     }
 
     async fn offered_tools(
@@ -3725,7 +3495,7 @@ impl Harness for EngineHarness<'_> {
         self.s.tool_state.done
     }
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError> {
-        Ok(delivery_tool(&self.resources, &self.s.offered))
+        Ok(messages::delivery_tool(&self.resources, &self.s.offered))
     }
     fn compact_max_context(&self) -> u32 {
         self.compact_max_context

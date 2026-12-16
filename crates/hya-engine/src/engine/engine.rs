@@ -4,8 +4,10 @@ mod admission;
 pub(crate) mod bundle_sessions;
 mod events;
 mod host_runtime;
+mod lineage;
 mod nested_tools;
 mod permissions;
+mod pinned;
 #[cfg(test)]
 pub(crate) mod read_in_code_tests;
 mod restore;
@@ -18,6 +20,8 @@ mod session_hooks;
 #[cfg(test)]
 mod session_instructions_tests;
 mod session_state;
+mod sidecars;
+pub use sidecars::{DrivenTurnEnd, FencedSidecars};
 mod shell;
 mod stream_governor;
 mod stream_round;
@@ -26,6 +30,7 @@ mod tool_completion;
 mod tool_error;
 mod turn;
 mod turn_end;
+mod turn_failure;
 mod turn_gate;
 mod workspace;
 
@@ -40,8 +45,8 @@ use crate::core_kernel::{
 use crate::engine::generation::publish_generation;
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, GenerationId,
-    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeRegistry, SessionGenerationInfo,
-    SessionRebindError, TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
+    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeRegistry, SessionRebindError,
+    TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
     hooks::NativeTextCompleteInput, resolve_effort, runtime_registry::CompiledResourceView,
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
@@ -56,9 +61,9 @@ use crate::tool::{
 use arc_swap::ArcSwap;
 use futures::{StreamExt as _, future::BoxFuture};
 use hya_domain::domain::{
-    AgentName, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, Message,
-    MessageId, MessageProjection, ModelRef, OwnerRunId, Part, PartId, PartProjection, Projection,
-    Role, SessionId, ToolCallId,
+    AgentName, Envelope, Event, FileRestore, FileState, FinishReason, Message, MessageId,
+    MessageProjection, ModelRef, OwnerRunId, Part, PartId, PartProjection, Projection, Role,
+    SessionId, ToolCallId,
 };
 use restore::{RestorePath, selected_changes};
 use serde_json::Value;
@@ -68,9 +73,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub(crate) use session_state::projection_workdir;
-use session_state::session_workdir;
+pub(crate) use lineage::projection_workdir;
+use lineage::session_workdir;
 pub use {
+    admission::AdmittedTurn,
     host_runtime::StoreHostAdapter,
     permissions::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig, RuntimeCatalogRefresh},
@@ -79,11 +85,11 @@ pub use {
     shell::{ClaimedUserTool, ShellTurnOutcome},
     stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
     turn::{
-        DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
-        ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars,
+        DrivenTurn, DrivenTurnAdmission, ExplicitModelRoute, ExplicitModelRouteCandidate,
+        ExplicitTurnRoute,
     },
     turn_end::{DRAIN_DEADLINE, TurnDrainReport},
-    turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch},
+    turn_gate::{TurnLease, TurnOutcome, TurnOutcomeWatch},
 };
 
 async fn authorize_tool_call(
@@ -503,52 +509,6 @@ impl SessionEngine {
         self.hooks = Arc::new(hooks);
         self.sync_builder_generation();
         self
-    }
-    /// Wait-free read of the current published runtime generation ID.
-    #[must_use]
-    pub fn current_generation_id(&self) -> GenerationId {
-        self.generation.load().id
-    }
-    /// Wait-free snapshot of the current published [`RuntimeGeneration`].
-    #[must_use]
-    pub fn current_generation(&self) -> Arc<RuntimeGeneration> {
-        self.generation.load_full()
-    }
-    /// Return generation isolation metadata for `session` (resolving child
-    /// sessions to their root tree).
-    #[must_use]
-    pub fn session_generation_info(&self, session: SessionId) -> SessionGenerationInfo {
-        let latest_generation = self.current_generation_id();
-        match self.turn_gate.bundle_sessions.generation_state(session) {
-            Some((runtime_generation, reload_pending)) => SessionGenerationInfo {
-                runtime_generation,
-                latest_generation,
-                reload_pending,
-            },
-            None => SessionGenerationInfo {
-                runtime_generation: latest_generation,
-                latest_generation,
-                reload_pending: false,
-            },
-        }
-    }
-    /// Return the [`RuntimeGeneration`] pinned to `session`'s root tree, if pinned.
-    #[must_use]
-    pub fn pinned_generation(&self, session: SessionId) -> Option<Arc<RuntimeGeneration>> {
-        let root = self
-            .turn_gate
-            .bundle_sessions
-            .known_root(session)
-            .unwrap_or(session);
-        self.turn_gate.bundle_sessions.pinned_generation(root)
-    }
-    /// Resolve the active [`RuntimeGeneration`] for `session`, falling back to
-    /// the current published generation if unpinned or `None`.
-    #[must_use]
-    pub fn generation_for_session(&self, session: Option<SessionId>) -> Arc<RuntimeGeneration> {
-        session
-            .and_then(|s| self.pinned_generation(s))
-            .unwrap_or_else(|| self.current_generation())
     }
     /// Rebind `session`'s root tree to the latest [`RuntimeGeneration`] if idle
     /// (`active_work == 0`); if busy, marks `reload_pending` and returns
@@ -1089,9 +1049,6 @@ impl SessionEngine {
             .runtime_restored()
             .await
             .map_err(|e| CoreError::Tool(Arc::new(e.into())))
-    }
-    pub async fn stop_for_restart(&self, deadline: Duration) -> Result<TurnDrainReport, CoreError> {
-        Ok(self.drain_turns(FinishCause::Shutdown, deadline).await)
     }
     pub async fn record_session_forked(
         &self,

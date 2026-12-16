@@ -39,7 +39,7 @@ impl SessionEngine {
         let additional = if proj.session.parent.is_some() {
             let (root, _) = self.session_lineage(session).await?;
             parent = self.store.read_projection_core(root).await?;
-            if let Some(root_workdir) = super::session_state::projection_workdir(&parent) {
+            if let Some(root_workdir) = super::lineage::projection_workdir(&parent) {
                 grant_base[0] = root_workdir;
             }
             &parent.session.additional_roots

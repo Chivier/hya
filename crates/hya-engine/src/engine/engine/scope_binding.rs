@@ -456,7 +456,7 @@ impl SessionEngine {
             .session
             .id
             .ok_or_else(|| E::Invalid("round has no session".into()))?;
-        let w = super::session_state::projection_workdir(p);
+        let w = super::lineage::projection_workdir(p);
         let opts = BindOpts::new(BundleBind::Round(b), true, false);
         self.bind_projected(s, p, w.as_deref().unwrap_or(b.workdir()), Some(r), opts)
             .await

@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{AgentSpec, SessionEngine};
+use super::{SessionEngine, lineage::projection_workdir};
 use crate::core_kernel::CoreError;
 use hya_domain::domain::{
-    AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
+    AgentName, Event, MessageId, ModelRef, PartId, ProjectId, SessionId, SessionKind,
 };
 
 pub const MAX_SESSION_INSTRUCTIONS_BYTES: usize = 64 * 1024;
@@ -147,24 +147,6 @@ impl SessionEngine {
             crate::tool::jobs::stop_archived(session);
         }
         Ok(true)
-    }
-    pub(crate) async fn session_lineage(
-        &self,
-        session: SessionId,
-    ) -> Result<(SessionId, u32), CoreError> {
-        let (mut cur, mut depth) = (session, 0u32);
-        for _ in 0..1024 {
-            let parent = match self.store.cached_parent_fast(cur) {
-                Some(p) => p,
-                None => self.store.read_projection_core(cur).await?.session.parent,
-            };
-            let Some(p) = parent else {
-                break;
-            };
-            cur = p;
-            depth = depth.saturating_add(1);
-        }
-        Ok((cur, depth))
     }
     async fn session_project(
         &self,
@@ -377,11 +359,4 @@ impl SessionEngine {
         }
         Ok(deleted)
     }
-}
-
-pub(crate) fn projection_workdir(p: &Projection) -> Option<PathBuf> {
-    p.session.workdir.as_ref().map(PathBuf::from)
-}
-pub(crate) fn session_workdir(agent: &AgentSpec, p: &Projection) -> PathBuf {
-    projection_workdir(p).unwrap_or_else(|| agent.workdir.clone())
 }

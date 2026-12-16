@@ -23,11 +23,11 @@ use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
 use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
 use super::super::tool_error::{plugin_blocked, unknown_tool};
 use super::super::{AgentSpec, SessionEngine};
+use super::super::{permissions::ToolPermission, scoped_grants::LiveParentRoots};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
@@ -1972,7 +1972,7 @@ impl TurnToolGate<'_> {
                     && let Some(dl) = deadline::current()
                 {
                     if let Some(st) = dl.take_notice(ctx.session) {
-                        let dtool = super::delivery_tool(&ctx.resources, ctx.offered);
+                        let dtool = super::messages::delivery_tool(&ctx.resources, ctx.offered);
                         append_steer_notice(&mut o, &format!("\n\n{}", dl.notice(st, dtool)));
                     } else if let Some(clk) = dl.take_clock(ctx.session) {
                         append_steer_notice(&mut o, &format!("\n\n{clk}"));
