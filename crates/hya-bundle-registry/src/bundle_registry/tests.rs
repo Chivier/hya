@@ -1,5 +1,23 @@
 use super::*;
 
+async fn open_registry(path: &str) -> Result<BundleRegistry, BundleRegistryError> {
+    BundleRegistry::connect(path, || Ok(Vec::new())).await
+}
+
+#[tokio::test]
+async fn new_and_current_databases_need_no_profile_discovery() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("registry.sqlite3");
+    for _ in 0..2 {
+        let registry = BundleRegistry::connect(&path.to_string_lossy(), || {
+            anyhow::bail!("unexpected profile lookup")
+        })
+        .await?;
+        registry.pool.close().await;
+    }
+    Ok(())
+}
+
 #[test]
 fn large_records_start_first_but_do_not_reorder_results() {
     let records: Vec<_> = [1, 7, 7, 2, 9]
@@ -114,8 +132,7 @@ async fn forged_fast_cache_and_sql_tampering_demote_and_invalidate()
     // 1. Forged fast cache cannot change trust, manifest, CLI, or plans.
     {
         let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
         let id = "test/authentic";
         let (authentic, cand) =
             native_cli_candidate(id, "1.0.0", "authentic-cli", b"authentic-native", [3; 32]);
@@ -199,8 +216,7 @@ async fn forged_fast_cache_and_sql_tampering_demote_and_invalidate()
     // 2. SQL tamper triggers invalidate fast cache / native descriptors and demote.
     {
         let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
         let (prep, cand) = native_cli_candidate(
             "test/tamper",
             "1.0.0",
@@ -252,8 +268,8 @@ async fn verification_of_an_older_snapshot_cannot_backfill_after_update()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("registry.sqlite3");
-    let reader = BundleRegistry::connect(&path.to_string_lossy()).await?;
-    let writer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+    let reader = open_registry(&path.to_string_lossy()).await?;
+    let writer = open_registry(&path.to_string_lossy()).await?;
     let id = "test/race";
     let (old, cand) = native_cli_candidate(id, "1.0.0", "old-cli", b"old-native", [1; 32]);
     reader
@@ -333,7 +349,7 @@ async fn listing_registry() -> (tempfile::TempDir, BundleRegistry) {
         })
         .clone();
     let dir = tempfile::tempdir().unwrap();
-    let reg = BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy())
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy())
         .await
         .unwrap();
     for cand in [native, agent] {
@@ -580,8 +596,7 @@ async fn stage_native_for_abi_restores_listing_js_successor_and_waits_out_lock()
 async fn large_runtime_catalogs_stream_without_trusting_cached_files()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let payload = vec![0xa5; 512 * 1024];
     let (prep, candidate) = native_cli_candidate("test/large", "1.0.0", "large", &payload, [3; 32]);
     let bytes = &candidate.prepared_bytes;
@@ -636,8 +651,7 @@ async fn large_runtime_catalogs_stream_without_trusting_cached_files()
 async fn registry_disabled_native_extract_and_descriptors() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let (lib_bytes, lib_sha) = (
         b"\x7fELF-native-fixture",
         crate::bundle::validation::digest_bytes(b"\x7fELF-native-fixture"),
@@ -738,12 +752,12 @@ async fn legacy_v0592_profile_migration_notices_and_disable_cleanup()
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("registry.sqlite3");
     let path_str = path.to_string_lossy();
-    let reg = BundleRegistry::connect(&path_str).await?;
+    let reg = open_registry(&path_str).await?;
 
     // 1. take_notices stays read-only when empty under a concurrent writer.
     let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite://{path_str}")).await?;
     sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await?;
-    assert!(BundleRegistry::take_notices(&reg.pool).await?.is_empty());
+    assert!(reg.take_notices().await?.is_empty());
     sqlx::query("ROLLBACK").execute(&mut writer).await?;
     writer.close().await?;
 
@@ -773,7 +787,19 @@ async fn legacy_v0592_profile_migration_notices_and_disable_cleanup()
     }
     pool.close().await;
 
-    let reg = BundleRegistry::connect(&path_str).await?;
+    // Profile discovery runs inside the upgrade. A failed read cannot commit
+    // the new tables or lose the old disables, even on a subsequent retry.
+    let failure =
+        BundleRegistry::connect(&path_str, || anyhow::bail!("unavailable profiles")).await;
+    assert!(
+        matches!(failure, Err(BundleRegistryError::BundleRegistryData(message)) if message.contains("unavailable profiles"))
+    );
+    let reg =
+        BundleRegistry::connect(&path_str, || Ok(vec!["default".into(), "work".into()])).await?;
+    assert_eq!(
+        reg.disabled_bundle_ids("work").await?,
+        reg.disabled_bundle_ids("default").await?
+    );
     assert!(
         reg.disabled_bundle_ids("default")
             .await?
@@ -802,7 +828,7 @@ async fn legacy_v0592_profile_migration_notices_and_disable_cleanup()
         .execute(&reg.pool)
         .await?;
     reg.pool.close().await;
-    let reg = BundleRegistry::connect(&path_str).await?;
+    let reg = open_registry(&path_str).await?;
     assert!(
         !reg.disabled_bundle_ids("default")
             .await?
@@ -859,7 +885,7 @@ async fn batch_install_is_atomic_idempotent_and_rejects_duplicate_conflicts()
 -> Result<(), Box<dyn std::error::Error>> {
     // 1. OverwriteConflicts still rejects intra-batch namespace displacement and duplicate bundle IDs.
     {
-        let reg = BundleRegistry::connect(":memory:").await?;
+        let reg = open_registry(":memory:").await?;
         let pol = NamespaceInstallPolicy::OverwriteConflicts;
         let verify = |cand: BundleInstallCandidate| {
             let prepared =
@@ -904,8 +930,7 @@ async fn batch_install_is_atomic_idempotent_and_rejects_duplicate_conflicts()
 
     // 2. Atomic batch install, WAL truncation, idempotence, and full rollback on conflict.
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let base = agent_candidate("test/base", "1.0.0", "base", "base-agent", None, [0x10; 32]);
     let child = agent_candidate(
         "test/child",
@@ -1087,8 +1112,7 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
     use hya_bundle_package::package::encode_public_package;
 
     let dir = tempfile::tempdir()?;
-    let mut reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let mut reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let mut lib = native_library_fixture(crate::version::TARGET);
     lib.resize(512 * 1024, 0x5a);
     let manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: test/arch, version: 1.0.0, publisher: test }\nruntime: { kind: native, abi_version: 3, library: native/libdemo.so, capabilities: [tools] }\n";
@@ -1188,8 +1212,7 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
 async fn archive_removal_truncation_and_restoration_reverify_on_both_read_paths()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let mut reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let mut reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let (archive, original, cand, mut prov) = archive_fixture("1.0.0");
     let (root, sig) = signed_v1_archive_fixture();
     let root_path = dir.path().join("trusted_root.json");
@@ -1276,8 +1299,7 @@ async fn checked_install_requires_official_provenance_and_protects_skipped_membe
     // 1. Checked replacement requires official provenance even if the external archive is missing.
     {
         let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
         let (_, _, cand, prov) = archive_fixture("1.0.0");
         let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
         let (_, prep, next, next_prov) = archive_fixture("1.1.0");
@@ -1326,7 +1348,7 @@ async fn checked_install_requires_official_provenance_and_protects_skipped_membe
 
     // 2. Checked batch rejects unsigned displacement and protects skipped members.
     {
-        let reg = BundleRegistry::connect(":memory:").await?;
+        let reg = open_registry(":memory:").await?;
         let (_, prep, cand, prov) = archive_fixture("1.0.0");
         let policy = NamespaceInstallPolicy::OverwriteConflicts;
         let required = [RequiredUnchangedBundle {
@@ -1403,8 +1425,8 @@ async fn checked_batch_reverifies_skipped_official_bundle_at_commit()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("registry.sqlite3");
-    let mut installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
-    let other = BundleRegistry::connect(&path.to_string_lossy()).await?;
+    let mut installer = open_registry(&path.to_string_lossy()).await?;
+    let other = open_registry(&path.to_string_lossy()).await?;
     let (_, _, candidate, mut provenance) = archive_fixture("1.0.0");
     let (root, signature) = signed_v1_archive_fixture();
     std::fs::write(dir.path().join("trusted_root.json"), root)?;
@@ -1493,8 +1515,7 @@ async fn checked_batch_reverifies_skipped_official_bundle_at_commit()
 #[tokio::test]
 async fn native_publication_waits_for_batch_commit() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let lib = b"batch-native";
     let (prepared, native) = native_cli_candidate("test/native", "1.0.0", "native", lib, [1; 32]);
     let (_, sha) = crate::bundle::native_library_identity(&prepared.bundles()[0]).unwrap();
@@ -1537,9 +1558,8 @@ async fn archive_reclamation_is_namespaced_preserves_concurrent_reinstall_and_cl
     // 1. Archive reclamation is namespaced per DB file and preserves unmanaged files.
     {
         let dir = tempfile::tempdir()?;
-        let a = BundleRegistry::connect(&dir.path().join("a.sqlite3").to_string_lossy()).await?;
-        let mut b =
-            BundleRegistry::connect(&dir.path().join("b.sqlite3").to_string_lossy()).await?;
+        let a = open_registry(&dir.path().join("a.sqlite3").to_string_lossy()).await?;
+        let mut b = open_registry(&dir.path().join("b.sqlite3").to_string_lossy()).await?;
         let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
         let (root, sig) = signed_v1_archive_fixture();
         std::fs::write(dir.path().join("trusted_root.json"), root)?;
@@ -1579,8 +1599,8 @@ async fn archive_reclamation_is_namespaced_preserves_concurrent_reinstall_and_cl
     {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("registry.sqlite3");
-        let remover = BundleRegistry::connect(&path.to_string_lossy()).await?;
-        let installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let remover = open_registry(&path.to_string_lossy()).await?;
+        let installer = open_registry(&path.to_string_lossy()).await?;
         let (_, prep, cand, mut prov) = archive_fixture("1.0.0");
         let policy = NamespaceInstallPolicy::DenyConflicts;
         remover
@@ -1655,8 +1675,8 @@ async fn reader_holds_archive_through_verification_after_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("registry.sqlite3");
-    let mut reader = BundleRegistry::connect(&path.to_string_lossy()).await?;
-    let writer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+    let mut reader = open_registry(&path.to_string_lossy()).await?;
+    let writer = open_registry(&path.to_string_lossy()).await?;
     let (_, _, cand, mut prov) = archive_fixture("1.0.0");
     let (root, sig) = signed_v1_archive_fixture();
     std::fs::write(dir.path().join("trusted_root.json"), root)?;
@@ -1712,8 +1732,7 @@ async fn reader_holds_archive_through_verification_after_replacement()
 async fn external_archive_storage_memory_fallback_and_inline_repair()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let (archive, prep, cand, prov) = archive_fixture("1.0.0");
     let sha = cand.source_digest;
     validate_provenance(&cand, Some(&prov))?;
@@ -1778,7 +1797,7 @@ async fn external_archive_storage_memory_fallback_and_inline_repair()
     reg.uninstall("test/arch").await?;
 
     // In-memory registry keeps signed_archive inline and reinstall repairs same-length corruption.
-    let mut mem = BundleRegistry::connect(":memory:").await?;
+    let mut mem = open_registry(":memory:").await?;
     let (root, sig) = signed_v1_archive_fixture();
     std::fs::write(dir.path().join("trusted_root.json"), root)?;
     mem.trusted_root_dir = Some(dir.path().to_path_buf());
@@ -1820,8 +1839,7 @@ async fn external_archive_storage_memory_fallback_and_inline_repair()
 async fn reclaim_unreferenced_archives_defers_while_other_release_lease_active()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let archive_dir = reg.archive_cache_dir().unwrap().to_path_buf();
     std::fs::create_dir_all(&archive_dir)?;
     let orphan = archive_dir.join(format!("{}.hyabundle", "a".repeat(64)));
@@ -1864,8 +1882,7 @@ async fn reclaim_unreferenced_archives_defers_while_other_release_lease_active()
 async fn commit_and_rollback_update_plan_uses_short_cas_transactions()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let reg =
-        BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
     let v1 = agent_candidate("test/agent", "1.0.0", "agent", "agent", None, [1; 32]);
     let v2 = agent_candidate("test/agent", "2.0.0", "agent", "agent", None, [2; 32]);
     let v3 = agent_candidate("test/agent", "3.0.0", "agent", "agent", None, [3; 32]);
@@ -1925,8 +1942,8 @@ async fn identity_snapshot_never_tears_generation_and_commit_id_under_concurrent
         .join("registry.sqlite3")
         .to_string_lossy()
         .into_owned();
-    let writer_reg = std::sync::Arc::new(BundleRegistry::connect(&db_path).await?);
-    let reader_reg = BundleRegistry::connect(&db_path).await?;
+    let writer_reg = std::sync::Arc::new(open_registry(&db_path).await?);
+    let reader_reg = open_registry(&db_path).await?;
     let v1 = agent_candidate("test/agent", "1.0.0", "agent", "agent", None, [1; 32]);
     let v2 = agent_candidate("test/agent", "2.0.0", "agent", "agent", None, [2; 32]);
     writer_reg

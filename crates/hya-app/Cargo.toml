@@ -31,14 +31,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 futures = { workspace = true }
 hex = "0.4"
 hya-bundle-package.workspace = true
-hya-bundle-trust.workspace = true
+hya-bundle-registry.workspace = true
 hya-daemon = { workspace = true }
 hya-domain.workspace = true
 hya-builtins.workspace = true
 hya-engine = { workspace = true }
 hya-native-v3-loader.workspace = true
 hya-session.workspace = true
-hya-sqlite-migrations.workspace = true
 hya-store = { workspace = true }
 hya-code-mode.workspace = true
 hya-plugin-host.workspace = true
@@ -46,16 +45,12 @@ hya-providers.workspace = true
 hya-tool-runtime.workspace = true
 hya-version = { workspace = true }
 libc = { workspace = true }
-libsqlite3-sys = { version = "=0.30.1", default-features = false }
 notify = "8.2"
 reqwest = { workspace = true }
 secrecy = { workspace = true }
-semver = "1"
-ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sqlx = { workspace = true }
 tempfile = "3"
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
@@ -75,8 +70,5 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 prost = { workspace = true }
-serde_json_canonicalizer = "0.4"
-rcgen = { workspace = true }
-x509-cert = "0.2"
 hya-model.workspace = true
 hya-native-v3-wire = {workspace = true, features = ["bundle-runtime"]}

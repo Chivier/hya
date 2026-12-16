@@ -25,6 +25,7 @@ hya-backend = { path = "crates/hya-backend" }
 hya-builtins = { path = "crates/hya-builtins" }
 hya-bundle-catalog = { path = "crates/hya-bundle-catalog" }
 hya-bundle-package = { path = "crates/hya-bundle-package" }
+hya-bundle-registry = { path = "crates/hya-bundle-registry" }
 hya-bundle-trust = { path = "crates/hya-bundle-trust" }
 hya-daemon = { path = "crates/hya-daemon" }
 hya-database-paths = { path = "crates/hya-database-paths" }

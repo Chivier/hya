@@ -677,7 +677,7 @@ class WorkflowTests(unittest.TestCase):
         commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
         cases = {
             "crates/hya-store/migrations/0008_perf_event_log_indexes.sql": {"hya-store"},
-            "crates/hya-app/bundle_migrations/0005_listing_cache.sql": {"hya-app"},
+            "crates/hya-bundle-registry/bundle_migrations/0005_listing_cache.sql": {"hya-bundle-registry"},
             "crates/hya-providers/src/provider/registry.json": {"hya-providers"},
             "crates/hya-code-mode/src/code_mode/bridge.js": {"hya-code-mode"},
             "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs": {
@@ -701,9 +701,9 @@ class WorkflowTests(unittest.TestCase):
             "tests/fixtures/stand_ins.rs": {"hya-backend", "hya-engine", "hya-runtime-catalog"},
             "crates/hya-protojson/src/lib.rs": {"hya-api", "hya-native-v3-wire", "hya-protojson"},
             "crates/hya-proto-build/src/dispatch.rs": {"hya-proto-build", "hya-native-v3-wire", "xtask"},
-            "tests/fixtures/sigstore.rs": {"hya-app", "hya-backend"},
+            "tests/fixtures/sigstore.rs": {"hya-bundle-registry", "hya-backend"},
             "tests/fixtures/offline_catalogs.rs": {"hya-app", "hya-backend"},
-            "tests/fixtures/native_package.rs": {"hya-app", "hya-backend", "hya-bundle-package"},
+            "tests/fixtures/native_package.rs": {"hya-bundle-registry", "hya-backend", "hya-bundle-package"},
             "tests/fixtures/tool_schema.rs": {
                 "hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader", "hya-runtime-catalog",
             },

@@ -1633,7 +1633,7 @@ dependencies = [
  "hya-api",
  "hya-builtins",
  "hya-bundle-package",
- "hya-bundle-trust",
+ "hya-bundle-registry",
  "hya-code-mode",
  "hya-daemon",
  "hya-domain",
@@ -1644,27 +1644,20 @@ dependencies = [
  "hya-plugin-host",
  "hya-providers",
  "hya-session",
- "hya-sqlite-migrations",
  "hya-store",
  "hya-tool-runtime",
  "hya-version",
  "hyper",
  "hyper-util",
  "libc",
- "libsqlite3-sys",
  "notify",
  "prost",
- "rcgen",
  "reqwest",
- "ring",
  "secrecy",
- "semver",
  "serde",
  "serde_json",
- "serde_json_canonicalizer",
  "serde_norway",
  "sha2",
- "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1673,7 +1666,6 @@ dependencies = [
  "toml_edit",
  "tracing",
  "uuid",
- "x509-cert",
 ]
 
 [[package]]
@@ -1816,6 +1808,36 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "hya-bundle-registry"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "hex",
+ "hya-bundle-package",
+ "hya-bundle-trust",
+ "hya-install-layout",
+ "hya-sqlite-migrations",
+ "hya-version",
+ "libc",
+ "libsqlite3-sys",
+ "rcgen",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "x509-cert",
 ]
 
 [[package]]

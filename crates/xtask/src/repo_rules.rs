@@ -63,6 +63,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-builtins",
         "hya-model",
         "hya-tool-runtime",
+        "hya-bundle-registry",
         "hya-bundle-trust",
         "hya-code-mode",
         "hya-plugin-host",
@@ -328,6 +329,31 @@ fn implementations_are_imported_via_cargo() {
         assert!(
             !source.contains("hya-native-v3-wire/src/codec.rs"),
             "{path} must use the wire crate, not compile a private copy of its codec"
+        );
+    }
+}
+
+#[test]
+fn package_registry_does_not_load_packages_or_open_a_session_store() {
+    for dep in normal_dependencies("hya-bundle-registry") {
+        assert!(
+            !matches!(
+                dep.as_str(),
+                "hya-app"
+                    | "hya-backend"
+                    | "hya-daemon"
+                    | "hya-engine"
+                    | "hya-runtime-catalog"
+                    | "hya-native-v3-loader"
+                    | "hya-session"
+                    | "hya-store"
+                    | "hya-tool-runtime"
+                    | "hya-model"
+                    | "hya-providers"
+                    | "hya-plugin-host"
+                    | "hya-builtins"
+            ),
+            "package registry pulled in {dep}"
         );
     }
 }

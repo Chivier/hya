@@ -48,9 +48,9 @@ CONSUMERS = {
     "tests/fixtures/hook-wire.json": ("hya-backend",),
     "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
     "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine", "hya-runtime-catalog"),
-    "tests/fixtures/sigstore.rs": ("hya-app", "hya-backend"),
+    "tests/fixtures/sigstore.rs": ("hya-bundle-registry", "hya-backend"),
     "tests/fixtures/offline_catalogs.rs": ("hya-app", "hya-backend"),
-    "tests/fixtures/native_package.rs": ("hya-app", "hya-backend", "hya-bundle-package"),
+    "tests/fixtures/native_package.rs": ("hya-bundle-registry", "hya-backend", "hya-bundle-package"),
     "tests/fixtures/tool_schema.rs": (
         "hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader", "hya-runtime-catalog",
     ),
