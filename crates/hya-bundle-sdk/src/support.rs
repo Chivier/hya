@@ -4,6 +4,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
+macro_rules! pub_struct {
+    ($($(#[$m:meta])* $name:ident $(<$($g:tt),*>)? { $($f:ident : $t:ty),* $(,)? };)*) => {$(
+        #[doc = concat!("SDK type `", stringify!($name), "`.")] $(#[$m])*
+        pub struct $name $(<$($g),*>)? {
+            $(#[doc = concat!("Field `", stringify!($f), "`.")] pub $f: $t,)*
+        }
+    )*};
+}
+pub(crate) use pub_struct;
+
 pub(crate) type Res<T> = std::result::Result<T, CallError>;
 pub(crate) type FutureReply<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
 

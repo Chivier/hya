@@ -3,15 +3,9 @@ use crate::{core_kernel::error::CoreError, storage::WorkspaceStorage};
 use hya_domain::domain::{Projection, SessionId, event::FileStamp};
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use {
-    hashlink::LinkedHashMap,
-    std::collections::{BTreeSet, HashMap},
-    std::fs,
-    std::io,
-    std::os::fd::{AsRawFd as _, FromRawFd as _},
-    std::path::PathBuf,
-    std::sync::Mutex,
-    std::time::{Duration, Instant},
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -169,7 +163,7 @@ use native::Readers;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tracking;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use tracking::{MAX_ENTRIES, Reader, allowed, lock, opt, remap};
+use tracking::{Reader, lock};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -180,6 +174,7 @@ use linux::HUB;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::{fs, io};
 
     #[tokio::test]
     async fn watches_track_edits_renames_creations_pruned_polling_and_cleanup() -> io::Result<()> {

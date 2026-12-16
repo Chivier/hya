@@ -1777,8 +1777,7 @@ pub(crate) async fn mirror_profile(
     atomic_json(&root.join(".well-known/hya-registry-v2.json"), &disc)?;
     std::fs::rename(root, out).with_context(|| format!("publish mirror to {}", out.display()))
 }
-mod install;
-pub(crate) use install::stage_native_replacement;
+pub(crate) mod install;
 pub(crate) mod source_build;
 
 #[cfg(test)]
@@ -2245,7 +2244,7 @@ runtime:
         };
         let staged_archive = root.join("staged.hyabundle");
         let (candidate, _) =
-            stage_native_replacement(&[client], installed, &opts, false, &staged_archive)
+            install::stage_native_replacement(&[client], installed, &opts, false, &staged_archive)
                 .await
                 .unwrap();
         assert!(staged_archive.is_file());

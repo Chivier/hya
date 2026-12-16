@@ -2,12 +2,20 @@
 //! flushes. EVFILT_VNODE queues changes synchronously, including same-stamp
 //! edits. Directory notes identify only the parent, so diff just its immediate
 //! entries and attach new subtrees before advancing the reader's cut.
-use super::*;
+use super::tracking::{MAX_ENTRIES, Reader, allowed, opt, remap};
+use crate::core_kernel::kernel::file_stamp;
+use hashlink::LinkedHashMap;
+use hya_domain::domain::{SessionId, event::FileStamp};
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
+    fs, io,
+    os::fd::{AsRawFd as _, FromRawFd as _},
     os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 const REPLACED: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;

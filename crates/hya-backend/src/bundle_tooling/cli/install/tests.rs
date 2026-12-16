@@ -99,7 +99,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
 
     async fn run(args: &[&str]) -> anyhow::Result<()> {
         let command = Cli::try_parse_from(args)?.command;
-        crate::bundle_tooling::cli::run(command, "sigstore-test.db".into(), &|_| {
+        crate::bundle_tooling::cli::dispatch::run(command, "sigstore-test.db".into(), &|_| {
             Box::pin(async { None })
         })
         .await

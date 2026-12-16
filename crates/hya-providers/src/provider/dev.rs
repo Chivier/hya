@@ -1,8 +1,11 @@
-use super::*;
 use async_trait::async_trait;
 use futures::stream;
 use hya_domain::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
+};
+use hya_model::provider::{
+    Capabilities, CompletionRequest, EventStream, ModelCatalogSource, Provider, ProviderError,
+    ProviderModel,
 };
 
 #[derive(Default)]

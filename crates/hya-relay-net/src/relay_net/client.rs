@@ -54,11 +54,21 @@ const ALPN_H2: &[u8] = b"h2";
 const ALPN_HTTP1: &[u8] = b"http/1.1";
 
 pub mod heartbeat {
+    use futures::{SinkExt as _, StreamExt as _};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::time::sleep_until;
 
-    use super::*;
-    use crate::relay_net::proto::Heartbeat;
+    use crate::relay_net::proto::{
+        Chunk, Heartbeat, HostFrame, ProxyToHost, chunk, host_frame, proxy_to_host,
+    };
+    use crate::relay_net::transport::{BoxedTransport, ChanTransport, TransportError};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{sync::mpsc, time::Instant};
+    use tokio_stream::wrappers::ReceiverStream;
+    use tokio_util::sync::CancellationToken;
 
     pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 

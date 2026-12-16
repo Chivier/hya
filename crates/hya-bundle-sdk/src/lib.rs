@@ -29,7 +29,7 @@ pub mod tools;
 
 use crate::conduit::{Conduit, ConduitConfig, Conduits};
 use crate::wire::handshake::{Concurrency, DescribeResponse, InterfaceGrant, NegotiateRequest};
-pub(crate) use support::{FutureReply, Res, err, lock, mk_ctx, ok};
+pub(crate) use support::{FutureReply, Res, err, lock, mk_ctx, ok, pub_struct};
 
 /// Native terminal status codes.
 pub mod status {
@@ -46,7 +46,7 @@ pub(crate) use status::{
     STATUS_CLOSED as CLOSED, STATUS_FAILED_PRECONDITION as PRECOND, STATUS_INTERNAL as INTERNAL,
     STATUS_INVALID_ARGUMENT as INVALID, STATUS_NOT_FOUND as NOT_FOUND, STATUS_OK as OK,
     STATUS_PERMISSION_DENIED as DENIED, STATUS_RESOURCE_EXHAUSTED as EXHAUSTED,
-    STATUS_TRY_AGAIN as TRY_AGAIN, STATUS_UNIMPLEMENTED as UNIMPL,
+    STATUS_UNIMPLEMENTED as UNIMPL,
 };
 
 /// This crate's independent SDK version.
@@ -137,14 +137,6 @@ type Exports = HashMap<u32, HashSet<u64>>;
 type GenLocks = (OnceLock<NegotiateRequest>, Mutex<()>, Mutex<HashSet<u64>>);
 type GrantsRef<'a> = &'a [InterfaceGrant];
 
-macro_rules! pub_struct {
-    ($($(#[$m:meta])* $name:ident $(<$($g:tt),*>)? { $($f:ident : $t:ty),* $(,)? };)*) => {$(
-        #[doc = concat!("SDK type `", stringify!($name), "`.")] $(#[$m])*
-        pub struct $name $(<$($g),*>)? {
-            $(#[doc = concat!("Field `", stringify!($f), "`.")] pub $f: $t,)*
-        }
-    )*};
-}
 macro_rules! rpc_impl {
     ($($svc:ident)::+, $ty:ty $(, $g:ident : $b:path)? {
         $(
@@ -167,7 +159,7 @@ macro_rules! rpc_impl {
         }
     };
 }
-pub(crate) use {pub_struct, rpc_impl};
+pub(crate) use rpc_impl;
 
 /// A generation's authoring entry point; implement generated handler traits for routed interfaces.
 pub trait BundleAuthor: Send + Sync + 'static {

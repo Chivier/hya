@@ -32,8 +32,8 @@ use crate::app::bundle_registry::{
 use crate::bundle::{PreparedRuntimeKind, TrustTier};
 use crate::bundle_tooling::admin;
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, select as select_bundle,
-    source_build::BuildOptions, stage_native_replacement,
+    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, install::stage_native_replacement,
+    select as select_bundle, source_build::BuildOptions,
 };
 use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use crate::cli_args::{

@@ -1,5 +1,27 @@
 //! Compute observed changes and advance a reader only after the caller commits them.
-use super::*;
+#[cfg(target_os = "macos")]
+use super::macos;
+use hya_domain::domain::event::FileStamp;
+#[cfg(target_os = "linux")]
+use {
+    super::linux::HUB,
+    std::time::{Duration, Instant},
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    super::{
+        Registry,
+        tracking::{MAX_ENTRIES, allowed, lock, opt, remap},
+    },
+    crate::core_kernel::kernel::file_stamp,
+    hya_domain::domain::SessionId,
+    std::{
+        collections::BTreeMap,
+        fs, io,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    },
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) type Readers = Arc<Mutex<Registry>>;

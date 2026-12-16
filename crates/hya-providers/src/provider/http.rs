@@ -28,11 +28,21 @@ pub use super::route::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
     CredentialResolver, ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig,
 };
-pub use crate::provider::{RequestBodyCache, router::BatchEventStream};
 use crate::provider::{
-    router::CompletionRequestView, stream_error::classify_error_frame, wire::push_coalesced, *,
+    openai::OpenAiChatProtocol,
+    protocol::{Decoder, Protocol, RouteCredential},
+    route::merge_account_headers,
+    stream_error::classify_error_frame,
+    wire::push_coalesced,
 };
 use host_codec::{Authority, EncodeInput, Encoded, HostDecoder, HostProtocol, Purpose, SseRead};
+use hya_model::provider::router::CompletionRequestView;
+use hya_model::provider::{
+    Capabilities, CompactedWindow, CompletionRequest, EventStream, ModelCatalogSource, ModelCompat,
+    Provider, ProviderAccountCandidate, ProviderError, ProviderModel, ReasoningEffort,
+    ReasoningReplayPolicy, RequestCacheEntry, RequestPurpose,
+};
+pub use hya_model::provider::{RequestBodyCache, router::BatchEventStream};
 
 const MAX_PARSED_RETRY_AFTER: Duration = Duration::from_secs(86_400);
 const CLIENT_SHARDS: usize = 16;
@@ -1748,6 +1758,7 @@ async fn pump_decoder(
 mod stream_tests {
     use super::*;
     use hya_domain::domain::{MessageId, PartId, SessionId};
+    use hya_model::provider::MaxTokensField;
 
     #[test]
     fn error_text_and_error_keys_remain_distinct() {

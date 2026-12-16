@@ -546,7 +546,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
         Some(Command::Bundle { command }) => {
             let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
-            bundle_tooling::cli::run_with_selection(
+            bundle_tooling::cli::dispatch::run_with_selection(
                 command,
                 db()?,
                 &bundle_tooling::cli::find_backend,

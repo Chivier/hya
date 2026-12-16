@@ -21,7 +21,7 @@ use sqlx::Connection as _;
 
 use crate::bundle_tooling::{
     admin,
-    cli::{BundleCommand, FindBackend, RunningBackend, run},
+    cli::{BundleCommand, FindBackend, RunningBackend, dispatch::run},
     registry::ArtifactTarget,
 };
 

@@ -18,12 +18,9 @@ use clap::{Subcommand, ValueEnum};
 use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-mod dispatch;
+pub(crate) mod dispatch;
 pub(crate) mod install;
 pub(crate) mod retirement;
-#[cfg(test)]
-pub(crate) use dispatch::run;
-pub(crate) use dispatch::run_with_selection;
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WriteScope {

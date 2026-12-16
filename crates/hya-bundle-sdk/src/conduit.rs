@@ -1,14 +1,23 @@
 //! Credited, batched ABI conduits with host-owned slab transfers.
-use std::mem::{MaybeUninit, size_of};
-use std::ptr;
-use std::sync::Weak;
+use std::{
+    collections::{HashMap, VecDeque},
+    mem::{MaybeUninit, size_of},
+    ptr,
+    sync::{Arc, Mutex, Weak},
+};
 
-use crate::*;
+use crate::support::{FutureReply, Res, lock, ok, pub_struct};
 use ffi::*;
 pub use ffi::{
     BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, ConduitPushBatchResult, DELIVERY_CONFLATABLE,
     DELIVERY_DROPPABLE, DELIVERY_LOSSLESS_ORDERED, HOST_TO_BUNDLE,
 };
+use ffi::{
+    STATUS_INVALID_ARGUMENT as INVALID, STATUS_OK as OK, STATUS_TRY_AGAIN as TRY_AGAIN,
+    STATUS_UNIMPLEMENTED as UNIMPL,
+};
+use hya_native_v3_wire::ffi;
+use tokio::sync::Notify;
 
 pub_struct! {
     ConduitConfig {
