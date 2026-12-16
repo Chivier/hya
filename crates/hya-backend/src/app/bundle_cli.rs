@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crate::app::bundle_registry::{
     BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry, bundle_registry_path,
@@ -19,7 +18,7 @@ use crate::bundle::{
 };
 use crate::engine::BundleApiReply;
 use crate::tool::host_runtime::{
-    HostError, HostProcessKind, HostRuntime, HostRuntimeContext, ScopeCatalogSnapshot,
+    HostError, HostProcessKind, HostRuntimeContext, ScopeCatalogSnapshot,
 };
 use anyhow::Context as _;
 use futures::future::BoxFuture;
@@ -253,11 +252,11 @@ async fn invoke_offline(
             HostProcessKind::Cli,
         )?)
     };
-    let host: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
+    let host = ReadOnlyCliHostRuntime {
         config_file,
         runtime_context,
         snapshot: build_read_only_scope_snapshot(&active, &cwd, &roots, pure || sel.is_bare())?,
-    });
+    };
     #[cfg(unix)]
     {
         let loaded = crate::app::native_v3::load_read_only(target, host)?;
@@ -450,7 +449,19 @@ fn build_read_only_scope_snapshot(
     })
 }
 
-impl HostRuntime for ReadOnlyCliHostRuntime {
+/// Capabilities shared by offline and stateless CLI invocations.
+pub(super) trait OfflineCatalogRead: Send + Sync {
+    fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>>;
+    fn bundle_config<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Value, HostError>>;
+    fn runtime_context(&self) -> BoxFuture<'_, Result<Option<HostRuntimeContext>, HostError>>;
+    fn resolve_scope_catalog<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        directory: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<ScopeCatalogSnapshot, HostError>>;
+}
+
+impl OfflineCatalogRead for ReadOnlyCliHostRuntime {
     fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
         Box::pin(async move {
             Ok(self
@@ -520,6 +531,8 @@ mod tests {
                 .unwrap(),
             snapshot
         );
+        let host = crate::app::native_v3::offline_host(host);
+        assert!(host.get_bundle(id).await.unwrap().is_some());
         assert!(!host.has_bundle(id).await.unwrap());
         assert!(matches!(
             host.read_projection(SessionId::new()).await,

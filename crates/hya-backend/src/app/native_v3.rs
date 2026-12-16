@@ -338,13 +338,46 @@ fn load_raw(
     Ok(loaded)
 }
 
-pub(crate) fn load_read_only(
+/// Preserve the legacy defaults at the RPC boundary.
+struct OfflineCompat<T>(T);
+
+impl<T: super::bundle_cli::OfflineCatalogRead> crate::tool::host_runtime::HostRuntime
+    for OfflineCompat<T>
+{
+    fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
+        self.0.get_bundle(id)
+    }
+    fn bundle_config<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Value, HostError>> {
+        self.0.bundle_config(id)
+    }
+    fn runtime_context(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<crate::tool::host_runtime::HostRuntimeContext>, HostError>>
+    {
+        self.0.runtime_context()
+    }
+    fn resolve_scope_catalog<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        directory: Option<&'a std::path::Path>,
+    ) -> BoxFuture<'a, Result<crate::tool::host_runtime::ScopeCatalogSnapshot, HostError>> {
+        self.0.resolve_scope_catalog(session, directory)
+    }
+}
+
+pub(super) fn offline_host(
+    host: impl super::bundle_cli::OfflineCatalogRead + 'static,
+) -> Arc<dyn crate::tool::host_runtime::HostRuntime> {
+    Arc::new(OfflineCompat(host))
+}
+
+pub(super) fn load_read_only(
     bundle: &Bundle,
-    host: Arc<dyn crate::tool::host_runtime::HostRuntime>,
+    host: impl super::bundle_cli::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
     let loaded = crate::tool_loader::load_bundle_v3_with_host(
         bundle,
-        crate::tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
+        crate::tool_loader::runtime_host_rpc(&bundle.identity().id, offline_host(host), None),
     )?;
     loaded.manage_services_externally();
     Ok(loaded)
