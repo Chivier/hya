@@ -1822,22 +1822,59 @@ impl ServerState {
             let _ = self.session_handoffs.send(sid);
         }
     }
-    /// Collect `root` and all transitive descendant sessions using BFS.
+    pub(crate) async fn collect_pinned_sessions(&self) -> Vec<SessionId> {
+        let mut sessions = self.runs.active_sessions();
+        let mut seen: HashSet<_> = sessions.iter().copied().collect();
+        sessions.extend(
+            self.engine
+                .pinned_active_roots()
+                .into_iter()
+                .filter(|s| seen.insert(*s)),
+        );
+        self.descendants(sessions, seen).await
+    }
     pub(crate) async fn collect_session_tree(&self, root: SessionId) -> Vec<SessionId> {
-        let mut sessions = vec![root];
-        let mut seen = HashSet::from([root]);
+        self.descendants(vec![root], HashSet::from([root])).await
+    }
+    // Handoff visits descendants breadth first, skipping unreadable branches.
+    // Deletion must instead propagate every read error before cancelling anything.
+    async fn descendants(
+        &self,
+        mut sessions: Vec<SessionId>,
+        mut seen: HashSet<SessionId>,
+    ) -> Vec<SessionId> {
         let mut idx = 0;
         while let Some(&parent) = sessions.get(idx) {
             if let Ok(children) = self.store().list_child_sessions(parent).await {
-                for child in children {
-                    if seen.insert(child) {
-                        sessions.push(child);
-                    }
-                }
+                sessions.extend(children.into_iter().filter(|s| seen.insert(*s)));
             }
             idx += 1;
         }
         sessions
+    }
+    /// None means the tree was busy and cancellation was not requested.
+    pub(crate) async fn prepare_reload_tree(
+        &self,
+        root: SessionId,
+        force_cancel: bool,
+    ) -> Option<Vec<SessionId>> {
+        let tree = self.collect_session_tree(root).await;
+        if tree.iter().any(|&s| self.is_busy(s)) {
+            if !force_cancel {
+                return None;
+            }
+            self.cancel_tree_and_wait(&tree).await;
+        }
+        Some(tree)
+    }
+    pub(crate) async fn cancel_tree_and_wait(&self, tree: &[SessionId]) -> bool {
+        let mut cancelled = false;
+        for &s in tree {
+            cancelled |= self.cancel_run(s).await;
+        }
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), self.runs.wait_sessions_idle(tree)).await;
+        cancelled
     }
     /// Return whether `session` is a root session (has no parent).
     pub(crate) async fn is_root_session(&self, session: SessionId) -> bool {

@@ -173,23 +173,14 @@ pub(super) async fn reload_session(
 
     // Case 2: Request hit draining predecessor ($G_{old}$) directly.
     if st.is_draining() {
-        let tree = st.collect_session_tree(s).await;
-        let any_busy = tree.iter().any(|&sid| st.is_busy(sid));
-        if any_busy {
-            if !req.force_cancel {
-                return Err(V2Error::failed_precondition(
+        let tree = st
+            .prepare_reload_tree(s, req.force_cancel)
+            .await
+            .ok_or_else(|| {
+                V2Error::failed_precondition(
                     "session has an active turn; pass force_cancel=true or cancel it first",
-                ));
-            }
-            for &sid in &tree {
-                let _ = st.cancel_run(sid).await;
-            }
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                st.runs.wait_sessions_idle(&tree),
-            )
-            .await;
-        }
+                )
+            })?;
         st.notify_session_handoff(&tree);
         if let Some(dc) = st.drain_client() {
             dc.unpin_sessions(tree).await;
@@ -213,19 +204,7 @@ pub(super) async fn reload_session(
         ));
     }
     if req.force_cancel {
-        // Match Case 2: cancel the full session tree (root plus subagents) so
-        // the generation rebind below does not fail on busy descendants.
-        let tree = st.collect_session_tree(s).await;
-        if tree.iter().any(|&sid| st.is_busy(sid)) {
-            for &sid in &tree {
-                let _ = st.cancel_run(sid).await;
-            }
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                st.runs.wait_sessions_idle(&tree),
-            )
-            .await;
-        }
+        st.prepare_reload_tree(s, true).await;
     }
     let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
         Ok(pair) => pair,
