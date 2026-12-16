@@ -1,0 +1,2 @@
+export interface CompletionContext { panes?: { id: string; kind: string }[]; layoutContainers?: { id: string; children: string[]; removable: boolean }[]; backendCommands: string[]; models: string[]; sessions: { id: string; title?: string }[]; interactions: string[]; agents: string[]; apiOperations: string[]; permissionModes?: string[]; webTab?: boolean; presets?: string[]; extensionCommands?: string[] }
+export type CommandEntry = { name: string; description: string; argumentHint?: string; source: "local" | "command" | "skill" | "extension"; scope?: string }

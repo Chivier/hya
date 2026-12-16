@@ -1,7 +1,7 @@
 import { access, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { createSignal, type Accessor, type Setter } from "solid-js"
-import { errorLine } from "../state/projectCommands"
+import { errorLine } from "../state/errors"
 import { bundledScriptPath, enabledKey, extensionCacheDir, ExtensionFiles, HostChannel, HostTimeoutError, locateSdk, materialize, parseCatalogEntry, planSandbox, sdkCompatible, writeBundledScript, type CatalogExtension, type FsEvent, type InstalledSdk, type SandboxPolicy, type Spawn } from "./support"
 import { checkBundleConfinement, commandPermission, defined, extensionApiVersion, extensionStoppedCode, isValidSessionId, JSONRPC_VERSION, nodeText, resolveBundleApiRequest, safeText, scopeContext, validateContributions, validateDecision, validateHostCommand, validateRenderNode, type BundleScopedCapability, type CommandResult, type Contributions, type ExtensionAction, type ExtensionContext, type ExtensionPermission, type HostCommand, type JsonValue, type NodeAction, type PaneContribution, type PaneHostCommand, type PanelContribution, type RenderNode, type RendererContribution, type ReplaceableSurface, type ResolvedBundleApiRequest, type SlashCommandContribution, type SurfaceRef, type ToolCallInput, type ToolCardPresentation, type TuiMethod, type TuiMethodMap } from "./wire"
 

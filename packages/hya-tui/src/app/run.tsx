@@ -20,7 +20,8 @@ import { paneLeaves } from "../state/panes"
 import { createAppStore, shownServer, webNotice, type BackendInfo } from "../state/store"
 import { colors, setTerminalThemeMode, terminalModeFromEnv } from "../theme"
 import { ActiveViewOverlay } from "../views/views"
-import { AppContext, createController, createStructureController, TitleWriter, titleFromState, useApp, type Controller, type ExitMode } from "./controller"
+import { AppContext, useApp } from "./context"
+import { createController, createStructureController, TitleWriter, titleFromState, type Controller, type ExitMode } from "./controller"
 
 export function App() {
   const { store, controller, server } = useApp(), size = useTerminalDimensions(), renderer = useRenderer()

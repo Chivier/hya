@@ -1,1 +1,1 @@
-export { errorLine } from "./store"
+export { errorLine } from "./errors"

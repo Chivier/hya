@@ -1,33 +1,36 @@
 import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, resolve } from "node:path"
-import type { KeyEvent, PasteEvent } from "@opentui/core"
-import { batch, createContext, createRoot, useContext } from "solid-js"
+import { batch, createRoot } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
 import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
-import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, SecretEntry, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
+import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
 import { printable } from "../composer/text"
+import { SecretEntry } from "../composer/secretEntry"
 import { builtinPresetNames, defaultPreset, initTuiConfig, loadTuiConfig, presetDescriptions, presetNames, resolveTuiConfig, statusSegments, structureEntries, switchableComponents, type LoadedTuiConfig, type ResolvedTuiConfig, type SessionOverrides, type TuiStructure, loadPaneLayout, loadPreferences, savePreferences, type TuiPreferences } from "../config/tuiConfig"
 import { extensionManager, type CommandOrigin } from "../extensions/manager"
 import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type PaneHostCommand, type ResolvedBundleApiRequest } from "../extensions/wire"
-import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
+import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keyBindings"
 import type { ExitMetadata, ReloadReason } from "../reload"
-import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, requiredQuestionOptions, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
+import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout } from "../state/panes"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
-import { createViewsController, errorText, serverStateText } from "../views/views"
+import { createViewsController } from "../views/controller"
+import { serverStateText } from "../views/model"
+import { errorText } from "../state/errors"
+import { createDebounce } from "./debounce"
+import type { UiHandles } from "./handles"
+import { readOnlyStatus, answerPrompt, pagePromptMembers } from "./sessionActions"
+import type { StructureControl } from "../config/tuiConfig"
 
-export interface Timers { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(id: unknown): void; now(): number }
-const realTimers: Timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>), now: () => Date.now() }
+export type * from "./handles"
+export * from "./debounce"
+export * from "./sessionActions"
+export type { SwitchableComponent, StructureControl } from "../config/tuiConfig"
+
 const abortSleep = (sig: AbortSignal, ms: number) => new Promise<void>((res) => { const done = () => { clearTimeout(t); sig.removeEventListener("abort", done); res() }; const t = setTimeout(done, ms); sig.addEventListener("abort", done, { once: true }) })
-export function createDebounce(fn: () => void, opts: { wait: number; maxWait?: number; timers?: Timers }) {
-  const t = opts.timers ?? realTimers; let timer: unknown, firstAt: number | undefined
-  const run = () => { timer = undefined; firstAt = undefined; fn() }
-  return { schedule() { const now = t.now(); firstAt ??= now; if (timer !== undefined) t.clearTimeout(timer); timer = t.setTimeout(run, Math.max(0, Math.min(opts.wait, firstAt + (opts.maxWait ?? Infinity) - now))) }, cancel() { if (timer !== undefined) t.clearTimeout(timer); timer = undefined; firstAt = undefined } }
-}
-
 export type ExitMode = "archive" | "background" | "signal"
 export type LeaveOutcome = "unused" | "archived" | "kept"
 export interface ExitResolution { outcome: LeaveOutcome; sessionId?: string; resumable: boolean }
@@ -822,14 +825,6 @@ export class TitleWriter {
   stop() { if (this.started) { this.started = false; this.last = undefined; this.write(popTitleSequence) } }
 }
 
-export interface PaneInputHandle { onKey(event: KeyEvent): void; onPaste?(event: PasteEvent): void }
-export interface CommandPaneHandle { active(): boolean; open(text?: string): void; key(event: KeyEvent): boolean; paste(text: string): void }
-export interface TranscriptScroller { page(direction: -1 | 1): void; top(): void; bottom(): void }
-export interface DiffScroller { line(direction: -1 | 1): void; page(direction: -1 | 1): void; top(): void; bottom(): void }
-export interface UiHandles { workspaceInput?: { onKey(e: KeyEvent): void; onPaste(e: PasteEvent): void }; paneInputs?: Map<string, PaneInputHandle>; paneBounds?: Map<string, () => Rect>; invalidateLayout?: () => void; transcript?: TranscriptScroller; pageApprovalDetails?: (d: -1 | 1) => boolean; panes?: Map<string, DiffScroller>; viewers?: Map<string, TranscriptScroller>; diff?: DiffScroller; command?: CommandPaneHandle; composerHistory?: InputHistory; commandHistory?: InputHistory; composerHeight?: () => number; expandChip?: (i?: number) => boolean; pasteClipboard?: (raw: boolean) => Promise<boolean>; composerInput?: { text: string; cursor: number }; commandInput?: { text: string; active: boolean; originSidebar: boolean } }
-export interface AppContextValue { store: AppStore; controller: Controller; server: string; ui: UiHandles }
-export const AppContext = createContext<AppContextValue>()
-export function useApp(): AppContextValue { const v = useContext(AppContext); if (!v) throw new Error("useApp needs <AppContext.Provider>"); return v }
 
 export const defaultBackoffMs = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000]
 const isSessionBusy = (e: unknown) => e instanceof HttpError && e.status === 409 && /^session_busy(?::|$)/.test(e.detail)
@@ -960,7 +955,6 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
   }
 }
 
-export const readOnlyStatus = "Read-only: this is a subagent's session · send mail to steer this subagent · Esc returns to the parent", revertReadOnlyStatus = readOnlyStatus
 const busyText = "a turn is running · wait for it to finish or press Esc to cancel it"
 export function createRevertController({ store, client, composer, openSession, refresh, openPicker }: { store: AppStore; client: Pick<HyaClient, "revertSession" | "forkSession" | "listMessages">; composer(): ComposerAccess | undefined; openSession(id: string): Promise<boolean>; refresh(): Promise<void>; openPicker(spec: PickerSpec): void }) {
   let prefilled: string | undefined, forking = false
@@ -1044,8 +1038,6 @@ export function createProjectTrust({ client, openPicker, status, quit, refresh, 
   }
 }
 
-export type SwitchableComponent = typeof switchableComponents[number]
-export interface StructureControl { readonly path: string; resolved(): ResolvedTuiConfig; reload(): ResolvedTuiConfig; reloadPreference(t: "theme" | "keybindings"): string | undefined; preferredPermissionMode(): string | undefined; setPreset(name: string): void; setEnabled(c: SwitchableComponent, on: boolean): void; init(): void; edit(): Promise<string>; presets(): string[]; describe(): string }
 export const statuslineDefaultNotice = "statusline-default", statuslineDefaultText = `[Layout] The default layout is now ${defaultPreset}. For the sidebars, write preset = "workspace" in tui.toml (/config init writes a template), or run /set preset workspace for this session.`
 const shortHomePath = (p: string) => { const h = homedir(); return h && p.startsWith(`${h}/`) ? `~${p.slice(h.length)}` : p }
 const tomlVal = (v: unknown) => Array.isArray(v) ? `[${v.map((i) => JSON.stringify(i)).join(", ")}]` : typeof v === "string" ? JSON.stringify(v) : String(v)
@@ -1094,51 +1086,6 @@ export async function resolvePastedPaths(paths: readonly PastedPath[], ctx: { ch
   }
   return { insert: pieces.length ? `${pieces.join(" ")} ` : "", notices }
 }
-export async function answerPrompt({ store, client }: { store: AppStore; client: HyaClient }, interaction: Interaction, choice: PromptChoice) {
-  const t = interaction.title, decided = choice.kind === "group" ? (choice.response.decision === "PERMISSION_GROUP_DECISION_DENY_GROUP" ? `Denied group · ${t}` : choice.response.decision === "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" ? `Reviewing individually · ${t}` : `Allowed · ${choice.response.scope.slice(15).toLowerCase()} · ${t}`) : choice.kind === "allowOnce" ? `Allowed once · ${t}` : choice.kind === "allowAlways" ? `Always allowed · ${t}` : choice.kind === "deny" ? `Denied · ${t}` : choice.kind === "answer" ? `Answered · ${choice.answer}` : choice.kind === "reject" ? "Rejected the question" : "Type the answer in the input · Enter sends it"
-  const id = interaction.id, prior = store.state.questionAnswers[id] ?? []
-  if (choice.kind === "answer") {
-    const questions = questionsOf(interaction), required = requiredQuestionOptions(questions[prior.length])
-    if (required.length && !required.includes(choice.answer)) {
-      store.set("status", "Choose one of the listed options")
-      return
-    }
-    if (prior.length + 1 < questions.length) {
-      batch(() => {
-        store.set("questionAnswers", { ...store.state.questionAnswers, [id]: [...prior, choice.answer] })
-        if (store.state.promptSelection?.id === id) store.set("promptSelection", undefined)
-        store.set("status", `Answered ${prior.length + 1} of ${questions.length} · ${choice.answer}`)
-      })
-      return
-    }
-  }
-  const body = respondBody(choice, prior)
-  if (!body) { store.set("status", decided); return }
-  if (!store.beginInteractionResponse(id)) return
-  try {
-    const useDrain = Boolean(client.drainUrl && interaction.session && store.inSelectedTree(interaction.session))
-    const r = await client.respondInteraction(id, body, useDrain ? { drain: true } : undefined)
-    store.resolveInteraction(id)
-    store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided)
-  } catch (e) {
-    const restartQuestion = choice.kind === "answer" && prior.length > 0 && e instanceof HttpError && e.status === 400
-    store.unresolveInteraction(interaction, restartQuestion)
-    store.set("status", `Answer failed: ${String(e)}${restartQuestion ? " · Start again at question 1" : ""}`)
-    await store.refreshInteractions(client.listInteractions).catch(() => undefined)
-  }
-}
-export async function pagePromptMembers({ store, client }: { store: AppStore; client: HyaClient }, id: string, action: "toggle" | "next") {
-  const prev = store.state.promptMemberPage, page = prev?.id === id ? prev : undefined
-  if (action === "toggle" && page) { store.set("promptMemberPage", undefined); return }
-  if (page && (page.loading || !page.next)) return
-  const offset = page ? page.offset + page.members.length : 0; store.set("promptMemberPage", { id, members: page?.members ?? [], offset: page?.offset ?? 0, loading: true })
-  const req = store.state.promptMemberPage
-  const inter = store.state.interactions.find((i) => i.id === id)
-  const useDrain = Boolean(client.drainUrl && inter?.session && store.inSelectedTree(inter.session))
-  try { const res = await client.listInteractionMembers(id, 5, page?.next, useDrain ? { drain: true } : undefined); if (store.state.promptMemberPage === req) store.set("promptMemberPage", { id, offset, members: res.members ?? [], next: res.page?.nextCursor, loading: false }) }
-  catch (e) { if (store.state.promptMemberPage === req) { store.set("promptMemberPage", page); store.set("status", `Could not list group members: ${String(e)}`) } }
-}
-export const startupInput = (state: AppState, localNames: readonly string[] = []): StartupInput => { const cat = extensionManager.catalogStatus(); return { notices: state.startupNotices, ...(state.ready ? { skills: state.skills, skillDiagnostics: state.skillDiagnostics, commands: state.backendCommands, commandDiagnostics: state.commandDiagnostics, shadowedCommands: state.backendCommands.filter((c) => (c.scope === "project" || c.scope === "user") && localNames.includes(`/${c.name}`)), ...(state.contextFiles ? { contextFiles: state.contextFiles } : {}) } : {}), ...(state.startupReady ? { mcp: state.mcpServers, bundles: state.bundles } : {}), ...(cat.loaded ? { extensions: extensionManager.list() } : {}), ...(cat.error ? { extensionsError: cat.error } : {}) } }
 
 export interface TerminalAccess { copy(t: string): boolean; suspend(): void; resume(): void; notify?(seq: string): void; onFocusChange?(h: (f: boolean) => void): () => void }
 export interface ComposerAccess { text(): string; setText(text: string): void }

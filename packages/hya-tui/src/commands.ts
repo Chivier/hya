@@ -1,35 +1,28 @@
-import catalog from "./operations.json"
-import type { TextareaAction } from "@opentui/core"
-import { answerPrompt, revertReadOnlyStatus, startupInput, type StructureControl, type SwitchableComponent } from "./app/controller"
+import { sessionPickerActions } from "./state/sessionPickerActions"
 import { HttpError, parseApiCommand, type CommandSummary, type HyaClient, type SessionInfo, type UpdateBundlesMode } from "./client"
 import { copyNotice } from "./composer/input"
-import { dropLastGrapheme, limitGraphemes } from "./composer/text"
+import { setExtensionTrust } from "./extensions/trust"
 import { switchableComponents, loadPreferences, preferencesPath, type TuiPreferences } from "./config/tuiConfig"
 import { extensionManager } from "./extensions/manager"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
-import { activeInheritedBindingRows, bindingScopes, bindingSettings, composerKeyBindings, customKeybindings, findBindingSetting, inheritedBindingRows, isKeyOverridden, keyBindings, parseShortcut, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type BindingSetting, type CommandBindingScope, type ComposerKeyBinding, type CustomKeybindings, type KeyAction } from "./keys"
+import { activeInheritedBindingRows, bindingScopes, bindingSettings, customKeybindings, findBindingSetting, inheritedBindingRows, parseShortcut, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type BindingSetting, type CommandBindingScope, type CustomKeybindings } from "./keys"
 import { bubblePane, closePane, defaultPaneLayout, insertPane, isSelectablePane, layoutBreakpoints, movePane, movePaneFocus, openLayoutPane, paneKinds, paneLeaves, parseSwitch, projectsSidebarVisible, resizePane, rotatePaneFocus, setPaneKind, sidebarTooNarrowNotice, sidebarVisible, splitPane, visiblePaneLayout, wrapPane, type LayoutDirection, type PaneDirection, type PaneKind, type PaneLayout, type Rect } from "./state/panes"
-import { type AppStore, type BackendInfo, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerAction, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
+import { type AppStore, type BackendInfo, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
 import { autoThemeFor, autoThemeSetting, resolveThemeSetting, setTheme, setThemeSetting, terminalThemeMode, themeSetting, themes, type ThemeDefinition } from "./theme"
-import { defaultModelRef, invalidEffortSuffix, viewKeyHelp } from "./views/views"
+import { answerPrompt, revertReadOnlyStatus, startupInput } from "./app/sessionActions"
+import type { StructureControl, SwitchableComponent } from "./config/tuiConfig"
+import { defaultModelRef, invalidEffortSuffix } from "./state/modelSelection"
+import { operations } from "./apiOperations"
+import type { CompletionContext, CommandEntry } from "./commandTypes"
 
-type ApiOp = { method: string; path: string; operationId: string; streaming: boolean }
-const apiList = catalog as ApiOp[]
-export const operations = () => apiList.map((o) => `${o.method.padEnd(6)} ${o.path}  ${o.operationId}${o.streaming ? " [stream]" : ""}`).sort().join("\n")
-export const apiOperationNames = apiList.map((o) => `${o.method} ${o.path}`)
+export { apiOperationNames, operations } from "./apiOperations"
+export type { CompletionContext, CommandEntry } from "./commandTypes"
+export { composerKeyLabel, helpGroups, helpPickerHint, helpPickerRows, helpRows, type HelpRow, type HelpGroup } from "./keyHelp"
+
 export const brief = (v: unknown) => { const s = JSON.stringify(v, null, 2) ?? "null"; return s.length > 20_000 ? `${s.slice(0, 20_000)}\n… output truncated` : s }
 
-export interface CompletionContext { panes?: { id: string; kind: string }[]; layoutContainers?: { id: string; children: string[]; removable: boolean }[]; backendCommands: string[]; models: string[]; sessions: { id: string; title?: string }[]; interactions: string[]; agents: string[]; apiOperations: string[]; permissionModes?: string[]; webTab?: boolean; presets?: string[]; extensionCommands?: string[] }
-export class SecretEntry {
-  private value = ""
-  get mask() { return "•".repeat(this.value.length) }
-  get length() { return this.value.length }
-  append(text: string) { this.value = limitGraphemes(this.value + text.replace(/[\r\n\x00-\x1f\x7f]/g, ""), 4096) }
-  backspace() { this.value = dropLastGrapheme(this.value) }
-  take() { const r = this.value.trim(); this.value = ""; return r }
-  peek() { return this.value.trim() }
-  clear() { this.value = "" }
-}
+export { SecretEntry } from "./composer/secretEntry"
+export { setExtensionTrust }
 
 export type ReloadOptions = { force?: boolean; binary?: boolean; full?: boolean }
 export type AppActions = { reviewPending(): Promise<void>; refresh(): Promise<void>; refreshMessages(): Promise<void>; openSession(id: string): Promise<boolean>; newSession(agent?: string, model?: string): Promise<void>; newTemporarySession(agent?: string, model?: string): Promise<void>; switchProject(id: string): Promise<boolean>; refreshProjects(): Promise<void>; openProviders(): void; openDiff(): void; openMcp(): void; openBundles(): void; openRules(): void; openAgents(): void; openSkills(filter?: string): void; openProjectOverlay(): void; scheduleRefresh(): void; sessionUsed(id: string): void; cancelTurn(): Promise<void>; quit(mode: "archive" | "background"): void; resume(id?: string): Promise<void>; openPicker(spec: PickerSpec): void; openHelp(): void; projectTrust(args: readonly string[]): Promise<void>; requestPermissionMode(mode: string): Promise<void>; savePreferences(patch: Partial<TuiPreferences>): void; loadPaneLayout(): { layout: PaneLayout; path: string }; structure?: StructureControl; expandChip?(index?: number): boolean; pasteClipboard?(raw: boolean): Promise<boolean>; paneBounds?(): ReadonlyMap<string, Rect>; copyText(text: string): boolean; openEditor(): Promise<void> | void; undo(): Promise<void>; reload(targets: readonly ReloadTarget[], opts?: ReloadOptions): Promise<ReloadOutcome[]>; sendPrompt?(text: string): Promise<void>; redo(): Promise<void>; fork(): void; reconnect(): Promise<void>; connectRemote(args: readonly string[]): Promise<void>; disconnectRemote(): Promise<void>; deleteSession(id: string): Promise<void> }
@@ -38,7 +31,6 @@ export type CommandInvocation = { name: string; args: string[]; argumentsText: s
 export type ArgumentPosition = { words: string[]; current: string; head: string }
 export type Completion = string | { replacement: string; label: string }
 export type CommandSpec = { name: string; description: string; argumentHint?: string; terminalOnly?: boolean; complete?(pos: ArgumentPosition, ctx: CompletionContext, reg?: CommandRegistry): Completion[]; run(ctx: CommandContext, inv: CommandInvocation): Promise<void> | void }
-export type CommandEntry = { name: string; description: string; argumentHint?: string; source: "local" | "command" | "skill" | "extension"; scope?: string }
 export type CommandSuggestion = { label: string; replacement: string; kind: "command" | "argument"; runOnEnter: boolean }
 
 export const commandSuggestionLimit = 12, skillCommandPrefix = "skill:"
@@ -88,7 +80,6 @@ export const showConfig = ({ store, actions }: CommandContext) => { store.set("s
 export const enableSidebar = (a: AppActions) => needStruct(a).setEnabled("sidebar", true)
 export const toBackground = ({ store, actions }: CommandContext) => { if (store.state.webTab) { store.set("status", webTabBackgroundNotice); return } actions.quit("background") }
 export const backendText = (b: BackendInfo | undefined, serverPid?: number, now = Date.now()) => b?.remoteBridge ? "remote · through this TUI's relay bridge (/disconnect-remote leaves it)" : ["daemon", (b?.pid ?? serverPid) ? `pid ${b?.pid ?? serverPid}` : "", b?.db ? `db ${b.db}` : "", b?.startedAt ? `started ${relativeTime(new Date(b.startedAt).toISOString(), now)} ago` : "", !b || b.explicit ? "via --backend/--server" : ""].filter(Boolean).join(" · ")
-export async function setExtensionTrust(id: string, trusted: boolean, save: (p: { extensionTrusted: Record<string, boolean> }) => void) { if (extensionManager.list().some((e) => e.id === id)) await extensionManager.setTrusted(id, trusted); save({ extensionTrusted: { ...(loadPreferences(preferencesPath(process.env)).preferences.extensionTrusted ?? {}), [id]: trusted } }) }
 async function persistAgentModel(ctx: CommandContext, session: SessionInfo, ref: string) { const [base, effort] = ref.split("#", 2), [providerId, ...rest] = base!.split("/"), modelId = rest.join("/"); if (!providerId || !modelId) return; try { await ctx.client.setAgentModel(session.agent, { providerId, modelId }, session.id) } catch (e) { if (e instanceof HttpError && e.status === 409) return; throw e }; if (effort) await ctx.client.setAgentEffort(session.agent, effort) }
 export function openModelPicker(ctx: CommandContext, opts: { title?: string; highlight?: string; onChosen?: (m: string) => void } = {}) {
   const { store, client, actions } = ctx; if (store.state.selected?.parent) { store.set("status", revertReadOnlyStatus); return }
@@ -127,12 +118,7 @@ export function openEffortPicker(ctx: CommandContext) {
   actions.openPicker({ title: "Thinking effort", rows: effortRows(model, s?.effectiveEffort || undefined, s?.effectiveEffort || model?.reasoningDefault || "default"), onSelect: (r) => selectEffort(ctx, r.id) })
 }
 
-export const sessionPickerActions: readonly PickerAction[] = [
-  { id: "rename", key: "f2", label: "F2 rename", prompt: "value" },
-  { id: "delete", key: "d", ctrl: true, label: "Ctrl+D delete", prompt: "confirm", confirmText: 'Delete "{label}"? This cannot be undone · Enter confirms · Esc cancels' },
-  { id: "archived", key: "a", ctrl: true, label: "Ctrl+A archived sessions (show or hide; opening one unarchives it)", prompt: "none" },
-  { id: "allProjects", key: "f3", label: "F3 all projects", prompt: "none" },
-]
+export { sessionPickerActions }
 async function openSessionsPicker(ctx: CommandContext, showArchived = true) {
   const { store, client, actions } = ctx, allProjects = store.state.sessionsPickerAllProjects, sessions = showArchived ? await client.listSessions({ includeArchived: true }) : store.state.sessions, archived = new Set(sessions.filter((s) => s.archived).map((s) => s.id))
   actions.openPicker({
@@ -531,36 +517,3 @@ export async function backendCommand(ctx: CommandContext, inv: CommandInvocation
   store.set("turnId", turn.id); if (!turn.id) store.set("status", `Command ${name} finished`); actions.scheduleRefresh()
 }
 export const createCommandRegistry = () => { const r = new CommandRegistry(backendCommand); for (const s of nativeCommandSpecs()) r.register(s); return r }
-
-export const helpGroups = ["Composer", "Vim", "Transcript", "Turns", "Prompts", "Modes", "Pickers", "Layout", "Providers", "Diff", "Mcp", "Bundles", "Rules", "Agents", "Skills", "Views", "App", "Commands"] as const
-export type HelpGroup = (typeof helpGroups)[number]
-export interface HelpRow { group: HelpGroup; keys: string; description: string; source?: "local" | "server" | "skill" }
-export const helpPickerHint = "↑↓ scroll · type to filter (a key, a command, or a group) · Esc closes"
-const actionGroups: Record<KeyAction, HelpGroup> = { interrupt: "Turns", quit: "App", eof: "App", complete: "Composer", openCommands: "Composer", focusPaneLeft: "Views", focusPaneRight: "Views", focusPaneUp: "Views", focusPaneDown: "Views", cycleMode: "Modes", reviewPending: "Prompts", refresh: "Views", toggleSidebar: "Views", toggleProjectsCapture: "Views", toggleThinking: "Views", toggleTools: "Views", pageUp: "Transcript", pageDown: "Transcript", scrollTop: "Transcript", scrollBottom: "Transcript", help: "Views", chord: "Composer", externalEditor: "Composer", pasteClipboard: "Composer", undo: "Turns", redo: "Turns", fork: "Turns" }
-const keyNames: Record<string, string> = { return: "Enter", kpenter: "Keypad Enter", linefeed: "Ctrl+J", home: "Home", end: "End" }
-export const composerKeyLabel = (b: ComposerKeyBinding) => b.name === "linefeed" ? "Ctrl+J" : `${b.ctrl ? "Ctrl+" : ""}${b.meta ? "Alt+" : ""}${b.shift ? "Shift+" : ""}${keyNames[b.name] ?? (b.name.length === 1 ? b.name.toUpperCase() : b.name)}`
-const editDesc: Partial<Record<TextareaAction, string>> = { submit: "Send the input (a prompt or !command)", newline: "Insert a newline (WebUI and terminals that report Shift+Enter; otherwise use Ctrl+J or Alt+Enter)", "move-up": "Cursor up one row; on the first row, recall the previous prompt (like Up)", "move-down": "Cursor down one row; on the last row while browsing history, the next prompt (like Down)", "visual-line-home": "Cursor to the start of the line (Home also scrolls to the top when the input is empty)", "visual-line-end": "Cursor to the end of the line (End also scrolls to the bottom when the input is empty)" }
-const hr = (group: HelpGroup, rows: [string, string][]): HelpRow[] => rows.map(([keys, description]) => ({ group, keys, description }))
-const staticHelp: HelpRow[] = [
-  ...hr("Layout", [["Up / Down", "Layout pane: select a tree node or action"], ["Left / Right", "Layout pane: select parent or first child"], ["Shift+Up / Shift+Down", "Layout tree: bubble the cursor node to the previous / next sibling, preserving its size"], ["Home / End", "Layout pane: select first or last row"], ["Enter", "Layout pane: edit the selected node, choose an action, or save a weight"], ["Shift+Enter / Space / Ctrl+J / Linefeed", "Layout tree: mark/unmark the cursor node; WebUI Shift+Enter arrives as line feed"], ["i", "Layout tree: insert before the cursor; at root choose a child position"], ["w", "Layout tree: start wrapping the marked node, otherwise the cursor node"], ["r / c", "Layout wrap prefix: choose row or column"], ["Tab", "Layout direct wrap chooser: toggle new pane before/after the target"], ["Esc", "Layout pane: cancel a form/prefix, return to the tree, or clear the mark"], ["Backspace / Delete", "Layout tree: remove marked/cursor auxiliary pane; groups ask confirmation. Weight form: erase text"]]),
-  ...hr("Vim", [["Esc", "Insert mode: switch to normal mode (an open list closes first). Normal mode: the usual Esc (deny a prompt, cancel the turn, clear the input)"], ["i a I A o O", "Insert at / after the cursor, at the first non-blank / line end, on a new line below / above"], ["h j k l", "Left, down, up, right; a count repeats any motion (3w, 2j)"], ["w b e", "Next word, previous word, end of word"], ["0 ^ $", "Line start, first non-blank, last character"], ["gg / G", "First / last line (a count picks the line: 3G)"], ["x / dd / D", "Delete the character, the line (a count: 2dd), to the line end"], ["d c y + motion", "Delete / change / yank over a motion (dw de db d$ cw cb y$); dd cc yy take lines"], ["C / s / S", "Change to the line end, the character, the line"], ["p / P", "Put the last deleted or yanked text after / before the cursor (lines below / above)"], ["u / Ctrl+R", "Undo / redo"], ["Enter", "Send the input (normal mode)"]]),
-  ...hr("Transcript", [["Mouse drag", "Select text; on release it is copied to the clipboard (OSC 52) and the status line says Copied N chars"], ["Mouse wheel", "Scroll the transcript"], ["Click Thinking / a tool card", "Expand or collapse that block; a task card opens the subagent's session"]]),
-  ...hr("Views", [["Drag a sidebar border", "Resize the pane beside it (the right sidebar stays at least 29 columns); the width is saved with the layout"]]),
-  ...hr("Prompts", [["Project Trust: Up / Down, Enter, Esc", "Choose Trust All or Limited to save in permissions.toml. Do not trust or Esc declines this opening. /trust none saves a block."], ["1 / 2 / 3", "Permission prompt, input empty: allow once / always allow / deny"], ["1–6", "Grouped approval: step / turn / session / always (when offered) / deny / review individually"], ["PgUp / PgDn", "Grouped approval: scroll long patterns and subjects"], ["Space / x", "Grouped approval: toggle subjects / advance to the next page"], ["1-9", "Question prompt, input empty: pick that option"], ["Up / Down, Enter", "Move the highlighted option, choose it"], ["text + Enter", "Question prompt: answer with the typed text"], ["Esc", "Input empty: deny the permission / reject the question"]]),
-]
-const srcMap: Record<CommandEntry["source"], NonNullable<HelpRow["source"]>> = { local: "local", extension: "local", command: "server", skill: "skill" }
-export function helpRows(commands: readonly CommandEntry[]): HelpRow[] {
-  const byAct = new Map<string, { labels: string[]; desc: string }>()
-  for (const b of composerKeyBindings) { const l = composerKeyLabel(b); if (isKeyOverridden(l)) continue; const e = byAct.get(b.action) ?? { labels: [], desc: editDesc[b.action] ?? b.action }; if (!e.labels.includes(l)) e.labels.push(l); byAct.set(b.action, e) }
-  const comp: HelpRow[] = []
-  for (const e of byAct.values()) { let k = ""; for (const l of e.labels) { if (k && `${k} / ${l}`.length > 26) { comp.push({ group: "Composer", keys: k, description: e.desc }); k = l } else k = k ? `${k} / ${l}` : l }; if (k) comp.push({ group: "Composer", keys: k, description: e.desc }) }
-  const rows: HelpRow[] = [
-    ...comp, ...hr("Composer", [["Up / Down", "On the first wrapped row: previous prompt (from a ! draft, previous ! command); on the last row while browsing: next prompt, then your draft; in the command pane: move suggestions"], ["Shift+Up / Down", "In the command pane: previous / next submitted command"], ["Command pane: Esc", "Return to the prior input, keeping the command draft"], ["Command pane: Enter", "Run the typed command; a suggestion is taken instead when it completes the typed name or was picked with Up / Down / Shift+Tab, and one that needs an argument is completed rather than run"], ["!<command>", "Run a shell command in the session (ShellTurn)"], ["@<text>", "Pick a file path to reference (Up/Down, Tab/Enter insert, Esc closes)"]]),
-    ...staticHelp, ...keyBindings.filter((b) => !isKeyOverridden(b.label)).map((b) => ({ group: actionGroups[b.action], keys: b.label, description: b.description })),
-    ...hr("Pickers", [["Up / Down, Shift+Tab / Tab", "Move the highlight (wraps around)"], ["Enter, click", "Choose the highlighted row"], ["type, Backspace, Ctrl+U", "Filter the rows, widen, clear the filter"], ["Esc", "Close the picker (Ctrl+C closes it too and keeps its quit meaning)"], ...sessionPickerActions.map((a): [string, string] => [a.label.split(" ")[0]!, `/sessions: ${a.label}${a.prompt === "confirm" ? " (asks to confirm)" : a.prompt === "value" ? " (edit inline, Enter saves)" : ""}`])]),
-    ...viewKeyHelp, ...commands.map((e): HelpRow => ({ group: "Commands", keys: `${e.name}${e.argumentHint ? ` ${e.argumentHint}` : ""}`, description: e.description, source: srcMap[e.source] })),
-    ...Object.entries(customKeybindings()).filter((e): e is [string, NonNullable<typeof e[1]>] => e[1] !== null).map(([keys, b]): HelpRow => ({ group: "Views", keys, description: `Run ${b.command} (${b.scope}; custom /keybind shortcut)` })),
-  ]
-  return rows.map((r, i) => ({ r, i })).sort((a, b) => helpGroups.indexOf(a.r.group) - helpGroups.indexOf(b.r.group) || a.i - b.i).map((x) => x.r)
-}
-export const helpPickerRows = (cmds: readonly CommandEntry[]): PickerRow[] => helpRows(cmds).map((r) => ({ id: `${r.group}:${r.keys}`, label: r.keys, tag: r.source ?? r.group.toLowerCase(), detail: r.description }))

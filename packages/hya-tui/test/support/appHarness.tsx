@@ -8,7 +8,7 @@
 import type { RGBA } from "@opentui/core"
 import type { KeyInput, MouseButton } from "@opentui/core/testing"
 import { testRender } from "@opentui/solid"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { App } from "../../src/app/run"

@@ -1,18 +1,23 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
-import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
-import { apiOperationNames, operations, type CompletionContext } from "../commands"
+import { type PermissionModeInfo, type RespondBody, type GroupResponse, type AgentModelState, type BackgroundJob, type AgentSummary, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
+import { apiOperationNames, operations } from "../apiOperations"
+import type { CompletionContext } from "../commandTypes"
+import { errorLine } from "./errors"
 import { formatBytes, type VimMode } from "../composer/input"
 import { dropLastGrapheme, printable } from "../composer/text"
 import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
 import { extensionManager, type ExtensionInfo } from "../extensions/manager"
-import { isShiftTab, type KeyLike } from "../keys"
-import type { ActiveView } from "../views/views"
+import { isShiftTab, type KeyLike } from "../keyBindings"
+import type { ActiveView, Tone, ToolLine } from "./view"
+
+export type { Tone, ToolLine } from "./view"
+export type { PermissionModeInfo, RespondBody } from "../client"
 import { defaultPaneLayout, normalizePaneFocus, paneLeaves, paneNodes, toggledProjectsSidebar, toggledSidebar, visiblePaneRoot, type PaneKind, type PaneLayout, type SidebarMode, type VisiblePaneOptions } from "./panes"
 
 export { stripTerminalControls }
-export const errorLine = (error: unknown) => (error instanceof HttpError ? error.detail : error instanceof TypeError ? `unavailable: ${error.message}` : error instanceof Error ? error.message : String(error)).split(/\r?\n/).map((p) => stripTerminalControls(p).trim()).find(Boolean) ?? "unknown error"
+export { errorLine }
 
 export interface PickerRow { id: string; label: string; shortcut?: string; name?: string; detail?: string; tag?: string; current?: boolean }
 export interface PickerAction { id: string; key: string; ctrl?: boolean; label: string; prompt: "value" | "confirm" | "none"; confirmText?: string; disabled?: (row: PickerRow) => string | undefined }
@@ -51,7 +56,6 @@ export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
   return key.name === "backspace" ? (state.query ? { type: "update", state: withQuery(state, dropLastGrapheme(state.query)) } : { type: "none" }) : printable(key) ? { type: "update", state: withQuery(state, state.query + key.sequence) } : { type: "none" }
 }
 
-export interface PermissionModeInfo { id: string; title?: string; description?: string; source?: string }
 export const defaultMode = "default", bypassConfirmText = "Enable bypass? Tools can run without permission prompts · Enter confirms · Esc cancels"
 export const builtinModes: readonly PermissionModeInfo[] = [
   { id: defaultMode, title: "Default", description: "Allow workspace reads and ask for other actions.", source: "builtin" },
@@ -114,14 +118,12 @@ export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo 
 }
 export const isSessionPinnedToOlderGeneration = (s: SessionInfo | undefined): boolean => Boolean(s && (s.reloadPending || s.bundlesOutdated || (s.runtimeGeneration && s.latestGeneration && s.runtimeGeneration !== s.latestGeneration)))
 
-type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
 export type PromptChoice = { kind: "group"; response: GroupResponse } | { kind: "allowOnce" | "allowAlways" | "deny" | "other" | "reject" } | { kind: "answer"; answer: string }
 export interface PromptOption { label: string; digit?: number; detail?: string; choice: PromptChoice }
 export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number; step?: { index: number; count: number } }
 export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[]; questionAnswers?: QuestionAnswers }
 /** Answers to the leading questions of each pending multi-question ask. */
 export type QuestionAnswers = Record<string, string[]>
-export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true; unsupportedReason?: string } } | { questionBatch: { answers: { labels: string[] }[] } }
 export interface PromptMemberPage { id: string; members: PermissionGroupMember[]; offset: number; next?: string; loading: boolean }
 export const promptBodyLines = 8
 const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
@@ -537,8 +539,6 @@ export class TranscriptOverlay {
 
 const builtinTools = new Set(["bash", "job", "read", "edit", "write", "apply_patch", "grep", "glob", "ls", "lsp", "webfetch", "websearch", "skill", "ask_user", "todo__update_content", "todo", "todo__read", "todo__write", "todo__update", "todo__update_status", "todo__replace", "todo__add", "todo__remove", "todo__clear"])
 export type ToolStatus = "pending" | "running" | "done" | "failed"
-export type Tone = "fg" | "muted" | "add" | "remove" | "hunk" | "error"
-export interface ToolLine { text: string; tone: Tone }
 export interface ToolCardView { tool: string; status: ToolStatus; summary: string; displayArgs?: string; args?: string; duration?: string; error?: string; body: ToolLine[]; output?: ToolLine[]; resultJson?: string; command?: string }
 export const toolBodyLines = 12
 const toolCardParsedArgs = new WeakMap<ToolCardView, { has: boolean; value: unknown }>()
