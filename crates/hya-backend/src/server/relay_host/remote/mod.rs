@@ -1,6 +1,7 @@
 //! One independently revocable room per device grant. Invitation connectors
 //! terminate here, never in the HTTP router. Only activated grants survive restart.
-use super::*;
+use super::{address::parse_proxy_url, identity::RelayIdentity};
+use crate::relay_net::link::RelayLink;
 use crate::{
     private_store::Vault,
     relay_net::{
@@ -9,9 +10,20 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
+use futures::future::BoxFuture;
 use hya_api::v2 as pb;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Weak};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Principal {
@@ -96,7 +108,7 @@ struct Pending {
 }
 struct Live {
     store: Store,
-    rooms: BTreeMap<String, RelayHost>,
+    rooms: BTreeMap<String, Arc<dyn Room>>,
     invites: BTreeMap<String, Invite>,
     pending: BTreeMap<String, Pending>,
     unlock: BTreeMap<String, pb::RemoteUnlock>,
@@ -106,10 +118,7 @@ impl Live {
     fn retire(&mut self, id: &str) {
         self.unlock.retain(|k, _| !k.starts_with(id));
         if let Some(r) = self.rooms.remove(id) {
-            lock(&r.inner.shared).streams.cancel();
-            tokio::spawn(async move {
-                r.shutdown().await;
-            });
+            r.retire();
         }
     }
     fn remove_invite(&mut self, id: &str) {
@@ -149,19 +158,29 @@ impl Live {
                 .map(|g| &g.device_id)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len() as u32,
-            connected_rooms: self
-                .rooms
-                .values()
-                .filter(|r| r.status().state == RelayState::Connected)
-                .count() as u32,
+            connected_rooms: self.rooms.values().filter(|r| r.connected()).count() as u32,
             security_profile: device::PROFILE.into(),
             host_id: self.store.host_id.clone(),
         }
     }
 }
 
+pub(super) trait Room: Send + Sync {
+    fn connected(&self) -> bool;
+    fn retire(self: Arc<Self>);
+    fn wait_registered(&self) -> BoxFuture<'_, Result<()>>;
+}
+pub(super) trait RoomFactory: Send + Sync {
+    fn open(
+        &self,
+        endpoint: Endpoint,
+        address: String,
+        identity: RelayIdentity,
+    ) -> BoxFuture<'_, Result<(RelayLink, Arc<dyn Room>)>>;
+}
+
 pub(crate) struct Manager {
-    parent: Weak<Inner>,
+    parent: Weak<dyn RoomFactory>,
     vault: Option<Vault>,
     live: AsyncMutex<Live>,
     provider: Arc<dyn IdentityProvider>,
@@ -225,45 +244,13 @@ impl Endpoint {
     }
 }
 
-impl RelayHost {
-    /// Install an account or custom identity verifier before the first
-    /// registration. Persisted grants stay bound to one identity namespace.
-    pub fn set_identity_provider(&self, provider: Arc<dyn IdentityProvider>) -> Result<()> {
-        ensure!(
-            !provider.id().is_empty(),
-            "identity provider requires an id"
-        );
-        let remote = Manager::load(self, provider)?;
-        self.inner
-            .remote
-            .set(Ok(remote))
-            .map_err(|_| anyhow::anyhow!("remote access already initialized"))
-    }
-    pub(crate) fn remote(&self) -> Result<Arc<Manager>> {
-        self.inner
-            .remote
-            .get_or_init(|| {
-                Manager::load(self, Arc::new(device::LocalDevice)).map_err(|e| e.to_string())
-            })
-            .clone()
-            .map_err(anyhow::Error::msg)
-    }
-    pub(crate) async fn resume_remote(&self) -> Result<()> {
-        let m = self.remote()?;
-        let mut live = m.live.lock().await;
-        m.restore(&mut live).await
-    }
-    pub(crate) async fn stop_remote(&self) {
-        if let Some(Ok(m)) = self.inner.remote.get() {
-            let mut live = m.live.lock().await;
-            live.stopped = true;
-            live.clear();
-        }
-    }
-}
 impl Manager {
-    fn load(parent: &RelayHost, provider: Arc<dyn IdentityProvider>) -> Result<Arc<Self>> {
-        let vault = parent.inner.config.identity_path.as_ref().map(|p| {
+    pub(super) fn load(
+        parent: Weak<dyn RoomFactory>,
+        path: Option<&Path>,
+        provider: Arc<dyn IdentityProvider>,
+    ) -> Result<Arc<Self>> {
+        let vault = path.map(|p| {
             let mut raw = p.as_os_str().to_owned();
             raw.push(".remote");
             Vault::new(raw.into())
@@ -282,7 +269,7 @@ impl Manager {
             "identity provider mismatch"
         );
         Ok(Arc::new(Self {
-            parent: Arc::downgrade(&parent.inner),
+            parent,
             vault,
             provider,
             live: AsyncMutex::new(Live {
@@ -294,6 +281,15 @@ impl Manager {
                 stopped: false,
             }),
         }))
+    }
+    pub(super) async fn resume(self: &Arc<Self>) -> Result<()> {
+        let mut live = self.live.lock().await;
+        self.restore(&mut live).await
+    }
+    pub(super) async fn stop(&self) {
+        let mut live = self.live.lock().await;
+        live.stopped = true;
+        live.clear();
     }
     fn commit(&self, live: &mut Live, mut store: Store) -> Result<()> {
         ensure!(!live.stopped, "host is shutting down");
@@ -328,13 +324,6 @@ impl Manager {
                 "remote access disabled"
             );
             let parent = self.parent.upgrade().context("host stopped")?;
-            let server = lock(&parent.service).clone().context("host not serving")?;
-            let host = RelayHost::new(RelayHostConfig {
-                identity_path: None,
-                handshake_timeout: Duration::from_secs(15),
-                ..parent.config.clone()
-            });
-            host.set_service(server);
             let endpoint = Endpoint {
                 manager: Arc::downgrade(self),
                 id: id.clone(),
@@ -342,17 +331,9 @@ impl Manager {
                 tls: live.store.tls.clone(),
                 worker_key: live.store.worker_key.clone(),
             };
-            host.inner
-                .endpoint
-                .set(endpoint)
-                .map_err(|_| anyhow!("endpoint already set"))?;
-            let mut cfg = RelaySettings::new(live.store.endpoint.clone());
-            let worker = live.store.worker_key.is_some();
-            if worker {
-                cfg.transport = Transport::Ws
-            }
-            let link = host
-                .connect_with_override_identity(cfg, Some((Arc::new(identity), false)))
+            let worker = endpoint.worker_key.is_some();
+            let (link, host) = parent
+                .open(endpoint, live.store.endpoint.clone(), identity)
                 .await?;
             let ticket = Ticket::new(
                 &link,
@@ -520,7 +501,7 @@ impl Manager {
             },
         );
         drop(l);
-        if let Err(e) = wait_registered(&room).await {
+        if let Err(e) = room.wait_registered().await {
             self.live.lock().await.remove_invite(&id);
             return Err(e);
         }
@@ -680,7 +661,7 @@ impl Manager {
             },
         );
         drop(l);
-        wait_registered(&room).await?;
+        room.wait_registered().await?;
         Ok(ready)
     }
     async fn activate(&self, id: &str, proof: Verified) -> Result<(pb::RemoteGrant, String)> {
@@ -858,11 +839,4 @@ impl Manager {
 }
 fn expiry(ttl: u32) -> u64 {
     if ttl == 0 { 0 } else { now() + u64::from(ttl) }
-}
-async fn wait_registered(host: &RelayHost) -> Result<()> {
-    let mut confirmed = host.inner.confirmed_token.subscribe();
-    tokio::time::timeout(Duration::from_secs(15), confirmed.wait_for(Option::is_some))
-        .await
-        .context("relay registration timed out")??;
-    Ok(())
 }

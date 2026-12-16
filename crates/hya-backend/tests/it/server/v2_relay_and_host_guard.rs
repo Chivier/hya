@@ -460,11 +460,38 @@ impl Drop for Backend {
     }
 }
 
+#[tokio::test]
+async fn relay_binding_releases_the_server_and_engine() {
+    use crate::provider_test_support::FakeProvider;
+    use crate::server::harness::state_with_rules;
+    let relay = RelayHost::new(RelayHostConfig::default());
+    let (builder, _asks, engine) = state_with_rules(
+        FakeProvider::scripted(vec![]),
+        hya_backend::tool::PermissionPolicy::default(),
+        std::env::temp_dir(),
+    )
+    .await;
+    let weak = Arc::downgrade(&engine);
+    drop(engine);
+    let state = builder.with_relay_host(relay.clone()).build();
+    let server = build(state.clone());
+    relay.set_service(&server);
+    state.shutdown().await;
+    drop(state);
+    assert!(weak.upgrade().is_some());
+    drop(server);
+    assert!(
+        weak.upgrade().is_none(),
+        "an idle relay must not retain server state"
+    );
+    relay.shutdown().await;
+}
+
 async fn backend(config: RelayHostConfig) -> Backend {
     let relay = RelayHost::new(config);
     let state = base_state().await.with_relay_host(relay.clone()).build();
     let server = build(state.clone());
-    relay.set_service(server.clone());
+    relay.set_service(&server);
     let (addr, _task) = serve_server(&server, std::future::pending()).await;
     Backend {
         state,

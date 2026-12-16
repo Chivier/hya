@@ -751,7 +751,7 @@ pub(crate) async fn cmd_serve(
             .and_then(|l| l.local_addr().ok())
             .map(|a| format!("http://{a}"));
         let server = crate::server::build(rt.app_state().clone());
-        rh.set_service(server.clone());
+        rh.set_service(&server);
         let resumed = rt.resume_interrupted().await?;
         if !resumed.is_empty() {
             eprintln!(

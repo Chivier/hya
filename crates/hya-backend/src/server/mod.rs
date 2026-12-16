@@ -1,8 +1,13 @@
 //! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
 
 pub(crate) mod assembly;
+mod display;
 pub mod relay_host;
 mod runtime;
+mod transport;
+pub(crate) use display::display_text;
+pub(crate) use transport::{ActiveServerConns, ServeOutcome};
+pub use transport::{Server, build};
 mod session_cache;
 mod support;
 mod v2;
@@ -16,13 +21,11 @@ pub use crate::app::control::{
 };
 pub use crate::bundle_tooling::admin::{BundleControlError, BundleListing};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
-pub(crate) use runtime::{
-    ActiveServerConns, ServeOutcome, ServerState, compute_tui_build_id, display_text,
-};
 pub use runtime::{
-    AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, Server, ServerReloadControl,
+    AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, ServerReloadControl,
     ShutdownReason, StreamShutdown,
 };
+pub(crate) use runtime::{ServerState, compute_tui_build_id};
 pub(crate) use v2::catalog_scope;
 pub(crate) use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
@@ -61,16 +64,3 @@ pub(crate) use {str_enum, with_lock};
 pub(crate) use crate::app::lock_unpoison as lock;
 // Background drivers share the routing state. AppState owns handler cancellation.
 type SharedState = Arc<ServerState>;
-
-/// Share the route table with the gRPC binding for unary HTTP-backed calls.
-#[must_use]
-pub fn build(app: AppState) -> Server {
-    let policy = app.hosts.clone();
-    let draining_peers = app.draining_peers.clone();
-    let inner = V2Grpc::new(app);
-    Server {
-        router: inner.http_router(),
-        grpc: runtime::GrpcHostGuard { inner, policy },
-        draining_peers,
-    }
-}

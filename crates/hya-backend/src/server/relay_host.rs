@@ -1,12 +1,17 @@
 //! Relay host connector: room registration, identity persistence, Noise tunnel, and stream serving.
 
+mod address;
+mod identity;
+use crate::relay_net::device::{self, IdentityProvider};
+use anyhow::{Context as _, ensure};
+use futures::future::BoxFuture;
+use identity::RelayIdentity;
+use remote::Manager;
 pub(crate) mod remote;
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
 use std::future::Future as _;
-use std::io::{ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,29 +19,23 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use ed25519_dalek::SigningKey;
 use futures::{SinkExt as _, StreamExt as _};
-use rand_core::{OsRng, TryRngCore as _};
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tokio_util::task::TaskTracker;
-use zeroize::Zeroizing;
 
 use crate::relay_net::client::{
     Backoff, BindingChoice, ClientConfig, ClientError, HeartbeatConfig, ReconnectPolicy,
     RelayClient, RetryKind, register_host,
 };
-use crate::relay_net::keys::{OpenToken, Psk, StaticKeypair};
 use crate::relay_net::link::{RelayAddress, RelayLink, RoomId, Transport};
 use crate::relay_net::proto::{ProxyToHost, proxy_to_host::Frame as PFrame};
 use crate::relay_net::transport::TransportError;
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig};
-use crate::server::{Origin, Server, lock};
+use crate::server::lock;
+use std::sync::Weak;
 
 pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const DEFAULT_REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,38 +92,8 @@ impl RelaySettings {
     }
 }
 
-pub(crate) fn parse_proxy_url(url: &str) -> Result<RelayAddress, RelayHostError> {
-    let (url, shown) = (url.trim(), crate::relay_net::link::redact_input(url.trim()));
-    let norm = url
-        .strip_prefix("hya+insecure://")
-        .map(|r| format!("http://{r}"))
-        .or_else(|| url.strip_prefix("hya://").map(|r| format!("https://{r}")))
-        .unwrap_or_else(|| url.to_owned());
-    RelayAddress::parse_proxy_url(&norm).map_err(|e| {
-        RelayHostError::InvalidArgument(format!(
-            "invalid relay URL `{shown}` ({e}); expected https://host[:port][/prefix] or http://…"
-        ))
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayHostError {
-    InvalidArgument(String),
-    FailedPrecondition(String),
-    Identity(String),
-    Stopping,
-}
-impl std::fmt::Display for RelayHostError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidArgument(m) | Self::FailedPrecondition(m) => f.write_str(m),
-            Self::Identity(m) => write!(f, "relay identity: {m}"),
-            Self::Stopping => f.write_str("the server is shutting down"),
-        }
-    }
-}
-impl std::error::Error for RelayHostError {}
-
+pub use address::RelayHostError;
+pub(crate) use address::parse_proxy_url;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayState {
     Disconnected,
@@ -182,7 +151,7 @@ struct Inner {
     remote: OnceLock<Result<Arc<remote::Manager>, String>>,
     endpoint: OnceLock<remote::Endpoint>,
     config: RelayHostConfig,
-    service: Mutex<Option<Server>>,
+    service: Mutex<Option<Weak<dyn StreamService>>>,
     control: tokio::sync::Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     shared: Mutex<Shared>,
     hook: Mutex<Option<SettingsHook>>,
@@ -254,8 +223,8 @@ impl RelayHost {
     pub(crate) fn set_settings_hook(&self, hook: SettingsHook) {
         *lock(&self.inner.hook) = Some(hook);
     }
-    pub fn set_service(&self, server: impl Into<Server>) {
-        *lock(&self.inner.service) = Some(server.into());
+    pub(super) fn install_service(&self, server: Weak<dyn StreamService>) {
+        *lock(&self.inner.service) = Some(server);
     }
 
     pub async fn connect(&self, settings: RelaySettings) -> Result<RelayLink, RelayHostError> {
@@ -552,6 +521,100 @@ impl RelayHost {
     }
 }
 
+impl RelayHost {
+    fn load_remote(&self, provider: Arc<dyn IdentityProvider>) -> anyhow::Result<Arc<Manager>> {
+        Manager::load(
+            Arc::downgrade(&self.inner) as std::sync::Weak<dyn remote::RoomFactory>,
+            self.inner.config.identity_path.as_deref(),
+            provider,
+        )
+    }
+
+    /// Install an account or custom identity verifier before the first
+    /// registration. Persisted grants stay bound to one identity namespace.
+    pub fn set_identity_provider(&self, provider: Arc<dyn IdentityProvider>) -> anyhow::Result<()> {
+        ensure!(
+            !provider.id().is_empty(),
+            "identity provider requires an id"
+        );
+        let remote = self.load_remote(provider)?;
+        self.inner
+            .remote
+            .set(Ok(remote))
+            .map_err(|_| anyhow::anyhow!("remote access already initialized"))
+    }
+    pub(crate) fn remote(&self) -> anyhow::Result<Arc<Manager>> {
+        self.inner
+            .remote
+            .get_or_init(|| {
+                self.load_remote(Arc::new(device::LocalDevice))
+                    .map_err(|e| e.to_string())
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+    pub(crate) async fn resume_remote(&self) -> anyhow::Result<()> {
+        self.remote()?.resume().await
+    }
+    pub(crate) async fn stop_remote(&self) {
+        if let Some(Ok(m)) = self.inner.remote.get() {
+            m.stop().await;
+        }
+    }
+}
+
+impl remote::RoomFactory for Inner {
+    fn open(
+        &self,
+        endpoint: remote::Endpoint,
+        address: String,
+        identity: RelayIdentity,
+    ) -> BoxFuture<'_, anyhow::Result<(RelayLink, Arc<dyn remote::Room>)>> {
+        Box::pin(async move {
+            let worker = endpoint.worker_key.is_some();
+            let server = lock(&self.service).clone().context("host not serving")?;
+            let host = RelayHost::new(RelayHostConfig {
+                identity_path: None,
+                handshake_timeout: Duration::from_secs(15),
+                ..self.config.clone()
+            });
+            host.install_service(server);
+            host.inner
+                .endpoint
+                .set(endpoint)
+                .map_err(|_| anyhow::anyhow!("endpoint already set"))?;
+            let mut cfg = RelaySettings::new(address);
+            if worker {
+                cfg.transport = Transport::Ws
+            }
+            let link = host
+                .connect_with_override_identity(cfg, Some((Arc::new(identity), false)))
+                .await?;
+
+            Ok((link, Arc::new(host) as Arc<dyn remote::Room>))
+        })
+    }
+}
+impl remote::Room for RelayHost {
+    fn connected(&self) -> bool {
+        self.status().state == RelayState::Connected
+    }
+    fn retire(self: Arc<Self>) {
+        lock(&self.inner.shared).streams.cancel();
+        tokio::spawn(async move {
+            self.shutdown().await;
+        });
+    }
+    fn wait_registered(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            let mut confirmed = self.inner.confirmed_token.subscribe();
+            tokio::time::timeout(Duration::from_secs(15), confirmed.wait_for(Option::is_some))
+                .await
+                .context("relay registration timed out")??;
+            Ok(())
+        })
+    }
+}
 fn link_of(addr: &RelayAddress, cfg: &RelaySettings, id: &RelayIdentity) -> RelayLink {
     RelayLink::from_keys(
         addr.clone(),
@@ -666,7 +729,7 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
     let Ok(hs_slot) = inner.handshakes.clone().try_acquire_owned() else {
         return;
     };
-    let Some(server) = lock(&inner.service).clone() else {
+    let Some(server) = lock(&inner.service).as_ref().and_then(Weak::upgrade) else {
         return;
     };
     let (inner, client, room) = (inner.clone(), client.clone(), room.clone());
@@ -684,7 +747,6 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
             return;
         };
         let mut ext = axum::http::Extensions::new();
-        ext.insert(Origin::Relay);
         let tunnel: Pin<Box<dyn TunnelIo>> = if let Some(ep) = inner.endpoint.get() {
             let accepted = tokio::select! {
                 () = streams.cancelled() => return,
@@ -729,17 +791,28 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
             _permit,
         };
         server
-            .serve_io(
-                io,
+            .serve(
+                Box::new(io),
                 ext,
                 inner.graceful.clone(),
-                Some((streams, inner.config.shutdown_grace)),
+                (streams, inner.config.shutdown_grace),
             )
             .await;
     });
 }
 
-trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin {}
+/// The owner of the stream service controls its lifetime independently of
+/// the host, including any additional per-device rooms.
+pub(super) trait StreamService: Send + Sync {
+    fn serve(
+        self: Arc<Self>,
+        io: Box<dyn TunnelIo>,
+        ext: axum::http::Extensions,
+        graceful: CancellationToken,
+        kill: (CancellationToken, Duration),
+    ) -> BoxFuture<'static, ()>;
+}
+pub(super) trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelIo for T {}
 struct Killable<T> {
     finish_reply: Option<Arc<AtomicBool>>,
@@ -810,173 +883,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Killable<T> {
             }
         }
         Poll::Ready(Ok(()))
-    }
-}
-
-#[derive(Clone)]
-struct RelayIdentity {
-    signing: SigningKey,
-    noise: StaticKeypair,
-    psk: Psk,
-}
-#[derive(Serialize, Deserialize)]
-struct IdentityFile {
-    version: u32,
-    ed25519: String,
-    x25519: String,
-    psk: String,
-}
-
-fn random32() -> Result<Zeroizing<[u8; 32]>, String> {
-    let mut b = Zeroizing::new([0u8; 32]);
-    OsRng
-        .try_fill_bytes(b.as_mut())
-        .map_err(|e| e.to_string())?;
-    Ok(b)
-}
-impl RelayIdentity {
-    fn generate() -> Result<Self, String> {
-        Ok(Self {
-            signing: SigningKey::from_bytes(&*random32()?),
-            noise: StaticKeypair::from_secret(*random32()?).map_err(|e| e.to_string())?,
-            psk: Psk::from_bytes(*random32()?),
-        })
-    }
-    fn room_id(&self) -> RoomId {
-        RoomId::from_ed25519(self.signing.verifying_key().as_bytes())
-    }
-    fn open_token_hash(&self) -> [u8; 32] {
-        OpenToken::derive(&self.psk, &self.room_id()).hash()
-    }
-    fn rotated(&self) -> Result<Self, String> {
-        Ok(Self {
-            signing: self.signing.clone(),
-            noise: self.noise.clone(),
-            psk: Psk::from_bytes(*random32()?),
-        })
-    }
-    fn load_or_create(path: &Path) -> Result<Self, String> {
-        if let Some(id) = Self::load(path)? {
-            return Ok(id);
-        }
-        let id = Self::generate()?;
-        id.save(path)?;
-        Ok(id)
-    }
-    fn load(path: &Path) -> Result<Option<Self>, String> {
-        let p = path.display();
-        let io_err = |e: std::io::Error| format!("{p}: {e}");
-        let mut f = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(format!("{p} is a symbolic link"));
-            }
-            Err(e) => return Err(io_err(e)),
-        };
-        let meta = f.metadata().map_err(io_err)?;
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if !meta.is_file() {
-            return Err(format!("{p} is not a regular file"));
-        }
-        if meta.uid() != euid {
-            return Err(format!(
-                "{p} is owned by uid {}, not uid {euid}",
-                meta.uid()
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(format!(
-                "{p} is accessible by other users (run `chmod 600 {p}`)"
-            ));
-        }
-        let mut text = Zeroizing::new(Vec::new());
-        f.read_to_end(&mut text).map_err(io_err)?;
-        let file: IdentityFile = serde_json::from_slice(&text)
-            .map_err(|_| format!("{p} is not a relay identity file"))?;
-        if file.version != 1 {
-            return Err(format!("{p} has unsupported version {}", file.version));
-        }
-        let key = |field: &str, v: &str| -> Result<Zeroizing<[u8; 32]>, String> {
-            let b = Zeroizing::new(B64.decode(v).map_err(|_| format!("{p}: bad `{field}`"))?);
-            Ok(Zeroizing::new(
-                b.as_slice()
-                    .try_into()
-                    .map_err(|_| format!("{p}: `{field}` not 32 bytes"))?,
-            ))
-        };
-        Ok(Some(Self {
-            signing: SigningKey::from_bytes(&*key("ed25519", &file.ed25519)?),
-            noise: StaticKeypair::from_secret(*key("x25519", &file.x25519)?)
-                .map_err(|e| e.to_string())?,
-            psk: Psk::from_bytes(*key("psk", &file.psk)?),
-        }))
-    }
-    fn to_json(&self) -> Result<String, String> {
-        let f = IdentityFile {
-            version: 1,
-            ed25519: B64.encode(self.signing.to_bytes()),
-            x25519: B64.encode(self.noise.secret()),
-            psk: B64.encode(self.psk.as_bytes()),
-        };
-        serde_json::to_string(&f).map_err(|e| e.to_string())
-    }
-    fn from_json(text: &str) -> Result<Self, String> {
-        let file: IdentityFile =
-            serde_json::from_str(text).map_err(|_| "invalid relay identity JSON".to_owned())?;
-        if file.version != 1 {
-            return Err(format!(
-                "unsupported relay identity version {}",
-                file.version
-            ));
-        }
-        let key = |field: &str, v: &str| -> Result<Zeroizing<[u8; 32]>, String> {
-            let b = Zeroizing::new(B64.decode(v).map_err(|_| format!("bad `{field}`"))?);
-            Ok(Zeroizing::new(
-                b.as_slice()
-                    .try_into()
-                    .map_err(|_| format!("`{field}` not 32 bytes"))?,
-            ))
-        };
-        Ok(Self {
-            signing: SigningKey::from_bytes(&*key("ed25519", &file.ed25519)?),
-            noise: StaticKeypair::from_secret(*key("x25519", &file.x25519)?)
-                .map_err(|e| e.to_string())?,
-            psk: Psk::from_bytes(*key("psk", &file.psk)?),
-        })
-    }
-    fn save(&self, path: &Path) -> Result<(), String> {
-        let f = IdentityFile {
-            version: 1,
-            ed25519: B64.encode(self.signing.to_bytes()),
-            x25519: B64.encode(self.noise.secret()),
-            psk: B64.encode(self.psk.as_bytes()),
-        };
-        let body = Zeroizing::new(serde_json::to_vec(&f).map_err(|e| e.to_string())?);
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".{}.tmp", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let _ = std::fs::remove_file(&tmp);
-        (|| -> std::io::Result<()> {
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)?;
-            out.write_all(&body)?;
-            out.sync_all()?;
-            std::fs::rename(&tmp, path)
-        })()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {e}", path.display())
-        })
     }
 }
 

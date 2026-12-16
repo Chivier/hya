@@ -3,7 +3,6 @@
 use super::SharedState;
 use super::session_cache::{SessionCache, SessionParents};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,28 +13,18 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use axum::Router;
-use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Uri, header};
-use axum::response::Response;
 use hya_api::error::Code;
 use hya_api::v2::TurnInfo;
 use hya_native_v3_wire::domain::{
     Event, EventSeq, FinishCause, MessageId, ProjectId, Projection, SessionId,
 };
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tower::ServiceExt as _;
 
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::control::{publish_catalog_updated, publish_catalog_updated_gen};
@@ -48,7 +37,6 @@ use crate::engine::{
     TurnDrainReport,
 };
 use crate::server::relay_host::RelayHost;
-use crate::server::v2::V2Grpc;
 use crate::server::{
     ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, v2, with_lock,
 };
@@ -103,28 +91,6 @@ pub trait ServerReloadControl: Send + Sync {
     fn is_update_frozen(&self) -> bool {
         false
     }
-}
-
-/// Active connection set returned when [`Server::serve_with_handoff`] yields its listener FD
-/// without closing active client connections.
-pub(crate) struct ActiveServerConns {
-    pub(crate) graceful: CancellationToken,
-    pub(crate) conns: TaskTracker,
-}
-
-impl ActiveServerConns {
-    pub(crate) async fn shutdown(self) {
-        cancel_and_join(&self.graceful, &self.conns).await;
-    }
-}
-
-/// Outcome of [`Server::serve_with_handoff`].
-pub(crate) enum ServeOutcome {
-    Stopped,
-    HandedOff {
-        listener: TcpListener,
-        conns: ActiveServerConns,
-    },
 }
 
 fn hash_asset_files(
@@ -307,36 +273,6 @@ pub(crate) fn compute_tui_web_build_id() -> String {
     crate::version::BACKEND_VERSION.to_owned()
 }
 
-#[must_use]
-pub(crate) fn display_text(text: &str) -> String {
-    let (mut out, mut cs) = (String::with_capacity(text.len()), text.chars().peekable());
-    while let Some(ch) = cs.next() {
-        match ch {
-            '\u{1b}' => match cs.next() {
-                Some('[') => {
-                    let _ = cs.by_ref().find(|n| ('\u{40}'..='\u{7e}').contains(n));
-                }
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while let Some(n) = cs.next() {
-                        if matches!(n, '\u{7}' | '\u{9c}') {
-                            break;
-                        }
-                        if n == '\u{1b}' {
-                            let _ = cs.next_if_eq(&'\\');
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            '\n' | '\t' => out.push(ch),
-            c if !c.is_control() => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
 #[derive(Clone, Debug)]
 pub struct StreamShutdown(Arc<watch::Sender<Option<ShutdownReason>>>);
 impl Default for StreamShutdown {
@@ -368,162 +304,6 @@ impl StreamShutdown {
                 std::future::pending::<()>().await;
             }
         }
-    }
-}
-
-#[derive(Clone)]
-pub struct Server {
-    pub(super) router: Router,
-    pub(super) grpc: GrpcHostGuard<V2Grpc>,
-    pub(super) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
-}
-
-impl Server {
-    pub(crate) async fn handle(&self, req: hyper::Request<Incoming>) -> Response<Body> {
-        let grpc = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/grpc"));
-        if grpc {
-            let Ok(r) = self.grpc.clone().oneshot(req).await;
-            return r.map(Body::new);
-        }
-        let close = self.is_local_pinned_poll(&req);
-        let Ok(mut r) = self.router.clone().oneshot(req).await;
-        if close {
-            r.headers_mut()
-                .insert(header::CONNECTION, HeaderValue::from_static("close"));
-        }
-        r
-    }
-
-    // Older ACP processes cancel the turn on a single lost poll. When a
-    // session spans two upgrades, don't let them race the intermediate
-    // server's FIN by reusing an idle HTTP/1 connection for the next poll.
-    fn is_local_pinned_poll(&self, req: &hyper::Request<Incoming>) -> bool {
-        if self.draining_peers.pinned_session_count() == 0
-            || req.version() != hyper::Version::HTTP_11
-            || !req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .is_some_and(|addr| addr.0.ip().is_loopback())
-        {
-            return false;
-        }
-        let path = req.uri().path();
-        // Interaction polling includes descendants across all generations.
-        if req.method() == hyper::Method::GET && path == "/v2/interactions" {
-            return true;
-        }
-        let Some((id, route)) = path
-            .strip_prefix("/v2/sessions/")
-            .and_then(|p| p.split_once('/'))
-        else {
-            return false;
-        };
-        let poll = match *req.method() {
-            hyper::Method::GET => route == "events",
-            hyper::Method::POST => route.starts_with("turns/") && route.ends_with("/wait"),
-            _ => false,
-        };
-        poll && id
-            .parse()
-            .is_ok_and(|id| self.draining_peers.peer_for_session(id).is_some())
-    }
-
-    pub(crate) async fn serve_io<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-        &self,
-        io: I,
-        ext: Extensions,
-        graceful: CancellationToken,
-        kill: Option<(CancellationToken, Duration)>,
-    ) {
-        let srv = self.clone();
-        let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
-            req.extensions_mut().extend(ext.clone());
-            let srv = srv.clone();
-            async move { Ok::<_, Infallible>(srv.handle(req).await) }
-        });
-        let builder = auto::Builder::new(TokioExecutor::new());
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
-        tokio::pin!(conn);
-        let killed = async {
-            match &kill {
-                Some((k, _)) => k.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            () = killed => return,
-            _ = conn.as_mut() => return,
-            () = graceful.cancelled() => {}
-        }
-        conn.as_mut().graceful_shutdown();
-        match kill {
-            Some((k, grace)) => {
-                tokio::select! { _ = conn => {}, () = k.cancelled() => {}, () = tokio::time::sleep(grace) => {} }
-            }
-            None => {
-                let _ = conn.await;
-            }
-        }
-    }
-    pub async fn serve(
-        &self,
-        listener: TcpListener,
-        shutdown: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let _ = self
-            .serve_with_handoff(listener, shutdown, std::future::pending())
-            .await;
-    }
-
-    /// Serve `listener` until either `shutdown` fires (dropping the listener and draining
-    /// connections) or `handoff_pause` fires (returning the live `TcpListener` and active
-    /// connection tracker so the FD can be handed off via `SCM_RIGHTS` without dropping
-    /// active HTTP/SSE/gRPC/WS connections).
-    pub(crate) async fn serve_with_handoff(
-        &self,
-        listener: TcpListener,
-        shutdown: impl Future<Output = ()> + Send + 'static,
-        handoff_pause: impl Future<Output = ()> + Send,
-    ) -> ServeOutcome {
-        let (graceful, conns) = (CancellationToken::new(), TaskTracker::new());
-        tokio::pin!(shutdown);
-        tokio::pin!(handoff_pause);
-        let handed_off = loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => break false,
-                () = &mut handoff_pause => break true,
-                res = listener.accept() => match res {
-                    Ok((tcp, remote)) => {
-                        let _ = tcp.set_nodelay(true);
-                        let (srv, g) = (self.clone(), graceful.clone());
-                        conns.spawn(async move {
-                            let mut ext = Extensions::new();
-                            ext.insert(ConnectInfo(remote));
-                            srv.serve_io(tcp, ext, g, None).await;
-                        });
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "accepting a connection failed");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                },
-            }
-        };
-        if handed_off {
-            return ServeOutcome::HandedOff {
-                listener,
-                conns: ActiveServerConns { graceful, conns },
-            };
-        }
-        drop(listener);
-        cancel_and_join(&graceful, &conns).await;
-        ServeOutcome::Stopped
     }
 }
 
@@ -2010,6 +1790,7 @@ mod tests {
 
     #[test]
     fn display_text_host_policy_watchers_and_runs() {
+        use super::super::display_text;
         assert_eq!(display_text("ok\tretry\nnext"), "ok\tretry\nnext");
         assert_eq!(display_text("\u{1b}[31mred\u{1b}[0m"), "red");
         assert_eq!(display_text("a\u{1b}]0;x\u{7}b\u{1b}]8;;u\u{1b}\\c"), "abc");
