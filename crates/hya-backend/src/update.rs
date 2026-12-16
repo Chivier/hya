@@ -769,6 +769,23 @@ fn find_reusable_opentui(prefix: &Path, target: &str) -> Option<PathBuf> {
     None
 }
 
+/// Replace damaged pool files without truncating an inode in use by a running TUI.
+fn pool_opentui_file(src: &Path, dir: &Path, digest: &str) -> Result<()> {
+    let dst = dir.join(src.file_name().context("missing OpenTUI file name")?);
+    if dst.is_file() && sha256_file_hex(&dst).is_ok_and(|actual| actual == digest) {
+        return Ok(());
+    }
+    let tmp = NamedTempFile::new_in(dir)?;
+    fs::copy(src, tmp.path())?;
+    ensure!(
+        sha256_file_hex(tmp.path())? == digest,
+        "OpenTUI file changed while pooling {}",
+        src.display()
+    );
+    tmp.persist(&dst)?;
+    Ok(())
+}
+
 /// Deduplicates `lib/hya/bin/bun` and `lib/hya/tui/node_modules/@opentui/<pkg>` inside a staged
 /// release into `<prefix>/lib/hya/runtimes/{bun,opentui}/...` with `.lease` files and relative
 /// symlinks.
@@ -818,26 +835,27 @@ fn deduplicate_staged_runtimes(prefix: &Path, staged_dir: &Path, target: &str) -
         {
             let ot_ver = parse_pin_version(staged_dir, "opentui_version")
                 .unwrap_or_else(|| "0.5.12".to_owned());
-            let sha16 = &sha256_file_hex(&ot_lib)?[..16];
-            let rt_id = format!("{ot_ver}-{pkg_name}-{sha16}");
+            let digest = sha256_file_hex(&ot_lib)?;
+            let rt_id = format!("{ot_ver}-{pkg_name}-{}", &digest[..16]);
             let rt_dir = rt_root.join("opentui").join(&rt_id);
-            if !rt_dir.join(lib_name).is_file() {
-                fs::create_dir_all(&rt_dir)?;
-                for ent in fs::read_dir(&ot_dir)? {
-                    let ent = ent?;
-                    if ent.file_type()?.is_file() {
-                        let dst = rt_dir.join(ent.file_name());
-                        if !dst.exists() {
-                            fs::copy(ent.path(), &dst)?;
-                        }
-                    }
-                }
-            }
-            let _ = File::options()
+            fs::create_dir_all(&rt_dir)?;
+            File::options()
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(rt_dir.join(LEASE_FILE));
+                .open(rt_dir.join(LEASE_FILE))?;
+            // A library is the pool's completion marker. Publish it last and
+            // leave the staged copy intact if any part of the repair fails.
+            for ent in fs::read_dir(&ot_dir)? {
+                let ent = ent?;
+                if ent.file_type()?.is_file()
+                    && ent.file_name() != lib_name
+                    && ent.file_name() != LEASE_FILE
+                {
+                    pool_opentui_file(&ent.path(), &rt_dir, &sha256_file_hex(&ent.path())?)?;
+                }
+            }
+            pool_opentui_file(&ot_lib, &rt_dir, &digest)?;
             fs::remove_dir_all(&ot_dir)?;
             std::os::unix::fs::symlink(
                 format!("../../../../../../../runtimes/opentui/{rt_id}"),
@@ -3486,6 +3504,46 @@ mod sigstore_fixture;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_opentui_repairs_a_truncated_pool_entry_before_linking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let target = "x86_64-unknown-linux-gnu";
+        let (pkg, lib) = opentui_pkg_info(target).unwrap();
+        let bytes = b"complete staged library";
+        let digest = hex::encode(Sha256::digest(bytes));
+        let pooled = install_layout::runtimes_dir(prefix)
+            .join("opentui")
+            .join(format!("0.5.12-{pkg}-{}", &digest[..16]));
+        fs::create_dir_all(&pooled).unwrap();
+        fs::write(pooled.join(LEASE_FILE), b"lease").unwrap();
+        let lease = fs::metadata(pooled.join(LEASE_FILE)).unwrap().ino();
+        fs::write(pooled.join(lib), &bytes[..4]).unwrap();
+        fs::write(pooled.join("package.json"), b"{").unwrap();
+        let old_link = prefix.join("old-library");
+        fs::hard_link(pooled.join(lib), &old_link).unwrap();
+
+        let stage = |name: &str| {
+            let root = install_layout::releases_dir(prefix).join(name);
+            let path = root.join(opentui_lib_rel(target).unwrap());
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir).unwrap();
+            fs::write(&path, bytes).unwrap();
+            fs::write(dir.join("package.json"), b"{}").unwrap();
+            deduplicate_staged_runtimes(prefix, &root, target).unwrap();
+            assert!(dir.is_symlink());
+            assert_eq!(dir.canonicalize().unwrap(), pooled.canonicalize().unwrap());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(fs::read(pooled.join("package.json")).unwrap(), b"{}");
+            assert_eq!(fs::metadata(pooled.join(LEASE_FILE)).unwrap().ino(), lease);
+            fs::metadata(pooled.join(lib)).unwrap().ino()
+        };
+
+        let repaired = stage("first");
+        assert_eq!(fs::read(old_link).unwrap(), &bytes[..4]);
+        assert_eq!(stage("second"), repaired);
+    }
 
     #[test]
     fn failed_binary_activation_leaves_hya_runnable() {

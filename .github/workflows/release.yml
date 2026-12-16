@@ -190,19 +190,8 @@ jobs:
           fi
 
           wait "$cosign_init_pid"
-          if compgen -G "artifacts/release-assets-*/release-manifest-*.json" >/dev/null 2>&1 || compgen -G "dist/release-manifest-*.json" >/dev/null 2>&1; then
-            python3 -c 'import glob, json; files = sorted(glob.glob("artifacts/release-assets-*/release-manifest-*.json") or glob.glob("dist/release-manifest-*.json")); merged = None; [merged := doc if merged is None else (merged.setdefault("targets", {}).update(doc.get("targets", {})) or merged) for doc in (json.load(open(p, encoding="utf-8")) for p in files)]; merged is not None and open("dist/release-manifest.json", "w", encoding="utf-8").write(json.dumps(merged, indent=2) + "\n")'
-            if [[ -f dist/release-manifest.json ]]; then
-              (cd dist && shasum -a 256 ./release-manifest.json >> SHA256SUMS)
-              cosign sign-blob --yes --signing-config "$RUNNER_TEMP/signing-config.json" \
-                --bundle dist/release-manifest.json.sigstore.json dist/release-manifest.json
-            fi
-          fi
           python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
           python3 "$RUNNER_TEMP/release_ci.py" publish
-          if [[ -f dist/release-manifest.json && -f dist/release-manifest.json.sigstore.json ]]; then
-            gh release upload "$GITHUB_REF_NAME" dist/release-manifest.json dist/release-manifest.json.sigstore.json --clobber
-          fi
           echo "published=true" >> "$GITHUB_OUTPUT"
 
   await-donor:
@@ -612,16 +601,5 @@ jobs:
             wait "$cosign_init_pid"
           fi
 
-          if compgen -G "artifacts/release-assets-*/release-manifest-*.json" >/dev/null 2>&1 || compgen -G "dist/release-manifest-*.json" >/dev/null 2>&1; then
-            python3 -c 'import glob, json; files = sorted(glob.glob("artifacts/release-assets-*/release-manifest-*.json") or glob.glob("dist/release-manifest-*.json")); merged = None; [merged := doc if merged is None else (merged.setdefault("targets", {}).update(doc.get("targets", {})) or merged) for doc in (json.load(open(p, encoding="utf-8")) for p in files)]; merged is not None and open("dist/release-manifest.json", "w", encoding="utf-8").write(json.dumps(merged, indent=2) + "\n")'
-            if [[ -f dist/release-manifest.json ]]; then
-              (cd dist && shasum -a 256 ./release-manifest.json >> SHA256SUMS)
-              cosign sign-blob --yes --signing-config "$RUNNER_TEMP/signing-config.json" \
-                --bundle dist/release-manifest.json.sigstore.json dist/release-manifest.json
-            fi
-          fi
           python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
           python3 "$RUNNER_TEMP/release_ci.py" publish
-          if [[ -f dist/release-manifest.json && -f dist/release-manifest.json.sigstore.json ]]; then
-            gh release upload "$GITHUB_REF_NAME" dist/release-manifest.json dist/release-manifest.json.sigstore.json --clobber
-          fi

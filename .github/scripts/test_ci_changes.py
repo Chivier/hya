@@ -567,6 +567,8 @@ class WorkflowTests(unittest.TestCase):
         release_text = repo_text(".github/workflows/release.yml")
         smoke_doc = yaml.safe_load(repo_text(".github/workflows/install-smoke.yml"))
         release_doc = yaml.safe_load(release_text)
+        self.assertNotIn("gh release upload", release_text)
+        self.assertNotIn(">> SHA256SUMS", release_text)
         release_script_src = repo_text(".github/scripts/release_ci.py")
         self.assertNotIn("import tomllib", release_script_src)
         compile(release_script_src, ".github/scripts/release_ci.py", "exec")
@@ -854,6 +856,16 @@ class ReleaseCiTests(unittest.TestCase):
                 zf.writestr(kit_name, kit_b)
                 zf.writestr(sdk_name, sdk_b)
                 zf.writestr(man_name, man_b)
+                zf.writestr(f"release-manifest-{t}.json", json.dumps({
+                    "schema_version": 1,
+                    "version": version,
+                    "tag": f"v{version}",
+                    "targets": {t: {
+                        "archive": arch_name,
+                        "sha256": hashlib.sha256(arch_b).hexdigest(),
+                        "size_bytes": len(arch_b),
+                    }},
+                }))
                 zf.writestr(f"SHA256SUMS-{t}", sha_txt)
                 zf.writestr(f"ABI-SDK-SHA256SUMS-{t}", abi_txt)
                 zf.writestr(f"build-provenance-{t}.json", json.dumps(prov))
@@ -1346,25 +1358,45 @@ class ReleaseCiTests(unittest.TestCase):
             notes = t / "RELEASE_NOTES.md"
             notes.write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
 
-            file_bytes: dict[str, bytes] = {}
-            sha_lines, abi_lines = [], []
-            for target in release_ci.TARGETS:
-                arch = f"hya-{version}-{target}.tar.xz"
-                kit = f"hya-abi-v3-kit-{abi_v}-{target}.tar.gz"
-                sdk = f"hya-abi-v3-sdk-{sdk_v}-{target}.tar.gz"
-                man = f"abi-manifest-{target}.json"
-                file_bytes[arch] = f"arch-{target}".encode()
-                file_bytes[kit] = f"kit-{target}".encode()
-                file_bytes[sdk] = self._make_sdk_targz(target)
-                file_bytes[man] = self._make_standalone_manifest(target, abi_v)
-                sha_lines.extend([f"{hashlib.sha256(file_bytes[arch]).hexdigest()}  ./{arch}", f"{hashlib.sha256(file_bytes[kit]).hexdigest()}  ./{kit}"])
-                abi_lines.extend([f"{hashlib.sha256(file_bytes[sdk]).hexdigest()}  ./{sdk}", f"{hashlib.sha256(file_bytes[kit]).hexdigest()}  ./{kit}", f"{hashlib.sha256(file_bytes[man]).hexdigest()}  ./{man}"])
-            file_bytes["SHA256SUMS"] = ("\n".join(sha_lines) + "\n").encode()
-            file_bytes["ABI-SDK-SHA256SUMS"] = ("\n".join(abi_lines) + "\n").encode()
-            for sig_name, target_name in sig_pairs:
-                file_bytes[sig_name] = self._sign_bundle(file_bytes[target_name])
-            for name, raw in file_bytes.items():
-                (dist / name).write_bytes(raw)
+            artifacts = t / "artifacts"
+            for name, payload in self._make_donor_zips(
+                version=version, abi_version=abi_v, sdk_version=sdk_v, tree_sha=sha,
+                wf_sha256="b" * 64, script_sha256=self.script_sha256, event_name="push",
+            ).items():
+                release_ci.safe_extract_zip(payload, str(artifacts / name))
+
+            def assemble() -> None:
+                release_ci.assemble_dist_from_artifacts(str(artifacts), str(dist), version, abi_v, sdk_v)
+
+            target = release_ci.TARGETS[0]
+            source = artifacts / f"release-assets-{target}" / f"release-manifest-{target}.json"
+            original = source.read_bytes()
+            invalid = json.loads(original)
+            invalid["targets"][target]["sha256"] = "0" * 64
+            source.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "release-manifest"):
+                assemble()
+            source.write_bytes(original)
+            assemble()
+            self.assertCountEqual((p.name for p in dist.iterdir()), data_files)
+            manifest = dist / "release-manifest.json"
+            self.assertCountEqual(json.loads(manifest.read_bytes())["targets"], release_ci.TARGETS)
+            checksums = (dist / "SHA256SUMS").read_text().splitlines()
+            self.assertEqual(len(checksums), 7)
+            self.assertIn(f"{release_ci.sha256_file(str(manifest))}  ./release-manifest.json", checksums)
+
+            # Exercise the actual signing target selection without contacting Sigstore.
+            bundles = {name: self._sign_bundle((dist / name).read_bytes()) for _, name in sig_pairs}
+
+            def sign(cmd: list[str], **kwargs: Any) -> Any:
+                self.assertEqual(cmd[:2], ["cosign", "sign-blob"])
+                pathlib.Path(cmd[-2]).write_bytes(bundles[pathlib.Path(cmd[-1]).name])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            versions = {"VERSION": version, "ABI_VERSION": abi_v, "SDK_VERSION": sdk_v}
+            with mock.patch.dict(os.environ, versions), mock.patch.object(subprocess, "run", side_effect=sign):
+                self.assertEqual(release_ci.main(["sign", "--signing-config", "unused", "--dist-dir", str(dist)]), 0)
+            self.assertEqual(len(list(dist.glob("*.sigstore.json"))), 8)
 
             # In-memory GitHub release store.
             store: dict[str, Any] = {
@@ -1438,6 +1470,11 @@ class ReleaseCiTests(unittest.TestCase):
                     return rec
                 if method == "PATCH" and key.startswith("releases/"):
                     rid = int(key.split("/", 1)[1])
+                    if payload.get("draft") is False:
+                        assets = [asset["name"] for asset in store["releases"][rid]["assets"]]
+                        self.assertEqual(len(assets), 23)
+                        self.assertIn("release-manifest.json", assets)
+                        self.assertIn("release-manifest.json.sigstore.json", assets)
                     if store["force_422_race"]:
                         store["force_422_race"] = False
                         raise release_ci.GitHubAPIError("already_exists", status_code=422)
@@ -1470,7 +1507,7 @@ class ReleaseCiTests(unittest.TestCase):
                 c.routes.get = lambda k: get_route(k, "json")
                 return c
 
-            # 1. Fresh publish: 1 POST draft, 21 uploads, 1 atomic PATCH with draft=False & make_latest="true"!
+            # 1. Fresh publish: 1 POST draft, 23 uploads, 1 atomic PATCH with draft=False & make_latest="true"!
             c1 = make_client()
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c1):
                 self.assertEqual(release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)]), 0)
@@ -1490,15 +1527,27 @@ class ReleaseCiTests(unittest.TestCase):
             self.assertEqual([m for m in c2.mutations if m[0] == "PATCH"], [("PATCH", "releases/100", {"make_latest": "true"})])
             self.assertEqual(store["latest_id"], 100)
 
-            # 3. Existing unhealthy/partial public release (19/21 assets): fails closed with 0 mutations!
+            # 3. A missing manifest, missing signature or foreign asset remains unhealthy.
             saved_assets = list(store["releases"][100]["assets"])
-            store["releases"][100]["assets"] = saved_assets[:19]
-            c3 = make_client()
-            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c3):
-                with self.assertRaises(SystemExit):
-                    release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)])
-            self.assertEqual(c3.mutations, [], "unhealthy public release must fail closed with 0 mutations")
+            for missing in ("release-manifest.json", "release-manifest.json.sigstore.json", None):
+                with self.subTest(missing=missing):
+                    store["releases"][100]["assets"] = (
+                        [a for a in saved_assets if a["name"] != missing] if missing else
+                        [*saved_assets, make_asset_record(999, "foreign.txt", b"unexpected")]
+                    )
+                    c3 = make_client()
+                    with mock.patch.dict(os.environ, env), mock.patch.object(release_ci, "client_from_env", return_value=c3):
+                        with self.assertRaises(SystemExit):
+                            release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)])
+                    self.assertEqual(c3.mutations, [])
             store["releases"][100]["assets"] = saved_assets
+            sig = next(a for a in saved_assets if a["name"] == "release-manifest.json.sigstore.json")
+            with mock.patch.dict(store["asset_blobs"], {sig["id"]: b"bad signature"}):
+                broken = make_client()
+                with mock.patch.dict(os.environ, env), mock.patch.object(release_ci, "client_from_env", return_value=broken):
+                    with self.assertRaises(SystemExit):
+                        release_ci.main(["check-existing"])
+                self.assertEqual(broken.mutations, [])
 
             # 4. Higher stable release behind >100 prereleases prevents make_latest="true" on fresh publish!
             store["releases"] = {

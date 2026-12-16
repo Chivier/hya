@@ -266,8 +266,8 @@ def parse_checksum_file(
 def expected_asset_groups(
     version: str, abi_version: str, sdk_version: str
 ) -> tuple[list[str], list[tuple[str, str]]]:
-    data_files = ["SHA256SUMS", "ABI-SDK-SHA256SUMS"]
-    sig_pairs: list[tuple[str, str]] = [("SHA256SUMS.sigstore.json", "SHA256SUMS")]
+    data_files = ["SHA256SUMS", "ABI-SDK-SHA256SUMS", "release-manifest.json"]
+    sig_pairs = [(f"{name}.sigstore.json", name) for name in ("SHA256SUMS", "release-manifest.json")]
     for t in TARGETS:
         kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
         sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
@@ -366,8 +366,43 @@ def verify_target_abi_manifests(
     return True, "ok"
 
 
-def verify_dist_manifests(dist_dir: str, *, abi_version: str, sdk_version: str) -> None:
-    """Verify all 3 standalone `abi-manifest-<target>.json` files against their SDK archives in `dist_dir`."""
+def release_checksum_names(version: str, abi_version: str) -> list[str]:
+    names = ["./release-manifest.json"]
+    for target in TARGETS:
+        names.extend([f"./hya-{version}-{target}.tar.xz", f"./hya-abi-v3-kit-{abi_version}-{target}.tar.gz"])
+    return names
+
+
+def validate_release_manifest(
+    doc: Any, version: str, archives: dict[str, tuple[str, int]]
+) -> None:
+    if (
+        not isinstance(doc, dict) or doc.get("schema_version") != 1
+        or doc.get("version") != version or doc.get("tag") != f"v{version}"
+        or not isinstance(doc.get("targets"), dict) or set(doc["targets"]) != set(archives)
+    ):
+        raise ValueError("release-manifest: unexpected schema, version, tag or target set")
+    for target, (digest, size) in archives.items():
+        entry = doc["targets"][target]
+        if (
+            not isinstance(entry, dict) or entry.get("archive") != f"hya-{version}-{target}.tar.xz"
+            or entry.get("sha256") != digest or entry.get("size_bytes") != size
+        ):
+            raise ValueError(f"release-manifest: archive metadata mismatch for {target}")
+
+
+def verify_dist_manifests(dist_dir: str, *, version: str, abi_version: str, sdk_version: str) -> None:
+    """Check the merged update manifest and each standalone ABI manifest before signing or publishing."""
+    sums, _ = parse_checksum_file(os.path.join(dist_dir, "SHA256SUMS"), release_checksum_names(version, abi_version))
+    manifest = pathlib.Path(dist_dir) / "release-manifest.json"
+    if not manifest.is_file() or sha256_file(str(manifest)) != sums["./release-manifest.json"]:
+        raise ValueError("missing or mismatched release-manifest.json")
+    archives = {}
+    for target in TARGETS:
+        name = f"hya-{version}-{target}.tar.xz"
+        archives[target] = (sums[f"./{name}"], os.path.getsize(os.path.join(dist_dir, name)))
+    validate_release_manifest(json.loads(manifest.read_bytes()), version, archives)
+
     for target in TARGETS:
         manifest_path = os.path.join(dist_dir, f"abi-manifest-{target}.json")
         sdk_path = os.path.join(dist_dir, f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz")
@@ -401,7 +436,9 @@ def assemble_dist_from_artifacts(
     os.makedirs(dist_dir, exist_ok=True)
     all_sha_lines: list[str] = []
     all_abi_lines: list[str] = []
-    expected_dist_files = {"SHA256SUMS", "ABI-SDK-SHA256SUMS"}
+    data_files, _ = expected_asset_groups(version, abi_version, sdk_version)
+    expected_dist_files = set(data_files)
+    release_manifests: dict[str, dict[str, Any]] = {}
     expected_digests: dict[str, str] = {}
 
     for target in TARGETS:
@@ -437,14 +474,25 @@ def assemble_dist_from_artifacts(
             if actual_hex != expected_hex:
                 raise ValueError(f"digest mismatch for {src_path}: {actual_hex} != {expected_hex}")
             shutil.copy2(src_path, os.path.join(dist_dir, fname))
-            expected_dist_files.add(fname)
             expected_digests[fname] = expected_hex
 
+        path = pathlib.Path(directory) / f"release-manifest-{target}.json"
+        if not path.is_file():
+            raise ValueError(f"missing {path}")
+        doc = json.loads(path.read_bytes())
+        archive_size = os.path.getsize(os.path.join(dist_dir, archive_name))
+        validate_release_manifest(doc, version, {target: (expected_digests[archive_name], archive_size)})
+        release_manifests[target] = doc
         all_sha_lines.extend(sha_lines)
         all_abi_lines.extend(abi_lines)
 
-    if len(all_sha_lines) != 6 or len(all_abi_lines) != 9:
-        raise ValueError(f"unexpected manifest line counts: {len(all_sha_lines)}, {len(all_abi_lines)}")
+    # Preserve the previous sorted merge order. Only each target's own build
+    # may supply its archive entry, even when reusing prebuilt artifacts.
+    merged = release_manifests[min(TARGETS)].copy()
+    merged["targets"] = {t: release_manifests[t]["targets"][t] for t in sorted(TARGETS)}
+    manifest = pathlib.Path(dist_dir) / "release-manifest.json"
+    manifest.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    all_sha_lines.append(f"{sha256_file(str(manifest))}  ./release-manifest.json")
 
     with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(all_sha_lines) + "\n")
@@ -452,14 +500,14 @@ def assemble_dist_from_artifacts(
         fh.write("\n".join(all_abi_lines) + "\n")
 
     actual_dist_files = set(os.listdir(dist_dir))
-    if actual_dist_files != expected_dist_files or len(actual_dist_files) != 14:
+    if actual_dist_files != expected_dist_files:
         raise ValueError(
             f"dist/ file set mismatch: got {sorted(actual_dist_files)}, expected {sorted(expected_dist_files)}"
         )
     for fname, expected_hex in expected_digests.items():
         if sha256_file(os.path.join(dist_dir, fname)) != expected_hex:
             raise ValueError(f"dist/{fname} post-copy digest mismatch")
-    verify_dist_manifests(dist_dir, abi_version=abi_version, sdk_version=sdk_version)
+    verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
 
 
 # ---------------------------------------------------------------------------
@@ -926,17 +974,19 @@ def verify_existing_public_release(
         if actual_hex != asset_digests[name]:
             return False, f"downloaded {name} sha256 {actual_hex} != release digest {asset_digests[name]}"
 
-    expected_sha_entries: list[str] = []
+    expected_sha_entries = release_checksum_names(version, abi_version)
     expected_abi_entries: list[str] = []
+    archives = {}
     for t in TARGETS:
         archive = f"hya-{version}-{t}.tar.xz"
+        archives[t] = (asset_digests[archive], asset_objs[archive]["size"])
         kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
         sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
         manifest = f"abi-manifest-{t}.json"
-        expected_sha_entries.extend([f"./{archive}", f"./{kit}"])
         expected_abi_entries.extend([f"./{sdk}", f"./{kit}", f"./{manifest}"])
 
     try:
+        validate_release_manifest(json.loads(downloaded["release-manifest.json"]), version, archives)
         sha_map, _ = parse_checksum_text(downloaded["SHA256SUMS"].decode("utf-8"), "SHA256SUMS", expected_sha_entries)
         abi_map, _ = parse_checksum_text(
             downloaded["ABI-SDK-SHA256SUMS"].decode("utf-8"), "ABI-SDK-SHA256SUMS", expected_abi_entries
@@ -1438,7 +1488,7 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
                 fh.write("noop=true\n")
         print(
             f"Release {tag} is already published and verified "
-            f"(21 assets, 7 Sigstore bundles, promoted_latest={promoted}); skipping signing and upload."
+            f"(promoted_latest={promoted}); skipping signing and upload."
         )
         return 0
 
@@ -1734,20 +1784,18 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
 def cmd_sign(args: argparse.Namespace) -> int:
     dist_dir = args.dist_dir
     signing_config = args.signing_config
+    version = os.environ["VERSION"]
     abi_version = os.environ["ABI_VERSION"]
     sdk_version = os.environ["SDK_VERSION"]
     retry_sleep = float(os.environ.get("SIGN_RETRY_SLEEP_SECONDS", "15"))
 
     try:
-        verify_dist_manifests(dist_dir, abi_version=abi_version, sdk_version=sdk_version)
+        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
     except ValueError as exc:
-        raise SystemExit(f"Pre-sign ABI manifest verification failed: {exc}")
+        raise SystemExit(f"Pre-sign manifest verification failed: {exc}")
 
-    sign_targets = [os.path.join(dist_dir, "SHA256SUMS")]
-    for t in TARGETS:
-        sign_targets.append(os.path.join(dist_dir, f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"))
-    for t in TARGETS:
-        sign_targets.append(os.path.join(dist_dir, f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"))
+    _, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
+    sign_targets = [os.path.join(dist_dir, name) for _, name in sig_pairs]
 
     def sign_one(archive_path: str) -> None:
         bundle_path = f"{archive_path}.sigstore.json"
@@ -1818,9 +1866,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
         all_meta[name] = (os.path.getsize(path), f"sha256:{sha256_file(path)}")
 
     try:
-        verify_dist_manifests(dist_dir, abi_version=abi_version, sdk_version=sdk_version)
+        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
     except ValueError as exc:
-        raise SystemExit(f"Pre-publish ABI manifest verification failed: {exc}")
+        raise SystemExit(f"Pre-publish manifest verification failed: {exc}")
 
     is_prerelease = "-" in version
     quoted_tag = urllib.parse.quote(tag, safe="")
@@ -1844,7 +1892,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         promoted = maybe_promote_existing_latest(client, release_id=existing_pub["id"], tag=tag, version=version)
         print(
             f"Release {tag} is already published and verified "
-            f"(21 assets, 7 Sigstore bundles, promoted_latest={promoted}; idempotent no-op)."
+            f"(promoted_latest={promoted}; idempotent no-op)."
         )
         return 0
     if rel_state != "NOT_FOUND":
@@ -1919,12 +1967,12 @@ def cmd_publish(args: argparse.Namespace) -> int:
                         f"Release {my_draft_id} has partial/conflicting asset state for {name}; failing closed without DELETE."
                     )
 
-    # Upload all 21 files in ONE single parallel pool (no 3-phase barriers).
+    # Upload all files to the draft in a single pool.
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         for fut in [pool.submit(upload_one_asset, name) for name in all_files]:
             fut.result()
 
-    # Verify all 21 uploaded assets & digests on the draft once before publishing.
+    # Verify all uploaded assets and digests on the draft once before publishing.
     verified = client.get(f"releases/{my_draft_id}")
     if not verified or verified.get("draft") is not True:
         raise SystemExit(
@@ -2016,7 +2064,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     print(
         f"Published release {tag} (id={my_draft_id}, prerelease={is_prerelease}, "
-        f"make_latest={make_latest}, assets=21)"
+        f"make_latest={make_latest}, assets={len(all_files)})"
     )
     return 0
 
@@ -2366,7 +2414,7 @@ def cmd_fallback_prepare(args: argparse.Namespace) -> int:
     with open(meta_env_path, "w", encoding="utf-8") as fh:
         fh.write(f"ABI_VERSION={abi_version}\n")
         fh.write(f"SDK_VERSION={sdk_version}\n")
-    print(f"Verified 14 fallback release assets (abi={abi_version}, sdk={sdk_version})")
+    print(f"Verified fallback release assets (abi={abi_version}, sdk={sdk_version})")
     return 0
 
 

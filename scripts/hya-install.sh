@@ -357,22 +357,44 @@ copy_opentui_from() {
   fi
 }
 
+reusable_opentui() {
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  ot_source_dir=$(CDPATH="" cd -P "$(dirname "$1")" && pwd -P) || return 1
+  [ "$(json_version_of "$ot_source_dir/package.json" || true)" = "$opentui_version" ] || return 1
+  # A current release or hya update may point back into a damaged pool.
+  # Never stage those bytes under a new content hash.
+  case "$ot_source_dir" in
+    */runtimes/opentui/*)
+      ot_source_hash=$(sha256_of "$1" | cut -c1-16)
+      [ "${ot_source_dir##*/}" = "${opentui_version}-${opentui_pkg}-$ot_source_hash" ] || return 1
+      ;;
+  esac
+}
+
 link_or_copy_opentui() {
   src_lib=$1
   if [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
-    ot_hash=$(sha256_of "$src_lib" | cut -c1-16)
+    ot_digest=$(sha256_of "$src_lib")
+    ot_hash=$(printf '%s' "$ot_digest" | cut -c1-16)
     rt_id="${opentui_version}-${opentui_pkg}-${ot_hash}"
     rt_dir="$prefix/lib/hya/runtimes/opentui/$rt_id"
-    if [ ! -f "$rt_dir/$opentui_lib" ]; then
-      ot_tmp="$prefix/lib/hya/runtimes/opentui/.tmp.${rt_id}.$$"
-      rm -rf "$ot_tmp"
-      copy_opentui_from "$src_lib" "$ot_tmp"
-      : >"$ot_tmp/.lease"
-      if ! mv "$ot_tmp" "$rt_dir" 2>/dev/null; then
-        rm -rf "$ot_tmp"
-      fi
-    fi
+    mkdir -p "$rt_dir"
     : >>"$rt_dir/.lease"
+    if [ ! -f "$rt_dir/$opentui_lib" ] || [ "$(sha256_of "$rt_dir/$opentui_lib")" != "$ot_digest" ] ||
+      [ "$(json_version_of "$rt_dir/package.json" || true)" != "$opentui_version" ]; then
+      ot_tmp=$(mktemp -d "${rt_dir%/*}/.tmp.XXXXXXXX")
+      copy_opentui_from "$src_lib" "$ot_tmp"
+      [ "$(sha256_of "$ot_tmp/$opentui_lib")" = "$ot_digest" ] || die "OpenTUI library changed during copy"
+      # Directory mv can nest a losing installer's copy inside the winner.
+      # Rename individual files on the same filesystem, library last.
+      for ot_file in "$ot_tmp"/*; do
+        [ "$ot_file" != "$ot_tmp/$opentui_lib" ] || continue
+        mv -f "$ot_file" "$rt_dir/${ot_file##*/}"
+      done
+      mv -f "$ot_tmp/$opentui_lib" "$rt_dir/$opentui_lib"
+      rm -rf "$ot_tmp"
+      ot_tmp=""
+    fi
     mkdir -p "$(dirname "$opentui_dest_dir")"
     rm -rf "$opentui_dest_dir"
     ln -s "../../../../../../../runtimes/opentui/$rt_id" "$opentui_dest_dir"
@@ -393,13 +415,12 @@ provision_opentui() {
     for cand in "$prefix/lib/hya/runtimes/opentui/${opentui_version}-${opentui_pkg}-"*/"$opentui_lib" \
       "$prefix/lib/hya/current/$opentui_rel/$opentui_lib" \
       "$prefix/$opentui_rel/$opentui_lib"; do
-      if [ -f "$cand" ] && [ "$(json_version_of "$(dirname "$cand")/package.json" || true)" = "$opentui_version" ]; then
+      if reusable_opentui "$cand"; then
         link_or_copy_opentui "$cand"
         return
       fi
     done
-  elif [ -f "$prefix/$opentui_rel/$opentui_lib" ] &&
-    [ "$(json_version_of "$prefix/$opentui_rel/package.json" || true)" = "$opentui_version" ]; then
+  elif reusable_opentui "$prefix/$opentui_rel/$opentui_lib"; then
     link_or_copy_opentui "$prefix/$opentui_rel/$opentui_lib"
     return
   fi
@@ -408,8 +429,7 @@ provision_opentui() {
     link_or_copy_opentui "$HYA_OPENTUI_PATH"
     return
   fi
-  if [ -n "${HYA_REUSE_OPENTUI_PATH:-}" ] && [ -f "$HYA_REUSE_OPENTUI_PATH" ] && [ -r "$HYA_REUSE_OPENTUI_PATH" ] &&
-    [ "$(json_version_of "$(dirname "$HYA_REUSE_OPENTUI_PATH")/package.json" || true)" = "$opentui_version" ]; then
+  if [ -n "${HYA_REUSE_OPENTUI_PATH:-}" ] && reusable_opentui "$HYA_REUSE_OPENTUI_PATH"; then
     link_or_copy_opentui "$HYA_REUSE_OPENTUI_PATH"
     return
   fi
@@ -434,7 +454,7 @@ provision_opentui() {
 
 target=$(detect_target)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/hya-install.XXXXXX")
-stage=""; swapping=0; package_dir=""
+stage=""; swapping=0; package_dir=""; ot_tmp=""
 
 rollback() {
   pkg_dir=$1; old=$stage/old
@@ -466,6 +486,7 @@ on_exit() {
     fi
   fi
   [ -z "$stage" ] || rm -rf "$stage"
+  [ -z "$ot_tmp" ] || rm -rf "$ot_tmp"
   rm -rf "$tmp"
   exit "$status"
 }
