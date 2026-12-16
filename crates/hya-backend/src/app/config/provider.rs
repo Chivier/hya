@@ -2502,8 +2502,7 @@ pub(crate) async fn resolve_probe_target(
             },
             None => None,
         };
-        let mut headers = provider_headers.clone();
-        headers.extend(acc.headers.clone());
+        let headers = merge_account_headers(provider_headers.iter().chain(&acc.headers));
         Some(Ok(ProbeAccountTarget {
             provider_id: provider.to_owned(),
             kind: provider_kind.clone(),
@@ -2543,8 +2542,7 @@ pub(crate) async fn resolve_probe_target(
                         "provider `{provider}` account `{account_ref}` has no base_url"
                     )));
                 };
-                let mut headers = provider_headers;
-                headers.extend(entry.headers().clone());
+                let headers = merge_account_headers(provider_headers.iter().chain(entry.headers()));
                 return Ok(ProbeAccountTarget {
                     provider_id: provider.to_owned(),
                     kind: provider_kind,
@@ -3178,6 +3176,49 @@ assets:
             }
         });
         (url, seen)
+    }
+
+    #[tokio::test]
+    async fn probe_headers_prefer_saved_and_declarative_accounts_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = tmp.path().join("models.toml");
+        std::fs::write(
+            &models,
+            r#"schema_version = 1
+[providers.gateway]
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1"
+headers = { x-tenant = "default", x-common = "keep" }
+[providers.gateway.accounts.work]
+headers = { X-Tenant = "configured" }
+"#,
+        )
+        .unwrap();
+        let auth = tmp.path().join("auth.json");
+        let id = JsonFileCredentialStore::new(auth.clone())
+            .save_account(
+                "gateway",
+                &AuthCredential::Api { token: "sk".into() },
+                crate::app::auth::SaveAccountOptions {
+                    headers: BTreeMap::from([("X-Tenant".into(), "saved".into())]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let kinds = ProviderKinds::core();
+        for (account, expected) in [(id.to_string(), "saved"), ("cfg:work".into(), "configured")] {
+            let target =
+                resolve_probe_target(&kinds, Some(&auth), Some(&models), "gateway", &account)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                target.headers,
+                BTreeMap::from([
+                    ("X-Tenant".into(), expected.into()),
+                    ("x-common".into(), "keep".into()),
+                ])
+            );
+        }
     }
 
     #[tokio::test]

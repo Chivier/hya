@@ -376,7 +376,7 @@ async fn account_resolution_switches_base_url_bearer_and_extra_headers() {
     let prep = PreparedRequest {
         model: ModelRef::new("model"),
         reasoning: None,
-        headers: BTreeMap::new(),
+        headers: [("x-tenant".into(), "default".into())].into(),
         body: Bytes::from_static(br#"{"model":"model","stream":true}"#),
     };
     let _s1 = route
@@ -600,6 +600,7 @@ async fn host_encoder_cache_isolates_entries_per_account_and_base_url() {
                             service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                                 let hits = hits.clone();
                                 async move {
+                                    assert_eq!(req.headers()["x-tenant"], "account");
                                     hits.fetch_add(1, Relaxed);
                                     req.into_body().collect().await.unwrap();
                                     Ok::<_, Infallible>(Response::new(Full::new(
@@ -729,14 +730,14 @@ async fn host_encoder_cache_isolates_entries_per_account_and_base_url() {
                         credential: None,
                         session_headers: true,
                         base_url_override: Some(url_a),
-                        extra_headers: BTreeMap::new(),
+                        extra_headers: [("X-Tenant".into(), "account".into())].into(),
                     }),
                     Some("acct-b") => Ok(ResolvedAccount {
                         account_key: "acct-b".into(),
                         credential: None,
                         session_headers: true,
                         base_url_override: Some(url_b),
-                        extra_headers: BTreeMap::new(),
+                        extra_headers: [("X-Tenant".into(), "account".into())].into(),
                     }),
                     other => Err(ProviderError::Http(format!("unknown {other:?}"))),
                 }
@@ -753,7 +754,7 @@ async fn host_encoder_cache_isolates_entries_per_account_and_base_url() {
         temperature: None,
         max_output_tokens: None,
         reasoning: None,
-        headers: BTreeMap::new(),
+        headers: [("x-tenant".into(), "default".into())].into(),
         account_selector: Some("acct-a".into()),
         skip_transient_retry: false,
     };

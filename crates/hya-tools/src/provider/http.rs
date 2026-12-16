@@ -644,7 +644,7 @@ impl HttpProvider {
         };
         insert_headers(&mut headers, proto)?;
         let mut refresh = resolved.credential.as_ref().map(|c| c.token.clone());
-        for (k, v) in resolved.extra_headers.iter().chain(extra.iter()) {
+        for (k, v) in extra.iter().chain(&resolved.extra_headers) {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| ProviderError::Http("invalid request header name".into()))?;
             if name == AUTHORIZATION {
@@ -729,8 +729,8 @@ impl HttpProvider {
                     authority,
                 } => {
                     let cred = current.credential.as_ref();
-                    let mut merged_extra = current.extra_headers.clone();
-                    merged_extra.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    let merged_extra =
+                        merge_account_headers(extra.iter().chain(&current.extra_headers));
                     let att = (!encoded.bindings.is_empty()
                         && !merged_extra
                             .keys()
@@ -775,11 +775,8 @@ impl HttpProvider {
                     } else {
                         self.account_refresher.is_some() || self.auth_refresher.is_some()
                     };
-                    if !auth_recovered
-                        && matches!(r.status().as_u16(), 401 | 403)
-                        && (attempt + 1 < max_attempts || skip_transient_retry)
-                        && can_refresh
-                    {
+                    // The one allowed token rotation is independent of transient retries.
+                    if !auth_recovered && matches!(r.status().as_u16(), 401 | 403) && can_refresh {
                         let original = response_error(r).await;
                         if let Some(stale) = attempted {
                             let pinned_sel = self

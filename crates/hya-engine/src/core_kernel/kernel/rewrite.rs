@@ -248,8 +248,17 @@ fn plan_rewrite<'a>(
         Initiator::Harness if allow_tail && (earlier_nm > 0 || tail > cur.folded_parts) => tail,
         Initiator::Harness => cur.parts.len(),
     };
-    let earlier_parts = cur.parts.get(cur.folded_parts..cut_at).unwrap_or(&[]);
-    let kept_tail = cur.parts.get(cut_at..).unwrap_or(&[]);
+    // Manual compaction can target a finished refusal. Its steps are
+    // outside model context just like any earlier refused message.
+    let refused = refused_turns(proj);
+    let (earlier_parts, kept_tail) = if refused.contains(&message) {
+        (&[][..], &[][..])
+    } else {
+        (
+            cur.parts.get(cur.folded_parts..cut_at).unwrap_or(&[]),
+            cur.parts.get(cut_at..).unwrap_or(&[]),
+        )
+    };
     if earlier_nm == 0 && earlier_parts.is_empty() {
         return Ok(None);
     }
@@ -260,7 +269,7 @@ fn plan_rewrite<'a>(
     });
     Ok(Some(Plan {
         proj,
-        refused: refused_turns(proj),
+        refused,
         earlier_msgs: &vis[..head],
         earlier_parts,
         kept_msgs: &vis[head..],
@@ -662,6 +671,7 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
         .session
         .messages
         .iter()
+        .filter(|r| !plan.refused.contains(&r.id))
         .flat_map(|r| &r.file_changes)
         .filter(|c| !c.path.is_empty())
         .map(|c| c.path.clone())
@@ -1305,6 +1315,12 @@ mod tests {
                 model: None,
             });
             if let Some(path) = read {
+                log.push(Event::StepStarted {
+                    session,
+                    message,
+                    step: 0,
+                    view: None,
+                });
                 let (part, call) = (PartId::new(), ToolCallId::new());
                 log.push(Event::ToolCallRequested {
                     session,
@@ -1320,9 +1336,15 @@ mod tests {
                     message,
                     part,
                     call,
-                    output: json!("ok"),
+                    output: json!(format!("evidence for {path}")),
                     time_ms: 1,
                     authorization: None,
+                });
+                log.push(Event::StepStarted {
+                    session,
+                    message,
+                    step: 1,
+                    view: None,
                 });
             }
             log.push(Event::TextStart {
@@ -1356,6 +1378,7 @@ mod tests {
                 tokens: None,
                 cause: None,
             });
+            message
         };
         log.push_user(session, "NORMAL-PROMPT".into());
         answer(
@@ -1365,12 +1388,46 @@ mod tests {
             FinishReason::Stop,
         );
         log.push_user(session, "REFUSED-PROMPT".into());
-        answer(
+        let refused = answer(
             "REFUSAL-TEXT",
             Some("src/refused.rs"),
             9_000,
             FinishReason::Refusal,
         );
+        log.push(Event::FilesChanged {
+            session,
+            message: refused,
+            call: None,
+            files: vec![hya_native_v3_wire::domain::FileChange {
+                path: "src/edited.rs".into(),
+                before: hya_native_v3_wire::domain::FileState::Absent,
+                observed: false,
+                pinned: false,
+            }],
+        });
+        // Manual compaction targets the last assistant, even after a refusal.
+        // Neither a step cut nor a full fold can reintroduce its tool output.
+        let proj = log.snap();
+        for allow_tail in [true, false] {
+            let plan = plan_rewrite(&proj, refused, Initiator::Harness, allow_tail)
+                .unwrap()
+                .unwrap();
+            let prompt = format_summarizer_prompt(&plan);
+            let tracked = collect_tracked(&plan);
+            let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
+            assert!(prompt.contains("NORMAL-REPLY"));
+            for text in [&prompt, &marker] {
+                assert!(text.contains("src/normal.rs"));
+                for excluded in [
+                    "REFUSED-PROMPT",
+                    "REFUSAL-TEXT",
+                    "src/refused.rs",
+                    "src/edited.rs",
+                ] {
+                    assert!(!text.contains(excluded), "{excluded} in {text}");
+                }
+            }
+        }
         for event in system_message_events(
             session,
             MessageId::new(),

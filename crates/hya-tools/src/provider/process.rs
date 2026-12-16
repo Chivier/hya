@@ -28,7 +28,8 @@ use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStream
 use crate::provider::login::{LoginPrompt, LoginWait};
 use crate::provider::route::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, CredentialResolver,
-    ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, retry_delay,
+    ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, merge_account_headers,
+    retry_delay,
 };
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
@@ -861,8 +862,8 @@ impl ProcessProvider {
         };
 
         loop {
-            let mut merged_headers = current.extra_headers.clone();
-            merged_headers.extend(headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let merged_headers =
+                merge_account_headers(headers.iter().chain(&current.extra_headers));
             let has_explicit_auth = merged_headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("authorization"));
@@ -929,6 +930,7 @@ impl ProcessProvider {
             } else {
                 self.account_refresher.is_some() || self.auth_refresher.is_some()
             };
+            // The one allowed token rotation is independent of transient retries.
             if !auth_recovered
                 && matches!(
                     error,
@@ -937,7 +939,6 @@ impl ProcessProvider {
                         ..
                     }
                 )
-                && (attempt + 1 < max_attempts || req.skip_transient_retry)
                 && can_refresh
                 && let Some(stale) = attempted
             {

@@ -223,6 +223,10 @@ backoff_base_ms = 500
 backoff_max_ms = 10000
 ```
 
+Set `max_attempts = 1` to disable retries for transient failures. A 401 or 403
+can still trigger one credential refresh for the same account, including during
+compaction. The request is retried only if the token changes.
+
 ### `catalog_scopes`
 
 Bound cached Directory/Project catalog overlays and in-memory folded session projections (see [Limits & Tuning](../advanced/tuning.md)):
@@ -355,7 +359,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs except when a process bundle handles its own connection. This includes `endpoint: "none"` and older subscription providers that omit both `endpoint` and `oauth`. |
 | `providers.<id>.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (`auth.json` takes priority). |
 | `providers.<id>.enabled` | `bool` | `true` | Enable or disable this provider route. |
-| `providers.<id>.headers` | `map<string, string>` | `{}` | Extra HTTP headers sent on requests to this provider. |
+| `providers.<id>.headers` | `map<string, string>` | `{}` | Extra request headers. Account headers override matching names regardless of case for discovery, probes and completions. |
 | `providers.<id>.proxy` | `string` | — | `http://` or `https://` proxy for every request made for this provider (inference, model discovery, sign-in and token refresh). Overrides `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY`; SOCKS is not supported. Credentials in the URL (`http://user:pass@host:port`) are sent to the proxy and shown redacted by the API. |
 | `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
 | `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |

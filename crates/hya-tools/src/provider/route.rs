@@ -19,6 +19,20 @@ pub type CredentialResolver =
     Arc<dyn Fn() -> BoxRes<(Option<RouteCredential>, bool)> + Send + Sync>;
 pub type AuthRefresher = Arc<dyn Fn(SecretString) -> BoxRes<()> + Send + Sync>;
 
+/// Merge headers in order, treating names as case insensitive. Pass provider
+/// defaults first and account overrides last, as for HTTP header insertion.
+pub fn merge_account_headers<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::<String, String>::new();
+    // Keep the last spelling and value, matching HeaderMap insertion order.
+    for (name, value) in entries {
+        headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+        headers.insert(name.clone(), value.clone());
+    }
+    headers
+}
+
 #[derive(Clone)]
 pub struct ResolvedAccount {
     pub account_key: String,

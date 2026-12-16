@@ -117,7 +117,15 @@ for line in sys.stdin:
                 f.write(sid)
     elif method == "provider/stream_start":
         sid = params["stream_id"]
-        assert params["kind"] == "claude-sdk" and params["credential"]["token"] == "sk-good"
+        assert params["kind"] == "claude-sdk"
+        if params["credential"]["token"] == "sk-stale":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
+            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {
+                "stream_id": sid,
+                "error": {"kind": "http_status", "status": 401, "message": "expired"}
+            }})
+            continue
+        assert params["credential"]["token"] == "sk-good"
         sess = params["session"]
         msg_id = params["message"]
         model = params["model"]
@@ -462,6 +470,51 @@ assets:
         Event::TextDelta { delta, .. } if delta == "hello from process"
     )));
 
+    // A pre-stream auth refresh has its own one-shot allowance.
+    {
+        use crate::provider::{ProcessProvider, Provider as _, RetryConfig};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let (read, write) = (refreshed.clone(), refreshed.clone());
+        let provider = ProcessProvider::new(
+            "anthropic",
+            pk.clone(),
+            Some("claude-sdk"),
+            "https://api.anthropic.com/v1",
+            None,
+            ["claude-sub-1".into()],
+        )
+        .with_retry(RetryConfig {
+            max_attempts: 1,
+            ..Default::default()
+        })
+        .with_credential_resolver(Arc::new(move || {
+            let key = if read.load(Ordering::SeqCst) {
+                "sk-good"
+            } else {
+                "sk-stale"
+            };
+            Box::pin(async move { Ok((Some(RouteCredential::new(key, None)), false)) })
+        }))
+        .with_auth_refresher(Arc::new(move |_| {
+            assert!(!write.swap(true, Ordering::SeqCst));
+            Box::pin(async { Ok(()) })
+        }));
+        let mut request = make_req(BTreeMap::new());
+        request.model = ModelRef::new("claude-sub-1");
+        let events = provider
+            .stream(request, SessionId::new(), MessageId::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(refreshed.load(Ordering::SeqCst));
+        assert!(events.iter().all(Result::is_ok));
+    }
+
     // 5. Curated env forwarding: CLAUDE_CONFIG_DIR present, HYA_UNRELATED_SECRET absent.
     let env_events: Vec<Event> = router
         .stream(
@@ -609,7 +662,7 @@ for line in sys.stdin:
         msg_id = params["message"]
         token = (params.get("credential") or {}).get("token", "")
         base_url = params.get("base_url", "")
-        hdr = (params.get("headers") or {}).get("X-Relay-Slot", "")
+        hdr, = [v for k, v in params["headers"].items() if k.lower() == "x-relay-slot"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
         if token == "sk-acct-1":
             send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {
@@ -703,6 +756,16 @@ assets:
         None,
         ["claude-sonnet".to_owned()],
     )
+    .with_model_metadata([(
+        "claude-sonnet".into(),
+        crate::provider::ModelMetadata {
+            compat: crate::provider::ModelCompat {
+                headers: BTreeMap::from([("x-relay-slot".into(), "default".into())]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )])
     .with_retry(RetryConfig {
         max_attempts: 3,
         backoff_base: Duration::from_millis(5),
