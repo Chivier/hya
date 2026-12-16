@@ -1,3 +1,5 @@
+pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[arg(long, global = true)]
@@ -128,7 +130,7 @@ pub(crate) enum Action {
     },
     Attach {
         name: String,
-        #[arg(long,default_value_t=super::DEFAULT_WEB_PORT)]
+        #[arg(long,default_value_t=DEFAULT_WEB_PORT)]
         web_port: u16,
     },
 }

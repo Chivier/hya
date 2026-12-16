@@ -9,8 +9,7 @@ use serde::Deserialize;
 use crate::core_kernel::CoreError;
 use crate::engine::catalog_scope::{inert_catalog_dirs, trusted_workdir};
 use crate::engine::{BundleRefresh, CatalogScope, TurnBinding};
-use crate::server::ServerState;
-use crate::server::v2::V2Error;
+use crate::server::{ApiError, ServerState};
 use crate::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiagnostic};
 
 pub(crate) const SKILL_COMMAND_PREFIX: &str = "skill:";
@@ -311,7 +310,7 @@ pub(crate) async fn command_listing(
     st: &ServerState,
     place: &CatalogPlace,
     session: Option<SessionId>,
-) -> Result<(Vec<CommandInfo>, Vec<CommandDiagnostic>), V2Error> {
+) -> Result<(Vec<CommandInfo>, Vec<CommandDiagnostic>), ApiError> {
     let skills = match session {
         Some(s) => session_skill_listing(st, s, place).await.0,
         None => skill_listing(st, place).0,
@@ -402,7 +401,7 @@ pub(crate) async fn expand_session_prompt(
     place: &CatalogPlace,
     command: &str,
     arguments: &str,
-) -> Result<Option<String>, V2Error> {
+) -> Result<Option<String>, ApiError> {
     let s = command.starts_with(SKILL_COMMAND_PREFIX).then_some(session);
     Ok(command_listing(st, place, s)
         .await?

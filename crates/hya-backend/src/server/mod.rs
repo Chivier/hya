@@ -15,13 +15,12 @@ mod session_cache;
 mod support;
 mod v2;
 
-use std::sync::Arc;
-
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
 pub use crate::bundle_tooling::admin::{BundleControlError, BundleListing};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
+use runtime::SharedState;
 pub use runtime::{
     AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, ServerReloadControl,
     ServerStorage, ShutdownReason, StreamShutdown,
@@ -63,5 +62,3 @@ macro_rules! with_lock {
 pub(crate) use {str_enum, with_lock};
 
 pub(crate) use crate::app::lock_unpoison as lock;
-// Background drivers share the routing state. AppState owns handler cancellation.
-type SharedState = Arc<ServerState>;

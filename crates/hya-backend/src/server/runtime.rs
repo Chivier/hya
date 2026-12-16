@@ -1,6 +1,5 @@
 //! Consolidated server runtime: infra, host guard, ephemeral reaper, run registry, busy index, state.
 
-use super::SharedState;
 use super::session_cache::{SessionCache, SessionParents};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -668,6 +667,9 @@ with_lock!(SessionWatchers, |s| &s.0.watches => {
         if w.get(&c.session).is_some_and(|e| Self::matches(Some(e), c)) { w.remove(&c.session); }
     }
 });
+
+// Background drivers share the routing state. AppState owns handler cancellation.
+pub(super) type SharedState = Arc<ServerState>;
 
 fn spawn_reaper(state: SharedState) {
     let Some(mut checks) = state.watchers.claim_receiver() else {

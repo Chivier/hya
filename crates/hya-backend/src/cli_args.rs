@@ -13,7 +13,7 @@ use hya_native_v3_wire::domain::SessionId;
 
 pub(crate) mod remote;
 
-pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
+pub(crate) use remote::DEFAULT_WEB_PORT;
 pub(crate) const DEFAULT_PROXY_BIND: &str = "0.0.0.0:8766";
 pub(crate) const DEFAULT_LISTEN: &str = "127.0.0.1:0";
 

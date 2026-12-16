@@ -3,7 +3,7 @@ mod launch;
 mod reload;
 
 pub(crate) use launch::{DaemonSpec, Ready, open_log, start, take_ready_fd, unix_ms};
-use launch::{pid_text, start_with_relay, upgrade_with_relay};
+use launch::{EXIT_DB_IN_USE, POLL, pid_text, start_with_relay, upgrade_with_relay};
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -42,9 +42,7 @@ use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build
 use crate::signals::Signals;
 use crate::store::{DatabasePaths, DelegatedWriteTransport, MigrationCompat, SessionStore};
 
-pub(crate) const EXIT_DB_IN_USE: i32 = 75;
 pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_millis(100);
 
 pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();

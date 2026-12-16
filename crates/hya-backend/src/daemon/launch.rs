@@ -11,12 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_daemon::discovery::Discovery;
 
-use super::{EXIT_DB_IN_USE, POLL};
 use crate::cli_args::RelayFlags;
 use crate::discovery::{holder, running};
 use crate::relay;
 use crate::store::DatabasePaths;
 
+/// The launching process retries discovery if the child found an existing writer.
+pub(super) const EXIT_DB_IN_USE: i32 = 75;
+pub(super) const POLL: Duration = Duration::from_millis(100);
 const READY_FD_ENV: &str = "HYA_READY_FD";
 /// The readiness pipe a spawning `hya server start` passed in
 /// [`READY_FD_ENV`], taken by [`take_ready_fd`] at process start.
