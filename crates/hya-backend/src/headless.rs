@@ -501,17 +501,28 @@ async fn routed_exec(
     let id = if let Some(ex) = session {
         ex
     } else if cont {
-        sdk.list_sessions(None)
-            .await
-            .map_err(sdk_err)?
-            .sessions
-            .into_iter()
-            .filter(|s| s.parent.is_empty() && s.workdir == wd)
-            .max_by_key(|s| {
+        let mut page = None;
+        let mut latest = None;
+        loop {
+            let resp = sdk.list_sessions(page).await.map_err(sdk_err)?;
+            let roots = resp
+                .sessions
+                .into_iter()
+                .filter(|s| s.parent.is_empty() && s.workdir == wd);
+            latest = latest.into_iter().chain(roots).max_by_key(|s| {
                 s.time_created
                     .as_ref()
                     .map_or((0, 0), |t| (t.seconds, t.nanos))
-            })
+            });
+            let Some(info) = resp.page.filter(|p| p.has_more) else {
+                break;
+            };
+            page = Some(pb::PageRequest {
+                cursor: info.next_cursor,
+                ..Default::default()
+            });
+        }
+        latest
             .map(|s| s.id)
             .with_context(|| format!("no active session found for {wd} to --continue"))?
     } else {
