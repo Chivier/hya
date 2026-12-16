@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolicy};
-use crate::bundle::prepare::{arrays_without_items, prepare_package};
+use crate::app::bundle_registry::LoadedBundleRegistryRecord;
+use crate::bundle::prepare::arrays_without_items;
 use crate::bundle::{
     Bundle, BundleSource, PreparedCatalog, SourceFile, all_resources, inspect_public_package,
 };
@@ -18,9 +18,12 @@ use clap::{Subcommand, ValueEnum};
 use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
+mod dispatch;
 pub(crate) mod install;
 pub(crate) mod retirement;
-use super::admin::install_policy;
+#[cfg(test)]
+pub(crate) use dispatch::run;
+pub(crate) use dispatch::run_with_selection;
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WriteScope {
@@ -257,10 +260,10 @@ fn report_refresh_errors_for(
             eprintln!("warning: {msg}");
         }
     }
-    check(
-        fail.is_empty(),
-        format!("backend bundle refresh failed:\n  {}", fail.join("\n  ")),
-    )
+    if !fail.is_empty() {
+        bail!("backend bundle refresh failed:\n  {}", fail.join("\n  "));
+    }
+    Ok(())
 }
 fn report_refresh_errors(
     id: Option<&str>,
@@ -576,193 +579,6 @@ fn find_secret(text: &str) -> Option<&'static str> {
     None
 }
 
-#[cfg(test)]
-pub(crate) async fn run(cmd: BundleCommand, db: String, fb: &FindBackend) -> anyhow::Result<()> {
-    run_inner(cmd, db, fb, None, false).await
-}
-pub(crate) async fn run_with_selection(
-    cmd: BundleCommand,
-    db: String,
-    fb: &FindBackend,
-    sel: &crate::bundle::BuiltinBundleSelection,
-    pure: bool,
-) -> anyhow::Result<()> {
-    crate::app::bundle_registry::show_notices_here();
-    run_inner(cmd, db, fb, Some(sel), pure).await
-}
-async fn run_inner(
-    cmd: BundleCommand,
-    db: String,
-    fb: &FindBackend,
-    sel: Option<&crate::bundle::BuiltinBundleSelection>,
-    pure: bool,
-) -> anyhow::Result<()> {
-    use crate::bundle_tooling::registry as reg;
-    match cmd {
-        BundleCommand::Install {
-            packages,
-            no_deps,
-            claude,
-            profile,
-            registry,
-            sigstore,
-            require_official,
-            from_source,
-            auto_toolchain,
-            overwrite,
-            scope,
-            yes,
-            profile_setup,
-        } => {
-            install::install_targets(
-                packages,
-                install::TargetOpts {
-                    claude,
-                    profile,
-                    registry,
-                    sigstore,
-                    from_source,
-                    auto_toolchain,
-                    no_deps,
-                    roots: Vec::new(),
-                },
-                &install::RegOpts {
-                    policy: install_policy(overwrite),
-                    scope,
-                    require_official,
-                    yes,
-                    profile_setup: Some(profile_setup),
-                    cli_activation: Some((&db, fb)),
-                },
-            )
-            .await
-        }
-        BundleCommand::Registry(c) => install::reg_manage(c).await,
-        BundleCommand::Upgrade {
-            name,
-            registry,
-            yes,
-            retired_only,
-            ..
-        } => {
-            let retired = retirement::check(name.as_deref(), registry.as_deref(), &db, fb).await;
-            if retired_only || name.as_ref().is_some_and(|id| retired.contains(id)) {
-                return Ok(());
-            }
-            install::reg_upgrade(
-                name.as_deref(),
-                registry.as_deref(),
-                &retired,
-                &install::RegOpts {
-                    policy: NamespaceInstallPolicy::UpgradeNativeAbi,
-                    scope: WriteScope::User,
-                    require_official: false,
-                    yes,
-                    profile_setup: None,
-                    cli_activation: Some((&db, fb)),
-                },
-            )
-            .await
-        }
-        BundleCommand::Mirror {
-            profile,
-            target,
-            out,
-            registry,
-        } => {
-            let mut st = reg::ArtifactTarget::current()?;
-            st.target = target;
-            reg::mirror_profile(
-                &reg::RegistryConfig::load()?.clients(registry.as_deref())?,
-                &profile,
-                &st,
-                &out,
-            )
-            .await
-        }
-        BundleCommand::Enable { name } => set_enabled(&name, true, &db, fb).await,
-        BundleCommand::Disable { name } => set_enabled(&name, false, &db, fb).await,
-        BundleCommand::Refresh => refresh_daemon(&db, None, fb).await,
-        BundleCommand::List { scope, json } => install::list(scope, sel, pure, json).await,
-        BundleCommand::Search {
-            query,
-            remote,
-            installed,
-            registry,
-            scope,
-            json,
-        } => {
-            if remote || registry.is_some() {
-                install::reg_search(&query, registry.as_deref(), installed, scope, json).await
-            } else {
-                install::search(&query, scope, sel, installed, pure, json).await
-            }
-        }
-        BundleCommand::Remove { name, scope, yes } => {
-            install::remove(&name, scope, yes, &db, fb).await
-        }
-        BundleCommand::Pack { source, output } => pack(&source, &output),
-        BundleCommand::Verify {
-            package,
-            conformance,
-            conformance_worker,
-            overwrite,
-            strict,
-            protocol_smoke,
-            scope,
-            json,
-        } => {
-            if conformance {
-                return tokio::task::spawn_blocking(move || {
-                    verify_conformance(&package, conformance_worker)
-                })
-                .await?;
-            }
-            verify(
-                &package,
-                install_policy(overwrite),
-                scope,
-                strict,
-                protocol_smoke,
-                json,
-            )
-            .await
-        }
-        BundleCommand::Info {
-            target,
-            registry,
-            scope,
-            json,
-        } => {
-            if registry.is_some() {
-                return install::reg_info(&target, registry.as_deref()).await;
-            }
-            if target.ends_with(".hyabundle") && Path::new(&target).is_file() {
-                return install::info_file(Path::new(&target), json);
-            }
-            match install::info(&target, scope, sel, json).await {
-                Err(e)
-                    if scope == ReadScope::All
-                        && reg::qualified_id(&target).is_ok()
-                        && matches!(
-                            e.downcast_ref(),
-                            Some(
-                                crate::app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
-                            )
-                        ) =>
-                {
-                    install::reg_info(&target, None).await
-                }
-                other => other,
-            }
-        }
-        BundleCommand::Schema {
-            target,
-            scope,
-            json,
-        } => install::schema(&target, scope, json).await,
-    }
-}
 async fn set_enabled(id: &str, en: bool, db: &str, fb: &FindBackend) -> anyhow::Result<()> {
     let profile = crate::app::config::state_profile()?;
     bundle_admin::set_enabled(&profile, id, en).await?;
@@ -945,125 +761,6 @@ async fn stage_claude_source(src: &Path) -> anyhow::Result<PathBuf> {
     fs::write(&p, bytes)?;
     Ok(p)
 }
-async fn verify(
-    pkg: &Path,
-    policy: NamespaceInstallPolicy,
-    scope: WriteScope,
-    strict: bool,
-    smoke: bool,
-    json: bool,
-) -> anyhow::Result<()> {
-    let (fmt, src_dig, prep_dig, public, smoke_st) = if pkg.is_dir() {
-        let src = BundleSource::read_directory(pkg)?;
-        let prep = prepare_package(src.clone())?;
-        let [b] = prep.bundles() else {
-            bail!("bundle source must contain one bundle");
-        };
-        let arch = write_public_package(&src)?;
-        if crate::tool_loader::is_v3_bundle(b) {
-            crate::tool_loader::load_bundle_v3(b)?;
-        }
-        install::report_self_check(bundle_admin::run_check(pkg, b).await?);
-        check_tool_arrays(b, strict)?;
-        if strict {
-            check(
-                arch == write_public_package(&src)?,
-                "strict check failed: non-deterministic pack",
-            )?;
-            verify_strict(b, Some(pkg), &[])?;
-        }
-        let sm = if smoke {
-            Some(run_protocol_smoke(&prep, b, Some(pkg), None).await?)
-        } else {
-            None
-        };
-        (
-            "source",
-            None,
-            prep.digest().to_owned(),
-            bundle_admin::stage_and_inspect(&arch)?,
-            sm,
-        )
-    } else {
-        let public = bundle_admin::inspect_installable(pkg)?;
-        let [b] = public.prepared.bundles() else {
-            bail!("package must contain one bundle");
-        };
-        if let Some(art) = b.runtime().and_then(|r| r.native_artifact.as_ref()) {
-            check(
-                art.target == crate::version::TARGET,
-                format!(
-                    "target mismatch: {} vs {}",
-                    art.target,
-                    crate::version::TARGET
-                ),
-            )?;
-            crate::tool_loader::check_bundle_v3_compatibility(b)?;
-        }
-        install::report_self_check(bundle_admin::run_install_check(&public).await?);
-        check_tool_arrays(b, strict)?;
-        if strict {
-            verify_strict(b, None, &public.files)?;
-        }
-        let sm = if smoke {
-            Some(run_protocol_smoke(&public.prepared, b, None, Some(&public.files)).await?)
-        } else {
-            None
-        };
-        (
-            "public-v1",
-            Some(hex::encode(public.source_digest)),
-            public.prepared.digest().to_owned(),
-            public,
-            sm,
-        )
-    };
-    let (b, reg) = (
-        &public.prepared.bundles()[0],
-        if scope == WriteScope::User {
-            bundle_admin::existing_registry().await?
-        } else {
-            None
-        },
-    );
-    let (id, prev) = (
-        b.identity(),
-        install::preview_install(&public, policy, scope, reg.as_ref()).await?,
-    );
-    let act = install::action_label(&prev.action);
-    if json {
-        let mut obj = serde_json::json!({"name": id.id, "version": id.version, "format": fmt, "kind": b.kind().as_str(), "prepared_digest": prep_dig, "scope": scope.as_str(), "target": prev.target, "action": act, "removes": prev.displaced, "strict": strict.then_some("passed"), "protocol_smoke": smoke_st});
-        if let Some(sd) = src_dig {
-            obj["source_digest"] = sd.into();
-        }
-        crate::cli_io::print_json(&obj)?;
-    } else {
-        println!(
-            "verified {} {}\nformat={fmt}\nkind={}",
-            id.id,
-            id.version,
-            b.kind().as_str()
-        );
-        if let Some(sd) = src_dig {
-            println!("source_digest={sd}");
-        }
-        println!(
-            "prepared_digest={prep_dig}\nscope={}\ntarget={}\naction={act}",
-            scope.as_str(),
-            prev.target
-        );
-        for d in prev.displaced {
-            println!("removes={d}");
-        }
-        if strict {
-            println!("strict=passed");
-        }
-        if let Some(s) = smoke_st {
-            println!("protocol_smoke={s}");
-        }
-    }
-    Ok(())
-}
 async fn run_protocol_smoke(
     prep: &PreparedCatalog,
     b: &Bundle,
@@ -1122,40 +819,29 @@ async fn run_protocol_smoke(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let (prog, args) = cmd.split_first().context("empty process command")?;
-    let mut envs = vec![
-        ("HYA_BUNDLE_ROOT", root.to_string_lossy().into_owned()),
-        ("CLAUDE_PLUGIN_ROOT", root.to_string_lossy().into_owned()),
-        (
-            "HYA_BUNDLE_CONFIG_FILE",
-            cfg_file.to_string_lossy().into_owned(),
-        ),
-        (
-            "HYA_BUNDLE_CONFIG_DIR",
-            cfg_dir.to_string_lossy().into_owned(),
-        ),
-    ];
     let declares_providers = b.runtime().is_some_and(|r| {
         r.capabilities
             .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
-    for k in ["PATH", "HOME"] {
-        if let Ok(v) = std::env::var(k) {
-            envs.push((k, v));
-        }
-    }
-    if declares_providers {
-        for &k in crate::app::bundle_runtime::PROVIDER_FORWARDED_ENV {
-            if k != "HOME"
-                && let Ok(v) = std::env::var(k)
-            {
-                envs.push((k, v));
-            }
-        }
-    }
+    let forwarded = crate::app::bundle_runtime::PROVIDER_FORWARDED_ENV
+        .iter()
+        .copied()
+        .filter(|&k| declares_providers && k != "HOME");
+    let envs = ["PATH", "HOME"]
+        .into_iter()
+        .chain(forwarded)
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)));
     let mut child = tokio::process::Command::new(prog)
         .args(args)
         .current_dir(&root)
         .env_clear()
+        .env("HYA_BUNDLE_ROOT", root.to_string_lossy().as_ref())
+        .env("CLAUDE_PLUGIN_ROOT", root.to_string_lossy().as_ref())
+        .env(
+            "HYA_BUNDLE_CONFIG_FILE",
+            cfg_file.to_string_lossy().as_ref(),
+        )
+        .env("HYA_BUNDLE_CONFIG_DIR", cfg_dir.to_string_lossy().as_ref())
         .envs(envs)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1192,83 +878,7 @@ async fn run_protocol_smoke(
         );
     }
     let reply: serde_json::Value = serde_json::from_str(line.trim())?;
-    check(
-        reply["jsonrpc"] == "2.0" && reply["id"] == 1 && reply.get("error").is_none(),
-        format!("invalid reply: {reply}"),
-    )?;
-    let res = reply["result"].as_object().context("missing `result`")?;
-    check(
-        res.get("protocol_version").and_then(|v| v.as_u64()) == Some(1),
-        "expected protocol_version 1",
-    )?;
-    check(
-        !res.get("plugin")
-            .and_then(|p| p["id"].as_str())
-            .unwrap_or_default()
-            .trim()
-            .is_empty(),
-        "missing `plugin.id`",
-    )?;
-    let mut act_tools = BTreeSet::new();
-    for t in res
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let name = t["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("tool missing name")?;
-        check(
-            t["inputSchema"]["type"].as_str() == Some("object"),
-            format!("tool `{name}` schema must be object"),
-        )?;
-        act_tools.insert(name.to_string());
-    }
-    let names = |k| {
-        res.get(k)
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v["name"].as_str().map(String::from))
-            .collect::<BTreeSet<_>>()
-    };
-    let (dec_tools, dec_hooks, dec_apis): (BTreeSet<_>, BTreeSet<_>, BTreeSet<_>) = (
-        b.tools().iter().map(|t| t.local_id.clone()).collect(),
-        b.hooks().iter().map(|h| h.local_id.clone()).collect(),
-        prep.bundle_apis(id).iter().map(|a| a.id.clone()).collect(),
-    );
-    check(
-        dec_tools == act_tools && dec_hooks == names("hooks") && dec_apis == names("apis"),
-        "protocol smoke declaration mismatch",
-    )?;
-    let plugin_id = res
-        .get("plugin")
-        .and_then(|p| p["id"].as_str())
-        .unwrap_or(id.as_str());
-    let act_providers: Vec<crate::plugin::messages::ProviderKindInfo> = match res.get("providers") {
-        Some(v) => serde_json::from_value(v.clone())
-            .context("protocol smoke: invalid `providers` declaration")?,
-        None => Vec::new(),
-    };
-    crate::plugin::messages::PluginContributionSet {
-        providers: act_providers.clone(),
-        ..Default::default()
-    }
-    .validate(plugin_id)
-    .map_err(|e| anyhow::anyhow!("protocol smoke: invalid provider declaration: {e}"))?;
-    if declares_providers {
-        check(
-            !act_providers.is_empty(),
-            "protocol smoke: bundle declares `capabilities: [providers]` but `initialize` returned no providers",
-        )?;
-    } else {
-        check(
-            act_providers.is_empty(),
-            "protocol smoke: `initialize` returned `providers` without `capabilities: [providers]`",
-        )?;
-    }
+    let (tools, hooks, apis) = validate_initialize(&reply, prep, b, declares_providers)?;
     let _ = stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":{}}\n")
         .await;
@@ -1291,18 +901,85 @@ async fn run_protocol_smoke(
             err_task.await.unwrap_or_default().trim()
         ),
     )?;
-    Ok(format!(
-        "passed (tools={} hooks={} apis={})",
-        dec_tools.len(),
-        dec_hooks.len(),
-        dec_apis.len()
-    ))
+    Ok(format!("passed (tools={tools} hooks={hooks} apis={apis})"))
+}
+
+fn validate_initialize(
+    reply: &serde_json::Value,
+    prep: &PreparedCatalog,
+    b: &Bundle,
+    declares_providers: bool,
+) -> anyhow::Result<(usize, usize, usize)> {
+    let id = &b.identity().id;
+    if reply["jsonrpc"] != "2.0" || reply["id"] != 1 || reply.get("error").is_some() {
+        bail!("invalid reply: {reply}");
+    }
+    let res = reply["result"].as_object().context("missing `result`")?;
+    check(
+        res.get("protocol_version").and_then(|v| v.as_u64()) == Some(1),
+        "expected protocol_version 1",
+    )?;
+    let plugin_id = res
+        .get("plugin")
+        .and_then(|p| p["id"].as_str())
+        .unwrap_or_default();
+    check(!plugin_id.trim().is_empty(), "missing `plugin.id`")?;
+    let items = |key: &str| {
+        res.get(key)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let mut act_tools = BTreeSet::new();
+    for t in items("tools") {
+        let name = t["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("tool missing name")?;
+        if t["inputSchema"]["type"].as_str() != Some("object") {
+            bail!("tool `{name}` schema must be object");
+        }
+        act_tools.insert(name);
+    }
+    let names = |key| {
+        items(key)
+            .filter_map(|v| v["name"].as_str())
+            .collect::<BTreeSet<_>>()
+    };
+    let dec_tools: BTreeSet<_> = b.tools().iter().map(|t| t.local_id.as_str()).collect();
+    let dec_hooks: BTreeSet<_> = b.hooks().iter().map(|h| h.local_id.as_str()).collect();
+    let dec_apis: BTreeSet<_> = prep.bundle_apis(id).iter().map(|a| a.id.as_str()).collect();
+    check(
+        dec_tools == act_tools && dec_hooks == names("hooks") && dec_apis == names("apis"),
+        "protocol smoke declaration mismatch",
+    )?;
+    let declared = crate::plugin::messages::PluginContributionSet {
+        providers: match res.get("providers") {
+            Some(v) => serde_json::from_value(v.clone())
+                .context("protocol smoke: invalid `providers` declaration")?,
+            None => Vec::new(),
+        },
+        ..Default::default()
+    };
+    declared
+        .validate(plugin_id)
+        .map_err(|e| anyhow::anyhow!("protocol smoke: invalid provider declaration: {e}"))?;
+    check(
+        declares_providers != declared.providers.is_empty(),
+        if declares_providers {
+            "protocol smoke: bundle declares `capabilities: [providers]` but `initialize` returned no providers"
+        } else {
+            "protocol smoke: `initialize` returned `providers` without `capabilities: [providers]`"
+        },
+    )?;
+    Ok((dec_tools.len(), dec_hooks.len(), dec_apis.len()))
 }
 
 #[cfg(test)]
 mod verify_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::bundle::prepare::prepare_package;
     use crate::bundle_tooling::package::{native_library_fixture, validate_native_library_bytes};
     #[tokio::test]
     async fn verify_strict_descriptors_secrets_and_native_headers() {
