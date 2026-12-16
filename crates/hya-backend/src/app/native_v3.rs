@@ -338,46 +338,30 @@ fn load_raw(
     Ok(loaded)
 }
 
-/// Preserve the legacy defaults at the RPC boundary.
-struct OfflineCompat<T>(T);
-
-impl<T: super::bundle_cli::OfflineCatalogRead> crate::tool::host_runtime::HostRuntime
-    for OfflineCompat<T>
-{
-    fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
-        self.0.get_bundle(id)
+/// Offline callers can supply a catalog only. Use the normal unconfigured
+/// behavior for all other capabilities, including extension dispatch.
+pub(super) fn offline_ports(
+    host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
+) -> crate::tool::host_runtime::ports::HostPorts {
+    use crate::tool::host_runtime::{NoHost, ports::HostPorts};
+    HostPorts {
+        catalog: Arc::new(host),
+        ..HostPorts::from_runtime(Arc::new(NoHost))
     }
-    fn bundle_config<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Value, HostError>> {
-        self.0.bundle_config(id)
-    }
-    fn runtime_context(
-        &self,
-    ) -> BoxFuture<'_, Result<Option<crate::tool::host_runtime::HostRuntimeContext>, HostError>>
-    {
-        self.0.runtime_context()
-    }
-    fn resolve_scope_catalog<'a>(
-        &'a self,
-        session: Option<SessionId>,
-        directory: Option<&'a std::path::Path>,
-    ) -> BoxFuture<'a, Result<crate::tool::host_runtime::ScopeCatalogSnapshot, HostError>> {
-        self.0.resolve_scope_catalog(session, directory)
-    }
-}
-
-pub(super) fn offline_host(
-    host: impl super::bundle_cli::OfflineCatalogRead + 'static,
-) -> Arc<dyn crate::tool::host_runtime::HostRuntime> {
-    Arc::new(OfflineCompat(host))
 }
 
 pub(super) fn load_read_only(
     bundle: &Bundle,
-    host: impl super::bundle_cli::OfflineCatalogRead + 'static,
+    host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
     let loaded = crate::tool_loader::load_bundle_v3_with_host(
         bundle,
-        crate::tool_loader::runtime_host_rpc(&bundle.identity().id, offline_host(host), None),
+        crate::tool_loader::runtime_host_rpc_with_ports(
+            &bundle.identity().id,
+            offline_ports(host),
+            None,
+            None,
+        ),
     )?;
     loaded.manage_services_externally();
     Ok(loaded)
@@ -1695,3 +1679,5 @@ impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
 #[cfg(test)]
 #[path = "native_v3_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::prepared as test_host_catalog;

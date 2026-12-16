@@ -72,7 +72,7 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     generation.loaded.shutdown().await;
 }
 
-fn prepared() -> &'static PreparedCatalog {
+pub(in crate::app) fn prepared() -> &'static PreparedCatalog {
     static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| prepare_host_peer(1))
 }

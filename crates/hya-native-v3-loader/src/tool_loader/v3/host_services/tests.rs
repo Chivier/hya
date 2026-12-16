@@ -755,3 +755,65 @@ async fn replay_advances_over_a_filtered_page_and_deduplicates_live_events() {
     drop(tx);
     assert!(obs.next().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn interaction_failure_is_dispatched_once_and_keeps_the_calling_bundle() {
+    use abi::{HostError, HostRuntime as _, ports::Call};
+
+    #[derive(Default)]
+    struct Queue(AtomicUsize);
+    impl ports::Interactions for Queue {
+        fn list_interactions<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<SessionId>,
+        ) -> Call<'a, Vec<abi::PendingInteraction>> {
+            unreachable!()
+        }
+        fn respond_interaction<'a>(
+            &'a self,
+            caller: &'a str,
+            request: abi::InteractionResponse,
+        ) -> Call<'a, ()> {
+            assert_eq!((caller, request.id.as_str()), ("test/caller", "request"));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(HostError::NotFound("unknown interaction".into())) })
+        }
+    }
+    let queue = Arc::new(Queue::default());
+    let ports = ports::HostPorts {
+        interactions: queue.clone(),
+        ..ports::HostPorts::from_runtime(Arc::new(abi::NoHost))
+    };
+    let request = || abi::InteractionResponse {
+        id: "request".into(),
+        reply: None,
+    };
+    let direct = ports
+        .interactions
+        .respond_interaction("test/caller", request())
+        .await;
+    assert_eq!(queue.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ports.respond_interaction("test/caller", request()).await,
+        direct
+    );
+    assert!(matches!(direct, Err(HostError::NotFound(_))));
+    assert_eq!(queue.0.load(Ordering::SeqCst), 2);
+    let rpc = runtime_host_rpc_with_ports("test/caller", ports, None, None);
+    let call = Incoming::for_test(CallOptions {
+        interface_id: interactions::ID,
+        method_id: interactions::RESPOND_INTERACTION.id.method,
+        encoding: ENCODING_PROTOJSON,
+        context_token: 0,
+        budget_ns: 0,
+        deadline_mono_ns: 0,
+    });
+    let pkt = Request::new(h::RespondInteractionRequest {
+        id: "request".into(),
+        ..Default::default()
+    });
+    let reply = rpc.dispatch.unwrap()(call, pkt.encode(ENCODING_PROTOJSON).unwrap()).await;
+    assert_eq!(reply.code, STATUS_NOT_FOUND);
+    assert_eq!(queue.0.load(Ordering::SeqCst), 3);
+}

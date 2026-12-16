@@ -101,56 +101,6 @@ pub(crate) struct HostControls {
     pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
-fn permission_interaction(v: PermissionRequestView) -> Option<PendingInteraction> {
-    Some(PendingInteraction {
-        id: v.id,
-        session: v.session?,
-        kind: InteractionKind::Permission {
-            action: v.action,
-            resource: v.resource,
-            always: v.always,
-            tool: v.tool.map(|t| (t.name, t.input)),
-            follower_count: v.follower_count,
-            group: v.group.map(|g| json!(g)),
-        },
-    })
-}
-fn question_interaction(v: QuestionRequestView) -> PendingInteraction {
-    PendingInteraction {
-        id: v.id,
-        session: v.session,
-        kind: InteractionKind::Question(json!(v.questions)),
-    }
-}
-fn interaction_observation(snapshot: InteractionSnapshot) -> Option<(SessionId, Value)> {
-    match snapshot {
-        InteractionSnapshot::Permission(p) => {
-            let p = *p;
-            let session = p.session?;
-            let mut payload = json!({
-                "id": p.id, "session": session, "type": "permission",
-                "action": p.action, "resource": p.resource, "always": p.always,
-                "follower_count": p.follower_count,
-            });
-            if let Some(tool) = p.tool {
-                payload["tool"] = json!(tool.name);
-                payload["input"] = tool.input;
-            }
-            if let Some(group) = p.group {
-                payload["group"] = json!(group);
-            }
-            Some((session, payload))
-        }
-        InteractionSnapshot::Question(q) => Some((
-            q.session,
-            json!({
-                "id": q.id, "session": q.session, "type": "question",
-                "questions": q.questions, "follower_count": 0,
-            }),
-        )),
-    }
-}
-
 struct HostContextFuture<F> {
     handle: tokio::runtime::Handle,
     future: std::mem::ManuallyDrop<F>,
@@ -368,96 +318,12 @@ impl AppHostRuntime {
         ports::HostPorts {
             sessions: self.clone(),
             feed: self.clone(),
+            catalog: self.clone(),
+            agents: self.clone(),
+            authorization: self.clone(),
+            interactions: self.clone(),
             ..ports::HostPorts::from_runtime(self.clone())
         }
-    }
-
-    pub(crate) fn attach_interactions(
-        self: &Arc<Self>,
-        controls: &HostControls,
-        handlers: &super::tasks::TaskGroup,
-    ) {
-        if self.interactions.set(controls.clone()).is_err() {
-            return;
-        }
-        for rx in [
-            controls.permissions.subscribe(),
-            controls.questions.subscribe(),
-        ] {
-            handlers.spawn(Self::observe_interactions(Arc::downgrade(self), rx));
-        }
-    }
-
-    async fn observe_interactions(host: Weak<Self>, mut rx: PendingReceiver) {
-        use tokio::sync::broadcast::error::RecvError;
-        loop {
-            let (point, snapshot) = match rx.recv().await.map(Arc::unwrap_or_clone) {
-                Ok(PendingEvent::PermissionRequested(v)) => (
-                    "interaction.requested",
-                    InteractionSnapshot::Permission(Box::new(v)),
-                ),
-                Ok(PendingEvent::QuestionRequested(v)) => {
-                    ("interaction.requested", InteractionSnapshot::Question(v))
-                }
-                Ok(PendingEvent::Resolved {
-                    snapshot: Some(v), ..
-                }) => ("interaction.resolved", v),
-                Ok(_) => continue,
-                Err(RecvError::Lagged(dropped)) => {
-                    tracing::warn!(dropped, "interaction observation receiver lagged");
-                    continue;
-                }
-                Err(RecvError::Closed) => break,
-            };
-            let Some(host) = host.upgrade() else {
-                break;
-            };
-            if let Some((session, payload)) = interaction_observation(snapshot)
-                && let Ok(engine) = host.engine()
-            {
-                engine
-                    .observe_pending_interaction(session, point, &payload)
-                    .await;
-            }
-        }
-    }
-
-    pub(super) async fn interaction_scope(
-        &self,
-        bundle: &str,
-        session: SessionId,
-    ) -> Option<Option<AgentName>> {
-        let engine = self.engine().ok()?;
-        let mut seen = std::collections::HashSet::new();
-        let mut current = Some(session);
-        let mut active_agent = None;
-        while let Some(id) = current.filter(|id| seen.insert(*id)) {
-            let meta = ports::SessionRead::session_metadata(self, id)
-                .await
-                .ok()
-                .flatten()?;
-            if id == session {
-                active_agent.clone_from(&meta.agent);
-            }
-            if meta
-                .metadata
-                .get(INTERACTION_STARTERS_KEY)
-                .and_then(Value::as_array)
-                .is_some_and(|starters| starters.iter().any(|b| b.as_str() == Some(bundle)))
-            {
-                return Some(active_agent);
-            }
-            if let Some(agent) = meta.agent.as_ref()
-                && let Ok(binding) = engine.acquire_session_catalog(id).await
-                && binding
-                    .resolve_agent(agent.as_str())
-                    .is_some_and(|d| d.origin.bundle_id() == Some(bundle))
-            {
-                return Some(active_agent);
-            }
-            current = meta.parent;
-        }
-        None
     }
 
     pub fn new(
@@ -670,77 +536,6 @@ impl AppHostRuntime {
             Ok(hooks)
         })
         .await
-    }
-
-    async fn session_workdir_strict(&self, session: SessionId) -> Result<PathBuf, HostError> {
-        let p = ports::SessionRead::read_projection(self, session).await?;
-        match (p.session.id, p.session.workdir.as_deref()) {
-            (Some(_), Some(wd)) => Ok(PathBuf::from(wd)),
-            _ => Err(HostError::NotFound(format!(
-                "Session `{session}` was not found"
-            ))),
-        }
-    }
-
-    fn resolve_member(
-        &self,
-        e: &SessionEngine,
-        b: &TurnBinding,
-        wd: &Path,
-        caller: Option<&AgentName>,
-        agent: &AgentName,
-        route: Option<&ResolvedModelRoute>,
-    ) -> Result<
-        (
-            AgentSpec,
-            Arc<[AgentDef]>,
-            crate::engine::AgentResourcePolicy,
-        ),
-        HostError,
-    > {
-        let def = match caller {
-            Some(c) => b
-                .resolve_agent_run(c.as_str(), agent.as_str())
-                .map_err(denied)?,
-            None => b
-                .resolve_agent(agent.as_str())
-                .ok_or_else(|| denied(format!("unknown agent `{}`", agent.as_str())))?,
-        };
-        let mut base = self.default_agent.clone();
-        base.workdir = wd.to_path_buf();
-        let mut spec = e
-            .agent_spec_for_binding(b, &base, def.stable_id)
-            .map_err(map_core)?;
-        let prov = e.provider_snapshot();
-        let servable = |m: &ModelRef| prov.router().resolve(m).is_some();
-        spec = apply_agent_model_preference(
-            spec,
-            &def,
-            b.agent_model_preference(def.stable_id),
-            &servable,
-        );
-        if let Some(m) =
-            resolve_configured_agent_model(&def.model_policy, &self.categories, &servable)
-        {
-            if m != spec.model && def.model_policy.reasoning.is_none() {
-                spec.reasoning = None;
-            }
-            spec.model = m;
-        }
-        if let Some(sel) = route.and_then(ResolvedModelRoute::selected) {
-            spec.model = sel.model.clone();
-            spec.reasoning = ReasoningEffort::parse(&sel.reasoning);
-        }
-        let roster = e
-            .agent_roster_for_binding(b, def.stable_id)
-            .map_err(map_core)?;
-        let res = e
-            .agent_resource_policy_for_binding(b, def.stable_id)
-            .map_err(map_core)?;
-        if let Some(env) = self.sidecar_environment.get() {
-            env.factory_for(b, def.stable_id).map_err(map_core)?;
-        }
-        Ok((spec, roster, res))
     }
 
     async fn spawn_session_inner(
@@ -1169,6 +964,9 @@ macro_rules! host_async {
 
 mod sessions;
 
+mod catalog;
+mod interactions;
+
 impl HostRuntime for AppHostRuntime {
     host_storage! {
         get_state(b: &'a str, s: &'a str, k: &'a str) -> Option<BundleStateEntry> => (&b, &s, &k);
@@ -1247,59 +1045,6 @@ impl HostRuntime for AppHostRuntime {
         spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, None, None, cancel).await }
         spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), started, cancel).await }
         run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, started, cancel).await }
-        list_interactions(bundle: &'a str, session: Option<SessionId>) -> Vec<PendingInteraction> {
-            let Some(queues) = self.interactions.get() else { return Ok(Vec::new()); };
-            let all = queues.permissions.list().await.into_iter().filter_map(permission_interaction)
-                .chain(queues.questions.list().await.into_iter().map(question_interaction));
-            let mut visible = Vec::new();
-            let mut scopes = std::collections::HashMap::new();
-            for interaction in all {
-                let id = interaction.session;
-                if session.is_some_and(|s| s != id) { continue; }
-                let allowed = match scopes.get(&id) { Some(allowed) => *allowed, None => {
-                    let allowed = self.interaction_scope(bundle, id).await.is_some();
-                    scopes.insert(id, allowed);
-                    allowed
-                } };
-                if allowed { visible.push(interaction); }
-            }
-            Ok(visible)
-        }
-        respond_interaction(bundle: &'a str, request: InteractionResponse) -> () {
-            use InteractionReply as Reply;
-            let queues = self.interactions.get().ok_or_else(|| HostError::Unavailable("pending interactions unavailable".into()))?;
-            let not_found = || HostError::NotFound("pending interaction".into());
-            let reply = request.reply.ok_or_else(|| bad("missing interaction reply"))?;
-            let session = match reply {
-                Reply::Permission { .. } => queues.permissions.session_for(&request.id).await,
-                Reply::Question { .. } => queues.questions.session_for(&request.id).await,
-            }.ok_or_else(not_found)?;
-            self.interaction_scope(bundle, session).await.ok_or_else(not_found)?;
-            let taken = match reply {
-                Reply::Permission { choice, feedback } => {
-                    let reply = match choice {
-                        PermissionChoice::Once => PermissionReply::Once,
-                        PermissionChoice::Always => PermissionReply::Always,
-                        PermissionChoice::Reject => PermissionReply::Reject,
-                        PermissionChoice::Invalid => return Err(bad("expected once, always or reject")),
-                    };
-                    let taken = queues.permissions.reply(session, &request.id, reply, feedback, queues.rules.as_deref()).await
-                        .map_err(|e| bad(e.message))?;
-                    if taken && matches!(reply, PermissionReply::Always) && queues.rules.is_some() {
-                        queues.metadata_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        super::control::publish_catalog_updated(&queues.catalog_updates, None);
-                    }
-                    Ok(taken)
-                }
-                Reply::Question { rejected: true, answers } => {
-                    if !answers.is_empty() { return Err(bad("a rejected question cannot contain answers")); }
-                    queues.questions.reject(session, &request.id).await
-                }
-                Reply::Question { answers, .. } => queues.questions.reply(session, &request.id, answers).await,
-            }.map_err(|e| bad(e.message))?;
-            if !taken { return Err(not_found()); }
-            Ok(())
-        }
         user_text(session: SessionId, text: String) -> String { self.engine()?.user_text_for(session, text).await.map_err(map_core) }
         complete(req: ModelCallRequest, cancel: CancellationToken) -> ModelCallResponse {
             let (model, mut rx) = open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?;
@@ -1331,75 +1076,6 @@ impl HostRuntime for AppHostRuntime {
                 providers: cat.providers().iter().map(|s| s.provider_id.clone()).collect(),
                 models, categories: self.categories.resolution_candidates().into_iter().collect(),
             })
-        }
-        get_agent(name: &'a AgentName, session: Option<SessionId>) -> Option<PreparedAgent> {
-            let b = match session {
-                Some(s) => self.engine()?.bind_session_runtime(s, &self.session_workdir_strict(s).await?).await.map_err(map_core)?,
-                None => self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core)?,
-            };
-            Ok(b.bundle_catalog().resolve_agent(name.as_str()).cloned())
-        }
-        bundle_config(bundle_id: &'a str) -> Value {
-            let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
-                let wd = &self.default_agent.workdir;
-                let scope = engine.catalog_scope_for_directory(Some(wd)).await.map_err(map_core)?;
-                engine.validate_scope_trust(wd, scope.roots()).map_err(map_core)?;
-                engine.runtime_registry().scope_overlay(&scope.key()).map_or_else(Default::default, |o| o.project_bundle_dirs.clone())
-            } else { Default::default() };
-            crate::app::bundle_config::BundleConfigResolver::new(self.config_file.clone(), project).read(bundle_id).map_err(|e| bad(format!("{e:#}")))
-        }
-        resolve_scope_catalog(session: Option<SessionId>, directory: Option<&'a Path>) -> ScopeCatalogSnapshot {
-            let engine = self.engine()?;
-            let (workdir, binding) = match (session, directory) {
-                (Some(s), _) => { let wd = self.session_workdir_strict(s).await?; let b = engine.bind_session_runtime(s, &wd).await.map_err(map_core)?; (wd, b) }
-                (None, Some(d)) => (d.to_path_buf(), engine.bind_root_runtime(d).await.map_err(map_core)?),
-                (None, None) => (PathBuf::new(), engine.bind_global_runtime().await.map_err(map_core)?),
-            };
-            let roots = binding.trusted_skill_roots().unwrap_or_default();
-            let trusted = crate::engine::catalog_scope::trusted_workdir(&workdir, binding.scope().roots(), roots).then_some(workdir.as_path());
-            let project_roots = crate::engine::catalog_scope::inert_catalog_dirs(trusted, roots).into_iter().map(Path::to_path_buf).collect();
-            let bundles = binding.bundle_catalog().bundles().iter()
-                .filter(|b| !b.agents().is_empty() || !b.extensions().is_empty())
-                .map(|b| crate::bundle::without_binary_payloads(b)).collect();
-            let base_fp = engine.runtime_semantic_fingerprint_v1(&binding).ok_or_else(|| unavail("runtime semantic fingerprint is unavailable"))?;
-            let prov = engine.provider_snapshot();
-            let mut h = Sha256::new();
-            h.update(base_fp);
-            let mut ids: BTreeSet<String> = binding.agent_catalog().spawnable(binding.agent_catalog().default_agent_id()).unwrap_or_default().into_iter().map(|d| d.stable_id.to_string()).collect();
-            ids.extend(binding.bundle_catalog().bundles().iter().flat_map(|b| b.agents()).map(|a| a.id.as_str().to_string()));
-            for id in &ids {
-                if let Some(d) = binding.resolve_agent(id) && d.model_policy.model.is_none() && d.model_policy.category.is_none()
-                    && let Some(m) = binding.agent_model_preference(d.stable_id).filter(|m| prov.router().resolve(m).is_some())
-                {
-                    h.update(d.stable_id.as_bytes()); h.update(b"="); h.update(m.as_str().as_bytes()); h.update(b"\0");
-                }
-            }
-            let runtime_fingerprint = h.finalize().iter().fold(String::with_capacity(64), |mut s, b| { use std::fmt::Write as _; let _ = write!(s, "{b:02x}"); s });
-            let diagnostics = engine.catalog_diagnostics(binding.scope()).await;
-            Ok(ScopeCatalogSnapshot { workdir, project_roots, bundles, runtime_fingerprint, diagnostics })
-        }
-        agent_call_options(session: SessionId, agent: &'a AgentName) -> Option<AgentCallOptions> {
-            let opt = self.engine()?.agent_call_options(session, agent.as_str()).await.map_err(map_core)?;
-            Ok(opt.map(|o| AgentCallOptions { system: o.system, model: o.model, reasoning: o.reasoning.map(|e| e.as_str().into()) }))
-        }
-        authorize_agent_run(session: SessionId, caller: &'a AgentName, agent: &'a AgentName) -> () {
-            let engine = self.engine()?;
-            if let Some(m) = self.session_metadata(session).await? && let Some(bound) = m.agent && bound != *caller {
-                return Err(denied(format!("caller `{caller}` does not match session `{session}` agent `{bound}`")));
-            }
-            let wd = self.session_workdir_strict(session).await?;
-            let b = match engine.active_turn_binding(session) { Some(p) => p, None => engine.bind_session_runtime(session, &wd).await.map_err(map_core)? };
-            self.resolve_member(&engine, &b, &wd, Some(caller), agent, None)?;
-            Ok(())
-        }
-        authorize_permission(action: crate::tool::Action, resource: crate::tool::Resource, tool: Option<&'a str>, read_only: bool) -> () {
-            let engine = self.engine()?;
-            let fb = if read_only { crate::tool::Mode::Allow } else { crate::tool::Mode::Ask };
-            let inv = tool.map(|n| crate::tool::Invocation::tool(n, fb));
-            let binding = match &resource { crate::tool::Resource::Path(p) => Some(engine.bind_root_runtime(Path::new(p)).await.map_err(denied)?), _ => None };
-            let plane = binding.as_ref().and_then(|b| b.scoped_permission()).unwrap_or_else(|| engine.permission_plane());
-            let plane = match &binding { Some(b) => plane.with_permission_workdir(b.workdir().to_path_buf()), None => plane.clone() };
-            plane.check_non_interactive(action, &resource, inv.as_ref()).await.map_err(denied)
         }
         invoke_hook(session: Option<SessionId>, point: &'a str, input: Value) -> Option<Value> {
             Ok(self.declared_hook_chain(session, point).await?.invoke_declared_in(session, point, input).await)
@@ -1447,22 +1123,6 @@ impl HostRuntime for AppHostRuntime {
         }
         publish_extension(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value) -> () {
             let _ = self.append_extension_event(session, bundle, kind, payload, None).await?; Ok(())
-        }
-        get_bundle(id: &'a str) -> Option<Bundle> {
-            let Ok(b) = self.on_host(async move { self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core) }).await else { return Ok(None); };
-            Ok(b.bundle_catalog().bundles().iter().find(|x| x.identity().id == id).map(|b| crate::bundle::without_binary_payloads(b)))
-        }
-        runtime_context() -> Option<HostRuntimeContext> {
-            if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(None); }
-            Ok(self.runtime_context.clone())
-        }
-        global_config() -> Value {
-            if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(Value::Null); }
-            self.on_host(async move {
-                let Ok(raw) = tokio::fs::read_to_string(&self.config_file).await else { return Ok(Value::Null); };
-                if raw.trim().is_empty() { return Ok(Value::Null); }
-                Ok(toml::from_str::<toml::Table>(&raw).ok().and_then(|v| serde_json::to_value(v).ok()).unwrap_or(Value::Null))
-            }).await
         }
         has_bundle(bundle_id: &'a str) -> bool { Ok(self.get_bundle(bundle_id).await?.is_some()) }
         invoke_bundle_api(call: BundleApiInvocation) -> BundleApiResult { self.invoke_api_with_offers(call).await.map(|(r, _)| r) }
@@ -1695,6 +1355,70 @@ impl HostRuntime for AppHostRuntime {
     }
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         ports::EventFeed::subscribe(self)
+    }
+    fn get_bundle<'a>(&'a self, id: &'a str) -> ports::Call<'a, Option<Bundle>> {
+        ports::OfflineCatalogRead::get_bundle(self, id)
+    }
+    fn bundle_config<'a>(&'a self, id: &'a str) -> ports::Call<'a, Value> {
+        ports::OfflineCatalogRead::bundle_config(self, id)
+    }
+    fn runtime_context<'a>(&'a self) -> ports::Call<'a, Option<HostRuntimeContext>> {
+        ports::OfflineCatalogRead::runtime_context(self)
+    }
+    fn resolve_scope_catalog<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        directory: Option<&'a Path>,
+    ) -> ports::Call<'a, ScopeCatalogSnapshot> {
+        ports::OfflineCatalogRead::resolve_scope_catalog(self, session, directory)
+    }
+    fn get_agent<'a>(
+        &'a self,
+        name: &'a AgentName,
+        session: Option<SessionId>,
+    ) -> ports::Call<'a, Option<PreparedAgent>> {
+        ports::AgentCatalog::get_agent(self, name, session)
+    }
+    fn global_config<'a>(&'a self) -> ports::Call<'a, Value> {
+        ports::AgentCatalog::global_config(self)
+    }
+    fn agent_call_options<'a>(
+        &'a self,
+        session: SessionId,
+        agent: &'a AgentName,
+    ) -> ports::Call<'a, Option<AgentCallOptions>> {
+        ports::AgentCatalog::agent_call_options(self, session, agent)
+    }
+    fn authorize_agent_run<'a>(
+        &'a self,
+        session: SessionId,
+        caller: &'a AgentName,
+        agent: &'a AgentName,
+    ) -> ports::Call<'a, ()> {
+        ports::Authorization::authorize_agent_run(self, session, caller, agent)
+    }
+    fn authorize_permission<'a>(
+        &'a self,
+        action: crate::tool::Action,
+        resource: crate::tool::Resource,
+        tool: Option<&'a str>,
+        read_only: bool,
+    ) -> ports::Call<'a, ()> {
+        ports::Authorization::authorize_permission(self, action, resource, tool, read_only)
+    }
+    fn list_interactions<'a>(
+        &'a self,
+        bundle: &'a str,
+        session: Option<SessionId>,
+    ) -> ports::Call<'a, Vec<PendingInteraction>> {
+        ports::Interactions::list_interactions(self, bundle, session)
+    }
+    fn respond_interaction<'a>(
+        &'a self,
+        bundle: &'a str,
+        request: InteractionResponse,
+    ) -> ports::Call<'a, ()> {
+        ports::Interactions::respond_interaction(self, bundle, request)
     }
 }
 
