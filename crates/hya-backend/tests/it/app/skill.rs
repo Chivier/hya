@@ -4,8 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::engine::skill_catalog::{
     discover, discover_skills_from_dirs_with_diagnostics, skill_dirs_for,
@@ -17,14 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::support::{EnvVarGuard, env_lock};
 
 fn tempdir() -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("hya-skill-it-{nanos}-{}-{id}", std::process::id()));
+    let dir = crate::common::fixture_path!("hya-skill-it-{nanos}-{pid}-{id}");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::canonicalize(&dir).unwrap()
 }
@@ -109,15 +100,10 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
 
 #[tokio::test]
 async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
-    crate::common::run_isolated_subproc(
-        "app_skill_root_fallback",
-        "app::skill::skill_tool_honors_root_fallback_precedence_and_workdir_discovery",
-        skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner,
-    )
-    .await;
-}
-
-async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner() {
+    crate::common::isolate!(
+        skill_tool_honors_root_fallback_precedence_and_workdir_discovery,
+        Some("app_skill_root_fallback")
+    );
     let first_root = tempdir();
     let second_root = tempdir();
     let second_dir = second_root.join("writer");
@@ -211,15 +197,10 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner(
 
 #[tokio::test]
 async fn skill_catalog_directory_order_uses_first_match() {
-    crate::common::run_isolated_subproc(
-        "app_skill_catalog_order",
-        "app::skill::skill_catalog_directory_order_uses_first_match",
-        skill_catalog_directory_order_uses_first_match_inner,
-    )
-    .await;
-}
-
-async fn skill_catalog_directory_order_uses_first_match_inner() {
+    crate::common::isolate!(
+        skill_catalog_directory_order_uses_first_match,
+        Some("app_skill_catalog_order")
+    );
     let _lock = env_lock().await;
     let home = tempdir();
     let workdir = tempdir();

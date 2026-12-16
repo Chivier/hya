@@ -56,7 +56,7 @@ impl BundleRegistry {
         let mut cat: BTreeMap<_, _> = snap
             .bundles
             .iter()
-            .map(|l| (l.record.bundle_id.clone(), l.prepared.bundles()[0].clone()))
+            .map(|l| (l.record.bundle_id.clone(), l.prepared.bundle().clone()))
             .collect();
         let mut recs: BTreeMap<_, _> = snap
             .bundles
@@ -343,12 +343,7 @@ impl BundleRegistry {
                 .map_err(|e| {
                     data_err(format!("decode rollback bundle {}: {e}", saved.bundle_id))
                 })?;
-            let [bundle] = prepared.bundles() else {
-                return Err(data_err(format!(
-                    "rollback bundle {} did not contain one bundle",
-                    saved.bundle_id
-                )));
-            };
+            let bundle = prepared.bundle();
             let bundle = bundle.clone();
             let rec = BundleRegistryRecord {
                 bundle_id: saved.bundle_id.clone(),

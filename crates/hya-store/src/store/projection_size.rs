@@ -534,13 +534,7 @@ mod tests {
         projection.apply(&Envelope {
             seq: EventSeq(1),
             ts_millis: 0,
-            event: Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(session, message, Role::Assistant),
         });
         let mut bytes = projection_bytes(&projection);
         for step in 1..=17 {
@@ -550,12 +544,7 @@ mod tests {
                 &Envelope {
                     seq: EventSeq(u64::from(step) + 1),
                     ts_millis: 0,
-                    event: Event::StepStarted {
-                        session,
-                        message,
-                        step,
-                        view: None,
-                    },
+                    event: crate::events::step_started(session, message, step),
                 },
             );
             assert_eq!(bytes, projection_bytes(&projection), "step {step}");
@@ -574,13 +563,7 @@ mod tests {
         projection.apply(&Envelope {
             seq: EventSeq(1),
             ts_millis: 0,
-            event: Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(session, message, Role::Assistant),
         });
         let parts = &mut projection.session.messages[0].parts;
         parts.extend((0..2557).map(|_| PartProjection::Text {
@@ -613,20 +596,8 @@ mod tests {
         let added = PartId::new();
         let mut bytes = projection_bytes(&projection);
         for (index, event) in [
-            Event::ToolInputStart {
-                session,
-                message,
-                part: added,
-                call,
-                name: "read".into(),
-            },
-            Event::ToolInputStart {
-                session,
-                message,
-                part: added,
-                call,
-                name: "read".into(),
-            },
+            crate::events::tool_input_start(session, message, added, call, "read".into()),
+            crate::events::tool_input_start(session, message, added, call, "read".into()),
             Event::ToolCallRequested {
                 session,
                 message,
@@ -645,29 +616,10 @@ mod tests {
                 input: serde_json::json!({"value": "first"}),
                 provider_data: None,
             },
-            Event::TextStart {
-                session,
-                message,
-                part: PartId::new(),
-            },
-            Event::ReasoningStart {
-                session,
-                message,
-                part: PartId::new(),
-                reason: Some("why".into()),
-            },
-            Event::TextDelta {
-                session,
-                message,
-                part: text,
-                delta: "delta".into(),
-            },
-            Event::ReasoningDelta {
-                session,
-                message,
-                part: reasoning,
-                delta: "thought".into(),
-            },
+            crate::events::text_start(session, message, PartId::new()),
+            crate::events::reasoning_start(session, message, PartId::new(), Some("why".into())),
+            crate::events::text_delta(session, message, text, "delta".into()),
+            crate::events::reasoning_delta(session, message, reasoning, "thought".into()),
             Event::ToolInputDelta {
                 session,
                 message,
@@ -702,11 +654,7 @@ mod tests {
             apply(
                 &mut projection,
                 &mut bytes,
-                &Envelope {
-                    seq: EventSeq(index as u64 + 2),
-                    ts_millis: 0,
-                    event,
-                },
+                &crate::events::envelope(EventSeq(index as u64 + 2), 0, event),
             );
             assert!(PART_MEASUREMENTS.get() <= 2);
             assert_eq!(bytes, projection_bytes(&projection));
@@ -736,11 +684,7 @@ mod tests {
             apply(
                 &mut projection,
                 &mut bytes,
-                &Envelope {
-                    seq: EventSeq(index as u64 + 1),
-                    ts_millis: 0,
-                    event,
-                },
+                &crate::events::envelope(EventSeq(index as u64 + 1), 0, event),
             );
             assert_eq!(bytes, projection_bytes(&projection), "event {index}");
         }

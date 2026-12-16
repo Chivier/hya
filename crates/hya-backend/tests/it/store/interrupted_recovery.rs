@@ -3,8 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::test_store::TestLog as _;
 
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{
@@ -13,25 +12,9 @@ use hya_native_v3_wire::domain::{
 };
 
 fn temp_db() -> String {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join(format!(
-            "hya-interrupted-{nanos}-{}-{id}.db",
-            std::process::id()
-        ))
+    crate::common::fixture_path!("hya-interrupted-{nanos}-{pid}-{id}.db")
         .to_string_lossy()
         .into_owned()
-}
-
-fn remove_db(path: &str) {
-    for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-        let _ = std::fs::remove_file(format!("{path}{suffix}"));
-    }
 }
 
 /// One session whose assistant turn died mid-tool-call,
@@ -44,13 +27,7 @@ fn crashed_log(open: SessionId, done: SessionId) -> Vec<(SessionId, Event)> {
     vec![
         (
             open,
-            Event::MessageStarted {
-                session: open,
-                message: open_message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(open, open_message, Role::Assistant),
         ),
         (
             open,
@@ -66,24 +43,11 @@ fn crashed_log(open: SessionId, done: SessionId) -> Vec<(SessionId, Event)> {
         ),
         (
             done,
-            Event::MessageStarted {
-                session: done,
-                message: done_message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(done, done_message, Role::Assistant),
         ),
         (
             done,
-            Event::MessageFinished {
-                session: done,
-                message: done_message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(done, done_message, Role::Assistant, FinishReason::Stop),
         ),
     ]
 }
@@ -168,7 +132,7 @@ async fn recovery_closes_open_turns_once_and_is_idempotent_across_reopen() {
     assert_eq!((later.sessions, later.messages, later.events), (0, 0, 0));
     assert_recovered(&store, open, done).await;
     drop(store);
-    remove_db(&path);
+    super::remove_db(&path);
 }
 
 #[tokio::test]
@@ -248,34 +212,25 @@ async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
             });
         }
         let notice = MessageId::new();
-        events.push(Event::MessageStarted {
-            session: open,
-            message: notice,
-            role: Role::System,
-            agent: None,
-            model: None,
-        });
-        events.push(Event::MessageFinished {
-            session: open,
-            message: notice,
-            role: Role::System,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        });
+        events.push(crate::events::started(open, notice, Role::System));
+        events.push(crate::events::finished(
+            open,
+            notice,
+            Role::System,
+            FinishReason::Stop,
+        ));
         let Event::PermissionGrantIssued { grant, .. } = &events[2] else {
             panic!("turn grant")
         };
         store
-            .append_events(
+            .append_batch_ok(
                 done,
                 vec![Event::PermissionGrantIssued {
                     session: done,
                     grant: grant.clone(),
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         assert!(
             store
                 .read_projection(done)
@@ -335,5 +290,5 @@ async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
         0
     );
     drop(store);
-    remove_db(&path);
+    super::remove_db(&path);
 }

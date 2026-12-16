@@ -25,7 +25,7 @@ use super::control::{ApiError as V2Error, PermissionsControl};
 use super::lock_unpoison as lock;
 use super::tasks::TaskGroup;
 use crate::engine::catalog_scope::canonical_project_path;
-use crate::engine::{SessionEngine, SessionGrantChange, StepApprovalBatch};
+use crate::engine::{SessionEngine, StepApprovalBatch};
 use crate::store::{SavedPermission, SessionStore, StoreError};
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
@@ -42,11 +42,49 @@ const UNATTENDED_PERMISSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const EXPIRY_FEEDBACK: &str = "The permission request expired before anyone answered it.";
 const CAP_DENIAL: &str = "Too many different approvals are pending. Narrow or batch the requests, for example by working in one directory.";
 
+// Share each notification across readers. Only a pointer is reserved
+// for each payload in the two rings, including while the server is idle.
 #[derive(Clone)]
+struct PendingEvents(broadcast::Sender<Arc<PendingEvent>>);
+pub(crate) type PendingReceiver = broadcast::Receiver<Arc<PendingEvent>>;
+
+impl Default for PendingEvents {
+    fn default() -> Self {
+        Self(broadcast::channel(4096).0)
+    }
+}
+
+impl PendingEvents {
+    fn subscribe(&self) -> PendingReceiver {
+        self.0.subscribe()
+    }
+
+    fn publish(&self, event: PendingEvent) {
+        let _ = self.0.send(Arc::new(event));
+    }
+
+    fn resolved(
+        &self,
+        session: Option<SessionId>,
+        id: &str,
+        snapshot: Option<InteractionSnapshot>,
+    ) {
+        self.publish(PendingEvent::Resolved {
+            session,
+            id: id.to_owned(),
+            snapshot,
+        });
+    }
+}
+
+#[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The broadcast ring stores an Arc. Boxing a permission would add a second allocation."
+)]
 pub(crate) enum PendingEvent {
     PermissionRequested(PermissionRequestView),
     QuestionRequested(QuestionRequestView),
-    SessionGrantChanged(SessionGrantChange),
     Resolved {
         session: Option<SessionId>,
         id: String,
@@ -91,9 +129,8 @@ pub(crate) struct PermissionRequests {
     saved_lock: Arc<Mutex<()>>,
     attendance: Arc<std::sync::Mutex<Attendance>>,
     attendance_changed: Arc<tokio::sync::Notify>,
-    plane: Option<PermissionPlane>,
     engine: Option<Arc<SessionEngine>>,
-    events: broadcast::Sender<PendingEvent>,
+    events: PendingEvents,
     store: SessionStore,
 }
 #[derive(Default)]
@@ -241,24 +278,26 @@ impl PermissionRequests {
             saved_lock: Arc::default(),
             attendance: Arc::default(),
             attendance_changed: Arc::default(),
-            plane: None,
             engine: None,
-            events: broadcast::channel(4096).0,
+            events: PendingEvents::default(),
             store,
         }
     }
-    pub(crate) fn spawn(
+    pub(crate) fn bind(
+        &mut self,
         mut rx: mpsc::UnboundedReceiver<AskRequest>,
-        store: SessionStore,
-        engine: Option<Arc<SessionEngine>>,
+        engine: &Arc<SessionEngine>,
         handlers: &TaskGroup,
-    ) -> Self {
-        let mut reqs = Self::new(store.clone());
-        reqs.plane = engine.as_ref().map(|e| e.permission_plane().clone());
-        reqs.engine.clone_from(&engine);
-        let mut batches = engine.as_ref().map(|e| e.attach_step_approvals());
-        let mut turn_events = engine.as_ref().map(|e| e.bus().subscribe());
-        let b = reqs.clone();
+    ) {
+        // A replacement stream must not inherit an earlier listener's pending map.
+        if self.engine.is_some() {
+            *self = Self::new(engine.store().clone());
+        }
+        let mut batches = Some(engine.attach_step_approvals());
+        let mut turn_events = Some(engine.bus().subscribe());
+        self.engine = Some(engine.clone());
+        let engine = engine.clone();
+        let b = self.clone();
         handlers.spawn(async move {
             let (mut finished, mut rx_open) = (FuturesUnordered::new(), true);
             loop {
@@ -279,7 +318,7 @@ impl PermissionRequests {
                     batch = async { batches.as_mut().unwrap_or_else(|| unreachable!()).recv().await }, if batches.is_some() => {
                         if let Some(batch) = batch {
                             finished.push(batch.finished.clone().cancelled_owned());
-                            b.publish_batch(batch, engine.as_deref().unwrap_or_else(|| unreachable!())).await;
+                            b.publish_batch(batch, &engine).await;
                         } else { batches = None; }
                         continue;
                     }
@@ -299,7 +338,7 @@ impl PermissionRequests {
                 let (id, key) = (req.id.to_string(), ApprovalGroupKey::exact(&req.action, &req.resource));
                 let entry = b.make_entry(req, key, None).await;
                 let mut pending = b.inner.lock().await;
-                if let Some(eng) = &engine && let Some(dec) = b.reeval_entry(eng, &entry).await {
+                if let Some(dec) = b.reeval_entry(&engine, &entry).await {
                     let _ = entry.reply.send(dec);
                     continue;
                 }
@@ -309,7 +348,6 @@ impl PermissionRequests {
                 }
             }
         });
-        reqs
     }
 
     pub(crate) fn attach_client(&self, session: SessionId, descendants: bool) -> InteractionClient {
@@ -390,7 +428,7 @@ impl PermissionRequests {
         self.reject_siblings(&mut pending, &rejected, feedback);
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PendingEvent> {
+    pub(crate) fn subscribe(&self) -> PendingReceiver {
         self.events.subscribe()
     }
     fn view(&self, id: &str, e: &PendingPermission) -> PermissionRequestView {
@@ -410,19 +448,15 @@ impl PermissionRequests {
     }
     fn publish_requested(&self, id: &str, e: &mut PendingPermission) {
         e.group.published = true;
-        let _ = self
-            .events
-            .send(PendingEvent::PermissionRequested(self.view(id, e)));
+        self.events
+            .publish(PendingEvent::PermissionRequested(self.view(id, e)));
     }
     fn publish_resolved(&self, id: &str, entry: &PendingPermission) {
-        let _ = self.events.send(PendingEvent::Resolved {
-            session: entry.session,
-            id: id.to_owned(),
-            snapshot: entry
-                .group
-                .published
-                .then(|| InteractionSnapshot::Permission(Box::new(self.view(id, entry)))),
-        });
+        let snapshot = entry
+            .group
+            .published
+            .then(|| InteractionSnapshot::Permission(Box::new(self.view(id, entry))));
+        self.events.resolved(entry.session, id, snapshot);
     }
 
     pub(crate) async fn list(&self) -> Vec<PermissionRequestView> {
@@ -807,16 +841,17 @@ impl PermissionRequests {
             self.save_row(format!("psv_{id}"), proj, entry.action.clone(), res)
                 .await?;
         } else if let (
-            Some(plane),
+            Some(engine),
             RememberScope {
                 scope: Some(sc),
                 pattern: pat,
                 ..
             },
-        ) = (&self.plane, &entry.remember)
+        ) = (&self.engine, &entry.remember)
         {
             let _g = self.saved_lock.lock().await;
-            plane
+            engine
+                .permission_plane()
                 .grant_scoped(sc.clone(), entry.action.clone(), pat)
                 .await;
         }
@@ -863,7 +898,7 @@ impl PermissionRequests {
             PermissionReply::Always | PermissionReply::RejectGroup => {
                 let applied = if matches!(reply, PermissionReply::Always)
                     && !batch
-                    && (control.is_some() || self.plane.is_some())
+                    && (control.is_some() || self.engine.is_some())
                 {
                     PermissionReply::Once
                 } else {
@@ -1147,8 +1182,8 @@ impl PermissionRequests {
             time_created_ms: None,
         };
         self.store.save_permission(&row).await?;
-        if let Some(plane) = &self.plane {
-            apply_saved(plane, &row, true).await;
+        if let Some(engine) = &self.engine {
+            apply_saved(engine.permission_plane(), &row, true).await;
         }
         Ok(())
     }
@@ -1433,10 +1468,11 @@ fn mentions(v: &Value, r: &str) -> bool {
 
 // --- User Questions ---
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct QuestionRequests {
+    bound: bool,
     inner: Arc<Mutex<BTreeMap<String, PendingQuestion>>>,
-    events: broadcast::Sender<PendingEvent>,
+    events: PendingEvents,
 }
 struct PendingQuestion {
     session: Option<SessionId>,
@@ -1468,18 +1504,16 @@ pub(crate) struct QuestionOption {
 }
 
 impl QuestionRequests {
-    pub(crate) fn new() -> Self {
-        Self {
-            inner: Arc::default(),
-            events: broadcast::channel(4096).0,
-        }
-    }
-    pub(crate) fn spawn(
+    pub(crate) fn bind(
+        &mut self,
         mut rx: mpsc::UnboundedReceiver<QuestionRequest>,
         handlers: &TaskGroup,
-    ) -> Self {
-        let reqs = Self::new();
-        let (inner, events) = (reqs.inner.clone(), reqs.events.clone());
+    ) {
+        if self.bound {
+            *self = Self::default();
+        }
+        self.bound = true;
+        let (inner, events) = (self.inner.clone(), self.events.clone());
         handlers.spawn(async move {
             while let Some(req) = rx.recv().await {
                 let id = req.id.to_string();
@@ -1494,13 +1528,12 @@ impl QuestionRequests {
                 map.insert(id, e);
                 drop(map);
                 if let Some(v) = view {
-                    let _ = events.send(PendingEvent::QuestionRequested(v));
+                    events.publish(PendingEvent::QuestionRequested(v));
                 }
             }
         });
-        reqs
     }
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PendingEvent> {
+    pub(crate) fn subscribe(&self) -> PendingReceiver {
         self.events.subscribe()
     }
     pub(crate) async fn list(&self) -> Vec<QuestionRequestView> {
@@ -1576,11 +1609,7 @@ impl QuestionRequests {
         };
         let snapshot = q_view(id, &e).map(InteractionSnapshot::Question);
         let ok = e.reply.send_many(answers);
-        let _ = self.events.send(PendingEvent::Resolved {
-            session: Some(session),
-            id: id.to_owned(),
-            snapshot,
-        });
+        self.events.resolved(Some(session), id, snapshot);
         Ok(ok)
     }
 }
@@ -1631,18 +1660,15 @@ fn answer(q: &QuestionPrompt, labels: Vec<String>) -> Result<QuestionAnswer, V2E
     }
 }
 /// Drops questions whose asker went away, announcing each as resolved.
-fn prune_questions(
-    map: &mut BTreeMap<String, PendingQuestion>,
-    events: &broadcast::Sender<PendingEvent>,
-) {
+fn prune_questions(map: &mut BTreeMap<String, PendingQuestion>, events: &PendingEvents) {
     map.retain(|id, e| {
         let closed = e.reply.is_closed();
         if closed {
-            let _ = events.send(PendingEvent::Resolved {
-                session: e.session,
-                id: id.clone(),
-                snapshot: q_view(id, e).map(InteractionSnapshot::Question),
-            });
+            events.resolved(
+                e.session,
+                id,
+                q_view(id, e).map(InteractionSnapshot::Question),
+            );
         }
         !closed
     });
@@ -1682,6 +1708,61 @@ fn q_view(id: &str, e: &PendingQuestion) -> Option<QuestionRequestView> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_first_listener_reuses_the_initial_queues() {
+        use crate::engine::{EventBus, RuntimeRegistry};
+        use crate::provider::ProviderRouter;
+        use crate::tool::PermissionPolicy;
+
+        let handlers = TaskGroup::default();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let engine = Arc::new(SessionEngine::new(
+            store.clone(),
+            Arc::new(ProviderRouter::new()),
+            Arc::new(RuntimeRegistry::new(
+                Default::default(),
+                crate::app::builtin_agent_catalog().unwrap(),
+            )),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        ));
+        let mut p = PermissionRequests::new(store);
+        let mut q = QuestionRequests::default();
+        let (old_p, old_q) = (p.clone(), q.clone());
+        for first in [true, false] {
+            p.bind(mpsc::unbounded_channel().1, &engine, &handlers);
+            q.bind(mpsc::unbounded_channel().1, &handlers);
+            assert_eq!(Arc::ptr_eq(&old_p.inner, &p.inner), first);
+            assert_eq!(Arc::ptr_eq(&old_q.inner, &q.inner), first);
+            assert_eq!(old_p.events.0.same_channel(&p.events.0), first);
+            assert_eq!(old_q.events.0.same_channel(&q.events.0), first);
+        }
+        handlers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn interaction_subscribers_lag_and_close_independently() {
+        use broadcast::error::RecvError::{Closed, Lagged};
+        let events = PendingEvents::default();
+        let (mut fast, mut slow) = (events.subscribe(), events.subscribe());
+        for i in 0..4098 {
+            let key = i.to_string();
+            events.resolved(None, &key, None);
+            assert!(
+                matches!(fast.recv().await.as_deref(), Ok(PendingEvent::Resolved { id, .. }) if id == &key)
+            );
+        }
+        drop(events);
+        assert!(matches!(slow.recv().await, Err(Lagged(2))));
+        assert!(matches!(fast.recv().await, Err(Closed)));
+        for i in 2..4098 {
+            assert!(
+                matches!(slow.recv().await.as_deref(), Ok(PendingEvent::Resolved { id, .. }) if id == &i.to_string())
+            );
+        }
+        assert!(matches!(slow.recv().await, Err(Closed)));
+    }
 
     #[tokio::test]
     async fn expiry_rejects_group_members_and_sibling_checks_in_the_same_batch_call() {
@@ -1741,16 +1822,19 @@ mod tests {
                 }
             );
         }
-        let counts: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
-            .filter_map(|event| match event {
-                PendingEvent::PermissionRequested(view) => Some(view.group.unwrap().member_count),
-                PendingEvent::Resolved {
-                    snapshot: Some(InteractionSnapshot::Permission(view)),
-                    ..
-                } => Some(view.group.unwrap().member_count),
-                _ => None,
-            })
-            .collect();
+        let counts: Vec<_> =
+            std::iter::from_fn(|| observed.try_recv().ok().map(Arc::unwrap_or_clone))
+                .filter_map(|event| match event {
+                    PendingEvent::PermissionRequested(view) => {
+                        Some(view.group.unwrap().member_count)
+                    }
+                    PendingEvent::Resolved {
+                        snapshot: Some(InteractionSnapshot::Permission(view)),
+                        ..
+                    } => Some(view.group.unwrap().member_count),
+                    _ => None,
+                })
+                .collect();
         assert_eq!(counts, [2, 1, 2, 1]);
     }
 }

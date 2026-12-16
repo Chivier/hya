@@ -2,9 +2,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use hya_backend::app::bundle_registry::{
     BundleInstallAction, BundleInstallCandidate, BundleInstallOutcome, BundleRegistry,
     BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
@@ -14,17 +11,7 @@ use hya_backend::bundle::{BundleError, BundleSource, SourceFile};
 use sqlx::{Connection, SqliteConnection};
 
 fn temp_db() -> String {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join(format!(
-            "hya-bundle-registry-{nanos}-{}-{id}.db",
-            std::process::id()
-        ))
+    crate::common::fixture_path!("hya-bundle-registry-{nanos}-{pid}-{id}.db")
         .to_string_lossy()
         .into_owned()
 }

@@ -1,149 +1,21 @@
 //! CLI for typed device pairing. Credential material only crosses private
 //! stdin/stdout pipes and the authenticated channel, never command arguments.
 use crate::{
-    cli_args::Cli, daemon, frontend, private_store::Vault, relay, relay_net::device::Device,
+    cli_args::{
+        Cli,
+        remote::{Action, Args},
+    },
+    daemon, frontend,
+    private_store::Vault,
+    relay,
+    relay_net::device::Device,
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use clap::Subcommand;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::IsTerminal, time::Duration};
 
-#[derive(clap::Args)]
-pub(crate) struct Args {
-    #[arg(long, global = true)]
-    json: bool,
-    /// Run management commands against a paired Owner target.
-    #[arg(long, global = true)]
-    on: Option<String>,
-    /// Confirm one remote settings change (Owner only).
-    #[arg(long, global = true, requires = "on")]
-    unlock: bool,
-    #[command(subcommand)]
-    command: Action,
-}
-#[derive(clap::Args)]
-struct Invite {
-    #[arg(long)]
-    qr: bool,
-    #[arg(long)]
-    require_confirmation: bool,
-    #[arg(long, default_value_t = 120)]
-    invite_ttl: u32,
-    #[arg(long,value_parser=expiry)]
-    expires: Option<u32>,
-}
-fn expiry(s: &str) -> Result<u32, String> {
-    let (n, unit) = match s.chars().last() {
-        Some('d') => (&s[..s.len() - 1], 86400),
-        Some('h') => (&s[..s.len() - 1], 3600),
-        Some('m') => (&s[..s.len() - 1], 60),
-        _ => (s, 1),
-    };
-    n.parse::<u32>()
-        .ok()
-        .and_then(|n| n.checked_mul(unit))
-        .filter(|n| *n > 0)
-        .ok_or_else(|| "expected positive seconds, minutes (m), hours (h) or days (d)".into())
-}
-#[derive(Subcommand)]
-enum Action {
-    Enable {
-        #[arg(long,default_value="server",value_parser=["server","cloudflare"])]
-        provider: String,
-        #[arg(long)]
-        url: String,
-        /// Read the Worker registration credential from stdin.
-        #[arg(long)]
-        key_stdin: bool,
-    },
-    Disable,
-    Status,
-    Diagnose,
-    Devices,
-    Me,
-    Pair {
-        #[arg(long,default_value="owner",value_parser=["owner"])]
-        role: String,
-        #[command(flatten)]
-        invite: Invite,
-    },
-    Share {
-        #[arg(long, conflicts_with = "project", required_unless_present = "project")]
-        session: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        allow_shell: bool,
-        #[arg(long)]
-        allow_bash: bool,
-        #[command(flatten)]
-        invite: Invite,
-    },
-    Pairing {
-        id: String,
-    },
-    Approve {
-        id: String,
-        request_id: String,
-    },
-    Cancel {
-        id: String,
-    },
-    Revoke {
-        // Base64url device fingerprints can begin with a hyphen.
-        #[arg(allow_hyphen_values = true)]
-        device_id: String,
-    },
-    /// Adjust a visitor grant. Use the revision returned by devices.
-    Update {
-        id: String,
-        #[arg(long)]
-        revision: u64,
-        #[arg(long,action=clap::ArgAction::Set)]
-        allow_shell: Option<bool>,
-        #[arg(long,action=clap::ArgAction::Set)]
-        allow_bash: Option<bool>,
-        #[arg(long,value_parser=expiry,conflicts_with="no_expiry")]
-        expires: Option<u32>,
-        #[arg(long)]
-        no_expiry: bool,
-    },
-    RevokeGrant {
-        id: String,
-    },
-    RevokeAll {
-        #[arg(long)]
-        confirm: bool,
-    },
-    /// Read a pairing URL from a hidden prompt, or a single stdin line.
-    Join {
-        #[arg(default_value="-",value_parser=["-"])]
-        input: String,
-        #[arg(long, default_value = "workstation")]
-        name: String,
-        #[arg(long, default_value = "Hya CLI")]
-        label: String,
-        /// After pairing, serve the authenticated bridge until stdin closes.
-        #[arg(long)]
-        bridge: bool,
-    },
-    List,
-    Forget {
-        name: String,
-    },
-    Bridge {
-        name: String,
-        #[arg(long)]
-        exit_with_stdin: bool,
-    },
-    Attach {
-        name: String,
-        #[arg(long,default_value_t=crate::cli_args::DEFAULT_WEB_PORT)]
-        web_port: u16,
-    },
-}
 #[derive(Serialize, Deserialize, Clone)]
 struct Target {
     host_id: String,
@@ -232,7 +104,8 @@ fn id(s: &str) -> Result<&str> {
     Ok(s)
 }
 pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
-    let vault = Vault::new(crate::active_state_dir()?.join("remote-devices.v2"));
+    let vault =
+        Vault::new(crate::app::config::state::active_state_dir()?.join("remote-devices.v2"));
     let mut devices: Devices = vault.load()?.unwrap_or_default();
     let action = match args.command {
         Action::Join {
@@ -330,8 +203,8 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
                 db: String::new(),
                 backend: None,
                 resume: None,
-                flags: crate::run_flags(cli)?,
-                state_dir: crate::active_state_dir()?,
+                flags: cli.run_flags()?,
+                state_dir: crate::app::config::state::active_state_dir()?,
                 profile: Some(crate::app::config::state_profile()?),
                 connect: None,
                 connect_relay_ca: None,
@@ -348,12 +221,12 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
     };
     let url = if let Some(b) = &bridge {
         b.url()
-    } else if let Some(d) = daemon::running(db).await {
+    } else if let Some(d) = crate::discovery::running(db).await {
         d.url
     } else if matches!(action, Action::Enable { .. }) {
         let spec = daemon::DaemonSpec {
             db: db.into(),
-            flags: crate::run_flags(cli)?,
+            flags: cli.run_flags()?,
             allow_hosts: vec![],
             exe: std::env::current_exe()?,
         };

@@ -1,12 +1,13 @@
 //! Runtime reservation, shared path identity, and read-only connection contracts.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use hya_backend::store::{OwnerRunId, SessionStore, database_paths, validate_database_arg};
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId, SessionKind};
+use hya_native_v3_wire::domain::{Event, SessionId};
 use sqlx::Connection as _;
 
 struct Scratch(PathBuf);
@@ -141,15 +142,13 @@ async fn file_store_write_waits_for_sqlite_lock() {
     let session = SessionId::new();
     let write = store.append_events(
         session,
-        vec![Event::SessionCreated {
+        vec![crate::events::project_session(
             session,
-            parent: None,
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: scratch.0.to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-        }],
+            None,
+            "hya-main",
+            "fake",
+            scratch.0.to_string_lossy().into_owned(),
+        )],
     );
     tokio::pin!(write);
     tokio::select! {
@@ -178,20 +177,17 @@ async fn read_only_connect_neither_migrates_nor_writes_projection_snapshots() {
     let store = SessionStore::connect_runtime(&scratch.db()).await.unwrap();
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
-            &Event::SessionCreated {
+            &crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new("hya-main"),
-                model: ModelRef::new("fake"),
-                workdir: scratch.0.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-            },
+                None,
+                "hya-main",
+                "fake",
+                scratch.0.to_string_lossy().into_owned(),
+            ),
         )
-        .await
-        .unwrap();
+        .await;
     let mut sqlite = sqlx::SqliteConnection::connect(&format!("sqlite://{}", scratch.db()))
         .await
         .unwrap();
@@ -217,13 +213,7 @@ async fn read_only_connect_neither_migrates_nor_writes_projection_snapshots() {
     assert_eq!(snapshots, 0);
     assert!(
         reader
-            .append_event(
-                session,
-                &Event::SessionArchived {
-                    session,
-                    archived: 1.into(),
-                },
-            )
+            .append_event(session, &crate::events::archive(session, 1.into()),)
             .await
             .is_err()
     );
@@ -276,15 +266,8 @@ async fn database_uri_rejection_lexical_validation_and_literal_punctuation() {
     store.claim_runtime_owner(OwnerRunId::new()).unwrap();
     let session = SessionId::new();
     store
-        .append_event(
-            session,
-            &Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
-        )
-        .await
-        .unwrap();
+        .append_ok(session, &crate::events::archive(session, 1.into()))
+        .await;
     assert!(std::path::Path::new(path).exists());
     let reader = SessionStore::connect_read_only(path).await.unwrap();
     assert_eq!(reader.replay(session).await.unwrap().len(), 1);
@@ -302,10 +285,7 @@ async fn warm_read_only_projection_observes_another_process() {
         let session = std::env::var(SESSION).unwrap().parse().unwrap();
         let writer = SessionStore::connect_runtime(&db).await.unwrap();
         writer.claim_runtime_owner(OwnerRunId::new()).unwrap();
-        writer
-            .append_event(session, &append_title(session))
-            .await
-            .unwrap();
+        writer.append_ok(session, &append_title(session)).await;
         return;
     }
 
@@ -314,15 +294,8 @@ async fn warm_read_only_projection_observes_another_process() {
     let session = SessionId::new();
     let seed = SessionStore::connect(&db).await.unwrap();
     let (initial_seq, _) = seed
-        .append_event(
-            session,
-            &Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
-        )
-        .await
-        .unwrap();
+        .append_ok(session, &crate::events::archive(session, 1.into()))
+        .await;
     drop(seed);
     let reader = SessionStore::connect_read_only(&db).await.unwrap();
     assert_eq!(

@@ -321,7 +321,7 @@ mod tests {
     use crate::tool::effects::ResourceKey;
     use crate::tool::{ToolCtx, ToolError};
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+    use hya_native_v3_wire::domain::ToolSchema;
     use serde_json::json;
 
     struct Named(&'static str);
@@ -330,12 +330,7 @@ mod tests {
             self.0
         }
         fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: ToolName::new(self.0),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                output_schema: None,
-            }
+            crate::fixtures::object_tool(self.0, String::new())
         }
         fn execute<'a>(
             &'a self,

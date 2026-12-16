@@ -6,11 +6,18 @@ extern crate self as hya_backend;
 pub mod app;
 pub mod bundle_tooling;
 pub use hya_daemon::install_layout;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/engine.rs"]
+mod fixtures;
 pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
 pub mod server;
+#[cfg(test)]
+#[path = "../tests/fixtures/sigstore.rs"]
+#[allow(clippy::unwrap_used)]
+mod sigstore_fixture;
 
 pub use hya_engine::{core_kernel, engine, tool_loader};
 pub use hya_relay_net::relay_net;
@@ -22,19 +29,23 @@ mod acp;
 mod admin;
 mod bundle_cli;
 mod cli_args;
+mod cli_io;
 mod daemon;
 use hya_daemon::handoff as daemon_handoff;
+mod discovery;
 mod frontend;
 mod headless;
 mod private_store;
 mod relay;
+mod release;
 mod remote;
+mod signals;
 mod update;
 
 use std::io::IsTerminal as _;
-use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, ensure};
+use app::config::state::{absolute_db, active_state_dir, resolve_default_db};
 use cli_args::{
     AttachTarget, Cli, Command, DEFAULT_WEB_PORT, ExecArgs, FlagCaps, RelayCommand, ServerCommand,
     command_caps, validate_flag_caps,
@@ -50,85 +61,6 @@ macro_rules! __cli_jobj {
     }};
 }
 pub(crate) use __cli_jobj as jobj;
-
-pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-pub(crate) fn state_dir_path() -> PathBuf {
-    crate::version::paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"))
-}
-
-pub(crate) fn state_dir() -> PathBuf {
-    let dir = state_dir_path();
-    let _ = create_private_dir(&dir);
-    dir
-}
-
-/// Creates `dir` owner-only and narrows existing directories owned by this user.
-/// State directories hold session databases, logs and unauthenticated server URLs.
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let metadata = std::fs::metadata(dir)?;
-    // SAFETY: geteuid only reads process attributes.
-    if metadata.mode() & 0o077 != 0 && metadata.uid() == unsafe { libc::geteuid() } {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-/// `default` keeps its state in the state directory itself; other profiles in `profiles/<name>`.
-pub(crate) fn profile_state_dir(state: &std::path::Path, profile: &str) -> PathBuf {
-    if profile == "default" {
-        state.to_path_buf()
-    } else {
-        state.join("profiles").join(profile)
-    }
-}
-
-/// `default` and every `profiles/*.toml` profile with its default database path. Creates nothing.
-pub(crate) fn profile_dbs() -> Result<Vec<(String, String)>> {
-    let state = crate::version::paths::state_dir().context("resolve the hya state directory")?;
-    let names = app::config::profile_names(&app::config::active_config_path())?;
-    Ok(std::iter::once("default".to_owned())
-        .chain(names.into_iter().filter(|n| n != "default"))
-        .map(|n| {
-            let db = profile_state_dir(&state, &n).join("sessions.db");
-            (n, db.to_string_lossy().into_owned())
-        })
-        .collect())
-}
-
-/// The active profile's state directory, created on demand.
-pub(crate) fn active_state_dir() -> Result<PathBuf> {
-    let dir = profile_state_dir(&state_dir(), &app::config::state_profile()?);
-    create_private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
-    Ok(dir)
-}
-
-/// `--db`, else the active profile's `sessions.db`; its server sidecars sit beside it.
-pub(crate) fn resolve_default_db(cli_db: Option<&str>) -> Result<String> {
-    match cli_db {
-        Some(db) => Ok(db.to_owned()),
-        None => Ok(active_state_dir()?
-            .join("sessions.db")
-            .to_string_lossy()
-            .into_owned()),
-    }
-}
-
-pub(crate) fn absolute_db(db: String) -> String {
-    if db.is_empty() || db == ":memory:" || db.starts_with("file:") || db.starts_with("sqlite:") {
-        return db;
-    }
-    std::path::absolute(&db).map_or(db, |p| p.to_string_lossy().into_owned())
-}
 
 fn print_abi_info(json: bool) -> Result<()> {
     let revs = crate::tool_loader::ABI_V3_REVISIONS;
@@ -166,7 +98,7 @@ fn print_abi_info(json: bool) -> Result<()> {
         .collect();
     if json {
         info["interface_table"] = serde_json::Value::Array(table);
-        return admin::print_json(&info);
+        return cli_io::print_json(&info);
     }
     for (k, v) in info.as_object().into_iter().flatten() {
         println!("{k}={}", v.as_str().unwrap_or(&v.to_string()));
@@ -214,9 +146,9 @@ pub fn cli_main() -> Result<()> {
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
-        Err(scan) => {
+        Err(pending) => {
             let rt = build_rt(false)?;
-            match rt.block_on(bundle_cli::parse_bundled(argv, scan))? {
+            match rt.block_on(bundle_cli::parse_bundled(argv, pending))? {
                 bundle_cli::Parsed::Core(cli) => {
                     let single = cli.print.is_none() && uses_single_rt(&cli);
                     run(cli, single.then_some(rt))
@@ -263,18 +195,6 @@ fn uses_single_rt(cli: &Cli) -> bool {
     )
 }
 
-fn run_flags(cli: &Cli) -> Result<headless::RunFlags> {
-    Ok(headless::RunFlags {
-        model: cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?,
-        yolo: cli.yolo,
-        runtime: app::RuntimeFlags {
-            bare: cli.bare,
-            bundles: cli.bundles.clone(),
-            pure: cli.pure,
-        },
-    })
-}
-
 async fn run_bundle_command(
     cli: Cli,
     route: bundle_cli::Route,
@@ -292,7 +212,7 @@ async fn run_bundle_command(
     } else {
         headless::apply_trust_override(&cli);
     }
-    let flags = run_flags(&cli)?;
+    let flags = cli.run_flags()?;
     if let bundle_cli::Route::Api {
         bundle,
         api,
@@ -408,7 +328,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             session: None,
             continue_session: false,
         };
-        return headless::exec_entry(run, &db()?, run_flags(&cli)?).await;
+        return headless::exec_entry(run, &db()?, cli.run_flags()?).await;
     }
     match cli.command.take() {
         Some(
@@ -437,7 +357,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             let port = cli.web_port.unwrap_or(DEFAULT_WEB_PORT);
             let allow_hosts = cli_args::allow_host_names(&cli.allow_host)?;
             let resume = cli_args::resolve_resume(cli.continue_session, cli.resume.as_deref());
-            let flags = run_flags(&cli)?;
+            let flags = cli.run_flags()?;
             if is_tty() {
                 let req = frontend::LaunchRequest {
                     port,
@@ -462,7 +382,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Attach(ref args)) => {
             let target = cli_args::resolve_attach_target(args)?;
-            let flags = run_flags(&cli)?;
+            let flags = cli.run_flags()?;
             ensure!(
                 is_tty(),
                 "hya attach requires an interactive terminal (use `hya relay bridge` for a headless loopback bridge)"
@@ -475,7 +395,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                     ca,
                     transport,
                 } => {
-                    if relay::exposed_in_argv(&source) {
+                    if source.exposed_in_argv() {
                         eprintln!("hya: {}", relay::ARGV_WARNING);
                     }
                     let link =
@@ -534,14 +454,14 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 continue_session,
             };
             let path = if ephemeral { String::new() } else { db()? };
-            headless::exec_entry(run, &path, run_flags(&cli)?).await
+            headless::exec_entry(run, &path, cli.run_flags()?).await
         }
         Some(Command::Acp(a)) => {
             if let Some(provider) = a.login {
                 return admin::cmd_acp_login(provider, a.api_key_stdin, &db()?, &rt_flags()).await;
             }
             headless::preflight_project_trust(&cli)?;
-            acp::run(db()?, run_flags(&cli)?, a.temp).await
+            acp::run(db()?, cli.run_flags()?, a.temp).await
         }
         Some(Command::Server { action }) => match action {
             ServerCommand::Run {
@@ -559,7 +479,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 daemon::cmd_serve(
                     bind,
                     path,
-                    run_flags(&cli)?,
+                    cli.run_flags()?,
                     relay,
                     allow_host,
                     upgrade_from,
@@ -569,7 +489,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             a @ (ServerCommand::Start { .. }
             | ServerCommand::Restart { .. }
             | ServerCommand::Upgrade { .. }) => {
-                daemon::cmd_server_action(a, db()?, run_flags(&cli)?).await
+                daemon::cmd_server_action(a, db()?, cli.run_flags()?).await
             }
             ServerCommand::List(jf) => daemon::cmd_server_list(jf.json).await,
             a => daemon::cmd_server_action(a, db()?, Default::default()).await,
@@ -619,7 +539,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             bundle_tooling::cli::run_with_selection(
                 command,
                 db()?,
-                &daemon::find_backend,
+                &bundle_tooling::cli::find_backend,
                 &sel,
                 cli.pure,
             )

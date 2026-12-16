@@ -5,6 +5,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 use futures::future::BoxFuture;
 
 use std::collections::BTreeMap;
@@ -16,8 +18,7 @@ use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
-    ResourceView, SourceFile,
+    AgentRole, BundleCatalog, BundleSource, PreparedAgent, ResourceView, SourceFile,
 };
 use hya_backend::code_mode::{self, CodeModeConfig, CodeModeTool};
 use hya_backend::engine::hooks::NativePermissionApproveInput;
@@ -27,8 +28,8 @@ use hya_backend::engine::hooks::{
     ToolVisibilityOutcome,
 };
 use hya_backend::engine::{
-    AgentCatalog, CreateSession, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry,
-    RuntimeSource, RuntimeSourceId, SessionEngine,
+    AgentCatalog, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry, RuntimeSource,
+    RuntimeSourceId, SessionEngine,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -40,8 +41,8 @@ use hya_backend::tool::{
     PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
-    ToolPartState, ToolSchema,
+    Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolPartState,
+    ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -53,17 +54,8 @@ use tokio_util::sync::CancellationToken;
 
 fn bash_turn(command: &str) -> [Vec<FakeStep>; 2] {
     [
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({ "command": command }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round("bash", json!({ "command": command })),
+        FakeStep::text_round("done"),
     ]
 }
 
@@ -80,7 +72,7 @@ async fn mode_engine(
     let (permission, asks) = process_plane(model);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(turns)))),
+        FakeProvider::scripted_turns(turns).router(),
         runtime,
         permission,
         EventBus::default(),
@@ -96,14 +88,8 @@ fn spawn_mode_turn(
     let engine = Arc::clone(engine);
     let agent = support::agent_spec("hya-main", "fake", dir);
     tokio::spawn(async move {
-        engine
-            .admit_user_prompt(session, "run".into())
-            .await
-            .unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap()
+        engine.admit_ok(session, "run".into()).await;
+        engine.run_turn_ok(session, &agent).await
     })
 }
 
@@ -126,12 +112,7 @@ struct Approver {
 }
 
 impl NativeHook for Approver {
-    fn id(&self) -> &str {
-        "Approver"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::PermissionApprove]
-    }
+    crate::doubles::hook!("Approver", PermissionApprove);
 
     fn permission_approve<'a>(
         &'a self,
@@ -185,38 +166,25 @@ async fn permissions_bypass_completes_parallel_greps_and_read_after_bash() {
         "mkdir fixture && printf 'alpha needle\\n' > fixture/a.txt && printf 'beta needle\\n' > fixture/b.txt",
     );
     let parallel = vec![
-        FakeStep::ToolCall {
-            name: "grep".into(),
-            input: json!({"path": "fixture", "pattern": "alpha needle"}),
-        },
-        FakeStep::ToolCall {
-            name: "grep".into(),
-            input: json!({"path": "fixture", "pattern": "beta needle"}),
-        },
-        FakeStep::ToolCall {
-            name: "read".into(),
-            input: json!({"path": "fixture/b.txt"}),
-        },
+        FakeStep::tool(
+            "grep",
+            json!({"path": "fixture", "pattern": "alpha needle"}),
+        ),
+        FakeStep::tool("grep", json!({"path": "fixture", "pattern": "beta needle"})),
+        FakeStep::tool("read", json!({"path": "fixture/b.txt"})),
         FakeStep::Finish(FinishReason::ToolCalls),
     ];
     let (permission, mut asks) = process_plane(PermissionModel::Bypass);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(
-            ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
-                bash, parallel, done,
-            ]))),
-        ),
+        FakeProvider::scripted_turns(vec![bash, parallel, done]).router(),
         support::builtin_test_runtime(),
         permission,
         EventBus::default(),
     );
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     assert_eq!(engine.permission_mode(session).await.unwrap(), "bypass");
-    engine
-        .admit_user_prompt(session, "run".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run".into()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
     let finish = tokio::time::timeout(
         Duration::from_secs(5),
@@ -359,15 +327,14 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     for (old, canonical) in [("yolo", "bypass"), ("manual", "default")] {
         engine
             .store()
-            .append_event(
+            .append_ok(
                 session,
                 &Event::SessionPermissionModeSet {
                     session,
                     mode: old.into(),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(engine.permission_mode(session).await.unwrap(), canonical);
     }
 }
@@ -388,7 +355,7 @@ async fn undecodable_persisted_grant_does_not_block_permission_checks() {
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     engine
         .store()
-        .append_event(
+        .append_ok(
             session,
             &Event::PermissionGrantIssued {
                 session,
@@ -407,8 +374,7 @@ async fn undecodable_persisted_grant_does_not_block_permission_checks() {
                 },
             },
         )
-        .await
-        .unwrap();
+        .await;
     let task = spawn_mode_turn(&engine, session, dir.path());
     next_ask(&mut asks)
         .await
@@ -433,15 +399,12 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
     let (engine, mut asks) = mode_engine(&["printf child"], PermissionModel::Default, rt()).await;
     let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-main",
+            "fake",
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     engine.set_permission_mode(child, "yolo").await.unwrap();
@@ -473,29 +436,14 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
 
     // 2. Switching mode mid-turn applies to the next tool round immediately.
     let turns = vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({ "command": "printf first" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({ "command": "printf second" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round("bash", json!({ "command": "printf first" })),
+        FakeStep::tool_round("bash", json!({ "command": "printf second" })),
+        FakeStep::text_round("done"),
     ];
     let (permission, mut asks) = process_plane(PermissionModel::Default);
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(turns)))),
+        FakeProvider::scripted_turns(turns).router(),
         rt(),
         permission,
         EventBus::default(),
@@ -521,29 +469,19 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
     let [tool, done] = bash_turn("printf approved");
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(
-            ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
-                tool.clone(),
-                tool,
-                done.clone(),
-                done,
-            ]))),
-        ),
+        FakeProvider::scripted_turns(vec![tool.clone(), tool, done.clone(), done]).router(),
         support::builtin_test_runtime(),
         permission,
         EventBus::default(),
     ));
     let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-main",
+            "fake",
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     let root_turn = spawn_mode_turn(&engine, root, dir.path());
@@ -588,15 +526,12 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     .await;
     let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-main",
+            "fake",
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
 
@@ -698,14 +633,7 @@ impl Provider for RequestCaptureProvider {
     ) -> Result<EventStream, ProviderError> {
         self.requests.lock().unwrap().push(req);
         Ok(Box::pin(futures::stream::iter([Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }
@@ -715,13 +643,7 @@ impl Provider for RequestCaptureProvider {
 struct HideHumanAnswerToolsWhenAlone;
 
 impl NativeHook for HideHumanAnswerToolsWhenAlone {
-    fn id(&self) -> &str {
-        "test.hide-human-answer-tools"
-    }
-
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolVisibility]
-    }
+    crate::doubles::hook!("test.hide-human-answer-tools", ToolVisibility);
 
     fn tool_visibility<'a>(
         &'a self,
@@ -764,16 +686,10 @@ async fn capture_request(
     .with_hook_list(hooks)
     .with_interaction(interaction);
     let session = support::create_root_session(&engine, "build", model, dir.path()).await;
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "go".into()).await;
     let mut agent = support::agent_spec("build", model, dir.path());
     agent.reasoning = reasoning;
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.run_turn_ok(session, &agent).await;
     requests.lock().unwrap()[0].clone()
 }
 
@@ -844,17 +760,7 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
 
 struct Nester;
 impl Tool for Nester {
-    fn name(&self) -> &str {
-        "nester"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("nester"),
-            description: "calls another tool".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("nester", "calls another tool");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -909,17 +815,7 @@ impl Tool for Nester {
 
 struct Probe;
 impl Tool for Probe {
-    fn name(&self) -> &str {
-        "probe"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("probe"),
-            description: "reports nested plane".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("probe", "reports nested plane");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -931,17 +827,7 @@ impl Tool for Probe {
 
 struct Stater;
 impl Tool for Stater {
-    fn name(&self) -> &str {
-        "stater"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("stater"),
-            description: "reads workspace state".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("stater", "reads workspace state");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -964,29 +850,12 @@ impl Tool for Stater {
 }
 
 fn nested_catalog() -> Arc<AgentCatalog> {
-    let bundle = Bundle {
-        profile: None,
-        services: None,
-        check: None,
-        format_version: 5,
-        identity: BundleIdentity {
-            id: "hya/nested-test".into(),
-            version: "0.0.0".into(),
-            publisher: "hya-tests".into(),
-        },
-        namespace: None,
-        digest: "test-only".into(),
-        agents: vec![PreparedAgent {
-            private: false,
-            id: AgentName::new("nesting-agent"),
-            description: None,
-            role: AgentRole::Main,
-            color: None,
+    let bundle = crate::fixtures::agent_bundle(
+        "hya/nested-test".into(),
+        "0.0.0",
+        "test-only".into(),
+        PreparedAgent {
             prompt: Some("nesting prompt".into()),
-            prompt_source: None,
-            prompt_digest: None,
-            model_policy: ModelPolicy::default(),
-            workdir: None,
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
@@ -1003,29 +872,9 @@ fn nested_catalog() -> Arc<AgentCatalog> {
                 aliases: BTreeMap::new(),
                 namespace: None,
             },
-            can_spawn: Vec::new(),
-            hook_refs: Vec::new(),
-            advertise: Vec::new(),
-            handoff: hya_backend::bundle::HandoffPolicy::Model,
-        }],
-        tools: Vec::new(),
-        skills: Vec::new(),
-        mcp: Vec::new(),
-        hooks: Vec::new(),
-        extensions: Vec::new(),
-        tui: None,
-        schemas: vec![],
-        process: None,
-        apis: vec![],
-        commands: Vec::new(),
-        runtime: None,
-        permission_modes: vec![],
-        cli: Vec::new(),
-        requires: Vec::new(),
-        default_agent: None,
-        overrides: None,
-        tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
-    };
+            ..crate::fixtures::prepared_agent("nesting-agent", AgentRole::Main)
+        },
+    );
     let bundles = BundleCatalog::from_prepared(&[bundle]).unwrap();
     Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap())
 }
@@ -1047,9 +896,8 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     let workdir = support::TestDir::new("nested-tools");
     let written = workdir.path().join("a.txt");
     let denied = workdir.path().join("denied.txt");
-    let nest = |name: &str, input: Value| FakeStep::ToolCall {
-        name: "nester".into(),
-        input: json!({ "name": name, "input": input }),
+    let nest = |name: &str, input: Value| {
+        FakeStep::tool("nester", json!({ "name": name, "input": input }))
     };
     let provider = FakeProvider::scripted_turns(vec![
         vec![
@@ -1077,21 +925,13 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     .with_hook_list(vec![Arc::new(HideHumanAnswerToolsWhenAlone)]);
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
+    engine.admit_ok(session, "nest".into()).await;
     engine
-        .admit_user_prompt(session, "nest".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("nesting-agent", "fake", workdir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(
+            session,
+            &support::agent_spec("nesting-agent", "fake", workdir.path()),
+        )
+        .await;
 
     let events: Vec<_> = engine
         .replay(session)
@@ -1199,16 +1039,13 @@ async fn drain_cancels_a_pending_workspace_checkpoint() {
     let dir = support::TestDir::new("workspace-drain");
     let started = Arc::new(tokio::sync::Notify::new());
     let engine = support::engine_with_router_and_runtime(
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        FakeProvider::scripted_turns(vec![]).router(),
         nested_workspace_runtime(Some((0, started.clone()))),
         crate::common::bypass(),
     )
     .await;
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "state".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "state".into()).await;
     let agent = support::agent_spec("nesting-agent", "fake", dir.path());
     let turn = engine.run_turn(session, &agent, CancellationToken::new());
     let drain = async {
@@ -1241,10 +1078,7 @@ async fn cancel_during_the_final_workspace_checkpoint_finishes_as_cancelled() {
     )
     .await;
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "state".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "state".into()).await;
     let agent = support::agent_spec("nesting-agent", "fake", dir.path());
     let turn = engine.run_turn(session, &agent, CancellationToken::new());
     let cancel = async {
@@ -1268,13 +1102,7 @@ async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
     let written = workdir.path().join("a.txt");
     let outside = workdir.path().join("b.txt");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "stater".into(),
-                input: json!({ "write": written, "outside": outside }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("stater", json!({ "write": written, "outside": outside })),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let engine = support::engine_with_router_and_runtime(
@@ -1289,18 +1117,13 @@ async fn nested_workspace_state_is_sessions_file_revision(with_driver: bool) {
     .await;
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
+    engine.admit_ok(session, "state".into()).await;
     engine
-        .admit_user_prompt(session, "state".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
+        .run_turn_ok(
             session,
             &support::agent_spec("nesting-agent", "fake", workdir.path()),
-            CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
 
     let events: Vec<_> = engine
         .replay(session)
@@ -1439,13 +1262,10 @@ async fn code_mode_preserves_partial_edit_without_a_shell() {
     let file = dir.path().join("a.txt");
     std::fs::write(&file, "original").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "code-mode__run".into(),
-                input: json!({"script":"await tools.edit({path:'a.txt'})"}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round(
+            "code-mode__run",
+            json!({"script":"await tools.edit({path:'a.txt'})"}),
+        ),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let tools = nested_tools_with_code_mode(CodeModeConfig {
@@ -1463,18 +1283,13 @@ async fn code_mode_preserves_partial_edit_without_a_shell() {
     )
     .await;
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine.admit_ok(session, "run".into()).await;
     engine
-        .admit_user_prompt(session, "run".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
+        .run_turn_ok(
             session,
             &support::agent_spec("nesting-agent", "fake", dir.path()),
-            CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial");
     engine
         .revert_session(session, hya_backend::engine::RevertTarget::LastUserMessage)
@@ -1526,12 +1341,7 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
         normalize: bool,
     }
     impl NativeHook for WaitForShell {
-        fn id(&self) -> &str {
-            "test.wait-for-shell"
-        }
-        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-            &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-        }
+        crate::doubles::hook!("test.wait-for-shell", ToolExecuteAfter);
         fn tool_execute_after<'a>(
             &'a self,
             input: NativeToolAfterInput,
@@ -1588,21 +1398,12 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     };
     let bash = json!({"command": command, "background": background});
     let mut steps = if nested {
-        vec![FakeStep::ToolCall {
-            name: "nester".into(),
-            input: json!({"edit":edit,"bash":bash,"expect_success":normalize}),
-        }]
+        vec![FakeStep::tool(
+            "nester",
+            json!({"edit":edit,"bash":bash,"expect_success":normalize}),
+        )]
     } else {
-        vec![
-            FakeStep::ToolCall {
-                name: name.into(),
-                input: edit,
-            },
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: bash,
-            },
-        ]
+        vec![FakeStep::tool(name, edit), FakeStep::tool("bash", bash)]
     };
     if background {
         steps.swap(0, 1);
@@ -1610,10 +1411,10 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     if earlier_edit {
         steps.insert(
             1,
-            FakeStep::ToolCall {
-                name: "edit".into(),
-                input: json!({"path":"a.txt","old":"original","new":"first"}),
-            },
+            FakeStep::tool(
+                "edit",
+                json!({"path":"a.txt","old":"original","new":"first"}),
+            ),
         );
     }
     steps.push(FakeStep::Finish(FinishReason::ToolCalls));
@@ -1708,18 +1509,13 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
             .unwrap();
     }
     let session = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    engine.admit_ok(session, "edit and run shell".into()).await;
     engine
-        .admit_user_prompt(session, "edit and run shell".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
+        .run_turn_ok(
             session,
             &support::agent_spec("nesting-agent", "fake", dir.path()),
-            CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "shell");
     let secondary = dir.path().join("secondary.txt");
     let wrote_secondary = matches!(case, EditCase::Secondary(_));
@@ -1760,13 +1556,7 @@ struct FormatAfterWrite {
 }
 
 impl NativeHook for FormatAfterWrite {
-    fn id(&self) -> &str {
-        "test.format-after-write"
-    }
-
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-    }
+    crate::doubles::hook!("test.format-after-write", ToolExecuteAfter);
 
     fn tool_execute_after<'a>(
         &'a self,
@@ -1789,20 +1579,8 @@ impl NativeHook for FormatAfterWrite {
 async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
     let dir = support::TestDir::new("after-hook-stamps");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({ "path": "a.txt", "content": "alpha\n" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({ "path": "a.txt" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("write", json!({ "path": "a.txt", "content": "alpha\n" })),
+        FakeStep::tool_round("read", json!({ "path": "a.txt" })),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let engine = support::engine_with_provider(
@@ -1814,21 +1592,10 @@ async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
         workdir: dir.path().to_path_buf(),
     }) as Arc<dyn NativeHook>]);
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "write then read".into()).await;
     engine
-        .admit_user_prompt(session, "write then read".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
 
     let written = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
     assert!(written.starts_with(FORMATTED_HEADER), "{written:?}");
@@ -1863,34 +1630,17 @@ async fn tool_errors_record_structured_payload_for_provider_replay() {
     let blocked = dir.path().join("blocked.txt");
     tokio::fs::write(&blocked, "secret").await.unwrap();
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({ "path": blocked }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
+        FakeStep::tool_round("read", json!({ "path": blocked })),
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let engine =
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&[], &["Read"]))
             .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "read".into()).await;
     engine
-        .admit_user_prompt(session, "read".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+        .expect_stop(session, &support::agent_spec("build", "fake", dir.path()))
+        .await;
     let proj = engine.store().read_projection(session).await.unwrap();
     let (msg, val) = proj
         .session
@@ -1942,17 +1692,13 @@ impl CompactionTestHook {
 }
 
 impl NativeHook for CompactionTestHook {
-    fn id(&self) -> &str {
-        "CompactionTestHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::CompactionBefore,
-            hya_backend::tool::host_runtime::HookPoint::CompactionAfter,
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
-        ]
-    }
+    crate::doubles::hook!(
+        "CompactionTestHook",
+        CompactionBefore,
+        CompactionAfter,
+        SessionStart,
+        SessionEnd
+    );
 
     fn compaction_before<'a>(
         &'a self,
@@ -2015,14 +1761,8 @@ impl NativeHook for CompactionTestHook {
 
 async fn compacting_engine(hooks: Arc<dyn NativeHook>) -> Arc<SessionEngine> {
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::Text("detail across the earlier turn ".repeat(7_000)),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-        vec![
-            FakeStep::Text("second".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("detail across the earlier turn ".repeat(7_000)),
+        FakeStep::text_round("second"),
     ])
     .with_max_context(40_000);
     Arc::new(
@@ -2035,18 +1775,9 @@ async fn compacting_engine(hooks: Arc<dyn NativeHook>) -> Arc<SessionEngine> {
 async fn setup_overflow_session(engine: &SessionEngine, dir: &Path) -> SessionId {
     let session = support::create_root_session(engine, "build", "fake", dir).await;
     let agent = support::agent_spec("build", "fake", dir);
-    engine
-        .admit_user_prompt(session, "PROMPT_0".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(session, "PROMPT_1".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "PROMPT_0".into()).await;
+    engine.run_turn_ok(session, &agent).await;
+    engine.admit_ok(session, "PROMPT_1".into()).await;
     session
 }
 
@@ -2070,13 +1801,8 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
         let engine = compacting_engine(hooks.clone()).await;
         let session = setup_overflow_session(&engine, dir.path()).await;
         engine
-            .run_turn(
-                session,
-                &support::agent_spec("build", "fake", dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
+            .await;
         let rewrites = engine
             .replay(session)
             .await
@@ -2111,10 +1837,7 @@ async fn session_lifecycle_hooks_fire_best_effort() {
     let hooks = Arc::new(CompactionTestHook::default());
     let engine = Arc::new(
         support::engine_with_provider(
-            Arc::new(FakeProvider::scripted(vec![
-                FakeStep::Text("MEMBERTEXT".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ])),
+            Arc::new(FakeProvider::scripted(FakeStep::text_round("MEMBERTEXT"))),
             PermissionPolicy::default(),
         )
         .await
@@ -2168,35 +1891,22 @@ async fn compaction_commit_is_atomic_single_transaction() {
     let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = SessionEngine::new(
         store,
-        Arc::new(
-            ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![vec![
-                FakeStep::Text("answer".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ]]))),
-        ),
+        FakeProvider::scripted_turns(vec![FakeStep::text_round("answer")]).router(),
         support::builtin_test_runtime(),
         perm,
         EventBus::default(),
     );
     let session = support::create_root_session(&engine, "build", "fake", dir2.path()).await;
+    engine.admit_ok(session, "summarize".into()).await;
     engine
-        .admit_user_prompt(session, "summarize".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir2.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        .run_turn_ok(session, &support::agent_spec("build", "fake", dir2.path()))
+        .await;
     // Recovery advice stays in the transcript after the assistant has
     // finished. It must never become the id returned by manual compaction.
     let notice = MessageId::new();
     engine
         .store()
-        .append_events(
+        .append_batch_ok(
             session,
             hya_backend::core_kernel::kernel::round::system_message_events(
                 session,
@@ -2204,8 +1914,7 @@ async fn compaction_commit_is_atomic_single_transaction() {
                 "[hya] Tool feedback: check the interface.".into(),
             ),
         )
-        .await
-        .unwrap();
+        .await;
     let before: i64 = sqlx::query_scalar("PRAGMA data_version")
         .fetch_one(&mut observer)
         .await
@@ -2263,18 +1972,10 @@ struct HoldBarrier {
 }
 
 impl Tool for HoldBarrier {
-    fn name(&self) -> &str {
-        "hold_barrier"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Wait for the test to release the session barrier".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!(
+        "hold_barrier",
+        "Wait for the test to release the session barrier"
+    );
 
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async {
@@ -2302,41 +2003,20 @@ async fn session_control_barrier_does_not_block_other_sessions() {
         )
         .unwrap();
     let steps = [
+        FakeStep::tool_round("hold_barrier", json!({})),
         vec![
-            FakeStep::ToolCall {
-                name: "hold_barrier".into(),
-                input: json!({}),
-            },
+            FakeStep::tool("bash", json!({"command": "printf shell > shell.txt"})),
+            FakeStep::tool("write", json!({"path": "write.txt", "content": "written"})),
+            FakeStep::tool("read", json!({"path": "write.txt"})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::ToolCall {
-                name: "bash".into(),
-                input: json!({"command": "printf shell > shell.txt"}),
-            },
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({"path": "write.txt", "content": "written"}),
-            },
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": "write.txt"}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("other done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-        vec![
-            FakeStep::Text("barrier released".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("other done"),
+        FakeStep::text_round("barrier released"),
     ];
     let (permission, _) = PermissionPlane::new(crate::common::bypass());
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(steps.into())))),
+        FakeProvider::scripted_turns(steps.into()).router(),
         support::test_runtime(Arc::new(tools)),
         permission,
         EventBus::default(),
@@ -2345,10 +2025,7 @@ async fn session_control_barrier_does_not_block_other_sessions() {
     let agent = support::agent_spec("hya-main", "fake", dir.path());
     let holder = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let other = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(holder, "hold".into())
-        .await
-        .unwrap();
+    engine.admit_ok(holder, "hold".into()).await;
     engine.admit_user_prompt(other, "run".into()).await.unwrap();
 
     let (held, other_turn) = tokio::join!(
@@ -2394,18 +2071,7 @@ async fn session_control_barrier_does_not_block_other_sessions() {
 struct RetargetAlias;
 
 impl Tool for RetargetAlias {
-    fn name(&self) -> &str {
-        "retarget_alias"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Retarget the workspace fixture alias".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("retarget_alias", "Retarget the workspace fixture alias");
 
     fn execute<'a>(
         &'a self,
@@ -2427,18 +2093,7 @@ struct YieldingEdit {
 }
 
 impl Tool for YieldingEdit {
-    fn name(&self) -> &str {
-        "edit"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Replace the requested text in the fixture file".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("edit", "Replace the requested text in the fixture file");
 
     fn execute<'a>(
         &'a self,
@@ -2528,20 +2183,14 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
         let parallel = json!({"path":"second.txt","old":"other","new":"edited"});
         let input = json!({"path":"alias.txt","old":"old","new":"new"});
         let mut calls = if nested {
-            vec![FakeStep::ToolCall {
-                name: "nester".into(),
-                input: json!({"input":input, "parallel_edit":parallel}),
-            }]
+            vec![FakeStep::tool(
+                "nester",
+                json!({"input":input, "parallel_edit":parallel}),
+            )]
         } else {
             vec![
-                FakeStep::ToolCall {
-                    name: "mutate".into(),
-                    input,
-                },
-                FakeStep::ToolCall {
-                    name: "edit".into(),
-                    input: parallel,
-                },
+                FakeStep::tool("mutate", input),
+                FakeStep::tool("edit", parallel),
             ]
         };
         calls.push(FakeStep::Finish(FinishReason::ToolCalls));
@@ -2634,29 +2283,17 @@ async fn queued_effects_refresh_after_tools_that_can_retarget_paths() {
             .unwrap();
         let script = vec![
             vec![
-                FakeStep::ToolCall {
-                    name: "retarget_alias".into(),
-                    input: json!({}),
-                },
-                FakeStep::ToolCall {
-                    name: "edit".into(),
-                    input: json!({"path":"first.txt","old":"AAA","new":"aaa"}),
-                },
-                FakeStep::ToolCall {
-                    name: "edit".into(),
-                    input: json!({"path":"alias.txt","old":"BBB","new":"bbb"}),
-                },
+                FakeStep::tool("retarget_alias", json!({})),
+                FakeStep::tool("edit", json!({"path":"first.txt","old":"AAA","new":"aaa"})),
+                FakeStep::tool("edit", json!({"path":"alias.txt","old":"BBB","new":"bbb"})),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ];
         let (perm, _) = PermissionPlane::new(crate::common::bypass());
         let engine = Arc::new(SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(script)))),
+            FakeProvider::scripted_turns(script).router(),
             support::test_runtime(Arc::new(tools)),
             perm,
             EventBus::default(),

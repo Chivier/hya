@@ -160,7 +160,7 @@ impl NativeRewriter {
         let state = RewriteState {
             cx,
             token,
-            bundle: &self.peer.bundle,
+            bundle: self.peer.bundle(),
             manual,
             data: tokio::sync::Mutex::new(RewriteData::default()),
         };

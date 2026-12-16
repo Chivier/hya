@@ -272,6 +272,49 @@ impl Drop for ChildGuard {
     }
 }
 
+// Unary provider RPCs share one signature on PluginClient and PluginConn.
+// Model discovery accepts larger replies than the other methods.
+macro_rules! provider_requests {
+    ($emit:ident) => {
+        $emit! {
+            call_provider_models(ProviderModelsParams) -> ProviderModelsResult
+                = METHOD_PROVIDER_MODELS, FULL_HISTORY_FRAME_BYTES;
+            call_provider_oauth_start(ProviderOAuthStartParams) -> ProviderOAuthStartResult
+                = METHOD_PROVIDER_OAUTH_START, MAX_LINE_BYTES;
+            call_provider_oauth_exchange(ProviderOAuthExchangeParams) -> ProviderOAuthResult
+                = METHOD_PROVIDER_OAUTH_EXCHANGE, MAX_LINE_BYTES;
+            call_provider_oauth_refresh(ProviderOAuthRefreshParams) -> ProviderOAuthResult
+                = METHOD_PROVIDER_OAUTH_REFRESH, MAX_LINE_BYTES;
+            call_provider_oauth_revoke(ProviderOAuthRevokeParams) -> ProviderOAuthRevokeResult
+                = METHOD_PROVIDER_OAUTH_REVOKE, MAX_LINE_BYTES;
+        }
+    };
+}
+pub(super) use provider_requests;
+
+macro_rules! provider_request {
+    ($($name:ident($params:ty) -> $reply:ty = $method:ident, $limit:ident;)*) => {$(
+        pub async fn $name(
+            &self,
+            params: $params,
+            timeout: Duration,
+        ) -> Result<$reply, PluginError> {
+            let val = self
+                .io
+                .call_with_limits(
+                    $method,
+                    to_json(params)?,
+                    timeout,
+                    MAX_LINE_BYTES,
+                    $limit,
+                    false,
+                )
+                .await?;
+            from_json(val)
+        }
+    )*};
+}
+
 impl PluginClient {
     pub fn new<R: AsyncRead + Send + Unpin + 'static, W: AsyncWrite + Send + Unpin + 'static>(
         r: R,
@@ -521,100 +564,7 @@ impl PluginClient {
         self.io.notify(m, p).await
     }
 
-    pub async fn call_provider_models(
-        &self,
-        params: ProviderModelsParams,
-        timeout: Duration,
-    ) -> Result<ProviderModelsResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_MODELS,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                FULL_HISTORY_FRAME_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_start(
-        &self,
-        params: ProviderOAuthStartParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthStartResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_START,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_exchange(
-        &self,
-        params: ProviderOAuthExchangeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_EXCHANGE,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_refresh(
-        &self,
-        params: ProviderOAuthRefreshParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_REFRESH,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
-
-    pub async fn call_provider_oauth_revoke(
-        &self,
-        params: ProviderOAuthRevokeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthRevokeResult, PluginError> {
-        let val = self
-            .io
-            .call_with_limits(
-                METHOD_PROVIDER_OAUTH_REVOKE,
-                to_json(params)?,
-                timeout,
-                MAX_LINE_BYTES,
-                MAX_LINE_BYTES,
-                false,
-            )
-            .await?;
-        from_json(val)
-    }
+    provider_requests!(provider_request);
 
     pub async fn start_provider_stream(
         &self,
@@ -755,10 +705,13 @@ async fn dispatch_host_capability(
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use crate::plugin::error::PluginError;
+    use crate::plugin::stdio_tests::PendingReader;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 
     use super::PluginClient;
+
+    crate::plugin::stdio_tests::common_stdio_cases!(PluginClient, PluginError);
 
     async fn oversized_tail_id_fails_only_its_pipelined_plugin_call() {
         use std::time::{Duration, Instant};
@@ -859,26 +812,6 @@ mod tests {
         }
     }
 
-    struct PendingReader(Option<tokio::sync::oneshot::Sender<()>>);
-
-    impl tokio::io::AsyncRead for PendingReader {
-        fn poll_read(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    impl Drop for PendingReader {
-        fn drop(&mut self) {
-            if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
-            }
-        }
-    }
-
     struct BlockingCapability {
         entered: tokio::sync::Notify,
         dropped: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -957,28 +890,6 @@ mod tests {
             observed.try_recv().is_ok(),
             "host request task must be destroyed before shutdown returns"
         );
-    }
-
-    async fn shutdown_joins_idle_reader_while_client_clones_survive() {
-        let (dropped, mut observed) = tokio::sync::oneshot::channel();
-        let client = PluginClient::new(PendingReader(Some(dropped)), tokio::io::sink());
-        let retained = client.clone();
-        tokio::time::timeout(std::time::Duration::from_secs(2), client.shutdown())
-            .await
-            .unwrap();
-        assert!(
-            observed.try_recv().is_ok(),
-            "reader must be destroyed before shutdown returns"
-        );
-        assert!(matches!(
-            retained
-                .call("after-stop", json!({}), std::time::Duration::from_secs(1))
-                .await,
-            Err(PluginError::Closed)
-        ));
-        tokio::time::timeout(std::time::Duration::from_secs(2), client.shutdown())
-            .await
-            .unwrap();
     }
 
     async fn saturated_client_admits_controls_and_validated_reverse_rpc() {
@@ -1083,67 +994,6 @@ mod tests {
             assert_eq!(client.io.closer.pending.pending_count(), 0);
             assert!(client.io.admission.try_acquire("regular").unwrap().is_some());
         }).await.unwrap();
-    }
-
-    async fn response_wins_over_a_stalled_batch_flush() {
-        use std::time::Duration;
-
-        let (writer, peer_read) = duplex(256);
-        let (mut peer_write, reader) = duplex(256);
-        let client = PluginClient::new(reader, writer);
-        let call = client.call("first", json!({}), Duration::from_secs(1));
-        let later = client.notify("later", json!("x".repeat(4096)));
-        let mut later = std::pin::pin!(later);
-        let mut call = std::pin::pin!(call);
-
-        // Poll both producers before the writer can form its batch.
-        tokio::select! {
-            biased;
-            result = &mut call => panic!("request completed early: {result:?}"),
-            () = std::future::ready(()) => {}
-        }
-        tokio::select! {
-            biased;
-            result = &mut later => panic!("notification completed early: {result:?}"),
-            () = std::future::ready(()) => {}
-        }
-
-        let peer = async {
-            let mut lines = BufReader::new(peer_read).lines();
-            let request: serde_json::Value =
-                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(request["method"], "first");
-            let reply = json!({"jsonrpc":"2.0", "id":request["id"], "result":true});
-            peer_write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-            // Keep the peer alive without reading the rest of the larger frame.
-            lines
-        };
-        let (result, _unread) = tokio::join!(call, peer);
-        assert_eq!(result.unwrap(), json!(true));
-        tokio::select! {
-            biased;
-            result = &mut later => panic!("later frame should still be blocked: {result:?}"),
-            () = std::future::ready(()) => {}
-        }
-    }
-
-    async fn notifications_preserve_broken_pipe_errors() {
-        let (writer, peer_read) = duplex(256);
-        let (_peer_write, reader) = duplex(256);
-        drop(peer_read);
-        let client = PluginClient::new(reader, writer);
-        let (first, second) = tokio::join!(
-            client.notify("first", json!({})),
-            client.notify("second", json!("x".repeat(8192))),
-        );
-        for result in [first, second] {
-            assert!(
-                matches!(result, Err(PluginError::Io(message)) if message.contains("broken pipe"))
-            );
-        }
     }
 
     async fn close_signal_fires_after_successful_reply_followed_by_eof() {

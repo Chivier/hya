@@ -22,6 +22,12 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};
 
+pub(crate) fn bundle_registry_path() -> PathBuf {
+    crate::version::paths::data_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+        .join("bundles/registry.sqlite3")
+}
+
 const SCHEMA_VERSION: i64 = 5;
 /// Per-profile disables and queued notices. Added outside the sqlx migrator: 0.59.2 and
 /// earlier refuse a registry whose `_sqlx_migrations` lists a migration they do not know, so
@@ -621,11 +627,7 @@ impl VerifiedInstallCandidate {
         prepared: &PreparedCatalog,
         installed_at: i64,
     ) -> Result<Self, BundleRegistryError> {
-        let [bundle] = prepared.bundles() else {
-            return Err(data_err(
-                "install candidate must contain exactly one mutable installed bundle",
-            ));
-        };
+        let bundle = prepared.bundle();
         let stripped_bundle = crate::bundle::without_native_library_payload(bundle);
         let candidate = BundleInstallCandidate {
             source_digest,
@@ -846,7 +848,8 @@ impl BundleRegistry {
             .as_ref()
             .and_then(|record| decode_record(record).ok())
             .map(|prepared| {
-                prepared.bundles()[0]
+                prepared
+                    .bundle()
                     .profile()
                     .is_none_or(|p| p.name == profile)
             });
@@ -970,7 +973,7 @@ impl BundleRegistry {
             .map(|loaded| {
                 let record = loaded.record;
                 let bundle =
-                    crate::bundle::without_native_library_payload(&loaded.prepared.bundles()[0]);
+                    crate::bundle::without_native_library_payload(loaded.prepared.bundle());
                 (
                     record.bundle_id.clone(),
                     InstalledBundleSummary {
@@ -1363,53 +1366,7 @@ impl BundleRegistry {
                     ))
                 };
                 let workers = items.len().min(parallel_verify_workers());
-                if workers <= 1 {
-                    return items.into_iter().map(validate_one).collect();
-                }
-                type InstallItem = (BundleInstallCandidate, Option<BundleInstallProvenance>);
-                let inputs: Vec<std::sync::Mutex<Option<InstallItem>>> = items
-                    .into_iter()
-                    .map(|it| std::sync::Mutex::new(Some(it)))
-                    .collect();
-                let outputs: Vec<std::sync::Mutex<Option<Result<_, BundleRegistryError>>>> = (0
-                    ..inputs.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next = &next;
-                        let inputs = &inputs;
-                        let outputs = &outputs;
-                        let validate_one = &validate_one;
-                        scope.spawn(move || {
-                            loop {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(slot) = inputs.get(idx) else {
-                                    break;
-                                };
-                                let Some(item) = slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                else {
-                                    continue;
-                                };
-                                *outputs[idx]
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(validate_one(item));
-                            }
-                        });
-                    }
-                });
-                outputs
-                    .into_iter()
-                    .filter_map(|cell| {
-                        cell.into_inner()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    })
-                    .collect()
+                map_install_items(items, workers, validate_one)
             })
             .await
             .map_err(|e| data_err(format!("bundle validation worker failed: {e}")))??;
@@ -1590,52 +1547,7 @@ impl BundleRegistry {
                     Ok((item.plan, Some((record, is_native, item.stripped))))
                 };
                 let workers = write_count.min(parallel_verify_workers());
-                if workers <= 1 {
-                    return planned.into_iter().map(prepare_one).collect();
-                }
-                let inputs: Vec<std::sync::Mutex<Option<PlannedItem>>> = planned
-                    .into_iter()
-                    .map(|it| std::sync::Mutex::new(Some(it)))
-                    .collect();
-                let outputs: Vec<std::sync::Mutex<Option<Result<_, BundleRegistryError>>>> = (0
-                    ..inputs.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next = &next;
-                        let inputs = &inputs;
-                        let outputs = &outputs;
-                        let prepare_one = &prepare_one;
-                        scope.spawn(move || {
-                            loop {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(slot) = inputs.get(idx) else {
-                                    break;
-                                };
-                                let Some(item) = slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                else {
-                                    continue;
-                                };
-                                *outputs[idx]
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(prepare_one(item));
-                            }
-                        });
-                    }
-                });
-                outputs
-                    .into_iter()
-                    .filter_map(|cell| {
-                        cell.into_inner()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    })
-                    .collect()
+                map_install_items(planned, workers, prepare_one)
             })
             .await
             .map_err(|e| data_err(format!("bundle install disk worker failed: {e}")))?;
@@ -1676,7 +1588,7 @@ impl BundleRegistry {
                     PreparedCatalog::decode(&bytes, &digest)
                         .map_err(|e| e.to_string())
                         .and_then(|prep| {
-                            extract_native_library(&native_cache_dir, &prep.bundles()[0])
+                            extract_native_library(&native_cache_dir, prep.bundle())
                         })
                         .map_err(|e| data_err(format!(
                             "bundle install committed but native extraction for {bundle_id} failed: {e}"
@@ -1936,7 +1848,7 @@ impl BundleRegistry {
                 let prepared = decode_record(&record)
                     .map_err(|error| unreadable_record_ref(&record, &error))?
                     .into_runtime_metadata();
-                let json = listing_json(&prepared.bundles()[0]);
+                let json = listing_json(prepared.bundle());
                 Ok((record, prepared, json))
             })
         })
@@ -1988,7 +1900,7 @@ impl BundleRegistry {
             .bundles
             .into_iter()
             .map(|loaded| {
-                let bundle = &loaded.prepared.bundles()[0];
+                let bundle = loaded.prepared.bundle();
                 BundleCliCacheEntry {
                     bundle_id: loaded.record.bundle_id,
                     dedicated_profile: bundle.profile().map(|p| p.name.clone()),
@@ -2187,6 +2099,45 @@ fn bundle_sigstore_cache_dir() -> Option<PathBuf> {
 pub(crate) fn cached_bundle_verifier()
 -> Result<(Arc<BundleVerifier>, [u8; 32]), crate::bundle_trust::TrustError> {
     crate::bundle_trust::cached_bundle_verifier(bundle_sigstore_cache_dir().as_deref())
+}
+
+/// Run the install steps in input order on one worker, short-circuiting on error.
+/// Parallel batches finish all work before returning the first error in input order.
+fn map_install_items<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    apply: impl Fn(T) -> Result<R, BundleRegistryError> + Sync,
+) -> Result<Vec<R>, BundleRegistryError> {
+    use std::sync::{Mutex, PoisonError};
+
+    if workers <= 1 {
+        return items.into_iter().map(apply).collect();
+    }
+
+    // Each index has one owner. The lock permits moving a non-Sync input
+    // out of a shared slice and storing its result in that same slot.
+    let slots: Vec<_> = items
+        .into_iter()
+        .map(|item| Mutex::new((Some(item), None)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (input, output) = &mut *slot;
+                    if let Some(item) = input.take() {
+                        *output = Some(apply(item));
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).1)
+        .collect()
 }
 
 fn parallel_verify_workers() -> usize {
@@ -2605,7 +2556,7 @@ fn plan_state_row(
         trust_tier: rec.trust_tier,
         archive_sha256: rec.archive_sha256,
         sigstore_bundle_json: rec.sigstore_bundle_json.clone(),
-        bundle: crate::bundle::without_native_library_payload(&prepared.bundles()[0]),
+        bundle: crate::bundle::without_native_library_payload(prepared.bundle()),
     }
 }
 
@@ -2678,24 +2629,44 @@ async fn runtime_records(
             let db = std::sync::Mutex::new(
                 tokio::runtime::Handle::current().block_on(tx.lock_handle())?,
             );
+            let decode = |record: &BundleRegistryRecord, rowid, len| {
+                let (len, blob) = blob::Blob::open(&db, rowid, len)?;
+                // The label alone cannot grant official trust. Verify the signature
+                // before opening the archive. A miss falls back to full verification.
+                let official = record.trust_tier == TrustTier::Official;
+                let archive = if official {
+                    let sha = record.archive_sha256.as_ref()?;
+                    if &record.source_digest != sha {
+                        return None;
+                    }
+                    let sig = record.sigstore_bundle_json.as_deref()?;
+                    verifier
+                        .as_ref()?
+                        .verify_artifact_bundle(*sha, sig, &policy)
+                        .ok()?;
+                    let path = archive_path_in(archive_cache_dir.as_deref()?, sha);
+                    Some((open_archive(&path).ok()?.0, sha))
+                } else {
+                    None
+                };
+                let mut catalog = PreparedCatalog::try_decode_native_metadata(
+                    len,
+                    &record.prepared_digest,
+                    archive,
+                    |offset, buf| blob.read(offset, buf),
+                )?;
+                if official {
+                    catalog.set_verified_trust(TrustTier::Official);
+                }
+                Some(catalog)
+            };
             deferred.sort_unstable_by_key(|&(len, _, _)| std::cmp::Reverse(len));
             let work = deferred.into_iter().enumerate().collect();
             for (rowid, index, catalog) in map_queue(work, |(len, rowid, index)| {
                 let record = &records[index];
-                let verified = blob::decode(
-                    &db,
-                    rowid,
-                    len,
-                    record,
-                    archive_cache_dir.as_deref(),
-                    |sha, sig| {
-                        verifier
-                            .as_ref()
-                            .is_some_and(|v| v.verify_artifact_bundle(sha, sig, &policy).is_ok())
-                    },
-                )
-                .and_then(|p| check_record_identity(record, p).ok())
-                .filter(|p| extract_native_library(&dir, &p.bundles()[0]).is_ok());
+                let verified = decode(record, rowid, len)
+                    .and_then(|p| check_record_identity(record, p).ok())
+                    .filter(|p| extract_native_library(&dir, p.bundle()).is_ok());
                 (rowid, index, verified)
             }) {
                 if let Some(p) = catalog {
@@ -2768,7 +2739,7 @@ async fn verify_records_parallel<T: Send + 'static>(
             .map_err(|error| unreadable_record_ref(&record, &error))?;
             prepared.set_verified_trust(trust_tier);
             if let Some(dir) = native_cache_dir.as_deref() {
-                match extract_native_library(dir, &prepared.bundles()[0]) {
+                match extract_native_library(dir, prepared.bundle()) {
                     Ok(_) => prepared = prepared.into_runtime_metadata(),
                     Err(error) => tracing::warn!(
                         bundle_id = %record.bundle_id,
@@ -2870,9 +2841,7 @@ fn check_record_identity(
     r: &BundleRegistryRecord,
     p: PreparedCatalog,
 ) -> Result<PreparedCatalog, String> {
-    let [b] = p.bundles() else {
-        return Err("prepared catalog must contain exactly one bundle".into());
-    };
+    let b = p.bundle();
     let id = b.identity();
     if id.id != r.bundle_id || id.version != r.version || id.publisher != r.publisher {
         return Err("registry metadata does not match the prepared catalog".into());
@@ -2921,11 +2890,7 @@ fn decode_candidate(
     c: &BundleInstallCandidate,
 ) -> Result<Bundle, BundleRegistryError> {
     let p = PreparedCatalog::decode(&c.prepared_bytes, &c.prepared_digest)?;
-    let [inc] = p.bundles() else {
-        return Err(data_err(
-            "install candidate must contain exactly one mutable installed bundle",
-        ));
-    };
+    let inc = p.bundle();
     check_reserved_agents(inc, resv)?;
     Ok(inc.clone())
 }
@@ -2956,7 +2921,7 @@ fn is_memory_db(path: &str) -> bool {
 }
 
 pub(crate) fn user_registry_cache_dirs() -> (PathBuf, Option<PathBuf>) {
-    let path = crate::app::bundle_registry_path();
+    let path = bundle_registry_path();
     (
         resolve_native_cache_dir(&path.to_string_lossy()),
         resolve_archive_store(&path).map(|store| store.dir),

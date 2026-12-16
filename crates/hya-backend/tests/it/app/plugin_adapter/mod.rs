@@ -7,15 +7,15 @@ mod bundle_tools_and_apis;
 mod evaluators_and_policy;
 mod hooks_dispatch;
 
-use std::collections::BTreeMap;
+pub(super) use crate::provider_test_support::request as wire_request;
 use std::path::PathBuf;
 
 use hya_backend::plugin::config::PluginSpec;
 use hya_backend::plugin::messages::{
     CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams,
     CompactionTriggerWire, HookId, HookName, HostInfo, ModelFallbackOutcomeWire,
-    ModelFallbackParams, PermissionApproveParams, PermissionOutcomeWire, PluginKindWire,
-    SessionLifecycleParams, WireResource,
+    ModelFallbackParams, PermissionApproveParams, PermissionOutcomeWire, SessionLifecycleParams,
+    WireResource,
 };
 use hya_backend::tool::{Action, InteractionPlane, PermissionPlane, PermissionPolicy, ToolCtx};
 use hya_native_v3_wire::domain::{ModelRef, SessionId};
@@ -23,38 +23,15 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn host_info() -> HostInfo {
-    HostInfo {
-        name: "hya".to_string(),
-        version: "0.0.0".to_string(),
-    }
+    crate::plugin::host("hya", "0.0.0")
 }
 
 pub(super) fn py_spec(id: &str, script: &str) -> PluginSpec {
-    PluginSpec {
-        id: id.to_string(),
-        kind: PluginKindWire::Rust,
-        command: vec!["python3".to_string(), "-c".to_string(), script.to_string()],
-        timeout_ms: Some(4000),
-        env: BTreeMap::new(),
-        config: Default::default(),
-        plugin_dir: None,
-        launch: Default::default(),
-    }
-}
-
-pub(super) fn wire_request(model: &str) -> hya_backend::provider::CompletionRequest {
-    hya_backend::provider::CompletionRequest {
-        model: ModelRef::new(model),
-        system: None,
-        messages: Vec::new(),
-        tools: Vec::new(),
-        temperature: None,
-        max_output_tokens: None,
-        reasoning: None,
-        headers: BTreeMap::new(),
-        account_selector: None,
-        skip_transient_retry: false,
-    }
+    crate::plugin::spec(
+        id,
+        vec!["python3".to_string(), "-c".to_string(), script.to_string()],
+        4000,
+    )
 }
 
 pub(super) fn ctx_with(session: SessionId, workdir: &str) -> ToolCtx {

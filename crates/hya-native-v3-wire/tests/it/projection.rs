@@ -7,35 +7,19 @@ use std::sync::Arc;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, ConfigGeneration, Envelope, Event, EventSeq, FinishReason,
     Message, MessageError, MessageId, ModelRef, OutputSplit, Part, PartId, PartProjection,
-    Projection, ProjectionReducer, ProjectionReducerRegistry, Role, SessionId, SessionKind,
-    SessionUsage, StepCut, TokenUsage, ToolCallId, ToolPartState, UsagePurpose, UsageTotals,
+    Projection, ProjectionReducer, ProjectionReducerRegistry, Role, SessionId, SessionUsage,
+    StepCut, TokenUsage, ToolCallId, ToolPartState, UsagePurpose, UsageTotals,
 };
 use serde_json::json;
 
 fn env(seq: u64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis: 0,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), 0, event)
 }
 fn env_at(seq: u64, ts_millis: i64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), ts_millis, event)
 }
 fn created(session: SessionId, agent: &str, model: &str) -> Event {
-    Event::SessionCreated {
-        session,
-        parent: None,
-        agent: AgentName::new(agent),
-        model: ModelRef::new(model),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: SessionKind::Project,
-    }
+    crate::events::project_session(session, None, agent, model, "/tmp")
 }
 
 #[test]
@@ -74,21 +58,12 @@ fn projection_replay_live_cursor_timestamps_and_attribution() {
     p.apply(&env_at(
         0,
         1_500,
-        Event::TextStart {
-            session,
-            message: m1,
-            part: p1,
-        },
+        crate::events::text_start(session, m1, p1),
     ));
     p.apply(&env_at(
         0,
         1_700,
-        Event::TextDelta {
-            session,
-            message: m1,
-            part: p1,
-            delta: "hello".into(),
-        },
+        crate::events::text_delta(session, m1, p1, "hello".into()),
     ));
     assert_eq!(p.last_seq, 3);
     assert_eq!(p.session.messages[0].time_created, Some(1_000));
@@ -123,14 +98,7 @@ fn projection_replay_live_cursor_timestamps_and_attribution() {
             },
         },
     ));
-    p.apply(&env_at(
-        5,
-        2_100,
-        Event::SessionTitled {
-            session,
-            title: "t".into(),
-        },
-    ));
+    p.apply(&env_at(5, 2_100, crate::events::title(session, "t".into())));
     p.apply(&env_at(
         6,
         2_200,
@@ -161,14 +129,7 @@ fn projection_replay_live_cursor_timestamps_and_attribution() {
     p.apply(&env_at(
         9,
         3_000,
-        Event::MessageFinished {
-            session,
-            message: m1,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::finished(session, m1, Role::Assistant, FinishReason::Stop),
     ));
     assert_eq!(p.last_seq, 9);
     assert_eq!(
@@ -299,77 +260,28 @@ fn projection_provider_data_and_step_boundaries() {
 
     // Replay reasoning + tool provider_data and verify step boundary survives snapshot + prior part deletion.
     let log = vec![
-        env_at(
-            1,
-            1,
-            Event::MessageStarted {
-                session,
-                message: msg,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
-        ),
-        env_at(
-            2,
-            2,
-            Event::StepStarted {
-                session,
-                message: msg,
-                step: 0,
-                view: None,
-            },
-        ),
+        env_at(1, 1, crate::events::started(session, msg, Role::Assistant)),
+        env_at(2, 2, crate::events::step_started(session, msg, 0)),
         env_at(
             3,
             3,
-            Event::ReasoningStart {
-                session,
-                message: msg,
-                part: r_part,
-                reason: Some("low".into()),
-            },
+            crate::events::reasoning_start(session, msg, r_part, Some("low".into())),
         ),
         env_at(
             4,
             4,
-            Event::ReasoningDelta {
-                session,
-                message: msg,
-                part: r_part,
-                delta: "visible summary".into(),
-            },
+            crate::events::reasoning_delta(session, msg, r_part, "visible summary".into()),
         ),
         env_at(
             5,
             5,
-            Event::ReasoningEnd {
-                session,
-                message: msg,
-                part: r_part,
-                provider_data: Some(r_meta.clone()),
-            },
+            crate::events::reasoning_end(session, msg, r_part, Some(r_meta.clone())),
         ),
-        env_at(
-            6,
-            6,
-            Event::StepStarted {
-                session,
-                message: msg,
-                step: 1,
-                view: None,
-            },
-        ),
+        env_at(6, 6, crate::events::step_started(session, msg, 1)),
         env_at(
             7,
             7,
-            Event::ToolInputStart {
-                session,
-                message: msg,
-                part: t_part,
-                call,
-                name: "read".into(),
-            },
+            crate::events::tool_input_start(session, msg, t_part, call, "read".into()),
         ),
         env_at(
             8,
@@ -397,15 +309,7 @@ fn projection_provider_data_and_step_boundaries() {
                 authorization: None,
             },
         ),
-        env_at(
-            10,
-            10,
-            Event::PartDeleted {
-                session,
-                message: msg,
-                part: r_part,
-            },
-        ),
+        env_at(10, 10, crate::events::part_deleted(session, msg, r_part)),
     ];
     let before_del = Projection::from_events(&log[..9]);
     assert_eq!(before_del.session.messages[0].last_step_start, Some(1));
@@ -544,36 +448,12 @@ fn projection_compaction_and_step_cuts() {
     // Whole-message fold moves marker right after to_message (before retained in-flight message).
     let in_flight = MessageId::new();
     let whole_log = vec![
-        env(
-            1,
-            Event::MessageStarted {
-                session,
-                message: u1,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-        ),
+        env(1, crate::events::started(session, u1, Role::User)),
         env(
             2,
-            Event::MessageStarted {
-                session,
-                message: in_flight,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, in_flight, Role::Assistant),
         ),
-        env(
-            3,
-            Event::MessageStarted {
-                session,
-                message: marker1,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
-        ),
+        env(3, crate::events::started(session, marker1, Role::System)),
         env(
             4,
             Event::ContextCompacted {
@@ -600,68 +480,13 @@ fn projection_compaction_and_step_cuts() {
     // Step-cut folds leading parts of in-flight assistant message, places marker before kept_head,
     // and PartDeleted of a folded part decrements folded_parts.
     let step_log = vec![
-        env(
-            1,
-            Event::MessageStarted {
-                session,
-                message: u1,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-        ),
-        env(
-            2,
-            Event::MessageStarted {
-                session,
-                message: a1,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
-        ),
-        env(
-            3,
-            Event::TextStart {
-                session,
-                message: a1,
-                part: p0,
-            },
-        ),
-        env(
-            4,
-            Event::TextStart {
-                session,
-                message: a1,
-                part: p1,
-            },
-        ),
-        env(
-            5,
-            Event::TextStart {
-                session,
-                message: a1,
-                part: p2,
-            },
-        ),
-        env(
-            6,
-            Event::TextStart {
-                session,
-                message: a1,
-                part: p3,
-            },
-        ),
-        env(
-            7,
-            Event::MessageStarted {
-                session,
-                message: marker1,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
-        ),
+        env(1, crate::events::started(session, u1, Role::User)),
+        env(2, crate::events::started(session, a1, Role::Assistant)),
+        env(3, crate::events::text_start(session, a1, p0)),
+        env(4, crate::events::text_start(session, a1, p1)),
+        env(5, crate::events::text_start(session, a1, p2)),
+        env(6, crate::events::text_start(session, a1, p3)),
+        env(7, crate::events::started(session, marker1, Role::System)),
         env(
             8,
             Event::ContextCompacted {
@@ -679,24 +504,8 @@ fn projection_compaction_and_step_cuts() {
                 }),
             },
         ),
-        env(
-            9,
-            Event::PartDeleted {
-                session,
-                message: a1,
-                part: p0,
-            },
-        ),
-        env(
-            10,
-            Event::MessageStarted {
-                session,
-                message: marker2,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
-        ),
+        env(9, crate::events::part_deleted(session, a1, p0)),
+        env(10, crate::events::started(session, marker2, Role::System)),
         env(
             11,
             Event::ContextCompacted {
@@ -789,16 +598,7 @@ fn projection_usage_and_errors() {
 
     let p = Projection::from_events(&[
         env(1, created(session, "build", "m1")),
-        env(
-            2,
-            Event::MessageStarted {
-                session,
-                message: msg,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
-        ),
+        env(2, crate::events::started(session, msg, Role::Assistant)),
         env(
             3,
             Event::UsageRecorded {

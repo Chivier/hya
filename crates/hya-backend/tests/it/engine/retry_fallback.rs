@@ -4,9 +4,11 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
 
 use std::collections::{HashMap, VecDeque};
+use std::convert::identity;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,12 +92,12 @@ impl Provider for ScriptedRetryProvider {
         let mut out = Vec::new();
         for item in script {
             match item {
-                RetryItem::EmptyReasoning => out.push(Ok(Event::ReasoningStart {
+                RetryItem::EmptyReasoning => out.push(Ok(crate::events::reasoning_start(
                     session,
                     message,
-                    part: PartId::new(),
-                    reason: None,
-                })),
+                    PartId::new(),
+                    None,
+                ))),
                 RetryItem::BilledReasoning => out.extend(
                     FakeProvider::materialize(
                         &[
@@ -193,10 +195,7 @@ async fn retry_fixture(
     let engine = Arc::new(engine);
     let session =
         support::create_root_session(&engine, "build", "fake", std::path::Path::new("/tmp")).await;
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "go".into()).await;
     let mut agent = support::agent_spec("build", "fake", "/tmp");
     agent.system_prompt = "x".into();
     (engine, agent, session, opens)
@@ -288,17 +287,8 @@ async fn full_mode_request_replays_to_recorded_view() {
     let mut agent = support::agent_spec("build", "fake", "/tmp");
     agent.system_prompt = "full replay system prompt".into();
     let session = support::create_root_session(&engine, "build", "fake", &agent.workdir).await;
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    engine.admit_ok(session, "go".into()).await;
+    engine.expect_stop(session, &agent).await;
     let log = engine.store().replay(session).await.unwrap();
     let (index, recorded) = log
         .iter()
@@ -627,15 +617,7 @@ impl FallbackHook {
 }
 
 impl NativeHook for FallbackHook {
-    fn id(&self) -> &str {
-        "FallbackHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ModelFallback,
-        ]
-    }
+    crate::doubles::hook!("FallbackHook", ChatParams, ModelFallback);
 
     fn chat_params<'a>(
         &'a self,
@@ -691,6 +673,44 @@ struct FallbackFixture {
     agent: AgentSpec,
 }
 
+impl FallbackFixture {
+    async fn start(
+        dir: support::TestDir,
+        engine: SessionEngine,
+        model: &str,
+        prompt: &str,
+    ) -> Self {
+        let session = support::create_root_session(&engine, "build", model, dir.path()).await;
+        engine.admit_ok(session, prompt.into()).await;
+        let agent = support::agent_spec("build", model, dir.path());
+        Self {
+            _dir: dir,
+            engine,
+            session,
+            agent,
+        }
+    }
+
+    async fn run(&self) -> Result<FinishReason, CoreError> {
+        self.engine
+            .run_turn(self.session, &self.agent, CancellationToken::new())
+            .await
+    }
+
+    async fn expect_stop(&self) {
+        self.engine.expect_stop(self.session, &self.agent).await;
+    }
+}
+
+async fn fallback_engine(router: ProviderRouter) -> SessionEngine {
+    support::engine_with_router_and_runtime(
+        Arc::new(router),
+        support::builtin_test_runtime(),
+        crate::common::policy(&["Read"], &[]),
+    )
+    .await
+}
+
 async fn fallback_fixture(
     providers: Vec<ScriptedModelProvider>,
     fallbacks: Option<HashMap<ModelRef, Vec<ModelRef>>>,
@@ -701,31 +721,16 @@ async fn fallback_fixture(
     let router = providers
         .into_iter()
         .fold(ProviderRouter::new(), |r, p| r.with(Arc::new(p)));
-    let mut engine = support::engine_with_router_and_runtime(
-        Arc::new(router),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
-    )
-    .await;
+    let mut engine = fallback_engine(router).await;
     if let Some(fallbacks) = fallbacks {
         engine = engine.with_model_fallbacks(fallbacks);
     }
     if let Some(hooks) = hooks {
         engine = engine.with_hooks(hooks);
     }
-    let session = support::create_root_session(&engine, "build", session_model, dir.path()).await;
-    engine
-        .admit_user_prompt(session, "say something".into())
-        .await
-        .unwrap();
-    let mut agent = support::agent_spec("build", session_model, dir.path());
-    agent.system_prompt = "you are build".into();
-    FallbackFixture {
-        _dir: dir,
-        engine,
-        session,
-        agent,
-    }
+    let mut fx = FallbackFixture::start(dir, engine, session_model, "say something").await;
+    fx.agent.system_prompt = "you are build".into();
+    fx
 }
 
 async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_variants() {
@@ -754,25 +759,13 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop().await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
             .contains("BETA_LANDED")
     );
-    assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop().await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -813,13 +806,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop().await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -855,13 +842,7 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop().await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -906,11 +887,7 @@ async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
         None,
     )
     .await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert!(matches!(
         provider_err(&err),
         ProviderError::AuthExpired { provider, .. } if provider == "locked"
@@ -941,11 +918,7 @@ async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
         None,
     )
     .await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert!(matches!(
         provider_err(&err),
         ProviderError::Decode(reason) if reason == "sse frame cut"
@@ -977,13 +950,7 @@ async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
         None,
     )
     .await;
-    assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop().await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -1020,13 +987,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(hook),
     )
     .await;
-    assert_eq!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    fx.expect_stop().await;
     assert!(
         support::assistant_text(&fx.engine, fx.session)
             .await
@@ -1079,10 +1040,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(hook),
     )
     .await;
-    fx.engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap();
+    fx.engine.run_turn_ok(fx.session, &fx.agent).await;
     assert_eq!(*attempts.lock().unwrap(), vec!["alpha", "beta", "gamma"]);
     assert_eq!(consults.lock().unwrap().len(), 1);
     assert_eq!(
@@ -1119,11 +1077,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(hook),
     )
     .await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert!(matches!(
         provider_err(&err),
         ProviderError::HttpStatus { status: 400, .. }
@@ -1146,12 +1100,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
     )
     .await;
     assert!(matches!(
-        provider_err(
-            &fx.engine
-                .run_turn(fx.session, &fx.agent, CancellationToken::new())
-                .await
-                .unwrap_err()
-        ),
+        provider_err(&fx.run().await.unwrap_err()),
         ProviderError::Incompatible(_)
     ));
     assert_eq!(*attempts.lock().unwrap(), vec!["alpha"]);
@@ -1178,11 +1127,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(endless),
     )
     .await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert!(matches!(provider_err(&err), ProviderError::UnknownModel(_)));
     assert_eq!(consults.lock().unwrap().len(), 7);
 
@@ -1207,12 +1152,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         Some(hook),
     )
     .await;
-    assert!(
-        fx.engine
-            .run_turn(fx.session, &fx.agent, CancellationToken::new())
-            .await
-            .is_err()
-    );
+    assert!(fx.run().await.is_err());
     assert!(consults.lock().unwrap().is_empty());
 }
 
@@ -1274,11 +1214,7 @@ async fn context_window_preflight_blocks_oversized_primary_fallback_and_hook_req
     );
     tiny.max_context = 1;
     let fx = fallback_fixture(vec![tiny], None, "tiny", None).await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert!(attempts.lock().unwrap().is_empty());
     assert!(err.to_string().contains("context window"));
 
@@ -1305,11 +1241,7 @@ async fn context_window_preflight_blocks_oversized_primary_fallback_and_hook_req
         None,
     )
     .await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert_eq!(pref_attempts.lock().unwrap().len(), 1);
     assert!(fb_attempts.lock().unwrap().is_empty());
     assert!(err.to_string().contains("context window"));
@@ -1333,11 +1265,7 @@ async fn context_window_preflight_blocks_oversized_primary_fallback_and_hook_req
         Some(hook),
     )
     .await;
-    let err = fx
-        .engine
-        .run_turn(fx.session, &fx.agent, CancellationToken::new())
-        .await
-        .unwrap_err();
+    let err = fx.run().await.unwrap_err();
     assert!(attempts.lock().unwrap().is_empty());
     assert!(err.to_string().contains("context window"));
 }
@@ -1488,225 +1416,315 @@ fn retry_fallback_suite_4() {
     model_failure_classes_map_provider_errors();
 }
 
-#[tokio::test]
-async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account_rejection() {
-    use hya_backend::provider::ProviderAccountCandidate;
-    use hya_backend::tool::host_runtime::{
-        HookPoint, HostError, NativeProviderAccountSelectInput, NativeProviderAccountSelectOutcome,
-        NativeProviderAttemptObservation,
-    };
+// Account selection and fallback use the same provider and hook recording.
+// The pool scenarios address a specific account on every call. The recovery
+// scenarios consume an ordered script regardless of the account chosen.
+use hya_backend::provider::ProviderAccountCandidate;
+use hya_backend::tool::host_runtime::{
+    HostError, NativeProviderAccountSelectInput, NativeProviderAccountSelectOutcome,
+    NativeProviderAttemptObservation,
+};
 
-    enum AccountOutcome {
-        Fail(ProviderError),
-        Ok(&'static str),
+const PRIMARY: &str = "anthropic/claude";
+const SECONDARY: &str = "openai/gpt";
+
+fn candidate(id: &str, label: &str, host: &str, active: bool) -> ProviderAccountCandidate {
+    ProviderAccountCandidate {
+        account_id: id.into(),
+        label: Some(label.into()),
+        auth_kind: "api_key".into(),
+        email: None,
+        base_url_host: Some(host.into()),
+        active,
+        signed_in: true,
+        expired: false,
     }
+}
 
-    type AccountCallLog = Arc<Mutex<Vec<(Option<String>, bool)>>>;
+fn http_failure(status: u16, message: impl Into<String>, retry_secs: Option<u64>) -> ProviderError {
+    ProviderError::HttpStatus {
+        status,
+        message: message.into(),
+        retry_after: retry_secs.map(Duration::from_secs),
+    }
+}
 
-    struct MultiAccountProvider {
-        id: &'static str,
+enum AccountOutcome {
+    Fail(ProviderError),
+    TextThenMidStreamFail(&'static str, ProviderError),
+    Ok(&'static str),
+}
+
+enum Script {
+    ByAccount(Mutex<HashMap<Option<String>, AccountOutcome>>),
+    InOrder(Mutex<VecDeque<AccountOutcome>>),
+}
+
+struct AccountProvider {
+    model: &'static str,
+    candidates: Vec<ProviderAccountCandidate>,
+    script: Script,
+    calls: Mutex<Vec<(Option<String>, bool)>>,
+}
+
+impl AccountProvider {
+    fn by_account(
         model: &'static str,
-        candidates: Vec<ProviderAccountCandidate>,
-        outcomes: Mutex<HashMap<Option<String>, VecDeque<AccountOutcome>>>,
-        calls: AccountCallLog,
+        candidates: &[ProviderAccountCandidate],
+        outcomes: impl IntoIterator<Item = (Option<&'static str>, AccountOutcome)>,
+    ) -> Arc<Self> {
+        let outcomes = outcomes
+            .into_iter()
+            .map(|(k, v)| (k.map(str::to_owned), v))
+            .collect();
+        Self::scripted(model, candidates, Script::ByAccount(Mutex::new(outcomes)))
     }
 
-    #[async_trait]
-    impl Provider for MultiAccountProvider {
-        fn id(&self) -> &str {
-            self.id
-        }
+    fn in_order(
+        model: &'static str,
+        candidates: &[ProviderAccountCandidate],
+        outcomes: impl Into<VecDeque<AccountOutcome>>,
+    ) -> Arc<Self> {
+        Self::scripted(
+            model,
+            candidates,
+            Script::InOrder(Mutex::new(outcomes.into())),
+        )
+    }
 
-        fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
-            (model.as_str() == self.model).then_some(Capabilities {
+    fn scripted(
+        model: &'static str,
+        candidates: &[ProviderAccountCandidate],
+        script: Script,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            model,
+            candidates: candidates.to_vec(),
+            script,
+            calls: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl Provider for AccountProvider {
+    fn id(&self) -> &str {
+        self.model.split_once('/').unwrap().0
+    }
+
+    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
+        (model.as_str() == self.model).then(|| {
+            let mut caps = Capabilities {
                 streaming_tool_calls: true,
                 usage_reporting: true,
                 ..Capabilities::default()
-            })
-        }
+            };
+            if matches!(self.script, Script::InOrder(_)) {
+                caps.max_context = 100_000;
+            }
+            caps
+        })
+    }
 
-        fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
-            self.candidates.clone()
-        }
+    fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
+        self.candidates.clone()
+    }
 
-        async fn stream(
-            &self,
-            req: CompletionRequest,
-            session: SessionId,
-            message: MessageId,
-        ) -> Result<EventStream, ProviderError> {
-            self.calls
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((req.account_selector.clone(), req.skip_transient_retry));
+        let outcome = match &self.script {
+            Script::ByAccount(map) => map
                 .lock()
                 .unwrap()
-                .push((req.account_selector.clone(), req.skip_transient_retry));
-            let outcome = self
-                .outcomes
-                .lock()
-                .unwrap()
-                .get_mut(&req.account_selector)
-                .and_then(VecDeque::pop_front)
+                .remove(&req.account_selector)
                 .unwrap_or_else(|| {
                     panic!(
                         "unexpected call for account {:?} on {}",
                         req.account_selector, self.model
                     )
-                });
-            match outcome {
-                AccountOutcome::Fail(err) => Err(err),
-                AccountOutcome::Ok(text) => {
-                    let events = FakeProvider::materialize(
-                        &[
-                            FakeStep::Text(text.into()),
-                            FakeStep::Usage(hya_native_v3_wire::domain::TokenUsage {
-                                input: 10,
-                                output: 5,
-                                ..Default::default()
-                            }),
-                            FakeStep::Finish(FinishReason::Stop),
-                        ],
-                        session,
-                        message,
-                    )
-                    .into_iter()
-                    .map(Ok)
-                    .collect::<Vec<_>>();
-                    Ok(Box::pin(stream::iter(events)))
-                }
+                }),
+            Script::InOrder(queue) => queue.lock().unwrap().pop_front().expect("scripted outcome"),
+        };
+        let (mut steps, failure) = match outcome {
+            AccountOutcome::Fail(err) => return Err(err),
+            AccountOutcome::TextThenMidStreamFail(text, err) => {
+                (vec![FakeStep::Text(text.into())], Some(err))
             }
+            AccountOutcome::Ok(text) => (vec![FakeStep::Text(text.into())], None),
+        };
+        if failure.is_none() {
+            if matches!(self.script, Script::ByAccount(_)) {
+                steps.push(FakeStep::Usage(hya_native_v3_wire::domain::TokenUsage {
+                    input: 10,
+                    output: 5,
+                    ..Default::default()
+                }));
+            }
+            steps.push(FakeStep::Finish(FinishReason::Stop));
+        }
+        let mut events: Vec<_> = FakeProvider::materialize(&steps, session, message)
+            .into_iter()
+            .map(Ok)
+            .collect();
+        if let Some(err) = failure {
+            events.push(Err(err));
+        }
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+enum Selection {
+    Use(&'static str),
+    Abstain,
+    Exhausted,
+}
+
+enum HookMode {
+    Pool,
+    WithFallback(Option<ModelRef>),
+}
+
+struct AccountHook {
+    mode: HookMode,
+    script: Mutex<VecDeque<Selection>>,
+    select_inputs: Mutex<Vec<NativeProviderAccountSelectInput>>,
+    fallback_inputs: Mutex<Vec<NativeModelFallbackInput>>,
+    attempts: Mutex<Vec<NativeProviderAttemptObservation>>,
+}
+
+impl AccountHook {
+    fn scripted(mode: HookMode, script: impl Into<VecDeque<Selection>>) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            script: Mutex::new(script.into()),
+            select_inputs: Mutex::default(),
+            fallback_inputs: Mutex::default(),
+            attempts: Mutex::default(),
+        })
+    }
+}
+
+impl NativeHook for AccountHook {
+    fn id(&self) -> &str {
+        match self.mode {
+            HookMode::Pool => "test-account-pool",
+            HookMode::WithFallback(_) => "test-p1-security-hook",
         }
     }
 
-    struct AccountPoolHook {
-        select_script: Mutex<VecDeque<NativeProviderAccountSelectOutcome>>,
-        select_inputs: Arc<Mutex<Vec<NativeProviderAccountSelectInput>>>,
-        attempts: Arc<Mutex<Vec<NativeProviderAttemptObservation>>>,
-    }
-
-    impl NativeHook for AccountPoolHook {
-        fn id(&self) -> &str {
-            "test-account-pool"
-        }
-
-        fn hook_points(&self) -> &[HookPoint] {
-            &[HookPoint::ProviderSelectAccount, HookPoint::ProviderAttempt]
-        }
-
-        fn provider_select_account(
-            &self,
-            input: NativeProviderAccountSelectInput,
-        ) -> BoxFuture<'_, Result<Option<NativeProviderAccountSelectOutcome>, HostError>> {
-            self.select_inputs.lock().unwrap().push(input);
-            let next = self.select_script.lock().unwrap().pop_front();
-            Box::pin(async move { Ok(next) })
-        }
-
-        fn provider_attempt(
-            &self,
-            obs: NativeProviderAttemptObservation,
-        ) -> BoxFuture<'_, Result<(), HostError>> {
-            self.attempts.lock().unwrap().push(obs);
-            Box::pin(async { Ok(()) })
+    fn hook_points(&self) -> &[hya_backend::engine::HookPoint] {
+        use hya_backend::engine::HookPoint::{
+            ModelFallback, ProviderAttempt, ProviderSelectAccount,
+        };
+        match self.mode {
+            HookMode::Pool => &[ProviderSelectAccount, ProviderAttempt],
+            HookMode::WithFallback(_) => &[ProviderSelectAccount, ProviderAttempt, ModelFallback],
         }
     }
 
-    let candidates = vec![
-        ProviderAccountCandidate {
-            account_id: "1".into(),
-            label: Some("work".into()),
-            auth_kind: "api_key".into(),
-            email: None,
-            base_url_host: Some("https://relay-a.example.com".into()),
-            active: true,
-            signed_in: true,
-            expired: false,
-        },
-        ProviderAccountCandidate {
-            account_id: "2".into(),
-            label: Some("backup".into()),
-            auth_kind: "api_key".into(),
-            email: None,
-            base_url_host: Some("https://relay-b.example.com".into()),
-            active: false,
-            signed_in: true,
-            expired: false,
-        },
+    fn provider_select_account(
+        &self,
+        input: NativeProviderAccountSelectInput,
+    ) -> BoxFuture<'_, Result<Option<NativeProviderAccountSelectOutcome>, HostError>> {
+        self.select_inputs.lock().unwrap().push(input);
+        let next = self.script.lock().unwrap().pop_front().map(|choice| {
+            NativeProviderAccountSelectOutcome {
+                select_account: match choice {
+                    Selection::Use(id) => Some(id.into()),
+                    _ => None,
+                },
+                skip_same_account_retry: matches!(choice, Selection::Use(_)),
+                pool_exhausted: matches!(choice, Selection::Exhausted),
+            }
+        });
+        Box::pin(async move { Ok(next) })
+    }
+
+    fn provider_attempt(
+        &self,
+        obs: NativeProviderAttemptObservation,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        self.attempts.lock().unwrap().push(obs);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn model_fallback(
+        &self,
+        input: NativeModelFallbackInput,
+    ) -> BoxFuture<'_, Result<Option<ModelRef>, HostError>> {
+        let HookMode::WithFallback(target) = &self.mode else {
+            return Box::pin(async { Ok(None) });
+        };
+        self.fallback_inputs.lock().unwrap().push(input);
+        let target = target.clone();
+        Box::pin(async move { Ok(target) })
+    }
+}
+
+async fn account_turn(
+    name: &str,
+    primary: &Arc<AccountProvider>,
+    secondary: Option<&Arc<AccountProvider>>,
+    hook: &Arc<AccountHook>,
+    configure: fn(SessionEngine) -> SessionEngine,
+) -> FallbackFixture {
+    let dir = support::TestDir::new(name);
+    let mut router = ProviderRouter::new().with(primary.clone());
+    if let Some(next) = secondary {
+        router = router.with(next.clone());
+    }
+    let engine = fallback_engine(router).await;
+    let engine = configure(engine).with_hooks(hook.clone());
+    FallbackFixture::start(dir, engine, PRIMARY, "hi").await
+}
+
+fn with_secondary(engine: SessionEngine) -> SessionEngine {
+    engine.with_model_fallbacks(chain(PRIMARY, &[SECONDARY]))
+}
+
+#[tokio::test]
+async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account_rejection() {
+    use Selection::{Abstain, Use};
+    let candidates = [
+        candidate("1", "work", "https://relay-a.example.com", true),
+        candidate("2", "backup", "https://relay-b.example.com", false),
     ];
 
     // Case 1: Account "1" returns 429 with Retry-After: 60 -> Tier-1 selects account "2" on SAME model -> succeeds.
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut outcomes = HashMap::new();
-    outcomes.insert(
-        Some("1".into()),
-        VecDeque::from([AccountOutcome::Fail(ProviderError::HttpStatus {
-            status: 429,
-            message: "rate limited".into(),
-            retry_after: Some(Duration::from_secs(60)),
-        })]),
+    let provider = AccountProvider::by_account(
+        PRIMARY,
+        &candidates,
+        [
+            (
+                Some("1"),
+                AccountOutcome::Fail(http_failure(429, "rate limited", Some(60))),
+            ),
+            (Some("2"), AccountOutcome::Ok("ACCOUNT_2_OK")),
+        ],
     );
-    outcomes.insert(
-        Some("2".into()),
-        VecDeque::from([AccountOutcome::Ok("ACCOUNT_2_OK")]),
-    );
-    let provider = MultiAccountProvider {
-        id: "anthropic",
-        model: "anthropic/claude",
-        candidates: candidates.clone(),
-        outcomes: Mutex::new(outcomes),
-        calls: calls.clone(),
-    };
-    let select_inputs = Arc::new(Mutex::new(Vec::new()));
-    let attempts = Arc::new(Mutex::new(Vec::new()));
-    let hook = Arc::new(AccountPoolHook {
-        select_script: Mutex::new(VecDeque::from([
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("1".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("2".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-        ])),
-        select_inputs: select_inputs.clone(),
-        attempts: attempts.clone(),
-    });
-    let dir = support::TestDir::new("tier1-failover");
-    let router = ProviderRouter::new().with(Arc::new(provider));
-    let engine = support::engine_with_router_and_runtime(
-        Arc::new(router),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
-    )
-    .await
-    .with_hooks(hook);
-    let session =
-        support::create_root_session(&engine, "build", "anthropic/claude", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
-    let agent = support::agent_spec("build", "anthropic/claude", dir.path());
-    assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    let hook = AccountHook::scripted(HookMode::Pool, [Use("1"), Use("2")]);
+    let first = account_turn("tier1-failover", &provider, None, &hook, identity).await;
+    first.expect_stop().await;
     assert!(
-        support::assistant_text(&engine, session)
+        support::assistant_text(&first.engine, first.session)
             .await
             .contains("ACCOUNT_2_OK")
     );
     assert_eq!(
-        *calls.lock().unwrap(),
+        *provider.calls.lock().unwrap(),
         vec![(Some("1".into()), true), (Some("2".into()), true)]
     );
     {
-        let inputs = select_inputs.lock().unwrap();
-        let obs = attempts.lock().unwrap();
+        let inputs = hook.select_inputs.lock().unwrap();
+        let obs = hook.attempts.lock().unwrap();
         assert_eq!(inputs.len(), 2);
         assert_eq!(inputs[0].attempt, 0);
         assert!(inputs[0].tried_accounts.is_empty());
@@ -1734,380 +1752,103 @@ async fn tier1_same_model_account_failover_tier2_fallthrough_and_unknown_account
     }
 
     // Case 2: All accounts fail -> hook returns None -> cleanly falls through to Tier-2 model.
-    let primary_calls = Arc::new(Mutex::new(Vec::new()));
-    let mut primary_outcomes = HashMap::new();
-    primary_outcomes.insert(
-        Some("1".into()),
-        VecDeque::from([AccountOutcome::Fail(ProviderError::HttpStatus {
-            status: 429,
-            message: "quota".into(),
-            retry_after: Some(Duration::from_secs(30)),
-        })]),
+    let primary = AccountProvider::by_account(
+        PRIMARY,
+        &candidates,
+        [
+            (
+                Some("1"),
+                AccountOutcome::Fail(http_failure(429, "quota", Some(30))),
+            ),
+            (
+                Some("2"),
+                AccountOutcome::Fail(http_failure(503, "overloaded", None)),
+            ),
+        ],
     );
-    primary_outcomes.insert(
-        Some("2".into()),
-        VecDeque::from([AccountOutcome::Fail(ProviderError::HttpStatus {
-            status: 503,
-            message: "overloaded".into(),
-            retry_after: None,
-        })]),
-    );
-    let primary = MultiAccountProvider {
-        id: "anthropic",
-        model: "anthropic/claude",
-        candidates: candidates.clone(),
-        outcomes: Mutex::new(primary_outcomes),
-        calls: primary_calls.clone(),
-    };
-    let tier2_calls = Arc::new(Mutex::new(Vec::new()));
-    let mut tier2_outcomes = HashMap::new();
-    tier2_outcomes.insert(None, VecDeque::from([AccountOutcome::Ok("TIER2_GPT_OK")]));
-    let tier2 = MultiAccountProvider {
-        id: "openai",
-        model: "openai/gpt",
-        candidates: Vec::new(),
-        outcomes: Mutex::new(tier2_outcomes),
-        calls: tier2_calls.clone(),
-    };
-    let hook2 = Arc::new(AccountPoolHook {
-        select_script: Mutex::new(VecDeque::from([
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("1".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("2".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-            // Abstain for Tier-2 provider (`openai/gpt`) -> use its default account.
-            NativeProviderAccountSelectOutcome {
-                select_account: None,
-                skip_same_account_retry: false,
-                pool_exhausted: false,
-            },
-        ])),
-        select_inputs: Arc::new(Mutex::new(Vec::new())),
-        attempts: Arc::new(Mutex::new(Vec::new())),
-    });
-    let dir2 = support::TestDir::new("tier2-fallthrough");
-    let router2 = ProviderRouter::new()
-        .with(Arc::new(primary))
-        .with(Arc::new(tier2));
-    let engine2 = support::engine_with_router_and_runtime(
-        Arc::new(router2),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
+    let tier2 =
+        AccountProvider::by_account(SECONDARY, &[], [(None, AccountOutcome::Ok("TIER2_GPT_OK"))]);
+    // Abstain for Tier-2 provider (`openai/gpt`) -> use its default account.
+    let hook2 = AccountHook::scripted(HookMode::Pool, [Use("1"), Use("2"), Abstain]);
+    let second = account_turn(
+        "tier2-fallthrough",
+        &primary,
+        Some(&tier2),
+        &hook2,
+        with_secondary,
     )
-    .await
-    .with_model_fallbacks(chain("anthropic/claude", &["openai/gpt"]))
-    .with_hooks(hook2);
-    let session2 =
-        support::create_root_session(&engine2, "build", "anthropic/claude", dir2.path()).await;
-    engine2
-        .admit_user_prompt(session2, "hi".into())
-        .await
-        .unwrap();
-    let agent2 = support::agent_spec("build", "anthropic/claude", dir2.path());
-    assert_eq!(
-        engine2
-            .run_turn(session2, &agent2, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    .await;
+    second.expect_stop().await;
     assert!(
-        support::assistant_text(&engine2, session2)
+        support::assistant_text(&second.engine, second.session)
             .await
             .contains("TIER2_GPT_OK")
     );
-    assert_eq!(primary_calls.lock().unwrap().len(), 2);
-    assert_eq!(tier2_calls.lock().unwrap().len(), 1);
+    assert_eq!(primary.calls.lock().unwrap().len(), 2);
+    assert_eq!(tier2.calls.lock().unwrap().len(), 1);
 
     // Case 3: Unknown account_id returned by hook is rejected and NEVER passed to provider.
-    let calls3 = Arc::new(Mutex::new(Vec::new()));
-    let mut outcomes3 = HashMap::new();
-    outcomes3.insert(
-        None,
-        VecDeque::from([AccountOutcome::Ok("DEFAULT_SAFE_OK")]),
+    let provider3 = AccountProvider::by_account(
+        PRIMARY,
+        &candidates,
+        [(None, AccountOutcome::Ok("DEFAULT_SAFE_OK"))],
     );
-    let provider3 = MultiAccountProvider {
-        id: "anthropic",
-        model: "anthropic/claude",
-        candidates,
-        outcomes: Mutex::new(outcomes3),
-        calls: calls3.clone(),
-    };
-    let hook3 = Arc::new(AccountPoolHook {
-        select_script: Mutex::new(VecDeque::from([NativeProviderAccountSelectOutcome {
-            select_account: Some("injected-evil-account".into()),
-            skip_same_account_retry: true,
-            pool_exhausted: false,
-        }])),
-        select_inputs: Arc::new(Mutex::new(Vec::new())),
-        attempts: Arc::new(Mutex::new(Vec::new())),
-    });
-    let dir3 = support::TestDir::new("unknown-account-reject");
-    let router3 = ProviderRouter::new().with(Arc::new(provider3));
-    let engine3 = support::engine_with_router_and_runtime(
-        Arc::new(router3),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
-    )
-    .await
-    .with_hooks(hook3);
-    let session3 =
-        support::create_root_session(&engine3, "build", "anthropic/claude", dir3.path()).await;
-    engine3
-        .admit_user_prompt(session3, "hi".into())
-        .await
-        .unwrap();
-    let agent3 = support::agent_spec("build", "anthropic/claude", dir3.path());
-    assert_eq!(
-        engine3
-            .run_turn(session3, &agent3, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    let hook3 = AccountHook::scripted(HookMode::Pool, [Use("injected-evil-account")]);
+    let third = account_turn("unknown-account-reject", &provider3, None, &hook3, identity).await;
+    third.expect_stop().await;
     assert!(
-        support::assistant_text(&engine3, session3)
+        support::assistant_text(&third.engine, third.session)
             .await
             .contains("DEFAULT_SAFE_OK")
     );
     // Provider must receive None (host active default), never the bogus account ID.
-    assert_eq!(*calls3.lock().unwrap(), vec![(None, false)]);
+    assert_eq!(*provider3.calls.lock().unwrap(), vec![(None, false)]);
 }
 
 #[tokio::test]
 async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard() {
-    use hya_backend::provider::ProviderAccountCandidate;
-    use hya_backend::tool::host_runtime::{
-        HookPoint, HostError, NativeModelFallbackInput, NativeProviderAccountSelectInput,
-        NativeProviderAccountSelectOutcome, NativeProviderAttemptObservation,
-    };
-
-    enum ScriptedOutcome {
-        Fail(ProviderError),
-        TextThenMidStreamFail(&'static str, ProviderError),
-        Ok(&'static str),
-    }
-
-    type ScriptedCallLog = Arc<Mutex<Vec<(Option<String>, bool)>>>;
-
-    struct ScriptedAccountProvider {
-        id: &'static str,
-        model: &'static str,
-        candidates: Vec<ProviderAccountCandidate>,
-        outcomes: Mutex<VecDeque<ScriptedOutcome>>,
-        calls: ScriptedCallLog,
-    }
-
-    #[async_trait]
-    impl Provider for ScriptedAccountProvider {
-        fn id(&self) -> &str {
-            self.id
-        }
-        fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
-            (model.as_str() == self.model).then(|| Capabilities {
-                streaming_tool_calls: true,
-                usage_reporting: true,
-                max_context: 100_000,
-                ..Capabilities::default()
-            })
-        }
-        fn catalog(&self) -> Vec<hya_backend::provider::ProviderModel> {
-            Vec::new()
-        }
-        fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
-            self.candidates.clone()
-        }
-        async fn stream(
-            &self,
-            req: CompletionRequest,
-            session: SessionId,
-            message: MessageId,
-        ) -> Result<EventStream, ProviderError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((req.account_selector.clone(), req.skip_transient_retry));
-            let outcome = self
-                .outcomes
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted outcome");
-            match outcome {
-                ScriptedOutcome::Fail(e) => Err(e),
-                ScriptedOutcome::Ok(text) => {
-                    let events = FakeProvider::materialize(
-                        &[
-                            FakeStep::Text(text.into()),
-                            FakeStep::Finish(FinishReason::Stop),
-                        ],
-                        session,
-                        message,
-                    )
-                    .into_iter()
-                    .map(Ok)
-                    .collect::<Vec<_>>();
-                    Ok(Box::pin(stream::iter(events)))
-                }
-                ScriptedOutcome::TextThenMidStreamFail(text, err) => {
-                    let mut events: Vec<Result<Event, ProviderError>> =
-                        FakeProvider::materialize(&[FakeStep::Text(text.into())], session, message)
-                            .into_iter()
-                            .map(Ok)
-                            .collect();
-                    events.push(Err(err));
-                    Ok(Box::pin(stream::iter(events)))
-                }
-            }
-        }
-    }
-
-    struct CombinedHook {
-        select_script: Mutex<VecDeque<NativeProviderAccountSelectOutcome>>,
-        select_inputs: Arc<Mutex<Vec<NativeProviderAccountSelectInput>>>,
-        fallback_inputs: Arc<Mutex<Vec<NativeModelFallbackInput>>>,
-        fallback_target: Option<ModelRef>,
-        attempts: Arc<Mutex<Vec<NativeProviderAttemptObservation>>>,
-    }
-
-    impl NativeHook for CombinedHook {
-        fn id(&self) -> &str {
-            "test-p1-security-hook"
-        }
-        fn hook_points(&self) -> &[HookPoint] {
-            &[
-                HookPoint::ProviderSelectAccount,
-                HookPoint::ProviderAttempt,
-                HookPoint::ModelFallback,
-            ]
-        }
-        fn provider_select_account(
-            &self,
-            input: NativeProviderAccountSelectInput,
-        ) -> BoxFuture<'_, Result<Option<NativeProviderAccountSelectOutcome>, HostError>> {
-            self.select_inputs.lock().unwrap().push(input);
-            let next = self.select_script.lock().unwrap().pop_front();
-            Box::pin(async move { Ok(next) })
-        }
-        fn provider_attempt(
-            &self,
-            obs: NativeProviderAttemptObservation,
-        ) -> BoxFuture<'_, Result<(), HostError>> {
-            self.attempts.lock().unwrap().push(obs);
-            Box::pin(async { Ok(()) })
-        }
-        fn model_fallback(
-            &self,
-            input: NativeModelFallbackInput,
-        ) -> BoxFuture<'_, Result<Option<ModelRef>, HostError>> {
-            self.fallback_inputs.lock().unwrap().push(input);
-            let target = self.fallback_target.clone();
-            Box::pin(async move { Ok(target) })
-        }
-    }
-
-    let candidates = vec![
-        ProviderAccountCandidate {
-            account_id: "1".into(),
-            label: Some("primary".into()),
-            auth_kind: "api_key".into(),
-            email: None,
-            base_url_host: Some("https://api.example.com".into()),
-            active: true,
-            signed_in: true,
-            expired: false,
-        },
-        ProviderAccountCandidate {
-            account_id: "2".into(),
-            label: Some("backup".into()),
-            auth_kind: "api_key".into(),
-            email: None,
-            base_url_host: Some("https://api.example.com".into()),
-            active: false,
-            signed_in: true,
-            expired: false,
-        },
+    use Selection::{Exhausted, Use};
+    let candidates = [
+        candidate("1", "primary", "https://api.example.com", true),
+        candidate("2", "backup", "https://api.example.com", false),
     ];
 
     // 1. P1 #3: Synthetic secret inside upstream 429 and 401 response bodies must NEVER
     // reach either `provider.select_account` (`last_error.message`) or `model.fallback` (`error_message`).
     let secret_429 = "sk-UPSTREAM-429-SECRET-LEAK-1111";
     let secret_401 = "sk-UPSTREAM-401-SECRET-LEAK-2222";
-    let primary_calls = Arc::new(Mutex::new(Vec::new()));
-    let primary = ScriptedAccountProvider {
-        id: "anthropic",
-        model: "anthropic/claude",
-        candidates: candidates.clone(),
-        outcomes: Mutex::new(VecDeque::from([
-            ScriptedOutcome::Fail(ProviderError::HttpStatus {
-                status: 429,
-                message: format!("rate limit exceeded for token {secret_429}"),
-                retry_after: Some(Duration::from_secs(45)),
-            }),
-            ScriptedOutcome::Fail(ProviderError::HttpStatus {
-                status: 401,
-                message: format!("invalid api key {secret_401}"),
-                retry_after: None,
-            }),
-        ])),
-        calls: primary_calls.clone(),
-    };
-    let tier2 = ScriptedAccountProvider {
-        id: "openai",
-        model: "openai/gpt",
-        candidates: Vec::new(),
-        outcomes: Mutex::new(VecDeque::from([ScriptedOutcome::Ok("FALLBACK_OK")])),
-        calls: Arc::new(Mutex::new(Vec::new())),
-    };
-    let select_inputs = Arc::new(Mutex::new(Vec::new()));
-    let fallback_inputs = Arc::new(Mutex::new(Vec::new()));
-    let hook = Arc::new(CombinedHook {
-        select_script: Mutex::new(VecDeque::from([
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("1".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("2".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-        ])),
-        select_inputs: select_inputs.clone(),
-        fallback_inputs: fallback_inputs.clone(),
-        fallback_target: Some(ModelRef::new("openai/gpt")),
-        attempts: Arc::new(Mutex::new(Vec::new())),
-    });
-    let dir1 = support::TestDir::new("p1-3-sanitized-errors");
-    let router1 = ProviderRouter::new()
-        .with(Arc::new(primary))
-        .with(Arc::new(tier2));
-    let engine1 = support::engine_with_router_and_runtime(
-        Arc::new(router1),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
-    )
-    .await
-    .with_hooks(hook);
-    let s1 = support::create_root_session(&engine1, "build", "anthropic/claude", dir1.path()).await;
-    engine1.admit_user_prompt(s1, "hi".into()).await.unwrap();
-    let a1 = support::agent_spec("build", "anthropic/claude", dir1.path());
-    assert_eq!(
-        engine1
-            .run_turn(s1, &a1, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
+    let primary = AccountProvider::in_order(
+        PRIMARY,
+        &candidates,
+        [
+            AccountOutcome::Fail(http_failure(
+                429,
+                format!("rate limit exceeded for token {secret_429}"),
+                Some(45),
+            )),
+            AccountOutcome::Fail(http_failure(
+                401,
+                format!("invalid api key {secret_401}"),
+                None,
+            )),
+        ],
     );
+    let tier2 = AccountProvider::in_order(SECONDARY, &[], [AccountOutcome::Ok("FALLBACK_OK")]);
+    let hook = AccountHook::scripted(
+        HookMode::WithFallback(Some(ModelRef::new(SECONDARY))),
+        [Use("1"), Use("2")],
+    );
+    let first = account_turn(
+        "p1-3-sanitized-errors",
+        &primary,
+        Some(&tier2),
+        &hook,
+        identity,
+    )
+    .await;
+    first.expect_stop().await;
     {
-        let sels = select_inputs.lock().unwrap();
+        let sels = hook.select_inputs.lock().unwrap();
         let anthropic_sels: Vec<_> = sels.iter().filter(|s| s.provider == "anthropic").collect();
         assert_eq!(anthropic_sels.len(), 2);
         let msg = &anthropic_sels[1].last_error.as_ref().unwrap().message;
@@ -2118,7 +1859,7 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
         assert!(msg.contains("429") && msg.contains("rate_limited") && msg.contains("45s"));
     }
     {
-        let fbs = fallback_inputs.lock().unwrap();
+        let fbs = hook.fallback_inputs.lock().unwrap();
         assert_eq!(fbs.len(), 1);
         assert!(
             !fbs[0].error_message.contains(secret_401),
@@ -2130,133 +1871,64 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
 
     // 2. P1 #4: `pool_exhausted: true` on attempt 0 must NEVER call the disabled/broken
     // active account and must fall through cleanly to Tier-2 `[roles]` fallback.
-    let exhausted_primary_calls = Arc::new(Mutex::new(Vec::new()));
-    let exhausted_primary = ScriptedAccountProvider {
-        id: "anthropic",
-        model: "anthropic/claude",
-        candidates: candidates.clone(),
-        outcomes: Mutex::new(VecDeque::new()),
-        calls: exhausted_primary_calls.clone(),
-    };
-    let tier2_calls = Arc::new(Mutex::new(Vec::new()));
-    let tier2_p4 = ScriptedAccountProvider {
-        id: "openai",
-        model: "openai/gpt",
-        candidates: Vec::new(),
-        outcomes: Mutex::new(VecDeque::from([ScriptedOutcome::Ok("TIER2_ON_EXHAUSTED")])),
-        calls: tier2_calls.clone(),
-    };
-    let hook_exhausted = Arc::new(CombinedHook {
-        select_script: Mutex::new(VecDeque::from([NativeProviderAccountSelectOutcome {
-            select_account: None,
-            skip_same_account_retry: false,
-            pool_exhausted: true,
-        }])),
-        select_inputs: Arc::new(Mutex::new(Vec::new())),
-        fallback_inputs: Arc::new(Mutex::new(Vec::new())),
-        fallback_target: None,
-        attempts: Arc::new(Mutex::new(Vec::new())),
-    });
-    let dir2 = support::TestDir::new("p1-4-pool-exhausted");
-    let router2 = ProviderRouter::new()
-        .with(Arc::new(exhausted_primary))
-        .with(Arc::new(tier2_p4));
-    let engine2 = support::engine_with_router_and_runtime(
-        Arc::new(router2),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
+    let exhausted_primary = AccountProvider::in_order(PRIMARY, &candidates, []);
+    let tier2 =
+        AccountProvider::in_order(SECONDARY, &[], [AccountOutcome::Ok("TIER2_ON_EXHAUSTED")]);
+    let hook_exhausted = AccountHook::scripted(HookMode::WithFallback(None), [Exhausted]);
+    let second = account_turn(
+        "p1-4-pool-exhausted",
+        &exhausted_primary,
+        Some(&tier2),
+        &hook_exhausted,
+        with_secondary,
     )
-    .await
-    .with_model_fallbacks(chain("anthropic/claude", &["openai/gpt"]))
-    .with_hooks(hook_exhausted);
-    let s2 = support::create_root_session(&engine2, "build", "anthropic/claude", dir2.path()).await;
-    engine2.admit_user_prompt(s2, "hi".into()).await.unwrap();
-    let a2 = support::agent_spec("build", "anthropic/claude", dir2.path());
-    assert_eq!(
-        engine2
-            .run_turn(s2, &a2, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    .await;
+    second.expect_stop().await;
     assert!(
-        support::assistant_text(&engine2, s2)
+        support::assistant_text(&second.engine, second.session)
             .await
             .contains("TIER2_ON_EXHAUSTED")
     );
     assert!(
-        exhausted_primary_calls.lock().unwrap().is_empty(),
+        exhausted_primary.calls.lock().unwrap().is_empty(),
         "disabled/exhausted active account must NEVER be called on attempt 0"
     );
-    assert_eq!(tier2_calls.lock().unwrap().len(), 1);
+    assert_eq!(tier2.calls.lock().unwrap().len(), 1);
 
     // 3. P1 #5: Mid-stream transient 429/5xx after visible text must NOT retry or switch
     // accounts; it must fail the turn and emit a `mid_stream_error` observation.
-    let mid_calls = Arc::new(Mutex::new(Vec::new()));
-    let mid_provider = ScriptedAccountProvider {
-        id: "anthropic",
-        model: "anthropic/claude",
-        candidates,
-        outcomes: Mutex::new(VecDeque::from([
-            ScriptedOutcome::TextThenMidStreamFail(
+    let mid_provider = AccountProvider::in_order(
+        PRIMARY,
+        &candidates,
+        [
+            AccountOutcome::TextThenMidStreamFail(
                 "visible partial output",
-                ProviderError::HttpStatus {
-                    status: 429,
-                    message: "mid-stream rate limit".into(),
-                    retry_after: Some(Duration::from_secs(10)),
-                },
+                http_failure(429, "mid-stream rate limit", Some(10)),
             ),
-            ScriptedOutcome::Ok("MUST_NOT_REPLAY_ON_ACCOUNT_2"),
-        ])),
-        calls: mid_calls.clone(),
-    };
-    let mid_attempts = Arc::new(Mutex::new(Vec::new()));
-    let hook_mid = Arc::new(CombinedHook {
-        select_script: Mutex::new(VecDeque::from([
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("1".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-            NativeProviderAccountSelectOutcome {
-                select_account: Some("2".into()),
-                skip_same_account_retry: true,
-                pool_exhausted: false,
-            },
-        ])),
-        select_inputs: Arc::new(Mutex::new(Vec::new())),
-        fallback_inputs: Arc::new(Mutex::new(Vec::new())),
-        fallback_target: None,
-        attempts: mid_attempts.clone(),
-    });
-    let dir3 = support::TestDir::new("p1-5-midstream-no-replay");
-    let router3 = ProviderRouter::new().with(Arc::new(mid_provider));
+            AccountOutcome::Ok("MUST_NOT_REPLAY_ON_ACCOUNT_2"),
+        ],
+    );
+    let hook_mid = AccountHook::scripted(HookMode::WithFallback(None), [Use("1"), Use("2")]);
     const FAST_WAITS: &[Duration] = &[Duration::from_millis(1), Duration::from_millis(1)];
-    let engine3 = support::engine_with_router_and_runtime(
-        Arc::new(router3),
-        support::builtin_test_runtime(),
-        crate::common::policy(&["Read"], &[]),
+    let third = account_turn(
+        "p1-5-midstream-no-replay",
+        &mid_provider,
+        None,
+        &hook_mid,
+        |engine| engine.with_round_retry_waits(FAST_WAITS),
     )
-    .await
-    .with_round_retry_waits(FAST_WAITS)
-    .with_hooks(hook_mid);
-    let s3 = support::create_root_session(&engine3, "build", "anthropic/claude", dir3.path()).await;
-    engine3.admit_user_prompt(s3, "hi".into()).await.unwrap();
-    let a3 = support::agent_spec("build", "anthropic/claude", dir3.path());
-    let err = engine3
-        .run_turn(s3, &a3, CancellationToken::new())
-        .await
-        .unwrap_err();
+    .await;
+    let err = third.run().await.unwrap_err();
     assert!(matches!(
         err,
         CoreError::Provider(ref pe) if matches!(pe.as_ref(), ProviderError::HttpStatus { status: 429, .. })
     ));
     assert_eq!(
-        *mid_calls.lock().unwrap(),
+        *mid_provider.calls.lock().unwrap(),
         vec![(Some("1".into()), true)],
         "mid-stream 429 after visible text must NOT retry or switch accounts"
     );
-    let obs = mid_attempts.lock().unwrap();
+    let obs = hook_mid.attempts.lock().unwrap();
     assert_eq!(obs.len(), 1);
     assert_eq!(obs[0].account_id, "1");
     assert_eq!(obs[0].outcome, "mid_stream_error");

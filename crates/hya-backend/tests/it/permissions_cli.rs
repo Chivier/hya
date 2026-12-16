@@ -287,9 +287,7 @@ async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::
     use hya_native_v3_wire::domain::permission::{
         PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
     };
-    use hya_native_v3_wire::domain::{
-        AgentName, Event, ModelRef, PermissionRequestId, SessionId, SessionKind,
-    };
+    use hya_native_v3_wire::domain::{Event, PermissionRequestId, SessionId};
 
     let home = tempfile::tempdir()?;
     let db = home.path().join("hya.db");
@@ -302,15 +300,13 @@ async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::
         store
             .append_event(
                 session,
-                &Event::SessionCreated {
+                &crate::events::project_session(
                     session,
-                    parent: None,
-                    agent: AgentName::new("hya-bare"),
-                    model: ModelRef::new("hya/offline"),
-                    workdir: home.path().display().to_string(),
-                    project: None,
-                    kind: SessionKind::Project,
-                },
+                    None,
+                    "hya-bare",
+                    "hya/offline",
+                    home.path().display().to_string(),
+                ),
             )
             .await?;
         let grants = (0..105).map(|n| Event::PermissionGrantIssued {

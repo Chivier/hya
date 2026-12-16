@@ -501,6 +501,7 @@ impl RuntimeSource {
         with_schemas(schemas: Vec<SourceSchema>)
     );
     getters!(val pub is_stateful -> bool : stateful;);
+    getters!(val pub declaration_digest -> [u8; 32] : declaration_digest;);
     getters! {
         pub id -> &RuntimeSourceId : id;
         pub permission_modes -> &[RuntimePermissionMode] : permission_modes;
@@ -3554,12 +3555,7 @@ mod tests {
             self.0
         }
         fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: ToolName::new(self.0),
-                description: String::new(),
-                input_schema: json!({}),
-                output_schema: None,
-            }
+            crate::fixtures::tool(self.0, String::new(), json!({}))
         }
         fn execute<'a>(
             &'a self,

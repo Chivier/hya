@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use hya_backend::plugin::PluginHost;
 use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::{HostInfo, PluginKindWire};
 use hya_backend::tool::{InteractionPlane, PermissionPlane, PermissionPolicy, ToolCtx};
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::json;
@@ -107,19 +106,10 @@ async fn plugin_respawn_declaration_drift_closes_new_process_and_calls_fail_clos
     );
     let host = PluginHost::connect_all(
         vec![PluginSpec {
-            id: "drifter".to_string(),
-            kind: PluginKindWire::Rust,
-            command: drift_fixture(),
-            timeout_ms: Some(2_000),
             env,
-            config: Default::default(),
-            plugin_dir: None,
-            launch: Default::default(),
+            ..crate::plugin::spec("drifter", drift_fixture(), 2_000)
         }],
-        HostInfo {
-            name: "test".to_string(),
-            version: "0".to_string(),
-        },
+        crate::plugin::host("test", "0"),
     )
     .await;
     let tool = host

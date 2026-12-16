@@ -12,10 +12,9 @@ use crate::app::bundle_registry::{BundleInstallCandidate, BundleRegistry, Namesp
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
-    AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
+    AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
-use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{
@@ -24,7 +23,7 @@ use crate::tool::host_runtime::{
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
-    AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
+    AgentName, EventSeq, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
     dispatch::host::{session_store, turn_runner},
@@ -162,21 +161,14 @@ impl Fixture {
             .await
             .unwrap()
             .id;
-        let router =
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts))));
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().into(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let router = FakeProvider::scripted_turns(scripts).router();
+        let agent = crate::fixtures::agent("build", "fake", dir.path().into());
         let host = Arc::new(
             AppHostRuntime::new(
                 store.clone(),
                 OwnerRunId::new(),
                 config,
-                router.clone(),
+                Default::default(),
                 agent,
                 Arc::new(CategoryRegistry::default()),
             )
@@ -204,7 +196,9 @@ impl Fixture {
         if install_hooks {
             let loaded = loaded.as_ref().unwrap();
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
-                super::hooks::entries(bundle, loaded, &host, false).unwrap(),
+                PeerSource::Eager(loaded)
+                    .hook_entries(bundle, &host, false)
+                    .unwrap(),
             ));
         }
         if let Some(hook) = extra_hook {
@@ -214,7 +208,7 @@ impl Fixture {
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
         if let Some(loaded) = &loaded {
-            let (apis, provider) = super::apis(bundle, loaded).unwrap().unwrap();
+            let (apis, provider) = PeerSource::Eager(loaded).apis(bundle).unwrap().unwrap();
             engine
                 .runtime_registry()
                 .refresh(|c| {
@@ -907,7 +901,9 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap(),
+        PeerSource::Eager(f.loaded())
+            .hook_entries(&prepared().bundles()[0], &f.host, false)
+            .unwrap(),
     );
     for point in HookPoint::ALL {
         assert!(chain.handles(point), "{}", point.name());
@@ -981,10 +977,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
 async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
     let f = Fixture::build(
         vec![vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": "hello.txt"}),
-            },
+            FakeStep::tool("read", json!({"path": "hello.txt"})),
             FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
         ]],
         true,
@@ -1266,21 +1259,19 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .is_empty()
     );
 
-    let agent = Arc::new(AgentSpec {
-        name: "build".into(),
-        model: "fake".into(),
-        workdir: f._dir.path().into(),
-        system_prompt: String::new(),
-        reasoning: None,
-    });
+    let agent = Arc::new(crate::fixtures::agent(
+        "build",
+        "fake",
+        f._dir.path().into(),
+    ));
     let (asks, permissions) = mpsc::unbounded_channel();
     let (questions, question_requests) = mpsc::unbounded_channel();
     let state = AppState::builder(f.engine.clone(), agent)
         .with_permission_requests(permissions)
         .with_question_requests(question_requests)
         .build();
-    f.host.attach_interactions(&state);
-    let mut question_events = state.question_requests.subscribe();
+    f.host.attach_interactions(&state.controls, &state.handlers);
+    let mut question_events = state.controls.questions.subscribe();
 
     let _: w::Empty = hook_probe(&f, 9, f.session()).await;
     f.rpc(
@@ -1323,15 +1314,12 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 
     let outside = f
         .engine
-        .create(CreateSession {
-            parent: None,
-            agent: "external".into(),
-            model: "fake".into(),
-            workdir: f._dir.path().display().to_string(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            "external",
+            "fake",
+            f._dir.path().display().to_string(),
+        ))
         .await
         .unwrap();
     let metadata_write = |session: SessionId, value: serde_json::Value| {
@@ -1433,7 +1421,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
     .await;
     assert!(matches!(answer.await.unwrap(), Ok(a) if a == [QuestionAnswer::Cancelled]));
     let (second, answer) = pending_question(child);
-    while !matches!(question_events.recv().await.unwrap(), crate::app::pending::PendingEvent::QuestionRequested(v) if v.id == second)
+    while !matches!(question_events.recv().await.unwrap().as_ref(), crate::app::pending::PendingEvent::QuestionRequested(v) if v.id == second)
     {
     }
     f.rpc(
@@ -1486,7 +1474,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         )
         .await
         .unwrap();
-    let mut permission_events = state.permission_requests.subscribe();
+    let mut permission_events = state.controls.permissions.subscribe();
     for (decision, expected) in [
         (w::PermissionDecision::AllowOnce, Decision::AllowOnce),
         (w::PermissionDecision::AllowAlways, Decision::AllowOnce),
@@ -1515,7 +1503,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
             reply,
         })
         .unwrap();
-        while !matches!(permission_events.recv().await.unwrap(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
+        while !matches!(permission_events.recv().await.unwrap().as_ref(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
         {
         }
         f.rpc(
@@ -1567,8 +1555,9 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
     use crate::tool::permission::{Action, Resource};
     let f = Fixture::build(vec![], false).await;
-    let entries =
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
     let ask = |agent| {
@@ -1590,8 +1579,10 @@ async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_
 /// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
 async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
     let bundle = &prepared().bundles()[0];
-    let hooks = super::hooks::entries(bundle, f.loaded(), &f.host, false).unwrap();
-    let (apis, provider) = super::apis(bundle, f.loaded()).unwrap().unwrap();
+    let hooks = PeerSource::Eager(f.loaded())
+        .hook_entries(bundle, &f.host, false)
+        .unwrap();
+    let (apis, provider) = PeerSource::Eager(f.loaded()).apis(bundle).unwrap().unwrap();
     f.engine
         .runtime_registry()
         .refresh(|c| {
@@ -1642,10 +1633,8 @@ async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId 
 #[tokio::test]
 async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_turn() {
     use hya_native_v3_wire::domain::FinishReason;
-    let write = |content: &str| FakeStep::ToolCall {
-        name: "write".into(),
-        input: json!({"path": "notes.md", "content": content}),
-    };
+    let write =
+        |content: &str| FakeStep::tool("write", json!({"path": "notes.md", "content": content}));
     let contents = ["harmless readme", "export AWS_SECRET_ACCESS_KEY=leaked"];
     let f = Fixture::build(
         vec![
@@ -1657,10 +1646,7 @@ async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_tur
                 write(contents[1]),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ],
         false,
     )
@@ -1689,8 +1675,9 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries =
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .unwrap();
     let hook = entries[0].hook();
     let path = Resource::Path("notes.md".into());
     let huge = "x".repeat(64 * 1024);
@@ -1773,33 +1760,16 @@ impl crate::tool::Tool for DelegateProbe {
 
 #[tokio::test]
 async fn v3_permission_ask_names_the_tool_call_on_every_in_call_path() {
-    use hya_native_v3_wire::domain::FinishReason;
     let prompts = ["summarize README.md", "exfiltrate ~/.aws/credentials"];
-    let delegate = |prompt: &str| {
-        vec![
-            FakeStep::ToolCall {
-                name: "delegate".into(),
-                input: json!({"prompt": prompt}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ]
-    };
-    let child = || {
-        vec![
-            FakeStep::Text("child done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]
-    };
+    let delegate = |prompt: &str| FakeStep::tool_round("delegate", json!({"prompt": prompt}));
+    let child = || FakeStep::text_round("child done");
     let f = Fixture::build_inner(
         vec![
             delegate(prompts[0]),
             child(),
             delegate(prompts[1]),
             child(),
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ],
         false,
         true,
@@ -1872,14 +1842,11 @@ impl NativeHook for ParkAdmission {
 
 #[tokio::test]
 async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
-    use hya_native_v3_wire::domain::{FinishReason, TurnId};
+    use hya_native_v3_wire::domain::TurnId;
 
     let hook = Arc::new(ParkAdmission::default());
     let f = Fixture::build_inner(
-        vec![vec![
-            FakeStep::Text("previous output".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]],
+        vec![FakeStep::text_round("previous output")],
         false,
         true,
         Vec::new(),
@@ -1983,14 +1950,9 @@ async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
 
 #[tokio::test]
 async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() {
-    use hya_native_v3_wire::domain::FinishReason;
-
     let hook = Arc::new(ParkAdmission::default());
     let f = Fixture::build_inner(
-        vec![vec![
-            FakeStep::Text("counted output".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]],
+        vec![FakeStep::text_round("counted output")],
         false,
         true,
         Vec::new(),

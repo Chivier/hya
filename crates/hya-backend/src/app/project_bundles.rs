@@ -64,15 +64,7 @@ pub(crate) fn prepare_project_bundle_dir(
             dir.display()
         ))
     })?;
-    let prep = crate::bundle::prepare::prepare_package(src)?;
-    if prep.bundles().len() != 1 {
-        return Err(BundleRegistryError::BundleRegistryData(format!(
-            "project bundle {} must prepare to exactly one bundle",
-            dir.display()
-        ))
-        .into());
-    }
-    Ok(prep)
+    Ok(crate::bundle::prepare::prepare_package(src)?)
 }
 pub(crate) fn load_project_bundle_dirs(
     dir: &Path,
@@ -84,7 +76,7 @@ pub(crate) fn load_project_bundle_dirs(
     let mut loaded = BTreeMap::new();
     for bd in bdirs {
         let (d, p) = (directory_digest(&bd)?, prepare_project_bundle_dir(&bd)?);
-        let b = &p.bundles()[0];
+        let b = p.bundle();
         loaded.insert(
             format!("{}@{}", b.identity().id, b.identity().version),
             (p, bd, d),

@@ -6,13 +6,15 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hya_backend::core_kernel::kernel;
-use hya_backend::engine::{AgentSpec, BARE_AGENT_ID};
+use hya_backend::engine::BARE_AGENT_ID;
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -22,10 +24,9 @@ use hya_backend::tool::deadline::{self, Stage};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
-    SessionKind, TokenUsage, UsagePurpose,
+    TokenUsage, UsagePurpose,
 };
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::deadline_stream::{BUDGET, FINAL, Turn, WRAP_UP, secs};
 
@@ -80,30 +81,20 @@ impl Provider for Paced {
             // without consuming a paced turn script or advancing the clock.
             let part = PartId::new();
             let events = vec![
-                Ok(Event::TextStart {
-                    session,
-                    message,
-                    part,
-                }),
+                Ok(crate::events::text_start(session, message, part)),
                 Ok(Event::TextDelta {
                     session,
                     message,
                     part,
                     delta: "## Changes made\n(none)".to_string(),
                 }),
-                Ok(Event::TextEnd {
+                Ok(crate::events::text_end(session, message, part)),
+                Ok(crate::events::finished(
                     session,
                     message,
-                    part,
-                }),
-                Ok(Event::MessageFinished {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    finish: FinishReason::Stop,
-                    tokens: None,
-                    cause: None,
-                }),
+                    Role::Assistant,
+                    FinishReason::Stop,
+                )),
             ];
             return Ok(stream::iter(events).boxed());
         }
@@ -130,20 +121,17 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
     let dir = std::env::temp_dir();
     let model = ModelRef::new("paced/model");
     store
-        .append_events(
+        .append_batch_ok(
             session,
-            vec![Event::SessionCreated {
+            vec![crate::events::project_session(
                 session,
-                parent: None,
-                agent: AgentName::new(BARE_AGENT_ID),
-                model: model.clone(),
-                workdir: dir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            }],
+                None,
+                BARE_AGENT_ID,
+                model.clone(),
+                dir.display().to_string(),
+            )],
         )
-        .await
-        .unwrap();
+        .await;
     let provider = Arc::new(Paced {
         scripts: Mutex::new(scripts.into_iter()),
         requests: Mutex::default(),
@@ -151,22 +139,10 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
     });
     let router = Arc::new(ProviderRouter::new().with(provider.clone()));
     let permission = PermissionPlane::new(crate::common::policy(&["Read"], &[])).0;
-    let agent = AgentSpec {
-        name: AgentName::new(BARE_AGENT_ID),
-        model: model.clone(),
-        system_prompt: String::new(),
-        workdir: dir,
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent(BARE_AGENT_ID, model.clone(), dir);
     let engine = super::support::kernel_engine(store.clone(), router, permission, &[]);
-    engine
-        .admit_user_prompt(session, "write the report".into())
-        .await
-        .unwrap();
-    let finish = engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write the report".into()).await;
+    let finish = engine.run_turn_ok(session, &agent).await;
     let log = store
         .replay(session)
         .await
@@ -446,16 +422,16 @@ async fn engine_turn_reasoning_cut_compaction_and_replay() {
                 let mut events = turn.reasoning(secs(0), part, "need the schema", false);
                 events.push((
                     secs(0),
-                    Event::ReasoningEnd {
+                    crate::events::reasoning_end(
                         session,
                         message,
                         part,
-                        provider_data: Some(serde_json::json!({
+                        Some(serde_json::json!({
                             "type": "reasoning",
                             "id": "rs_cut",
                             "encrypted_content": "enc_cut",
                         })),
-                    },
+                    ),
                 ));
                 paced(events.into_iter().chain(turn.think_on(secs(0), part, "")))
             }) as Script,

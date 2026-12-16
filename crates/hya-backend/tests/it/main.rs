@@ -10,6 +10,8 @@ mod bridge_cli;
 mod bundle;
 mod bundle_api;
 mod bundle_cli;
+#[path = "../../../../tests/fixtures/bundle_source.rs"]
+mod bundle_source;
 mod bundle_tooling;
 mod bundle_trust_verification;
 mod common;
@@ -19,9 +21,14 @@ mod core;
 mod db_ownership;
 mod db_writers;
 mod deadline_stream;
+mod doubles;
 mod engine;
+#[path = "../../../../tests/fixtures/events.rs"]
+mod events;
 #[cfg(unix)]
 mod fault_injection;
+#[path = "../../../../tests/fixtures/engine.rs"]
+mod fixtures;
 #[cfg(unix)]
 mod hot_reload_server;
 mod http_retry_body;
@@ -47,6 +54,8 @@ mod serve_relay;
 mod server;
 mod sessions_cli;
 mod store;
+#[path = "../../../../tests/fixtures/store.rs"]
+mod test_store;
 mod tool;
 #[cfg(unix)]
 mod update_abi;

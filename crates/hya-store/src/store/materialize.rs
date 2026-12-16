@@ -177,21 +177,13 @@ mod tests {
             .append_events(
                 session,
                 vec![
-                    Event::MessageStarted {
+                    crate::events::started(session, message, Role::Assistant),
+                    crate::events::finished(
                         session,
                         message,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        finish: hya_native_v3_wire::domain::FinishReason::Stop,
-                        tokens: None,
-                        cause: None,
-                    },
+                        Role::Assistant,
+                        hya_native_v3_wire::domain::FinishReason::Stop,
+                    ),
                 ],
             )
             .await;
@@ -213,15 +205,15 @@ mod tests {
         store
             .append_event(
                 root,
-                &Event::Extension {
-                    session: root,
-                    bundle: "hya/multi-agent".into(),
-                    kind: "agent_registered".into(),
-                    payload: serde_json::json!({
+                &crate::events::extension(
+                    root,
+                    "hya/multi-agent".into(),
+                    "agent_registered".into(),
+                    serde_json::json!({
                         "agent_session": child,
                         "handle": "general-1",
                     }),
-                },
+                ),
             )
             .await
             .unwrap();

@@ -5,6 +5,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support::{self, TestDir};
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,7 +36,7 @@ use hya_backend::tool::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
-    SessionKind, ToolName, ToolPartState, ToolSchema,
+    SessionKind, ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -116,22 +118,18 @@ impl ScriptedHook {
 }
 
 impl NativeHook for ScriptedHook {
-    fn id(&self) -> &str {
-        "ScriptedHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::EventObserve,
-            hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::TextComplete,
-            hya_backend::tool::host_runtime::HookPoint::MessageUserBefore,
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
-        ]
-    }
+    crate::doubles::hook!(
+        "ScriptedHook",
+        EventObserve,
+        CommandExecuteBefore,
+        TextComplete,
+        MessageUserBefore,
+        ChatParams,
+        ToolExecuteBefore,
+        ToolExecuteAfter,
+        SessionStart,
+        SessionEnd
+    );
 
     fn on_event(&self, envelope: &Envelope) {
         self.counts.event.fetch_add(1, Ordering::SeqCst);
@@ -266,10 +264,7 @@ fn path_text(path: &Path) -> String {
 }
 
 fn tool_step(name: &str, input: Value) -> FakeStep {
-    FakeStep::ToolCall {
-        name: name.to_string(),
-        input,
-    }
+    FakeStep::tool(name, input)
 }
 
 fn tool_then_stop(name: &str, input: Value, final_text: Option<&str>) -> Vec<Vec<FakeStep>> {
@@ -353,18 +348,10 @@ async fn run_prompt(
     workdir: &Path,
     prompt: &str,
 ) -> FinishReason {
+    engine.admit_ok(session, prompt.to_string()).await;
     engine
-        .admit_user_prompt(session, prompt.to_string())
+        .run_turn_ok(session, &support::agent_spec(agent, "fake", workdir))
         .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec(agent, "fake", workdir),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap()
 }
 
 async fn completed_tool_output(engine: &SessionEngine, session: SessionId, name: &str) -> Value {
@@ -416,10 +403,7 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         })),
     );
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "run shell".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run shell".into()).await;
 
     let runner = Arc::clone(&engine);
     let task_agent = support::agent_spec("hya-main", "fake", dir.path());
@@ -449,10 +433,7 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     let file = dir.path().join("foo.txt");
     tokio::fs::write(&file, "42 lines").await.unwrap();
     let mut turns = tool_then_stop("read", json!({ "path": path_text(&file) }), Some("done"));
-    turns.push(vec![
-        FakeStep::Text("child".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    turns.push(FakeStep::text_round("child"));
     let counts = Arc::new(HookCounts::default());
     let lineage = Arc::new(Mutex::new(Vec::new()));
     let engine = support::engine_with_provider(
@@ -637,10 +618,7 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
             tool_step("bash", json!({"command": "true"})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ]);
     let engine =
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Bash"], &[]))
@@ -788,20 +766,14 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
             .is_empty()
     );
 
-    let pinned_msg = engine
-        .admit_user_prompt(session, "pinned".into())
-        .await
-        .unwrap();
+    let pinned_msg = engine.admit_ok(session, "pinned".into()).await;
     assert_eq!(
         text_of(&engine.read_projection(session).await.unwrap(), pinned_msg),
         "pinned/old"
     );
     engine.refresh_session_bundles(session).await.unwrap();
 
-    let fresh_msg = engine
-        .admit_user_prompt(session, "fresh".into())
-        .await
-        .unwrap();
+    let fresh_msg = engine.admit_ok(session, "fresh".into()).await;
     assert_eq!(
         text_of(&engine.read_projection(session).await.unwrap(), fresh_msg),
         "fresh"
@@ -916,10 +888,7 @@ async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHook
 }
 
 async fn admit_hi(engine: &SessionEngine, session: SessionId) {
-    engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hi".into()).await;
     engine.flush_event_observers().await;
 }
 
@@ -1057,17 +1026,10 @@ struct ContextSample {
 struct ContextProbe(Arc<Mutex<Vec<ContextSample>>>);
 
 impl Tool for ContextProbe {
-    fn name(&self) -> &str {
-        "context_probe"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "records ToolCtx workdir, roots, and permission grant scope".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!(
+        "context_probe",
+        "records ToolCtx workdir, roots, and permission grant scope"
+    );
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -1099,7 +1061,7 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
         .register(Arc::new(ContextProbe(Arc::clone(&seen))))
         .unwrap();
     let engine = support::engine_with_router_and_runtime(
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)))),
+        FakeProvider::scripted_turns(scripts).router(),
         support::test_runtime(Arc::new(tools)),
         crate::common::policy(&["Tool(context_probe)"], &[]),
     )
@@ -1210,7 +1172,7 @@ async fn append_root_event(
     let root = SessionId::new();
     engine
         .store()
-        .append_event(
+        .append_ok(
             root,
             &Event::SessionCreated {
                 session: root,
@@ -1222,8 +1184,7 @@ async fn append_root_event(
                 kind,
             },
         )
-        .await
-        .unwrap();
+        .await;
     root
 }
 

@@ -8,41 +8,16 @@ use hya_native_v3_wire::domain::{
 };
 
 fn env(seq: u64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis: 0,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), 0, event)
 }
 fn turn(session: SessionId, text: &str, seq: &mut u64) -> (MessageId, MessageId, Vec<Envelope>) {
     let (user, assistant, part) = (MessageId::new(), MessageId::new(), PartId::new());
     let mut out = Vec::new();
     for event in [
-        Event::MessageStarted {
-            session,
-            message: user,
-            role: Role::User,
-            agent: None,
-            model: None,
-        },
-        Event::TextStart {
-            session,
-            message: user,
-            part,
-        },
-        Event::TextDelta {
-            session,
-            message: user,
-            part,
-            delta: text.into(),
-        },
-        Event::MessageStarted {
-            session,
-            message: assistant,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
+        crate::events::started(session, user, Role::User),
+        crate::events::text_start(session, user, part),
+        crate::events::text_delta(session, user, part, text.into()),
+        crate::events::started(session, assistant, Role::Assistant),
     ] {
         *seq += 1;
         out.push(env(*seq, event));

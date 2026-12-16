@@ -2,13 +2,35 @@
 #![allow(dead_code)]
 
 use std::ffi::OsStr;
-use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Build an integration fixture path. Each expansion owns its counter, so
+/// different fixtures keep independent sequences even when run in parallel.
+macro_rules! fixture_path {
+    ($name:literal) => {{
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            $name,
+            nanos = nanos,
+            id = id,
+            pid = std::process::id()
+        ))
+    }};
+}
+pub(crate) use fixture_path;
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -37,6 +59,20 @@ async fn test_process_disables_remote_catalogs_by_default() {
         Ok("1")
     );
 }
+
+// Assert at the call site, including when the tool or context is a temporary.
+macro_rules! tool_ok {
+    ($tool:expr, $ctx:expr, $input:expr $(,)?) => {
+        $tool.execute($ctx, $input).await.unwrap()
+    };
+}
+
+macro_rules! tool_err {
+    ($tool:expr, $ctx:expr, $input:expr $(,)?) => {
+        $tool.execute($ctx, $input).await.unwrap_err()
+    };
+}
+pub(crate) use {tool_err, tool_ok};
 
 /// A `default`-mode permission policy with `permissions.toml`-style rules.
 pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::tool::PermissionPolicy {
@@ -322,21 +358,32 @@ impl Drop for Daemons {
     }
 }
 
-/// Run a test requiring process-global state (such as `std::env::set_var`,
-/// `std::env::set_current_dir`, or process-global hooks) inside an isolated
-/// child invocation of the current test binary under `cargo test`, or directly
-/// when already isolated by `cargo nextest` or the child env marker.
+/// Run tests with global side effects in their own process. The module path
+/// includes nested modules imported with #[path]. A custom key keeps existing
+/// HYA_TEST_SUBPROC selectors working.
+macro_rules! isolate {
+    ($test:ident) => {
+        $crate::common::isolate!($test, None)
+    };
+    ($test:ident, $key:expr $(,)?) => {{
+        let _ = $test;
+        let name = concat!(module_path!(), "::", stringify!($test));
+        if $crate::common::ran_in_child(name, $key).await {
+            return;
+        }
+    }};
+}
+pub(crate) use isolate;
+
 #[allow(clippy::expect_used)]
-pub async fn run_isolated_subproc<F, Fut>(key: &str, exact_test_name: &str, body: F)
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ()>,
-{
+pub(crate) async fn ran_in_child(qualified: &str, key: Option<&str>) -> bool {
+    // libtest omits the integration crate name in its --exact filters.
+    let (_, exact_test_name) = qualified.split_once("::").expect("qualified test name");
+    let key = key.unwrap_or(exact_test_name);
     let in_subproc = std::env::var_os("HYA_TEST_SUBPROC").as_deref() == Some(OsStr::new(key));
     let in_nextest = std::env::var_os("NEXTEST_RUN_ID").is_some();
     if in_subproc || in_nextest {
-        body().await;
-        return;
+        return false;
     }
     let exe = std::env::current_exe().expect("current test binary path");
     let output = tokio::process::Command::new(exe)
@@ -358,4 +405,5 @@ where
         "isolated test `{exact_test_name}` failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status,
     );
+    true
 }

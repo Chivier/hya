@@ -30,26 +30,33 @@ use super::V2Error;
 use super::convert::{StreamScope, frame_stream, to_pb_value};
 use super::extra::{self, PtyEvent};
 use crate::engine::{ApiMethod, BundleApiCall, BundleApiError};
-use crate::server::runtime::{GrpcAuthority, WatchGuard, admit, percent_encode};
-use crate::server::{AppState, HostPolicy, Origin, ServerState};
+use crate::server::runtime::{
+    GrpcAuthority, REMOVED_DIRECTORY_HEADER, WatchGuard, admit, percent_encode,
+    removed_directory_header,
+};
+use crate::server::{AppState, HostPolicy, Origin, SharedState};
 
 /// `hya.v2` gRPC service over shared application state.
 #[derive(Clone)]
 pub struct V2Grpc(Arc<Binding>);
 struct Binding {
-    state: ServerState,
+    state: SharedState,
     hosts: HostPolicy,
     router: axum::Router,
 }
 type Fields = Map<String, Value>;
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl V2Grpc {
+    pub(in crate::server) fn http_router(&self) -> axum::Router {
+        self.0.router.clone()
+    }
+
     #[must_use]
     pub fn new(app: AppState) -> Self {
         Self(Arc::new(Binding {
             hosts: (*app.hosts).clone(),
             state: app.server_state(),
-            router: crate::server::router(app),
+            router: super::router(app),
         }))
     }
 }
@@ -154,7 +161,8 @@ impl Binding {
     ) -> Result<GrpcResponse<Bytes>, Status> {
         let (ctx, msg) = (Call::of(&req), req.into_inner());
         if route.grpc.starts_with("/hya.v2.RelayControl/") {
-            extra::check_loopback(ctx.relay, ctx.peer, None).map_err(Status::permission_denied)?;
+            super::access::check_loopback(ctx.relay, ctx.peer, None)
+                .map_err(Status::permission_denied)?;
         }
         let ans = self.dispatch(&ctx, route, (route.request)(&msg)?).await?;
         (route.response)(&ans).map(GrpcResponse::new)
@@ -234,7 +242,7 @@ impl Binding {
             &ext,
         )
         .map_err(|e| e.grpc_status())?;
-        super::removed_directory_header(&ctx.headers).map_err(|e| e.grpc_status())
+        removed_directory_header(&ctx.headers).map_err(|e| e.grpc_status())
     }
 
     async fn wait_turn(
@@ -367,13 +375,14 @@ impl Binding {
         req: GrpcRequest<pb::OpenMcpSessionRequest>,
     ) -> Result<GrpcResponse<BoxStream<pb::OpenMcpSessionResponse>>, Status> {
         let (ctx, r) = (Call::of(&req), req.into_inner());
-        extra::check_loopback(ctx.relay, ctx.peer, None).map_err(Status::permission_denied)?;
+        super::access::check_loopback(ctx.relay, ctx.peer, None)
+            .map_err(Status::permission_denied)?;
         if ctx.headers.contains_key("origin") || ctx.headers.contains_key("sec-fetch-site") {
             return Err(Status::permission_denied(
                 "local editor connection required",
             ));
         }
-        let s = extra::open_mcp_session(self.state.clone(), r)
+        let s = super::mcp::open_mcp_session(self.state.clone(), r)
             .await
             .map_err(|e| Status::new(e.code.grpc_code(), e.message))?;
         Ok(GrpcResponse::new(Box::pin(s.map(Ok))))
@@ -622,7 +631,7 @@ impl Call {
             "sec-fetch-site",
             "sec-fetch-mode",
             "sec-fetch-dest",
-            super::REMOVED_DIRECTORY_HEADER,
+            REMOVED_DIRECTORY_HEADER,
             "x-hya-remote-unlock",
         ] {
             if let Some(v) = md.get(name) {
@@ -647,7 +656,7 @@ impl Call {
             req.extensions_mut().insert(Origin::Relay);
         }
         if let Some(p) = self.peer {
-            req.extensions_mut().insert(extra::GrpcPeer(p));
+            req.extensions_mut().insert(super::access::GrpcPeer(p));
         }
     }
 }

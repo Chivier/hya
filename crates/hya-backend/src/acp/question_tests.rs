@@ -13,7 +13,7 @@ use crate::tool::{
 };
 use agent_client_protocol::{Channel, ConnectTo, TransportFrame};
 use futures::{StreamExt as _, future::BoxFuture};
-use hya_native_v3_wire::domain::{FinishReason, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::ToolSchema;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -26,12 +26,7 @@ impl Tool for AskTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Ask test questions".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.name(), "Ask test questions")
     }
 
     fn execute<'a>(
@@ -89,13 +84,7 @@ async fn ask(
     mut reply: impl FnMut(&Value) -> Value,
 ) -> (usize, Value) {
     let workdir = tempfile::tempdir().unwrap();
-    let provider = FakeProvider::scripted(vec![
-        FakeStep::ToolCall {
-            name: "test_question".into(),
-            input: json!({}),
-        },
-        FakeStep::Finish(FinishReason::ToolCalls),
-    ]);
+    let provider = FakeProvider::scripted(FakeStep::tool_round("test_question", json!({})));
     let (interaction, rx) = InteractionPlane::new();
     let (permission, _) =
         PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass));

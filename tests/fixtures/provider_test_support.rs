@@ -25,6 +25,28 @@ pub mod fake {
         Finish(FinishReason),
     }
 
+    impl FakeStep {
+        pub fn tool(name: impl Into<String>, input: Value) -> Self {
+            Self::ToolCall {
+                name: name.into(),
+                input,
+            }
+        }
+
+        /// One tool call followed by an explicit tool-calls finish.
+        pub fn tool_round(name: impl Into<String>, input: Value) -> Vec<Self> {
+            vec![
+                Self::tool(name, input),
+                Self::Finish(FinishReason::ToolCalls),
+            ]
+        }
+
+        /// A complete text reply. Use separate steps for interrupted streams.
+        pub fn text_round(text: impl Into<String>) -> Vec<Self> {
+            vec![Self::Text(text.into()), Self::Finish(FinishReason::Stop)]
+        }
+    }
+
     #[derive(Default)]
     pub struct FakeProvider {
         scripts: Vec<Vec<FakeStep>>,
@@ -42,6 +64,10 @@ pub mod fake {
     }
 
     impl FakeProvider {
+        pub fn router(self) -> Arc<ProviderRouter> {
+            Arc::new(ProviderRouter::new().with(Arc::new(self)))
+        }
+
         pub fn scripted(script: Vec<FakeStep>) -> Self {
             Self::scripted_turns(vec![script])
         }

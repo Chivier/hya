@@ -508,11 +508,7 @@ mod tests {
     };
 
     fn envelope(seq: u64, event: Event) -> Envelope {
-        Envelope {
-            seq: EventSeq(seq),
-            ts_millis: seq as i64,
-            event,
-        }
+        crate::events::envelope(EventSeq(seq), seq as i64, event)
     }
 
     fn check_overlay(mut expected: Projection, events: Vec<Event>) {
@@ -577,11 +573,7 @@ mod tests {
         let initial = [
             started(head),
             started(tail),
-            Event::TextStart {
-                session,
-                message: tail,
-                part,
-            },
+            crate::events::text_start(session, tail, part),
             started(summary),
             revert(summary, saved, None),
         ];
@@ -614,12 +606,7 @@ mod tests {
                         kept_head: tail,
                     }),
                 },
-                Event::TextDelta {
-                    session,
-                    message: tail,
-                    part,
-                    delta: "after rewrite".into(),
-                },
+                crate::events::text_delta(session, tail, part, "after rewrite".into()),
             ],
         );
         check_overlay(projection(), vec![started(MessageId::new()), unrevert()]);

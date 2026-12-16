@@ -43,7 +43,6 @@ async fn run_exec(env: &HeadlessEnv, db_name: &str, flags: &[&str], prompt: &str
 fn route_strings(env: &HeadlessEnv, marker: &str) -> Vec<String> {
     env.fake
         .route_requests(marker)
-        .unwrap()
         .expect("route")
         .iter()
         .map(ToString::to_string)
@@ -212,7 +211,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             1,
             "FINAL deadline header must not repeat on continuation"
         );
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
+        assert_eq!(env.fake.route_remaining(ROOT), Some(1));
     }
 
     // 2. T2.46: within grace (30s budget) no continuation turn starts.
@@ -227,7 +226,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             .expect("headless env");
         let _ = run_exec(&env, "grace.db", &["--time-budget", "30"], "do task").await;
         assert_eq!(route_strings(&env, ROOT).len(), 1);
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
+        assert_eq!(env.fake.route_remaining(ROOT), Some(1));
     }
 
     // 3. T2.47 + T2.48 + unknown/malformed tool surface: DSML leak recovery, spurious
@@ -299,7 +298,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
         assert_eq!(errors.len(), 2);
         assert_eq!(errors[0].0, "unknown tool: no_such_tool");
         assert_eq!(errors[1].1.as_ref().unwrap()["error"]["type"], "input");
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
+        assert_eq!(env.fake.route_remaining(ROOT), Some(1));
     }
 
     // 4. T2.43: two ignored announcement notices in a row end the run.
@@ -319,7 +318,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             .expect("headless env");
         let _ = run_exec(&env, "cap.db", &[], "do task").await;
         assert_eq!(route_strings(&env, ROOT).len(), 3);
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
+        assert_eq!(env.fake.route_remaining(ROOT), Some(1));
     }
 
     // 5. T2.53: single turn with 12 large ~11k-token bash steps triggers kernel Rewrite.
@@ -354,11 +353,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             .await
             .expect("stepfold finished")
             .expect("spawn stepfold");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::common::assert_success(&output);
         assert!(String::from_utf8_lossy(&output.stdout).contains("FINAL_ANSWER"));
         let reqs = route_strings(&env, ROOT);
         assert_eq!(reqs.len(), STEPS + 1);
@@ -394,7 +389,7 @@ async fn exec_continues_once_when_no_tool_has_run() {
         let reqs = route_strings(&env, ROOT);
         assert_eq!(reqs.len(), if call_tool { 3 } else { 2 });
         assert!(reqs[1].contains(NO_TOOL_NOTICE));
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
+        assert_eq!(env.fake.route_remaining(ROOT), Some(1));
         if call_tool {
             assert_eq!(env.read_project_file("hunted.txt").unwrap(), "hunted\n");
         }
@@ -490,7 +485,7 @@ async fn exec_suppresses_auto_title_on_root_session() {
         .build_headless()
         .await
         .expect("headless env");
-    env.fake.set_title_reply("Must not be requested").unwrap();
+    env.fake.set_title_reply("Must not be requested");
 
     let output = run_exec(&env, "untitled-exec.db", &[], "one-shot exec task").await;
 
@@ -499,7 +494,7 @@ async fn exec_suppresses_auto_title_on_root_session() {
         "{}",
         env.diagnostics()
     );
-    let titles = env.fake.title_requests().unwrap();
+    let titles = env.fake.title_requests();
     assert!(
         titles.is_empty(),
         "expected hya exec to suppress auto-titling, got {titles:?}; {}",
@@ -741,11 +736,7 @@ async fn killed_exec_leaves_no_tool_processes() {
         .await
         .expect("next start finished within 60 s")
         .expect("spawn hya exec");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    crate::common::assert_success(&out);
     assert!(String::from_utf8_lossy(&out.stdout).contains("NEXT_START_DONE"));
     until(
         &format!("orphaned tools {procs:?} are gone after the next hya start"),
@@ -969,11 +960,7 @@ async fn service_survives_headless_exit_and_startup_sweep() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    crate::common::assert_success(&out);
     assert!(String::from_utf8_lossy(&out.stdout).contains("SWEEP_START_DONE"));
     let status = tokio::time::timeout(Duration::from_secs(10), control.wait())
         .await

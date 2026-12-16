@@ -2,11 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
-
 use hya_backend::plugin::PluginHost;
-use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::{HostInfo, PluginKindWire};
 
 fn mismatched_plugin_command() -> Vec<String> {
     vec![
@@ -30,24 +26,8 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn configured_plugin_id_must_match_handshake_id() {
-    let spec = PluginSpec {
-        id: "configured-id".to_string(),
-        kind: PluginKindWire::Rust,
-        command: mismatched_plugin_command(),
-        timeout_ms: Some(1_000),
-        env: BTreeMap::new(),
-        config: Default::default(),
-        plugin_dir: None,
-        launch: Default::default(),
-    };
-    let host = PluginHost::connect_all(
-        vec![spec],
-        HostInfo {
-            name: "test".to_string(),
-            version: "0".to_string(),
-        },
-    )
-    .await;
+    let spec = crate::plugin::spec("configured-id", mismatched_plugin_command(), 1_000);
+    let host = PluginHost::connect_all(vec![spec], crate::plugin::host("test", "0")).await;
 
     assert!(
         host.is_empty(),

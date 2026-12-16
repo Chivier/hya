@@ -224,19 +224,8 @@ mod tests {
         });
         store.observe_session_placements(&observer);
         let events = vec![
-            Event::SessionCreated {
-                session,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: SessionKind::Project,
-            },
-            Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
+            crate::events::project_session(session, None, "build", "fake", "/tmp"),
+            crate::events::archive(session, 1.into()),
         ];
         let (envelopes, _) = store
             .append_guarded(crate::store::GuardedAppend {
@@ -397,22 +386,12 @@ mod tests {
             .append_events(
                 session,
                 vec![
-                    Event::SessionCreated {
-                        session,
-                        parent: None,
-                        agent: "build".into(),
-                        model: "fake".into(),
-                        workdir: "/tmp".into(),
-                        project: None,
-                        kind: SessionKind::Project,
-                    },
-                    Event::MessageStarted {
+                    crate::events::project_session(session, None, "build", "fake", "/tmp"),
+                    crate::events::started(
                         session,
                         message,
-                        role: hya_native_v3_wire::domain::Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
+                        hya_native_v3_wire::domain::Role::Assistant,
+                    ),
                 ],
             )
             .await

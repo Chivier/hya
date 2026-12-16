@@ -7,12 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
-};
+use hya_backend::bundle::{AgentRole, Bundle, BundleCatalog, PreparedAgent};
 use hya_backend::engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
 use hya_backend::engine::{
-    AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
+    AgentCatalog, AgentSpec, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
 };
 use hya_backend::provider::{Provider, ProviderRouter};
 use hya_backend::store::SessionStore;
@@ -20,7 +18,7 @@ use hya_backend::tool::{
     PermissionPlane, PermissionPolicy, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
+    AgentName, PartProjection, Role, SessionId, ToolName, ToolSchema,
 };
 use serde_json::{Value, json};
 
@@ -80,56 +78,20 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
     let mut bundles = agents
         .iter()
         .filter(|(stable_id, _, _)| !is_core_agent(stable_id))
-        .map(|(stable_id, role, can_spawn)| Bundle {
-            profile: None,
-            services: None,
-            check: None,
-            format_version: 5,
-            identity: BundleIdentity {
-                id: format!("hya/test-{stable_id}"),
-                version: "0.0.0".to_string(),
-                publisher: "hya-tests".to_string(),
-            },
-            namespace: None,
-            digest: format!("test-only-{stable_id}"),
-            agents: vec![PreparedAgent {
-                private: false,
-                id: AgentName::new(*stable_id),
-                description: None,
-                role: *role,
-                color: None,
-                prompt: Some(format!("{stable_id} prompt")),
-                prompt_source: None,
-                prompt_digest: None,
-                model_policy: ModelPolicy::default(),
-                workdir: None,
-                resource_view: ResourceView::default(),
-                can_spawn: can_spawn
-                    .iter()
-                    .map(|agent| AgentName::new(*agent))
-                    .collect(),
-                hook_refs: Vec::new(),
-                advertise: Vec::new(),
-                handoff: hya_backend::bundle::HandoffPolicy::Model,
-            }],
-            tools: Vec::new(),
-            skills: Vec::new(),
-            mcp: Vec::new(),
-            hooks: Vec::new(),
-            extensions: Vec::new(),
-            tui: None,
-
-            schemas: vec![],
-            process: None,
-            apis: vec![],
-            commands: Vec::new(),
-            runtime: None,
-            permission_modes: vec![],
-            cli: Vec::new(),
-            requires: Vec::new(),
-            default_agent: None,
-            overrides: None,
-            tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
+        .map(|(stable_id, role, can_spawn)| {
+            crate::fixtures::agent_bundle(
+                format!("hya/test-{stable_id}"),
+                "0.0.0",
+                format!("test-only-{stable_id}"),
+                PreparedAgent {
+                    prompt: Some(format!("{stable_id} prompt")),
+                    can_spawn: can_spawn
+                        .iter()
+                        .map(|agent| AgentName::new(*agent))
+                        .collect(),
+                    ..crate::fixtures::prepared_agent(stable_id, *role)
+                },
+            )
         })
         .collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =
@@ -276,15 +238,12 @@ pub async fn create_root_session(
     workdir: &Path,
 ) -> SessionId {
     engine
-        .create(CreateSession {
-            parent: None,
-            agent: AgentName::new(agent),
-            model: ModelRef::new(model),
-            workdir: workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            agent,
+            model,
+            workdir.to_string_lossy().into_owned(),
+        ))
         .await
         .expect("create root session")
 }
@@ -331,15 +290,12 @@ pub async fn run_fenced_child(
     prompt: &str,
 ) -> SessionId {
     let child = engine
-        .create(CreateSession {
-            parent: Some(parent),
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(parent),
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
         .await
         .expect("create child session");
     let owner = hya_native_v3_wire::domain::OwnerRunId::new();
@@ -393,13 +349,7 @@ pub async fn run_fenced_child(
 
 /// Build an ordinary `AgentSpec` for tests.
 pub fn agent_spec(name: &str, model: &str, workdir: impl Into<PathBuf>) -> AgentSpec {
-    AgentSpec {
-        name: AgentName::new(name),
-        model: ModelRef::new(model),
-        system_prompt: String::new(),
-        workdir: workdir.into(),
-        reasoning: None,
-    }
+    crate::fixtures::agent(name, model, workdir.into())
 }
 
 /// Join every assistant text part currently projected on `session`.
@@ -502,12 +452,7 @@ impl Tool for MarkerTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name.clone()),
-            description: format!("{} marker", self.name),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.name.clone(), format!("{} marker", self.name))
     }
 
     fn execute<'a>(
@@ -533,12 +478,7 @@ impl MaskFirstResult {
 }
 
 impl NativeHook for MaskFirstResult {
-    fn id(&self) -> &str {
-        "MaskFirstResult"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
-    }
+    crate::doubles::hook!("MaskFirstResult", ToolExecuteAfter);
 
     fn tool_execute_after<'a>(
         &'a self,

@@ -55,7 +55,7 @@ fn root_dir(root: &Path) -> Result<File> {
     );
     for blocked in [
         std::env::var_os("HOME").map(PathBuf::from),
-        Some(crate::state_dir_path()),
+        Some(crate::app::config::state::state_dir_path()),
         Some(crate::app::config::active_config_path()),
     ]
     .into_iter()
@@ -129,12 +129,12 @@ fn snapshot(dir: &File, target: &Path, budget: &mut Budget, depth: usize) -> Res
     Ok(())
 }
 
-pub(in crate::server::v2) struct Sandbox {
+pub(super) struct Sandbox {
     _workspace: tempfile::TempDir,
-    pub(in crate::server::v2) command: Command,
+    pub(super) command: Command,
 }
 impl Sandbox {
-    pub(in crate::server::v2) async fn prepare(root: PathBuf) -> Result<Self> {
+    pub(super) async fn prepare(root: PathBuf) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let source = root_dir(&root)?;
             let workspace = tempfile::Builder::new().prefix(".hya-visitor-").tempdir()?;

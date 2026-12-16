@@ -47,8 +47,8 @@ async fn reconfigure(env: &mut E2eEnv, edit: impl FnOnce(String) -> String) {
 
 /// The first request and the later ones of a prompt answered by `steps`.
 async fn prompt(env: &E2eEnv, steps: Vec<ScriptStep>) -> (Value, String) {
-    let before = env.fake.requests().unwrap().len();
-    env.fake.push_scripts(steps).unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts(steps);
     let session = env.create_session().await.unwrap();
     let outcome = env.prompt(session, "use the echo server").await.unwrap();
     assert!(
@@ -56,7 +56,7 @@ async fn prompt(env: &E2eEnv, steps: Vec<ScriptStep>) -> (Value, String) {
         "{}",
         outcome.error_message
     );
-    let requests = env.fake.requests().unwrap();
+    let requests = env.fake.requests();
     (
         requests[before].clone(),
         fake_requests_from(&requests, before + 1),

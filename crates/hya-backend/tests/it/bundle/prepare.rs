@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::bundle_source::{assert_invalid_manifest, bundle_source};
 use hya_backend::bundle::prepare::{package_closure, prepare_package};
 use hya_backend::bundle::{
     BundleCatalog, BundleError, BundleSource, HandoffPolicy, PreparedCatalog, SourceFile,
@@ -50,30 +51,18 @@ fn skill_source(resource_path: &str) -> BundleSource {
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/skills\n  version: 1.0.0\n  publisher: hya\nresources:\n  skills:\n    - id: docs\n      path: {resource_path}\nagents:\n  - id: lead\n    role: main\n"
     );
-    BundleSource::new(
-        "skill-source",
-        vec![
-            SourceFile::new("./bundle.yaml", manifest.into_bytes()),
-            SourceFile::new(resource_path, b"# Docs\n".as_slice()),
-        ],
+    bundle_source!("skill-source",
+        "./bundle.yaml" => manifest,
+        resource_path => "# Docs\n",
     )
 }
 
 /// A bundle shipping one Workflow source as an ordinary asset.
 fn workflow_asset_source() -> BundleSource {
-    BundleSource::new(
-        "workflow-source",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-demo, version: 1.0.0, publisher: hya }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n".as_slice(),
-            ),
-            SourceFile::new(
-                "workflows/demo.hya.md",
-                b"---\nkind: Workflow\nname: demo\nnodes:\n  execute: { agent: worker, directive: Work. }\n---\nflowchart TD\n  execute\n".as_slice(),
-            ),
-            SourceFile::new("prompts/worker.md", b"Execute carefully.\n".as_slice()),
-        ],
+    bundle_source!("workflow-source",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-demo, version: 1.0.0, publisher: hya }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n",
+        "workflows/demo.hya.md" => "---\nkind: Workflow\nname: demo\nnodes:\n  execute: { agent: worker, directive: Work. }\n---\nflowchart TD\n  execute\n",
+        "prompts/worker.md" => "Execute carefully.\n",
     )
 }
 
@@ -82,12 +71,9 @@ fn schema_bundle(schemas_block: Option<&str>) -> BundleSource {
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/schema-demo\n  version: 1.0.0\n  publisher: hya\nruntime:\n  kind: js\n  mode: managed\n  entry: extensions/runtime.js\n{}resources:\n  tools:\n    - id: query\n      path: extensions/runtime.js\nagents:\n  - id: lead\n    role: main\n    resource_view:\n      allow:\n        - query\n        - runtime\n",
         schemas_block.unwrap_or_default()
     );
-    BundleSource::new(
-        "schema-demo",
-        vec![
-            SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new("extensions/runtime.js", b"export default {}".as_slice()),
-        ],
+    bundle_source!("schema-demo",
+        "bundle.yaml" => manifest,
+        "extensions/runtime.js" => "export default {}",
     )
 }
 
@@ -96,9 +82,8 @@ fn process_bundle(runtime_block: Option<&str>) -> BundleSource {
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/process-demo\n  version: 1.0.0\n  publisher: hya\n{runtime}\nagents:\n  - id: process-lead\n    role: main\n"
     );
-    BundleSource::new(
-        "process-demo",
-        vec![SourceFile::new("bundle.yaml", manifest.into_bytes())],
+    bundle_source!("process-demo",
+        "bundle.yaml" => manifest,
     )
 }
 
@@ -114,14 +99,10 @@ fn mcp_bundle(mcp_list: &str, files: &[(&str, &str)]) -> BundleSource {
 }
 
 fn legacy_fields_source(agent_fields: &str, process_fields: &str) -> BundleSource {
-    BundleSource::new(
-        "legacy-manifest",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            format!(
-                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/legacy, version: 1.0.0, publisher: acme }}\nagents: [{{ id: legacy, role: main{agent_fields} }}]\nruntime: {{ kind: js, mode: process, command: [bun, run, runtime.ts]{process_fields} }}\n"
-            ),
-        )],
+    bundle_source!("legacy-manifest",
+        "bundle.yaml" => format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/legacy, version: 1.0.0, publisher: acme }}\nagents: [{{ id: legacy, role: main{agent_fields} }}]\nruntime: {{ kind: js, mode: process, command: [bun, run, runtime.ts]{process_fields} }}\n"
+        ),
     )
 }
 
@@ -170,37 +151,22 @@ fn prepare_tui_assets_and_removed_keys() {
 }
 
 fn old_agent_bundle_kind_agentless_multi_agent_and_mixed_catalog() {
-    let old = prepare_package(BundleSource::new(
-        "old-agent-bundle",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: AgentBundle\nidentity: { id: test/old, version: 1.0.0, publisher: test }\nagent: { id: old-agent, role: main, prompt: prompt.md }\n".as_slice(),
-        )],
+    let old = prepare_package(bundle_source!("old-agent-bundle",
+        "bundle.yaml" => "kind: AgentBundle\nidentity: { id: test/old, version: 1.0.0, publisher: test }\nagent: { id: old-agent, role: main, prompt: prompt.md }\n",
     ));
     assert!(matches!(&old, Err(BundleError::WrongKind { found, .. }) if found == "AgentBundle"));
 
-    let plugin = prepare_package(BundleSource::new(
-        "plugin",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugin-pack, version: 1.0.0, publisher: hya }\n"
-                .as_slice(),
-        )],
+    let plugin = prepare_package(bundle_source!("plugin",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugin-pack, version: 1.0.0, publisher: hya }\n",
     ))
     .expect("agentless bundle prepares");
     assert_eq!(plugin.bundles()[0].kind().as_str(), "Bundle");
     assert!(plugin.bundles()[0].agents().is_empty());
 
-    let multi = prepare_package(BundleSource::new(
-        "agent-set",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/agent-set, version: 1.0.0, publisher: hya }\nagents:\n  - { id: alpha, role: main, prompt: prompts/alpha.md }\n  - { id: beta, role: subagent, prompt: prompts/beta.md }\n".as_slice(),
-            ),
-            SourceFile::new("prompts/alpha.md", b"Alpha.\n".as_slice()),
-            SourceFile::new("prompts/beta.md", b"Beta.\n".as_slice()),
-        ],
+    let multi = prepare_package(bundle_source!("agent-set",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/agent-set, version: 1.0.0, publisher: hya }\nagents:\n  - { id: alpha, role: main, prompt: prompts/alpha.md }\n  - { id: beta, role: subagent, prompt: prompts/beta.md }\n",
+        "prompts/alpha.md" => "Alpha.\n",
+        "prompts/beta.md" => "Beta.\n",
     ))
     .expect("multi-agent bundle prepares");
     let doc: serde_json::Value = serde_json::from_slice(multi.bytes()).expect("JSON");
@@ -223,29 +189,16 @@ fn old_agent_bundle_kind_agentless_multi_agent_and_mixed_catalog() {
     );
 
     // Legacy `extensions:` block (including `extensions.rust`) rejected under schema_version 2.
-    let rust_ext = prepare_package(BundleSource::new(
-        "plugin-rust",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugins-rust, version: 1.0.0, publisher: hya }\nextensions:\n  rust: [{ id: runtime, path: runtime.rs }]\n".as_slice(),
-        )],
+    let rust_ext = prepare_package(bundle_source!("plugin-rust",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugins-rust, version: 1.0.0, publisher: hya }\nextensions:\n  rust: [{ id: runtime, path: runtime.rs }]\n",
     ));
-    assert!(matches!(
-        rust_ext,
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("unknown field `extensions`")
-    ));
+    assert_invalid_manifest!(rust_ext, "unknown field `extensions`");
 }
 
 fn static_skill_round_trips_and_malformed_declarations_are_rejected() {
-    let prepared = prepare_package(BundleSource::new(
-        "plugin-skill",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugins-demo, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: guide, path: skills/guide.md }]\n".as_slice(),
-            ),
-            SourceFile::new("skills/guide.md", b"Use the guide.\n".as_slice()),
-        ],
+    let prepared = prepare_package(bundle_source!("plugin-skill",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/plugins-demo, version: 1.0.0, publisher: hya }\nresources:\n  skills: [{ id: guide, path: skills/guide.md }]\n",
+        "skills/guide.md" => "Use the guide.\n",
     ))
     .expect("skill bundle prepares");
     let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest()).expect("decode");
@@ -257,9 +210,8 @@ fn static_skill_round_trips_and_malformed_declarations_are_rejected() {
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/plugins-demo, version: 1.0.0, publisher: hya }}\n{key}: {{}}\n"
         );
         assert!(
-            prepare_package(BundleSource::new(
-                "plugin-invalid",
-                vec![SourceFile::new("bundle.yaml", text.into_bytes())],
+            prepare_package(bundle_source!("plugin-invalid",
+                "bundle.yaml" => text,
             ))
             .is_err(),
             "Bundle must reject malformed `{key}: {{}}`"
@@ -418,12 +370,8 @@ fn prepared_decode_rejects_forged_singular_content_noncanonical_and_unknown_fiel
         Some(BundleError::NonCanonicalPreparedCatalog)
     );
 
-    let spawn = prepare_package(BundleSource::new(
-        "spawn-order",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/spawn-order, version: 1.0.0, publisher: hya }\nagents: [{ id: lead, role: main, can_spawn: [beta, alpha] }]\n".as_slice(),
-        )],
+    let spawn = prepare_package(bundle_source!("spawn-order",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/spawn-order, version: 1.0.0, publisher: hya }\nagents: [{ id: lead, role: main, can_spawn: [beta, alpha] }]\n",
     ))
     .expect("spawn");
     let mut spdoc: serde_json::Value = serde_json::from_slice(spawn.bytes()).expect("JSON");
@@ -491,15 +439,9 @@ fn prepared_decode_revalidates_resource_and_hook_references() {
     );
 
     // Unreferenced unsupported hook local_id rejected on decode.
-    let hook_prep = prepare_package(BundleSource::new(
-        "prepared-hook",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/prepared-hook, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents: [{ id: lead, role: main }]\n".as_slice(),
-            ),
-            SourceFile::new("extensions/runtime.js", b"export const runtime = true;\n".as_slice()),
-        ],
+    let hook_prep = prepare_package(bundle_source!("prepared-hook",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/prepared-hook, version: 1.0.0, publisher: hya }\nruntime: { kind: js, mode: managed, entry: extensions/runtime.js }\nresources:\n  hooks: [{ id: event, path: extensions/runtime.js }]\nagents: [{ id: lead, role: main }]\n",
+        "extensions/runtime.js" => "export const runtime = true;\n",
     ))
     .expect("hook prep");
     let mut hdoc: serde_json::Value = serde_json::from_slice(hook_prep.bytes()).expect("JSON");
@@ -559,12 +501,12 @@ fn manifest_schemas_prepare_round_trip_and_reject_invalid() {
                 if source_name == "hya/schema-demo" && detail.contains(scheme)
         ));
     }
-    assert!(matches!(
+    assert_invalid_manifest!(
         prepare_package(schema_bundle(Some(
             "schemas:\n  - scheme: db\n    tool: query\n  - scheme: db\n    tool: query\n    writable: true\n"
         ))),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("more than once")
-    ));
+        "more than once"
+    );
 }
 
 fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
@@ -589,10 +531,7 @@ fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
 
     for command in ["[]", "[\"\"]", "[\"bun\", \"\"]"] {
         let block = format!("  kind: js\n  mode: process\n  command: {command}\n");
-        assert!(matches!(
-            prepare_package(process_bundle(Some(&block))),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("command")
-        ));
+        assert_invalid_manifest!(prepare_package(process_bundle(Some(&block))), "command");
     }
     assert!(matches!(
         prepare_package(process_bundle(Some(
@@ -665,23 +604,19 @@ fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
         r#"{"command": ["x"], "args": [1]}"#,
         r#"{"command": "python3"}"#,
     ] {
-        assert!(matches!(
+        assert_invalid_manifest!(
             prepare_package(mcp_bundle(
                 "    - id: vecdb\n      path: mcp/vecdb.json\n",
                 &[("mcp/vecdb.json", content)],
             )),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("mcp/vecdb.json")
-        ));
+            "mcp/vecdb.json"
+        );
     }
 }
 
 fn manifest_self_check_prepares_with_default_timeout_and_rejects_invalid() {
-    let prepared = prepare_package(BundleSource::new(
-        "self-check",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/check, version: 1.0.0, publisher: acme }\ncheck: { command: [echo, ok] }\n".as_slice(),
-        )],
+    let prepared = prepare_package(bundle_source!("self-check",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/check, version: 1.0.0, publisher: acme }\ncheck: { command: [echo, ok] }\n",
     ))
     .expect("valid self-check");
     let check = prepared.bundles()[0].check().expect("check present");
@@ -689,31 +624,20 @@ fn manifest_self_check_prepares_with_default_timeout_and_rejects_invalid() {
     assert_eq!(check.timeout_secs, 120);
 
     for check in ["{ command: [] }", "{ command: [echo], timeout_secs: 601 }"] {
-        let src = BundleSource::new(
-            "invalid-check",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/check, version: 1.0.0, publisher: acme }}\ncheck: {check}\n"
-                ),
-            )],
+        let src = bundle_source!("invalid-check",
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/check, version: 1.0.0, publisher: acme }}\ncheck: {check}\n"
+            ),
         );
-        assert!(matches!(
-            prepare_package(src),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("check.")
-        ));
+        assert_invalid_manifest!(prepare_package(src), "check.");
     }
 }
 
 fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
     let markers = "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/markdown\n  version: 1.0.0\n  publisher: hya\nagents:\n  - id: markdown-lead\n    role: main";
     let md = |fm: &str, name: &str| {
-        prepare_package(BundleSource::new(
-            "markdown",
-            vec![SourceFile::new(
-                name,
-                format!("---\n{fm}\n---\nYou are the Markdown lead.\n"),
-            )],
+        prepare_package(bundle_source!("markdown",
+            name => format!("---\n{fm}\n---\nYou are the Markdown lead.\n"),
         ))
     };
 
@@ -726,10 +650,13 @@ fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
         md(markers, "agent.md"),
         Err(BundleError::UnsupportedSource { .. })
     ));
-    assert!(matches!(
-        md(&format!("api_version: hya.agent-bundle/v1\n{markers}"), "bundle.hya.md"),
-        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("api_version")
-    ));
+    assert_invalid_manifest!(
+        md(
+            &format!("api_version: hya.agent-bundle/v1\n{markers}"),
+            "bundle.hya.md"
+        ),
+        "api_version"
+    );
     assert!(matches!(
         md(
             &markers.replace("kind: Bundle\nschema_version: 2\n", ""),
@@ -739,15 +666,9 @@ fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
     ));
 
     // Empty body alongside explicit `prompt:` file uses the named file.
-    let explicit = prepare_package(BundleSource::new(
-        "markdown-explicit",
-        vec![
-            SourceFile::new(
-                "bundle.hya.md",
-                b"---\nkind: Bundle\nschema_version: 2\nidentity: { id: hya/markdown-explicit-prompt, version: 1.0.0, publisher: hya }\nagents: [{ id: markdown-alpha, role: main, prompt: prompts/alpha.md }]\n---\n\n".as_slice(),
-            ),
-            SourceFile::new("prompts/alpha.md", b"Alpha prompt.".as_slice()),
-        ],
+    let explicit = prepare_package(bundle_source!("markdown-explicit",
+        "bundle.hya.md" => "---\nkind: Bundle\nschema_version: 2\nidentity: { id: hya/markdown-explicit-prompt, version: 1.0.0, publisher: hya }\nagents: [{ id: markdown-alpha, role: main, prompt: prompts/alpha.md }]\n---\n\n",
+        "prompts/alpha.md" => "Alpha prompt.",
     ))
     .expect("explicit prompt");
     let agent = &explicit.bundles()[0].agents()[0];
@@ -758,14 +679,10 @@ fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
 
 fn agent_set_determinism_private_flag_and_rejections() {
     let src = |agents: &str, extra: &str| {
-        BundleSource::new(
-            "agent-set",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/team, version: 1.0.0, publisher: acme }}\nagents: {agents}\n{extra}\n"
-                ),
-            )],
+        bundle_source!("agent-set",
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/team, version: 1.0.0, publisher: acme }}\nagents: {agents}\n{extra}\n"
+            ),
         )
     };
 
@@ -839,9 +756,8 @@ fn agent_set_determinism_private_flag_and_rejections() {
 /// `channels/<id>.yaml` assets.
 fn removed_channels_key_is_rejected_and_templates_are_assets() {
     let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nchannels:\n  - { id: unit, kind: unit, participants: [{ kind: role, role: unit_leader }], capabilities: [send], scope: unit, retention: team_session }\n";
-    let removed = prepare_package(BundleSource::new(
-        "channels",
-        vec![SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec())],
+    let removed = prepare_package(bundle_source!("channels",
+        "bundle.yaml" => manifest.as_bytes().to_vec(),
     ))
     .unwrap_err();
     assert!(
@@ -853,15 +769,9 @@ fn removed_channels_key_is_rejected_and_templates_are_assets() {
         "{removed}"
     );
 
-    let assets = prepare_package(BundleSource::new(
-        "channels",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nassets: [{ id: unit, path: channels/unit.yaml }]\n".as_slice(),
-            ),
-            SourceFile::new("channels/unit.yaml", b"id: unit\nkind: unit\n".as_slice()),
-        ],
+    let assets = prepare_package(bundle_source!("channels",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nassets: [{ id: unit, path: channels/unit.yaml }]\n",
+        "channels/unit.yaml" => "id: unit\nkind: unit\n",
     ))
     .expect("a template is an ordinary asset");
     let mut doc: serde_json::Value = serde_json::from_slice(assets.bytes()).expect("JSON");
@@ -961,16 +871,10 @@ fn manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity() {
 
 fn process_resources_executables_libraries_and_support_files_round_trip() {
     // 1. Process hooks + declared support assets.
-    let proc_src = BundleSource::new(
-        "process",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: 'hya/goal:evaluate', path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n".as_slice(),
-            ),
-            SourceFile::new("runtime.py", b"print('fixture')\n".as_slice()),
-            SourceFile::new("declarations.json", b"{}".as_slice()),
-        ],
+    let proc_src = bundle_source!("process",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: 'hya/goal:evaluate', path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n",
+        "runtime.py" => "print('fixture')\n",
+        "declarations.json" => "{}",
     );
     let prep = prepare_package(proc_src.clone()).expect("process closure");
     assert_eq!(prep.bundles()[0].extensions().len(), 1);
@@ -1004,27 +908,18 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, runtime.py] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  {hooks}\n"
         );
-        let prepared = prepare_package(BundleSource::new(
-            "legacy-hook",
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new("runtime.py", b"print('fixture')\n".as_slice()),
-                SourceFile::new("declarations.json", b"{}".as_slice()),
-            ],
+        let prepared = prepare_package(bundle_source!("legacy-hook",
+            "bundle.yaml" => manifest,
+            "runtime.py" => "print('fixture')\n",
+            "declarations.json" => "{}",
         ));
         assert_eq!(prepared.is_ok(), accepted, "{hooks}: {:?}", prepared.err());
     }
 
     // 2. Inert static support assets without process.
-    let orphan = prepare_package(BundleSource::new(
-        "orphan",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/orphan, version: 1.0.0, publisher: acme }\nassets: [{ id: orphan, path: orphan.py }]\n".as_slice(),
-            ),
-            SourceFile::new("orphan.py", b"print('unused')\n".as_slice()),
-        ],
+    let orphan = prepare_package(bundle_source!("orphan",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/orphan, version: 1.0.0, publisher: acme }\nassets: [{ id: orphan, path: orphan.py }]\n",
+        "orphan.py" => "print('unused')\n",
     ))
     .expect("inert support file");
     assert!(orphan.process_extensions().is_empty() && orphan.bundles()[0].tools().is_empty());
@@ -1032,15 +927,9 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
 
     // 3. Standalone native library via `runtime: { kind: native, library: ... }` round-trip.
     let dylib = vec![0xcf, 0xfa, 0xed, 0xfe, 0, 0xff, 0x80];
-    let lib_src = BundleSource::new(
-        "native-lib",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 3, library: native/libhya_network_tools.dylib }\n".as_slice(),
-            ),
-            SourceFile::new("native/libhya_network_tools.dylib", dylib.clone()),
-        ],
+    let lib_src = bundle_source!("native-lib",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 3, library: native/libhya_network_tools.dylib }\n",
+        "native/libhya_network_tools.dylib" => dylib.clone(),
     );
     let lib_prep = prepare_package(lib_src.clone()).expect("native lib");
     assert!(lib_prep.process_extensions().is_empty());
@@ -1064,16 +953,10 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
 }
 
 fn library_and_process_extensions_sort_by_local_id_and_admit_router_hooks() {
-    let src = BundleSource::new(
-        "lib-order",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                "kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 3, library: native/libhya_network_tools.so }\nassets: [{ id: types, path: types.bin }]\n",
-            ),
-            SourceFile::new("types.bin", b"{}".as_slice()),
-            SourceFile::new("native/libhya_network_tools.so", vec![0, 0xff, 0x80]),
-        ],
+    let src = bundle_source!("lib-order",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 3, library: native/libhya_network_tools.so }\nassets: [{ id: types, path: types.bin }]\n",
+        "types.bin" => "{}",
+        "native/libhya_network_tools.so" => vec![0, 0xff, 0x80],
     );
     let prep = prepare_package(src.clone()).expect("prep lib+ext");
     assert_eq!(
@@ -1093,17 +976,11 @@ fn library_and_process_extensions_sort_by_local_id_and_admit_router_hooks() {
 
     // Process-backed plugins may declare chat.params and model.fallback; bare static bundles reject them.
     let router_src = |runtime: &str| {
-        BundleSource::new(
-            "router",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    format!(
-                        "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/router, version: 1.0.0, publisher: acme }}\n{runtime}resources:\n  hooks:\n    - {{ id: chat.params, path: runtime.js }}\n    - {{ id: model.fallback, path: runtime.js }}\n"
-                    ),
-                ),
-                SourceFile::new("runtime.js", b"export default {}\n".as_slice()),
-            ],
+        bundle_source!("router",
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/router, version: 1.0.0, publisher: acme }}\n{runtime}resources:\n  hooks:\n    - {{ id: chat.params, path: runtime.js }}\n    - {{ id: model.fallback, path: runtime.js }}\n"
+            ),
+            "runtime.js" => "export default {}\n",
         )
     };
     let ok = prepare_package(router_src(
@@ -1135,13 +1012,10 @@ fn tui_manifest_validation_canonicalization_and_compatibility() {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/tui-test, version: 1.0.0, publisher: hya }}\nagents: [{{ id: tui-test, role: main, prompt: prompts/lead.md }}]\n{runtime_line}tui:\n{tui}"
         );
-        BundleSource::new(
-            "tui-test",
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new("prompts/lead.md", b"TUI agent\n".as_slice()),
-                SourceFile::new(entry_path, b"export default {};".as_slice()),
-            ],
+        bundle_source!("tui-test",
+            "bundle.yaml" => manifest,
+            "prompts/lead.md" => "TUI agent\n",
+            entry_path => "export default {};",
         )
     };
     let block = |entry: &str, sdk: &str, perms: &str| {
@@ -1184,31 +1058,25 @@ fn tui_manifest_validation_canonicalization_and_compatibility() {
     }
 
     // Hybrid native + TUI v2 bundle prepares cleanly with both native runtime and TUI assets.
-    let hybrid = prepare_package(BundleSource::new(
-        "hybrid-native-tui",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                concat!(
-                    "kind: Bundle\n",
-                    "schema_version: 2\n",
-                    "identity: { id: hya/hybrid-tui, version: 1.0.0, publisher: hya }\n",
-                    "runtime:\n",
-                    "  kind: native\n",
-                    "  abi_version: 3\n",
-                    "  capabilities: [tools, apis]\n",
-                    "assets:\n",
-                    "  - { id: tui-main, path: tui/main.ts }\n",
-                    "tui:\n",
-                    "  api_version: 2\n",
-                    "  entry: tui/main.ts\n",
-                    "  sdk: \"2.0.0\"\n",
-                    "  permissions: [tui.panel, tui.bundle_api, tui.extension_state.read, tui.transcript.embed]\n",
-                )
-                .as_bytes(),
-            ),
-            SourceFile::new("tui/main.ts", b"export default {};".as_slice()),
-        ],
+    let hybrid = prepare_package(bundle_source!("hybrid-native-tui",
+        "bundle.yaml" => concat!(
+            "kind: Bundle\n",
+            "schema_version: 2\n",
+            "identity: { id: hya/hybrid-tui, version: 1.0.0, publisher: hya }\n",
+            "runtime:\n",
+            "  kind: native\n",
+            "  abi_version: 3\n",
+            "  capabilities: [tools, apis]\n",
+            "assets:\n",
+            "  - { id: tui-main, path: tui/main.ts }\n",
+            "tui:\n",
+            "  api_version: 2\n",
+            "  entry: tui/main.ts\n",
+            "  sdk: \"2.0.0\"\n",
+            "  permissions: [tui.panel, tui.bundle_api, tui.extension_state.read, tui.transcript.embed]\n",
+        )
+        .as_bytes(),
+        "tui/main.ts" => "export default {};",
     ))
     .expect("hybrid native + tui bundle prepares");
     let hybrid_bundle = &hybrid.bundles()[0];
@@ -1243,23 +1111,16 @@ fn tui_manifest_validation_canonicalization_and_compatibility() {
             "tui.permissions",
         ),
     ] {
-        assert!(matches!(
-            prepare_package(tui_src(&tui, file)),
-            Err(BundleError::InvalidManifest { detail, .. }) if detail.contains(needle)
-        ));
+        assert_invalid_manifest!(prepare_package(tui_src(&tui, file)), needle);
     }
 }
 
 fn resolves_hya_and_legacy_backend_version_references_in_bundle_source() {
     for reference in ["hya", "backend"] {
-        let prepared = prepare_package(BundleSource::new(
-            "version-reference",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nversion_ref: {reference}\nidentity:\n  id: hya/version-reference\n  version: 0.0.0\n  publisher: hya\n"
-                ),
-            )],
+        let prepared = prepare_package(bundle_source!("version-reference",
+            "bundle.yaml" => format!(
+                "kind: Bundle\nschema_version: 2\nversion_ref: {reference}\nidentity:\n  id: hya/version-reference\n  version: 0.0.0\n  publisher: hya\n"
+            ),
         ))
         .expect("version reference resolves");
         assert_eq!(prepared.bundles()[0].identity().version, VERSION);
@@ -1274,12 +1135,8 @@ fn streaming_prepared_bundle_digest_and_manifest_stripping_parity() {
         hya_backend::bundle::validation::digest_bytes(&bytes)
     }
 
-    let plain = prepare_package(BundleSource::new(
-        "plain",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            "kind: Bundle\nschema_version: 2\nidentity: { id: test/plain, version: 1.0.0, publisher: test }\n",
-        )],
+    let plain = prepare_package(bundle_source!("plain",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: test/plain, version: 1.0.0, publisher: test }\n",
     ))
     .expect("prepare plain");
     assert_eq!(
@@ -1287,15 +1144,9 @@ fn streaming_prepared_bundle_digest_and_manifest_stripping_parity() {
         reference_bundle_digest(&plain.bundles()[0])
     );
 
-    let with_cli = prepare_package(BundleSource::new(
-        "with-cli",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                "kind: Bundle\nschema_version: 2\nidentity: { id: test/cli, version: 1.0.0, publisher: test }\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/libdemo.so\n  capabilities: [apis]\ncli:\n  - name: demo-cmd\n    about: Demo command.\n    api: status\n",
-            ),
-            SourceFile::new("native/libdemo.so", b"\x7fELFdemo-bytes".as_slice()),
-        ],
+    let with_cli = prepare_package(bundle_source!("with-cli",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: test/cli, version: 1.0.0, publisher: test }\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/libdemo.so\n  capabilities: [apis]\ncli:\n  - name: demo-cmd\n    about: Demo command.\n    api: status\n",
+        "native/libdemo.so" => "\x7fELFdemo-bytes",
     ))
     .expect("prepare with cli");
     assert_eq!(

@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use toml_edit::{Array, DocumentMut, Item, TableLike};
 
 use super::str_enum;
-use crate::app::agent_model_config::{atomic_replace, lock_for};
+use crate::app::files::{atomic_replace, lock_for};
 use crate::tool::{
     Action, ParsedRule, PermissionModel as PM, PermissionPolicy, PermissionRuleSpec,
 };
@@ -279,6 +279,30 @@ fn recorded_trust(f: &PermissionsFile, canon: &Path) -> ProjectTrustStatus {
     } else {
         at(canon)
     }
+}
+
+pub(crate) fn preflight_trust(dir: &Path, cli_trust: Option<ProjectTrust>) -> anyhow::Result<()> {
+    preflight_trust_at(&super::active_config_path(), dir, cli_trust)
+}
+
+pub(crate) fn preflight_trust_at(
+    config_path: &Path,
+    dir: &Path,
+    cli_trust: Option<ProjectTrust>,
+) -> anyhow::Result<()> {
+    let v = inspect_project_trust(config_path, dir)?;
+    ensure!(
+        v.trust != Some(ProjectTrust::None),
+        "project {} is blocked by permissions.toml; run `hya trust <path> limited|all` to allow opening",
+        v.canonical_path.display()
+    );
+    if v.trust.is_none() && cli_trust != Some(ProjectTrust::All) && !v.detected_artifacts.is_empty()
+    {
+        eprintln!(
+            "hya: project trust is undecided; opening in limited mode (see `hya trust --help`)"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn inspect_project_trust(
@@ -664,7 +688,7 @@ pub(super) fn edit_at(
         let candidate = parse(&s)?;
         validate(&candidate)?;
         check(&candidate)?;
-        atomic_replace(path, &s, None)?;
+        atomic_replace(path, &s)?;
     }
     Ok(changed)
 }

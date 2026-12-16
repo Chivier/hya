@@ -1,23 +1,24 @@
 //! Database lock/discovery, writer claiming, detached daemon lifecycle, and `hya server`.
+mod launch;
 mod reload;
+
+pub(crate) use launch::{DaemonSpec, Ready, open_log, start, take_ready_fd, unix_ms};
+use launch::{pid_text, start_with_relay, upgrade_with_relay};
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::os::unix::process::CommandExt as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::future::BoxFuture;
 pub(crate) use hya_daemon::discovery::{
-    DiscoveredLaunch, DiscoveredRelay, Discovery, ProfileLaunchSource, log_path, paths,
-    read_discovery,
+    DiscoveredLaunch, Discovery, ProfileLaunchSource, log_path, paths, read_discovery,
 };
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
@@ -35,24 +36,15 @@ use crate::daemon_handoff::{
     owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request, send_json_with_fds,
     verify_peer_uid,
 };
-use crate::headless::HangupSignals;
+use crate::discovery::{holder, running};
 use crate::relay;
 use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build_id};
+use crate::signals::Signals;
 use crate::store::{DatabasePaths, DelegatedWriteTransport, MigrationCompat, SessionStore};
 
 pub(crate) const EXIT_DB_IN_USE: i32 = 75;
-pub(crate) const READY_FD_ENV: &str = "HYA_READY_FD";
-/// The readiness pipe a spawning `hya server start` passed in
-/// [`READY_FD_ENV`], taken by [`take_ready_fd`] at process start.
-static READY_FD: std::sync::Mutex<Option<OwnedFd>> = std::sync::Mutex::new(None);
 pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
-
-pub(crate) fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
 
 pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
@@ -73,7 +65,7 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
 pub(crate) fn current_launch() -> DiscoveredLaunch {
     let (profile_source, explicit_profile) = if let Some(p) = crate::app::config::cli_profile() {
         (ProfileLaunchSource::Cli, Some(p))
-    } else if let Some(p) = std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty()) {
+    } else if let Some(p) = crate::app::config::env_profile() {
         (ProfileLaunchSource::Env, Some(p))
     } else {
         (ProfileLaunchSource::Base, None)
@@ -105,58 +97,6 @@ impl Drop for DbLock {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Busy {
-    pub(crate) db: String,
-    pub(crate) paths: DatabasePaths,
-    pub(crate) holder_pid: Option<u32>,
-    pub(crate) discovery: Option<Discovery>,
-}
-
-fn pid_text(pid: Option<u32>) -> String {
-    pid.map_or_else(|| "unknown".into(), |p| p.to_string())
-}
-
-pub(crate) fn holder(db: &str) -> std::io::Result<Option<Busy>> {
-    use std::fs::TryLockError;
-    let Some(paths) = crate::store::database_paths(db)? else {
-        return Ok(None);
-    };
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = match opts.open(&paths.lock) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let locked = |f: &std::fs::File| match f.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(e)) => Err(e),
-    };
-    if !locked(&file)? {
-        return Ok(None);
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let holder_pid = text.trim().parse().ok().filter(|p| *p > 0);
-    let discovery = read_discovery(&paths.discovery).filter(|d| Some(d.pid) == holder_pid);
-    if !locked(&file)? {
-        return Ok(None);
-    }
-    Ok(Some(Busy {
-        db: db.into(),
-        paths,
-        holder_pid,
-        discovery,
-    }))
-}
-
 pub(crate) fn connect_url(a: SocketAddr) -> String {
     let ip = match a.ip() {
         IpAddr::V4(v) if v.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -164,27 +104,6 @@ pub(crate) fn connect_url(a: SocketAddr) -> String {
         ip => ip,
     };
     format!("http://{}", SocketAddr::new(ip, a.port()))
-}
-
-pub(crate) async fn probe(url: &str, timeout: Duration) -> bool {
-    if !url.starts_with("http://") {
-        return false;
-    }
-    let Ok(c) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .build()
-    else {
-        return false;
-    };
-    let Ok(r) = c
-        .get(format!("{}/v2/health", url.trim_end_matches('/')))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    r.status() == 200 && r.json::<Value>().await.is_ok_and(|v| v["ok"] == true)
 }
 
 pub(crate) enum Writer {
@@ -228,29 +147,10 @@ pub(crate) fn exit_unroutable(cmd: &str, db: &str, s: &Discovery, reason: &str) 
     std::process::exit(EXIT_DB_IN_USE);
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct DaemonSpec {
-    pub(crate) db: String,
-    pub(crate) flags: crate::headless::RunFlags,
-    pub(crate) allow_hosts: Vec<String>,
-    pub(crate) exe: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Ready {
-    pub(crate) discovery: Discovery,
-    pub(crate) started: bool,
-}
-
-pub(crate) async fn running(db: &str) -> Option<Discovery> {
-    let f = holder(db).ok()??.discovery?;
-    probe(&f.url, Duration::from_secs(2)).await.then_some(f)
-}
-
 /// `hya server list`: the running server of each profile, read from discovery files only.
 pub(crate) async fn cmd_server_list(json: bool) -> Result<()> {
     let mut rows = Vec::new();
-    for (profile, db) in crate::profile_dbs()? {
+    for (profile, db) in crate::app::config::state::profile_dbs()? {
         if let Some(f) = running(&db).await {
             rows.push((profile, db, f));
         }
@@ -270,395 +170,6 @@ pub(crate) async fn cmd_server_list(json: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn find_backend(
-    db: &str,
-) -> futures::future::BoxFuture<'_, Option<crate::bundle_tooling::cli::RunningBackend>> {
-    Box::pin(async move {
-        running(db)
-            .await
-            .map(|d| crate::bundle_tooling::cli::RunningBackend {
-                url: d.url,
-                pid: d.pid,
-            })
-    })
-}
-
-pub(crate) async fn start(spec: &DaemonSpec, wait: Duration) -> Result<Ready> {
-    start_with_relay(spec, &RelayFlags::default(), wait).await
-}
-
-pub(crate) async fn start_with_relay(
-    spec: &DaemonSpec,
-    rf: &RelayFlags,
-    wait: Duration,
-) -> Result<Ready> {
-    let Some(paths) = crate::store::database_paths(&spec.db)? else {
-        bail!(
-            "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
-            spec.db
-        );
-    };
-    if let Some(d) = paths.lock.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let (dl, launch) = (
-        tokio::time::Instant::now() + wait,
-        tokio::time::Instant::now(),
-    );
-    let (mut child, mut poll) = (None::<Child>, Duration::from_millis(1));
-    let reap = |mut c: Child| {
-        std::thread::spawn(move || {
-            let _ = c.wait();
-        });
-    };
-    loop {
-        if let Some(discovery) = running(&spec.db).await {
-            let started = child.as_ref().is_some_and(|c| c.id() == discovery.pid);
-            if let Some(c) = child.take() {
-                reap(c);
-            }
-            return Ok(Ready { discovery, started });
-        }
-        if let Some(mut ours) = child.take() {
-            match ours.try_wait()? {
-                None => child = Some(ours),
-                Some(st) if st.code() == Some(EXIT_DB_IN_USE) => {}
-                Some(st) => bail!(
-                    "hya server (daemon) exited with {st} before it was ready; see {}{}",
-                    paths.log.display(),
-                    log_tail(&paths.log)
-                ),
-            }
-        }
-        if child.is_none() && holder(&spec.db)?.is_none() {
-            let (ours, rd) = spawn(spec, rf, &paths.log, None)?;
-            let read = tokio::task::spawn_blocking(move || {
-                let mut line = String::new();
-                let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
-                serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
-            });
-            if let Ok(Ok(Some(discovery))) = tokio::time::timeout_at(dl, read).await {
-                reap(ours);
-                return Ok(Ready {
-                    discovery,
-                    started: true,
-                });
-            }
-            child = Some(ours);
-            continue;
-        }
-        if tokio::time::Instant::now() >= dl {
-            let h = holder(&spec.db).ok().flatten();
-            if let Some(mut o) = child.take() {
-                let _ = o.kill();
-                let _ = o.wait();
-            }
-            let s = wait.as_secs();
-            match h {
-                Some(b) => bail!(
-                    "database {} is held by pid {}, which serves no reachable server (waited {s} s); stop it (`hya server stop --force --db {}`) or pass another --db",
-                    spec.db,
-                    pid_text(b.holder_pid),
-                    spec.db
-                ),
-                None => bail!(
-                    "the hya server daemon did not answer within {s} s; see {}{}",
-                    paths.log.display(),
-                    log_tail(&paths.log)
-                ),
-            }
-        }
-        tokio::time::sleep(poll.min(dl.saturating_duration_since(tokio::time::Instant::now())))
-            .await;
-        let cap = if launch.elapsed() < Duration::from_secs(1) {
-            Duration::from_millis(5)
-        } else {
-            POLL
-        };
-        poll = (poll * 2).min(cap);
-    }
-}
-
-fn log_mode_needs_restricting(metadata: &std::fs::Metadata) -> bool {
-    // SAFETY: geteuid only reads process attributes.
-    metadata.is_file()
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.mode() & 0o077 != 0
-}
-
-fn restrict_log_mode(file: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<()> {
-    if log_mode_needs_restricting(metadata) {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true).mode(0o600);
-    let file = options.open(log)?;
-    let metadata = file.metadata()?;
-    restrict_log_mode(&file, &metadata)?;
-    let mut rotated = log.as_os_str().to_owned();
-    rotated.push(".1");
-    if metadata.len() > 4 * 1024 * 1024 && std::fs::rename(log, &rotated).is_ok() {
-        return options.open(log);
-    }
-    match std::fs::metadata(&rotated) {
-        Ok(metadata) if log_mode_needs_restricting(&metadata) => {}
-        Ok(_) => return Ok(file),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(file),
-        Err(e) => return Err(e),
-    }
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(rotated)
-    {
-        Ok(old) => restrict_log_mode(&old, &old.metadata()?)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    Ok(file)
-}
-
-fn spawn(
-    spec: &DaemonSpec,
-    r: &RelayFlags,
-    log: &Path,
-    upgrade_from: Option<&Path>,
-) -> Result<(Child, OwnedFd)> {
-    let mut file = open_log(log)?;
-    let _ = writeln!(
-        file,
-        "--- hya {} daemon start by pid {} at {} ms (db {})",
-        env!("CARGO_PKG_VERSION"),
-        std::process::id(),
-        unix_ms(),
-        spec.db
-    );
-    let mut fds: [RawFd; 2] = [-1, -1];
-    ensure!(
-        unsafe { libc::pipe(fds.as_mut_ptr()) } == 0,
-        "create the daemon readiness pipe"
-    );
-    let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
-        ensure!(
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
-            "cloexec"
-        );
-    }
-    let dir = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .filter(|h| h.is_dir())
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let mut cmd = Command::new(&spec.exe);
-    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
-        .current_dir(dir)
-        .env_remove(relay::LINK_ENV)
-        .env_remove(relay::TOKEN_ENV)
-        // A server started from a tool command detaches: it must not die
-        // with the hya process that ran that command.
-        .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV)
-        .env_remove(crate::core_kernel::kernel::tools::tool_owner::CAPTURE_SCOPE_ENV);
-    if let Some(p) = crate::app::config::selected_config_path() {
-        cmd.arg("--config")
-            .arg(std::path::absolute(&p).unwrap_or(p));
-    }
-    let pairs = [
-        ("--profile", crate::app::config::cli_profile()),
-        ("--model", spec.flags.model.clone()),
-        ("--bundles", spec.flags.runtime.bundles.clone()),
-        ("--relay", r.relay.clone()),
-        (
-            "--relay-transport",
-            r.relay.as_ref().and(r.relay_transport.clone()),
-        ),
-        (
-            "--relay-heartbeat",
-            r.relay_heartbeat.map(|s| s.to_string()),
-        ),
-    ];
-    for (k, v) in pairs {
-        if let Some(v) = v {
-            cmd.args([k, &v]);
-        }
-    }
-    for (on, f) in [
-        (spec.flags.yolo, "--yolo"),
-        (spec.flags.runtime.bare, "--bare"),
-        (spec.flags.runtime.pure, "--pure"),
-        (r.relay.is_some() && r.relay_ephemeral, "--relay-ephemeral"),
-        (r.relay.is_some(), "--relay-quiet-link"),
-    ] {
-        if on {
-            cmd.arg(f);
-        }
-    }
-    if r.relay.is_some()
-        && let Some(ca) = &r.relay_ca
-    {
-        cmd.arg("--relay-ca").arg(ca);
-    }
-    for h in &spec.allow_hosts {
-        cmd.args(["--allow-host", h]);
-    }
-    if let Some(ctl) = upgrade_from {
-        cmd.arg("--upgrade-from").arg(ctl);
-    }
-    let wraw = wr.as_raw_fd();
-    cmd.env(READY_FD_ENV, wraw.to_string())
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file);
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() == -1 || libc::fcntl(wraw, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let ch = cmd
-        .spawn()
-        .with_context(|| format!("start {} serve", spec.exe.display()))?;
-    drop(wr);
-    Ok((ch, rd))
-}
-
-/// Take the readiness pipe named by [`READY_FD_ENV`] and remove the
-/// variable, so the processes this one starts inherit neither. The pipe is
-/// marked close-on-exec and kept for the server's readiness write.
-///
-/// The variable is honored only when it names the write end of a pipe: a
-/// copy inherited by an unrelated process names a descriptor that is not
-/// this process's readiness pipe, and taking it would close a file the
-/// process opens later (such as its database WAL).
-///
-/// Call it before the process starts any thread.
-pub(crate) fn take_ready_fd() {
-    let Some(v) = std::env::var_os(READY_FD_ENV) else {
-        return;
-    };
-    // SAFETY: `cli_main` calls this first, while the process has one thread.
-    unsafe { std::env::remove_var(READY_FD_ENV) };
-    let Some(fd) = v
-        .to_str()
-        .and_then(|s| s.trim().parse::<RawFd>().ok())
-        .filter(|&fd| fd > libc::STDERR_FILENO)
-    else {
-        return;
-    };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fstat` only writes the buffer; an invalid `fd` fails with EBADF.
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-        return;
-    }
-    // SAFETY: `fstat` succeeded, so it initialized `st`.
-    let mode = unsafe { st.assume_init() }.st_mode;
-    // SAFETY: `fd` is open (`fstat` succeeded); F_GETFL only reads its flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if mode & libc::S_IFMT != libc::S_IFIFO
-        || flags == -1
-        || flags & libc::O_ACCMODE != libc::O_WRONLY
-    {
-        return;
-    }
-    // SAFETY: `fd` is the open write end of the pipe the spawning daemon
-    // handed over; nothing else in this process owns it.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: `fd` is open; F_SETFD only changes its descriptor flags.
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    *READY_FD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fd);
-}
-
-fn log_tail(log: &Path) -> String {
-    let Ok(t) = std::fs::read_to_string(log) else {
-        return String::new();
-    };
-    let mut ls: Vec<&str> = t.lines().rev().take(12).collect();
-    if ls.is_empty() {
-        return String::new();
-    }
-    ls.reverse();
-    format!(
-        "\n--- {} (last lines) ---\n{}",
-        log.display(),
-        ls.join("\n")
-    )
-}
-
-/// Spawn a successor server process using Tier 2 online FD & SQLite writer handoff.
-///
-/// Falls back to a normal start if no server is currently running, or returns `Ok(None)`
-/// if the running server is a legacy daemon without `<db>.server.ctl.sock`.
-pub(crate) async fn upgrade_with_relay(
-    spec: &DaemonSpec,
-    rf: &RelayFlags,
-    wait: Duration,
-) -> Result<Option<Ready>> {
-    let Some(paths) = crate::store::database_paths(&spec.db)? else {
-        bail!(
-            "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
-            spec.db
-        );
-    };
-    if !paths.control_socket.exists() {
-        return Ok(None);
-    }
-    if let Some(d) = paths.lock.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let dl = tokio::time::Instant::now() + wait;
-    let (mut child, rd) = spawn(spec, rf, &paths.log, Some(&paths.control_socket))?;
-    let read = tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
-        serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
-    });
-    let reap = |mut c: Child| {
-        std::thread::spawn(move || {
-            let _ = c.wait();
-        });
-    };
-    match tokio::time::timeout_at(dl, read).await {
-        Ok(Ok(Some(discovery))) => {
-            reap(child);
-            Ok(Some(Ready {
-                discovery,
-                started: true,
-            }))
-        }
-        Ok(Ok(None)) => {
-            let status = child.wait().ok();
-            bail!(
-                "upgraded hya server exited before completing handoff ({status:?}); see {}{}",
-                paths.log.display(),
-                log_tail(&paths.log)
-            );
-        }
-        Ok(Err(err)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("read upgraded server readiness pipe: {err}");
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "upgraded hya server did not complete handoff within {} s; see {}{}",
-                wait.as_secs(),
-                paths.log.display(),
-                log_tail(&paths.log)
-            );
-        }
-    }
 }
 
 pub(crate) async fn stop(
@@ -748,32 +259,17 @@ struct ServerDrainHandler {
 impl DrainControlHandler for ServerDrainHandler {
     fn cancel_session(&self, session: SessionId) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            let is_root = self.state.is_root_session(session).await;
-            let tree = if is_root {
-                self.state.collect_session_tree(session).await
-            } else {
-                vec![session]
-            };
-            let mut cancelled = false;
-            for &sid in &tree {
-                if self.state.cancel_run(sid).await {
-                    cancelled = true;
-                }
+            // A child cancellation must leave the root tree pinned.
+            if !self.state.is_root_session(session).await {
+                return self.state.cancel_run(session).await;
             }
-            // Interrupting a pinned root session unpins its tree once settled and emits
-            // per-session `ServerStopping { reason: "handoff" }` so clients transition
-            // cleanly to $G_{new}$. Cancelling a non-root child subagent keeps the tree pinned.
-            if is_root {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    self.state.runs.wait_sessions_idle(&tree),
-                )
-                .await;
-                self.state.notify_session_handoff(&tree);
-                tokio::task::yield_now().await;
-                if let Some(client) = self.client.get() {
-                    client.unpin_sessions(tree).await;
-                }
+            let tree = self.state.collect_session_tree(session).await;
+            let cancelled = self.state.cancel_tree_and_wait(&tree).await;
+            // Publish each ServerStopping event before releasing the sessions.
+            self.state.notify_session_handoff(&tree);
+            tokio::task::yield_now().await;
+            if let Some(client) = self.client.get() {
+                client.unpin_sessions(tree).await;
             }
             cancelled
         })
@@ -785,25 +281,13 @@ impl DrainControlHandler for ServerDrainHandler {
         force_cancel: bool,
     ) -> BoxFuture<'_, ReloadUnpinResult> {
         Box::pin(async move {
-            let tree = self.state.collect_session_tree(session).await;
-            let any_busy = tree.iter().any(|&s| self.state.is_busy(s));
-            if any_busy && !force_cancel {
+            let Some(tree) = self.state.prepare_reload_tree(session, force_cancel).await else {
                 return ReloadUnpinResult {
                     unpinned: false,
                     busy: true,
                     unpinned_sessions: Vec::new(),
                 };
-            }
-            if any_busy {
-                for &sid in &tree {
-                    let _ = self.state.cancel_run(sid).await;
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    self.state.runs.wait_sessions_idle(&tree),
-                )
-                .await;
-            }
+            };
             self.state.notify_session_handoff(&tree);
             tokio::task::yield_now().await;
             if let Some(client) = self.client.get() {
@@ -818,26 +302,42 @@ impl DrainControlHandler for ServerDrainHandler {
     }
 }
 
-async fn collect_pinned_sessions(state: &crate::server::AppState) -> Vec<SessionId> {
-    let mut sessions = state.runs.active_sessions();
-    let mut seen: HashSet<SessionId> = sessions.iter().copied().collect();
-    for root in state.engine.pinned_active_roots() {
-        if seen.insert(root) {
-            sessions.push(root);
-        }
+async fn reply_error(stream: &mut UnixStream, code: &str, message: String) {
+    let error = ControlResponse::Error {
+        code: code.into(),
+        message,
+    };
+    let _ = send_json_with_fds(stream, &error, &[]).await;
+}
+
+// Evaluate both before quiescing and after suspending peers. The session count
+// can change in between. Breaking migrations take precedence over codec errors.
+fn drain_required(
+    migration_class: MigrationCompat,
+    schema_version: i64,
+    event_codec_version: u32,
+    total_pinned: usize,
+) -> Option<(&'static str, String)> {
+    if total_pinned == 0 {
+        None
+    } else if migration_class == MigrationCompat::BreakingRequiresDrain {
+        Some((
+            "schema_migration_requires_drain",
+            format!(
+                "successor requires a breaking schema migration to v{schema_version} while {total_pinned} active session(s) are pinned"
+            ),
+        ))
+    } else if event_codec_version < SessionStore::EVENT_CODEC_VERSION {
+        Some((
+            "codec_downgrade_requires_drain",
+            format!(
+                "successor event codec v{event_codec_version} is older than running codec v{} while {total_pinned} active session(s) are pinned",
+                SessionStore::EVENT_CODEC_VERSION
+            ),
+        ))
+    } else {
+        None
     }
-    let mut idx = 0;
-    while let Some(&parent) = sessions.get(idx) {
-        if let Ok(children) = state.store().list_child_sessions(parent).await {
-            for child in children {
-                if seen.insert(child) {
-                    sessions.push(child);
-                }
-            }
-        }
-        idx += 1;
-    }
-    sessions
 }
 
 struct AdoptedHandoff {
@@ -1017,14 +517,14 @@ async fn abort_successor_handoff(mut stream: UnixStream, reason: &str) {
 pub(crate) async fn cmd_serve(
     bind: String,
     db: String,
-    flags: crate::headless::RunFlags,
+    flags: crate::app::RunFlags,
     rf: RelayFlags,
     allow_hosts: Vec<String>,
     upgrade_from: Option<PathBuf>,
 ) -> Result<()> {
     let relay_settings = relay::settings(&rf)?;
     let hosts = crate::cli_args::serve_host_policy(&bind, &allow_hosts)?;
-    let mut signals = HangupSignals::install()?;
+    let mut signals = Signals::install()?;
     crate::app::startup_trace::mark("backend_start", None);
 
     let instance_id = uuid::Uuid::now_v7().to_string();
@@ -1034,7 +534,7 @@ pub(crate) async fn cmd_serve(
     // Phase A (for Tier 2 upgrade): pre-warm config/runtime/profile/relay config BEFORE
     // contacting $G_{old}$ so any non-DB error aborts cleanly while $G_{old}$ stays untouched.
     let (store, pre_cfg, mut adopted) = if let Some(ctl_sock) = upgrade_from {
-        crate::app::config::first_run_config_bootstrap(false)?;
+        crate::app::config::first_run_config_bootstrap()?;
         let _ = crate::app::config::state_profile()?;
         let _ = relay::host_config(&db, &rf);
         let yolo = flags.yolo;
@@ -1103,7 +603,7 @@ pub(crate) async fn cmd_serve(
         let cfg = match pre_cfg {
             Some(c) => c,
             None => {
-                crate::app::config::first_run_config_bootstrap(false)?;
+                crate::app::config::first_run_config_bootstrap()?;
                 let c = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
                     .await?
                     .with_yolo(yolo);
@@ -1160,7 +660,7 @@ pub(crate) async fn cmd_serve(
                 .with_instance_id(instance_id.clone())
                 .with_server_generation(server_generation)
                 .with_draining_peers(Arc::clone(&draining_peers))
-                .with_bundle_control(crate::bundle_tooling::admin::BundleManager::new(
+                .with_bundle_control(crate::bundle_tooling::manager::BundleManager::new(
                     sel,
                     profile,
                     db.clone(),
@@ -1355,11 +855,7 @@ pub(crate) async fn cmd_serve(
         println!("hya grpc listening on {eu}");
     }
     crate::app::startup_trace::mark("backend_listen", Some(&url));
-    let ready = READY_FD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(fd) = ready {
+    if let Some(fd) = launch::ready_pipe() {
         let body = lock
             .as_ref()
             .and_then(|l| std::fs::read(&l.paths.discovery).ok())
@@ -1535,15 +1031,7 @@ pub(crate) async fn cmd_serve(
                                         ..
                                     } => {
                                         if st.is_draining() {
-                                            let _ = send_json_with_fds(
-                                                &mut stream,
-                                                &ControlResponse::Error {
-                                                    code: "already_draining".into(),
-                                                    message: "server is already draining".into(),
-                                                },
-                                                &[],
-                                            )
-                                            .await;
+                                            reply_error(&mut stream, "already_draining", "server is already draining".into()).await;
                                             return;
                                         }
                                         let _ = tx
@@ -1565,15 +1053,7 @@ pub(crate) async fn cmd_serve(
                                     }
                                     ControlRequest::HandoffCommit { .. }
                                     | ControlRequest::HandoffAbort { .. } => {
-                                        let _ = send_json_with_fds(
-                                            &mut stream,
-                                            &ControlResponse::Error {
-                                                code: "invalid_state".into(),
-                                                message: "unexpected handoff control message".into(),
-                                            },
-                                            &[],
-                                        )
-                                        .await;
+                                        reply_error(&mut stream, "invalid_state", "unexpected handoff control message".into()).await;
                                     }
                                 }
                             });
@@ -1696,33 +1176,22 @@ pub(crate) async fn cmd_serve(
                     min_protocol_version,
                     max_protocol_version,
                 ) else {
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "protocol_mismatch".into(),
-                            message: format!(
+                    reply_error(&mut stream, "protocol_mismatch", format!(
                                 "unsupported handoff protocol {protocol_version} (supported {HANDOFF_MIN_PROTOCOL_VERSION}..={HANDOFF_MAX_PROTOCOL_VERSION})"
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
+                            )).await;
                     main_lis = cur_main;
                     extra_lis = cur_extra;
                     continue;
                 };
                 let negotiated_capabilities = negotiate_capabilities(&capabilities);
                 if schema_version < SessionStore::compiled_schema_version() {
-                    let _ = send_json_with_fds(
+                    reply_error(
                         &mut stream,
-                        &ControlResponse::Error {
-                            code: "schema_downgrade".into(),
-                            message: format!(
-                                "successor schema {schema_version} is older than running schema {}",
-                                SessionStore::compiled_schema_version()
-                            ),
-                        },
-                        &[],
+                        "schema_downgrade",
+                        format!(
+                            "successor schema {schema_version} is older than running schema {}",
+                            SessionStore::compiled_schema_version()
+                        ),
                     )
                     .await;
                     main_lis = cur_main;
@@ -1733,52 +1202,26 @@ pub(crate) async fn cmd_serve(
                 // Fast pre-quiesce compatibility gate: reject breaking schema migrations or
                 // event codec downgrades while active sessions are pinned, while allowing
                 // zero-downtime FD handoff when pinned_sessions is empty.
-                let pre_pinned = collect_pinned_sessions(rt.app_state()).await;
+                let pre_pinned = rt.app_state().collect_pinned_sessions().await;
                 let inherited_pinned_count = draining_peers.pinned_session_count();
                 let pre_total_pinned = pre_pinned.len() + inherited_pinned_count;
-                if migration_class == MigrationCompat::BreakingRequiresDrain && pre_total_pinned > 0
-                {
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "schema_migration_requires_drain".into(),
-                            message: format!(
-                                "successor requires a breaking schema migration to v{schema_version} while {pre_total_pinned} active session(s) are pinned"
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
-                    main_lis = cur_main;
-                    extra_lis = cur_extra;
-                    continue;
-                }
-                if event_codec_version < SessionStore::EVENT_CODEC_VERSION && pre_total_pinned > 0 {
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "codec_downgrade_requires_drain".into(),
-                            message: format!(
-                                "successor event codec v{event_codec_version} is older than running codec v{} while {pre_total_pinned} active session(s) are pinned",
-                                SessionStore::EVENT_CODEC_VERSION
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
+                if let Some((code, message)) = drain_required(
+                    migration_class,
+                    schema_version,
+                    event_codec_version,
+                    pre_total_pinned,
+                ) {
+                    reply_error(&mut stream, code, message).await;
                     main_lis = cur_main;
                     extra_lis = cur_extra;
                     continue;
                 }
 
                 let Some(owner) = rt.owner_run_id() else {
-                    let _ = send_json_with_fds(
+                    reply_error(
                         &mut stream,
-                        &ControlResponse::Error {
-                            code: "no_owner".into(),
-                            message: "server does not hold a runtime owner claim".into(),
-                        },
-                        &[],
+                        "no_owner",
+                        "server does not hold a runtime owner claim".into(),
                     )
                     .await;
                     main_lis = cur_main;
@@ -1795,13 +1238,10 @@ pub(crate) async fn cmd_serve(
                 };
                 if suspended.len() + 1 + usize::from(cur_extra.is_some()) > MAX_HANDOFF_FDS {
                     resume_after_abort(suspended);
-                    let _ = send_json_with_fds(
+                    reply_error(
                         &mut stream,
-                        &ControlResponse::Error {
-                            code: "too_many_peers".into(),
-                            message: "too many draining peers to transfer".into(),
-                        },
-                        &[],
+                        "too_many_peers",
+                        "too many draining peers to transfer".into(),
                     )
                     .await;
                     main_lis = cur_main;
@@ -1811,15 +1251,7 @@ pub(crate) async fn cmd_serve(
                 let quiesce_guard = match rt.app_state().store().quiesce_for_handoff(owner).await {
                     Ok(g) => g,
                     Err(err) => {
-                        let _ = send_json_with_fds(
-                            &mut stream,
-                            &ControlResponse::Error {
-                                code: "quiesce_failed".into(),
-                                message: err.to_string(),
-                            },
-                            &[],
-                        )
-                        .await;
+                        reply_error(&mut stream, "quiesce_failed", err.to_string()).await;
                         resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
@@ -1831,15 +1263,7 @@ pub(crate) async fn cmd_serve(
                     Ok(l) => l,
                     Err(err) => {
                         let _ = quiesce_guard.abort();
-                        let _ = send_json_with_fds(
-                            &mut stream,
-                            &ControlResponse::Error {
-                                code: "drain_bind_failed".into(),
-                                message: err.to_string(),
-                            },
-                            &[],
-                        )
-                        .await;
+                        reply_error(&mut stream, "drain_bind_failed", err.to_string()).await;
                         resume_after_abort(suspended);
                         main_lis = cur_main;
                         extra_lis = cur_extra;
@@ -1847,44 +1271,20 @@ pub(crate) async fn cmd_serve(
                     }
                 };
                 let drain_url = connect_url(drain_lis.local_addr()?);
-                let pinned_sessions = collect_pinned_sessions(rt.app_state()).await;
+                let pinned_sessions = rt.app_state().collect_pinned_sessions().await;
                 let total_pinned = pinned_sessions.len()
                     + suspended
                         .iter()
                         .map(|(meta, _)| meta.pinned_sessions.len())
                         .sum::<usize>();
-                if migration_class == MigrationCompat::BreakingRequiresDrain && total_pinned > 0 {
+                if let Some((code, message)) = drain_required(
+                    migration_class,
+                    schema_version,
+                    event_codec_version,
+                    total_pinned,
+                ) {
                     let _ = quiesce_guard.abort();
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "schema_migration_requires_drain".into(),
-                            message: format!(
-                                "successor requires a breaking schema migration to v{schema_version} while {total_pinned} active session(s) are pinned"
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
-                    resume_after_abort(suspended);
-                    main_lis = cur_main;
-                    extra_lis = cur_extra;
-                    continue;
-                }
-                if event_codec_version < SessionStore::EVENT_CODEC_VERSION && total_pinned > 0 {
-                    let _ = quiesce_guard.abort();
-                    let _ = send_json_with_fds(
-                        &mut stream,
-                        &ControlResponse::Error {
-                            code: "codec_downgrade_requires_drain".into(),
-                            message: format!(
-                                "successor event codec v{event_codec_version} is older than running codec v{} while {total_pinned} active session(s) are pinned",
-                                SessionStore::EVENT_CODEC_VERSION
-                            ),
-                        },
-                        &[],
-                    )
-                    .await;
+                    reply_error(&mut stream, code, message).await;
                     resume_after_abort(suspended);
                     main_lis = cur_main;
                     extra_lis = cur_extra;
@@ -2053,30 +1453,43 @@ pub(crate) async fn cmd_serve(
 pub(crate) async fn cmd_server_action(
     action: ServerCommand,
     db: String,
-    flags: crate::headless::RunFlags,
+    flags: crate::app::RunFlags,
 ) -> Result<()> {
-    let do_stop = |t: u64, force: bool, quiet: bool, reason: ShutdownReason| {
-        let db = db.clone();
-        async move {
-            let line = match stop(&db, Duration::from_secs(t), force, reason).await? {
-                None => format!("no hya server is running on {db}"),
-                Some((pid, k)) => format!(
-                    "{} hya server pid {pid} (db {db}){}",
-                    if k { "killed" } else { "stopped" },
-                    if reason == ShutdownReason::Stop {
-                        "\nconnected TUIs stay disconnected until /reconnect, or until a new hya client starts the next server"
-                    } else {
-                        ""
-                    }
-                ),
-            };
-            if quiet {
-                eprintln!("{line}");
-            } else {
-                println!("{line}");
+    let prepare = async |allow: &[String], relay, inherit: bool| {
+        let mut hosts = crate::cli_args::allow_host_names(allow)?;
+        let mut rf = relay::absolutize(relay)?;
+        relay::settings(&rf)?;
+        let asked = !hosts.is_empty();
+        let mut has_old = false;
+        if inherit {
+            let old = running(&db).await;
+            rf = relay::restart_flags(rf, old.as_ref().and_then(|d| d.relay.as_ref()));
+            has_old = old.is_some();
+            if !asked && let Some(old) = old {
+                hosts = old.allow_hosts;
             }
-            anyhow::Ok(())
         }
+        anyhow::Ok((hosts, rf, asked, has_old))
+    };
+    let do_stop = async |t: u64, force: bool, quiet: bool, reason: ShutdownReason| {
+        let line = match stop(&db, Duration::from_secs(t), force, reason).await? {
+            None => format!("no hya server is running on {db}"),
+            Some((pid, k)) => format!(
+                "{} hya server pid {pid} (db {db}){}",
+                if k { "killed" } else { "stopped" },
+                if reason == ShutdownReason::Stop {
+                    "\nconnected TUIs stay disconnected until /reconnect, or until a new hya client starts the next server"
+                } else {
+                    ""
+                }
+            ),
+        };
+        if quiet {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+        anyhow::Ok(())
     };
     match action {
         ServerCommand::Run { .. } | ServerCommand::List(_) => unreachable!(),
@@ -2096,21 +1509,7 @@ pub(crate) async fn cmd_server_action(
                 } => (json, allow_host, relay, Some((force, timeout))),
                 _ => unreachable!(),
             };
-            let hosts = crate::cli_args::allow_host_names(&allow_host)?;
-            let mut rf = relay::absolutize(rf)?;
-            relay::settings(&rf)?;
-            let asked_hosts = !hosts.is_empty();
-            let hosts = if restart.is_some() {
-                let old = running(&db).await;
-                rf = relay::restart_flags(rf, old.as_ref().and_then(|d| d.relay.as_ref()));
-                if asked_hosts {
-                    hosts
-                } else {
-                    old.map(|d| d.allow_hosts).unwrap_or_default()
-                }
-            } else {
-                hosts
-            };
+            let (hosts, rf, asked_hosts, _) = prepare(&allow_host, rf, restart.is_some()).await?;
             let _ = crate::app::builtin_selection_for(
                 flags.runtime.bare,
                 flags.runtime.bundles.as_deref(),
@@ -2223,19 +1622,7 @@ pub(crate) async fn cmd_server_action(
             allow_host,
             relay,
         } => {
-            let hosts = crate::cli_args::allow_host_names(&allow_host)?;
-            let mut rf = relay::absolutize(relay)?;
-            relay::settings(&rf)?;
-            let old = running(&db).await;
-            let asked_hosts = !hosts.is_empty();
-            rf = relay::restart_flags(rf, old.as_ref().and_then(|d| d.relay.as_ref()));
-            let hosts = if asked_hosts {
-                hosts
-            } else {
-                old.as_ref()
-                    .map(|d| d.allow_hosts.clone())
-                    .unwrap_or_default()
-            };
+            let (hosts, rf, _, has_old) = prepare(&allow_host, relay, true).await?;
             let exe_path = match exe {
                 Some(p) => p,
                 None => crate::install_layout::active_bin_hya()?,
@@ -2247,7 +1634,7 @@ pub(crate) async fn cmd_server_action(
                 exe: exe_path,
             };
             let wait = Duration::from_secs(timeout.max(5));
-            let r = if old.is_some() {
+            let r = if has_old {
                 match upgrade_with_relay(&spec, &rf, wait).await? {
                     Some(ready) => ready,
                     None => {
@@ -2330,13 +1717,13 @@ pub(crate) async fn cmd_server_action(
                 out.push_str(l);
                 out.push('\n');
             }
-            crate::admin::write_stdout_ok(out.as_bytes(), "write server log output")?;
+            crate::cli_io::write_stdout_ok(out.as_bytes(), "write server log output")?;
             if !follow {
                 return Ok(());
             }
             let mut pos = std::fs::metadata(&path).map_or(text.len() as u64, |m| m.len());
             let (mut sigs, mut tick) = (
-                HangupSignals::install()?,
+                Signals::install()?,
                 tokio::time::interval(Duration::from_millis(200)),
             );
             loop {
@@ -2371,6 +1758,7 @@ mod tests {
     #[test]
     fn open_log_restricts_regular_and_rotated_logs_while_preserving_fifo_sinks() {
         use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().unwrap();
 
@@ -2526,7 +1914,7 @@ mod tests {
         );
         assert_eq!(connect_url("[::]:80".parse().unwrap()), "http://[::1]:80");
         assert_eq!(human_duration(Duration::from_secs(3_725)), "1h 2m");
-        assert!(!probe("not a url", Duration::from_secs(1)).await);
+        assert!(!crate::discovery::probe("not a url", Duration::from_secs(1)).await);
         let spec = DaemonSpec {
             db: String::new(),
             flags: Default::default(),

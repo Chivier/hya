@@ -120,6 +120,19 @@ async fn reap(live: Option<LiveClient>, force: bool, ctx: &str) -> Result<(), Pl
     res.map(drop)
 }
 
+macro_rules! forward_provider_request {
+    ($($name:ident($params:ty) -> $reply:ty = $method:ident, $limit:ident;)*) => {$(
+        pub async fn $name(
+            &self,
+            params: $params,
+            timeout: Duration,
+        ) -> Result<$reply, PluginError> {
+            self.with_client(|c| async move { c.$name(params, timeout).await })
+                .await
+        }
+    )*};
+}
+
 impl PluginConn {
     fwd! {
         pub fn hook_ids(&self) -> impl Iterator<Item = &HookId> { self.hooks.iter() }
@@ -275,50 +288,7 @@ impl PluginConn {
         .await
     }
 
-    pub async fn call_provider_models(
-        &self,
-        params: ProviderModelsParams,
-        timeout: Duration,
-    ) -> Result<ProviderModelsResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_models(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_start(
-        &self,
-        params: ProviderOAuthStartParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthStartResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_start(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_exchange(
-        &self,
-        params: ProviderOAuthExchangeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_exchange(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_refresh(
-        &self,
-        params: ProviderOAuthRefreshParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_refresh(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_revoke(
-        &self,
-        params: ProviderOAuthRevokeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthRevokeResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_revoke(params, timeout).await })
-            .await
-    }
+    super::client::provider_requests!(forward_provider_request);
 
     pub async fn start_provider_stream(
         &self,

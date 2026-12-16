@@ -5,10 +5,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use super::runtime_source::{PreparedResult, ReconcileError, SourceId, update_bytes};
 use crate::app::lock_unpoison;
 use crate::engine::{
-    RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
-    RuntimeSourceKind, RuntimeSourceOwner,
+    RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceKind, RuntimeSourceOwner,
 };
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpExposure, McpServerConfig, McpStatus, PreparedMcpServer};
@@ -16,10 +16,7 @@ use crate::tool::{ToolNamespace, ToolPermission};
 use hya_native_v3_wire::domain::ConfigGeneration;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
-pub(crate) type SourceId = RuntimeSourceId;
-pub(crate) type PreparedResult = Result<(RuntimeSource, [u8; 32]), (SourceId, String)>;
 type ControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -93,22 +90,6 @@ pub(crate) struct RuntimeReconciler {
 pub(crate) struct ReconcilePlan {
     tickets: BTreeMap<SourceId, u64>,
     sources: Vec<DesiredSource>,
-}
-
-#[derive(Debug, Error)]
-pub(crate) enum ReconcileError {
-    #[error("desired revision exhausted")]
-    RevisionExhausted,
-    #[error("duplicate desired source {0}")]
-    DuplicateSource(SourceId),
-    #[error("stale reconciliation attempt for revision {attempted}; current is {current}")]
-    StaleAttempt { attempted: u64, current: u64 },
-    #[error("invalid prepared result: {0}")]
-    InvalidPrepared(String),
-    #[error("source preparation failed for {source_id}: {error}")]
-    PreparationFailed { source_id: SourceId, error: String },
-    #[error(transparent)]
-    Runtime(#[from] RuntimeRefreshError),
 }
 
 impl RuntimeReconciler {
@@ -280,7 +261,7 @@ impl RuntimeReconciler {
         result: PreparedResult,
     ) -> Result<Option<ConfigGeneration>, ReconcileError> {
         let id = match &result {
-            Ok((s, _)) => s.id().clone(),
+            Ok(s) => s.id().clone(),
             Err((id, _)) => id.clone(),
         };
         let &ticket = plan
@@ -322,7 +303,8 @@ impl RuntimeReconciler {
                 source_id: id.clone(),
                 error,
             }),
-            Ok((src, digest)) => {
+            Ok(src) => {
+                let digest = src.declaration_digest();
                 let before = self.registry.effective_manifest().generation;
                 self.registry
                     .refresh(|c| c.upsert_sources(vec![src]))
@@ -478,14 +460,13 @@ impl crate::app::control::McpControl for RuntimeMcpControl {
                 .map(|src| {
                     let obs = state.observed.get(&src);
                     let eff_src = eff.sources.get(&src);
-                    let matched = obs.and_then(|o| o.declaration_digest).is_some()
-                        && obs.and_then(|o| o.declaration_digest)
-                            == eff_src.map(|m| m.declaration_digest);
+                    let matched = obs
+                        .and_then(|o| o.declaration_digest)
+                        .zip(eff_src)
+                        .is_some_and(|(d, m)| d == m.declaration_digest);
                     let v = match obs.map_or(ObservedState::Removed, |o| o.state) {
                         ObservedState::Connecting => McpStatus::Connecting,
-                        ObservedState::Ready if eff_src.is_some() && matched => {
-                            McpStatus::Connected
-                        }
+                        ObservedState::Ready if matched => McpStatus::Connected,
                         ObservedState::Failed => McpStatus::Failed {
                             error: obs
                                 .and_then(|o| o.typed_error.clone())
@@ -587,11 +568,6 @@ fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
     spec
 }
 
-pub(crate) fn update_bytes(digest: &mut Sha256, value: &[u8]) {
-    digest.update(value.len().to_be_bytes());
-    digest.update(value);
-}
-
 async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResult {
     for v in config.env.iter_mut().flat_map(|e| e.values_mut()) {
         match crate::app::config::resolve_secret(v) {
@@ -611,24 +587,21 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
     });
     let mut h = Sha256::new();
     h.update(b"hya:mcp-declaration:v2\0");
-    for p in [
-        serde_json::to_vec(&ns),
-        serde_json::to_vec(&(config.exposure, &config.tool_exposure)),
-        serde_json::to_vec(&resources),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        update_bytes(&mut h, &p);
-    }
-    for (t, eff) in tools {
-        if let Ok(b) = serde_json::to_vec(&t.schema()) {
-            update_bytes(&mut h, &b);
+    let mut field = |value: serde_json::Result<Vec<u8>>| {
+        if let Ok(bytes) = value {
+            update_bytes(&mut h, &bytes);
         }
-        if let Some(e) = eff
-            && let Ok(b) = serde_json::to_vec(e)
-        {
-            update_bytes(&mut h, &b);
+    };
+    field(serde_json::to_vec(&ns));
+    field(serde_json::to_vec(&(
+        config.exposure,
+        &config.tool_exposure,
+    )));
+    field(serde_json::to_vec(&resources));
+    for (tool, effect) in tools {
+        field(serde_json::to_vec(&tool.schema()));
+        if let Some(effect) = effect {
+            field(serde_json::to_vec(effect));
         }
     }
     let exports = tools
@@ -649,7 +622,7 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
     let digest: [u8; 32] = h.finalize().into();
     let src = RuntimeSource::new(id, digest, Arc::new(McpOwner(server)), exports)
         .with_resources(resources);
-    Ok((src, digest))
+    Ok(src)
 }
 
 #[cfg(test)]

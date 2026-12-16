@@ -69,19 +69,14 @@ pub enum AgentModelControlError {
     Configuration(#[source] anyhow::Error),
 }
 
-impl From<AgentModelControlError> for ApiError {
-    fn from(e: AgentModelControlError) -> Self {
-        use AgentModelControlError as E;
-        match e {
-            E::InvalidRequest(m) => Self::invalid_argument(m),
-            E::Store(s) => Self::internal(format!("Agent model preference store failed: {s}")),
-            E::UnknownAgent { .. } => Self::new(Code::NotFound, e.to_string()),
-            E::ConfiguredAgent { .. } => Self::new(Code::Conflict, e.to_string()),
-            E::ModelUnavailable { .. } => Self::new(Code::Unavailable, e.to_string()),
-            E::Configuration(_) => Self::new(Code::Internal, e.to_string()),
-        }
-    }
-}
+super::control::err_from!(AgentModelControlError as E => {
+    E::InvalidRequest(m) => return Self::invalid_argument(m),
+    E::Store(s) => return Self::internal(format!("Agent model preference store failed: {s}")),
+    E::UnknownAgent { .. } => Code::NotFound,
+    E::ConfiguredAgent { .. } => Code::Conflict,
+    E::ModelUnavailable { .. } => Code::Unavailable,
+    E::Configuration(_) => Code::Internal,
+});
 
 async fn run_cfg_io<T: Send + 'static>(
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,

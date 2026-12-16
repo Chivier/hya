@@ -2,87 +2,50 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::store::{SavedPermission, SessionStore};
 use hya_native_v3_wire::domain::{
     Event, ModelRef, Projection, Role, SessionId, TokenUsage, UsagePurpose,
 };
 
-struct TempDb(String);
-
-impl TempDb {
-    fn new() -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self(
-            std::env::temp_dir()
-                .join(format!(
-                    "hya-persist-{nanos}-{}-{id}.db",
-                    std::process::id()
-                ))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0));
-        }
-    }
+fn temp_db() -> super::TempDb {
+    super::TempDb::at(crate::common::fixture_path!(
+        "hya-persist-{nanos}-{pid}-{id}.db"
+    ))
 }
 
 #[tokio::test]
 async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
-    let db = TempDb::new();
+    let db = temp_db();
     let session = SessionId::new();
     let hysec: SessionId = "hysec_ABCDEFGHIJKLMNOPQRST".parse().unwrap();
     let (seq, ts) = {
         let store = SessionStore::connect(&db.0).await.unwrap();
         let (seq, ts) = store
-            .append_event(
+            .append_ok(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent: None,
-                    agent: "build".into(),
-                    model: "fake".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, None, "build", "fake", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         store
-            .append_event(
+            .append_ok(
                 session,
-                &Event::MessageStarted {
+                &crate::events::started(
                     session,
-                    message: hya_native_v3_wire::domain::MessageId::new(),
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                    hya_native_v3_wire::domain::MessageId::new(),
+                    Role::Assistant,
+                ),
             )
-            .await
-            .unwrap();
+            .await;
         for (model, purpose) in [
             ("12th/glm-5.3", UsagePurpose::Turn),
             ("12th/glm-5.3", UsagePurpose::Turn),
             ("title-model", UsagePurpose::Title),
         ] {
             store
-                .append_event(
+                .append_ok(
                     hysec,
                     &Event::UsageRecorded {
                         session: hysec,
@@ -98,8 +61,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
                         },
                     },
                 )
-                .await
-                .unwrap();
+                .await;
         }
         (seq, ts)
     };
@@ -127,7 +89,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_do_not_lock() {
-    let db = TempDb::new();
+    let db = temp_db();
     let store = Arc::new(SessionStore::connect(&db.0).await.unwrap());
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -136,15 +98,8 @@ async fn concurrent_appends_do_not_lock() {
             let session = SessionId::new();
             for i in 0..10 {
                 store
-                    .append_event(
-                        session,
-                        &Event::SessionTitled {
-                            session,
-                            title: format!("t{i}"),
-                        },
-                    )
-                    .await
-                    .unwrap();
+                    .append_ok(session, &crate::events::title(session, format!("t{i}")))
+                    .await;
             }
             session
         }));
@@ -161,7 +116,7 @@ async fn concurrent_appends_do_not_lock() {
 
 #[tokio::test]
 async fn saved_permissions_persist_across_reconnect_and_stamp_missing_time() {
-    let db = TempDb::new();
+    let db = temp_db();
     let stamped = SavedPermission {
         id: "psv_per_1".to_string(),
         project_id: "global".to_string(),
@@ -212,24 +167,15 @@ async fn saved_permissions_persist_across_reconnect_and_stamp_missing_time() {
 
 #[tokio::test]
 async fn read_pool_reads_do_not_block_on_open_write_transaction() {
-    let db = TempDb::new();
+    let db = temp_db();
     let store = SessionStore::connect(&db.0).await.unwrap();
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
 
     let tx = store.begin_transaction().await.unwrap();
     let deadline = std::time::Duration::from_millis(500);
@@ -269,7 +215,7 @@ async fn read_pool_reads_do_not_block_on_open_write_transaction() {
 #[tokio::test]
 async fn degraded_ram_ack_recovers_on_exit_drain() {
     use std::time::Duration;
-    let db = TempDb::new();
+    let db = temp_db();
     let blocker = SessionStore::connect(&db.0).await.unwrap();
     let store = SessionStore::connect_with_write_timeout(&db.0, Duration::from_millis(80))
         .await
@@ -277,20 +223,11 @@ async fn degraded_ram_ack_recovers_on_exit_drain() {
     let tx = blocker.begin_transaction().await.unwrap();
     let s = SessionId::new();
     let (seq, _) = store
-        .append_event(
+        .append_ok(
             s,
-            &Event::SessionCreated {
-                session: s,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(s, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(seq.0, 1);
     assert!(matches!(
         store.health(),

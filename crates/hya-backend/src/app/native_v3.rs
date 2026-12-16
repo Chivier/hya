@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::bundle::{Bundle, PreparedNativeCapability as Cap};
 use crate::core_kernel::CoreError;
@@ -23,7 +23,7 @@ use hya_native_v3_wire::domain::{Event, FinishCause, SessionId};
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{bundle_api, driver, post_write, rewriter, service, uri_handler},
-        host::{self, busy_leases},
+        host::{self, busy_leases, stream_governor},
         provider::oauth_host,
     },
     ffi::*,
@@ -36,13 +36,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::host_runtime::AppHostRuntime;
 
-pub(crate) mod hooks;
+mod hooks;
 pub(crate) mod model_provider;
 mod rewrite;
 
-pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use super::governor;
+pub(super) use super::lock_unpoison as lock;
 
 #[macro_export]
 #[doc(hidden)]
@@ -299,11 +298,7 @@ fn load_raw(
         host::rewrite_host::REVISION,
     ));
     if official {
-        interfaces.push((
-            "hya.native.v3.host.StreamGovernor",
-            host::stream_governor::ID,
-            host::stream_governor::REVISION,
-        ));
+        interfaces.push(GOVERNOR_INTERFACE);
     }
     let mut oauth_rpc = if declares_providers(bundle) {
         oauth.offer()
@@ -508,7 +503,13 @@ fn attach_generation(
     );
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
     let (rpc, governor) = if official {
-        let (r, inst) = host.governor().offer(&bundle.identity().id, rpc);
+        let inst = governor::Instance::for_bundle(&bundle.identity().id);
+        let r = offer_dispatch!(
+            rpc,
+            Some(GOVERNOR_INTERFACE),
+            stream_governor,
+            GovHandler(host.governor().clone(), Arc::clone(&inst))
+        );
         (r, Some(inst))
     } else {
         (rpc, None)
@@ -564,65 +565,53 @@ fn require(bundle: &Bundle, cap: Cap) -> Result<(), HostError> {
     )))
 }
 
-#[derive(Clone)]
-enum PeerTarget {
-    Eager(V3Client, u32),
-    Lazy(Arc<LazyLoaded>),
+#[derive(Clone, Copy)]
+pub(crate) enum PeerSource<'a> {
+    Eager(&'a LoadedV3),
+    Lazy(&'a Arc<LazyLoaded>),
 }
 
-pub(crate) trait PeerSource {
-    fn into_peer(self) -> Peer;
-    fn description_ref(&self) -> &w::handshake::DescribeResponse;
-}
+impl<'a> PeerSource<'a> {
+    fn desc(self) -> &'a w::handshake::DescribeResponse {
+        match self {
+            Self::Eager(l) => &l.description,
+            Self::Lazy(l) => &l.description,
+        }
+    }
 
-impl PeerSource for &LoadedV3 {
-    fn into_peer(self) -> Peer {
-        Peer {
-            target: PeerTarget::Eager(self.client(), self.encoding as u32),
-            bundle: self.description.bundle_id.clone(),
+    fn peer(self) -> Peer {
+        match self {
+            Self::Eager(l) => Peer::Eager(
+                l.client(),
+                l.encoding as u32,
+                l.description.bundle_id.clone(),
+            ),
+            Self::Lazy(l) => Peer::Lazy(Arc::clone(l)),
         }
-    }
-    fn description_ref(&self) -> &w::handshake::DescribeResponse {
-        &self.description
-    }
-}
-impl PeerSource for &Arc<LoadedV3> {
-    fn into_peer(self) -> Peer {
-        self.as_ref().into_peer()
-    }
-    fn description_ref(&self) -> &w::handshake::DescribeResponse {
-        &self.description
-    }
-}
-impl PeerSource for &Arc<LazyLoaded> {
-    fn into_peer(self) -> Peer {
-        Peer {
-            target: PeerTarget::Lazy(Arc::clone(self)),
-            bundle: self.description.bundle_id.clone(),
-        }
-    }
-    fn description_ref(&self) -> &w::handshake::DescribeResponse {
-        &self.description
     }
 }
 
 pub(super) type StageBinding<I> = (Arc<EventStager>, fn(&mut I, u64));
 
+/// The lazy peer itself pins the generation, including during asynchronous cleanup.
 #[derive(Clone)]
-pub(crate) struct Peer {
-    target: PeerTarget,
-    bundle: String,
+pub(crate) enum Peer {
+    Eager(V3Client, u32, String),
+    Lazy(Arc<LazyLoaded>),
 }
 
 impl Peer {
-    fn new(source: impl PeerSource) -> Self {
-        source.into_peer()
+    fn bundle(&self) -> &str {
+        match self {
+            Self::Eager(_, _, id) => id,
+            Self::Lazy(l) => &l.description.bundle_id,
+        }
     }
 
     async fn resolve(&self, wait_services: bool) -> Result<(V3Client, u32), HostError> {
-        match &self.target {
-            PeerTarget::Eager(c, e) => Ok((c.clone(), *e)),
-            PeerTarget::Lazy(lazy) => {
+        match self {
+            Self::Eager(c, e, _) => Ok((c.clone(), *e)),
+            Self::Lazy(lazy) => {
                 if wait_services {
                     lazy.wait_services_ready().await;
                 }
@@ -636,9 +625,9 @@ impl Peer {
     }
 
     fn try_resolved(&self) -> Option<(V3Client, u32)> {
-        match &self.target {
-            PeerTarget::Eager(c, e) => Some((c.clone(), *e)),
-            PeerTarget::Lazy(l) => l.get_if_loaded().map(|x| (x.client(), x.encoding as u32)),
+        match self {
+            Self::Eager(c, e, _) => Some((c.clone(), *e)),
+            Self::Lazy(l) => l.get_if_loaded().map(|x| (x.client(), x.encoding as u32)),
         }
     }
 
@@ -999,72 +988,70 @@ struct Provider {
 }
 type BundleApis = (Vec<SourceApi>, Arc<dyn BundleApiProvider>);
 
-pub(crate) fn apis(
-    bundle: &Bundle,
-    loaded: impl PeerSource,
-) -> Result<Option<BundleApis>, CoreError> {
-    let declares = bundle
-        .runtime()
-        .is_some_and(|r| r.capabilities.contains(&Cap::Apis));
-    let id = &bundle.identity().id;
-    let inv = |m: String| CoreError::Invalid(format!("bundle `{id}` native API: {m}"));
-    let (mut apis, mut handles) = (Vec::<SourceApi>::new(), BTreeMap::new());
-    for reg in &loaded.description_ref().registrations {
-        let Some(w::handshake::registration::Descriptor::Api(desc)) = &reg.descriptor else {
-            continue;
-        };
-        for ep in &desc.endpoints {
-            if handles.insert(ep.id.clone(), reg.handle).is_some() || ep.id.is_empty() {
-                return Err(inv(format!("duplicate or empty endpoint id {:?}", ep.id)));
-            }
-            let method = match w::HttpMethod::try_from(ep.method) {
-                Ok(w::HttpMethod::Get) => ApiMethod::Get,
-                Ok(w::HttpMethod::Post) => ApiMethod::Post,
-                Ok(w::HttpMethod::Put) => ApiMethod::Put,
-                Ok(w::HttpMethod::Patch) => ApiMethod::Patch,
-                Ok(w::HttpMethod::Delete) => ApiMethod::Delete,
-                _ => return Err(inv(format!("unsupported method for {}", ep.id))),
+impl PeerSource<'_> {
+    pub(crate) fn apis(self, bundle: &Bundle) -> Result<Option<BundleApis>, CoreError> {
+        let declares = bundle
+            .runtime()
+            .is_some_and(|r| r.capabilities.contains(&Cap::Apis));
+        let id = &bundle.identity().id;
+        let inv = |m: String| CoreError::Invalid(format!("bundle `{id}` native API: {m}"));
+        let (mut apis, mut handles) = (Vec::<SourceApi>::new(), BTreeMap::new());
+        for reg in &self.desc().registrations {
+            let Some(w::handshake::registration::Descriptor::Api(desc)) = &reg.descriptor else {
+                continue;
             };
-            let scope = match b::ApiScope::try_from(ep.scope) {
-                Ok(b::ApiScope::Session) => ApiScope::Session,
-                Ok(b::ApiScope::Global) => ApiScope::Global,
-                _ => return Err(inv(format!("missing scope for {}", ep.id))),
-            };
-            let path = ApiPathTemplate::parse(&ep.path).map_err(|r| inv(r.to_string()))?;
-            if apis
-                .iter()
-                .any(|e| e.scope == scope && e.method == method && e.path.overlaps(&path))
-            {
-                return Err(inv(format!("overlapping endpoint path {}", ep.path)));
+            for ep in &desc.endpoints {
+                if handles.insert(ep.id.clone(), reg.handle).is_some() || ep.id.is_empty() {
+                    return Err(inv(format!("duplicate or empty endpoint id {:?}", ep.id)));
+                }
+                let method = match w::HttpMethod::try_from(ep.method) {
+                    Ok(w::HttpMethod::Get) => ApiMethod::Get,
+                    Ok(w::HttpMethod::Post) => ApiMethod::Post,
+                    Ok(w::HttpMethod::Put) => ApiMethod::Put,
+                    Ok(w::HttpMethod::Patch) => ApiMethod::Patch,
+                    Ok(w::HttpMethod::Delete) => ApiMethod::Delete,
+                    _ => return Err(inv(format!("unsupported method for {}", ep.id))),
+                };
+                let scope = match b::ApiScope::try_from(ep.scope) {
+                    Ok(b::ApiScope::Session) => ApiScope::Session,
+                    Ok(b::ApiScope::Global) => ApiScope::Global,
+                    _ => return Err(inv(format!("missing scope for {}", ep.id))),
+                };
+                let path = ApiPathTemplate::parse(&ep.path).map_err(|r| inv(r.to_string()))?;
+                if apis
+                    .iter()
+                    .any(|e| e.scope == scope && e.method == method && e.path.overlaps(&path))
+                {
+                    return Err(inv(format!("overlapping endpoint path {}", ep.path)));
+                }
+                apis.push(SourceApi {
+                    id: ep.id.clone(),
+                    method,
+                    scope,
+                    path,
+                    description: ep.description.clone(),
+                    request_schema: None,
+                    response_schema: None,
+                });
             }
-            apis.push(SourceApi {
-                id: ep.id.clone(),
-                method,
-                scope,
-                path,
-                description: ep.description.clone(),
-                request_schema: None,
-                response_schema: None,
-            });
         }
+        if apis.is_empty() {
+            return Ok(None);
+        }
+        if !declares {
+            return Err(inv("registration requires the apis capability".into()));
+        }
+        apis.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Some((
+            apis,
+            Arc::new(Provider {
+                bundle: id.clone(),
+                peer: self.peer(),
+                handles,
+            }),
+        )))
     }
-    if apis.is_empty() {
-        return Ok(None);
-    }
-    if !declares {
-        return Err(inv("registration requires the apis capability".into()));
-    }
-    apis.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(Some((
-        apis,
-        Arc::new(Provider {
-            bundle: id.clone(),
-            peer: Peer::new(loaded),
-            handles,
-        }),
-    )))
 }
-
 impl BundleApiProvider for Provider {
     box_async! { self;
         request(req: BundleApiRequest) -> Result<BundleApiReply, String> { self.request_with_offers(req).await.map(|(r, _)| r) }
@@ -1296,7 +1283,7 @@ impl DynamicUriHandler for Uri {
     }
     box_async! { self;
         read(ctx: DynamicUriCtx<'a>, uri: &'a str) -> Result<DynamicUriContent, HandleError> {
-            let req = Packet::new(b::UriReadRequest { handle: self.handle, context: Some(uri_ctx(&ctx, &self.peer.bundle)), uri: uri.into() });
+            let req = Packet::new(b::UriReadRequest { handle: self.handle, context: Some(uri_ctx(&ctx, self.peer.bundle())), uri: uri.into() });
             let r = self.peer.call(uri_handler::READ, req, ctx.session, None).await.map_err(handle_err)?;
             let bref = r.message.body.as_ref().ok_or_else(|| HandleError::MalformedPath("missing URI body".into()))?;
             let (_, data) = attachment(&r, bref, rpc_error).map_err(handle_err)?;
@@ -1305,7 +1292,7 @@ impl DynamicUriHandler for Uri {
         }
         write(ctx: DynamicUriCtx<'a>, uri: &'a str, content: &'a str) -> Result<Value, HandleError> {
             if !self.desc.writable { return Err(HandleError::PermissionDenied(format!("{uri} is read-only"))); }
-            let mut pkt = Packet::new(b::WriteRequest { handle: self.handle, context: Some(uri_ctx(&ctx, &self.peer.bundle)), uri: uri.into(), content: None });
+            let mut pkt = Packet::new(b::WriteRequest { handle: self.handle, context: Some(uri_ctx(&ctx, self.peer.bundle())), uri: uri.into(), content: None });
             pkt.message.content = Some(pkt.attach(Attachment::Bytes { media: MEDIA_TEXT, data: content.as_bytes().to_vec() }).map_err(|e| handle_err(rpc_error(e)))?);
             let r = self.peer.call(uri_handler::WRITE, pkt, ctx.session, None).await.map_err(handle_err)?;
             Ok(decode_json(&r, r.message.result.as_ref()).map_err(handle_err)?.unwrap_or(Value::Null))
@@ -1324,7 +1311,7 @@ fn collect_exports(
         Registrations::default(),
         Vec::new(),
         HashSet::new(),
-        Peer::new(loaded),
+        Peer::Lazy(Arc::clone(loaded)),
     );
     for exp in &loaded.description.exports {
         let (iface, cap) = match exp.interface.as_str() {
@@ -1646,308 +1633,16 @@ pub(crate) mod descriptor_cache {
     }
 }
 
-// --- Stream Governor ---
+const GOVERNOR_INTERFACE: (&str, u32, u32) = (
+    "hya.native.v3.host.StreamGovernor",
+    stream_governor::ID,
+    stream_governor::REVISION,
+);
 
-pub(crate) mod governor {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-    use crate::core_kernel::CoreError;
-    use crate::engine::{SessionEngine, StreamGovernorPolicy};
-    use crate::tool_loader::{Attachment, HostRpc, Incoming, Reply};
-    use hya_native_v3_wire::{
-        dispatch::host::stream_governor,
-        ffi::*,
-        rpc::{CallError, Packet},
-        wire::{self as w, host as h},
-    };
-
-    use super::{lock, offer_dispatch, offer_host_rpc, rpc_handler};
-
-    #[derive(Clone)]
-    pub(crate) struct Control {
-        host_override: bool,
-        default_policy: StreamGovernorPolicy,
-        state: Arc<Mutex<State>>,
-    }
-    struct State {
-        engine: Weak<SessionEngine>,
-        owner: Option<Arc<Instance>>,
-        candidate: Weak<Instance>,
-        releasing_owner: bool,
-    }
-    pub(crate) struct Instance {
-        id: String,
-        policy: OnceLock<StreamGovernorPolicy>,
-        retired: AtomicBool,
-        published: AtomicBool,
-    }
-    impl Instance {
-        pub(crate) fn retire(&self) {
-            self.retired.store(true, Ordering::Release);
-        }
-    }
-
-    impl Control {
-        pub fn new(default_policy: StreamGovernorPolicy, host_override: bool) -> Self {
-            Self {
-                host_override,
-                default_policy,
-                state: Arc::new(Mutex::new(State {
-                    engine: Weak::new(),
-                    owner: None,
-                    candidate: Weak::new(),
-                    releasing_owner: false,
-                })),
-            }
-        }
-        pub(crate) fn attach(&self, engine: &Arc<SessionEngine>) -> Result<(), CoreError> {
-            let mut s = lock(&self.state);
-            engine.configure_stream_governor(self.default_policy)?;
-            s.engine = Arc::downgrade(engine);
-            Ok(())
-        }
-        pub(crate) fn offer(&self, bundle_id: &str, rpc: HostRpc) -> (HostRpc, Arc<Instance>) {
-            let inst = Arc::new(Instance {
-                id: bundle_id.to_owned(),
-                policy: OnceLock::new(),
-                retired: AtomicBool::new(false),
-                published: AtomicBool::new(false),
-            });
-            let iface = Some((
-                "hya.native.v3.host.StreamGovernor",
-                stream_governor::ID,
-                stream_governor::REVISION,
-            ));
-            let rpc = offer_dispatch!(
-                rpc,
-                iface,
-                stream_governor,
-                GovHandler(self.clone(), Arc::clone(&inst))
-            );
-            (rpc, inst)
-        }
-        pub(crate) fn publish(&self, inst: &Arc<Instance>) -> Result<(), CoreError> {
-            let mut s = lock(&self.state);
-            if inst.published.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if let Some(&pol) = inst.policy.get()
-                && s.candidate.upgrade().is_some_and(|p| Arc::ptr_eq(&p, inst))
-            {
-                Self::apply(&mut s, inst, pol)?;
-                s.candidate = Weak::new();
-            }
-            inst.published.store(true, Ordering::Release);
-            Ok(())
-        }
-        fn apply(
-            s: &mut State,
-            inst: &Arc<Instance>,
-            policy: StreamGovernorPolicy,
-        ) -> Result<(), CoreError> {
-            if let Some(e) = s.engine.upgrade() {
-                e.configure_stream_governor(policy)?;
-            }
-            if let Some(old) = s.owner.replace(Arc::clone(inst)) {
-                old.retire();
-            }
-            Ok(())
-        }
-        pub(crate) fn stage_owner_transfer(
-            &self,
-            remains: impl FnOnce(&str) -> bool,
-        ) -> OwnerTransfer {
-            let mut s = lock(&self.state);
-            s.releasing_owner = s.owner.as_ref().is_some_and(|o| !remains(&o.id));
-            OwnerTransfer(self.clone())
-        }
-        pub(crate) fn retain_owner(
-            &self,
-            bundles: &crate::bundle::BundleCatalog,
-        ) -> Result<(), CoreError> {
-            let mut s = lock(&self.state);
-            // A retired owner's limits end with it; a successor that configured applies its own.
-            if s.owner
-                .as_ref()
-                .is_some_and(|o| !bundles.is_official(&o.id) || o.retired.load(Ordering::Acquire))
-                && let Some(o) = s.owner.take()
-            {
-                o.retire();
-                if let Some(e) = s.engine.upgrade() {
-                    e.configure_stream_governor(self.default_policy)?;
-                }
-            }
-            Ok(())
-        }
-        fn configure(
-            &self,
-            inst: &Arc<Instance>,
-            req: h::ConfigureRequest,
-        ) -> Result<(), CallError> {
-            let inv = || {
-                CallError { code: STATUS_INVALID_ARGUMENT, message: "expected fixed positive capacities for depths 0, 1 and 2+, with total_capacity equal to their sum".into(), detail: vec![] }
-            };
-            let mut limits = [0; 3];
-            for t in req.tiers {
-                let d = t.min_depth as usize;
-                if d >= 3
-                    || limits[d] != 0
-                    || t.capacity == 0
-                    || t.reserved != t.capacity
-                    || t.max_depth != (d < 2).then_some(t.min_depth)
-                {
-                    return Err(inv());
-                }
-                limits[d] = t.capacity;
-            }
-            if limits.contains(&0)
-                || limits.iter().copied().try_fold(0_u32, u32::checked_add)
-                    != Some(req.total_capacity)
-            {
-                return Err(inv());
-            }
-            let mut s = lock(&self.state);
-            if inst.retired.load(Ordering::Acquire) {
-                return Err(STATUS_FAILED_PRECONDITION.into());
-            }
-            let pending = s
-                .candidate
-                .upgrade()
-                .filter(|p| !p.retired.load(Ordering::Acquire));
-            let owner = s
-                .owner
-                .as_ref()
-                .filter(|o| !s.releasing_owner && !o.retired.load(Ordering::Acquire));
-            if let Some(cur) = pending.as_ref().or(owner.filter(|o| o.id != inst.id)) {
-                return Err(CallError {
-                    code: STATUS_ALREADY_EXISTS,
-                    message: format!("stream governor already configured by {}", cur.id),
-                    detail: vec![],
-                });
-            }
-            let mut policy = self.default_policy;
-            if !self.host_override {
-                for (t, l) in policy.depths.iter_mut().zip(limits) {
-                    t.streams = l;
-                }
-            }
-            inst.policy
-                .set(policy)
-                .map_err(|_| CallError::from(STATUS_ALREADY_EXISTS))?;
-            if inst.published.load(Ordering::Acquire) {
-                Self::apply(&mut s, inst, policy).map_err(|e| CallError {
-                    code: STATUS_INVALID_ARGUMENT,
-                    message: e.to_string(),
-                    detail: vec![],
-                })?;
-            } else {
-                s.candidate = Arc::downgrade(inst);
-            }
-            Ok(())
-        }
-    }
-
-    pub(crate) struct OwnerTransfer(Control);
-    impl Drop for OwnerTransfer {
-        fn drop(&mut self) {
-            lock(&self.0.state).releasing_owner = false;
-        }
-    }
-
-    struct GovHandler(Control, Arc<Instance>);
-    impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
-        rpc_handler! { self;
-            configure(pkt: h::ConfigureRequest) -> w::Empty { self.0.configure(&self.1, pkt.message)?; Ok(Packet::default()) }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #![allow(clippy::unwrap_used)]
-        use super::*;
-        #[test]
-        fn only_the_owner_can_configure_until_removed() {
-            let control = Control::new(StreamGovernorPolicy::default(), false);
-            let req = h::ConfigureRequest {
-                tiers: (0..3)
-                    .map(|d| h::StreamTier {
-                        min_depth: d,
-                        max_depth: (d < 2).then_some(d),
-                        capacity: 1,
-                        reserved: 1,
-                    })
-                    .collect(),
-                total_capacity: 3,
-            };
-            let inst = |id: &str| {
-                Arc::new(Instance {
-                    id: id.into(),
-                    policy: OnceLock::new(),
-                    retired: AtomicBool::new(false),
-                    published: AtomicBool::new(false),
-                })
-            };
-            let (owner, other) = (inst("test/owner"), inst("test/other"));
-            control.configure(&owner, req.clone()).unwrap();
-            assert_eq!(
-                control.configure(&other, req.clone()).unwrap_err().code,
-                STATUS_ALREADY_EXISTS
-            );
-            control.publish(&owner).unwrap();
-            let empty = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
-            control.retain_owner(&empty).unwrap();
-            assert_eq!(
-                control.configure(&owner, req.clone()).unwrap_err().code,
-                STATUS_FAILED_PRECONDITION
-            );
-            control.configure(&other, req).unwrap();
-        }
-
-        #[test]
-        fn retired_owner_neither_blocks_others_nor_stays_owner() {
-            let control = Control::new(StreamGovernorPolicy::default(), false);
-            let req = h::ConfigureRequest {
-                tiers: (0..3)
-                    .map(|d| h::StreamTier {
-                        min_depth: d,
-                        max_depth: (d < 2).then_some(d),
-                        capacity: 1,
-                        reserved: 1,
-                    })
-                    .collect(),
-                total_capacity: 3,
-            };
-            let inst = |id: &str| {
-                Arc::new(Instance {
-                    id: id.into(),
-                    policy: OnceLock::new(),
-                    retired: AtomicBool::new(false),
-                    published: AtomicBool::new(false),
-                })
-            };
-            let x_v1 = inst("official/x");
-            control.configure(&x_v1, req.clone()).unwrap();
-            control.publish(&x_v1).unwrap();
-            // An upgrade publishes X v2, which does not configure, and retires v1.
-            control.publish(&inst("official/x")).unwrap();
-            x_v1.retire();
-            control.configure(&inst("official/y"), req).unwrap();
-
-            let mut x = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
-                "x",
-                vec![crate::bundle::SourceFile::new(
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: official/x, version: 1.0.0, publisher: official }\n".as_slice(),
-                )],
-            ))
-            .unwrap();
-            x.set_verified_trust(crate::bundle::TrustTier::Official);
-            let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[&x]).unwrap();
-            assert!(catalog.is_official("official/x"));
-            control.retain_owner(&catalog).unwrap();
-            assert!(lock(&control.state).owner.is_none());
-        }
+struct GovHandler(governor::Control, Arc<governor::Instance>);
+impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
+    rpc_handler! { self;
+        configure(pkt: h::ConfigureRequest) -> w::Empty { self.0.configure(&self.1, pkt.message)?; Ok(Packet::default()) }
     }
 }
 

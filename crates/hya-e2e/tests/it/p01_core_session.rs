@@ -54,7 +54,7 @@ async fn compaction_progress_reaches_ancestor_without_entering_list_events() {
     let env = E2eEnvBuilder::new().build().await.unwrap();
     let parent = env.create_session().await.unwrap();
     let child = env.create_child_session(parent, "hya-bare").await.unwrap();
-    env.fake.push_scripts([text_step("short reply")]).unwrap();
+    env.fake.push_scripts([text_step("short reply")]);
     env.prompt(child, "short prompt").await.unwrap();
 
     let client = reqwest::Client::new();
@@ -162,9 +162,7 @@ async fn core_session_tools_skills_and_context() {
     );
 
     // T1.2 + T1.13 + T1.11 (background titling once).
-    env.fake
-        .push_scripts([text_step("E2E_HELLO")])
-        .expect("push turn 1");
+    env.fake.push_scripts([text_step("E2E_HELLO")]);
     let session_a = env.create_session().await.expect("session a");
     let turn1 = env
         .prompt(session_a, "say hello about ALPHA_TOPIC")
@@ -178,7 +176,7 @@ async fn core_session_tools_skills_and_context() {
         "assistant text E2E_HELLO missing; {}",
         env.diagnostics()
     );
-    let req0 = env.fake.requests().unwrap()[0].to_string();
+    let req0 = env.fake.requests()[0].to_string();
     assert!(
         req0.contains(AGENTS_MARKER)
             && (req0.contains("Project context") || req0.contains("AGENTS.md")),
@@ -201,47 +199,45 @@ async fn core_session_tools_skills_and_context() {
     );
 
     // T1.3–T1.5, T1.9, T1.15, T1.24: single multi-round tool loop on session A.
-    let before_tools = env.fake.requests().unwrap().len();
+    let before_tools = env.fake.request_count();
     let expected_read_input = json!({
         "path": "e2e-note.txt",
         "offset": 1,
         "limit": 2000
     });
-    env.fake
-        .push_scripts([
-            tool_step(
-                "write",
-                json!({ "path": "e2e-note.txt", "content": "hya-e2e-fs" }),
-            ),
-            tool_step("read", expected_read_input.clone()),
-            tool_step(
-                "edit",
-                json!({
-                    "path": "edit-me.txt",
-                    "old": "OLD_TOKEN", "new": "NEW_TOKEN"
-                }),
-            ),
-            tool_step(
-                "bash",
-                json!({ "command": "printf shell-ok > e2e-shell.txt" }),
-            ),
-            tool_step(
-                "todo",
-                json!({
-                    "ops": [
-                        { "op": "add", "content": "E2E_TODO_ITEM" },
-                        { "op": "add", "content": "E2E_SECOND_ITEM" }
-                    ]
-                }),
-            ),
-            tool_step(
-                "todo",
-                json!({ "ops": [{ "op": "status", "id": "1", "status": "in_progress" }] }),
-            ),
-            tool_step("skill", json!({ "name": "e2e-skill" })),
-            text_step("TOOLS_AND_SKILL_DONE"),
-        ])
-        .expect("push tool loop");
+    env.fake.push_scripts([
+        tool_step(
+            "write",
+            json!({ "path": "e2e-note.txt", "content": "hya-e2e-fs" }),
+        ),
+        tool_step("read", expected_read_input.clone()),
+        tool_step(
+            "edit",
+            json!({
+                "path": "edit-me.txt",
+                "old": "OLD_TOKEN", "new": "NEW_TOKEN"
+            }),
+        ),
+        tool_step(
+            "bash",
+            json!({ "command": "printf shell-ok > e2e-shell.txt" }),
+        ),
+        tool_step(
+            "todo",
+            json!({
+                "ops": [
+                    { "op": "add", "content": "E2E_TODO_ITEM" },
+                    { "op": "add", "content": "E2E_SECOND_ITEM" }
+                ]
+            }),
+        ),
+        tool_step(
+            "todo",
+            json!({ "ops": [{ "op": "status", "id": "1", "status": "in_progress" }] }),
+        ),
+        tool_step("skill", json!({ "name": "e2e-skill" })),
+        text_step("TOOLS_AND_SKILL_DONE"),
+    ]);
     let tool_turn = env
         .prompt(session_a, "run write/read/edit/bash/todo/skill")
         .await;
@@ -274,7 +270,7 @@ async fn core_session_tools_skills_and_context() {
     assert!(collect_text(&events_a).contains("TOOLS_AND_SKILL_DONE"));
 
     // T1.9: skill body reached the follow-up FakeLlm request (not just args).
-    let requests = env.fake.requests().unwrap();
+    let requests = env.fake.requests();
     let follow_up = fake_requests_from(&requests, before_tools + 1);
     assert!(
         follow_up.contains("E2E_SKILL_BODY_MARKER"),
@@ -296,8 +292,7 @@ async fn core_session_tools_skills_and_context() {
     let session_b = env.create_session().await.expect("session b");
     assert_ne!(session_a, session_b);
     env.fake
-        .push_scripts([text_step("SESSION_B_ONE"), text_step("SESSION_B_TWO")])
-        .expect("push b");
+        .push_scripts([text_step("SESSION_B_ONE"), text_step("SESSION_B_TWO")]);
     env.prompt(session_b, "summarize detail A")
         .await
         .expect("b1");
@@ -370,8 +365,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
         .push_scripts([tool_step(
             "bash",
             json!({"command": "printf started > restart-started.txt; sleep 600; printf finished > restart-finished.txt"}),
-        )])
-        .unwrap();
+        )]);
     env.client
         .create_turn_request(&pb::CreateTurnRequest {
             session: session_a.to_string(),
@@ -390,12 +384,10 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
 
     // Session B (manual): blocks on an unanswered bash permission ask.
     let session_b = env.create_session().await.unwrap();
-    env.fake
-        .push_scripts([tool_step(
-            "bash",
-            json!({"command": "printf leaked > restart-perm-started.txt; sleep 600"}),
-        )])
-        .unwrap();
+    env.fake.push_scripts([tool_step(
+        "bash",
+        json!({"command": "printf leaked > restart-perm-started.txt; sleep 600"}),
+    )]);
     env.client
         .create_turn_request(&pb::CreateTurnRequest {
             session: session_b.to_string(),
@@ -412,19 +404,13 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
         .unwrap();
 
     // Queue restore completions for both sessions, stop foreground serve, start daemon.
-    env.fake
-        .push_scripts([
-            text_step("RESTORE_COMPLETED"),
-            text_step("RESTORE_COMPLETED"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        text_step("RESTORE_COMPLETED"),
+        text_step("RESTORE_COMPLETED"),
+    ]);
     let db = env.backend.db().to_str().unwrap().to_string();
     let stopped = env.backend.cli(&["server", "stop", "--db", &db]).unwrap();
-    assert!(
-        stopped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stopped.stderr)
-    );
+    crate::common::assert_success(&stopped);
     assert!(env.backend.shutdown().unwrap().success());
 
     let _daemon = RestartDaemon(&env.backend);
@@ -438,11 +424,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
         "--json",
     ];
     let started = env.backend.cli(&args).unwrap();
-    assert!(
-        started.status.success(),
-        "{}",
-        String::from_utf8_lossy(&started.stderr)
-    );
+    crate::common::assert_success(&started);
     let ready: Value = serde_json::from_slice(&started.stdout).unwrap();
     let url = ready["url"].as_str().unwrap();
     let client = hya_api::sdk::Client::new(url);
@@ -503,7 +485,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
             .collect();
         assert_eq!(restores.len(), 1, "{label}");
         assert!(restores[0].contains("bash (call "), "{label}");
-        assert!(env.fake_requests().unwrap().iter().any(|request| {
+        assert!(env.fake.requests().iter().any(|request| {
             request["messages"]
                 .as_array()
                 .unwrap()
@@ -597,11 +579,7 @@ async fn run_bare(
         .await
         .expect("bare finished")
         .expect("spawn bare");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::common::assert_success(&output);
     output
 }
 
@@ -612,16 +590,14 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
         .expect("headless env");
 
     // 1. Persisted `--bare --json` + todo + completion check + `tail-session` parity.
-    env.fake
-        .push_scripts([
-            tool_step(
-                "todo",
-                json!({"ops": [{"op": "add", "content": "Verify the bare run"}]}),
-            ),
-            text_step("draft"),
-            text_step("BARE_TODO_WRITTEN"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "Verify the bare run"}]}),
+        ),
+        text_step("draft"),
+        text_step("BARE_TODO_WRITTEN"),
+    ]);
     let db = env.backend.project().join("bare.db");
     let output = run_bare(
         &env,
@@ -669,7 +645,7 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
         Some(Role::Assistant)
     );
 
-    let requests = env.fake.requests().unwrap();
+    let requests = env.fake.requests();
     assert_eq!(requests.len(), 3);
     assert!(
         requests[1]["messages"]
@@ -701,24 +677,20 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
     assert_eq!(output.stdout, replay.stdout);
 
     // 2. In-memory `--bare --json` (no `--db`).
-    env.fake
-        .push_scripts([
-            text_step("IN_MEMORY_BARE_OK"),
-            text_step("IN_MEMORY_BARE_OK"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        text_step("IN_MEMORY_BARE_OK"),
+        text_step("IN_MEMORY_BARE_OK"),
+    ]);
     let mem_out = run_bare(&env, None, true, &[], "in memory bare").await;
     let mem_str = std::str::from_utf8(&mem_out.stdout).unwrap();
     assert!(mem_str.contains("IN_MEMORY_BARE_OK"));
 
     // 3. Stdin `-` preserves UTF-8 and whitespace verbatim.
-    let reqs_before = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            text_step("STDIN_PROMPT_RECEIVED"),
-            text_step("STDIN_PROMPT_RECEIVED"),
-        ])
-        .unwrap();
+    let reqs_before = env.fake.request_count();
+    env.fake.push_scripts([
+        text_step("STDIN_PROMPT_RECEIVED"),
+        text_step("STDIN_PROMPT_RECEIVED"),
+    ]);
     let prompt = "  Summarize café notes.\nKeep the original spacing.\n";
     let input = env.backend.root.join("prompt.txt");
     std::fs::write(&input, format!("{prompt}\n")).unwrap();
@@ -732,17 +704,13 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
         .await
         .expect("stdin bare finished")
         .expect("spawn stdin bare");
-    assert!(
-        stdin_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stdin_out.stderr)
-    );
+    crate::common::assert_success(&stdin_out);
     let stdin_stdout = String::from_utf8_lossy(&stdin_out.stdout);
     assert!(
         stdin_stdout.contains("STDIN_PROMPT_RECEIVED"),
         "{stdin_stdout}"
     );
-    let stdin_req = &env.fake.requests().unwrap()[reqs_before];
+    let stdin_req = &env.fake.requests()[reqs_before];
     let user_msg = stdin_req["messages"]
         .as_array()
         .unwrap()
@@ -753,23 +721,21 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
 
     // 4. Under `--time-budget`, the deliverable gate keeps the run going while a path the
     //    request names, absent at the start, is still missing.
-    let reqs_before = env.fake.requests().unwrap().len();
+    let reqs_before = env.fake.request_count();
     let out = env.backend.root.join("gate-out.txt");
-    env.fake
-        .push_scripts([
-            text_step("done early"),
-            tool_step(
-                "bash",
-                json!({ "command": format!("printf ok > '{}'", out.display()) }),
-            ),
-            text_step("WROTE"),
-            text_step("GATE_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        text_step("done early"),
+        tool_step(
+            "bash",
+            json!({ "command": format!("printf ok > '{}'", out.display()) }),
+        ),
+        text_step("WROTE"),
+        text_step("GATE_DONE"),
+    ]);
     let gate_prompt = format!("Write ok to `{}`.", out.display());
     run_bare(&env, None, false, &["--time-budget", "300"], &gate_prompt).await;
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "ok");
-    let requests = &env.fake.requests().unwrap()[reqs_before..];
+    let requests = &env.fake.requests()[reqs_before..];
     let last = |i: usize| {
         requests[i]["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
@@ -803,5 +769,5 @@ async fn core_refuses_shell_turns_without_a_bundle() {
     assert!(!response.status().is_success());
     assert!(response.text().await.unwrap().contains("hya/direct-shell"));
     assert!(!env.backend.project().join("shell.txt").exists());
-    assert!(env.fake.requests().unwrap().is_empty());
+    assert!(env.fake.requests().is_empty());
 }

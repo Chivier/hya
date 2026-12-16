@@ -3,16 +3,21 @@
 pub(crate) use crate::server::support::fixture_catalogs;
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::provider_test_support::FakeProvider;
-use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
-use hya_backend::engine::RuntimeRegistry;
-use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError,
+use hya_backend::app::{
+    InstalledBundleRefresh, ProjectScopeRefresh, builtin_agent_catalog, config,
 };
-use hya_backend::tool::ToolRegistry;
-use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
+use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_backend::engine::{CatalogScope, EventBus, RuntimeRegistry, SessionEngine, TurnBinding};
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+use hya_native_v3_wire::domain::{MessageId, ModelRef, ProjectId, SessionId};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
@@ -189,4 +194,63 @@ pub fn test_runtime(
         tools.snapshot(),
         Arc::new(catalog),
     ))
+}
+
+pub(super) struct ProjectHarness {
+    pub(super) engine: Arc<SessionEngine>,
+    pub(super) runtime: Arc<RuntimeRegistry>,
+}
+
+/// Return the refresh handle separately for callers that drive a refresh directly.
+pub(super) async fn project_harness(
+    state: &Path,
+    roots: &[&Path],
+) -> (ProjectHarness, Arc<ProjectScopeRefresh>) {
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        builtin_agent_catalog().expect("built-in catalog"),
+    ));
+    let config = state.join("config.toml");
+    for root in roots {
+        config::set_project_trust(&config, root, config::ProjectTrust::All)
+            .expect("trust project root");
+    }
+    let installed =
+        Arc::new(InstalledBundleRefresh::new(state.join("registry.db")).with_config_file(config));
+    let refresh = Arc::new(ProjectScopeRefresh::new(installed));
+    let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = Arc::new(
+        SessionEngine::new(
+            SessionStore::connect_memory()
+                .await
+                .expect("open in-memory session store"),
+            Arc::new(ProviderRouter::new()),
+            Arc::clone(&runtime),
+            permission,
+            EventBus::default(),
+        )
+        .with_catalog_refresh(refresh.clone()),
+    );
+    (ProjectHarness { engine, runtime }, refresh)
+}
+
+impl ProjectHarness {
+    pub(super) async fn bind(&self, scope: &CatalogScope) -> TurnBinding {
+        let workdir = scope
+            .roots()
+            .first()
+            .cloned()
+            .unwrap_or_else(std::env::temp_dir);
+        self.engine
+            .bind_scope_runtime(scope, &workdir)
+            .await
+            .expect("bind project scope")
+    }
+}
+
+pub(super) fn project(roots: &[&Path]) -> CatalogScope {
+    CatalogScope::Project {
+        id: ProjectId::new(),
+        roots: roots.iter().map(|r| r.to_path_buf()).collect(),
+    }
 }

@@ -1,8 +1,8 @@
 //! App-layer [`HostRuntime`] implementation for native bundles.
 
 use super::pending::{
-    InteractionSnapshot, PendingEvent, PermissionReply, PermissionRequestView, PermissionRequests,
-    QuestionRequestView, QuestionRequests,
+    InteractionSnapshot, PendingEvent, PendingReceiver, PermissionReply, PermissionRequestView,
+    PermissionRequests, QuestionRequestView, QuestionRequests,
 };
 use hya_native_v3_wire::domain::projection::INTERACTION_STARTERS_KEY;
 use hya_native_v3_wire::{wire::PermissionDecision, wire::host as h};
@@ -81,23 +81,25 @@ pub(crate) struct AppHostRuntime {
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
-    pub(super) interactions: OnceLock<InteractionQueues>,
+    interactions: OnceLock<HostControls>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
-    governor: crate::app::native_v3::governor::Control,
+    governor: super::governor::Control,
     #[cfg(test)]
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
-pub(super) struct InteractionQueues {
-    pub(super) permissions: PermissionRequests,
-    pub(super) questions: QuestionRequests,
-    pub(super) control: Option<Arc<dyn super::control::PermissionsControl>>,
-    pub(super) catalog_updates: tokio::sync::broadcast::Sender<Value>,
-    pub(super) metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
-    pub(super) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
+/// The server and native host must observe the same queues, catalog and handoff.
+#[derive(Clone)]
+pub(crate) struct HostControls {
+    pub(crate) permissions: PermissionRequests,
+    pub(crate) questions: QuestionRequests,
+    pub(crate) rules: Option<Arc<dyn super::control::PermissionsControl>>,
+    pub(crate) catalog_updates: tokio::sync::broadcast::Sender<Value>,
+    pub(crate) metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
 fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
@@ -370,13 +372,24 @@ impl AppHostRuntime {
         }
     }
 
-    pub(super) async fn observe_interactions(
-        host: Weak<Self>,
-        mut rx: tokio::sync::broadcast::Receiver<PendingEvent>,
+    pub(crate) fn attach_interactions(
+        self: &Arc<Self>,
+        controls: &HostControls,
+        handlers: &super::tasks::TaskGroup,
     ) {
+        let _ = self.interactions.set(controls.clone());
+        for rx in [
+            controls.permissions.subscribe(),
+            controls.questions.subscribe(),
+        ] {
+            handlers.spawn(Self::observe_interactions(Arc::downgrade(self), rx));
+        }
+    }
+
+    async fn observe_interactions(host: Weak<Self>, mut rx: PendingReceiver) {
         use tokio::sync::broadcast::error::RecvError;
         loop {
-            let (point, snapshot) = match rx.recv().await {
+            let (point, snapshot) = match rx.recv().await.map(Arc::unwrap_or_clone) {
                 Ok(PendingEvent::PermissionRequested(v)) => (
                     "interaction.requested",
                     InteractionSnapshot::Permission(Box::new(v)),
@@ -446,7 +459,7 @@ impl AppHostRuntime {
         store: SessionStore,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,
-        #[cfg(test)] _router: Arc<crate::provider::ProviderRouter>,
+        #[cfg(unix)] governor: super::governor::Control,
         default_agent: AgentSpec,
         categories: Arc<CategoryRegistry>,
     ) -> Self {
@@ -464,7 +477,7 @@ impl AppHostRuntime {
             sidecar_environment: OnceLock::new(),
             provider_kinds: OnceLock::new(),
             #[cfg(unix)]
-            governor: crate::app::native_v3::governor::Control::new(Default::default(), false),
+            governor,
             #[cfg(test)]
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
@@ -495,16 +508,7 @@ impl AppHostRuntime {
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_governor(
-        mut self,
-        policy: crate::engine::StreamGovernorPolicy,
-        ov: bool,
-    ) -> Self {
-        self.governor = crate::app::native_v3::governor::Control::new(policy, ov);
-        self
-    }
-    #[cfg(unix)]
-    pub(crate) fn governor(&self) -> &crate::app::native_v3::governor::Control {
+    pub(crate) fn governor(&self) -> &super::governor::Control {
         &self.governor
     }
     #[cfg(test)]
@@ -1250,9 +1254,9 @@ impl HostRuntime for AppHostRuntime {
                         Ok(PermissionDecision::Reject) => PermissionReply::Reject,
                         _ => return Err(bad("expected once, always or reject")),
                     };
-                    let taken = queues.permissions.reply(session, &request.id, reply, p.feedback, queues.control.as_deref()).await
+                    let taken = queues.permissions.reply(session, &request.id, reply, p.feedback, queues.rules.as_deref()).await
                         .map_err(|e| bad(e.message))?;
-                    if taken && matches!(reply, PermissionReply::Always) && queues.control.is_some() {
+                    if taken && matches!(reply, PermissionReply::Always) && queues.rules.is_some() {
                         queues.metadata_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         super::control::publish_catalog_updated(&queues.catalog_updates, None);
                     }
@@ -1641,105 +1645,44 @@ fn map_process_probe_outcome(
     >,
     latency_ms: u64,
 ) -> ProviderAccountProbeResult {
-    use crate::plugin::messages::{ProviderAuthWire, ProviderCatalogErrorKindWire};
+    use crate::plugin::messages::ProviderAuthWire;
     use crate::provider::CatalogFailure;
 
-    match outcome {
-        Err(_) | Ok(Err(CatalogFailure::Timeout)) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: None,
-            latency_ms,
-            error: Some("probe timed out".to_owned()),
-        },
-        Ok(Err(CatalogFailure::HttpStatus { status })) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: Some(u32::from(status)),
-            latency_ms,
-            error: Some(format!("HTTP {status}")),
-        },
-        Ok(Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl)) => {
-            ProviderAccountProbeResult {
-                ok: false,
-                http_status: None,
-                latency_ms,
-                error: Some("unsafe probe URL".to_owned()),
-            }
+    // The process can report both its auth state and a catalog error.
+    // The catalog error wins, even when the provider also asks for auth.
+    let auth = outcome
+        .unwrap_or(Err(CatalogFailure::Timeout))
+        .and_then(|res| match res.error {
+            Some(err) => Err(err.into()),
+            None => Ok(res.auth),
+        });
+    let (http_status, error) = match auth {
+        Ok(ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated) => (Some(200), None),
+        Ok(ProviderAuthWire::AuthRejected) => (Some(401), Some("HTTP 401".to_owned())),
+        Ok(ProviderAuthWire::AuthRequired) => {
+            (Some(401), Some("authentication required".to_owned()))
         }
-        Ok(Err(CatalogFailure::Redirect)) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: None,
-            latency_ms,
-            error: Some("redirect blocked".to_owned()),
-        },
-        Ok(Err(
+        Err(CatalogFailure::HttpStatus { status }) => {
+            (Some(u32::from(status)), Some(format!("HTTP {status}")))
+        }
+        Err(CatalogFailure::Timeout) => (None, Some("probe timed out".to_owned())),
+        Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl) => {
+            (None, Some("unsafe probe URL".to_owned()))
+        }
+        Err(CatalogFailure::Redirect) => (None, Some("redirect blocked".to_owned())),
+        Err(
             CatalogFailure::Transport
             | CatalogFailure::Decode
             | CatalogFailure::Schema
             | CatalogFailure::BodyTooLarge
             | CatalogFailure::PaginationLimit,
-        )) => ProviderAccountProbeResult {
-            ok: false,
-            http_status: None,
-            latency_ms,
-            error: Some("transport error".to_owned()),
-        },
-        Ok(Ok(res)) => {
-            if let Some(err) = res.error {
-                return match err.kind {
-                    ProviderCatalogErrorKindWire::HttpStatus => {
-                        let status = err.status.unwrap_or(500);
-                        ProviderAccountProbeResult {
-                            ok: false,
-                            http_status: Some(u32::from(status)),
-                            latency_ms,
-                            error: Some(format!("HTTP {status}")),
-                        }
-                    }
-                    ProviderCatalogErrorKindWire::Timeout => ProviderAccountProbeResult {
-                        ok: false,
-                        http_status: None,
-                        latency_ms,
-                        error: Some("probe timed out".to_owned()),
-                    },
-                    ProviderCatalogErrorKindWire::InvalidUrl => ProviderAccountProbeResult {
-                        ok: false,
-                        http_status: None,
-                        latency_ms,
-                        error: Some("unsafe probe URL".to_owned()),
-                    },
-                    ProviderCatalogErrorKindWire::Transport
-                    | ProviderCatalogErrorKindWire::Decode
-                    | ProviderCatalogErrorKindWire::Schema => ProviderAccountProbeResult {
-                        ok: false,
-                        http_status: None,
-                        latency_ms,
-                        error: Some("transport error".to_owned()),
-                    },
-                };
-            }
-            match res.auth {
-                ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
-                    ProviderAccountProbeResult {
-                        ok: true,
-                        http_status: Some(200),
-                        latency_ms,
-                        error: None,
-                    }
-                }
-                ProviderAuthWire::AuthRejected => ProviderAccountProbeResult {
-                    ok: false,
-                    http_status: Some(401),
-                    latency_ms,
-                    error: Some("HTTP 401".to_owned()),
-                },
-                ProviderAuthWire::AuthRequired => ProviderAccountProbeResult {
-                    ok: false,
-                    http_status: Some(401),
-                    latency_ms,
-                    error: Some("authentication required".to_owned()),
-                },
-            }
-        }
+        ) => (None, Some("transport error".to_owned())),
+    };
+    ProviderAccountProbeResult {
+        ok: error.is_none(),
+        http_status,
+        latency_ms,
+        error,
     }
 }
 
@@ -1779,25 +1722,16 @@ mod tests {
             r.binary_base64 = None;
         }
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(
-            ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![FakeStep::Text(
-                "handoff".into(),
-            )]))),
-        );
+        let router = FakeProvider::scripted(vec![FakeStep::Text("handoff".into())]).router();
         let build = |pure: bool| {
-            let agent = AgentSpec {
-                name: AgentName::new(crate::engine::BARE_AGENT_ID),
-                model: ModelRef::new("fake"),
-                system_prompt: String::new(),
-                workdir: dir.clone(),
-                reasoning: None,
-            };
+            let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.clone());
             let host = Arc::new(
                 AppHostRuntime::new(
                     store.clone(),
                     OwnerRunId::new(),
                     config_file.clone(),
-                    Arc::clone(&router),
+                    #[cfg(unix)]
+                    Default::default(),
                     agent,
                     Arc::new(CategoryRegistry::default()),
                 )
@@ -1883,18 +1817,13 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let fake = Arc::new(FakeProvider::scripted(vec![FakeStep::Text("ok".into())]));
         let router = Arc::new(ProviderRouter::new().with(fake.clone()));
-        let agent = AgentSpec {
-            name: AgentName::new(crate::engine::BARE_AGENT_ID),
-            model: ModelRef::new("fake"),
-            system_prompt: String::new(),
-            workdir: dir.clone(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.clone());
         let host = Arc::new(AppHostRuntime::new(
             store.clone(),
             OwnerRunId::new(),
             dir.join("config.toml"),
-            Arc::clone(&router),
+            #[cfg(unix)]
+            Default::default(),
             agent,
             Arc::new(CategoryRegistry::default()),
         ));
@@ -2083,19 +2012,13 @@ mod tests {
             .unwrap();
 
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(ProviderRouter::new());
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_path_buf(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());
         let host = AppHostRuntime::new(
             store,
             OwnerRunId::new(),
             dir.path().join("config.toml"),
-            router,
+            #[cfg(unix)]
+            Default::default(),
             agent,
             Arc::new(CategoryRegistry::default()),
         )
@@ -2126,7 +2049,7 @@ mod tests {
             AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
         };
         use crate::app::installed_bundle_refresh::ActiveBundles;
-        use crate::app::provider_kinds::load_from_active;
+        use crate::app::provider_loader::load_from_active;
         use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
         use std::collections::BTreeMap;
 
@@ -2225,12 +2148,8 @@ assets:
         ))
         .unwrap();
         let active = ActiveBundles {
-            unsatisfied: Vec::new(),
-            prerequisite_failures: Default::default(),
             installed: vec![prepared],
-            profile_overrides: Default::default(),
-            unreadable: Vec::new(),
-            preloaded: None,
+            ..Default::default()
         };
         let kinds = load_from_active(&active).await.unwrap();
 
@@ -2267,19 +2186,13 @@ assets:
         }
 
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(ProviderRouter::new());
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().to_path_buf(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());
         let host = AppHostRuntime::new(
             store,
             OwnerRunId::new(),
             dir.path().join("config.toml"),
-            router,
+            #[cfg(unix)]
+            Default::default(),
             agent,
             Arc::new(CategoryRegistry::default()),
         )

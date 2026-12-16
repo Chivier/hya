@@ -4,44 +4,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 #[path = "../../../../hya-native-v3-wire/tests/it/support/event_script.rs"]
 mod event_script;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain;
-use hya_native_v3_wire::domain::{Event, PROJECTION_REDUCER_VERSION, Projection, SessionId};
+use hya_native_v3_wire::domain::{PROJECTION_REDUCER_VERSION, Projection, SessionId};
 
-struct TempDb(String);
-
-impl TempDb {
-    fn new() -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self(
-            std::env::temp_dir()
-                .join(format!(
-                    "hya-projection-cache-{nanos}-{}-{id}.db",
-                    std::process::id()
-                ))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0));
-        }
-    }
+fn temp_db() -> super::TempDb {
+    super::TempDb::at(crate::common::fixture_path!(
+        "hya-projection-cache-{nanos}-{pid}-{id}.db"
+    ))
 }
 
 async fn full_replay(store: &SessionStore, session: SessionId) -> Projection {
@@ -60,7 +34,7 @@ async fn raw_pool(path: &str) -> sqlx::SqlitePool {
 #[tokio::test]
 async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
     for seed in 0..6_u64 {
-        let db = TempDb::new();
+        let db = temp_db();
         let store = SessionStore::connect(&db.0)
             .await
             .unwrap()
@@ -82,15 +56,8 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
                 // Unrelated traffic interleaves global sequence numbers.
                 if rng.chance(20) {
                     store
-                        .append_event(
-                            source,
-                            &Event::SessionTitled {
-                                session: source,
-                                title: "other".into(),
-                            },
-                        )
-                        .await
-                        .unwrap();
+                        .append_ok(source, &crate::events::title(source, "other".into()))
+                        .await;
                 }
             }
             next += chunk;
@@ -125,40 +92,19 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
         let store = SessionStore::connect_memory().await.unwrap();
         let session = SessionId::new();
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "one".into(),
-                },
-            )
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::title(session, "one".into()))
+            .await;
         let first = store.read_projection_shared(session).await.unwrap();
         let address = Arc::as_ptr(&first);
         drop(first);
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "two".into(),
-                },
-            )
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::title(session, "two".into()))
+            .await;
         let earlier = store.read_projection_shared(session).await.unwrap();
         assert_eq!(Arc::as_ptr(&earlier), address);
         store
-            .append_event(
-                session,
-                &Event::SessionTitled {
-                    session,
-                    title: "three".into(),
-                },
-            )
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::title(session, "three".into()))
+            .await;
         let later = store.read_projection_shared(session).await.unwrap();
         assert!(!Arc::ptr_eq(&earlier, &later));
         assert_eq!(earlier.session.title.as_deref(), Some("two"));
@@ -172,7 +118,7 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
 /// in-memory and durable snapshots.
 #[tokio::test]
 async fn durable_snapshot_version_anchor_and_delete_invalidation() {
-    let db = TempDb::new();
+    let db = temp_db();
     let store = SessionStore::connect(&db.0)
         .await
         .unwrap()
@@ -295,7 +241,7 @@ async fn real_database_cached_reads_equal_full_replay() {
         eprintln!("HYA_PROJECTION_CACHE_DB unset; nothing to check");
         return;
     };
-    let db = TempDb::new();
+    let db = temp_db();
     std::fs::copy(&source, &db.0).unwrap();
     if std::path::Path::new(&format!("{source}-wal")).is_file() {
         std::fs::copy(format!("{source}-wal"), format!("{}-wal", db.0)).unwrap();
@@ -350,7 +296,7 @@ async fn legacy_envelopes_decode_and_replay_from_sqlite() {
     use hya_native_v3_wire::domain::{Envelope, MessageId};
     use serde_json::json;
 
-    let db = TempDb::new();
+    let db = temp_db();
     let store = SessionStore::connect(&db.0).await.unwrap();
     let session = SessionId::new();
     let user = MessageId::new();

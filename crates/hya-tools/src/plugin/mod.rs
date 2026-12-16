@@ -22,3 +22,6 @@ pub use messages::{
 };
 pub use native_capability::{SessionUsageReader, SessionUsageScope};
 pub use permission_bridge::PermissionBridge;
+
+#[cfg(test)]
+mod stdio_tests;

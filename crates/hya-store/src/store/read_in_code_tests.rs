@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::SessionStore;
 use crate::test_alloc::ALLOCATED;
+use crate::test_store::TestLog as _;
 use hya_native_v3_wire::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
 use std::cell::RefCell;
 use std::hint::black_box;
@@ -116,22 +117,11 @@ fn created(session: SessionId, project: Option<ProjectId>) -> Event {
 }
 
 fn started(session: SessionId, message: MessageId) -> Event {
-    Event::MessageStarted {
-        session,
-        message,
-        role: Role::Assistant,
-        agent: None,
-        model: None,
-    }
+    crate::events::started(session, message, Role::Assistant)
 }
 
 fn delta(session: SessionId, message: MessageId, part: PartId, bytes: usize) -> Event {
-    Event::TextDelta {
-        session,
-        message,
-        part,
-        delta: "x".repeat(bytes),
-    }
+    crate::events::text_delta(session, message, part, "x".repeat(bytes))
 }
 
 fn percentile(values: &[f64], p: f64) -> f64 {
@@ -148,20 +138,15 @@ async fn read_in_code_wal_tail() {
             let message = MessageId::new();
             let part = PartId::new();
             store
-                .append_events(
+                .append_batch_ok(
                     session,
                     vec![
                         created(session, None),
                         started(session, message),
-                        Event::TextStart {
-                            session,
-                            message,
-                            part,
-                        },
+                        crate::events::text_start(session, message, part),
                     ],
                 )
-                .await
-                .unwrap();
+                .await;
             // This historical experiment compares the old autocheckpoint modes
             // in isolation from the production background worker.
             store.write_queue.as_ref().unwrap().0.0.wal.stop();
@@ -241,11 +226,7 @@ async fn read_in_code_projection_cache() {
                 [
                     created(session, None),
                     started(session, message),
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
+                    crate::events::text_start(session, message, part),
                 ]
                 .into_iter()
                 .chain((0..24).map(move |_| delta(session, message, part, 256)))
@@ -326,11 +307,7 @@ fn read_in_code_projection_cow() {
                 for (i, event) in [
                     created(session, None),
                     started(session, message),
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
+                    crate::events::text_start(session, message, part),
                     delta(session, message, part, bytes),
                 ]
                 .into_iter()
@@ -338,11 +315,7 @@ fn read_in_code_projection_cow() {
                 {
                     cache.apply_envelope(
                         session,
-                        &Envelope {
-                            seq: EventSeq(i as u64 + 1),
-                            ts_millis: 0,
-                            event,
-                        },
+                        &crate::events::envelope(EventSeq(i as u64 + 1), 0, event),
                         true,
                     );
                 }
@@ -353,11 +326,7 @@ fn read_in_code_projection_cow() {
                     let event = Envelope {
                         seq: EventSeq(seq),
                         ts_millis: 0,
-                        event: Event::TextEnd {
-                            session,
-                            message,
-                            part,
-                        },
+                        event: crate::events::text_end(session, message, part),
                     };
                     ALLOCATED.set(Some((0, 0)));
                     let start = Instant::now();
@@ -584,10 +553,7 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
         );
     }
 
-    let (_, appended_at) = writer
-        .append_event(a, &changed(a, &[("/shared", true)]))
-        .await
-        .unwrap();
+    let (_, appended_at) = writer.append_ok(a, &changed(a, &[("/shared", true)])).await;
     // A later sequence with an older timestamp must lose to the newest timestamp.
     let mut tx = writer
         .writer_pool
@@ -649,10 +615,7 @@ async fn seed_project(
             let path = format!("/bench/{i}");
             insert_log(&mut tx, session, &changed(session, &[(&path, true)]), 100).await;
         }
-        let title = Event::SessionTitled {
-            session,
-            title: "bench".into(),
-        };
+        let title = crate::events::title(session, "bench".into());
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
              INSERT INTO event_log (session_id, payload, ts)
@@ -724,6 +687,15 @@ async fn indexed_project_queries_ignore_non_file_event_volume() {
         let writer = SessionStore::connect(path).await.unwrap();
         let migrated = SessionStore::connect_read_only(path).await.unwrap();
         let after = measure_project_queries(&migrated, project).await;
+
+        // All 40 timestamps tie. The writer's in-memory page must match SQLite's top two keys.
+        let page = async |s: &SessionStore| {
+            s.list_sessions_in_since(project, 100, 2, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(page(&writer).await, page(&migrated).await);
+        assert!(writer.session_index.is_enabled());
         println!(
             "non_file_events={} legacy_vm_steps={before:?} indexed_vm_steps={after:?}",
             40 * events_per_session
@@ -938,11 +910,7 @@ async fn read_in_code_project_changes() {
                     [
                         created(session, Some(project)),
                         started(session, message),
-                        Event::TextStart {
-                            session,
-                            message,
-                            part,
-                        },
+                        crate::events::text_start(session, message, part),
                     ]
                     .into_iter()
                     .map(|event| (session, event)),
@@ -1207,15 +1175,13 @@ async fn read_in_code_writer_fanout() {
                                 };
                                 let (child_event, acquire) = if round == 0 {
                                     (
-                                        Event::SessionCreated {
-                                            session: child,
-                                            parent: Some(session),
-                                            agent: "build".into(),
-                                            model: "fake".into(),
-                                            workdir: ".".into(),
-                                            project: None,
-                                            kind: SessionKind::Project,
-                                        },
+                                        crate::events::project_session(
+                                            child,
+                                            Some(session),
+                                            "build",
+                                            "fake",
+                                            ".",
+                                        ),
                                         vec![ClaimRequest {
                                             bundle: "bench/placement".into(),
                                             claim_key: child.to_string(),
@@ -1376,11 +1342,7 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
     let mut max_error = 0_f64;
     let mut fold = |event| {
         seq += 1;
-        let envelope = Envelope {
-            seq: EventSeq(seq),
-            ts_millis: 0,
-            event,
-        };
+        let envelope = crate::events::envelope(EventSeq(seq), 0, event);
         ALLOCATED.set(Some((0, 0)));
         projection_size::apply(
             Arc::get_mut(&mut projection).unwrap(),
@@ -1415,17 +1377,13 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
             agent: Some("build".into()),
             model: Some("fake/model".into()),
         });
-        fold(Event::TextStart {
+        fold(crate::events::text_start(session, message, part));
+        growth = fold(crate::events::text_delta(
             session,
             message,
             part,
-        });
-        growth = fold(Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: "x".repeat(2_153 + index * 32),
-        });
+            "x".repeat(2_153 + index * 32),
+        ));
     }
     fold(Event::TodosUpdated {
         session,
@@ -1437,16 +1395,16 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
             })
             .collect(),
     });
-    fold(Event::Extension {
+    fold(crate::events::extension(
         session,
-        bundle: "test/prune".into(),
-        kind: "grow".into(),
-        payload: json!(
+        "test/prune".into(),
+        "grow".into(),
+        json!(
             (0..80)
                 .map(|_| json!({"text": "a".repeat(900)}))
                 .collect::<Vec<_>>()
         ),
-    });
+    ));
     for _ in 0..20 {
         fold(Event::Extension {
             session,
@@ -1456,18 +1414,14 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
         });
     }
     let (message, part) = messages[0];
-    fold(Event::TextReplace {
+    fold(crate::events::text_replace(
         session,
         message,
         part,
-        text: "replacement".into(),
-    });
+        "replacement".into(),
+    ));
     let (message, part) = messages[1];
-    fold(Event::PartDeleted {
-        session,
-        message,
-        part,
-    });
+    fold(crate::events::part_deleted(session, message, part));
     let (message, _) = messages[5];
     let reverted = fold(Event::SessionReverted {
         session,
@@ -1483,13 +1437,11 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
         message,
         files: vec![],
     });
-    fold(Event::MessageStarted {
+    fold(crate::events::started(
         session,
-        message: MessageId::new(),
-        role: Role::User,
-        agent: None,
-        model: None,
-    });
+        MessageId::new(),
+        Role::User,
+    ));
     let shrunk = fold(Event::TodosUpdated {
         session,
         todos: vec![],

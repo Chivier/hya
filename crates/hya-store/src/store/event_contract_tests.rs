@@ -1,3 +1,4 @@
+use crate::test_store::TestLog as _;
 use std::path::Path;
 
 use super::*;
@@ -11,15 +12,8 @@ async fn memory_spellings_keep_data_across_pool_connections() {
     ] {
         let session = SessionId::new();
         store
-            .append_event(
-                session,
-                &Event::SessionArchived {
-                    session,
-                    archived: 1.into(),
-                },
-            )
-            .await
-            .unwrap();
+            .append_ok(session, &crate::events::archive(session, 1.into()))
+            .await;
         for _ in 0..3 {
             store
                 .writer_pool
@@ -48,15 +42,8 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
         SessionId::new(),
         SessionId::new(),
     );
-    let created = |session, parent| Event::SessionCreated {
-        session,
-        parent,
-        agent: "build".into(),
-        model: "fake".into(),
-        workdir: ".".into(),
-        project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
-    };
+    let created =
+        |session, parent| crate::events::project_session(session, parent, "build", "fake", ".");
     store.append_event(root, &created(root, None)).await?;
     store.append_event(other, &created(other, None)).await?;
     let held = store.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -84,13 +71,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
             .await?;
     }
     store
-        .append_event(
-            other,
-            &Event::SessionTitled {
-                session: other,
-                title: "elsewhere".into(),
-            },
-        )
+        .append_event(other, &crate::events::title(other, "elsewhere".into()))
         .await?;
     assert!(matches!(store.health(), StoreHealth::Degraded { .. }));
     let queued = store.replay_tree(root).await?;
@@ -118,15 +99,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
 async fn replay_page_decodes_only_the_sql_interval() {
     let store = SessionStore::connect_memory().await.unwrap();
     let session = SessionId::new();
-    let event = Event::SessionCreated {
-        session,
-        parent: None,
-        agent: "build".into(),
-        model: "fake".into(),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
-    };
+    let event = crate::events::project_session(session, None, "build", "fake", "/tmp");
     for _ in 0..5 {
         store.append_event(session, &event).await.unwrap();
     }
@@ -182,33 +155,21 @@ async fn deletion_removes_every_session_owned_table() {
     let other = SessionId::new();
     for (session, parent) in [(root, None), (child, Some(root)), (other, None)] {
         store
-            .append_event(
+            .append_ok(
                 session,
-                &Event::SessionCreated {
-                    session,
-                    parent,
-                    agent: "build".into(),
-                    model: "fake".into(),
-                    workdir: "/tmp".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                },
+                &crate::events::project_session(session, parent, "build", "fake", "/tmp"),
             )
-            .await
-            .unwrap();
+            .await;
         store
-            .append_event(
+            .append_ok(
                 session,
-                &Event::MessageStarted {
+                &crate::events::started(
                     session,
-                    message: hya_native_v3_wire::domain::MessageId::new(),
-                    role: hya_native_v3_wire::domain::Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                    hya_native_v3_wire::domain::MessageId::new(),
+                    hya_native_v3_wire::domain::Role::Assistant,
+                ),
             )
-            .await
-            .unwrap();
+            .await;
         store.read_projection(session).await.unwrap();
         store.put_file_blob(session, "hash", &[1]).await.unwrap();
         for sql in [
@@ -372,9 +333,8 @@ async fn warm_appends_checkpoint_without_sql_on_cache_hits() {
 
     for titles in [["two", "three"], ["four", "five"]] {
         let envelopes = store
-            .append_events(session, titles.map(event).into())
-            .await
-            .unwrap();
+            .append_batch_ok(session, titles.map(event).into())
+            .await;
         let seq = envelopes.last().unwrap().seq.0;
         wait_for_snapshot(&store, session, seq).await;
         assert!(matches!(
@@ -436,20 +396,11 @@ async fn writer_and_read_pools_are_strictly_separated() {
 
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                model: hya_native_v3_wire::domain::ModelRef::new("fake"),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
+            &crate::events::project_session(session, None, "build", "fake", "/tmp"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(
         store.read_pool.size(),
         0,

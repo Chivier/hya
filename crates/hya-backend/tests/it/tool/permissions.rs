@@ -15,7 +15,6 @@ use hya_backend::tool::{
     PermissionToolCall, ProjectScope, RememberScope, Resource, Tool, ToolCtx, ToolError,
 };
 use hya_native_v3_wire::domain::SessionId;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -551,17 +550,7 @@ enum Target {
 struct ScopedTool(Target);
 
 impl Tool for ScopedTool {
-    fn name(&self) -> &str {
-        "scoped"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("scoped"),
-            description: "scoped".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("scoped", "scoped");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,

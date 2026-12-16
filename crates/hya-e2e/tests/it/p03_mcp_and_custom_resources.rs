@@ -411,16 +411,14 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     assert_eq!(echo["tools"], json!(["mcp__echo__ping", "mcp__echo__slow"]));
 
     let mcp_session = env.create_session().await.unwrap();
-    env.fake
-        .push_scripts([
-            tool_step("mcp__echo__ping", json!({ "msg": "hya-e2e-mcp" })),
-            text_step("MCP_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("mcp__echo__ping", json!({ "msg": "hya-e2e-mcp" })),
+        text_step("MCP_DONE"),
+    ]);
     env.prompt(mcp_session, "call mcp echo ping")
         .await
         .expect("mcp prompt");
-    let reqs = env.fake.requests().unwrap();
+    let reqs = env.fake.requests();
     assert!(
         fake_requests_from(&reqs, 1).contains("echo:hya-e2e-mcp"),
         "follow-up must include MCP echo result"
@@ -487,15 +485,13 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     );
 
     let cmd_session = env.create_session().await.unwrap();
-    env.fake
-        .push_scripts([
-            text_step("R0"),
-            text_step("R1"),
-            text_step("R2"),
-            text_step("R3"),
-            text_step("R4"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        text_step("R0"),
+        text_step("R1"),
+        text_step("R2"),
+        text_step("R3"),
+        text_step("R4"),
+    ]);
     let r0 = command_turn(
         &env,
         cmd_session,
@@ -549,8 +545,7 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     // refreshes on edit while prior transcript stays immutable, and falls back to literal when removed.
     let dyn_session = env.create_session().await.unwrap();
     env.fake
-        .push_scripts([text_step("S_OLD"), text_step("S_NEW"), text_step("S_STALE")])
-        .unwrap();
+        .push_scripts([text_step("S_OLD"), text_step("S_NEW"), text_step("S_STALE")]);
     let s_old = command_turn(
         &env,
         dyn_session,
@@ -641,12 +636,10 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
         .await
         .unwrap();
     env.wait_mcp_connected("echo", TIMEOUT).await.unwrap();
-    env.fake
-        .push_scripts([
-            tool_step("mcp__echo__ping", json!({"msg": "MCP_RELOAD"})),
-            text_step("MCP_RELOAD_DONE"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("mcp__echo__ping", json!({"msg": "MCP_RELOAD"})),
+        text_step("MCP_RELOAD_DONE"),
+    ]);
     command_turn(
         &env,
         dyn_session,
@@ -672,15 +665,13 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     )
     .unwrap();
     let skill_session = env.create_session().await.unwrap();
-    let before_skill = env.fake.requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step("skill", json!({"name": "does-not-exist"})),
-            text_step("UNKNOWN_RECOVERED"),
-            tool_step("skill", json!({"name": "user-playbook"})),
-            text_step("SKILL_RECOVERED"),
-        ])
-        .unwrap();
+    let before_skill = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("skill", json!({"name": "does-not-exist"})),
+        text_step("UNKNOWN_RECOVERED"),
+        tool_step("skill", json!({"name": "user-playbook"})),
+        text_step("SKILL_RECOVERED"),
+    ]);
     command_turn(
         &env,
         skill_session,
@@ -703,7 +694,8 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
         Event::ToolResult { output, .. } if output.to_string().contains("SKILL_BODY_USER_PLAYBOOK")
     )));
     assert!(
-        fake_requests_from(&env.fake.requests().unwrap(), before_skill + 1)
+        env.fake
+            .request_text_from(before_skill + 1)
             .contains("SKILL_BODY_USER_PLAYBOOK")
     );
 }
@@ -738,12 +730,10 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     // 1. T1.19 + T1.21: plugin tools are qualified (`toolbox__remember`, `otherbox__remember`,
     // `toolbox__read`), built-in `read` stays bare & unique, and `/use-plugin` runs the tool.
     let session = env.create_session().await.unwrap();
-    env.fake
-        .push_scripts([
-            tool_step("toolbox__remember", json!({"value": "PLUGIN_NONCE"})),
-            text_step("PLUGIN_FINAL"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("toolbox__remember", json!({"value": "PLUGIN_NONCE"})),
+        text_step("PLUGIN_FINAL"),
+    ]);
     let expanded = command_turn(
         &env,
         session,
@@ -752,7 +742,7 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     .await;
     assert_eq!(expanded, "Call toolbox__remember value=PLUGIN_NONCE");
 
-    let reqs = env.fake.requests().unwrap();
+    let reqs = env.fake.requests();
     let offered = tool_names(&reqs[0]);
     assert!(offered.iter().any(|n| n == "toolbox__remember"));
     assert!(offered.iter().any(|n| n == "otherbox__remember"));
@@ -768,14 +758,12 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
 
     // 2. T1.23: structured ToolError, replay does NOT re-execute the plugin, same session recovers.
     let err_session = env.create_session().await.unwrap();
-    env.fake
-        .push_scripts([
-            tool_step("toolbox__remember", json!({"value": "ERR_ONCE"})),
-            text_step("AFTER_ERR"),
-            tool_step("toolbox__remember", json!({"value": "VALID_AFTER_ERROR"})),
-            text_step("RECOVERED_FINAL"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("toolbox__remember", json!({"value": "ERR_ONCE"})),
+        text_step("AFTER_ERR"),
+        tool_step("toolbox__remember", json!({"value": "VALID_AFTER_ERROR"})),
+        text_step("RECOVERED_FINAL"),
+    ]);
     command_turn(
         &env,
         err_session,
@@ -802,7 +790,7 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
         .unwrap()
         .lines()
         .count();
-    let fake_before = env.fake.requests().unwrap().len();
+    let fake_before = env.fake.request_count();
     let _ = env.events(err_session, None).await.unwrap();
     let _ = env.session_context(&err_session).await.unwrap();
     assert_eq!(
@@ -813,7 +801,7 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
         calls_before,
         "replay must never re-execute plugin tool"
     );
-    assert_eq!(env.fake.requests().unwrap().len(), fake_before);
+    assert_eq!(env.fake.request_count(), fake_before);
 
     command_turn(
         &env,
@@ -833,20 +821,18 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     );
 
     // 3. T1.19 + T1.22: plugin crash → lazy respawn → declaration drift fails closed → hot manifest reload.
-    env.fake
-        .push_scripts([
-            tool_step("toolbox__remember", json!({"value": "KILL"})),
-            text_step("KILL_RECOVERED"),
-            tool_step("toolbox__remember", json!({"value": "RESPAWN"})),
-            text_step("RESPAWN_OK"),
-            tool_step("toolbox__remember", json!({"value": "KILL"})),
-            text_step("DRIFT_KILL_OK"),
-            tool_step("toolbox__remember", json!({"value": "DRIFT"})),
-            text_step("DRIFT_ERROR_OK"),
-            text_step("AFTER_DRIFT_OK"),
-            text_step("HOT_RELOAD_OK"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("toolbox__remember", json!({"value": "KILL"})),
+        text_step("KILL_RECOVERED"),
+        tool_step("toolbox__remember", json!({"value": "RESPAWN"})),
+        text_step("RESPAWN_OK"),
+        tool_step("toolbox__remember", json!({"value": "KILL"})),
+        text_step("DRIFT_KILL_OK"),
+        tool_step("toolbox__remember", json!({"value": "DRIFT"})),
+        text_step("DRIFT_ERROR_OK"),
+        text_step("AFTER_DRIFT_OK"),
+        text_step("HOT_RELOAD_OK"),
+    ]);
     command_turn(&env, session, command_request("use-plugin", "KILL", None)).await;
     command_turn(
         &env,
@@ -896,11 +882,11 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
         "id = \"toolbox\"\nkind = \"rust\"\ncommand = [\"python3\", \".hya/plugins/toolbox/plugin-v2.py\"]\ntimeout_ms = 1000\n",
     )
     .unwrap();
-    let before_edit = env.fake.requests().unwrap().len();
+    let before_edit = env.fake.request_count();
     env.prompt(session, "inspect respawned plugin")
         .await
         .expect("prompt after manifest edit");
-    let schema = env.fake.requests().unwrap()[before_edit].to_string();
+    let schema = env.fake.requests()[before_edit].to_string();
     assert!(
         schema.contains("Remember v2") && !schema.contains("Remember a fact"),
         "manifest edit must hot-respawn v2: {schema}"
@@ -945,11 +931,11 @@ cost = { input = 2, output = 5 }
     body["parent"] = json!(parent);
     let child = env.post_json("/v2/sessions", &body).await.unwrap();
     let child = child["session"]["id"].as_str().unwrap();
-    env.fake.set_usage(100, 20, 0).unwrap();
+    env.fake.set_usage(100, 20, 0);
     env.prompt(child.parse().unwrap(), "priced child")
         .await
         .unwrap();
-    env.fake.set_usage(200, 40, 0).unwrap();
+    env.fake.set_usage(200, 40, 0);
     let output = tokio::process::Command::from(test_command("python3"))
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -965,11 +951,7 @@ cost = { input = 2, output = 5 }
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::common::assert_success(&output);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1003,12 +985,8 @@ async fn acp_session_system_prompts() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let requests = env.fake.requests().unwrap();
+    crate::common::assert_success(&output);
+    let requests = env.fake.requests();
     assert_eq!(requests.len(), 5);
     let original = "ACP fixture first instruction.\n\nACP fixture second instruction.";
     let replacement = "ACP fixture replacement instruction.";
@@ -1082,50 +1060,48 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         serde_json::to_string(&blocked.to_string_lossy()).unwrap(),
     ));
     std::fs::write(&perms, config).unwrap();
-    env.fake
-        .push_scripts([
-            tool_step("mcp__peer__alpha", json!({})),
-            text_step("ALLOWED"),
-            tool_step("mcp__peer__beta", json!({})),
-            text_step("DENIED"),
-            tool_step("mcp__peer__alpha", json!({})),
-            text_step("PARALLEL"),
-            text_step("RESUMED"),
-            tool_step("read", json!({"path": file})),
-            text_step("READ_ROOTS"),
-            tool_step("mcp__peer__alpha", json!({})),
-            text_step("SURVIVED"),
-            hya_e2e::ScriptStep::Refusal(vec!["I can’t ".into(), "answer that.".into()]),
-            http_error_step(401),
-            tool_step("read", json!({"path": file})),
-            text_step("OUTSIDE_ROOTS"),
-            tool_step("mcp__web__gamma", json!({})),
-            text_step("LOADED"),
-            text_step("TITLE"),
-            tool_step(
-                "todo",
-                json!({"ops": [{"op": "add", "content": "Check plans"}]}),
-            ),
-            tool_step(
-                "todo",
-                json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
-            ),
-            tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
-            text_step("PLAN_DONE"),
-            tool_step(
-                "todo",
-                json!({"ops": [{"op": "add", "content": "Check plans"}]}),
-            ),
-            tool_step(
-                "todo",
-                json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
-            ),
-            tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
-            text_step("PLAN_DONE"),
-            tool_step("mcp__peer__stale", json!({})),
-            text_step("STALE_DECISION"),
-        ])
-        .unwrap();
+    env.fake.push_scripts([
+        tool_step("mcp__peer__alpha", json!({})),
+        text_step("ALLOWED"),
+        tool_step("mcp__peer__beta", json!({})),
+        text_step("DENIED"),
+        tool_step("mcp__peer__alpha", json!({})),
+        text_step("PARALLEL"),
+        text_step("RESUMED"),
+        tool_step("read", json!({"path": file})),
+        text_step("READ_ROOTS"),
+        tool_step("mcp__peer__alpha", json!({})),
+        text_step("SURVIVED"),
+        hya_e2e::ScriptStep::Refusal(vec!["I can’t ".into(), "answer that.".into()]),
+        http_error_step(401),
+        tool_step("read", json!({"path": file})),
+        text_step("OUTSIDE_ROOTS"),
+        tool_step("mcp__web__gamma", json!({})),
+        text_step("LOADED"),
+        text_step("TITLE"),
+        tool_step(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "Check plans"}]}),
+        ),
+        tool_step(
+            "todo",
+            json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
+        ),
+        tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
+        text_step("PLAN_DONE"),
+        tool_step(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "Check plans"}]}),
+        ),
+        tool_step(
+            "todo",
+            json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
+        ),
+        tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
+        text_step("PLAN_DONE"),
+        tool_step("mcp__peer__stale", json!({})),
+        text_step("STALE_DECISION"),
+    ]);
     let output = tokio::process::Command::from(test_command("python3"))
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1145,12 +1121,8 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .output()
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let requests = env.fake.requests().unwrap();
+    crate::common::assert_success(&output);
+    let requests = env.fake.requests();
     for (index, tool, foreign) in [(0, "alpha", "beta"), (2, "beta", "alpha")] {
         let tools = requests[index]["tools"].to_string();
         assert!(
@@ -1279,14 +1251,11 @@ async fn session_mcp_read_only_calls_run_concurrently() {
     ]);
     let env = E2eEnvBuilder::new().bare(true).build().await.unwrap();
     env.fake
-        .route_session("two mcp calls", [batch, text_step("batch done")])
-        .unwrap();
+        .route_session("two mcp calls", [batch, text_step("batch done")]);
     env.fake
-        .route_session("left mcp call", [call(), text_step("left done")])
-        .unwrap();
+        .route_session("left mcp call", [call(), text_step("left done")]);
     env.fake
-        .route_session("right mcp call", [call(), text_step("right done")])
-        .unwrap();
+        .route_session("right mcp call", [call(), text_step("right done")]);
     let (url, _peer) = scheduler_peer().await;
     let (batch, left, right) = tokio::try_join!(
         env.create_session(),
@@ -1312,7 +1281,7 @@ async fn session_mcp_read_only_calls_run_concurrently() {
     .await
     .expect("both sessions in the same workdir reach the MCP peer")
     .unwrap();
-    let requests = env.fake_requests().unwrap();
+    let requests = env.fake.requests();
     assert_eq!(
         requests
             .iter()
