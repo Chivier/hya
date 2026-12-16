@@ -4046,7 +4046,7 @@ Projection summary of one session.
 | `revert` (16) | `SessionRevert` | Pending revert (`RevertSession`): its messages are hidden from `ListMessages` until an undo restores them or the next prompt or shell turn commits the revert. Unset when nothing is pending. |
 | `archived` (17) | `bool` | Whether this root session is archived: hidden from `ListSessions` unless requested. Subagent child sessions are never archived; they follow their root. Archiving does not cancel a running turn. |
 | `archived_at` (18) | `google.protobuf.Timestamp` | When the session was archived; unset when it is not archived. |
-| `ephemeral` (19) | `bool` | Whether this root session was created `ephemeral` and is still unused (no message, title, archive, or fork from it yet): the server deletes it once no client has a `StreamSessionEvents` stream open on it. |
+| `ephemeral` (19) | `bool` | Whether this root session was created `ephemeral` and is still unused (no message, title, archive, child, or fork from it yet): the server deletes it once no client has a `StreamSessionEvents` stream open on it. |
 | `project_id` (20) | `string` | Project the session belongs to (a subagent session carries its root's); empty for a temporary session or one created before Projects existed. The id may name a Project that was deleted since. |
 | `kind` (21) | `SessionKind` | Kind of the session: `SESSION_KIND_PROJECT` or `SESSION_KIND_TEMPORARY`. |
 | `effective_effort` (22) | `string` | Effective reasoning effort selected for the current model. Empty means no effort. |
@@ -4123,7 +4123,7 @@ components.
 | `parent` (4) | `string` | When set, marks the new session as a child of this parent id. |
 | `initialize` (5) | `bool` | When true, run the directory initialization turn after creation. |
 | `title` (6) | `string` | Initial title; empty lets the backend derive one. |
-| `ephemeral` (7) | `bool` | Create the session ephemeral: the server deletes it while it is still unused (no message, title, archive, or fork from it) once no client has a `StreamSessionEvents` stream open on it, after a short grace. For sessions a client opens before the user asked for one (the TUI's session on connect). Ignored with `parent` or `title` set. |
+| `ephemeral` (7) | `bool` | Create the session ephemeral: the server deletes it while it is still unused (no message, title, archive, child, or fork from it) once no client has a `StreamSessionEvents` stream open on it, after a short grace. For sessions a client opens before the user asked for one (the TUI's session on connect). Ignored with `parent` or `title` set. |
 | `project_id` (8) | `string` | Project of the new root session. |
 | `kind` (9) | `SessionKind` | Kind of the new root session; unset means `SESSION_KIND_PROJECT`. |
 | `temp_chat` (10) | `bool` | Create a temp chat: a root session the server deletes, used or not, once no client has a `StreamSessionEvents` stream open on it (after the same short grace as an ephemeral session), for throwaway work such as an orchestrator's title generation. It never registers a Project: with `workdir` and no `project_id`, it joins the Project whose roots contain `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in `workdir`; no scratch directory). Ignored with `parent`; `title` and `ephemeral` do not keep it. A fork of a temp chat is an ordinary session. |

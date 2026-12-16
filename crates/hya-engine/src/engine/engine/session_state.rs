@@ -273,6 +273,10 @@ impl SessionEngine {
                 ephemeral: true,
             });
         }
+        if let Some(parent) = spec.parent {
+            // Invalidate any pending reap of the parent before publishing the child.
+            self.set_session_ephemeral(parent, false).await?;
+        }
         self.emit_batch_for_actor(None, id, events).await?;
         let root = match spec.parent {
             Some(p) => self.bundle_root(p).await?,
