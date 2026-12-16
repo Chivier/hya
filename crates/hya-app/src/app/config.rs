@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -68,13 +68,39 @@ default_model = \"hya/offline\"
 profile = \"full\"
 ";
 
-macro_rules! cli_slot {
-    ($st:ident: $t:ty; $vs:vis $set:ident, $vg:vis $get:ident $(, $vc:vis $clr:ident)?) => {
-        static $st: RwLock<Option<$t>> = RwLock::new(None);
-        $vs fn $set(v: $t) { if let Ok(mut s) = $st.write() { *s = Some(v); } }
-        $( $vc fn $clr() { if let Ok(mut s) = $st.write() { *s = None; } } )?
-        $vg fn $get() -> Option<$t> { $st.read().ok().and_then(|s| s.clone()) }
-    };
+#[derive(Debug, PartialEq, Eq)]
+struct CliSelection {
+    config: Option<PathBuf>,
+    profile: Option<String>,
+}
+
+static CLI_SELECTION: OnceLock<CliSelection> = OnceLock::new();
+
+impl CliSelection {
+    fn install(self, slot: &OnceLock<Self>) -> anyhow::Result<()> {
+        if let Err(other) = slot.set(self) {
+            ensure!(
+                slot.get() == Some(&other),
+                "the CLI config and profile have already been selected"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Freeze the executable's launch defaults together, before resolving any
+/// bundles. A later command cannot retarget a running server's file or profile.
+pub fn select_cli_config(config: Option<&Path>, profile: Option<String>) -> anyhow::Result<()> {
+    CliSelection {
+        config: config.map(std::path::absolute).transpose()?,
+        profile,
+    }
+    .install(&CLI_SELECTION)
+}
+
+#[must_use]
+pub fn cli_profile() -> Option<String> {
+    CLI_SELECTION.get().and_then(|s| s.profile.clone())
 }
 
 macro_rules! getters {
@@ -99,9 +125,6 @@ macro_rules! str_enum {
     };
 }
 pub(crate) use str_enum;
-
-cli_slot!(CLI_CONFIG: PathBuf; pub set_cli_config_path, cli_config_raw);
-cli_slot!(CLI_PROFILE: String; pub set_cli_profile, pub cli_profile, pub clear_cli_profile);
 
 pub mod schema {
     #[must_use]
@@ -415,7 +438,10 @@ pub fn read_opt(path: &Path) -> anyhow::Result<Option<String>> {
 
 #[must_use]
 pub fn selected_config_path() -> Option<PathBuf> {
-    cli_config_raw().or_else(|| env_path("HYA_CONFIG"))
+    CLI_SELECTION
+        .get()
+        .and_then(|s| s.config.clone())
+        .or_else(|| env_path("HYA_CONFIG"))
 }
 
 #[must_use]
@@ -1385,6 +1411,28 @@ pub fn provider_model_references(pid: &str) -> anyhow::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_selection_is_atomic_and_cannot_be_retargeted() -> anyhow::Result<()> {
+        let slot = OnceLock::new();
+        let select = |path: &str, profile: &str| CliSelection {
+            config: Some(path.into()),
+            profile: Some(profile.to_owned()),
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| select("a", "red").install(&slot));
+            let b = scope.spawn(|| select("b", "blue").install(&slot));
+            let a = a.join().ok().context("first selector panicked")?.is_ok();
+            let b = b.join().ok().context("second selector panicked")?.is_ok();
+            assert_ne!(a, b);
+            let (path, profile) = if a { ("a", "red") } else { ("b", "blue") };
+            assert!(select(path, profile).install(&slot).is_ok());
+            assert!(select(path, "other").install(&slot).is_err());
+            assert!(select("other", profile).install(&slot).is_err());
+            assert_eq!(slot.get(), Some(&select(path, profile)));
+            Ok(())
+        })
+    }
 
     #[test]
     fn login_names_respect_protocols_disabled_entries_and_saved_keys() -> anyhow::Result<()> {
