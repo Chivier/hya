@@ -18,8 +18,9 @@ use hya_native_v3_wire::{
 use sha2::{Digest as _, Sha256};
 
 use super::control;
-use super::generation::{Anchor, Lifecycle, report_panic};
+use super::generation::{Anchor, Lifecycle};
 use super::payload::{bytes, slice};
+use super::rpc::report_panic;
 use super::rpc::{HostRpc, Reply, lock, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
 use crate::tool_loader::library;
@@ -341,7 +342,7 @@ fn load_entry_with_library(
         library_handle,
     );
     inbound.attach_peer(lifecycle.reverse_peer(&neg.registrations));
-    let controls = Arc::clone(&inbound.controls);
+    let controls = Arc::clone(&lifecycle.controls);
     inbound.activate(
         Some(Arc::new(move |call, payload| {
             let (controls, dispatch) = (Arc::clone(&controls), rpc.dispatch.clone());

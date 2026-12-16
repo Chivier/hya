@@ -1,20 +1,6 @@
 use super::*;
 
 impl ToolScope {
-    pub(in crate::tool_loader::v3) fn active(
-        &self,
-    ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
-        let tok = self.reverse_calls.token();
-        self.check_active()?;
-        Ok(tok)
-    }
-    fn check_active(&self) -> Result<()> {
-        if self.expired.is_cancelled() || self.ctx.cancel.is_cancelled() {
-            Err(STATUS_CANCELLED.into())
-        } else {
-            Ok(())
-        }
-    }
     async fn interruptible<T>(&self, call: &Incoming, fut: impl Future<Output = T>) -> Result<T> {
         tokio::select! {
             biased;

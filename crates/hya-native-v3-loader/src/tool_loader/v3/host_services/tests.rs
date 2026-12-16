@@ -168,7 +168,7 @@ async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
             budget_ns: 0,
             deadline_mono_ns: 0,
         });
-        call.set_test_scope(super::super::control::Scope {
+        call.set_test_scope(super::super::scope::Scope {
             tool: Some(tool.clone()),
             ..Default::default()
         });

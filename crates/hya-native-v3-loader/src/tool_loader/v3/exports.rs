@@ -3,7 +3,7 @@
 use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use crate::bundle::{Bundle, PreparedNativeCapability};
@@ -24,16 +24,13 @@ use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-use super::conduit::{Conduit, ConduitItem};
-use super::control::{self, Controls, Scope};
+use super::completions::{MAX_CALLS, Metrics, WaiterGuard};
+use super::conduit::ConduitItem;
 use super::generation::executor;
 use super::host_services::{HOST_MESSAGE_BYTES, attachment, body, bounded_envelope};
 use super::rpc::{call_opts, lock, next_call_id};
+use super::scope::{self, Scope, Scopes, ToolScope};
 use super::{Attachment, CallOptions, EventStager, LazyV3Loader, LoadedV3, Slab, V3Client};
-
-const MAX_CALLS: usize = 128;
-const COMPLETION_BYTES: u64 = 16 * 1024 * 1024;
-const TERMINAL: u32 = b::ToolCompletionRecord::Terminal as u32;
 
 struct LazyTarget<T> {
     loader: Option<Arc<dyn LazyV3Loader>>,
@@ -419,37 +416,6 @@ impl StatefulReducer for NativeReducer {
 // Native Tools & Batch Conduit Transport
 // ---------------------------------------------------------------------------
 
-pub(super) struct ToolScope {
-    pub ctx: ToolCtx,
-    pub name: String,
-    pub metadata: b::ToolCallContext,
-    pub expired: CancellationToken,
-    pub reserve: Option<Arc<crate::tool::tool_host::Reserve>>,
-    pub extend: Option<Arc<crate::tool::tool_host::Extend>>,
-    pub effects: Mutex<Reservations>,
-    pub reverse_calls: tokio_util::task::TaskTracker,
-    pub permit: StdMutex<Option<tokio::sync::OwnedSemaphorePermit>>,
-}
-
-#[derive(Default)]
-pub(super) struct Reservations {
-    pub next: u64,
-    pub held: HashMap<u64, Reservation>,
-}
-
-pub(super) struct Reservation {
-    pub paths: Vec<std::path::PathBuf>,
-    pub guards: Vec<Arc<dyn Send + Sync>>,
-}
-
-impl ToolScope {
-    async fn drain_effects(&self) {
-        self.reverse_calls.close();
-        self.reverse_calls.wait().await;
-        self.effects.lock().await.held.clear();
-    }
-}
-
 struct NativeTool {
     handle: u64,
     schema: ToolSchema,
@@ -721,11 +687,11 @@ impl crate::tool::effects::EffectQuery for NativeTool {
                 });
                 for c in chunk {
                     let r = pkt
-                        .attach(raw_args(&client.outbound.tool_metrics, c.raw, c.input)?)
+                        .attach(raw_args(&client.tools().metrics, c.raw, c.input)?)
                         .map_err(call_err)?;
                     pkt.message.arguments.push(r);
                 }
-                client.outbound.tool_metrics.effects.fetch_add(1, Relaxed);
+                client.tools().metrics.effects.fetch_add(1, Relaxed);
                 let resp = client
                     .call(tool::EFFECTS, tool_opts(enc), pkt)
                     .await
@@ -848,7 +814,7 @@ impl Tool for NativeTool {
                 context_token: token,
                 ..tool_opts(enc)
             };
-            control::apply_run(&mut opts, control::current_run());
+            scope::apply_run(&mut opts, scope::current_run());
             let op = ctx.operation.operation_id().to_string();
             let mut item = b::ToolBatchItem {
                 operation_id: op.clone(),
@@ -883,12 +849,12 @@ impl Tool for NativeTool {
             });
             let context = Scope {
                 session: ctx.session,
-                run: control::current_run(),
+                run: scope::current_run(),
                 deadline_mono_ns: opts.deadline_mono_ns,
                 stage,
                 tool: Some(scope.clone()),
             };
-            let att = raw_args(&client.outbound.tool_metrics, raw.as_deref(), &input)?;
+            let att = raw_args(&client.tools().metrics, raw.as_deref(), &input)?;
             if self.conduit {
                 let (send, recv) = oneshot::channel();
                 let source = item
@@ -1017,12 +983,12 @@ impl Active {
 }
 
 struct ScopedCalls {
-    controls: Arc<Controls>,
+    scopes: Scopes,
     calls: HashMap<u64, Active>,
 }
 impl Drop for ScopedCalls {
     fn drop(&mut self) {
-        let mut scopes = lock(&self.controls.scopes);
+        let mut scopes = lock(&self.scopes);
         for (&tok, call) in &self.calls {
             call.scope.expired.cancel();
             scopes.remove(&tok);
@@ -1044,12 +1010,12 @@ fn dispatch_batch(calls: Vec<Pending>) {
                 tool_opts(batch[0].encoding),
             );
             let mut sc = ScopedCalls {
-                controls: client.outbound.controls.clone(),
+                scopes: client.outbound.scopes.clone(),
                 calls: HashMap::new(),
             };
             if let Err(err) = transport(&client, opts, handle, batch, &mut sc).await {
                 for (tok, call) in std::mem::take(&mut sc.calls) {
-                    lock(&sc.controls.scopes).remove(&tok);
+                    lock(&sc.scopes).remove(&tok);
                     let e = if call.scope.ctx.cancel.is_cancelled() {
                         ToolError::Cancelled
                     } else {
@@ -1059,115 +1025,6 @@ fn dispatch_batch(calls: Vec<Pending>) {
                 }
             }
         });
-    }
-}
-
-#[derive(Default)]
-pub(in crate::tool_loader::v3) struct CompletionHub {
-    active: StdMutex<Option<Arc<SharedCompletionConduit>>>,
-}
-
-struct SharedCompletionConduit {
-    id: u64,
-    waiters: StdMutex<HashMap<u64, oneshot::Sender<Result<ConduitItem, StatusCode>>>>,
-    closed: std::sync::atomic::AtomicBool,
-}
-
-struct WaiterGuard {
-    conduit: Arc<SharedCompletionConduit>,
-    tokens: Vec<u64>,
-}
-
-impl Drop for WaiterGuard {
-    fn drop(&mut self) {
-        if !self.tokens.is_empty() {
-            let mut waiters = lock(&self.conduit.waiters);
-            for tok in &self.tokens {
-                waiters.remove(tok);
-            }
-        }
-    }
-}
-
-impl CompletionHub {
-    fn acquire(&self, client: &V3Client) -> Result<Arc<SharedCompletionConduit>, CallError> {
-        let mut slot = lock(&self.active);
-        if let Some(existing) = slot.as_ref()
-            && !existing.closed.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(Arc::clone(existing));
-        }
-        let cfg = ConduitConfig {
-            struct_size: size_of::<ConduitConfig>() as u32,
-            direction: BUNDLE_TO_HOST,
-            delivery_class: DELIVERY_LOSSLESS_ORDERED,
-            record_kind: TERMINAL,
-            session_byte_cap: COMPLETION_BYTES * 2,
-            global_byte_cap: COMPLETION_BYTES * 4,
-            session_record_cap: MAX_CALLS * 8,
-            global_record_cap: MAX_CALLS * 16,
-        };
-        let conduit: Conduit = client.take_conduit(
-            client
-                .outbound
-                .conduits
-                .open(cfg, &client.outbound.runtime)?,
-        )?;
-        let shared = Arc::new(SharedCompletionConduit {
-            id: conduit.id,
-            waiters: StdMutex::default(),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        });
-        *slot = Some(Arc::clone(&shared));
-        drop(slot);
-        let outbound = Arc::clone(&client.outbound);
-        let pump_shared = Arc::clone(&shared);
-        client.outbound.runtime.spawn(async move {
-            let err_code = loop {
-                if let Err(code) = conduit.wait_readable(0).await {
-                    break code;
-                }
-                let recs = match conduit.drain_batch(0, MAX_CALLS) {
-                    Ok(r) => r,
-                    Err(code) => break code,
-                };
-                if !recs.is_empty() {
-                    outbound.tool_metrics.drains.fetch_add(1, Relaxed);
-                }
-                let mut invalid = false;
-                for rec in recs {
-                    if rec.header.kind != TERMINAL || rec.header.session_id != 1 {
-                        invalid = true;
-                        break;
-                    }
-                    // A late terminal for a call whose waiter already left is dropped.
-                    let waiter = lock(&pump_shared.waiters).remove(&rec.header.stream_id);
-                    if let Some(tx) = waiter {
-                        let _ = tx.send(Ok(rec));
-                    }
-                }
-                if invalid {
-                    break STATUS_INVALID_ARGUMENT;
-                }
-            };
-            pump_shared
-                .closed
-                .store(true, std::sync::atomic::Ordering::Release);
-            {
-                let mut active = lock(&outbound.tool_completions.active);
-                if active
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &pump_shared))
-                {
-                    *active = None;
-                }
-            }
-            for (_, tx) in std::mem::take(&mut *lock(&pump_shared.waiters)) {
-                let _ = tx.send(Err(err_code));
-            }
-            drop(conduit);
-        });
-        Ok(shared)
     }
 }
 
@@ -1186,7 +1043,7 @@ async fn transport(
     let mut cancelled = FuturesUnordered::new();
     let mut batch_tokens = Vec::with_capacity(pending.len());
     {
-        let mut scopes = lock(&calls.controls.scopes);
+        let mut scopes = lock(&calls.scopes);
         for mut p in pending {
             if p.active.scope.ctx.cancel.is_cancelled() {
                 let _ = p.active.send.send(Err(ToolError::Cancelled));
@@ -1215,7 +1072,7 @@ async fn transport(
     }
     let mut completions = FuturesUnordered::new();
     let shared = loop {
-        let shared = client.outbound.tool_completions.acquire(client)?;
+        let shared = client.tools().acquire(&client.outbound)?;
         let mut waiters = lock(&shared.waiters);
         if shared.closed.load(std::sync::atomic::Ordering::Acquire) {
             continue;
@@ -1240,7 +1097,7 @@ async fn transport(
     };
     pkt.message.completion_conduit = shared.id;
     let _: Packet<b::SubmitBatchResponse, _> = client.call(tool::SUBMIT_BATCH, opts, pkt).await?;
-    client.outbound.tool_metrics.submits.fetch_add(1, Relaxed);
+    client.tools().metrics.submits.fetch_add(1, Relaxed);
     let (mut cancel_reqs, mut cleanup) = (FuturesUnordered::new(), FuturesUnordered::new());
     let res: Result<(), CallError> = async {
         while !calls.calls.is_empty() {
@@ -1250,7 +1107,7 @@ async fn transport(
                     let rec = rec_res?;
                     let call = calls.calls.remove(&tok).ok_or(STATUS_INVALID_ARGUMENT)?;
                     call.scope.expired.cancel();
-                    lock(&calls.controls.scopes).remove(&tok);
+                    lock(&calls.scopes).remove(&tok);
                     cleanup.push(async move { let r = batch_output(&call, rec).await; call.complete(r).await; });
                 }
                 Some(tok) = cancelled.next() => {
@@ -1266,11 +1123,11 @@ async fn transport(
                         cancel_reqs.push(client.call(tool::CANCEL_BATCH, opts, req));
                     }
                 }
-                Some(r) = cancel_reqs.next() => { r?; client.outbound.tool_metrics.cancels.fetch_add(1, Relaxed); }
+                Some(r) = cancel_reqs.next() => { r?; client.tools().metrics.cancels.fetch_add(1, Relaxed); }
                 Some(()) = cleanup.next() => {}
             }
         }
-        while let Some(r) = cancel_reqs.next().await { r?; client.outbound.tool_metrics.cancels.fetch_add(1, Relaxed); }
+        while let Some(r) = cancel_reqs.next().await { r?; client.tools().metrics.cancels.fetch_add(1, Relaxed); }
         Ok(())
     }.await;
     while cleanup.next().await.is_some() {}
@@ -1311,34 +1168,6 @@ async fn batch_output(call: &Active, rec: ConduitItem) -> Result<Value, ToolErro
         _ => Err(call_err(STATUS_INVALID_ARGUMENT.into())),
     }
 }
-
-macro_rules! metrics_fields {
-    ($($(#[$doc:meta])* $f:ident),+ $(,)?) => {
-        /// Counters for the native tool transport in one generation.
-        #[derive(Debug, Default, PartialEq, Eq)]
-        pub struct ToolBatchMetrics { $( $(#[$doc])* pub $f: u64, )+ }
-        #[derive(Default)]
-        pub(in crate::tool_loader::v3) struct Metrics { $( pub $f: AtomicU64, )+ }
-        impl Metrics {
-            pub(crate) fn snapshot(&self) -> ToolBatchMetrics {
-                ToolBatchMetrics { $( $f: self.$f.load(Relaxed), )+ }
-            }
-        }
-    };
-}
-
-metrics_fields!(
-    /// Effects requests sent.
-    effects,
-    /// Batch submissions acknowledged.
-    submits,
-    /// Nonempty host completion drains.
-    drains,
-    /// CancelBatch requests acknowledged.
-    cancels,
-    /// Argument attachments encoded from a host JSON value.
-    argument_encodes,
-);
 
 #[cfg(test)]
 mod tests {

@@ -10,6 +10,8 @@ use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 use thiserror::Error;
 
 #[cfg(unix)]
+mod completions;
+#[cfg(unix)]
 mod control;
 #[cfg(unix)]
 mod exports;
@@ -22,6 +24,8 @@ mod host_services;
 mod platform;
 #[cfg(unix)]
 mod rpc;
+#[cfg(unix)]
+mod scope;
 
 #[cfg(unix)]
 use hya_abi_v3_conformance::conduit;
@@ -29,6 +33,8 @@ use hya_abi_v3_conformance::conduit;
 pub use hya_abi_v3_conformance::conformance;
 use hya_abi_v3_conformance::payload;
 
+#[cfg(unix)]
+pub use completions::ToolBatchMetrics;
 #[cfg(unix)]
 pub use conduit::Conduit;
 #[cfg(unix)]

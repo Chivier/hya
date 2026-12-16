@@ -21,11 +21,17 @@ use tokio_util::task::TaskTracker;
 
 use super::conduit::{Conduit, Conduits, raw as conduit_raw};
 use super::payload::{Attachment, Payload, Slabs, alloc_slab, discard, slice};
+use super::rpc::report_panic;
 use super::rpc::{
     Call, CallOptions, EventStager, Frame, FrameCallback, HostObject, Inbound, Outbound,
     ReversePeer, call_opts, lock, next_call_id,
 };
-use super::{LoadedV3, V3Failure, control, ffi};
+use super::{
+    LoadedV3, V3Failure,
+    completions::{CompletionHub, ToolBatchMetrics},
+    control::Controls,
+    ffi, scope,
+};
 
 /// Time budget for each teardown phase: application service stop, loader drain,
 /// and `finish`. Longer than the 5 s turn-drain deadline.
@@ -133,12 +139,6 @@ impl Anchor {
         unsafe { (*anchor.as_ptr()).table.ctx = anchor.as_ptr().cast() };
         Ok((AnchorLease(anchor), inbound, gen_id))
     }
-}
-
-pub(super) fn report_panic(bundle_id: &str, message: &str) {
-    let _ = contain(bundle_id, || {
-        tracing::error!(bundle_id, code = ffi::STATUS_INTERNAL, "{message}")
-    });
 }
 
 pub(super) struct AnchorLease(NonNull<Anchor>);
@@ -254,7 +254,7 @@ anchor_fn!(conduit_open_batch(a, token: ffi::Handle, config: *const ffi::Conduit
         unsafe { out.write(0) };
         return ffi::STATUS_CLOSED;
     };
-    let has_scope = lock(&inbound.controls.scopes).contains_key(&token);
+    let has_scope = lock(&inbound.scopes).contains_key(&token);
     unsafe { conduit_raw::open_batch(&a.conduits, &a.runtime, has_scope, config, out) }
 });
 anchor_fn!(conduit_push_batch(a, id: ffi::ConduitHandle, headers: *const c_void, len: usize, stride: usize, out: *mut ffi::ConduitPushBatchResult) -> ffi::StatusCode = ffi::STATUS_INTERNAL; unsafe {
@@ -295,6 +295,7 @@ struct ClientBindings {
     encodings: Box<[u32]>,
     services: Box<[u64]>,
     managed_services: Mutex<Option<HashSet<u64>>>,
+    tools: Arc<CompletionHub>,
 }
 
 /// A cloneable caller bound to a negotiated generation.
@@ -306,8 +307,12 @@ pub struct V3Client {
 
 impl V3Client {
     /// Snapshot counters for the tool conduit transport in this generation.
-    pub fn tool_batch_metrics(&self) -> super::exports::ToolBatchMetrics {
-        self.outbound.tool_metrics.snapshot()
+    pub fn tool_batch_metrics(&self) -> ToolBatchMetrics {
+        self.tools().metrics.snapshot()
+    }
+
+    pub(super) fn tools(&self) -> &Arc<CompletionHub> {
+        &self.bindings.tools
     }
     /// Take the host endpoint of a conduit opened by this bundle generation.
     pub fn take_conduit(&self, id: ffi::ConduitHandle) -> Result<Conduit, ffi::StatusCode> {
@@ -411,7 +416,7 @@ impl V3Client {
     ) -> Result<Call, ffi::StatusCode> {
         self.check_encoding(opts.encoding)?;
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
-        let scope = control::Scope {
+        let scope = scope::Scope {
             session: Some(session),
             stage: Some(stage),
             ..Default::default()
@@ -466,6 +471,7 @@ pub struct ShutdownReport {
 }
 
 pub(super) struct Lifecycle {
+    pub(super) controls: Arc<Controls>,
     client: V3Client,
     runtime: tokio::runtime::Handle,
     anchor: Mutex<Option<AnchorLease>>,
@@ -501,11 +507,13 @@ impl Lifecycle {
         services.sort_unstable();
         services.dedup();
         Arc::new(Self {
+            controls: Arc::default(),
             client: V3Client {
                 bindings: Arc::new(ClientBindings {
                     generation,
                     services: services.into_boxed_slice(),
                     managed_services: Mutex::default(),
+                    tools: Arc::default(),
                     encodings: neg.encodings.iter().map(|&e| e as u32).collect(),
                 }),
                 outbound: Arc::new(Outbound::new(table, call, &inbound)),
@@ -537,7 +545,7 @@ impl Lifecycle {
         self.client.outbound.close();
         anchor.get().conduits.close_all();
         self.runtime
-            .spawn(control::RUN.scope(control::current_run(), Arc::clone(self).drain(anchor)));
+            .spawn(scope::RUN.scope(scope::current_run(), Arc::clone(self).drain(anchor)));
     }
 
     async fn drain(self: Arc<Self>, anchor: AnchorLease) {
@@ -594,7 +602,7 @@ impl Lifecycle {
 
     /// Drain both call directions and conduits, then stop exported services.
     async fn quiesce(&self, conduits: &Conduits, report: &mut ShutdownReport) {
-        self.inbound.controls.drain_jobs().await;
+        self.controls.drain_jobs().await;
         self.inbound.close();
         self.client.outbound.drained().await;
         self.inbound.drained().await;

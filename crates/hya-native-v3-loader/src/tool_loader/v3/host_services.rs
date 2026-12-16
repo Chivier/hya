@@ -28,7 +28,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
-use super::exports::{Reservation, ToolScope};
+use super::scope::{Reservation, ToolScope};
 use super::{Attachment, CallOptions, HostRpc, Incoming, Reply, Slab};
 
 use hya_native_v3_wire::codec as shared;

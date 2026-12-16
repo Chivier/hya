@@ -19,36 +19,13 @@ use hya_native_v3_wire::{
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::conduit::Conduits;
-use super::control::{self, Controls, Scope};
 use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
+use super::scope::{self, Scope, Scopes, ToolScope};
 
 pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 
-/// Host-owned authority for staging an extension event and its commit receipt.
-pub type EventStager = dyn Fn(
-        hya_native_v3_wire::domain::Event,
-        Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), crate::tool::host_runtime::HostError>
-    + Send
-    + Sync;
-
-/// The application fields in a v3 call header.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CallOptions {
-    /// Numeric interface ID.
-    pub interface_id: u32,
-    /// Numeric method ID within the interface.
-    pub method_id: u32,
-    /// Protobuf or protojson.
-    pub encoding: u32,
-    /// Absolute monotonic deadline, or zero.
-    pub deadline_mono_ns: u64,
-    /// Total run budget in nanoseconds, or zero.
-    pub budget_ns: u64,
-    /// Authority minted by the host for the call, or zero.
-    pub context_token: ffi::Handle,
-}
+pub use super::scope::{CallOptions, EventStager};
 
 pub(super) fn call_opts(interface_id: u32, method_id: u32, encoding: u32) -> CallOptions {
     CallOptions {
@@ -351,6 +328,12 @@ impl Incoming {
         .await
     }
 
+    pub(super) fn scope(&self) -> Option<Scope> {
+        lock(&self.endpoint.scopes)
+            .get(&self.options.context_token)
+            .cloned()
+    }
+
     pub(super) fn event_stager(
         &self,
         token: u64,
@@ -364,7 +347,7 @@ impl Incoming {
         if token == 0 || token != self.options.context_token {
             return Err(ffi::STATUS_PERMISSION_DENIED.into());
         }
-        let scopes = lock(&self.endpoint.controls.scopes);
+        let scopes = lock(&self.endpoint.scopes);
         let scope = scopes.get(&token).ok_or(ffi::STATUS_PERMISSION_DENIED)?;
         let stage = scope.stage.clone().ok_or(ffi::STATUS_PERMISSION_DENIED)?;
         let active = scope.tool.as_ref().map(|t| t.active()).transpose()?;
@@ -372,12 +355,12 @@ impl Incoming {
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_scope(&self, scope: super::control::Scope) {
-        lock(&self.endpoint.controls.scopes).insert(self.options.context_token, scope);
+    pub(super) fn set_test_scope(&self, scope: Scope) {
+        lock(&self.endpoint.scopes).insert(self.options.context_token, scope);
     }
 
-    pub(super) fn tool_scope(&self) -> Result<Arc<super::exports::ToolScope>, CallError> {
-        lock(&self.endpoint.controls.scopes)
+    pub(super) fn tool_scope(&self) -> Result<Arc<ToolScope>, CallError> {
+        lock(&self.endpoint.scopes)
             .get(&self.options.context_token)
             .and_then(|s| s.tool.clone())
             .ok_or_else(|| ffi::STATUS_PERMISSION_DENIED.into())
@@ -531,7 +514,7 @@ pub(super) struct Inbound {
     pub(super) slabs: Arc<Slabs>,
     handles: Arc<HandleTable<HostObject>>,
     pub(super) runtime: tokio::runtime::Handle,
-    pub(super) controls: Arc<Controls>,
+    pub(super) scopes: Scopes,
     bundle_id: Arc<str>,
     peer: OnceLock<ReversePeer>,
 }
@@ -552,7 +535,7 @@ impl Inbound {
             runtime,
             handles,
             bundle_id,
-            controls: Arc::default(),
+            scopes: Arc::default(),
             peer: OnceLock::new(),
         }
     }
@@ -684,11 +667,11 @@ impl Inbound {
                 inner,
                 endpoint: Arc::clone(&ep),
             };
-            let run = lock(&ep.controls.scopes)
+            let run = lock(&ep.scopes)
                 .get(&opts.context_token)
                 .map(|s| s.run)
                 .unwrap_or_else(crate::tool::deadline::current);
-            let reply = control::RUN
+            let reply = scope::RUN
                 .scope(
                     run,
                     contain_future(&ep.bundle_id, async {
@@ -749,8 +732,6 @@ struct OutboundState {
 }
 
 pub(super) struct Outbound {
-    pub(super) tool_metrics: super::exports::Metrics,
-    pub(super) tool_completions: super::exports::CompletionHub,
     pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -759,7 +740,7 @@ pub(super) struct Outbound {
     slabs: Arc<Slabs>,
     bundle_id: Arc<str>,
     pub(super) runtime: tokio::runtime::Handle,
-    pub(super) controls: Arc<Controls>,
+    pub(super) scopes: Scopes,
 }
 
 // SAFETY: bundle table is immutable and valid until generation shutdown finishes.
@@ -837,13 +818,11 @@ pub fn reserve_v3_scope_token() -> Option<u64> {
 impl Outbound {
     pub(super) fn new(table: ffi::BundleTable, call: ffi::CallFn, inbound: &Inbound) -> Self {
         Self {
-            tool_metrics: Default::default(),
-            tool_completions: Default::default(),
             conduits: Arc::clone(&inbound.conduits),
             table,
             call,
             slabs: Arc::clone(&inbound.slabs),
-            controls: Arc::clone(&inbound.controls),
+            scopes: Arc::clone(&inbound.scopes),
             bundle_id: Arc::clone(&inbound.bundle_id),
             runtime: inbound.runtime.clone(),
             changed: Notify::new(),
@@ -897,12 +876,12 @@ impl Outbound {
             st.active.insert(id, Pending::default());
             req
         };
-        let run = control::current_run();
-        control::apply_run(&mut opts, run);
+        let run = scope::current_run();
+        scope::apply_run(&mut opts, run);
         let scope = scope.map(|mut s| {
             opts.context_token = id;
             (s.run, s.deadline_mono_ns) = (run, opts.deadline_mono_ns);
-            lock(&self.controls.scopes).insert(id, s);
+            lock(&self.scopes).insert(id, s);
             id
         });
         let (reply, result) = oneshot::channel();
@@ -1211,7 +1190,7 @@ unsafe extern "C" fn outbound_complete(
     });
     if let Err(msg) = contain(&call.owner.bundle_id, || {
         if let Some(tok) = call.scope
-            && let Some(scope) = lock(&call.owner.controls.scopes).remove(&tok)
+            && let Some(scope) = lock(&call.owner.scopes).remove(&tok)
             && let Some(tool) = scope.tool
         {
             tool.expired.cancel();
@@ -1229,7 +1208,7 @@ unsafe extern "C" fn outbound_complete(
         }
     }) {
         call.owner.conduits.close_all();
-        super::generation::report_panic(&call.owner.bundle_id, &msg);
+        report_panic(&call.owner.bundle_id, &msg);
     }
 }
 
@@ -1249,6 +1228,12 @@ pub(super) async fn wait_notify<T>(notify: &Notify, mut ready: impl FnMut() -> O
         }
         n.await;
     }
+}
+
+pub(super) fn report_panic(bundle_id: &str, message: &str) {
+    let _ = hya_native_v3_wire::panic::contain(bundle_id, || {
+        tracing::error!(bundle_id, code = ffi::STATUS_INTERNAL, "{message}")
+    });
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

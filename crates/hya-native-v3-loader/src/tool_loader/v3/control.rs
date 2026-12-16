@@ -3,10 +3,8 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use crate::tool::deadline::{self, RunDeadline, Stage};
-use hya_native_v3_wire::domain::SessionId;
+use crate::tool::deadline::{self, Stage};
 use hya_native_v3_wire::{
     dispatch,
     rpc::{Packet, WireMessage},
@@ -16,7 +14,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::ffi;
-use super::rpc::{CallOptions, Incoming, Reply, lock, next_call_id, wait_notify};
+use super::rpc::{Incoming, Reply, lock, next_call_id, wait_notify};
+use super::scope::nanos;
 
 pub(super) const INTERFACES: [(&str, u32, u32); 2] = [
     (
@@ -31,57 +30,8 @@ pub(super) const INTERFACES: [(&str, u32, u32); 2] = [
     ),
 ];
 
-tokio::task_local! {
-    pub(super) static RUN: Option<&'static RunDeadline>;
-}
-
-pub(super) fn current_run() -> Option<&'static RunDeadline> {
-    RUN.try_with(|run| *run)
-        .unwrap_or_else(|_| deadline::current())
-}
-
-fn nanos(d: Duration) -> u64 {
-    d.as_nanos().try_into().unwrap_or(u64::MAX)
-}
-
-fn monotonic_ns() -> u64 {
-    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) },
-        0
-    );
-    let ts = unsafe { ts.assume_init() };
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64)
-}
-
-pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {
-    if let Some(run) = run
-        && options.deadline_mono_ns == 0
-        && options.budget_ns == 0
-    {
-        let elapsed = run.elapsed();
-        options.deadline_mono_ns = monotonic_ns()
-            .saturating_add(nanos(run.budget().saturating_sub(elapsed)))
-            .saturating_sub(nanos(elapsed.saturating_sub(run.budget())))
-            .max(1);
-        options.budget_ns = nanos(run.budget());
-    }
-}
-
-#[derive(Clone, Default)]
-pub(super) struct Scope {
-    pub session: Option<SessionId>,
-    pub run: Option<&'static RunDeadline>,
-    pub deadline_mono_ns: u64,
-    pub stage: Option<Arc<super::rpc::EventStager>>,
-    pub tool: Option<Arc<super::exports::ToolScope>>,
-}
-
 #[derive(Default)]
 pub(super) struct Controls {
-    pub scopes: Mutex<HashMap<u64, Scope>>,
     jobs: Mutex<Jobs>,
     shutdown: CancellationToken,
     changed: Notify,
@@ -124,10 +74,7 @@ impl Controls {
     fn deadline(&self, call: Incoming, msg: &[u8]) -> Result<Vec<u8>, ffi::StatusCode> {
         use wire::host::*;
         let enc = call.options.encoding;
-        let scope = lock(&self.scopes)
-            .get(&call.options.context_token)
-            .cloned()
-            .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        let scope = call.scope().ok_or(ffi::STATUS_PERMISSION_DENIED)?;
         let as_wire = |s: Stage| match s {
             Stage::Normal => DeadlineStage::Normal,
             Stage::WrapUp => DeadlineStage::WrapUp,
