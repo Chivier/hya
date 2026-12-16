@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     future::{Future, poll_fn},
     hash::{BuildHasher, RandomState},
@@ -20,22 +20,19 @@ pub use crate::tool::effects::EffectClass;
 use crate::tool::{
     ToolPermission,
     permission::{
-        Action, AskRequest, Decision, ExactSubject, GrantScope, Invocation, InvocationDecision,
-        Mode, PermissionError, PermissionModel, PermissionPlane, PermissionPolicy, PermissionRules,
-        PolicyBackend, ProjectTrust, Resource, Rule, denied, denied_with_reason, grant_directory,
-        policy::{
-            ParsedRule, PathResolver, Pattern, Subject, Target, is_file_action, resolve_once,
-            resolved_invocation_subjects,
+        Action, AskRequest, Decision, GrantScope, Invocation, Mode, PermissionError,
+        PermissionModel, PermissionPlane, PermissionRules, PolicyBackend, PolicyView, ProjectTrust,
+        Resource, denied, denied_with_reason, grant_directory,
+        policy::{PathResolver, Pattern, Target, is_file_action, resolve_once},
+        snapshot::{
+            Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, web_origin,
         },
-        same_resource, saved_subject,
     },
     project_scope::{ProjectScope, Unresolved, resolve_path},
 };
 
-pub(crate) type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
 type BatchView = Arc<dyn Fn() -> (Arc<dyn BatchSnapshot>, PermissionPlane) + Send + Sync>;
 type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
-type Canonicalize = dyn Fn(&Path) -> Result<PathBuf, Unresolved> + Send + Sync;
 type EffectiveMode =
     dyn Fn(PermissionModel) -> (u64, PermissionModel, Option<(String, String)>) + Send + Sync;
 type CachedPolicy = (Arc<PolicyBackend>, u64, Arc<CompiledPermissionSnapshot>);
@@ -108,34 +105,6 @@ struct Check {
     grant: Option<GrantId>,
     rules: SmallVec<[(String, Arc<str>); 1]>,
     deny_reason: Option<Arc<str>>,
-}
-struct ResolvedSubject {
-    subjects: Vec<Subject>,
-    action: Action,
-    resource: Resource,
-    exact: Option<ExactSubject>,
-    read_only: bool,
-    file_edit: bool,
-    own_call: bool,
-}
-#[derive(Default)]
-struct SavedGrants {
-    exact: HashSet<ExactSubject>,
-    global: PermissionRules,
-    scoped: PermissionRules,
-    session: PermissionRules,
-    selectors: [PermissionRules; 4],
-}
-pub(crate) struct CompiledPermissionSnapshot {
-    pub(crate) generation: u64,
-    pub(crate) mode: PermissionModel,
-    bypass_ignores_deny: bool,
-    trust: ProjectTrust,
-    pub(crate) policy: Arc<PermissionPolicy>,
-    canonicalize: Arc<Canonicalize>,
-    scope: Arc<ProjectScope>,
-    pub(crate) external_dirs: Arc<[PathBuf]>,
-    saved: Arc<SavedGrants>,
 }
 struct SessionPolicy {
     source: PermissionPlane,
@@ -242,235 +211,7 @@ pub trait BatchSnapshot: Send + Sync {
     fn denies_grep_subtree(&self, directory: &Path, workdir: &Path) -> bool;
 }
 
-impl ResolvedSubject {
-    fn resource(a: &Action, r: &Resource, wd: Option<&Path>, res: &mut PathResolver<'_>) -> Self {
-        Self {
-            subjects: vec![Subject::resolve(a.clone(), r, wd, res)],
-            action: a.clone(),
-            resource: r.clone(),
-            exact: saved_subject(a, &r.pattern()),
-            read_only: matches!(a, Action::Read | Action::Grep | Action::Glob),
-            file_edit: *a == Action::Edit || a.as_str() == "write",
-            own_call: false,
-        }
-    }
-    fn canonical_directory(r: Resource, dir: &Path) -> Self {
-        Self::resource(&Action::ExternalDirectory, &r, None, &mut |_| {
-            Ok(dir.to_path_buf())
-        })
-    }
-    fn invocation(inv: &Invocation, wd: Option<&Path>, res: &mut PathResolver<'_>) -> Self {
-        let (action, resource) = inv.permission();
-        Self {
-            subjects: resolved_invocation_subjects(inv, wd, res),
-            read_only: matches!(action, Action::Read | Action::Grep | Action::Glob)
-                || (action == Action::Tool && inv.fallback == Mode::Allow),
-            file_edit: inv
-                .operation()
-                .is_some_and(|op| op == Action::Edit || op.as_str() == "write"),
-            exact: Some(inv.primary.clone()),
-            action,
-            resource,
-            own_call: false,
-        }
-    }
-}
-
-impl SavedGrants {
-    fn allows(&self, s: &ResolvedSubject, matched: &mut impl FnMut(&str, &str)) -> bool {
-        if s.exact.as_ref().is_some_and(|k| self.exact.contains(k)) {
-            matched(
-                "saved",
-                &format!("{}({})", s.action.as_str(), s.resource.pattern()),
-            );
-            return true;
-        }
-        if let Some(r) = self
-            .global
-            .matching_grant(&s.action, &s.resource)
-            .or_else(|| self.scoped.matching_grant(&s.action, &s.resource))
-            .or_else(|| self.session.matching_grant(&s.action, &s.resource))
-            .or_else(|| self.approved(s))
-        {
-            report_rule("saved", r, matched);
-            return true;
-        }
-        false
-    }
-    fn approved(&self, s: &ResolvedSubject) -> Option<&Rule> {
-        let (exact, norm) = self.selectors.split_at(2);
-        if let Some(r) = exact
-            .iter()
-            .find_map(|rs| rs.matching_grant(&s.action, &s.resource))
-        {
-            return Some(r);
-        }
-        if norm.iter().all(|rs| rs.rules.is_empty()) {
-            return None;
-        }
-        let (act, pat) = match s.action {
-            Action::Bash => s.subjects.iter().find_map(|sub| match &sub.target {
-                Target::Shell(sh) => Some(
-                    sh.group_prefix()
-                        .map_or_else(|| ("bash_exact", sh.full.clone()), |p| ("bash_simple", p)),
-                ),
-                _ => None,
-            })?,
-            Action::WebFetch => ("webfetch_origin", web_origin(&s.resource.pattern())?),
-            Action::WebSearch => ("websearch_exact", s.resource.pattern().trim().into()),
-            _ => return None,
-        };
-        norm.iter()
-            .flat_map(|rs| &rs.rules)
-            .find(|r| r.action.as_str() == act && r.resource_pattern == pat)
-    }
-}
-
-fn report_rule(tier: &str, r: &Rule, matched: &mut impl FnMut(&str, &str)) {
-    matched(
-        tier,
-        &format!("{}({})", r.action.as_str(), r.resource_pattern),
-    );
-}
-
 impl CompiledPermissionSnapshot {
-    fn resolve<R>(&self, f: impl FnOnce(&mut PathResolver<'_>) -> R) -> R {
-        let mut p = HashMap::new();
-        f(&mut |x| resolve_once(&mut p, x, self.canonicalize.as_ref()))
-    }
-    fn decide(&self, s: &ResolvedSubject) -> Mode {
-        self.decide_with_rules(s, |_, _| {})
-    }
-    fn decide_with_rules(&self, s: &ResolvedSubject, mut matched: impl FnMut(&str, &str)) -> Mode {
-        if self.trust == ProjectTrust::None {
-            return Mode::Deny;
-        }
-        if let Some(d) = self
-            .policy
-            .decision_with_rules(self.mode, &s.subjects, &mut matched)
-        {
-            if self.grantable(s, d) {
-                if let Some(r) = self.saved.approved(s) {
-                    report_rule("saved", r, &mut matched);
-                    return Mode::Allow;
-                }
-                if let Some(r) = self.exact_toml_allow(s) {
-                    matched("allow", &r.selector);
-                    return Mode::Allow;
-                }
-            }
-            return own_decision(s, d);
-        }
-        let fb = self.mode.fallback(s.read_only, s.file_edit);
-        if fb == Mode::Allow || self.saved.allows(s, &mut matched) {
-            return Mode::Allow;
-        }
-        for c in &s.subjects {
-            if let Target::Directory {
-                canonical: Some(p), ..
-            } = &c.target
-                && let Some(dir) = self.external_dirs.iter().find(|d| p.starts_with(d))
-            {
-                matched("additional_directory", &dir.to_string_lossy());
-                return Mode::Allow;
-            }
-        }
-        own_decision(s, fb)
-    }
-    fn exact_toml_allow(&self, s: &ResolvedSubject) -> Option<&ParsedRule> {
-        matches!(s.action, Action::Tool | Action::Skill | Action::Mcp)
-            .then(|| {
-                self.policy.allow.for_action(&s.action).iter().find(|r| {
-                    matches!(&r.pattern, Pattern::Glob(g) if g.is_exact())
-                        && s.subjects.iter().any(|c| r.matches_subject(c))
-                })
-            })
-            .flatten()
-    }
-    fn grantable(&self, s: &ResolvedSubject, d: Mode) -> bool {
-        d == Mode::Ask
-            || (d == Mode::Deny
-                && self.mode == PermissionModel::DontAsk
-                && self.trust != ProjectTrust::None
-                && !self.policy.deny.matches(&s.subjects))
-    }
-    pub(crate) fn invocation_decision(
-        &self,
-        inv: &Invocation,
-        wd: Option<&Path>,
-    ) -> InvocationDecision {
-        let mut s = self.resolve(|r| ResolvedSubject::invocation(inv, wd, r));
-        if s.file_edit
-            && self.mode == PermissionModel::AcceptEdits
-            && let (Some(w), Resource::Path(raw)) = (wd, &s.resource)
-            && !raw.contains("://")
-            && let Some(can) = s.subjects.iter().find_map(|sub| match &sub.target {
-                Target::Paths { canonical, .. } => Some(canonical),
-                _ => None,
-            })
-        {
-            s.file_edit = self
-                .scope
-                .contains_resolved(&crate::tool::path::resolve_file(w, raw), can.as_deref());
-        }
-        InvocationDecision {
-            mode: self.decide(&s),
-            subject: inv.primary.clone(),
-        }
-    }
-    pub(crate) fn resource_decision(
-        &self,
-        a: &Action,
-        r: &Resource,
-        wd: Option<&Path>,
-        terminal: bool,
-    ) -> Mode {
-        // A standalone Read has no action aliases. With no Read selectors
-        // there is no rule that can inspect its path, and read-only fallback
-        // needs no saved grants. Scope checks are separate from this decision.
-        if *a == Action::Read
-            && [&self.policy.deny, &self.policy.ask, &self.policy.allow]
-                .iter()
-                .all(|tier| tier.for_action(a).is_empty())
-        {
-            return if self.trust == ProjectTrust::None {
-                Mode::Deny
-            } else {
-                self.mode.fallback(true, false)
-            };
-        }
-        self.decide(&self.resolve(|res| {
-            let mut s = ResolvedSubject::resource(a, r, wd, res);
-            for sub in &mut s.subjects {
-                sub.mark_terminal(terminal);
-            }
-            s
-        }))
-    }
-    pub(crate) fn combined_resource(
-        &self,
-        a: &Action,
-        r: &Resource,
-        inv: Option<&Invocation>,
-        wd: Option<&Path>,
-    ) -> Mode {
-        let s = self.resolve(|res| {
-            let mut s = ResolvedSubject::resource(a, r, wd, res);
-            if let Some(inv) = inv {
-                s.subjects
-                    .extend(resolved_invocation_subjects(inv, wd, res));
-                s.read_only |= matches!(a, Action::Custom(_)) && inv.fallback == Mode::Allow;
-            }
-            s
-        });
-        self.decide(&s)
-    }
-    pub(super) fn deny_reason(&self, subjects: &[Subject]) -> Option<String> {
-        if self.trust == ProjectTrust::None {
-            return Some("project trust is set to none".into());
-        }
-        self.policy.deny_reason(self.mode, subjects)
-    }
     fn record_check(
         &self,
         checks: &mut SmallVec<[Check; 2]>,
@@ -602,14 +343,6 @@ impl CompiledPermissionSnapshot {
         if let Some(br) = bridge {
             self.record_check(checks, br, None, |s| group_key("", s, None, effect), true);
         }
-    }
-}
-
-fn own_decision(s: &ResolvedSubject, d: Mode) -> Mode {
-    if d == Mode::Ask && s.own_call && matches!(s.action, Action::Bash | Action::Tool) {
-        Mode::Allow
-    } else {
-        d
     }
 }
 
@@ -1051,42 +784,6 @@ fn read_grants(plane: &PermissionPlane, prev: Option<&Arc<SavedGrants>>) -> Arc<
     })
 }
 
-pub(crate) fn live_resource_rule(
-    current: &PolicyView,
-    generation: u64,
-    resources: &[(Action, Resource)],
-    a: &Action,
-    r: &Resource,
-    wd: Option<&Path>,
-    terminal: bool,
-) -> Option<Mode> {
-    let (cur_gen, plane) = current();
-    let policy = plane.current_policy();
-    let res = policy.resource_rule(plane.active_model(&policy), a, r, wd, terminal);
-    if matches!(res, None | Some(Mode::Ask))
-        && cur_gen == generation
-        && resources
-            .iter()
-            .any(|(aa, ar)| aa == a && same_resource(ar, r, wd))
-    {
-        Some(Mode::Allow)
-    } else {
-        res
-    }
-}
-
-pub(crate) fn live_combined_resource(
-    current: &PolicyView,
-    a: &Action,
-    r: &Resource,
-    inv: Option<&Invocation>,
-    wd: Option<&Path>,
-) -> Mode {
-    let (_, plane) = current();
-    let p = plane.current_policy();
-    p.combined_resource(plane.active_model(&p), a, r, inv, wd)
-}
-
 impl PermissionPlane {
     #[doc(hidden)]
     pub fn grep_resource_check(&self) -> impl Fn(&Resource) -> Mode + Send + Sync + 'static {
@@ -1266,16 +963,11 @@ fn group_key(
     }
 }
 
-fn web_origin(raw: &str) -> Option<String> {
-    let u = url::Url::parse(raw).ok()?;
-    matches!(u.scheme(), "http" | "https")
-        .then(|| format!("{}/*", u.origin().ascii_serialization()))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::tool::permission::PermissionPolicy;
     use crate::tool::permission::PermissionRuleSpec;
 
     #[test]

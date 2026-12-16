@@ -6,11 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::tool::{
-    path::{absolutize, display_path, normalize},
-    permission::{Action, PermissionError, PermissionPlane, Resource},
-    tool::ToolCtx,
-};
+use crate::tool::path::{absolutize, display_path, normalize};
 
 const ROOT_CACHE_TTL: Duration = Duration::from_millis(250);
 static ROOT_CANON_CACHE: LazyLock<RwLock<HashMap<PathBuf, (Instant, PathBuf)>>> =
@@ -69,9 +65,6 @@ impl ProjectScope {
             lexical_roots,
         }
     }
-    pub fn for_ctx(ctx: &ToolCtx) -> Self {
-        Self::new(&ctx.workdir, &ctx.roots)
-    }
     getters! { pub fn roots -> &[PathBuf]: |s| &s.roots; }
     pub fn contains(&self, path: &Path) -> bool {
         let c = self.workdir.join(path);
@@ -100,18 +93,6 @@ impl ProjectScope {
     }
     pub fn outside_directory_pattern(&self, d: &Path) -> String {
         display_path(&self.canonical(d).join("*"))
-    }
-    pub async fn authorize(
-        &self,
-        perm: &PermissionPlane,
-        p: &Path,
-        pat: impl FnOnce(&Self) -> String,
-    ) -> Result<(), PermissionError> {
-        if self.contains(p) {
-            return Ok(());
-        }
-        perm.assert(Action::ExternalDirectory, Resource::Path(pat(self)))
-            .await
     }
 }
 

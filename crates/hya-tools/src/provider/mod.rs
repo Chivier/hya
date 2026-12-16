@@ -1,4 +1,5 @@
 pub mod catalog_discovery;
+mod catalog_payload;
 pub mod dev;
 pub mod http;
 pub mod kinds;
@@ -11,6 +12,7 @@ pub mod proxy;
 pub mod registry;
 mod route;
 pub mod stream_error;
+mod transport;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -159,19 +161,19 @@ pub trait Protocol: Send + Sync {
         1
     }
     fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
-        catalog_discovery::models_resource_url(base, None).map(String::from)
+        catalog_payload::models_resource_url(base, None).map(String::from)
     }
     fn models_page_url(&self, ep: &str, cur: Option<&str>) -> Result<String, CatalogFailure> {
         cur.map_or_else(
             || Ok(ep.to_owned()),
-            |c| catalog_discovery::append_query(ep, "after_id", c),
+            |c| catalog_payload::append_query(ep, "after_id", c),
         )
     }
     fn models_next_cursor(&self, _: &serde_json::Value) -> Result<Option<String>, CatalogFailure> {
         Ok(None)
     }
     fn parse_models(&self, p: &serde_json::Value) -> Result<Vec<DiscoveredModel>, CatalogFailure> {
-        catalog_discovery::parse_rows(p, &catalog_discovery::RowShape::DATA)
+        catalog_payload::parse_rows(p, &catalog_payload::RowShape::DATA)
     }
     fn supports_prompt_cache(&self) -> bool {
         false

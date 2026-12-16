@@ -4,7 +4,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,9 +17,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::plugin::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 
-pub(crate) fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) use super::sync::lock;
 
 #[macro_export]
 #[doc(hidden)]
@@ -286,7 +284,8 @@ pub mod codec {
 }
 
 pub mod rpc {
-    use super::{codec::MAX_LINE_BYTES, lock};
+    use super::codec::MAX_LINE_BYTES;
+    use crate::plugin::sync::lock;
     use std::collections::HashMap;
     use std::future::Future;
     use std::sync::Mutex;

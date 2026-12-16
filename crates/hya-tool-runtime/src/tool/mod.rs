@@ -45,6 +45,7 @@ pub use permission::batch as permission_batch;
 pub mod post_write;
 pub mod project_scope;
 pub mod rewrite;
+mod scheme;
 mod session_permission_mode;
 pub use session_permission_mode::SessionPermissionMode;
 mod skill;

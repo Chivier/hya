@@ -9,6 +9,7 @@ pub mod messages;
 mod native_capability;
 pub mod permission_bridge;
 pub mod protocol;
+mod sync;
 
 pub use client::{
     ChildGuard, DEFAULT_CALL_TIMEOUT, INITIALIZE_TIMEOUT, PluginClient, ProviderStreamFrame,

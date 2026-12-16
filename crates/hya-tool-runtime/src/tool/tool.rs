@@ -624,3 +624,9 @@ impl ToolRegistrySnapshot {
         v
     }
 }
+
+impl super::ProjectScope {
+    pub fn for_ctx(ctx: &ToolCtx) -> Self {
+        Self::new(&ctx.workdir, &ctx.roots)
+    }
+}
