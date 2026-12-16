@@ -89,10 +89,10 @@ export class Room extends DurableObject {
   async webSocketMessage(ws, data) {
     try {
       const a = state(ws);
-      if (!a || a.busy || (a.until && a.until <= Date.now()) || data.length > 32 || data.byteLength > 262150)
+      if (!a || (a.until && a.until <= Date.now()) || data.length > 32 || data.byteLength > 262150)
         throw Error("invalid");
       if (typeof data === "string") {
-        if (!a.active || a.kind === "host") throw Error("unexpected ack");
+        if (a.busy || !a.active || a.kind === "host") throw Error("unexpected ack");
         const peer = this.peer(a);
         const b = state(peer);
         b.ack = credit(data, b.ack, b.sent);
@@ -101,8 +101,11 @@ export class Room extends DurableObject {
         return;
       }
       const [tag, payload] = unpack(new Uint8Array(data));
+      // A host probe only sends a pong. It can run while an update awaits
+      // signature verification without overwriting that update's attachment.
+      if (a.kind === "host" && a.active && tag === 2) return this.heartbeat(ws, 3, payload);
+      if (a.busy) throw Error("busy");
       if (a.kind === "host") {
-        if (a.active && tag === 2) return this.heartbeat(ws, 3, payload);
         if (payload.length > 160) throw Error("control");
         save(ws, { ...a, busy: true });
         await this.register(ws, a, tag, payload);

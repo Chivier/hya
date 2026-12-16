@@ -62,21 +62,38 @@ pub(in crate::server::v2) async fn frames(
         (convert::StreamScope::Global { interactions_only }, None)
     };
     let cancel = p.cancel.clone().cancelled_owned();
-    Ok(convert::frame_stream(st.clone(),route,since,watch)
+    Ok(convert::frame_stream(st.clone(), route, since, watch)
         .take_until(cancel)
-        .filter_map(move |mut frame|{
-            let (st,p,session)=(st.clone(),p.clone(),session.clone());
-            async move{
-                if !p.valid(){return None;}
+        .filter_map(move |(mut frame, deleted_project)| {
+            let (st, p, session) = (st.clone(), p.clone(), session.clone());
+            async move {
+                if !p.valid() {
+                    return None;
+                }
                 match frame.frame.as_mut()? {
-                    Frame::Resync(_)=>Some(frame),
-                    Frame::Event(event)=>{
-                        if event.session.is_empty() || !sanitize(event) {return None;}
-                        if session.as_ref().is_some_and(|id| event.session != *id) { return None; }
-                        let scope=Scope::load(&st,&p).await.ok()?;
-                        if !matches!((&scope,&event.payload),
-                            (Scope::Sessions(ids),Some(P::SessionDeleted(_))) if ids.contains(&event.session)) {
-                            scope.check(&st,&event.session).await.ok()?;
+                    Frame::Resync(_) => Some(frame),
+                    Frame::Event(event) => {
+                        if event.session.is_empty()
+                            || !sanitize(event)
+                            || session.as_ref().is_some_and(|id| event.session != *id)
+                        {
+                            return None;
+                        }
+                        let scope = Scope::load(&st, &p).await.ok()?;
+                        if matches!(event.payload, Some(P::SessionDeleted(_))) {
+                            // The projection is gone. Use the placement captured
+                            // at deletion, or the grant's explicit session set.
+                            let allowed = match scope {
+                                Scope::Sessions(ids) => ids.contains(&event.session),
+                                Scope::Project(project) => {
+                                    deleted_project? == super::v2::parse_project(&project).ok()?
+                                }
+                            };
+                            if !allowed {
+                                return None;
+                            }
+                        } else {
+                            scope.check(&st, &event.session).await.ok()?;
                         }
                         Some(frame)
                     }

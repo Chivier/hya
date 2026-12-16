@@ -19,7 +19,7 @@ use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as
 use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
 use hya_native_v3_wire::domain::{
     CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId,
-    PartId, Role, SessionId, SessionKind, TokenUsage, ToolPartState,
+    PartId, ProjectId, Role, SessionId, SessionKind, TokenUsage, ToolPartState,
 };
 use serde_json::Value as J;
 use tokio::sync::broadcast::{
@@ -1333,23 +1333,26 @@ async fn handle_pending(
     }
 }
 
+/// Carry a deleted session's last known project up to the visitor filter.
+/// This routing information is never serialized into the public frame.
 pub(crate) fn frame_stream(
     st: ServerState,
     scope: StreamScope,
     since_seq: u64,
     watching: Option<WatchGuard>,
-) -> impl Stream<Item = pb::StreamFrame> {
+) -> impl Stream<Item = (pb::StreamFrame, Option<ProjectId>)> {
     let sub = SubState::new(st, scope, since_seq, watching);
     futures::stream::unfold(sub, |mut s| async move {
         if s.done {
             return None;
         }
         loop {
+            let mut deleted_project = None;
             let out: Option<pb::StreamFrame> = tokio::select! {
                 biased;
                 () = &mut s.closed => {
                     s.done = true;
-                    return s.st.streams.reason().map(|r| (notice_frame("", P::ServerStopping(pb::ServerStopping { reason: r.as_str().into() })), s));
+                    return s.st.streams.reason().map(|r| ((notice_frame("", P::ServerStopping(pb::ServerStopping { reason: r.as_str().into() })), None), s));
                 }
                 res = s.catalogs.recv(), if s.open[4] => match res {
                     Ok(v) => Some(catalog_frame(&v)),
@@ -1361,7 +1364,12 @@ pub(crate) fn frame_stream(
                     Err(RecvError::Closed) => { s.open[5] = false; None }
                 },
                 res = s.sessions.recv(), if s.open[6] => match res {
-                    Ok(n) => Some(session_list_frame(n)),
+                    Ok(n) => {
+                        if let SessionListNotice::Deleted { project, .. } = n {
+                            deleted_project = project;
+                        }
+                        Some(session_list_frame(n))
+                    }
                     Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
                     Err(RecvError::Closed) => { s.open[6] = false; None }
                 },
@@ -1438,7 +1446,7 @@ pub(crate) fn frame_stream(
                 else => return None,
             };
             if let Some(frame) = out {
-                return Some((frame, s));
+                return Some(((frame, deleted_project), s));
             }
         }
     })
@@ -1610,7 +1618,7 @@ fn session_list_frame(n: SessionListNotice) -> pb::StreamFrame {
                 ..Default::default()
             }),
         ),
-        SessionListNotice::Deleted { session } => notice_frame(
+        SessionListNotice::Deleted { session, .. } => notice_frame(
             &session.to_string(),
             P::SessionDeleted(pb::SessionDeleted {}),
         ),

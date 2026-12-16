@@ -1085,6 +1085,25 @@ async fn v2_relay_and_host_guard_suite_2() {
     relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots().await;
 }
 
+async fn visitor_channel(
+    device: &hya_backend::relay_net::device::Device,
+    ticket: &str,
+) -> tonic::transport::Channel {
+    let slot = Arc::new(std::sync::Mutex::new(Some(
+        device.open(ticket).await.unwrap(),
+    )));
+    tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let io = slot.lock().unwrap().take();
+            async move {
+                io.map(TokioIo::new)
+                    .ok_or_else(|| std::io::Error::other("used"))
+            }
+        }))
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
     use hya_api::sdk::Sdk;
@@ -1126,9 +1145,7 @@ async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
         .unwrap();
     let device = Device::new("Test".into()).unwrap();
     let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
-    let slot = Arc::new(std::sync::Mutex::new(Some(
-        device.open(&grant.ticket).await.unwrap(),
-    )));
+    let channel = visitor_channel(&device, &grant.ticket).await;
     assert!(
         Device::new("Other".into())
             .unwrap()
@@ -1136,16 +1153,6 @@ async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
             .await
             .is_err()
     );
-    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
-        .connect_with_connector(tower::service_fn(move |_| {
-            let io = slot.lock().unwrap().take();
-            async move {
-                io.map(TokioIo::new)
-                    .ok_or_else(|| std::io::Error::other("used"))
-            }
-        }))
-        .await
-        .unwrap();
     let mut remote = pb::remote_access_client::RemoteAccessClient::new(channel.clone());
     let me = remote
         .get_remote_principal(pb::RemoteEmpty {})
@@ -1233,6 +1240,138 @@ async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
     sdk.set_remote_settings(&pb::RemoteSettings::default())
         .await
         .unwrap();
+    b.relay.shutdown().await;
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn project_visitor_receives_only_its_own_deletions() {
+    use hya_api::sdk::Sdk;
+    use hya_backend::relay_net::device::Device;
+    use pb::{stream_event::Payload, stream_frame::Frame};
+
+    let proxy = Relay::start().await;
+    let b = backend(host_config(None)).await;
+    let sdk = Sdk::for_local_daemon(&b.local, "").unwrap();
+    sdk.set_remote_settings(&pb::RemoteSettings {
+        enabled: true,
+        relay_provider: "server".into(),
+        endpoint: proxy.url(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let create = |dir: &std::path::Path| {
+        sdk.create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(dir.to_string_lossy().into()),
+            ..Default::default()
+        })
+    };
+    let keep = create(&b.dir).await.unwrap();
+    let doomed = create(&b.dir).await.unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let outside = create(other.path()).await.unwrap();
+    assert!(!keep.project_id.is_empty());
+    assert_eq!(keep.project_id, doomed.project_id);
+    assert_ne!(outside.project_id, doomed.project_id);
+    let offer = sdk
+        .create_pairing(&pb::CreatePairingRequest {
+            role: pb::RemoteRole::Visitor as i32,
+            scope: Some(pb::RemoteScope {
+                resource: Some(pb::remote_scope::Resource::ProjectId(keep.project_id)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let device = Device::new("Test".into()).unwrap();
+    let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
+    let channel = visitor_channel(&device, &grant.ticket).await;
+    let mut stream = pb::events_client::EventsClient::new(channel)
+        .stream_global_events(pb::StreamGlobalEventsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+
+    // The ordered notice stream must skip the first deletion and deliver the second.
+    sdk.delete_session(&outside.id).await.unwrap();
+    sdk.delete_session(&doomed.id).await.unwrap();
+    let first = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = stream.message().await.unwrap().unwrap();
+            if let Some(Frame::Event(ev)) = frame.frame
+                && matches!(ev.payload, Some(Payload::SessionDeleted(_)))
+            {
+                break ev.session;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, doomed.id);
+    b.relay.shutdown().await;
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn editing_a_disabled_grant_does_not_open_a_room() {
+    use hya_api::sdk::Sdk;
+    use hya_backend::relay_net::device::Device;
+
+    let proxy = Relay::start().await;
+    let b = backend(host_config(None)).await;
+    let sdk = Sdk::for_local_daemon(&b.local, "").unwrap();
+    let settings = pb::RemoteSettings {
+        enabled: true,
+        relay_provider: "server".into(),
+        endpoint: proxy.url(),
+        ..Default::default()
+    };
+    sdk.set_remote_settings(&settings).await.unwrap();
+    let session = sdk
+        .create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(b.dir.to_string_lossy().into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let offer = sdk
+        .create_pairing(&pb::CreatePairingRequest {
+            role: pb::RemoteRole::Visitor as i32,
+            scope: Some(pb::RemoteScope {
+                resource: Some(pb::remote_scope::Resource::SessionId(session.id)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let device = Device::new("Test".into()).unwrap();
+    let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
+    drop(device.open(&grant.ticket).await.unwrap());
+    sdk.set_remote_settings(&pb::RemoteSettings::default())
+        .await
+        .unwrap();
+    let before = sdk.remote_devices().await.unwrap().grants.remove(0);
+    let update = pb::UpdateGrantRequest {
+        id: grant.id,
+        expected_revision: before.revision,
+        allow_bash: Some(true),
+        ..Default::default()
+    };
+    let changed = sdk.update_remote_grant(&update).await.unwrap();
+    assert_eq!(changed.revision, before.revision + 1);
+    assert!(changed.allow_bash);
+    assert!(sdk.update_remote_grant(&update).await.is_err());
+    let status = sdk.remote_status().await.unwrap();
+    assert!(!status.enabled);
+    assert_eq!(status.connected_rooms, 0);
+    sdk.set_remote_settings(&settings).await.unwrap();
+    assert_eq!(sdk.remote_devices().await.unwrap().grants, vec![changed]);
+    drop(device.open(&grant.ticket).await.unwrap());
     b.relay.shutdown().await;
     proxy.stop().await;
 }

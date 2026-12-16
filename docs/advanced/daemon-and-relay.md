@@ -145,6 +145,10 @@ hya remote update GRANT_ID --revision 1 --allow-bash false
 hya remote revoke-grant GRANT_ID
 ```
 
+You can update a visitor grant while remote access is disabled. The update
+increments its revision and leaves remote access off. The next
+`hya remote enable` uses the updated grant.
+
 An **owner** can use the daemon's normal sessions, tools and configuration.
 Remote controls start locked. An explicit unlock protects against accidental
 changes for one device session. In Desktop it lasts up to five minutes.
