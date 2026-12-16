@@ -233,7 +233,7 @@ impl RuntimePermissions {
 
 impl ProjectScopeRefresh {
     #[cfg(test)]
-    pub(crate) fn path_updates(&self) -> u64 {
+    fn path_updates(&self) -> u64 {
         self.changes
             .path_updates
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1194,4 +1194,48 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             lines
         })
     }
+}
+
+#[test]
+fn unchanged_scope_watches_preserve_input_generation() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    let _env = super::test_env::StableEnvGuard::new();
+    // Watch a fresh scope without generating filesystem events during setup.
+    // FSEvents can deliver a fixture's earlier mkdir/config writes after watch().
+    let dir = &std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(dir.join("registry.sqlite3"))
+            .with_config_file(dir.join("config.toml")),
+    ));
+    for scope in [
+        CatalogScope::Global,
+        CatalogScope::Directory(dir.to_owned()),
+    ] {
+        refresh.watch_scope(&runtime, &scope, dir);
+        let generation = refresh.input_generation();
+        let updates = refresh.path_updates();
+        assert!(updates > 0);
+        for _ in 0..10 {
+            refresh.watch_scope(&runtime, &scope, dir);
+            assert_eq!(refresh.path_updates(), updates);
+            assert_eq!(refresh.input_generation(), generation);
+        }
+        // A real invalidation must still be observed. On macOS this re-resolves
+        // symlink destinations exactly once, even when the logical paths are unchanged.
+        refresh.invalidate_inputs();
+        let invalidated = refresh.input_generation();
+        assert_ne!(invalidated, generation);
+        refresh.watch_scope(&runtime, &scope, dir);
+        let expected = updates + u64::from(cfg!(target_os = "macos"));
+        assert_eq!(refresh.path_updates(), expected);
+        refresh.watch_scope(&runtime, &scope, dir);
+        assert_eq!(refresh.path_updates(), expected);
+        assert_eq!(refresh.input_generation(), invalidated);
+    }
+    Ok(())
 }

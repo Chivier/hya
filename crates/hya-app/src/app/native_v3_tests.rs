@@ -761,36 +761,6 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
 }
 
 #[tokio::test]
-async fn unchanged_scope_watches_preserve_input_generation() {
-    use crate::app::project_scope::ProjectScopeRefresh;
-    use crate::engine::{CatalogScope, RuntimeCatalogRefresh};
-
-    let f = Fixture::build_without_direct_load().await;
-    // HYA_HOME selects the user skill roots watched below.
-    let _env = crate::app::test_env::StableEnvGuard::new();
-    let dir = f._dir.path();
-    let runtime = f.engine.runtime_registry();
-    let refresh = ProjectScopeRefresh::new(Arc::new(
-        InstalledBundleRefresh::new(dir.join("registry.sqlite3"))
-            .with_config_file(dir.join("config.toml")),
-    ));
-    for scope in [
-        CatalogScope::Global,
-        CatalogScope::Directory(dir.to_owned()),
-    ] {
-        refresh.watch_scope(&runtime, &scope, dir);
-        let generation = refresh.input_generation();
-        let updates = refresh.path_updates();
-        assert!(updates > 0);
-        for _ in 0..10 {
-            refresh.watch_scope(&runtime, &scope, dir);
-            assert_eq!(refresh.path_updates(), updates);
-            assert_eq!(refresh.input_generation(), generation);
-        }
-    }
-}
-
-#[tokio::test]
 async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
