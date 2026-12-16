@@ -1342,6 +1342,47 @@ async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn fork_rejects_only_cuts_including_an_unfinished_reply() {
+    let gate = Arc::new(Semaphore::new(0));
+    let entered = Arc::new(Semaphore::new(0));
+    let provider = GatedProvider::with_entered(gate.clone(), entered.clone());
+    let app = router(state_with_provider(provider).await.build());
+    let session = create_session(&app, &std::env::temp_dir()).await;
+    let uri = format!("/v2/sessions/{session}/fork");
+    let turn = start_turn(&app, &session, json!({"prompt": {"text": "mid-turn"}})).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    for body in [json!({}), json!({"untilSeq": u64::MAX.to_string()})] {
+        assert_err(
+            post(&app, &uri, body).await,
+            StatusCode::CONFLICT,
+            "session_busy",
+        );
+    }
+    let messages = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
+    let cut = ok_post(
+        &app,
+        &uri,
+        json!({"messageId": messages["messages"][0]["id"]}),
+    )
+    .await;
+    assert_eq!(cut["promptText"], "mid-turn");
+
+    gate.add_permits(1);
+    assert_eq!(
+        wait_turn(&app, &session, &turn).await["finish"],
+        "FINISH_REASON_STOP"
+    );
+    let head = ok_post(&app, &uri, json!({})).await;
+    let fork = id_str(&head["session"]["id"]);
+    let copied = ok_get(&app, &format!("/v2/sessions/{fork}/messages")).await;
+    assert_eq!(copied["messages"][1]["finish"], "FINISH_REASON_STOP");
+}
+
 async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
     let (app, engine, dir) =
         edit_fixture("v1-fork", [write_turn("one"), write_turn("two")].concat()).await;
@@ -1795,6 +1836,7 @@ async fn v2_sessions_lifecycle_suite_3() {
 #[tokio::test]
 async fn v2_sessions_lifecycle_suite_4() {
     revert_hides_turns_restores_files_commits_and_maps_errors().await;
+    fork_rejects_only_cuts_including_an_unfinished_reply().await;
     fork_copies_head_or_cut_preserves_metadata_and_maps_errors().await;
     restart_prestart_cancel_failure_and_chained_restore().await;
     undo_after_interruption_drops_pending_restore().await;
