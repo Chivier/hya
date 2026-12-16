@@ -30,6 +30,7 @@ mod summary;
 mod tool_completion;
 mod tool_error;
 mod turn;
+mod turn_cache;
 mod turn_end;
 mod turn_failure;
 mod turn_gate;
@@ -243,7 +244,7 @@ fn model_fallbacks(
 #[derive(Clone)]
 pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
-    turn_caches: Arc<turn::TurnCaches>,
+    turn_caches: Arc<turn_cache::TurnCaches>,
     store: Arc<dyn EngineStorage>,
     projects: Arc<dyn ProjectCatalog>,
     preferences: Arc<dyn EffortPreferences>,

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use hya_domain::domain::context::ReasoningReplayPolicy;
@@ -1741,14 +1741,7 @@ impl SessionEngine {
                     (a, agents, res)
                 }
                 None => {
-                    if g_text.is_none() && root_sc_tools.is_empty() {
-                        cached_bound_agent_resources(
-                            &self.turn_caches,
-                            agent,
-                            bound_agent.as_str(),
-                            &binding,
-                        )?
-                    } else {
+                    let build = || {
                         let (a, res) = effective_agent_for_binding_with_sidecar_tools(
                             agent,
                             bound_agent.as_str(),
@@ -1756,7 +1749,13 @@ impl SessionEngine {
                             g_text,
                             &root_sc_tools,
                         )?;
-                        (a, agent_roster(&binding, bound_agent.as_str())?, res)
+                        Ok((a, agent_roster(&binding, bound_agent.as_str())?, res))
+                    };
+                    if g_text.is_none() && root_sc_tools.is_empty() {
+                        self.turn_caches
+                            .agent(agent, bound_agent.as_str(), &binding, build)?
+                    } else {
+                        build()?
                     }
                 }
             };
@@ -2086,169 +2085,20 @@ impl SessionEngine {
                 res, &vis, code_tool, m,
             ));
         }
-        if matches!(vis, ToolVisibilityOutcome::Preserve) {
-            let key = (
-                Arc::as_ptr(res) as usize,
-                m.as_str().to_owned(),
-                code_tool.map(|c| (c.name.to_string(), c.exclusive)),
-            );
-            let res_weak = Arc::downgrade(res);
-            if let Some(hit) = self
-                .turn_caches
-                .offered
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&key)
-                .filter(|e| e.res.ptr_eq(&res_weak) && e.res.strong_count() > 0)
-                .map(|e| e.tools.clone())
-            {
-                return hit;
-            }
+        let build = || {
             let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
             tools.extend([
                 kernel::tools::rewrite_schema(),
                 kernel::tools::todo_schema(),
             ]);
-            let mut cache = self
-                .turn_caches
-                .offered
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.len() >= 64 {
-                cache.clear();
-            }
-            cache.insert(
-                key,
-                CachedOfferedTools {
-                    res: res_weak,
-                    tools: tools.clone(),
-                },
-            );
-            return tools;
+            tools
+        };
+        if matches!(vis, ToolVisibilityOutcome::Preserve) {
+            self.turn_caches.offered(res, m, code_tool, build)
+        } else {
+            build()
         }
-        let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
-        tools.extend([
-            kernel::tools::rewrite_schema(),
-            kernel::tools::todo_schema(),
-        ]);
-        tools
     }
-}
-
-struct CachedOfferedTools {
-    res: std::sync::Weak<CompiledResourceView>,
-    tools: Vec<ToolSchema>,
-}
-
-type OfferedToolsKey = (usize, String, Option<(String, bool)>);
-
-// Retain templates only for the lifetime of this engine family. Separate engines
-// can share a catalog without sharing prompts, agent bindings or offered tools.
-#[derive(Default)]
-pub(super) struct TurnCaches {
-    offered: RwLock<HashMap<OfferedToolsKey, CachedOfferedTools>>,
-    agents: RwLock<HashMap<BoundAgentKey, CachedBoundAgent>>,
-    prompts: RwLock<HashMap<u64, CachedPromptMeta>>,
-}
-
-#[cfg(test)]
-impl TurnCaches {
-    pub(super) fn counts(&self) -> (usize, usize, usize) {
-        (
-            self.agents
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            self.offered
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            self.prompts
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-        )
-    }
-}
-
-struct CachedBoundAgent {
-    input: AgentSpec,
-    effective: AgentSpec,
-    roster: Arc<[crate::tool::AgentDef]>,
-    resources: Arc<CompiledResourceView>,
-}
-
-type BoundAgentKey = (
-    u64,
-    u64,
-    PathBuf,
-    crate::engine::catalog_scope::ScopeKey,
-    String,
-);
-
-fn same_agent_spec(a: &AgentSpec, b: &AgentSpec) -> bool {
-    a.name == b.name
-        && a.model == b.model
-        && a.system_prompt == b.system_prompt
-        && a.workdir == b.workdir
-        && a.reasoning == b.reasoning
-}
-
-type BoundAgentResources = (
-    AgentSpec,
-    Arc<[crate::tool::AgentDef]>,
-    Arc<CompiledResourceView>,
-);
-
-fn cached_bound_agent_resources(
-    caches: &TurnCaches,
-    agent: &AgentSpec,
-    bound_agent: &str,
-    binding: &TurnBinding,
-) -> Result<BoundAgentResources, CoreError> {
-    let key = (
-        binding.binding_revision(),
-        binding.generation().get(),
-        binding.workdir().to_path_buf(),
-        binding.scope().key().clone(),
-        bound_agent.to_owned(),
-    );
-    if let Some(hit) = caches
-        .agents
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .filter(|e| same_agent_spec(&e.input, agent))
-        .map(|e| {
-            (
-                e.effective.clone(),
-                Arc::clone(&e.roster),
-                Arc::clone(&e.resources),
-            )
-        })
-    {
-        return Ok(hit);
-    }
-    let (eff, res) =
-        effective_agent_for_binding_with_sidecar_tools(agent, bound_agent, binding, None, &[])?;
-    let roster = agent_roster(binding, bound_agent)?;
-    let mut cache = caches
-        .agents
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= 64 {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        CachedBoundAgent {
-            input: agent.clone(),
-            effective: eff.clone(),
-            roster: Arc::clone(&roster),
-            resources: Arc::clone(&res),
-        },
-    );
-    Ok((eff, roster, res))
 }
 
 struct PromptContext {
@@ -2268,34 +2118,6 @@ struct RoundPrompt {
     overhead_tokens: usize,
 }
 
-struct CachedPromptMeta {
-    generation: ConfigGeneration,
-    tokenizer: String,
-    system: String,
-    tools: Vec<ToolSchema>,
-    digests: (String, String),
-    overhead_tokens: usize,
-}
-
-fn prompt_meta_key(
-    generation: ConfigGeneration,
-    tokenizer: &str,
-    system: &str,
-    tools: &[ToolSchema],
-) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    generation.get().hash(&mut h);
-    tokenizer.hash(&mut h);
-    system.hash(&mut h);
-    tools.len().hash(&mut h);
-    for t in tools {
-        t.name.as_str().hash(&mut h);
-        t.description.len().hash(&mut h);
-    }
-    h.finish()
-}
-
 impl RoundPrompt {
     fn new(
         generation: ConfigGeneration,
@@ -2307,49 +2129,18 @@ impl RoundPrompt {
         engine: &SessionEngine,
     ) -> Result<Self, CoreError> {
         let acc = &engine.token_accounting;
-        let tokenizer = acc.tokenizer().name();
-        let key = prompt_meta_key(generation, tokenizer, &system, &tools);
-        let cached = engine
-            .turn_caches
-            .prompts
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .filter(|e| {
-                e.generation == generation
-                    && e.tokenizer == tokenizer
-                    && e.system == system
-                    && e.tools == tools
-            })
-            .map(|e| (e.digests.clone(), e.overhead_tokens));
-        let (digests, overhead_tokens) = match cached {
-            Some(hit) => hit,
-            None => {
+        let (digests, overhead_tokens) = engine.turn_caches.prompt(
+            generation,
+            acc.tokenizer().name(),
+            &system,
+            &tools,
+            || {
                 let digests = messages::prompt_digests(&system, &tools)?;
                 let overhead_tokens =
                     acc.estimate_request(&[], Some(&system), &tools, ReasoningReplayPolicy::None);
-                let mut cache = engine
-                    .turn_caches
-                    .prompts
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cache.len() >= 64 {
-                    cache.clear();
-                }
-                cache.insert(
-                    key,
-                    CachedPromptMeta {
-                        generation,
-                        tokenizer: tokenizer.to_owned(),
-                        system: system.clone(),
-                        tools: tools.clone(),
-                        digests: digests.clone(),
-                        overhead_tokens,
-                    },
-                );
-                (digests, overhead_tokens)
-            }
-        };
+                Ok((digests, overhead_tokens))
+            },
+        )?;
         Ok(Self {
             generation,
             model,
