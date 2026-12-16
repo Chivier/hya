@@ -118,23 +118,17 @@ pub(crate) mod package {
             Err(e) => Err(io_err(p, e)),
         }
     }
-    fn lone_package(dir: &Path) -> Result<Option<PathBuf>, BundleError> {
-        let Some(mut it) = unless_gone(dir, fs::read_dir(dir))? else {
+    // A concurrent cleaner may remove the directory even after read_dir
+    // succeeds. Propagate errors from both reads to the same NotFound check.
+    fn lone_package(dir: &Path) -> io::Result<Option<PathBuf>> {
+        let mut it = fs::read_dir(dir)?;
+        let Some(first) = it.next().transpose()? else {
             return Ok(None);
         };
-        let Some(first) = it.next() else {
-            return Ok(None);
-        };
-        let first = io_at(dir, first)?;
-        if it.next().transpose().map_err(|e| io_err(dir, e))?.is_some()
-            || first.file_name().to_str() != Some(STAGED_FILE)
-        {
+        if it.next().transpose()?.is_some() || first.file_name().to_str() != Some(STAGED_FILE) {
             return Ok(None);
         }
-        let fp = first.path();
-        Ok(unless_gone(&fp, fs::symlink_metadata(&fp))?
-            .is_some_and(|m| m.file_type().is_file())
-            .then_some(fp))
+        Ok(Some(first.path()))
     }
     pub fn cleanup_orphaned_staging(root: &Path) -> Result<(), BundleError> {
         let Some(entries) = unless_gone(root, fs::read_dir(root))? else {
@@ -152,7 +146,12 @@ pub(crate) mod package {
             {
                 continue;
             }
-            let Some(fp) = lone_package(&dir)? else {
+            let Some(fp) = unless_gone(&dir, lone_package(&dir))?.flatten() else {
+                continue;
+            };
+            if !unless_gone(&fp, fs::symlink_metadata(&fp))?
+                .is_some_and(|m| m.file_type().is_file())
+            {
                 continue;
             };
             let Some(f) = unless_gone(&fp, OpenOptions::new().read(true).write(true).open(&fp))?
