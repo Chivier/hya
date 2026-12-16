@@ -11,7 +11,6 @@ use serde::Deserialize;
 use toml::Value as TV;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
-use crate::app::bundle_config as bc;
 use crate::app::files::{atomic_replace, env_path, lock_for, stage_replace};
 use crate::app::provider_kinds::ProviderKinds;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
@@ -319,9 +318,6 @@ impl EngineSettings {
     pub(crate) fn load_at(p: &Path) -> anyhow::Result<Self> {
         Ok(load_existing_layers(p, &[])?.settings)
     }
-    pub(crate) fn load_existing_at(p: &Path) -> anyhow::Result<Self> {
-        Self::load_at(p)
-    }
     pub fn set_builtin_bundles(&mut self, s: BuiltinBundleSelection) {
         self.file.bundles.builtin = s;
     }
@@ -354,16 +350,6 @@ impl EngineSettings {
             p.wait_timeout = Duration::from_millis(u64::from(ms.get()));
         }
         p
-    }
-    #[must_use]
-    pub fn bundle_config_json(&self, id: &str) -> serde_json::Value {
-        bc::BundleConfigResolver::new(self.resolved_config_file(), BTreeMap::new())
-            .with_inline(self.file.bundles.inline.clone())
-            .read(id)
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, bundle_id = id, "read bundle configuration");
-                serde_json::Value::Null
-            })
     }
     pub(crate) fn agents(
         &self,
@@ -520,7 +506,7 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
         "config.toml requires schema_version = 3"
     );
     for id in f.bundles.inline.keys() {
-        crate::app::bundle_config::split_bundle_id(id)?;
+        split_bundle_id(id)?;
     }
     if let Some(j) = f.tools.as_ref().and_then(|t| t.code.judge.as_ref()) {
         ensure!(
@@ -955,12 +941,12 @@ pub(crate) fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()
                     "project bundles.builtin cannot change the built-in profile or disable built-in bundles"
                 );
                 for en in &sel.enable {
-                    bc::split_bundle_id(en).with_context(|| {
+                    split_bundle_id(en).with_context(|| {
                         format!("invalid project bundles.builtin.enable identity {en:?}")
                     })?;
                 }
             } else {
-                bc::split_bundle_id(id)?;
+                split_bundle_id(id)?;
                 ensure!(
                     v.is_table(),
                     "project bundle {id:?} settings must be a table"
@@ -1212,8 +1198,25 @@ fn load_layers_from_base(
     })
 }
 
+pub(super) fn user_bundle_config_root(cfg: &Path) -> PathBuf {
+    cfg.parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("bundles")
+}
+
+pub(super) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> {
+    if crate::bundle::validation::is_bundle_identity(id)
+        && let Some((ns, n)) = id.split_once('/')
+        && !matches!(ns, "." | "..")
+        && !matches!(n, "." | "..")
+    {
+        return Ok((ns, n));
+    }
+    anyhow::bail!("invalid bundle identity `{id}`; expected ASCII <namespace>/<name>")
+}
+
 fn add_external_bundles(cfg: &Path, r: &mut EffectiveConfigReport) -> anyhow::Result<()> {
-    let root = bc::user_bundle_config_root(cfg);
+    let root = user_bundle_config_root(cfg);
     let nss = match std::fs::read_dir(&root) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1234,7 +1237,7 @@ fn add_external_bundles(cfg: &Path, r: &mut EffectiveConfigReport) -> anyhow::Re
                 ns.file_name().to_string_lossy(),
                 p.file_stem().unwrap_or_default().to_string_lossy()
             );
-            if bc::split_bundle_id(&id).is_err() {
+            if split_bundle_id(&id).is_err() {
                 continue;
             }
             let Some(ext) = read_table(&p)? else { continue };

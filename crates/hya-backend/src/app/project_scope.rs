@@ -286,10 +286,7 @@ impl ProjectScopeRefresh {
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
             (cfg.with_file_name("profiles"), WatchPath::Tree),
-            (
-                crate::app::bundle_config::user_bundle_config_root(cfg),
-                WatchPath::Tree,
-            ),
+            (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
             (reg.to_owned(), WatchPath::File),
             (PathBuf::from(wal), WatchPath::File),
         ];
@@ -856,7 +853,7 @@ impl ProjectScopeRefresh {
             self.installed.config_file().to_path_buf(),
             BTreeMap::from([(id, dir.to_path_buf())]),
         )
-        .with_inline(inline.clone());
+        .with_inline(inline);
         published.sources = crate::plugin::child_io::io_tasks::scope(
             self.installed.io_tasks(),
             compose(
