@@ -1263,13 +1263,6 @@ impl ServerState {
     pub(crate) async fn require_session(&self, s: SessionId) -> Result<(), ApiError> {
         Ok(self.sessions().require(s).await?)
     }
-    pub(crate) async fn require_proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
-        let p = self.proj(s).await?;
-        if p.session.id.is_none() {
-            return Err(ApiError::session_not_found(&s.to_string()));
-        }
-        Ok(p)
-    }
     pub(crate) async fn require_proj_core(
         &self,
         s: SessionId,

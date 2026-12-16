@@ -29,7 +29,6 @@ hya-daemon = { workspace = true }
 hya-domain.workspace = true
 hya-engine = { workspace = true }
 hya-install-layout.workspace = true
-hya-plugin-host.workspace = true
 hya-providers.workspace = true
 hya-relay-net = { workspace = true }
 hya-session.workspace = true

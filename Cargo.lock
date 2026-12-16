@@ -2272,7 +2272,6 @@ dependencies = [
  "hya-domain",
  "hya-engine",
  "hya-install-layout",
- "hya-plugin-host",
  "hya-providers",
  "hya-relay-net",
  "hya-session",

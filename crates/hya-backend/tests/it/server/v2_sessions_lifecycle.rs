@@ -1136,7 +1136,7 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
             session: session.clone(),
             peers: vec![pb::SessionMcpPeer {
                 name: "peerA".into(),
-                url,
+                url: url.clone(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1159,6 +1159,49 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
     assert!(!has_peer_tool().await, "the first stream is still open");
     drop(first);
     drop(empty);
+
+    // Release the current lease by closing its stream, without a replacement.
+    let mut current = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            session: session.clone(),
+            peers: vec![pb::SessionMcpPeer {
+                name: "peerA".into(),
+                url: url.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.message().await.unwrap().unwrap().session, session);
+    assert!(has_peer_tool().await);
+    drop(current);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while has_peer_tool().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("stream closure must release session tools");
+
+    // Admission with only a directory creates a new, independently scoped session.
+    let mut created = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            workdir: workdir.to_string_lossy().into_owned(),
+            peers: vec![pb::SessionMcpPeer {
+                name: "peerA".into(),
+                url,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let other = created.message().await.unwrap().unwrap().session;
+    assert_ne!(other, session);
+    assert!(session_exists(&app, &other).await);
+    assert!(!has_peer_tool().await);
+    drop(created);
 
     for (request, expected) in [
         (

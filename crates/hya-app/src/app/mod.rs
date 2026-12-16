@@ -34,6 +34,7 @@ pub mod installed_source;
 pub use host_runtime::HostControls;
 pub mod installed_bundle_refresh;
 mod job_sink;
+pub mod mcp;
 pub mod model_cache;
 #[cfg(unix)]
 mod native_generation;

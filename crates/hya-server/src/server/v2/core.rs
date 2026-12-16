@@ -151,7 +151,7 @@ pub(super) async fn reload_session(
             target_url,
         }));
     } else {
-        st.sessions().rebind(s,req.force_cancel).await?
+        st.sessions().rebind(s, req.force_cancel).await?
     };
     if req.refresh_context {
         st.sessions().refresh_context(s).await?;
