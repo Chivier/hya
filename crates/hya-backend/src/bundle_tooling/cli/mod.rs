@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 
 pub(crate) mod install;
 pub(crate) mod retirement;
-pub(crate) use install::confirm;
+use super::admin::install_policy;
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WriteScope {
@@ -237,13 +237,6 @@ impl ReadScope {
 
 pub(crate) fn check(ok: bool, msg: impl std::fmt::Display) -> anyhow::Result<()> {
     if ok { Ok(()) } else { bail!("{msg}") }
-}
-fn policy(ov: bool) -> NamespaceInstallPolicy {
-    if ov {
-        NamespaceInstallPolicy::OverwriteConflicts
-    } else {
-        NamespaceInstallPolicy::DenyConflicts
-    }
 }
 fn project_bundles_dir() -> Option<PathBuf> {
     std::env::current_dir().ok().map(|d| d.join(".hya/bundles"))
@@ -631,10 +624,10 @@ async fn run_inner(
                     from_source,
                     auto_toolchain,
                     no_deps,
-                    registry_only: false,
+                    roots: Vec::new(),
                 },
                 &install::RegOpts {
-                    policy: policy(overwrite),
+                    policy: install_policy(overwrite),
                     scope,
                     require_official,
                     yes,
@@ -727,7 +720,7 @@ async fn run_inner(
             }
             verify(
                 &package,
-                policy(overwrite),
+                install_policy(overwrite),
                 scope,
                 strict,
                 protocol_smoke,

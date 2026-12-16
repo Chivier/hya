@@ -2212,7 +2212,7 @@ pub(crate) mod source_build {
                 std::io::stdin().is_terminal(),
                 "{sum}source builds require -y"
             );
-            crate::bundle_tooling::cli::confirm(&sum, "build", false)?;
+            crate::bundle_tooling::prompt::confirm(&sum, "build", false)?;
         }
         let (cache, tc) = (
             hya_cache_dir()?,

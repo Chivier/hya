@@ -15,7 +15,7 @@ use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
 use crate::bundle::BundleError;
-use crate::bundle_tooling::admin::{BundleManager, RegistryView};
+use crate::bundle_tooling::manager::{BundleManager, RegistryView};
 use crate::core_kernel::CoreError;
 use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mode};
 use crate::provider::{

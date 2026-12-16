@@ -2,7 +2,9 @@
 
 pub(crate) mod admin;
 pub(crate) mod cli;
+pub(crate) mod manager;
 pub mod project_install;
+mod prompt;
 pub(crate) mod registry;
 
 pub use package::{

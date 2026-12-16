@@ -41,7 +41,7 @@ use crate::app::config::user_settings::SettingsContext;
 use crate::app::control::{publish_catalog_updated, publish_catalog_updated_gen};
 use crate::app::tasks::{TaskGroup, cancel_and_join, spawn_cancellable};
 use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager, pending};
-use crate::bundle_tooling::admin::BundleManager;
+use crate::bundle_tooling::manager::BundleManager;
 use crate::core_kernel::CoreError;
 use crate::engine::{
     AgentSpec, DRAIN_DEADLINE, SessionActivity, SessionActivityObserver, SessionEngine,

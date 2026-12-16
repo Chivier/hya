@@ -660,7 +660,7 @@ pub(crate) async fn cmd_serve(
                 .with_instance_id(instance_id.clone())
                 .with_server_generation(server_generation)
                 .with_draining_peers(Arc::clone(&draining_peers))
-                .with_bundle_control(crate::bundle_tooling::admin::BundleManager::new(
+                .with_bundle_control(crate::bundle_tooling::manager::BundleManager::new(
                     sel,
                     profile,
                     db.clone(),
