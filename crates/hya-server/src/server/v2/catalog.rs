@@ -8,7 +8,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::IntoResponse as _;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionId};
+use hya_domain::domain::{AgentName, FinishReason, ModelRef, SessionId};
 use serde_json::{Map, Value, json};
 
 use crate::app::bundle_control::{self, BundleControl, RegistryControl};

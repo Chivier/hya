@@ -93,7 +93,7 @@ impl RelaySettings {
 }
 
 pub use address::RelayHostError;
-pub(crate) use address::parse_proxy_url;
+pub use address::parse_proxy_url;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayState {
     Disconnected,
@@ -116,7 +116,7 @@ pub struct RelayStatus {
     pub ephemeral: bool,
 }
 
-pub(crate) type SettingsHook = Arc<dyn Fn(Option<&RelaySettings>) + Send + Sync>;
+pub type SettingsHook = Arc<dyn Fn(Option<&RelaySettings>) + Send + Sync>;
 
 struct Shared {
     state: RelayState,
@@ -220,7 +220,7 @@ impl RelayHost {
             }),
         }
     }
-    pub(crate) fn set_settings_hook(&self, hook: SettingsHook) {
+    pub fn set_settings_hook(&self, hook: SettingsHook) {
         *lock(&self.inner.hook) = Some(hook);
     }
     pub(super) fn install_service(&self, server: Weak<dyn StreamService>) {
@@ -297,7 +297,7 @@ impl RelayHost {
     /// Snapshot current relay settings (and ephemeral key material if applicable)
     /// for seamless Tier 2 binary handoff over the owner-only control socket.
     #[must_use]
-    pub(crate) fn export_handoff_state(&self) -> Option<crate::daemon_handoff::RelayHandoffState> {
+    pub fn export_handoff_state(&self) -> Option<crate::daemon_handoff::RelayHandoffState> {
         let s = lock(&self.inner.shared);
         let settings = s.settings.as_ref()?;
         let ephemeral_identity_json = if settings.ephemeral || !s.persisted {
@@ -319,7 +319,7 @@ impl RelayHost {
     }
 
     /// Restore relay connection on the successor process using exported handoff state.
-    pub(crate) async fn restore_handoff_state(
+    pub async fn restore_handoff_state(
         &self,
         state: crate::daemon_handoff::RelayHandoffState,
     ) -> Result<RelayLink, RelayHostError> {
@@ -347,7 +347,7 @@ impl RelayHost {
 
     /// Stop the relay control loop so a successor process can claim the room, while
     /// keeping existing Noise streams alive for draining pinned sessions.
-    pub(crate) async fn disconnect_control_keep_streams(&self) {
+    pub async fn disconnect_control_keep_streams(&self) {
         let mut ctrl = self.inner.control.lock().await;
         if let Some(sess) = ctrl.take() {
             stop_session(sess).await;
@@ -553,10 +553,10 @@ impl RelayHost {
             .clone()
             .map_err(anyhow::Error::msg)
     }
-    pub(crate) async fn resume_remote(&self) -> anyhow::Result<()> {
+    pub async fn resume_remote(&self) -> anyhow::Result<()> {
         self.remote()?.resume().await
     }
-    pub(crate) async fn stop_remote(&self) {
+    pub async fn stop_remote(&self) {
         if let Some(Ok(m)) = self.inner.remote.get() {
             m.stop().await;
         }

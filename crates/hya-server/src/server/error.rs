@@ -15,10 +15,10 @@ impl ApiError {
             message: message.into(),
         }
     }
-    pub(crate) fn invalid_argument(m: impl Into<String>) -> Self {
+    pub fn invalid_argument(m: impl Into<String>) -> Self {
         Self::new(Code::InvalidArgument, m)
     }
-    pub(crate) fn failed_precondition(m: impl Into<String>) -> Self {
+    pub fn failed_precondition(m: impl Into<String>) -> Self {
         Self::new(Code::FailedPrecondition, m)
     }
     pub fn message(&self) -> &str {
@@ -36,7 +36,7 @@ impl ApiError {
     pub(crate) fn not_found(m: impl Into<String>) -> Self {
         Self::new(Code::NotFound, m)
     }
-    pub(crate) fn internal(m: impl Into<String>) -> Self {
+    pub fn internal(m: impl Into<String>) -> Self {
         Self::new(Code::Internal, m)
     }
 }

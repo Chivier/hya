@@ -59,11 +59,12 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-relay-net` | Host (`support`) | Relay tunnel, proxy and bridge transport. |
 | `crates/hya-sqlite-migrations` | Host (`support`) | SQLite migration mechanics shared by independent schemas. |
 | `crates/hya-bundle-registry` | Host (`services`) | Installed package database, profile overrides, verification and installation plans. |
-| `crates/hya-daemon` | Host (`services`) | Discovery and cross-version handoff protocol. |
+| `crates/hya-daemon` | Host (`handoff`) | Discovery and cross-version handoff protocol. |
 | `crates/hya-store` | Host (`services`) | Single-writer SQLite session log and its storage capability implementations. |
 | `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and native generations. |
 | `crates/hya-tools` | Host (`compatibility`) | Compatibility re-exports for callers using the former tool and provider paths. |
-| `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP, HTTP and gRPC. |
+| `crates/hya-server` | Host (`transport`) | HTTP, gRPC, PTY and Relay over a prepared application, with optional host controls. |
+| `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
 | `crates/hya-e2e` | Tooling | Process-level E2E suite driving the real `hya` binary against a scripted `FakeLlm` (`crates/hya-e2e/matrix.toml`). |
 | `crates/xtask` | Tooling | Workspace automation: `gen-api`, `gen-native`, `gen-relay`, `gen-plugin`, `check-abi-v3`, `check-native`, `matrix-check`, `package-abi-v3-sdk`, and `prune-target`. |
@@ -126,7 +127,7 @@ a fresh grant for a retry.
 | If you are changing... | Edit here |
 | --- | --- |
 | Domain `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-domain/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
-| `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-backend/src/server` |
+| `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-server/src/server` |
 | Handoff frames, discovery, or release leases | `crates/hya-daemon/src` and `crates/hya-install-layout/src`. Run `cargo test -p hya-daemon -p hya-install-layout` for the protocol and layout tests. |
 | Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
 | Pending permissions or user questions | `crates/hya-app/src/app/pending.rs`. The runtime connects these queues to the server and native host. |

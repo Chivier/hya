@@ -55,6 +55,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-install-layout",
         "hya-native-v3-loader",
         "hya-relay-net",
+        "hya-server",
         "hya-session",
         "hya-sqlite-migrations",
         "hya-store",
@@ -371,6 +372,26 @@ fn release_layout_is_independent_of_daemon_and_database() {
         assert!(
             !dep.starts_with("hya-") && !dep.starts_with("sqlx") && dep != "tokio",
             "release layout pulled in {dep}"
+        );
+    }
+}
+
+#[test]
+fn server_is_independent_of_the_executable_and_sqlite() {
+    let tree = normal_tree("hya-server");
+    for row in tree.lines() {
+        let name = row.split_whitespace().next().unwrap();
+        assert!(
+            !matches!(
+                name,
+                "hya-backend"
+                    | "hya-store"
+                    | "hya-bundle-registry"
+                    | "hya-sqlite-migrations"
+                    | "libsqlite3-sys"
+                    | "rusqlite"
+            ) && !name.starts_with("sqlx"),
+            "server transport must not require {name}"
         );
     }
 }

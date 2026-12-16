@@ -1,6 +1,7 @@
 //! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
 
-pub(crate) mod assembly;
+mod assembly;
+pub use assembly::ServerRuntime;
 mod display;
 mod error;
 pub use error::ApiError;
@@ -8,8 +9,8 @@ mod pty;
 pub mod relay_host;
 mod runtime;
 mod transport;
-pub(crate) use display::display_text;
-pub(crate) use transport::{ActiveServerConns, ServeOutcome};
+pub use display::display_text;
+pub use transport::{ActiveServerConns, ServeOutcome};
 pub use transport::{Server, build};
 mod session_cache;
 mod support;
@@ -25,9 +26,8 @@ pub use runtime::{
     AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, ServerReloadControl,
     ShutdownReason, StreamShutdown,
 };
-pub(crate) use runtime::{ServerState, compute_tui_build_id};
-pub(crate) use v2::catalog_scope;
-pub(crate) use v2::core::{
+pub use runtime::{ServerState, compute_tui_build_id};
+pub use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
 pub use v2::{V2Grpc, router};
@@ -40,8 +40,8 @@ macro_rules! str_enum {
         $(#[$m])*
         $vis enum $name { $($v,)* }
         impl $name {
-            pub(crate) fn as_str(self) -> &'static str { match self { $(Self::$v => $s,)* } }
-            pub(crate) fn parse(v: &str) -> Option<Self> { match v { $($s => Some(Self::$v),)* _ => None } }
+            pub fn as_str(self) -> &'static str { match self { $(Self::$v => $s,)* } }
+            pub fn parse(v: &str) -> Option<Self> { match v { $($s => Some(Self::$v),)* _ => None } }
         }
     };
 }

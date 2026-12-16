@@ -14,7 +14,7 @@ use axum::response::Response;
 use futures::stream::StreamExt as _;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, create_turn_request::Kind};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, ProjectId, Projection, Role,
     SessionArchiveError, SessionId, SessionKind, title::is_default_or_fallback_title,
 };
@@ -1101,11 +1101,11 @@ ep!(set_project_trust(st, json req: pb::SetProjectTrustRequest) -> pb::SetProjec
 
 // --- Sessions ---
 
-pub(crate) const ACP_SESSION_DEFAULTS_PATH: &str = "/internal/acp/session-defaults";
+pub const ACP_SESSION_DEFAULTS_PATH: &str = "/internal/acp/session-defaults";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AcpSessionDefaultsRequest {
+pub struct AcpSessionDefaultsRequest {
     pub workdir: String,
     pub model: String,
     pub temp_chat: bool,
@@ -1113,7 +1113,7 @@ pub(crate) struct AcpSessionDefaultsRequest {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AcpSessionDefaultsResponse {
+pub struct AcpSessionDefaultsResponse {
     pub permission_mode: String,
     pub model: Option<pb::ModelRef>,
     pub modes: Vec<pb::PermissionModeSummary>,
@@ -2042,7 +2042,7 @@ pub(super) async fn fork_session(
     st.engine.set_title(target, title).await?;
     if let Some(mut meta) = proj.session.metadata.clone() {
         if let Some(obj) = meta.as_object_mut() {
-            use hya_native_v3_wire::domain::projection::{
+            use hya_domain::domain::projection::{
                 INTERACTION_METADATA_KEY, INTERACTION_STARTERS_KEY,
             };
             obj.remove(TEMP_CHAT);

@@ -1,0 +1,60 @@
+[package]
+name = "hya-server"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+ed25519-dalek = { workspace = true }
+futures = { workspace = true }
+hashlink = "0.10"
+hex = "0.4"
+hya-api = { workspace = true, features = ["client", "server"] }
+hya-app.workspace = true
+hya-bundle-package.workspace = true
+hya-daemon = { workspace = true }
+hya-domain.workspace = true
+hya-engine = { workspace = true }
+hya-install-layout.workspace = true
+hya-plugin-host.workspace = true
+hya-providers.workspace = true
+hya-relay-net = { workspace = true }
+hya-session.workspace = true
+hya-tool-runtime.workspace = true
+hya-version = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = { workspace = true }
+prost = { workspace = true }
+rand_core = { workspace = true }
+reqwest = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_norway = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["process"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+async-trait.workspace = true

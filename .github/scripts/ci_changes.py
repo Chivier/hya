@@ -113,6 +113,7 @@ CONTRACT_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/src/server/",
+    "crates/hya-server/",
     "crates/hya-plugin-host/src/plugin/",
     "crates/hya-plugin-wire/src/",
     "crates/hya-backend/src/frontend.rs",

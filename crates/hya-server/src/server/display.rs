@@ -1,7 +1,7 @@
 //! Plain text for status messages exposed to terminal clients.
 
 #[must_use]
-pub(crate) fn display_text(text: &str) -> String {
+pub fn display_text(text: &str) -> String {
     let (mut out, mut cs) = (String::with_capacity(text.len()), text.chars().peekable());
     while let Some(ch) = cs.next() {
         match ch {

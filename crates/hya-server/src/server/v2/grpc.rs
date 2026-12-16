@@ -18,7 +18,7 @@ use hya_api::binding::{ROUTES, Route};
 use hya_api::error::Code;
 use hya_api::protobuf::Value as PbValue;
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use prost::bytes::{Buf as _, BufMut as _};
 use serde_json::{Map, Value};
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder, ProstCodec};

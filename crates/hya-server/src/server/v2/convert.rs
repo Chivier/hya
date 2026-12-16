@@ -15,8 +15,8 @@ use futures::Stream;
 pub(crate) use hya_api::binding::{from_struct, to_pb_value, to_struct};
 use hya_api::protobuf::Timestamp;
 use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
-use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::projection::{MessageProjection, PartProjection, Projection};
+use hya_domain::domain::{
     CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId,
     PartId, ProjectId, Role, SessionId, SessionKind, TodoItem, TodoStatus, TokenUsage,
     ToolPartState,
@@ -217,9 +217,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
     }
 }
 
-pub(crate) fn background_jobs(
-    s: &hya_native_v3_wire::domain::SessionProjection,
-) -> Vec<pb::BackgroundJob> {
+pub(crate) fn background_jobs(s: &hya_domain::domain::SessionProjection) -> Vec<pb::BackgroundJob> {
     let mut jobs: Vec<pb::BackgroundJob> = s
         .jobs
         .values()
@@ -1532,7 +1530,7 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::EventSeq;
+    use hya_domain::domain::EventSeq;
 
     #[test]
     fn redo_reports_a_file_restored_by_the_workspace_driver() -> anyhow::Result<()> {

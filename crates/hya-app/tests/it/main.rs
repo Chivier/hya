@@ -1,6 +1,8 @@
 //! Boot a complete offline application with an external session adapter.
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../../../tests/fixtures/memory_application.rs"]
+mod application;
 #[path = "../../../../tests/fixtures/engine.rs"]
 mod fixtures;
 #[path = "../../../../tests/fixtures/memory_journal.rs"]
@@ -14,8 +16,8 @@ use async_trait::async_trait;
 use hya_app::app::{
     PreparedServer, RuntimeConfig, RuntimeFlags, offline_runtime, provider_kinds::ProviderKinds,
 };
-use hya_domain::domain::{AgentName, OwnerRunId, ProjectId, SessionId};
-use hya_session::store::{application::*, ports::*, *};
+use hya_domain::domain::SessionId;
+use hya_session::store::{StoreError, ports::SessionHistory};
 use journal::{Journal, Step};
 use std::{collections::HashSet, sync::Arc};
 
@@ -257,165 +259,4 @@ async fn two_applications_keep_profiles_providers_and_permissions_separate() -> 
     }
     tokio::try_join!(a.built.shutdown(), b.built.shutdown())?;
     Ok(())
-}
-
-// This host has no installed extensions or persisted preferences. Fail writes
-// explicitly so accidental dependencies during startup surface immediately.
-fn read_only<T>() -> Result<T, StoreError> {
-    Err(StoreError::InvalidEvent("read-only host settings".into()))
-}
-
-#[async_trait]
-impl HostIndex for Journal {
-    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        Ok(vec![])
-    }
-    async fn find_sessions_with_extension_event(
-        &self,
-        _: &str,
-        _: &str,
-    ) -> Result<Vec<SessionId>, StoreError> {
-        Ok(vec![])
-    }
-    async fn project_file_changes(
-        &self,
-        _: ProjectId,
-        _: i64,
-        _: usize,
-        _: Option<SessionId>,
-    ) -> Result<Vec<hya_domain::domain::ProjectFileChange>, StoreError> {
-        Ok(vec![])
-    }
-    async fn project_session_changes(
-        &self,
-        _: ProjectId,
-        _: i64,
-        _: usize,
-        _: Option<SessionId>,
-    ) -> Result<Vec<hya_domain::domain::ProjectSessionChange>, StoreError> {
-        Ok(vec![])
-    }
-}
-
-#[async_trait]
-impl BundleLeases for Journal {
-    async fn acquire_bundle_claim(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: Option<u64>,
-        _: Option<&serde_json::Value>,
-    ) -> Result<BundleClaim, StoreError> {
-        read_only()
-    }
-    async fn renew_bundle_claim(
-        &self,
-        _: &BundleClaim,
-        _: Option<u64>,
-        _: Option<&serde_json::Value>,
-    ) -> Result<BundleClaim, StoreError> {
-        read_only()
-    }
-    async fn get_bundle_claim_at(
-        &self,
-        _: &str,
-        _: &str,
-        _: i64,
-    ) -> Result<Option<BundleClaim>, StoreError> {
-        Ok(None)
-    }
-    async fn list_active_bundle_claims_at(
-        &self,
-        _: &str,
-        _: i64,
-    ) -> Result<Vec<BundleClaim>, StoreError> {
-        Ok(vec![])
-    }
-}
-
-#[async_trait]
-impl BundleState for Journal {
-    async fn get_scoped_bundle_state_entry(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-    ) -> Result<Option<BundleStateEntry>, StoreError> {
-        Ok(None)
-    }
-    async fn put_scoped_bundle_state(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &[u8],
-        _: Option<u64>,
-    ) -> Result<BundleStateEntry, StoreError> {
-        read_only()
-    }
-}
-
-#[async_trait]
-impl ModelEffortListing for Journal {
-    async fn list_model_effort_preferences(
-        &self,
-    ) -> Result<Vec<ModelEffortPreference>, StoreError> {
-        Ok(vec![])
-    }
-}
-
-#[async_trait]
-impl AgentModelPreferences for Journal {
-    async fn list_agent_model_preferences(&self) -> Result<Vec<AgentModelPreference>, StoreError> {
-        Ok(vec![])
-    }
-    async fn upsert_agent_model_preference(
-        &self,
-        _: OwnerRunId,
-        _: &AgentModelPreference,
-    ) -> Result<(), StoreError> {
-        read_only()
-    }
-    async fn remove_agent_model_preference(
-        &self,
-        _: OwnerRunId,
-        _: &AgentName,
-    ) -> Result<(), StoreError> {
-        read_only()
-    }
-    async fn upsert_agent_effort_preference(
-        &self,
-        _: OwnerRunId,
-        _: &str,
-        _: &str,
-        _: i64,
-    ) -> Result<(), StoreError> {
-        read_only()
-    }
-    async fn clear_agent_effort_preference(
-        &self,
-        _: OwnerRunId,
-        _: &str,
-    ) -> Result<(), StoreError> {
-        read_only()
-    }
-    async fn upsert_model_effort_preference(
-        &self,
-        _: OwnerRunId,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: i64,
-    ) -> Result<(), StoreError> {
-        read_only()
-    }
-    async fn clear_model_effort_preference(
-        &self,
-        _: OwnerRunId,
-        _: &str,
-        _: &str,
-    ) -> Result<(), StoreError> {
-        read_only()
-    }
 }

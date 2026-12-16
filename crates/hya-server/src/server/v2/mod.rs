@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 pub(crate) use hya_api::cursor::paginate;
 #[cfg(test)]
 use hya_api::error::Code;
-use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
+use hya_domain::domain::{MessageId, ProjectId, SessionId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -223,6 +223,13 @@ pub(crate) fn request_scope(requested: &str) -> Result<Option<PathBuf>, V2Error>
 pub(crate) async fn catalog_scope(st: &ServerState, req: &str) -> Result<CatalogPlace, V2Error> {
     Ok(CatalogPlace::for_directory(st, request_scope(req)?).await?)
 }
+impl ServerState {
+    pub async fn refresh_directory_bundles(&self, directory: &str) -> Result<bool, ApiError> {
+        let place = catalog_scope(self, directory).await?;
+        Ok(place.refresh_bundles(self).await?.changed)
+    }
+}
+
 pub(crate) async fn session_workdir(
     st: &ServerState,
     session: SessionId,

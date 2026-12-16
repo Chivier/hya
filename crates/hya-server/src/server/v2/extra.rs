@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
-use hya_native_v3_wire::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
+use hya_domain::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
 use serde_json::Value;
 use tokio::sync::broadcast;
 

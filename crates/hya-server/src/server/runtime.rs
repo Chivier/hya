@@ -16,7 +16,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Uri, header};
 use hya_api::error::Code;
 use hya_app::app::runs::{BusyUpdate, RunRegistry};
-use hya_native_v3_wire::domain::{Event, FinishCause, ProjectId, Projection, SessionId};
+use hya_domain::domain::{Event, FinishCause, ProjectId, Projection, SessionId};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, watch};
@@ -246,7 +246,7 @@ pub(crate) fn compute_tui_web_build_id_from_root(root: &std::path::Path) -> Opti
 /// Prefers `frontend.tui_build_id` from the release's `release-manifest.json` and falls
 /// back to a content digest of the installed or source-tree TUI assets.
 #[must_use]
-pub(crate) fn compute_tui_build_id() -> String {
+pub fn compute_tui_build_id() -> String {
     if let Some(manifest) = crate::install_layout::self_release_manifest()
         && !manifest.frontend.tui_build_id.is_empty()
     {
@@ -263,7 +263,7 @@ pub(crate) fn compute_tui_build_id() -> String {
 /// Compute a deterministic build/version identifier for the installed `hya-tui-web`
 /// static assets so browser hosts can detect static-asset refreshes on upgrade.
 #[must_use]
-pub(crate) fn compute_tui_web_build_id() -> String {
+pub fn compute_tui_web_build_id() -> String {
     if let Some(manifest) = crate::install_layout::self_release_manifest()
         && !manifest.frontend.tui_web_build_id.is_empty()
     {
@@ -334,7 +334,7 @@ impl HostPolicy {
         }
         Ok(Self { extra })
     }
-    pub(crate) fn extra_hosts(&self) -> Vec<String> {
+    pub fn extra_hosts(&self) -> Vec<String> {
         self.extra.iter().cloned().collect()
     }
     pub(crate) fn allows(&self, auth: &str) -> bool {
@@ -1007,14 +1007,14 @@ pub struct ServerState {
     pub(crate) ephemeral_grace: EphemeralGrace,
     pub(crate) watchers: SessionWatchers,
     pub(crate) instance_id: String,
-    pub(crate) server_generation: Arc<AtomicU64>,
+    pub server_generation: Arc<AtomicU64>,
     pub(crate) draining: Arc<AtomicBool>,
     pub(super) drain: DrainSlot,
     pub(crate) drain_token: CancellationToken,
     pub(crate) drain_url: Arc<Mutex<Option<String>>>,
     pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
-    pub(crate) tui_build_id: Arc<Mutex<String>>,
-    pub(crate) tui_web_build_id: Arc<Mutex<String>>,
+    pub tui_build_id: Arc<Mutex<String>>,
+    pub tui_web_build_id: Arc<Mutex<String>>,
     pub(crate) draining_peers: Arc<crate::daemon_handoff::DrainingPeers>,
     pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
     pub(crate) session_gen_updates:
@@ -1171,7 +1171,7 @@ impl AppStateBuilder {
         pub fn with_relay_host(r: RelayHost) => relay = r;
         pub fn with_scratch_root(r: impl Into<PathBuf>) => scratch_root = Some(r.into());
         pub fn with_ephemeral_grace(g: EphemeralGrace) => ephemeral_grace = g;
-        pub(crate) fn with_user_settings(ctx: SettingsContext) => user_settings = Arc::new(OnceLock::from(ctx));
+        pub fn with_user_settings(ctx: SettingsContext) => user_settings = Arc::new(OnceLock::from(ctx));
         pub(crate) fn with_pure_guidance(p: bool) => pure_guidance = p;
         pub(crate) fn with_default_agent(a: Option<String>) => default_agent = Arc::new(Mutex::new(a));
         pub fn with_mcp_control(c: Arc<dyn McpControl>) => mcp_control = c;
@@ -1179,9 +1179,9 @@ impl AppStateBuilder {
         pub fn with_provider_control(c: Arc<ProviderManager>) => provider_control = Some(c);
         pub fn with_bundle_control(c: Arc<dyn BundleControl>) => bundle_control = Some(c);
         pub fn with_registry_control(c: Arc<dyn RegistryControl>) => registry_control = Some(c);
-        pub(crate) fn with_instance_id(id: String) => instance_id = id;
-        pub(crate) fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
-        pub(crate) fn with_draining_peers(p: Arc<crate::daemon_handoff::DrainingPeers>) => draining_peers = p;
+        pub fn with_instance_id(id: String) => instance_id = id;
+        pub fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
+        pub fn with_draining_peers(p: Arc<crate::daemon_handoff::DrainingPeers>) => draining_peers = p;
     }
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
         let s = &mut self.state;
@@ -1204,7 +1204,7 @@ impl ServerState {
     }
 
     /// Set the default for future sessions; existing sessions retain their stored agent.
-    pub(crate) fn set_default_agent(&self, agent: Option<String>) {
+    pub fn set_default_agent(&self, agent: Option<String>) {
         *lock(&self.default_agent) = agent;
     }
 
@@ -1290,7 +1290,7 @@ impl ServerState {
             .publish(project, generation, bundles_changed);
     }
     #[must_use]
-    pub(crate) fn server_generation(&self) -> u64 {
+    pub fn server_generation(&self) -> u64 {
         self.server_generation
             .load(Ordering::Acquire)
             .max(self.engine.current_generation_id())
@@ -1300,10 +1300,10 @@ impl ServerState {
             .fetch_max(generation, Ordering::AcqRel);
     }
     #[must_use]
-    pub(crate) fn is_draining(&self) -> bool {
+    pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
     }
-    pub(crate) fn mark_draining(
+    pub fn mark_draining(
         &self,
         drain_url: String,
         replacement_url: String,
@@ -1320,10 +1320,7 @@ impl ServerState {
     /// Like `spawn_background`, but the task additionally stops once this
     /// process enters draining mode, so draining predecessors do not keep
     /// running reload work (config watcher, SIGUSR1 Tier 1 reloads).
-    pub(crate) fn spawn_background_until_drained(
-        &self,
-        fut: impl Future<Output = ()> + Send + 'static,
-    ) {
+    pub fn spawn_background_until_drained(&self, fut: impl Future<Output = ()> + Send + 'static) {
         let drained = self.drain_token.clone();
         self.spawn_background(async move {
             tokio::select! {
@@ -1347,7 +1344,7 @@ impl ServerState {
         lock(&self.replacement_url).clone()
     }
     #[must_use]
-    pub(crate) fn tui_build_id(&self) -> String {
+    pub fn tui_build_id(&self) -> String {
         lock(&self.tui_build_id).clone()
     }
     pub(crate) fn refresh_tui_build_id(&self) -> String {
@@ -1356,11 +1353,11 @@ impl ServerState {
         next
     }
     #[must_use]
-    pub(crate) fn compute_tui_web_build_id() -> String {
+    pub fn compute_tui_web_build_id() -> String {
         compute_tui_web_build_id()
     }
     #[must_use]
-    pub(crate) fn tui_web_build_id(&self) -> String {
+    pub fn tui_web_build_id(&self) -> String {
         lock(&self.tui_web_build_id).clone()
     }
     pub(crate) fn refresh_tui_web_build_id(&self) -> String {
@@ -1368,10 +1365,7 @@ impl ServerState {
         *lock(&self.tui_web_build_id) = next.clone();
         next
     }
-    pub(crate) fn notify_server_generation_available(
-        &self,
-        ev: hya_api::v2::ServerGenerationAvailable,
-    ) {
+    pub fn notify_server_generation_available(&self, ev: hya_api::v2::ServerGenerationAvailable) {
         let _ = self.server_gen_updates.send(ev);
     }
     pub(crate) fn notify_session_generation_changed(
@@ -1381,19 +1375,19 @@ impl ServerState {
     ) {
         let _ = self.session_gen_updates.send((session, ev));
     }
-    pub(crate) fn notify_session_handoff(&self, sessions: &[SessionId]) {
+    pub fn notify_session_handoff(&self, sessions: &[SessionId]) {
         for &sid in sessions {
             let _ = self.session_handoffs.send(sid);
         }
     }
     /// Return whether `session` is a root session (has no parent).
-    pub(crate) async fn is_root_session(&self, session: SessionId) -> bool {
+    pub async fn is_root_session(&self, session: SessionId) -> bool {
         matches!(
             self.parents.resolve_parent(self.store(), session).await,
             Some(None)
         )
     }
-    pub(crate) fn set_reload_control(&self, control: Arc<dyn ServerReloadControl>) {
+    pub fn set_reload_control(&self, control: Arc<dyn ServerReloadControl>) {
         let _ = self.reload_control.set(control);
     }
     #[must_use]
@@ -1403,7 +1397,64 @@ impl ServerState {
     pub(crate) fn notify_projects_updated(&self) {
         self.controls.notify_projects_updated();
     }
-    pub(crate) fn session_runs(&self) -> hya_app::app::runs::SessionRuns<'_> {
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+    pub fn additional_hosts(&self) -> Vec<String> {
+        self.hosts.extra_hosts()
+    }
+    pub fn pinned_session_count(&self) -> usize {
+        self.drain_client()
+            .map_or(0, |client| client.pinned_count())
+    }
+    /// The handoff route may outlive this application. Deliver committed
+    /// envelopes only while the application is alive.
+    pub fn delegated_publisher(&self) -> crate::daemon_handoff::EnvelopePublisher {
+        let engine = Arc::downgrade(&self.engine);
+        Arc::new(move |envelopes| {
+            if let Some(engine) = engine.upgrade() {
+                engine.publish_envelopes(envelopes.to_vec());
+            }
+        })
+    }
+    pub fn initialize_config(&self, values: &Value) {
+        if let Ok(mut config) = self.config.try_write() {
+            config.clone_from(values);
+        }
+    }
+    pub async fn publish_config(
+        &self,
+        update: crate::engine::RuntimeConfigUpdate,
+        agent: Option<String>,
+        values: Value,
+    ) {
+        self.engine.publish_config_update(update);
+        self.set_default_agent(agent);
+        *self.config.write().await = values;
+    }
+    pub fn complete_reload(
+        &self,
+        before: u64,
+        changed: bool,
+        bundles_changed: bool,
+    ) -> (u64, String) {
+        let generation = self
+            .engine
+            .current_generation_id()
+            .max(before.saturating_add(u64::from(changed)));
+        if changed {
+            self.set_server_generation(generation);
+            self.notify_catalog_updated_with_generation(None, generation, bundles_changed);
+        }
+        let tui_build_id = self.refresh_tui_build_id();
+        let _ = self.refresh_tui_web_build_id();
+        (generation, tui_build_id)
+    }
+    pub async fn active_pty_ids(&self) -> Vec<String> {
+        self.pty.active_ids().await
+    }
+
+    pub fn session_runs(&self) -> hya_app::app::runs::SessionRuns<'_> {
         self.runs.for_engine(&self.engine)
     }
     pub(crate) async fn delete_session(&self, session: SessionId) -> Result<bool, ApiError> {

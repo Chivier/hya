@@ -109,7 +109,8 @@ class ClassifyPathsTests(unittest.TestCase):
                 self.assertEqual(classify_paths(paths), expected)
 
         for contract_path in [
-            "crates/hya-backend/src/server/v2/session.rs",
+            "crates/hya-backend/src/server/assembly.rs",
+            "crates/hya-server/src/server/v2/core.rs",
             "crates/hya-api/src/lib.rs",
             "crates/hya-protojson/src/lib.rs",
             "crates/hya-proto-build/src/protojson.rs",

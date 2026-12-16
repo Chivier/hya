@@ -63,10 +63,8 @@ impl ServerReloader {
         relay: RelayFlags,
     ) -> Arc<Self> {
         let initial = Self::validated(&flags).ok();
-        if let Some(Candidate { values, .. }) = &initial
-            && let Ok(mut config) = state.config.try_write()
-        {
-            *config = values.clone();
+        if let Some(Candidate { values, .. }) = &initial {
+            state.initialize_config(values);
         }
         Arc::new(Self {
             state,
@@ -246,9 +244,7 @@ impl ServerReloader {
         let mut errors: Vec<pb::BundleRefreshError> = Vec::new();
         let mut bundles_changed = false;
         if config_changed || !watched {
-            self.state.engine.publish_config_update(update);
-            self.state.set_default_agent(agent);
-            *self.state.config.write().await = values;
+            self.state.publish_config(update, agent, values).await;
             if !self.flags.runtime.pure
                 && previous.mcp != applied.mcp
                 && self
@@ -329,32 +325,23 @@ impl ServerReloader {
                     message: format!("reload directory `{dir}` does not exist"),
                 });
             } else {
-                let place = crate::server::catalog_scope(&self.state, dir).await?;
-                let result = place.refresh_bundles(&self.state).await?;
-                bundles_changed |= result.changed;
+                bundles_changed |= self.state.refresh_directory_bundles(dir).await?;
             }
         }
 
         // Step 6: Advance generation counter, refresh TUI build ID, and broadcast catalog update.
-        let engine_gen = self.state.engine.current_generation_id();
         let changed = !watched
             || bundles_changed
             || providers_changed
             || permissions_changed
             || config_changed;
-        let next_gen = engine_gen.max(before_gen.saturating_add(u64::from(changed)));
-        if changed {
-            self.state.set_server_generation(next_gen);
-
+        let (next_gen, tui_build_id) =
             self.state
-                .notify_catalog_updated_with_generation(None, next_gen, bundles_changed);
-        }
-        let tui_build_id = self.state.refresh_tui_build_id();
-        let _ = self.state.refresh_tui_web_build_id();
+                .complete_reload(before_gen, changed, bundles_changed);
 
         Ok(pb::ReloadServerResponse {
             generation: next_gen,
-            instance_id: self.state.instance_id.clone(),
+            instance_id: self.state.instance_id().to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             handoff_started: false,
             next_url: String::new(),
@@ -381,7 +368,7 @@ impl ServerReloader {
         let current_url = crate::daemon::read_discovery(&paths.discovery)
             .map(|d| d.url)
             .unwrap_or_default();
-        let allow_hosts = self.state.hosts.extra_hosts();
+        let allow_hosts = self.state.additional_hosts();
         let spec = DaemonSpec {
             db: self.db.clone(),
             flags: self.flags.clone(),
@@ -398,7 +385,7 @@ impl ServerReloader {
         });
         Ok(pb::ReloadServerResponse {
             generation: self.state.server_generation(),
-            instance_id: self.state.instance_id.clone(),
+            instance_id: self.state.instance_id().to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             handoff_started: true,
             next_url: current_url,

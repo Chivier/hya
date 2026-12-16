@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGua
 use axum::body::Bytes;
 use hashlink::LinkedHashMap;
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{MessageId, MessageProjection, ProjectId, Projection, SessionId};
+use hya_domain::domain::{MessageId, MessageProjection, ProjectId, Projection, SessionId};
 
 use super::{lock, with_lock};
 use crate::engine::TurnBinding;

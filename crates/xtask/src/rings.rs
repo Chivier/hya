@@ -31,6 +31,8 @@ enum Host {
     Adapters,
     Support,
     Services,
+    Handoff,
+    Transport,
     Application,
     Compatibility,
 }
@@ -44,6 +46,11 @@ impl Host {
             Contracts => dependency == Base,
             Package | Catalog | Adapters => matches!(dependency, Base | Contracts),
             Engine => matches!(dependency, Base | Contracts | Catalog),
+            Handoff => matches!(dependency, Base | Support),
+            Transport => matches!(
+                dependency,
+                Base | Contracts | Package | Engine | Adapters | Support | Handoff | Application
+            ),
             Services => matches!(dependency, Base | Support | Package),
             Application => matches!(dependency, Base | Contracts | Package | Engine | Adapters),
             Compatibility => matches!(dependency, Contracts | Adapters),
@@ -84,6 +91,7 @@ impl Place {
             (Place::Host(_), Place::Domain) => true,
             (Place::Host(Host::Support), Place::Protocol) => true,
             (Place::Host(Host::Adapters), Place::NativeWire | Place::Ring(1)) => true,
+            (Place::Host(Host::Transport), Place::Ring(2)) => true,
             (Place::Host(Host::Application), Place::NativeWire | Place::Ring(2)) => true,
             (Place::Host(_), _) => false,
             (Place::BundleSdk | Place::NativeWire, _) | (_, Place::BundleSdk) => false,

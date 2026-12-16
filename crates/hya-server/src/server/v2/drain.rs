@@ -11,7 +11,7 @@ use futures::StreamExt as _;
 use hya_api::error::Code;
 use hya_api::sdk::{Client, ClientError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 
 use super::V2Error;
 use crate::server::ServerState;

@@ -722,10 +722,7 @@ pub(crate) async fn cmd_serve(
                 matches!(ack, ControlResponse::Committed),
                 "predecessor did not confirm HandoffCommit: {ack:?}"
             );
-            let eng = Arc::clone(&rt.app_state().engine);
-            let publisher: crate::daemon_handoff::EnvelopePublisher = Arc::new(move |envs| {
-                eng.publish_envelopes(envs.to_vec());
-            });
+            let publisher = rt.app_state().delegated_publisher();
             draining_peers.attach_inherited(ho.inherited, &store, &publisher);
             draining_peers.attach_peer(
                 ho.stream,
@@ -959,12 +956,10 @@ pub(crate) async fn cmd_serve(
                                 };
                                 match req {
                                     ControlRequest::Status => {
-                                        let pinned = st
-                                            .drain_client()
-                                            .map_or(0, |c| c.pinned_count());
+                                        let pinned = st.pinned_session_count();
                                         let resp = ControlResponse::Status {
                                             pid: std::process::id(),
-                                            instance_id: st.instance_id.clone(),
+                                            instance_id: st.instance_id().to_owned(),
                                             version: env!("CARGO_PKG_VERSION").into(),
                                             generation: st.server_generation(),
                                             draining: st.is_draining(),
@@ -1244,9 +1239,7 @@ pub(crate) async fn cmd_serve(
 
                 let suspended = draining_peers.suspend_for_handoff().await;
                 let resume_after_abort = |peers| {
-                    let eng = Arc::clone(&rt.app_state().engine);
-                    let publisher: crate::daemon_handoff::EnvelopePublisher =
-                        Arc::new(move |envs| eng.publish_envelopes(envs.to_vec()));
+                    let publisher = rt.app_state().delegated_publisher();
                     draining_peers.attach_inherited(peers, rt.store(), &publisher);
                 };
                 if suspended.len() + 1 + usize::from(cur_extra.is_some()) > MAX_HANDOFF_FDS {
@@ -1307,7 +1300,7 @@ pub(crate) async fn cmd_serve(
                     extra_lis = cur_extra;
                     continue;
                 }
-                let pinned_ptys = rt.app_state().pty.active_ids().await;
+                let pinned_ptys = rt.app_state().active_pty_ids().await;
                 let mut fds = vec![cur_main.as_raw_fd()];
                 let mut fd_kinds = vec![HandoffFdKind::MainListener];
                 if let Some(ex) = &cur_extra {
@@ -1327,7 +1320,7 @@ pub(crate) async fn cmd_serve(
                     db: db.clone(),
                     main_url: url.clone(),
                     grpc_url: extra_url.clone(),
-                    old_instance_id: rt.app_state().instance_id.clone(),
+                    old_instance_id: rt.app_state().instance_id().to_owned(),
                     old_generation: rt.app_state().server_generation(),
                     drain_url: drain_url.clone(),
                     allow_hosts: handoff_hosts.extra_hosts(),
@@ -1379,7 +1372,7 @@ pub(crate) async fn cmd_serve(
                         // keep-alive sockets so pooled clients reconnect to $G_{new}$ cleanly,
                         // while keeping active SSE streams and in-flight requests alive.
                         for c in &drain_conns {
-                            c.graceful.cancel();
+                            c.begin_shutdown();
                         }
                         tokio::task::yield_now().await;
                         // Keep the routing table available until the retiring

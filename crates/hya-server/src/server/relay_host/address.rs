@@ -1,6 +1,6 @@
 //! Relay URL normalization and configuration errors.
 use crate::relay_net::link::RelayAddress;
-pub(crate) fn parse_proxy_url(url: &str) -> Result<RelayAddress, RelayHostError> {
+pub fn parse_proxy_url(url: &str) -> Result<RelayAddress, RelayHostError> {
     let (url, shown) = (url.trim(), crate::relay_net::link::redact_input(url.trim()));
     let norm = url
         .strip_prefix("hya+insecure://")

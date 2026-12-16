@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use serde::Deserialize;
 
 use crate::core_kernel::CoreError;

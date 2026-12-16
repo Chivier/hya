@@ -25,19 +25,23 @@ use tower::ServiceExt as _;
 
 /// Active connection set returned when [`Server::serve_with_handoff`] yields its listener FD
 /// without closing active client connections.
-pub(crate) struct ActiveServerConns {
-    pub(crate) graceful: CancellationToken,
-    pub(crate) conns: TaskTracker,
+pub struct ActiveServerConns {
+    graceful: CancellationToken,
+    conns: TaskTracker,
 }
 
 impl ActiveServerConns {
-    pub(crate) async fn shutdown(self) {
+    /// Stop accepting new polls while existing requests finish.
+    pub fn begin_shutdown(&self) {
+        self.graceful.cancel();
+    }
+    pub async fn shutdown(self) {
         cancel_and_join(&self.graceful, &self.conns).await;
     }
 }
 
 /// Outcome of [`Server::serve_with_handoff`].
-pub(crate) enum ServeOutcome {
+pub enum ServeOutcome {
     Stopped,
     HandedOff {
         listener: TcpListener,
@@ -173,7 +177,7 @@ impl Server {
     /// connections) or `handoff_pause` fires (returning the live `TcpListener` and active
     /// connection tracker so the FD can be handed off via `SCM_RIGHTS` without dropping
     /// active HTTP/SSE/gRPC/WS connections).
-    pub(crate) async fn serve_with_handoff(
+    pub async fn serve_with_handoff(
         &self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,

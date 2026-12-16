@@ -3,7 +3,7 @@
 use crate::tool::{ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission};
 use anyhow::{Context, Result, ensure};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::domain::{ToolName, ToolSchema};
 use rustix::fs::{Dir, Mode, OFlags, openat};
 use serde_json::{Value, json};
 use std::{
