@@ -153,7 +153,7 @@ pub(super) async fn login_if_active(
     let config_path = opts
         .config_path
         .clone()
-        .unwrap_or_else(config::expected_config_path);
+        .unwrap_or_else(config::active_config_path);
     // The sign-in's own HTTP goes through the proxy being saved, or else
     // through the one the provider's entry already has.
     let new_proxy =

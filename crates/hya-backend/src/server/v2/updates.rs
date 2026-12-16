@@ -54,7 +54,7 @@ fn detached_command() -> Result<(PathBuf, Command), V2Error> {
         .stderr(Stdio::piped())
         .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV)
         .env_remove(crate::core_kernel::kernel::tools::tool_owner::CAPTURE_SCOPE_ENV);
-    if let Some(dir) = crate::app::config::env_path("HOME").filter(|h| h.is_dir()) {
+    if let Some(dir) = crate::app::files::env_path("HOME").filter(|h| h.is_dir()) {
         cmd.current_dir(dir);
     }
     #[cfg(unix)]

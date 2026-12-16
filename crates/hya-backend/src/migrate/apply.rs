@@ -30,10 +30,10 @@ use super::plan::{
     PlannedAction, SourceDiscovery, SourceKind, UnsupportedItem, format_toml_error,
     is_allowed_literal_header_name, is_hya_secret_ref, is_safe_relative_path,
 };
-#[cfg(not(unix))]
-use crate::app::agent_model_config::lock_for;
 use crate::app::auth::{AuthCredential, JsonFileCredentialStore};
 use crate::app::config::{self, set_value, table_at};
+#[cfg(not(unix))]
+use crate::app::files::lock_for;
 use crate::plugin::mcp::McpServerConfig;
 use crate::plugin::mcp::bridge::valid_server_name;
 use crate::provider::ExposeSecret as _;

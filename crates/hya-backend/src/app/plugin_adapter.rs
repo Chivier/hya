@@ -477,8 +477,7 @@ async fn enrich<P: Serialize + Sync, O: DeserializeOwned>(
 }
 
 pub(crate) async fn prepare_plugin_source(id: SourceId, spec: PluginSpec) -> PreparedResult {
-    let (host, fails) =
-        PluginHost::connect_all_observed(vec![spec], crate::app::runtime::host_info()).await;
+    let (host, fails) = PluginHost::connect_all_observed(vec![spec], crate::app::host_info()).await;
     if let Some(e) = fails.into_values().next() {
         return Err((id, format!("PLUGIN_START_FAILED: {e}")));
     }

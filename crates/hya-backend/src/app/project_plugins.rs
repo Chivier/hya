@@ -16,7 +16,7 @@ pub(crate) struct ProjectPluginSettings {
 
 impl Default for ProjectPluginSettings {
     fn default() -> Self {
-        Self::new(crate::app::runtime::host_info())
+        Self::new(crate::app::host_info())
     }
 }
 

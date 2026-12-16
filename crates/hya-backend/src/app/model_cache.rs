@@ -217,10 +217,8 @@ pub async fn store_provider_or_warn(
     }) else {
         return;
     };
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::app::agent_model_config::atomic_replace(&path, &json, None)
-    })
-    .await;
+    let _ =
+        tokio::task::spawn_blocking(move || crate::app::files::atomic_replace(&path, &json)).await;
 }
 
 pub(crate) fn remove_provider(provider_id: &str) -> std::io::Result<()> {
@@ -282,10 +280,8 @@ async fn fetch_catalog<T>(
     }
     let raw = String::from_utf8(bytes)?;
     let catalog = parse(&raw)?;
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::app::agent_model_config::atomic_replace(&path, &raw, None)
-    })
-    .await;
+    let _ =
+        tokio::task::spawn_blocking(move || crate::app::files::atomic_replace(&path, &raw)).await;
     Ok(catalog)
 }
 

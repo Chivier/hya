@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::app::agent_model_config::{lock_for, stage_replace};
+use crate::app::files::{lock_for, stage_replace};
 use crate::app::oauth::id_token_email;
 use crate::provider::OAuthError;
 pub(crate) use crate::provider::{OAuthCredential, merge_account_headers};

@@ -24,6 +24,7 @@ pub(crate) mod code_mode;
 pub mod config;
 pub(crate) mod control;
 mod file_changes;
+pub(crate) mod files;
 mod headless;
 mod headless_run;
 mod host_runtime;
@@ -69,23 +70,30 @@ pub(crate) use bundle_cli::{
     CliContribution, cli_contributions_for, cli_resolution_for, invoke_read_only_bundle_api_for,
     invoke_stateless_bundle_api_for,
 };
+pub(crate) use bundle_registry::bundle_registry_path;
+pub(crate) use config::builtin_selection_for;
 pub(crate) use headless::prepare_driver;
 pub(crate) use headless_run::run_headless_lead;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
-pub(crate) use installed_bundle_refresh::bundle_registry_path;
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::{
     BuiltSessionEngine, EngineBuild, OfflineNotice, RuntimeConfig, RuntimeFlags, ServerEngine,
     ServerRuntime, agent_base_with_model, agent_with_model, bare_tool_registry,
-    build_session_engine, builtin_agent_catalog, host_info, offline_router, open_store,
-    resolve_runtime,
+    build_session_engine, builtin_agent_catalog, offline_router, open_store, resolve_runtime,
 };
 pub(crate) use runtime::{
-    RunFlags, RuntimeStoreOpenError, agent_for_runtime, builtin_selection_for,
-    installed_agent_catalog, offline_runtime, open_ro_store, open_runtime_store,
-    open_runtime_store_handoff, open_runtime_store_or_memory, resolve_headless_agent_name,
+    RunFlags, RuntimeStoreOpenError, agent_for_runtime, installed_agent_catalog, offline_runtime,
+    open_ro_store, open_runtime_store, open_runtime_store_handoff, open_runtime_store_or_memory,
+    resolve_headless_agent_name,
 };
+
+pub fn host_info() -> crate::plugin::HostInfo {
+    crate::plugin::HostInfo {
+        name: "hya".into(),
+        version: crate::version::BACKEND_VERSION.into(),
+    }
+}
 
 pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)

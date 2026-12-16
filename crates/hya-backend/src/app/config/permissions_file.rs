@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use toml_edit::{Array, DocumentMut, Item, TableLike};
 
 use super::str_enum;
-use crate::app::agent_model_config::{atomic_replace, lock_for};
+use crate::app::files::{atomic_replace, lock_for};
 use crate::tool::{
     Action, ParsedRule, PermissionModel as PM, PermissionPolicy, PermissionRuleSpec,
 };
@@ -688,7 +688,7 @@ pub(super) fn edit_at(
         let candidate = parse(&s)?;
         validate(&candidate)?;
         check(&candidate)?;
-        atomic_replace(path, &s, None)?;
+        atomic_replace(path, &s)?;
     }
     Ok(changed)
 }

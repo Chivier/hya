@@ -11,10 +11,8 @@ use serde::Deserialize;
 use toml::Value as TV;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
-use crate::app::agent_model_config::{
-    AgentFileSettings, agent_configuration, atomic_replace, lock_for, stage_replace,
-};
 use crate::app::bundle_config as bc;
+use crate::app::files::{atomic_replace, env_path, lock_for, stage_replace};
 use crate::app::provider_kinds::ProviderKinds;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
 use crate::engine::{
@@ -141,6 +139,13 @@ pub(crate) struct CodeJudgeConfig {
     pub api_key_file: Option<String>,
     pub timeout_ms: Option<u64>,
 }
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentFileSettings {
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct EngineSettings {
     pub(crate) startup_provider_kinds: Option<Arc<crate::app::provider_kinds::ProviderKinds>>,
@@ -287,6 +292,24 @@ getters!(EngineSettings {
     pub(crate) compact_max_context -> u32 : |s| std::env::var("HYA_COMPACT_MAX_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.compact_max_context).unwrap_or(crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT));
 });
 
+fn agent_configuration(
+    agents: &BTreeMap<String, AgentFileSettings>,
+) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
+    let (mut cfg, mut efforts) = (AgentModelConfiguration::default(), BTreeMap::new());
+    for (id, e) in agents {
+        if let Some(m) = &e.model {
+            cfg.builtin
+                .insert(id.clone(), hya_native_v3_wire::domain::ModelRef::new(m));
+        }
+        if let Some(l) = &e.reasoning {
+            let parsed = ReasoningEffort::parse(l)
+                .with_context(|| format!("invalid agents.{id}.reasoning: {l}"))?;
+            efforts.insert(id.clone(), parsed);
+        }
+    }
+    Ok((cfg, efforts))
+}
+
 impl EngineSettings {
     #[cfg(unix)]
     pub(crate) fn has_stream_override(&self) -> bool {
@@ -404,12 +427,6 @@ pub(super) fn parse_toml_err<T: serde::de::DeserializeOwned>(
         .map_err(|e| anyhow::anyhow!("parse {label}: {}", format_toml_error(&e, raw)))
 }
 
-pub(crate) fn env_path(k: &str) -> Option<PathBuf> {
-    std::env::var_os(k)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-}
-
 #[must_use]
 pub(crate) fn selected_config_path() -> Option<PathBuf> {
     cli_config_raw().or_else(|| env_path("HYA_CONFIG"))
@@ -424,9 +441,40 @@ pub fn active_config_path() -> PathBuf {
     })
 }
 
-#[must_use]
-pub(crate) fn expected_config_path() -> PathBuf {
-    active_config_path()
+fn builtin_bundle_spec() -> Option<String> {
+    std::env::var(BUILTIN_BUNDLES_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub(super) fn selection_override(
+    bare: bool,
+    bundles: Option<&str>,
+) -> anyhow::Result<Option<BuiltinBundleSelection>> {
+    ensure!(
+        !(bare && bundles.is_some()),
+        "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
+    );
+    if bare {
+        return Ok(Some(BuiltinBundleSelection::bare()));
+    }
+    if let Some(s) = bundles {
+        return Ok(Some(BuiltinBundleSelection::parse_spec(s)?));
+    }
+    builtin_bundle_spec()
+        .map(|spec| {
+            let s = spec.trim();
+            BuiltinBundleSelection::parse_spec(s)
+                .with_context(|| format!("parse {BUILTIN_BUNDLES_ENV}={s:?}"))
+        })
+        .transpose()
+}
+
+pub(crate) fn builtin_selection_for(
+    bare: bool,
+    bundles: Option<&str>,
+) -> anyhow::Result<BuiltinBundleSelection> {
+    selection_override(bare, bundles)?.map_or_else(configured_builtin_bundles, Ok)
 }
 
 pub(crate) fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
@@ -457,7 +505,7 @@ pub(crate) fn first_run_config_bootstrap() -> anyhow::Result<Option<PathBuf>> {
         if path.try_exists()? {
             return Ok(false);
         }
-        atomic_replace(&path, DEFAULT_CONFIG_TOML, None)?;
+        atomic_replace(&path, DEFAULT_CONFIG_TOML)?;
         Ok(true)
     })()
     .context("create default hya config")?;
@@ -995,10 +1043,7 @@ pub fn load_effective_config(
             set(path, n.into(), env);
         }
     }
-    if let Some(spec) = std::env::var(BUILTIN_BUNDLES_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(spec) = builtin_bundle_spec() {
         set_builtin(
             &mut r,
             BuiltinBundleSelection::parse_spec(&spec)?,
@@ -1296,7 +1341,7 @@ impl EffectiveConfigReport {
             let flag = if bare { "--bare" } else { "--bundles" };
             set_builtin(
                 self,
-                crate::app::builtin_selection_for(bare, bundles)?,
+                builtin_selection_for(bare, bundles)?,
                 CS::Cli(flag.into()),
             )?;
         }

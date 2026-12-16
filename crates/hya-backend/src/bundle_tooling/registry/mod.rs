@@ -216,7 +216,7 @@ impl RegistryConfig {
     pub(crate) fn upsert(e: RegistryEntry) -> anyhow::Result<()> {
         e.validate()?;
         let path = cfg_path();
-        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let _lock = crate::app::files::lock_for(&path)?;
         let mut cfg = Self::load()?;
         match cfg.registries.iter_mut().find(|r| r.name == e.name) {
             Some(s) => *s = e,
@@ -226,7 +226,7 @@ impl RegistryConfig {
     }
     pub(crate) fn remove(name: &str) -> anyhow::Result<Option<Vec<RegistryEntry>>> {
         let path = cfg_path();
-        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let _lock = crate::app::files::lock_for(&path)?;
         let mut cfg = Self::load()?;
         if !cfg.entries().iter().any(|r| r.name == name) {
             return Ok(None);
@@ -1148,7 +1148,7 @@ pub(crate) fn validate_url(url: &Url) -> anyhow::Result<()> {
     Ok(())
 }
 fn cfg_path() -> PathBuf {
-    crate::app::config::expected_config_path().with_file_name("bundle-registries.json")
+    crate::app::config::active_config_path().with_file_name("bundle-registries.json")
 }
 pub(crate) fn segment(v: &str) -> anyhow::Result<()> {
     ensure!(

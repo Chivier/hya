@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::app::bundle_registry::{BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry};
+use crate::app::bundle_registry::{
+    BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry, bundle_registry_path,
+};
 use crate::app::installed_bundle_refresh::{
-    ActiveBundles, PrerequisiteFailures, UnmetPrerequisites, bundle_registry_path,
-    bundle_requirements, partition_prerequisites, resolve_active_bundles, retain_satisfied,
+    ActiveBundles, PrerequisiteFailures, UnmetPrerequisites, bundle_requirements,
+    partition_prerequisites, resolve_active_bundles, retain_satisfied,
 };
 use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, prepare_project_bundle_dir,
@@ -117,7 +119,7 @@ pub(crate) async fn cli_resolution_for(
     if bare && bundles.is_some() {
         return Ok(CliResolution::default());
     }
-    let selection_override = crate::app::runtime::selection_override(bare, bundles)?;
+    let selection_override = super::config::selection_override(bare, bundles)?;
     let path = bundle_registry_path();
     let configured;
     let selection = match &selection_override {
@@ -224,7 +226,7 @@ async fn invoke_offline(
     pure: bool,
     read_only: bool,
 ) -> anyhow::Result<Option<BundleApiReply>> {
-    let sel = crate::app::runtime::builtin_selection_for(bare, bundles)?;
+    let sel = super::config::builtin_selection_for(bare, bundles)?;
     let active = resolve_active_bundles(&sel, pure)
         .await
         .context("resolve active bundles")?;

@@ -1,0 +1,60 @@
+//! Environment paths, per-file locks and staged writes for local settings.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+
+pub(crate) fn env_path(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn lock_for(path: &Path) -> anyhow::Result<File> {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .context("missing file name")?
+        .to_string_lossy();
+    let lock = parent.join(format!(".{name}.lock"));
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&lock)?;
+    #[cfg(unix)]
+    fs::set_permissions(&lock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn atomic_replace(path: &Path, body: &str) -> anyhow::Result<()> {
+    stage_replace(path, body.as_bytes(), None)?
+        .persist(path)
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(super) fn stage_replace(
+    path: &Path,
+    body: &[u8],
+    perms: Option<fs::Permissions>,
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(body)?;
+    if let Some(p) = perms {
+        fs::set_permissions(tmp.path(), p)?;
+    }
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}

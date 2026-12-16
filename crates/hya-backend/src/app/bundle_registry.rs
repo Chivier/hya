@@ -22,6 +22,12 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};
 
+pub(crate) fn bundle_registry_path() -> PathBuf {
+    crate::version::paths::data_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+        .join("bundles/registry.sqlite3")
+}
+
 const SCHEMA_VERSION: i64 = 5;
 /// Per-profile disables and queued notices. Added outside the sqlx migrator: 0.59.2 and
 /// earlier refuse a registry whose `_sqlx_migrations` lists a migration they do not know, so
@@ -2904,7 +2910,7 @@ fn is_memory_db(path: &str) -> bool {
 }
 
 pub(crate) fn user_registry_cache_dirs() -> (PathBuf, Option<PathBuf>) {
-    let path = crate::app::bundle_registry_path();
+    let path = bundle_registry_path();
     (
         resolve_native_cache_dir(&path.to_string_lossy()),
         resolve_archive_store(&path).map(|store| store.dir),

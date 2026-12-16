@@ -366,7 +366,7 @@ fn spawn(
             "cloexec"
         );
     }
-    let dir = crate::app::config::env_path("HOME")
+    let dir = crate::app::files::env_path("HOME")
         .filter(|h| h.is_dir())
         .unwrap_or_else(|| PathBuf::from("/"));
     let mut cmd = Command::new(&spec.exe);

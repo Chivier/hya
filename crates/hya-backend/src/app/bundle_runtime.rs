@@ -1096,8 +1096,8 @@ pub(crate) mod sidecar {
     use std::sync::Arc;
 
     use super::{DirGuard, adapt_prepared_bundle_skills, invalid, validate_rel_path};
+    use crate::app::host_info;
     use crate::app::plugin_adapter::PluginHostAdapter;
-    use crate::app::runtime::host_info;
     use crate::app::{bundle_registry_path, plugins};
     use crate::bundle::{ExportKind, PreparedResource};
     use crate::core_kernel::CoreError;

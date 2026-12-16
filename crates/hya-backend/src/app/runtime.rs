@@ -34,9 +34,10 @@ use crate::engine::{
     AgentSpec, CategoryRegistry, DRAIN_DEADLINE, EventBus, RuntimeRegistry, SessionEngine,
     StoreSessionReads, TokenAccounting, TurnDrainReport, skill_catalog,
 };
-use crate::plugin::{HostInfo, config::PluginSpec, mcp::McpServerConfig};
+use crate::plugin::{config::PluginSpec, mcp::McpServerConfig};
 use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 // Preserve the app::runtime path for callers of the server adapter.
+pub use super::host_info;
 pub use crate::server::assembly::ServerRuntime;
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
@@ -69,13 +70,6 @@ pub(crate) async fn installed_agent_catalog(
 
 pub fn bare_tool_registry() -> crate::tool::ToolRegistry {
     standard_registry()
-}
-
-pub fn host_info() -> HostInfo {
-    HostInfo {
-        name: "hya".into(),
-        version: crate::version::BACKEND_VERSION.into(),
-    }
 }
 
 pub fn offline_router(model_override: Option<String>) -> (ProviderRouter, String) {
@@ -238,13 +232,6 @@ impl OfflineNotice {
     }
 }
 
-pub(crate) fn env_builtin_bundles() -> Option<String> {
-    std::env::var(crate::bundle::BUILTIN_BUNDLES_ENV)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
 impl RuntimeConfig {
     pub(crate) fn with_yolo(mut self, yolo: bool) -> Self {
         if yolo {
@@ -299,35 +286,6 @@ impl RuntimeConfig {
     }
 }
 
-pub(crate) fn selection_override(
-    bare: bool,
-    bundles: Option<&str>,
-) -> anyhow::Result<Option<BuiltinBundleSelection>> {
-    anyhow::ensure!(
-        !(bare && bundles.is_some()),
-        "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
-    );
-    if bare {
-        return Ok(Some(BuiltinBundleSelection::bare()));
-    }
-    if let Some(s) = bundles {
-        return Ok(Some(BuiltinBundleSelection::parse_spec(s)?));
-    }
-    env_builtin_bundles()
-        .map(|s| {
-            BuiltinBundleSelection::parse_spec(&s)
-                .with_context(|| format!("parse {}={s:?}", crate::bundle::BUILTIN_BUNDLES_ENV))
-        })
-        .transpose()
-}
-
-pub(crate) fn builtin_selection_for(
-    bare: bool,
-    bundles: Option<&str>,
-) -> anyhow::Result<BuiltinBundleSelection> {
-    selection_override(bare, bundles)?.map_or_else(config::configured_builtin_bundles, Ok)
-}
-
 pub(crate) fn offline_runtime(
     model_override: Option<String>,
     kinds: Arc<ProviderKinds>,
@@ -362,7 +320,7 @@ pub async fn resolve_runtime(
     flags: RuntimeFlags,
 ) -> anyhow::Result<RuntimeConfig> {
     let (overridden, parsed) = (
-        selection_override(flags.bare, flags.bundles.as_deref())?,
+        config::selection_override(flags.bare, flags.bundles.as_deref())?,
         config::parse()?,
     );
     let selection = overridden.clone().unwrap_or_else(|| {

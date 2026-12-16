@@ -144,7 +144,7 @@ pub(crate) fn bun_program() -> std::io::Result<PathBuf> {
 }
 
 fn explicit_bun() -> std::io::Result<Option<PathBuf>> {
-    if let Some(bun) = super::config::env_path("BUN") {
+    if let Some(bun) = super::files::env_path("BUN") {
         if bun.is_relative() && bun.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
             return Ok(Some(std::env::current_dir()?.join(bun)));
         }
@@ -195,7 +195,7 @@ pub(crate) fn claude_adapter_dir() -> PathBuf {
 }
 
 fn adapter_dir(env_name: &str, lib_name: &str, workspace_rel: &str) -> PathBuf {
-    if let Some(dir) = super::config::env_path(env_name) {
+    if let Some(dir) = super::files::env_path(env_name) {
         return dir;
     }
     if let Ok(exe) = std::env::current_exe()

@@ -20,7 +20,7 @@ use crate::app::config::{
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
 use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use crate::app::{auth, open_ro_store, provider_kinds};
+use crate::app::{auth, files::env_path, open_ro_store, provider_kinds};
 use crate::cli_args::*;
 use crate::cli_io::{print_json, read_secret_prompt, write_stdout_ok};
 use crate::daemon::{self, Writer};
@@ -512,8 +512,8 @@ pub(crate) async fn cmd_config(
     // An unknown profile or broken config.toml is what `config validate` reports.
     let db = db.map(config::state::absolute_db);
     let cfg = active_config_path();
-    let tui = config::env_path("HYA_TUI_TOML")
-        .or_else(|| config::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
+    let tui = env_path("HYA_TUI_TOML")
+        .or_else(|| env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
         .unwrap_or_else(|| {
             paths
                 .config_dir
@@ -610,11 +610,11 @@ pub(crate) async fn cmd_config(
             let (rep, roots) = load(None, false).await?;
             let (ap, root) = (rep.settings.active_profile(), roots.first());
             let prof_state = config::state::profile_state_dir(state, &config::state_profile()?);
-            let tui_st = config::env_path("HYA_TUI_STATE")
-                .or_else(|| config::env_path("HYA_TUI_CONFIG"))
+            let tui_st = env_path("HYA_TUI_STATE")
+                .or_else(|| env_path("HYA_TUI_CONFIG"))
                 .unwrap_or_else(|| prof_state.join("tui-state.json"));
             let vals = jobj! {
-                "hya_home": config::env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
+                "hya_home": env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
                 "state_dir": state, "profile_state_dir": prof_state, "cache_dir": paths.cache_dir, "config_file": cfg,
                 "models_file": models_path_from_report(&cfg, &rep), "permissions_file": config::permissions_path_from_report(&cfg, &rep),
                 "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,

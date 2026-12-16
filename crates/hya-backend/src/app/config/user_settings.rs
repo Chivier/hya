@@ -17,7 +17,7 @@ use super::{
     permissions_file, read_opt,
 };
 use crate::app::RunFlags;
-use crate::app::agent_model_config::lock_for;
+use crate::app::files::lock_for;
 
 /// One of the user configuration files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

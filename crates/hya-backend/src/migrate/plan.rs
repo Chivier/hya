@@ -93,7 +93,7 @@ pub struct MigrationContext {
 impl MigrationContext {
     /// Resolve migration paths from the active process environment and optional `--dir`.
     pub fn from_env(project_dir: Option<PathBuf>, scope: Scope) -> anyhow::Result<Self> {
-        let home_dir = config::env_path("HOME");
+        let home_dir = crate::app::files::env_path("HOME");
         let config_file = config::active_config_path();
         let config_dir = config_file
             .parent()
@@ -188,7 +188,7 @@ impl MigrationContext {
 }
 
 fn resolve_models_file(config_file: &Path) -> PathBuf {
-    if let Some(env_models) = config::env_path("HYA_MODELS_CONFIG") {
+    if let Some(env_models) = crate::app::files::env_path("HYA_MODELS_CONFIG") {
         return env_models;
     }
     if let Ok(rep) = config::load_existing_layers(config_file, &[]) {

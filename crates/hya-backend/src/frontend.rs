@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::app::config::env_path;
+use crate::app::files::env_path;
 use crate::{
     cli_args::{AttachArgs, AttachTarget, Cli, LinkSource, Resume},
     daemon, relay,

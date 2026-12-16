@@ -90,7 +90,7 @@ impl BundleConfigLocation {
         let (eff, needs) = self.effective()?;
         if let Some(eff) = eff.filter(|_| needs) {
             let file = root.join(".hya-effective-config.toml");
-            crate::app::agent_model_config::atomic_replace(&file, &toml::to_string(&eff)?, None)?;
+            crate::app::files::atomic_replace(&file, &toml::to_string(&eff)?)?;
             return Ok(Self {
                 file,
                 ..self.clone()

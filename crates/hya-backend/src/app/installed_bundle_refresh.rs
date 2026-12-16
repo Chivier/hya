@@ -9,6 +9,7 @@ use crate::tool::host_runtime::HostProcessKind;
 use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
 use crate::app::bundle_registry::{
     BundleProfileOverrides, BundleRegistry, BundleRegistryError, UnreadableBundleRegistryRecord,
+    bundle_registry_path,
 };
 use crate::app::bundle_runtime::{
     BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource, NativeGeneration,
@@ -313,12 +314,6 @@ pub(crate) fn retain_satisfied<'a>(
         })
         .collect();
     (kept, warnings)
-}
-
-pub(crate) fn bundle_registry_path() -> PathBuf {
-    crate::version::paths::data_dir()
-        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
-        .join("bundles/registry.sqlite3")
 }
 
 /// The bundles this process loads: its own profile's enable state in the user registry.
