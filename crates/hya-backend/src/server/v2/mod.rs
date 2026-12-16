@@ -44,17 +44,6 @@ pub(crate) type QMap = BTreeMap<String, String>;
 macro_rules! enum_i32 {
     ($v:expr; $($pat:pat => $out:expr),* $(,)?) => { (match $v { $($pat => $out,)* }) as i32 };
 }
-macro_rules! err_from {
-    ($ty:ty as $E:ident => { $($pat:pat => $code:expr),* $(,)? }) => {
-        impl From<$ty> for V2Error {
-            fn from(err: $ty) -> Self {
-                use $ty as $E;
-                let code = match &err { $($pat => $code,)* };
-                Self::new(code, err.to_string())
-            }
-        }
-    };
-}
 // The route table determines the method. Endpoint arguments declare their
 // extractors in order. For queries a path can supply a named request field.
 macro_rules! ep {
@@ -192,38 +181,7 @@ pub(crate) fn json_bytes_etag<T: Serialize>(
 
 pub(crate) type V2Error = ApiError;
 
-impl From<crate::core_kernel::CoreError> for V2Error {
-    fn from(error: crate::core_kernel::CoreError) -> Self {
-        use crate::core_kernel::CoreError as E;
-        if let E::Store(e) = error {
-            return e.into();
-        }
-        let code = match &error {
-            E::TurnAlreadyActive { .. } => Code::SessionBusy,
-            E::Invalid(_) => Code::InvalidArgument,
-            E::ProjectUntrusted(_) => Code::ProjectUntrusted,
-            E::Cancelled => Code::Unavailable,
-            E::Tool(e) if matches!(&**e, crate::tool::ToolError::Overloaded(_)) => Code::Overloaded,
-            _ => Code::Internal,
-        };
-        Self::new(code, error.to_string())
-    }
-}
-err_from!(crate::store::StoreError as E => {
-    E::ProjectNameEmpty | E::ProjectRootsEmpty | E::ProjectRootNotAbsolute { .. } | E::ProjectRootInvalid { .. } => Code::InvalidArgument,
-    E::ProjectNotFound { .. } => Code::NotFound,
-    E::ProjectInUse { .. } => Code::FailedPrecondition,
-    _ => Code::Internal,
-});
-err_from!(crate::engine::BundleApiError as E => {
-    E::SessionNotFound(_) => Code::SessionNotFound,
-    E::NotFound { .. } => Code::BundleApiNotFound,
-    E::MethodNotAllowed { .. } => Code::BundleApiMethodNotAllowed,
-    E::BadRequest(_) => Code::BundleApiBadRequest,
-    E::Failed { .. } => Code::BundleApiFailed,
-    E::Core(_) => Code::Internal,
-});
-err_from!(crate::server::relay_host::RelayHostError as E => {
+crate::app::control::err_from!(crate::server::relay_host::RelayHostError as E => {
     E::InvalidArgument(_) => Code::InvalidArgument,
     E::FailedPrecondition(_) => Code::FailedPrecondition,
     E::Identity(_) => Code::Internal,
