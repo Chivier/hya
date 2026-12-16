@@ -1293,6 +1293,16 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .is_empty()
     );
 
+    assert_eq!(
+        f.rpc_packet(
+            interactions::RESPOND_INTERACTION,
+            Packet::new(h::RespondInteractionRequest::default())
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_UNAVAILABLE,
+    );
     let agent = Arc::new(crate::fixtures::agent(
         "build",
         "fake",
@@ -1305,6 +1315,16 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .with_question_requests(question_requests)
         .build();
     f.host.attach_interactions(&state.controls, &state.handlers);
+    assert_eq!(
+        f.rpc_packet(
+            interactions::RESPOND_INTERACTION,
+            Packet::new(h::RespondInteractionRequest::default())
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_INVALID_ARGUMENT,
+    );
     let mut question_events = state.controls.questions.subscribe();
 
     let _: w::Empty = hook_probe(&f, 9, f.session()).await;
@@ -1448,6 +1468,20 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .code,
         STATUS_NOT_FOUND
     );
+    let mut invalid = reject_question(question.clone());
+    if let Some(h::respond_interaction_request::Reply::Question(q)) = &mut invalid.reply {
+        q.answers.push(h::InteractionQuestionAnswer {
+            labels: vec!["go".into()],
+        });
+    }
+    assert_eq!(
+        f.rpc_packet(interactions::RESPOND_INTERACTION, Packet::new(invalid))
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_INVALID_ARGUMENT,
+    );
+    // The invalid response did not take the pending request.
     f.rpc(
         interactions::RESPOND_INTERACTION,
         reject_question(question.clone()),
@@ -1540,20 +1574,56 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         while !matches!(permission_events.recv().await.unwrap().as_ref(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
         {
         }
-        f.rpc(
-            interactions::RESPOND_INTERACTION,
-            h::RespondInteractionRequest {
-                id: id.to_string(),
-                reply: Some(h::respond_interaction_request::Reply::Permission(
-                    w::PermissionOutcome {
-                        decision: decision as i32,
-                        feedback: Some("try another command".into()),
-                        expires_after: None,
-                    },
-                )),
-            },
-        )
-        .await;
+        let request = |decision| h::RespondInteractionRequest {
+            id: id.to_string(),
+            reply: Some(h::respond_interaction_request::Reply::Permission(
+                w::PermissionOutcome {
+                    decision,
+                    feedback: Some("try another command".into()),
+                    expires_after: None,
+                },
+            )),
+        };
+        // Validate scope before the enum. A caller outside this bundle must
+        // not learn whether an invalid value names a real request.
+        let unknown = crate::tool::host_runtime::InteractionResponse {
+            id: id.to_string(),
+            reply: Some(crate::tool::host_runtime::InteractionReply::Permission {
+                choice: crate::tool::host_runtime::PermissionChoice::Invalid,
+                feedback: None,
+            }),
+        };
+        assert!(matches!(
+            f.host.respond_interaction("test/other", unknown).await,
+            Err(HostError::NotFound(_))
+        ));
+        assert_eq!(
+            f.rpc_packet(interactions::RESPOND_INTERACTION, Packet::new(request(999)))
+                .await
+                .unwrap_err()
+                .code,
+            STATUS_INVALID_ARGUMENT,
+        );
+        let epoch = || state.controls.metadata_epoch.load(Ordering::Acquire);
+        let before = epoch();
+        f.rpc(interactions::RESPOND_INTERACTION, request(decision as i32))
+            .await;
+        let expected_update =
+            decision == w::PermissionDecision::AllowAlways && state.controls.rules.is_some();
+        assert_eq!(epoch(), before + u64::from(expected_update));
+        if decision == w::PermissionDecision::AllowAlways {
+            assert_eq!(
+                f.rpc_packet(
+                    interactions::RESPOND_INTERACTION,
+                    Packet::new(request(decision as i32))
+                )
+                .await
+                .unwrap_err()
+                .code,
+                STATUS_NOT_FOUND
+            );
+            assert_eq!(epoch(), before + u64::from(expected_update));
+        }
         assert_eq!(answered.await.unwrap(), expected);
     }
 

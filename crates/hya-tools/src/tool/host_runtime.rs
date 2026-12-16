@@ -357,6 +357,50 @@ define_hook_points! {
     ProviderSelectAccount => "provider.select_account", ProviderAttempt => "provider.attempt",
 }
 
+/// An actionable request in the host queue. Visibility is checked per caller.
+#[derive(Debug, PartialEq)]
+pub struct PendingInteraction {
+    pub id: String,
+    pub session: SessionId,
+    pub kind: InteractionKind,
+}
+#[derive(Debug, PartialEq)]
+pub enum InteractionKind {
+    Permission {
+        action: String,
+        resource: String,
+        always: Vec<String>,
+        tool: Option<(String, Value)>,
+        follower_count: u32,
+        group: Option<Value>,
+    },
+    Question(Value),
+}
+/// Preserve absent or unknown responses until the host has checked scope.
+#[derive(Debug, PartialEq)]
+pub struct InteractionResponse {
+    pub id: String,
+    pub reply: Option<InteractionReply>,
+}
+#[derive(Debug, PartialEq)]
+pub enum InteractionReply {
+    Permission {
+        choice: PermissionChoice,
+        feedback: Option<String>,
+    },
+    Question {
+        answers: Vec<Vec<String>>,
+        rejected: bool,
+    },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum PermissionChoice {
+    Once,
+    Always,
+    Reject,
+    Invalid,
+}
+
 pub trait HostRuntime: Send + Sync {
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         None
@@ -435,8 +479,8 @@ pub trait HostRuntime: Send + Sync {
         fn invoke_bundle_api(_c: BundleApiInvocation) -> BundleApiResult => unavailable("extension registry unavailable");
         fn has_hook(_s: Option<SessionId>, _p: &'a str) -> bool => Ok(false);
         fn invoke_hook(_s: Option<SessionId>, _p: &'a str, _i: Value) -> Option<Value> => Ok(None);
-        fn list_interactions(_bundle: &'a str, _session: Option<SessionId>) -> Vec<hya_native_v3_wire::wire::host::PendingInteraction> => Ok(Vec::new());
-        fn respond_interaction(_bundle: &'a str, _request: hya_native_v3_wire::wire::host::RespondInteractionRequest) -> () => unavailable("pending interactions unavailable");
+        fn list_interactions(_bundle: &'a str, _session: Option<SessionId>) -> Vec<PendingInteraction> => Ok(Vec::new());
+        fn respond_interaction(_bundle: &'a str, _request: InteractionResponse) -> () => unavailable("pending interactions unavailable");
         fn list_provider_accounts(_p: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> => unavailable("provider accounts unavailable");
         fn set_active_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountCandidate => unavailable("provider accounts unavailable");
         fn probe_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountProbeResult => unavailable("provider accounts unavailable");

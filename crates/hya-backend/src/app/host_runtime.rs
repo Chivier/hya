@@ -5,7 +5,6 @@ use super::pending::{
     PermissionRequests, QuestionRequestView, QuestionRequests,
 };
 use hya_native_v3_wire::domain::projection::INTERACTION_STARTERS_KEY;
-use hya_native_v3_wire::{wire::PermissionDecision, wire::host as h};
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -102,34 +101,27 @@ pub(crate) struct HostControls {
     pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
-fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
-    Some(h::PendingInteraction {
+fn permission_interaction(v: PermissionRequestView) -> Option<PendingInteraction> {
+    Some(PendingInteraction {
         id: v.id,
-        session: v.session?.to_string(),
-        kind: Some(h::pending_interaction::Kind::Permission(
-            h::PendingPermission {
-                action: v.action,
-                resource: v.resource,
-                always: v.always,
-                tool: v.tool.as_ref().map(|t| t.name.clone()),
-                tool_input_json: v.tool.map(|t| t.input.to_string()),
-                follower_count: v.follower_count,
-                group_json: v.group.map(|g| json!(g).to_string()),
-            },
-        )),
+        session: v.session?,
+        kind: InteractionKind::Permission {
+            action: v.action,
+            resource: v.resource,
+            always: v.always,
+            tool: v.tool.map(|t| (t.name, t.input)),
+            follower_count: v.follower_count,
+            group: v.group.map(|g| json!(g)),
+        },
     })
 }
-
-fn question_interaction(v: QuestionRequestView) -> h::PendingInteraction {
-    h::PendingInteraction {
+fn question_interaction(v: QuestionRequestView) -> PendingInteraction {
+    PendingInteraction {
         id: v.id,
-        session: v.session.to_string(),
-        kind: Some(h::pending_interaction::Kind::Question(h::PendingQuestion {
-            questions_json: json!(v.questions).to_string(),
-        })),
+        session: v.session,
+        kind: InteractionKind::Question(json!(v.questions)),
     }
 }
-
 fn interaction_observation(snapshot: InteractionSnapshot) -> Option<(SessionId, Value)> {
     match snapshot {
         InteractionSnapshot::Permission(p) => {
@@ -1249,14 +1241,14 @@ impl HostRuntime for AppHostRuntime {
         spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, None, None, cancel).await }
         spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), started, cancel).await }
         run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, started, cancel).await }
-        list_interactions(bundle: &'a str, session: Option<SessionId>) -> Vec<h::PendingInteraction> {
+        list_interactions(bundle: &'a str, session: Option<SessionId>) -> Vec<PendingInteraction> {
             let Some(queues) = self.interactions.get() else { return Ok(Vec::new()); };
             let all = queues.permissions.list().await.into_iter().filter_map(permission_interaction)
                 .chain(queues.questions.list().await.into_iter().map(question_interaction));
             let mut visible = Vec::new();
             let mut scopes = std::collections::HashMap::new();
             for interaction in all {
-                let Ok(id) = interaction.session.parse() else { continue; };
+                let id = interaction.session;
                 if session.is_some_and(|s| s != id) { continue; }
                 let allowed = match scopes.get(&id) { Some(allowed) => *allowed, None => {
                     let allowed = self.interaction_scope(bundle, id).await.is_some();
@@ -1267,25 +1259,25 @@ impl HostRuntime for AppHostRuntime {
             }
             Ok(visible)
         }
-        respond_interaction(bundle: &'a str, request: h::RespondInteractionRequest) -> () {
-            use h::respond_interaction_request::Reply;
+        respond_interaction(bundle: &'a str, request: InteractionResponse) -> () {
+            use InteractionReply as Reply;
             let queues = self.interactions.get().ok_or_else(|| HostError::Unavailable("pending interactions unavailable".into()))?;
             let not_found = || HostError::NotFound("pending interaction".into());
             let reply = request.reply.ok_or_else(|| bad("missing interaction reply"))?;
             let session = match reply {
-                Reply::Permission(_) => queues.permissions.session_for(&request.id).await,
-                Reply::Question(_) => queues.questions.session_for(&request.id).await,
+                Reply::Permission { .. } => queues.permissions.session_for(&request.id).await,
+                Reply::Question { .. } => queues.questions.session_for(&request.id).await,
             }.ok_or_else(not_found)?;
             self.interaction_scope(bundle, session).await.ok_or_else(not_found)?;
             let taken = match reply {
-                Reply::Permission(p) => {
-                    let reply = match PermissionDecision::try_from(p.decision) {
-                        Ok(PermissionDecision::AllowOnce) => PermissionReply::Once,
-                        Ok(PermissionDecision::AllowAlways) => PermissionReply::Always,
-                        Ok(PermissionDecision::Reject) => PermissionReply::Reject,
-                        _ => return Err(bad("expected once, always or reject")),
+                Reply::Permission { choice, feedback } => {
+                    let reply = match choice {
+                        PermissionChoice::Once => PermissionReply::Once,
+                        PermissionChoice::Always => PermissionReply::Always,
+                        PermissionChoice::Reject => PermissionReply::Reject,
+                        PermissionChoice::Invalid => return Err(bad("expected once, always or reject")),
                     };
-                    let taken = queues.permissions.reply(session, &request.id, reply, p.feedback, queues.rules.as_deref()).await
+                    let taken = queues.permissions.reply(session, &request.id, reply, feedback, queues.rules.as_deref()).await
                         .map_err(|e| bad(e.message))?;
                     if taken && matches!(reply, PermissionReply::Always) && queues.rules.is_some() {
                         queues.metadata_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1293,11 +1285,11 @@ impl HostRuntime for AppHostRuntime {
                     }
                     Ok(taken)
                 }
-                Reply::Question(q) if q.rejected => {
-                    if !q.answers.is_empty() { return Err(bad("a rejected question cannot contain answers")); }
+                Reply::Question { rejected: true, answers } => {
+                    if !answers.is_empty() { return Err(bad("a rejected question cannot contain answers")); }
                     queues.questions.reject(session, &request.id).await
                 }
-                Reply::Question(q) => queues.questions.reply(session, &request.id, q.answers.into_iter().map(|a| a.labels).collect()).await,
+                Reply::Question { answers, .. } => queues.questions.reply(session, &request.id, answers).await,
             }.map_err(|e| bad(e.message))?;
             if !taken { return Err(not_found()); }
             Ok(())
