@@ -2593,12 +2593,8 @@ assets:
         ))
         .unwrap();
         let active = ActiveBundles {
-            unsatisfied: Vec::new(),
-            prerequisite_failures: Default::default(),
             installed: vec![prepared],
-            profile_overrides: Default::default(),
-            unreadable: Vec::new(),
-            preloaded: None,
+            ..Default::default()
         };
         load_from_active(&active).await.unwrap()
     }
@@ -2844,12 +2840,8 @@ assets:
         ))
         .unwrap();
         let active = ActiveBundles {
-            unsatisfied: Vec::new(),
-            prerequisite_failures: Default::default(),
             installed: vec![prepared],
-            profile_overrides: Default::default(),
-            unreadable: Vec::new(),
-            preloaded: None,
+            ..Default::default()
         };
         load_from_active(&active).await.unwrap()
     }

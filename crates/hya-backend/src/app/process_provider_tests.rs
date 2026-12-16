@@ -274,12 +274,8 @@ assets:
             .replace("== \"fixture-token\"", "is None"),
     );
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![prepared.clone(), other],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = load_from_active(&active).await.unwrap();
     assert!(kinds.protocol("mock-proc").is_some());
@@ -713,12 +709,8 @@ assets:
     ))
     .unwrap();
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![prepared],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = load_from_active(&active).await.unwrap();
     let pk = kinds.process_provider("mock-pool-anthropic").unwrap();
@@ -1048,12 +1040,8 @@ assets:
     ))
     .unwrap();
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![prepared],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = load_from_active(&active).await.unwrap();
     let pk = kinds.process_provider("mock-err-proc").unwrap();

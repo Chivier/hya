@@ -9,9 +9,8 @@ use std::{collections::BTreeMap, time::SystemTime};
 use hya_backend::plugin::PluginError;
 use hya_backend::plugin::client::{DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient};
 use hya_backend::plugin::messages::{
-    ActivationLifecycle, ActivationMetadata, EventNotificationParams, HookName, HostInfo,
-    METHOD_EVENT, METHOD_INITIALIZE, METHOD_TOOL_CALL, PluginKindWire, ToolCallParams,
-    ToolCallReply,
+    ActivationLifecycle, ActivationMetadata, EventNotificationParams, HookName, METHOD_EVENT,
+    METHOD_INITIALIZE, METHOD_TOOL_CALL, PluginKindWire, ToolCallParams, ToolCallReply,
 };
 use hya_backend::plugin::protocol::Frame;
 use hya_backend::plugin::protocol::JsonRpcError;
@@ -360,13 +359,7 @@ async fn handshake_with_fixture_reports_hooks_and_tools() {
     let command = vec!["python3".to_string(), "-c".to_string(), FIXTURE.to_string()];
     let (client, _guard) = PluginClient::spawn(&command, None, None, false).unwrap();
     let init = client
-        .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.0.0".to_string(),
-            },
-            None,
-        )
+        .initialize(crate::plugin::host("hya", "0.0.0"), None)
         .await
         .unwrap();
 
@@ -408,13 +401,7 @@ async fn explicit_child_shutdown_sends_rpc_before_terminating_child() {
     ];
     let (client, mut guard) = PluginClient::spawn(&command, None, Some(&env), false).unwrap();
     client
-        .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.0.0".to_string(),
-            },
-            None,
-        )
+        .initialize(crate::plugin::host("hya", "0.0.0"), None)
         .await
         .unwrap();
 
@@ -442,10 +429,7 @@ async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_fl
 
     let init = client
         .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Persistent,
@@ -495,13 +479,7 @@ async fn spawn_in_uses_given_cwd_for_a_relative_command_with_inherited_env() {
         PluginClient::spawn(&command, Some(&script_dir), None, false).unwrap();
 
     client
-        .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.0.0".to_string(),
-            },
-            None,
-        )
+        .initialize(crate::plugin::host("hya", "0.0.0"), None)
         .await
         .unwrap();
 
@@ -580,10 +558,7 @@ async fn bundle_process_terminate_reaps_without_shutdown() {
     let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
     client
         .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
@@ -618,10 +593,7 @@ async fn bundle_process_exit_is_observed_without_transparent_restart() {
     let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
     client
         .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
@@ -683,20 +655,14 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
 
     let (first_init, second_init) = tokio::join!(
         first_client.initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-transient-a".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
             }),
         ),
         second_client.initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-transient-b".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
@@ -717,10 +683,7 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
         PluginClient::spawn(&command, Some(&resident_dir), None, true).unwrap();
     resident_client
         .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-resident".to_string(),
                 lifecycle: ActivationLifecycle::Persistent,
@@ -842,10 +805,7 @@ async fn bundle_activation_initialize_preserves_method_roles() {
 
     let init = client
         .initialize(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
+            crate::plugin::host("hya", "0.34.11-test"),
             Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Transient,

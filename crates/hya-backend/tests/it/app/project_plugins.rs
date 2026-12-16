@@ -14,8 +14,6 @@ use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
 use hya_backend::engine::{
     CatalogScope, CatalogScopeCacheConfig, CreateSession, HookChain, TurnBinding,
 };
-use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::PluginKindWire;
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{Action, Decision, Resource};
 use hya_native_v3_wire::domain::SessionId;
@@ -222,20 +220,15 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
         router,
         &agent,
         BTreeMap::new(),
-        vec![PluginSpec {
-            id: "configured".into(),
-            kind: PluginKindWire::Rust,
-            command: vec![
+        vec![crate::plugin::spec(
+            "configured",
+            vec![
                 "python3".into(),
                 "-c".into(),
                 plugin_script("configured", "config", false),
             ],
-            timeout_ms: Some(5_000),
-            env: BTreeMap::new(),
-            config: Default::default(),
-            plugin_dir: None,
-            launch: Default::default(),
-        }],
+            5_000,
+        )],
         (
             hya_backend::tool::PermissionModel::Default,
             hya_backend::app::config::EngineSettings::default(),

@@ -2,11 +2,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::{HostInfo, PluginKindWire};
 use hya_backend::plugin::{PermissionBridge, PluginHost};
 use hya_backend::tool::PermissionInterceptor;
 
@@ -35,23 +33,7 @@ for line in sys.stdin:
 }
 
 fn spec(id: &str, version: &str) -> PluginSpec {
-    PluginSpec {
-        id: id.to_string(),
-        kind: PluginKindWire::Rust,
-        command: fixture(id, version),
-        timeout_ms: Some(3_000),
-        env: BTreeMap::new(),
-        config: Default::default(),
-        plugin_dir: None,
-        launch: Default::default(),
-    }
-}
-
-fn host_info() -> HostInfo {
-    HostInfo {
-        name: "hya".to_string(),
-        version: "0.0.0".to_string(),
-    }
+    crate::plugin::spec(id, fixture(id, version), 3_000)
 }
 
 async fn bridge(declarations: &[(&str, &str)]) -> PermissionBridge {
@@ -59,7 +41,7 @@ async fn bridge(declarations: &[(&str, &str)]) -> PermissionBridge {
         .iter()
         .map(|(id, version)| spec(id, version))
         .collect();
-    let host = PluginHost::connect_all(specs, host_info()).await;
+    let host = PluginHost::connect_all(specs, crate::plugin::host("hya", "0.0.0")).await;
     assert_eq!(
         host.len(),
         declarations.len(),

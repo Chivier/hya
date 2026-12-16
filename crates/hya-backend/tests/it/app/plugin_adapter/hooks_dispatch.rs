@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,6 @@ use hya_backend::engine::hooks::{
     NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_backend::plugin::PluginHost;
-use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::PluginKindWire;
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, ToolCallId,
 };
@@ -297,21 +295,18 @@ for line in sys.stdin:
     elif "id" in msg:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
 "#;
-    let make = |tag: &str, delay: &str| PluginSpec {
-        id: tag.into(),
-        kind: PluginKindWire::Rust,
-        command: vec![
-            "python3".into(),
-            "-c".into(),
-            script.into(),
-            tag.into(),
-            delay.into(),
-        ],
-        timeout_ms: Some(4000),
-        env: BTreeMap::new(),
-        config: Default::default(),
-        plugin_dir: None,
-        launch: Default::default(),
+    let make = |tag: &str, delay: &str| {
+        crate::plugin::spec(
+            tag,
+            vec![
+                "python3".into(),
+                "-c".into(),
+                script.into(),
+                tag.into(),
+                delay.into(),
+            ],
+            4000,
+        )
     };
     let host = Arc::new(
         PluginHost::connect_all(

@@ -32,6 +32,7 @@ pub(crate) struct PreloadedRegistry {
     pub(crate) loaded: Arc<InstalledCatalogs>,
     pub(crate) profile_overrides: BundleProfileOverrides,
 }
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ActiveBundles {
     pub(crate) installed: Vec<PreparedCatalog>,
     pub(crate) profile_overrides: BundleProfileOverrides,
