@@ -10,6 +10,7 @@ mod permissions;
 mod pinned;
 #[cfg(test)]
 pub(crate) mod read_in_code_tests;
+mod recorded_modes;
 mod restore;
 mod roots;
 #[cfg(test)]
@@ -541,12 +542,6 @@ impl SessionEngine {
     pub fn pinned_active_roots(&self) -> HashSet<SessionId> {
         self.turn_gate.bundle_sessions.active_roots()
     }
-    /// Wait-free lookup of the [`ProviderRouter`] belonging to `session`'s
-    /// pinned generation (or the latest published generation when `None` or unpinned).
-    #[must_use]
-    pub fn provider_router_for_session(&self, session: Option<SessionId>) -> Arc<ProviderRouter> {
-        Arc::clone(self.generation_for_session(session).provider_router())
-    }
     /// Atomically publish updated runtime configuration fields into a new
     /// [`RuntimeGeneration`] without disturbing pinned sessions.
     pub fn publish_config_update(&self, update: RuntimeConfigUpdate) -> GenerationId {
@@ -595,8 +590,6 @@ impl SessionEngine {
         pub fn set_transient_state(&self, b: &str, s: SessionId, k: &str, v: Option<Value>) { host_runtime::set_transient(&self.transient_state, b, s, k, v); }
         pub fn subscribe_transient_state(&self, b: &str, s: SessionId, k: &str) -> tokio::sync::watch::Receiver<Option<Value>> { host_runtime::subscribe_transient(&self.transient_state, b, s, k) }
         pub fn stage_extension_event(&self, d: SessionId, t: SessionId, b: &str, k: &str, p: Value, cb: Option<Box<dyn FnOnce() + Send>>) -> Result<(), crate::tool::host_runtime::HostError> { host_runtime::stage_event(&self.staged_events, d, t, b, k, p, cb) }
-        pub(crate) fn has_native_service_work(&self, s: SessionId) -> bool { self.service_leases.contains(s) }
-        pub fn has_active_service_work(&self, s: SessionId) -> bool { self.admitted_scope_work(s) || self.has_native_service_work(s) }
         pub fn observe_session_activity(&self, o: &Arc<crate::engine::SessionActivityObserver>) { self.service_leases.observe(o, || self.turn_gate.observe_activity(o)); }
         pub fn agent_spec_for_binding(&self, b: &TurnBinding, base: &AgentSpec, id: &str) -> Result<AgentSpec, CoreError> { agent_from_definition(base, id, b) }
         pub fn agent_roster_for_binding(&self, b: &TurnBinding, caller: &str) -> Result<Arc<[AgentDef]>, CoreError> { agent_roster(b, caller) }
@@ -685,20 +678,6 @@ impl SessionEngine {
             }
         }
         c
-    }
-    pub async fn wait_service_work_idle(&self, s: SessionId) -> Result<(), CoreError> {
-        self.wait_admitted_scope_work(s).await;
-        let services = self
-            .generation_for_session(Some(s))
-            .snapshot
-            .push_services();
-        for svc in services {
-            svc.wait_session_idle(s)
-                .await
-                .map_err(|e| CoreError::Invalid(e.to_string()))?;
-        }
-        self.service_leases.wait_idle(s).await;
-        Ok(())
     }
     pub async fn agent_call_options(
         &self,

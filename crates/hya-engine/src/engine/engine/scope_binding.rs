@@ -73,7 +73,15 @@ pub struct BundleRefresh {
     pub changed: bool,
     pub errors: Vec<E>,
 }
-pub(super) struct ServiceScopeHandoff<'a>(&'a SessionEngine, Sid, Option<ScopePin>);
+/// Background waiters need only leases and the current/pinned service sources.
+/// They must not keep the entire session engine and database alive.
+struct ServiceWork {
+    scope_invalidations: Arc<ScopeInvalidations>,
+    sessions: Arc<super::bundle_sessions::BundleSessions>,
+    current: Arc<arc_swap::ArcSwap<crate::engine::RuntimeGeneration>>,
+    service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
+}
+pub(super) struct ServiceScopeHandoff(Option<(ServiceWork, Sid, ScopePin)>);
 
 fn mlock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -129,12 +137,82 @@ impl Drop for SessionScopeWorkLease {
         }
     }
 }
-impl Drop for ServiceScopeHandoff<'_> {
+impl ScopeInvalidations {
+    fn admitted(&self, s: Sid) -> bool {
+        mlock(&self.admitted_work).contains_key(&s)
+    }
+}
+impl ServiceWork {
+    fn active(&self, s: Sid) -> bool {
+        self.scope_invalidations.admitted(s) || self.service_leases.contains(s)
+    }
+    async fn wait_admitted_scope_work(&self, s: Sid) {
+        loop {
+            let d = mlock(&self.scope_invalidations.admitted_work)
+                .get(&s)
+                .map(|e| e.2.clone());
+            let Some(d) = d else { return };
+            d.cancelled().await;
+        }
+    }
+    async fn wait_idle(&self, s: Sid) -> R<()> {
+        self.wait_admitted_scope_work(s).await;
+        let services = super::pinned::pinned(&self.sessions, s)
+            .unwrap_or_else(|| self.current.load_full())
+            .snapshot
+            .push_services();
+        for svc in services {
+            svc.wait_session_idle(s)
+                .await
+                .map_err(|e| E::Invalid(e.to_string()))?;
+        }
+        self.service_leases.wait_idle(s).await;
+        Ok(())
+    }
+    fn hold_scope_for_service(self, session: Sid, pin: ScopePin) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let key = (session, pin.key().clone());
+        let waiters = Arc::clone(&self.scope_invalidations.service_waiters);
+        if !mlock(&waiters).insert(key.clone()) {
+            return;
+        }
+        struct Wait {
+            w: Arc<Mutex<HashSet<(Sid, ScopeKey)>>>,
+            k: (Sid, ScopeKey),
+            _pin: ScopePin,
+        }
+        impl Drop for Wait {
+            fn drop(&mut self) {
+                mlock(&self.w).remove(&self.k);
+            }
+        }
+        let (wait, work) = (
+            Wait {
+                w: waiters,
+                k: key,
+                _pin: pin,
+            },
+            self,
+        );
+        rt.spawn(async move {
+            let _w = wait;
+            if let Err(error) = work.wait_idle(session).await {
+                tracing::warn!(%session, %error, "could not await scoped service work");
+            }
+            while work.active(session) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+}
+impl Drop for ServiceScopeHandoff {
     fn drop(&mut self) {
-        if let Some(pin) = self.2.take()
-            && self.0.has_active_service_work(self.1)
+        if let Some((work, session, pin)) = self.0.take()
+            && work.active(session)
         {
-            self.0.hold_scope_for_service(self.1, pin);
+            work.hold_scope_for_service(session, pin);
         }
     }
 }
@@ -150,11 +228,22 @@ impl SessionEngine {
         pub fn runtime_registry() -> Arc<RuntimeRegistry> => runtime::clone();
     }
     pub(super) fn note_scope_binding(&self, _s: Sid, _k: ScopeKey) {}
-    pub(super) fn scope_service_handoff(&self, s: Sid, b: &TurnBinding) -> ServiceScopeHandoff<'_> {
-        ServiceScopeHandoff(self, s, b.scope_pin())
+    fn service_work(&self) -> ServiceWork {
+        ServiceWork {
+            scope_invalidations: Arc::clone(&self.scope_invalidations),
+            sessions: Arc::clone(&self.turn_gate.bundle_sessions),
+            current: Arc::clone(&self.generation),
+            service_leases: Arc::clone(&self.service_leases),
+        }
     }
-    pub(super) fn admitted_scope_work(&self, s: Sid) -> bool {
-        mlock(&self.scope_invalidations.admitted_work).contains_key(&s)
+    pub(super) fn scope_service_handoff(&self, s: Sid, b: &TurnBinding) -> ServiceScopeHandoff {
+        ServiceScopeHandoff(b.scope_pin().map(|pin| (self.service_work(), s, pin)))
+    }
+    pub fn has_active_service_work(&self, s: Sid) -> bool {
+        self.scope_invalidations.admitted(s) || self.service_leases.contains(s)
+    }
+    pub async fn wait_service_work_idle(&self, s: Sid) -> R<()> {
+        self.service_work().wait_idle(s).await
     }
     pub(super) fn admitted_scope_sessions(&self) -> HashSet<Sid> {
         mlock(&self.scope_invalidations.admitted_work)
@@ -315,15 +404,6 @@ impl SessionEngine {
         (p.session.id == Some(s))
             .then_some(p)
             .ok_or_else(|| E::Invalid(format!("{lbl} not found: {s}")))
-    }
-    pub(super) async fn wait_admitted_scope_work(&self, s: Sid) {
-        loop {
-            let d = mlock(&self.scope_invalidations.admitted_work)
-                .get(&s)
-                .map(|e| e.2.clone());
-            let Some(d) = d else { return };
-            d.cancelled().await;
-        }
     }
     pub async fn catalog_scope_for_directory(&self, dir: Option<&Path>) -> R<CatalogScope> {
         let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) else {
@@ -550,43 +630,6 @@ impl SessionEngine {
             .fetch_add(1, Ordering::Release);
         Ok(())
     }
-    fn hold_scope_for_service(&self, session: Sid, pin: ScopePin) {
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let key = (session, pin.key().clone());
-        let waiters = Arc::clone(&self.scope_invalidations.service_waiters);
-        if !mlock(&waiters).insert(key.clone()) {
-            return;
-        }
-        struct Wait {
-            w: Arc<Mutex<HashSet<(Sid, ScopeKey)>>>,
-            k: (Sid, ScopeKey),
-            _pin: ScopePin,
-        }
-        impl Drop for Wait {
-            fn drop(&mut self) {
-                mlock(&self.w).remove(&self.k);
-            }
-        }
-        let (wait, engine) = (
-            Wait {
-                w: waiters,
-                k: key,
-                _pin: pin,
-            },
-            self.clone(),
-        );
-        rt.spawn(async move {
-            let _w = wait;
-            if let Err(error) = engine.wait_service_work_idle(session).await {
-                tracing::warn!(%session, %error, "could not await scoped service work");
-            }
-            while engine.has_active_service_work(session) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        });
-    }
     pub async fn admit_session_scope_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
         let root = self.bundle_root(session).await?;
         let bw = self.turn_gate.bundle_sessions.start(session, false);
@@ -801,4 +844,38 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     fn diagnostics<'a>(&'a self, _s: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async { Vec::new() })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn service_scope_waiter_releases_storage_before_service_completion() {
+    let engine = super::read_in_code_tests::engine().await;
+    let store = Arc::downgrade(&engine.store);
+    let work = engine.service_work();
+    let session = Sid::new();
+    let lease = engine.service_leases.acquire(engine.bus.clone(), session);
+    let cache = &engine.runtime.scope_cache;
+    let key = ScopeKey::Directory(PathBuf::from("/service-scope"));
+    let waiters = work.scope_invalidations.service_waiters.clone();
+    for _ in 0..2 {
+        let pin = cache.pin(key.clone(), &cache.admit()).unwrap();
+        drop(ServiceScopeHandoff(Some((
+            engine.service_work(),
+            session,
+            pin,
+        ))));
+    }
+    drop(work);
+    assert_eq!(mlock(&waiters).len(), 1);
+    drop(engine);
+    assert!(store.upgrade().is_none());
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !mlock(&waiters).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

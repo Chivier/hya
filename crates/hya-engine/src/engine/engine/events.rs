@@ -303,6 +303,7 @@ impl SessionEngine {
     fn record_mode_if_set(&self, env: &Envelope) {
         if let Event::SessionPermissionModeSet { session, mode } = &env.event {
             self.session_permissions
+                .recorded
                 .record_mode(*session, env.seq.0, Some(mode.as_str()));
         }
     }

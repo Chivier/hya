@@ -6,7 +6,23 @@ use crate::engine::generation::{
 use hya_domain::domain::SessionId;
 use std::{sync::Arc, time::Duration};
 
+use super::bundle_sessions::BundleSessions;
+use crate::provider::ProviderRouter;
+
+pub(super) fn pinned(
+    sessions: &BundleSessions,
+    session: SessionId,
+) -> Option<Arc<RuntimeGeneration>> {
+    let root = sessions.known_root(session).unwrap_or(session);
+    sessions.pinned_generation(root)
+}
 impl SessionEngine {
+    /// Wait-free lookup of the [`ProviderRouter`] belonging to `session`'s
+    /// pinned generation (or the latest published generation when `None` or unpinned).
+    #[must_use]
+    pub fn provider_router_for_session(&self, session: Option<SessionId>) -> Arc<ProviderRouter> {
+        Arc::clone(self.generation_for_session(session).provider_router())
+    }
     pub fn bundle_session_idle_secs(&self) -> u64 {
         self.current_generation().bundle_session_idle().as_secs()
     }
@@ -49,12 +65,7 @@ impl SessionEngine {
     /// Return the [`RuntimeGeneration`] pinned to `session`'s root tree, if pinned.
     #[must_use]
     pub fn pinned_generation(&self, session: SessionId) -> Option<Arc<RuntimeGeneration>> {
-        let root = self
-            .turn_gate
-            .bundle_sessions
-            .known_root(session)
-            .unwrap_or(session);
-        self.turn_gate.bundle_sessions.pinned_generation(root)
+        pinned(&self.turn_gate.bundle_sessions, session)
     }
     /// Resolve the active [`RuntimeGeneration`] for `session`, falling back to
     /// the current published generation if unpinned or `None`.

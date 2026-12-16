@@ -24,7 +24,8 @@ use hya_domain::domain::{
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -33,8 +34,6 @@ type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
 type StepView = (u64, PermissionPlane, Arc<dyn BatchSnapshot>);
 type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
 type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
-type ModeEntry = (u64, u64, Option<SessionPermissionMode>);
-
 fn with_builtin_modes(extra: Vec<PublishedPermissionMode>) -> Vec<PublishedPermissionMode> {
     let mut modes = builtin_permission_modes();
     modes.extend(extra);
@@ -52,8 +51,7 @@ fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[derive(Default)]
 pub(super) struct SessionPermissions {
-    modes: RwLock<HashMap<SessionId, ModeEntry>>,
-    changes: AtomicU64,
+    pub(super) recorded: super::recorded_modes::RecordedModes,
     sessions: Mutex<HashMap<SessionId, SessionPolicyCell>>,
     pub(super) grants: Arc<super::scoped_grants::ScopedGrants>,
     step_approvals: RwLock<Option<mpsc::UnboundedSender<StepApprovalBatch>>>,
@@ -117,6 +115,34 @@ pub(super) struct ToolPermission {
 pub(super) struct PermissionBudgetCheckpoint {
     pub(super) events: Vec<Event>,
     pub(super) on_commit: Box<dyn FnOnce() + Send>,
+}
+
+/// The ledger charge and publication must finish within one durable commit.
+pub(super) trait GrantCommit: Sync {
+    fn commit_grant_tx<T: Send + 'static>(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        events: Vec<Event>,
+        finish: impl FnOnce() -> T + Send + 'static,
+    ) -> impl Future<Output = Result<T, CoreError>> + Send;
+}
+impl GrantCommit for SessionEngine {
+    async fn commit_grant_tx<T: Send + 'static>(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        events: Vec<Event>,
+        finish: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let publish = self.clone();
+        commit_permission_change(&self.store, claim, session, events, move |envs| {
+            let out = finish();
+            publish.publish_envelopes(envs);
+            out
+        })
+        .await
+    }
 }
 
 impl ToolPermission {
@@ -266,7 +292,7 @@ impl ToolPermission {
     }
     pub(super) async fn dispatch_granted<T>(
         &self,
-        engine: &SessionEngine,
+        writer: &impl GrantCommit,
         claim: Option<&ActorClaim>,
         generation: u64,
         grants: &[GrantId],
@@ -293,7 +319,7 @@ impl ToolPermission {
             ok
         } else {
             let (ids, modes) = (grants.to_vec(), self.approver.modes.clone());
-            engine
+            writer
                 .commit_grant_tx(claim, session, staged, move || {
                     let ok = modes.grants.charge(&ids, session, root);
                     drop(locks);
@@ -314,32 +340,12 @@ impl ToolPermission {
 }
 
 impl SessionPermissions {
-    pub(super) fn record_mode(&self, s: SessionId, seq: u64, value: Option<&str>) {
-        let mut modes = wlock(&self.modes);
-        if modes.get(&s).is_none_or(|m| m.0 < seq) {
-            let rev = self.changes.fetch_add(1, Ordering::Relaxed) + 1;
-            modes.insert(
-                s,
-                (seq, rev, value.map(SessionPermissionMode::from_recorded)),
-            );
-        }
-    }
-    fn mode(&self, s: SessionId, root: SessionId) -> (u64, Option<SessionPermissionMode>) {
-        let modes = rlock(&self.modes);
-        let (own, inh) = (modes.get(&s), modes.get(&root));
-        (
-            own.map_or(0, |m| m.1).max(inh.map_or(0, |m| m.1)),
-            inh.and_then(|m| m.2.as_ref())
-                .or_else(|| own.and_then(|m| m.2.as_ref()))
-                .cloned(),
-        )
-    }
     pub(super) fn remove(&self, sessions: &[SessionId]) {
         self.grants.remove(sessions);
-        let (mut cached, mut modes) = (mlock(&self.sessions), wlock(&self.modes));
+        let mut cached = mlock(&self.sessions);
+        self.recorded.remove(sessions);
         for s in sessions {
             cached.remove(s);
-            modes.remove(s);
         }
     }
 }
@@ -410,7 +416,7 @@ impl PermissionInterceptor for LiveModeApprover {
                 return Some(Decision::AllowOnce);
             }
             let (_, Some(SessionPermissionMode::Bundle { bundle, mode })) =
-                self.modes.mode(self.session, self.root)
+                self.modes.recorded.mode(self.session, self.root)
             else {
                 return None;
             };
@@ -639,6 +645,7 @@ impl SessionEngine {
             let p = self.store.read_projection_core(id).await?;
             let (seq, mode) = (p.last_seq, p.session.permission_mode.clone());
             self.session_permissions
+                .recorded
                 .record_mode(id, seq, mode.as_deref());
         }
         Ok(root)
@@ -811,21 +818,6 @@ impl SessionEngine {
         })
         .await
     }
-    async fn commit_grant_tx<T: Send + 'static>(
-        &self,
-        claim: Option<&ActorClaim>,
-        session: SessionId,
-        events: Vec<Event>,
-        finish: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, CoreError> {
-        let publish = self.clone();
-        commit_permission_change(&self.store, claim, session, events, move |envs| {
-            let out = finish();
-            publish.publish_envelopes(envs);
-            out
-        })
-        .await
-    }
     pub(super) async fn permission_budget_checkpoint(
         &self,
         session: SessionId,
@@ -923,7 +915,9 @@ impl SessionEngine {
                 &workspace.roots,
                 external_dirs,
                 move |proc_m| {
-                    let (rev, mode) = modes.upgrade().map_or((0, None), |m| m.mode(session, root));
+                    let (rev, mode) = modes
+                        .upgrade()
+                        .map_or((0, None), |m| m.recorded.mode(session, root));
                     let approver = match &mode {
                         Some(SessionPermissionMode::Bundle { bundle, mode }) => {
                             Some((bundle.clone(), mode.clone()))
