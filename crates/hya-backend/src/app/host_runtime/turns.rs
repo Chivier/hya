@@ -1,4 +1,23 @@
-use super::*;
+use super::{AppHostRuntime, bad, map_core, unavail};
+use crate::core_kernel::CoreError;
+use crate::engine::{
+    AgentSpec, CreateSession, DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
+    ExplicitModelRouteCandidate, ExplicitTurnRoute, SessionEngine,
+};
+use crate::provider::ReasoningEffort;
+use crate::tool::host_runtime::{
+    HostError, SIDECAR_LOST, TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart,
+    TurnStartRequest, TurnStarted, TurnStatus, ports,
+};
+use hya_domain::domain::projection::INTERACTION_STARTERS_KEY;
+use hya_domain::domain::{
+    ActorClaim, Event, FinishCause, FinishReason, MessageId, PartProjection, Role, SessionId,
+    SessionKind, TurnId,
+};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio_util::sync::CancellationToken;
 
 fn map_turn(e: CoreError) -> HostError {
     match e {

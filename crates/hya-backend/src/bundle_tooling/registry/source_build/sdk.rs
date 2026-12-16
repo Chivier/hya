@@ -236,7 +236,9 @@ mod tests {
         assert!(SdkLayout::read(tmp.path(), "native").is_err());
         let undeclared = fixture(SdkLayout::WithDomain)?;
         info["abi_major"] = json!(3);
-        info.as_object_mut().unwrap().remove("sdk_layout");
+        info.as_object_mut()
+            .context("manifest must be an object")?
+            .remove("sdk_layout");
         fs::write(
             undeclared.path().join("abi-manifest.json"),
             info.to_string(),

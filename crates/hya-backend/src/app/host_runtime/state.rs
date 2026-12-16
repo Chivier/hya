@@ -1,4 +1,8 @@
-use super::*;
+use super::AppHostRuntime;
+use crate::tool::host_runtime::{BundleStateEntry, HostError, ports};
+use hya_domain::domain::{FinishCause, OwnerRunId, SessionId};
+use serde_json::Value;
+use tokio::sync::watch;
 
 impl ports::BundleState for AppHostRuntime {
     host_storage! {
@@ -48,10 +52,15 @@ impl ports::RuntimeStatus for AppHostRuntime {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::*;
-    use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry};
+    use super::AppHostRuntime;
+    use crate::engine::{AgentCatalog, CategoryRegistry, EventBus, RuntimeRegistry, SessionEngine};
     use crate::provider_test_support::FakeProvider;
+    use crate::store::SessionStore;
+    use crate::tool::host_runtime::{BundleStateEntry, HostError, HostRuntime as _, NoHost, ports};
     use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+    use hya_domain::domain::{OwnerRunId, SessionId};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]

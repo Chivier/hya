@@ -153,10 +153,7 @@ async fn ordinary_calls_and_prepared_grants_are_disjoint_and_generation_scoped()
         .payload
         .decode::<h::InvokeBundleApiResponse>(ENCODING_PROTOBUF)
         .unwrap();
-    let token = prepared.message.prepared_events[0]
-        .capability
-        .clone()
-        .unwrap();
+    let token = prepared.message.prepared_events[0].capability.unwrap();
     assert_eq!(offers.0.load(Ordering::SeqCst), 1);
     assert_eq!(extensions.0.load(Ordering::SeqCst), 3);
 
@@ -169,7 +166,7 @@ async fn ordinary_calls_and_prepared_grants_are_disjoint_and_generation_scoped()
             pkt.message.events.push(h::EventWrite {
                 session: session.to_string(),
                 event: Some(wire),
-                capability: Some(token.clone()),
+                capability: Some(token),
             });
         }
         pkt.encode(ENCODING_PROTOBUF).unwrap()

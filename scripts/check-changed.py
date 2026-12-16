@@ -38,6 +38,7 @@ CONSUMERS = {
     "versions.toml": ("hya-version", "xtask"),
     NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
+    "crates/hya-tools/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-backend", "hya-engine"),
     "crates/hya-native-v3-wire/src/codec.rs": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),

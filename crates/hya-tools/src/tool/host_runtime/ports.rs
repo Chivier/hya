@@ -46,6 +46,9 @@ macro_rules! host_ports {
             }
         }
 
+        #[cfg(test)]
+        const DELEGATED: &[&str] = &[$($(stringify!($method),)*)*];
+
         impl HostRuntime for HostPorts {
             $($(fn $method $(<$lt>)? (& $($borrow)? self $(, $arg: $ty)*) -> $result {
                 self.$field.$method($($arg),*)
@@ -141,4 +144,31 @@ host_ports! {
         fn spawn_bundle_session_and_run<'a>(&'a self, bundle: &'a str, request: TurnSpawnRequest, started: Option<TurnStarted>, cancel: CancellationToken) -> Call<'a, TurnOutcome>;
         fn run_turn_with_admission<'a>(&'a self, request: TurnStartRequest, admission: Arc<dyn TurnAdmission>, cancel: CancellationToken) -> Call<'a, TurnOutcome>;
     }
+}
+
+// Signature changes or duplicate delegations already fail to compile. A new
+// facade method with a default, however, can silently bypass the full host.
+#[test]
+fn every_facade_method_has_an_explicit_port() {
+    let source = include_str!("../host_runtime.rs");
+    let Some((_, rest)) = source.split_once("pub trait HostRuntime:") else {
+        panic!("missing HostRuntime declaration");
+    };
+    let Some((body, _)) = rest.split_once("\n}") else {
+        panic!("missing end of HostRuntime");
+    };
+    // Include the declarations inside async_defaults! as well as ordinary fns.
+    let mut methods: Vec<_> = body
+        .lines()
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix("fn ")?
+                .split(['(', '<'])
+                .next()
+        })
+        .collect();
+    let mut delegated = DELEGATED.to_vec();
+    methods.sort_unstable();
+    delegated.sort_unstable();
+    assert_eq!(delegated, methods);
 }

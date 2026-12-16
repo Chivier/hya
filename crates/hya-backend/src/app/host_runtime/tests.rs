@@ -1,9 +1,23 @@
-use super::*;
-use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry};
+use super::AppHostRuntime;
+use crate::engine::{AgentCatalog, CategoryRegistry, EventBus, RuntimeRegistry, SessionEngine};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::store::SessionStore;
+use crate::tool::host_runtime::{
+    HookPoint, HostError, HostProcessKind, HostRuntime, HostRuntimeContext, ModelCallRequest,
+    ModelRouteEntry, ModelStreamChunk, NativeHook, ports,
+};
 use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+use hya_domain::domain::{
+    Envelope, Event, EventSeq, FinishReason, MessageId, OwnerRunId, SessionId,
+};
 use ports::{AgentCatalog as _, ModelCalls as _, OfflineCatalogRead as _, ProviderAccounts as _};
+use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn host_polls_and_drops_on_its_runtime_unless_in_an_observer() {

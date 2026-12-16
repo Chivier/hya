@@ -1,4 +1,16 @@
-use super::*;
+use super::{AppHostRuntime, bad, unavail};
+use crate::engine::SessionEngine;
+use crate::provider::{CompletionRequest, ReasoningEffort};
+use crate::tool::host_runtime::{
+    HostError, ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot,
+    ModelRouteEntry, ModelStreamChunk, ModelToolCall, ResolvedModelRoute,
+    ResolvedModelRouteCandidate, ports,
+};
+use futures::StreamExt as _;
+use hya_domain::domain::{Event, FinishReason, Message, MessageId, ModelRef, SessionId};
+use std::collections::BTreeSet;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 type ModelRx = mpsc::Receiver<Result<ModelStreamChunk, HostError>>;
 

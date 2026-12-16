@@ -1,4 +1,23 @@
-use super::*;
+use super::{AppHostRuntime, bad, denied, map_core, unavail};
+use crate::bundle::{Bundle, PreparedAgent};
+use crate::engine::SidecarEnvironment as _;
+use crate::engine::{
+    AgentSpec, SessionEngine, TurnBinding, apply_agent_model_preference,
+    resolve_configured_agent_model,
+};
+use crate::provider::ReasoningEffort;
+use crate::tool::AgentDef;
+use crate::tool::host_runtime::{
+    AgentCallOptions, HostError, HostRuntimeContext, ResolvedModelRoute, ScopeCatalogSnapshot,
+    ports,
+};
+use hya_domain::domain::{AgentName, ModelRef, SessionId};
+use serde_json::Value;
+use sha2::Digest as _;
+use sha2::Sha256;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 impl AppHostRuntime {
     pub(super) async fn session_workdir_strict(

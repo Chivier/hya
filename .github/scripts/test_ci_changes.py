@@ -137,6 +137,10 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-backend/src/app/native_v3.rs",
+            "crates/hya-backend/src/app/host_runtime.rs",
+            "crates/hya-backend/src/app/host_runtime/turns.rs",
+            "crates/hya-tools/src/tool/host_runtime.rs",
+            "crates/hya-tools/src/tool/host_runtime/ports.rs",
             "crates/hya-store/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-source.py",
@@ -671,6 +675,9 @@ class WorkflowTests(unittest.TestCase):
             "crates/hya-backend/bundle_migrations/0005_listing_cache.sql": {"hya-backend"},
             "crates/hya-tools/src/provider/registry.json": {"hya-tools"},
             "crates/hya-tools/src/code_mode/bridge.js": {"hya-tools"},
+            "crates/hya-tools/src/tool/host_runtime/ports.rs": {
+                "hya-tools", "hya-engine", "hya-native-v3-loader", "hya-backend",
+            },
             "crates/hya-native-v3-loader/tests/fixtures/v3_rpc.c": {"hya-native-v3-loader"},
             "crates/hya-domain/src/domain/event.rs": {"hya-domain", "hya-native-v3-wire", "xtask"},
             "crates/hya-native-v3-wire/src/codec.rs": {

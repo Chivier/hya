@@ -2,43 +2,32 @@
 //! The engine is attached weakly. Service implementations live in the
 //! corresponding capability modules and never call through the legacy facade.
 
-use super::pending::{
-    InteractionSnapshot, PendingEvent, PendingReceiver, PermissionReply, PermissionRequestView,
-    PermissionRequests, QuestionRequestView, QuestionRequests,
+use super::pending::{PermissionRequests, QuestionRequests};
+use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
+use crate::core_kernel::CoreError;
+use crate::engine::{AgentSpec, CategoryRegistry, FencedSidecars, SessionEngine, StoreHostAdapter};
+use crate::store::SessionStore;
+use crate::tool::host_runtime::{
+    HostError, HostRuntimeContext, NativeDriver, TurnStartRequest, TurnStatus, ports,
 };
-use hya_domain::domain::projection::INTERACTION_STARTERS_KEY;
-
+use futures::future::BoxFuture;
+#[cfg(unix)]
+use hya_domain::domain::Envelope;
+use hya_domain::domain::{Event, OwnerRunId, SessionId};
+use serde_json::Value;
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+#[cfg(all(test, unix))]
+use std::sync::PoisonError;
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
-
-use crate::bundle::{Bundle, PreparedAgent};
-use crate::core_kernel::CoreError;
-use crate::engine::{
-    AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CreateSession, DrivenTurn,
-    DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
-    ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
-    StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
-};
-use crate::provider::{CompletionRequest, ReasoningEffort};
-use crate::store::SessionStore;
-use crate::tool::{AgentDef, host_runtime::*};
-use futures::{StreamExt as _, future::BoxFuture};
-use hya_domain::domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
-    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
-    SessionId, SessionKind, TurnId,
-};
-use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
-use tokio::sync::{broadcast, mpsc, watch};
+#[cfg(unix)]
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-
-use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 
 fn bad(m: impl Into<String>) -> HostError {
     HostError::InvalidInput(m.into())
@@ -269,7 +258,7 @@ impl super::job_sink::JobHost for AppHostRuntime {
 
 macro_rules! host_storage {
     ($($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty => ($($call:expr),*);)*) => {
-        $(fn $fn_name<'a>(&'a self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
+        $(fn $fn_name<'a>(&'a self, $($arg: $ty),*) -> ports::Call<'a, $ret> {
             Box::pin(async move {
                 $(let $arg = $arg.to_owned();)*
                 self.on_host(async move { self.storage.$fn_name($($call),*).await }).await
@@ -280,7 +269,7 @@ macro_rules! host_storage {
 
 macro_rules! host_on {
     ($self:ident; $($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
-        $(fn $fn_name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
+        $(fn $fn_name<'a>(&'a $self, $($arg: $ty),*) -> ports::Call<'a, $ret> {
             Box::pin(async move { $self.on_host(async move { $($body)* }).await })
         })*
     };
@@ -288,7 +277,7 @@ macro_rules! host_on {
 
 macro_rules! host_async {
     ($self:ident; $($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
-        $(fn $fn_name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
+        $(fn $fn_name<'a>(&'a $self, $($arg: $ty),*) -> ports::Call<'a, $ret> {
             Box::pin(async move { $($body)* })
         })*
     };
