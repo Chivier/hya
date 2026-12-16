@@ -38,33 +38,51 @@ pub trait TranscriptCursor: Send + Sync {
 #[async_trait]
 pub trait ProjectionRead: Send + Sync {
     async fn session_exists(&self, session: SessionId) -> Result<bool, StoreError>;
-    async fn read_projection_core(&self, session: SessionId)
-    -> Result<Arc<Projection>, StoreError>;
+    async fn read_projection_core(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<Projection>, StoreError> {
+        self.read_projection_shared(session).await
+    }
     async fn read_projection_shared(
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError>;
-    async fn read_projection(&self, session: SessionId) -> Result<Projection, StoreError>;
+    async fn read_projection(&self, session: SessionId) -> Result<Projection, StoreError> {
+        Ok((*self.read_projection_shared(session).await?).clone())
+    }
 }
 
 /// Replay committed envelopes in log order.
 #[async_trait]
 pub trait SessionHistory: Send + Sync {
     async fn replay(&self, session: SessionId) -> Result<Vec<Envelope>, StoreError>;
+    /// Read strictly after the given sequence. Zero means the entire remaining tail.
     async fn replay_page(
         &self,
         session: SessionId,
         after: u64,
         limit: u32,
-    ) -> Result<Vec<Envelope>, StoreError>;
+    ) -> Result<Vec<Envelope>, StoreError> {
+        let mut entries = self.replay(session).await?;
+        entries.retain(|e| e.seq.0 > after);
+        if limit != 0 {
+            entries.truncate(limit as usize);
+        }
+        Ok(entries)
+    }
     async fn replay_tree(&self, root: SessionId) -> Result<Vec<Envelope>, StoreError>;
 }
 
 /// Navigate active sessions without materializing a transcript. An outer None is a cache miss.
 #[async_trait]
 pub trait SessionLineage: Send + Sync {
-    fn cached_parent(&self, session: SessionId) -> Option<Option<SessionId>>;
-    fn cached_parent_fast(&self, session: SessionId) -> Option<Option<SessionId>>;
+    fn cached_parent(&self, _session: SessionId) -> Option<Option<SessionId>> {
+        None
+    }
+    fn cached_parent_fast(&self, _session: SessionId) -> Option<Option<SessionId>> {
+        None
+    }
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, StoreError>;
 }
 
@@ -117,35 +135,67 @@ pub trait StorageStatus: Send + Sync {
 }
 
 /// Append batches atomically. Guards, claim changes, blobs and sequence checks share one commit.
+/// The default write paths use a single guarded batch. Implement durability separately:
+/// a normal append may be acknowledged before persistence.
 #[async_trait]
 pub trait EventWriter: Send + Sync {
     async fn append_event(
         &self,
         session: SessionId,
         event: &Event,
-    ) -> Result<(EventSeq, i64), StoreError>;
+    ) -> Result<(EventSeq, i64), StoreError> {
+        let entries = self.append_events(session, vec![event.clone()]).await?;
+        let [entry] = entries.as_slice() else {
+            return Err(StoreError::InvalidEvent(
+                "expected one envelope for one event".into(),
+            ));
+        };
+        Ok((entry.seq, entry.ts_millis))
+    }
     async fn append_events(
         &self,
         session: SessionId,
         events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, StoreError>;
+    ) -> Result<Vec<Envelope>, StoreError> {
+        self.append_events_with_blobs(session, &[], events).await
+    }
+    /// Adapters with a write queue can reserve priority for interactive prompts.
     async fn append_interactive_event(
         &self,
         session: SessionId,
         event: Event,
-    ) -> Result<Vec<Envelope>, StoreError>;
+    ) -> Result<Vec<Envelope>, StoreError> {
+        self.append_events(session, vec![event]).await
+    }
     async fn append_events_with_blobs(
         &self,
         session: SessionId,
         blobs: &[FileBlob],
         events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, StoreError>;
+    ) -> Result<Vec<Envelope>, StoreError> {
+        let events = events.into_iter().map(|event| (session, event)).collect();
+        self.append_events_batch_with_blobs(session, blobs.to_vec(), events)
+            .await
+    }
     async fn append_events_batch_with_blobs(
         &self,
         session: SessionId,
         blobs: Vec<FileBlob>,
         events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, StoreError>;
+    ) -> Result<Vec<Envelope>, StoreError> {
+        let blobs = blobs
+            .into_iter()
+            .map(|(hash, bytes)| (session, hash, bytes))
+            .collect();
+        let (entries, _) = self
+            .append_guarded(GuardedAppend {
+                blobs,
+                events,
+                ..GuardedAppend::default()
+            })
+            .await?;
+        Ok(entries)
+    }
     async fn append_guarded(
         &self,
         batch: GuardedAppend,
