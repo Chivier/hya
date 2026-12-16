@@ -66,10 +66,10 @@ pub use {
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode},
     prompt::context_file_entries,
     runtime_registry::{
-        AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, RuntimeCandidate,
-        RuntimeEffectiveManifest, RuntimeRefreshError, RuntimeRegistry, RuntimeSource,
-        RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest,
-        ScopeOverlay, SourceSchema, TurnBinding,
+        AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
+        RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError,
+        RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
+        RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema, TurnBinding,
     },
     service_activity::PushService,
     sidecar::{

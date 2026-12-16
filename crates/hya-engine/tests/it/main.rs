@@ -1,6 +1,7 @@
 //! A public client with no storage driver, built-in tools, native modules or network transports.
 #![allow(clippy::unwrap_used)]
 
+mod catalog;
 #[path = "../../../../tests/fixtures/fake_provider.rs"]
 mod fake;
 #[path = "../../../../tests/fixtures/engine.rs"]
@@ -31,11 +32,11 @@ impl ModelRouting for OnlyLocal {
 
 fn engine(log: Journal, provider: Arc<FakeProvider>) -> SessionEngine {
     let agents = AgentCatalog::new(Arc::new(BundleCatalog::default())).unwrap();
-    let runtime = RuntimeRegistry::new(ToolRegistry::default(), Arc::new(agents));
+    let runtime = catalog::LocalCatalog::new(agents);
     SessionEngine::new(
         log,
         Arc::new(OnlyLocal(provider)),
-        Arc::new(runtime),
+        runtime,
         PermissionPlane::new(PermissionPolicy::default()).0,
         EventBus::new(128),
     )

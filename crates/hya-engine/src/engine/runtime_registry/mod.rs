@@ -234,7 +234,8 @@ pub struct RuntimeCandidate {
     schemes: BTreeMap<String, SchemeBinding>,
 }
 #[derive(Clone)]
-pub(crate) struct RuntimeSnapshot {
+/// Immutable base catalog. Only the registry may derive and publish a new generation.
+pub struct RuntimeSnapshot {
     generation: ConfigGeneration,
     catalog: Arc<AgentCatalog>,
     base_tools: ToolRegistrySnapshot,
@@ -256,16 +257,40 @@ pub(crate) struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
-    pub(crate) fn generation(&self) -> ConfigGeneration {
+    /// Start a catalog from exactly the supplied tools and agents.
+    #[must_use]
+    pub fn initial(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
+        Self {
+            generation: ConfigGeneration::INITIAL,
+            catalog,
+            base_tools: tools.clone(),
+            basic_tools: tools.clone(),
+            configure_tools: None,
+            source_tools: tools.clone(),
+            tools,
+            skills: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            global_plugin_hooks: None,
+            masks: Arc::default(),
+            schemes: Arc::default(),
+            rewriters: Vec::new(),
+            post_write: PostWritePlane::default(),
+            uri_plane: UriSchemaPlane::default(),
+            uri_schemes: Arc::default(),
+            native_hooks: None,
+            stateful_hooks: None,
+        }
+    }
+    pub fn generation(&self) -> ConfigGeneration {
         self.generation
     }
-    pub(crate) fn agent_catalog(&self) -> &AgentCatalog {
+    pub fn agent_catalog(&self) -> &AgentCatalog {
         &self.catalog
     }
-    pub(crate) fn bundle_catalog(&self) -> &BundleCatalog {
+    pub fn bundle_catalog(&self) -> &BundleCatalog {
         self.catalog.bundles()
     }
-    pub(crate) fn tools(&self) -> &ToolRegistrySnapshot {
+    pub fn tools(&self) -> &ToolRegistrySnapshot {
         &self.tools
     }
     pub(crate) fn published_bundle_apis(&self) -> Vec<PublishedBundleApis> {
@@ -292,12 +317,50 @@ impl RuntimeSnapshot {
     }
 }
 
+/// Owns the active base catalog. Scope authorization, per-session overlays and
+/// publication ordering always stay with the engine. The publisher has one writer.
+/// Implementations must not call back into the registry during validation or publication.
+pub trait CatalogPublisher: Send + Sync {
+    /// Return the last published snapshot (the same Arc until the next publication).
+    fn load(&self) -> Arc<RuntimeSnapshot>;
+    /// Reject a candidate before any host preparation is committed.
+    fn validate(&self, _candidate: &RuntimeSnapshot) -> Result<(), RuntimeRefreshError> {
+        Ok(())
+    }
+    /// Atomically replace the active snapshot. All fallible work must finish in validate.
+    fn publish(&self, snapshot: Arc<RuntimeSnapshot>);
+}
+
+impl CatalogPublisher for ArcSwap<RuntimeSnapshot> {
+    fn load(&self) -> Arc<RuntimeSnapshot> {
+        self.load_full()
+    }
+    fn publish(&self, snapshot: Arc<RuntimeSnapshot>) {
+        self.store(snapshot);
+    }
+}
+
+/// Reuse a live registry or give an engine its own catalog publisher.
+pub trait RuntimeInput {
+    fn attach(self) -> Arc<RuntimeRegistry>;
+}
+impl RuntimeInput for Arc<RuntimeRegistry> {
+    fn attach(self) -> Arc<RuntimeRegistry> {
+        self
+    }
+}
+impl<C: CatalogPublisher + 'static> RuntimeInput for C {
+    fn attach(self) -> Arc<RuntimeRegistry> {
+        Arc::new(RuntimeRegistry::with_publisher(self))
+    }
+}
+
 pub(crate) type SnapshotObserver = dyn Fn(&RuntimeRegistry) + Send + Sync;
 
 pub struct RuntimeRegistry {
     publication: Mutex<ConfigGeneration>,
     binding_revision: AtomicU64,
-    active: ArcSwap<RuntimeSnapshot>,
+    publisher: Box<dyn CatalogPublisher>,
     publish_observers: Mutex<Vec<Weak<SnapshotObserver>>>,
     plugin_hook_generation: AtomicU64,
     scopes: Mutex<HashMap<ScopeKey, ScopeEntry>>,
@@ -1053,33 +1116,21 @@ impl RuntimeRegistry {
     }
     /// Preserve the caller's tool selection. Hosts install any defaults before binding.
     pub fn from_snapshot(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
-        let snap = RuntimeSnapshot {
-            generation: ConfigGeneration::INITIAL,
-            catalog,
-            base_tools: tools.clone(),
-            basic_tools: tools.clone(),
-            configure_tools: None,
-            source_tools: tools.clone(),
-            tools,
-            skills: BTreeMap::new(),
-            sources: BTreeMap::new(),
-            global_plugin_hooks: None,
-            masks: Arc::default(),
-            schemes: Arc::default(),
-            rewriters: Vec::new(),
-            post_write: PostWritePlane::default(),
-            uri_plane: UriSchemaPlane::default(),
-            uri_schemes: Arc::default(),
-            native_hooks: None,
-            stateful_hooks: None,
-        };
-        Self {
-            publication: Mutex::new(ConfigGeneration::INITIAL),
+        Self::with_publisher(ArcSwap::from_pointee(RuntimeSnapshot::initial(
+            tools, catalog,
+        )))
+    }
+
+    pub fn with_publisher(publisher: impl CatalogPublisher + 'static) -> Self {
+        let initial = publisher.load();
+        let generation = initial.generation;
+        let registry = Self {
+            publication: Mutex::new(generation),
             binding_revision: AtomicU64::new(0),
-            plugin_hook_generation: AtomicU64::new(ConfigGeneration::INITIAL.get()),
+            plugin_hook_generation: AtomicU64::new(generation.get()),
             scopes: Mutex::default(),
             scope_cache: Arc::default(),
-            active: ArcSwap::from_pointee(snap),
+            publisher: Box::new(publisher),
             publish_observers: Mutex::default(),
             agent_model_preferences: watch::Sender::new(Arc::default()),
             agent_model_configuration: watch::Sender::new(Arc::default()),
@@ -1090,7 +1141,9 @@ impl RuntimeRegistry {
             session_sources: Mutex::default(),
             source_owners: Mutex::default(),
             known_bundle_tools: ArcSwap::from_pointee(BTreeSet::new()),
-        }
+        };
+        registry.remember_owners(initial.sources.values());
+        registry
     }
     // Holding a registry must never extend the lifetime of a detached engine.
     pub(crate) fn observe_publications(
@@ -1120,7 +1173,7 @@ impl RuntimeRegistry {
         }
     }
     pub(crate) fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
-        self.active.load_full()
+        self.publisher.load()
     }
     pub(crate) fn known_bundle_tools_snapshot(&self) -> Arc<BTreeSet<String>> {
         self.known_bundle_tools.load_full()
@@ -1141,13 +1194,14 @@ impl RuntimeRegistry {
         self,
         configure: impl Fn(&ToolRegistry) -> RefRes<()> + Send + Sync + 'static,
     ) -> RefRes<Self> {
-        let mut snap = (**self.active.load()).clone();
+        let mut snap = self.active().as_ref().clone();
         let tools = ToolRegistry::from_snapshot(&snap.base_tools);
         configure(&tools)?;
         snap.tools = tools.snapshot();
         snap.basic_tools = snap.tools.clone();
         snap.configure_tools = Some(Arc::new(configure));
-        self.active.store(Arc::new(snap));
+        self.publisher.validate(&snap)?;
+        self.publisher.publish(Arc::new(snap));
         Ok(self)
     }
     pub fn discover_skills(&self, w: Option<&Path>, rs: &[PathBuf]) -> SkillDiscovery {
@@ -1256,7 +1310,7 @@ impl RuntimeRegistry {
         self.plugin_hook_generation.load(Ordering::Acquire)
     }
     fn active(&self) -> Arc<RuntimeSnapshot> {
-        self.active.load_full()
+        self.publisher.load()
     }
     pub fn scheme_chain(&self, sc: &str) -> Vec<(String, String)> {
         snap_scheme_chain(&self.active(), sc)
@@ -1427,11 +1481,13 @@ impl RuntimeRegistry {
         if cur.catalog.bundles().bundles() == catalog.bundles().bundles() {
             return Ok(cur.generation);
         }
-        let next = next_gen(&mut g)?;
+        let next = g.checked_next().ok_or(RRE::GenerationExhausted)?;
         let mut snap = (*cur).clone();
         (snap.generation, snap.catalog) = (next, catalog);
+        self.publisher.validate(&snap)?;
         let snap = Arc::new(snap);
-        self.active.store(Arc::clone(&snap));
+        *g = next;
+        self.publisher.publish(Arc::clone(&snap));
         let retired: Vec<_> = lock(&self.scopes)
             .values_mut()
             .filter_map(|e| e.snapshot.take())
@@ -1680,9 +1736,10 @@ impl RuntimeRegistry {
         snap.global_plugin_hooks = (!ghooks.is_empty()).then(|| Arc::new(HookChain::new(ghooks)));
         let snap = Arc::new(snap);
         {
+            self.publisher.validate(&snap)?;
             before_pub()?;
             *last_gen = next;
-            self.active.store(Arc::clone(&snap));
+            self.publisher.publish(Arc::clone(&snap));
             self.plugin_hook_generation
                 .store(snap.generation.get(), Ordering::Release);
         }

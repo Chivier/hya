@@ -46,8 +46,8 @@ use crate::core_kernel::{
 use crate::engine::generation::publish_generation;
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, GenerationId,
-    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeRegistry, SessionRebindError,
-    TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
+    HookChain, RuntimeConfigUpdate, RuntimeGeneration, RuntimeInput, RuntimeRegistry,
+    SessionRebindError, TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
     hooks::NativeTextCompleteInput, resolve_effort, runtime_registry::CompiledResourceView,
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
@@ -337,10 +337,11 @@ impl SessionEngine {
     pub fn new(
         store: impl Into<StoragePorts>,
         providers: Arc<dyn ModelRouting>,
-        runtime: Arc<RuntimeRegistry>,
+        runtime: impl RuntimeInput,
         permission: PermissionPlane,
         bus: EventBus,
     ) -> Self {
+        let runtime = runtime.attach();
         let ((interaction, _rx), session_permissions) = (
             InteractionPlane::new(),
             Arc::<permissions::SessionPermissions>::default(),
