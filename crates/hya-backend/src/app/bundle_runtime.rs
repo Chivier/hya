@@ -88,7 +88,7 @@ pub(crate) struct NativeGeneration {
     pub(crate) loaded: Arc<crate::app::native_v3::LazyLoaded>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
-    pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
+    pub(crate) governor: Option<Arc<super::governor::Instance>>,
     retired: AtomicBool,
     failed: AtomicBool,
     drivers: Vec<Arc<dyn crate::tool::host_runtime::NativeDriver>>,

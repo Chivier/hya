@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::bundle::{Bundle, PreparedNativeCapability as Cap};
 use crate::core_kernel::CoreError;
@@ -23,7 +23,7 @@ use hya_native_v3_wire::domain::{Event, FinishCause, SessionId};
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{bundle_api, driver, post_write, rewriter, service, uri_handler},
-        host::{self, busy_leases},
+        host::{self, busy_leases, stream_governor},
         provider::oauth_host,
     },
     ffi::*,
@@ -40,9 +40,8 @@ pub(crate) mod hooks;
 pub(crate) mod model_provider;
 mod rewrite;
 
-pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use super::governor;
+pub(super) use super::lock_unpoison as lock;
 
 #[macro_export]
 #[doc(hidden)]
@@ -299,11 +298,7 @@ fn load_raw(
         host::rewrite_host::REVISION,
     ));
     if official {
-        interfaces.push((
-            "hya.native.v3.host.StreamGovernor",
-            host::stream_governor::ID,
-            host::stream_governor::REVISION,
-        ));
+        interfaces.push(GOVERNOR_INTERFACE);
     }
     let mut oauth_rpc = if declares_providers(bundle) {
         oauth.offer()
@@ -508,7 +503,13 @@ fn attach_generation(
     );
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
     let (rpc, governor) = if official {
-        let (r, inst) = host.governor().offer(&bundle.identity().id, rpc);
+        let inst = governor::Instance::for_bundle(&bundle.identity().id);
+        let r = offer_dispatch!(
+            rpc,
+            Some(GOVERNOR_INTERFACE),
+            stream_governor,
+            GovHandler(host.governor().clone(), Arc::clone(&inst))
+        );
         (r, Some(inst))
     } else {
         (rpc, None)
@@ -1646,308 +1647,16 @@ pub(crate) mod descriptor_cache {
     }
 }
 
-// --- Stream Governor ---
+const GOVERNOR_INTERFACE: (&str, u32, u32) = (
+    "hya.native.v3.host.StreamGovernor",
+    stream_governor::ID,
+    stream_governor::REVISION,
+);
 
-pub(crate) mod governor {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-    use crate::core_kernel::CoreError;
-    use crate::engine::{SessionEngine, StreamGovernorPolicy};
-    use crate::tool_loader::{Attachment, HostRpc, Incoming, Reply};
-    use hya_native_v3_wire::{
-        dispatch::host::stream_governor,
-        ffi::*,
-        rpc::{CallError, Packet},
-        wire::{self as w, host as h},
-    };
-
-    use super::{lock, offer_dispatch, offer_host_rpc, rpc_handler};
-
-    #[derive(Clone)]
-    pub(crate) struct Control {
-        host_override: bool,
-        default_policy: StreamGovernorPolicy,
-        state: Arc<Mutex<State>>,
-    }
-    struct State {
-        engine: Weak<SessionEngine>,
-        owner: Option<Arc<Instance>>,
-        candidate: Weak<Instance>,
-        releasing_owner: bool,
-    }
-    pub(crate) struct Instance {
-        id: String,
-        policy: OnceLock<StreamGovernorPolicy>,
-        retired: AtomicBool,
-        published: AtomicBool,
-    }
-    impl Instance {
-        pub(crate) fn retire(&self) {
-            self.retired.store(true, Ordering::Release);
-        }
-    }
-
-    impl Control {
-        pub fn new(default_policy: StreamGovernorPolicy, host_override: bool) -> Self {
-            Self {
-                host_override,
-                default_policy,
-                state: Arc::new(Mutex::new(State {
-                    engine: Weak::new(),
-                    owner: None,
-                    candidate: Weak::new(),
-                    releasing_owner: false,
-                })),
-            }
-        }
-        pub(crate) fn attach(&self, engine: &Arc<SessionEngine>) -> Result<(), CoreError> {
-            let mut s = lock(&self.state);
-            engine.configure_stream_governor(self.default_policy)?;
-            s.engine = Arc::downgrade(engine);
-            Ok(())
-        }
-        pub(crate) fn offer(&self, bundle_id: &str, rpc: HostRpc) -> (HostRpc, Arc<Instance>) {
-            let inst = Arc::new(Instance {
-                id: bundle_id.to_owned(),
-                policy: OnceLock::new(),
-                retired: AtomicBool::new(false),
-                published: AtomicBool::new(false),
-            });
-            let iface = Some((
-                "hya.native.v3.host.StreamGovernor",
-                stream_governor::ID,
-                stream_governor::REVISION,
-            ));
-            let rpc = offer_dispatch!(
-                rpc,
-                iface,
-                stream_governor,
-                GovHandler(self.clone(), Arc::clone(&inst))
-            );
-            (rpc, inst)
-        }
-        pub(crate) fn publish(&self, inst: &Arc<Instance>) -> Result<(), CoreError> {
-            let mut s = lock(&self.state);
-            if inst.published.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if let Some(&pol) = inst.policy.get()
-                && s.candidate.upgrade().is_some_and(|p| Arc::ptr_eq(&p, inst))
-            {
-                Self::apply(&mut s, inst, pol)?;
-                s.candidate = Weak::new();
-            }
-            inst.published.store(true, Ordering::Release);
-            Ok(())
-        }
-        fn apply(
-            s: &mut State,
-            inst: &Arc<Instance>,
-            policy: StreamGovernorPolicy,
-        ) -> Result<(), CoreError> {
-            if let Some(e) = s.engine.upgrade() {
-                e.configure_stream_governor(policy)?;
-            }
-            if let Some(old) = s.owner.replace(Arc::clone(inst)) {
-                old.retire();
-            }
-            Ok(())
-        }
-        pub(crate) fn stage_owner_transfer(
-            &self,
-            remains: impl FnOnce(&str) -> bool,
-        ) -> OwnerTransfer {
-            let mut s = lock(&self.state);
-            s.releasing_owner = s.owner.as_ref().is_some_and(|o| !remains(&o.id));
-            OwnerTransfer(self.clone())
-        }
-        pub(crate) fn retain_owner(
-            &self,
-            bundles: &crate::bundle::BundleCatalog,
-        ) -> Result<(), CoreError> {
-            let mut s = lock(&self.state);
-            // A retired owner's limits end with it; a successor that configured applies its own.
-            if s.owner
-                .as_ref()
-                .is_some_and(|o| !bundles.is_official(&o.id) || o.retired.load(Ordering::Acquire))
-                && let Some(o) = s.owner.take()
-            {
-                o.retire();
-                if let Some(e) = s.engine.upgrade() {
-                    e.configure_stream_governor(self.default_policy)?;
-                }
-            }
-            Ok(())
-        }
-        fn configure(
-            &self,
-            inst: &Arc<Instance>,
-            req: h::ConfigureRequest,
-        ) -> Result<(), CallError> {
-            let inv = || {
-                CallError { code: STATUS_INVALID_ARGUMENT, message: "expected fixed positive capacities for depths 0, 1 and 2+, with total_capacity equal to their sum".into(), detail: vec![] }
-            };
-            let mut limits = [0; 3];
-            for t in req.tiers {
-                let d = t.min_depth as usize;
-                if d >= 3
-                    || limits[d] != 0
-                    || t.capacity == 0
-                    || t.reserved != t.capacity
-                    || t.max_depth != (d < 2).then_some(t.min_depth)
-                {
-                    return Err(inv());
-                }
-                limits[d] = t.capacity;
-            }
-            if limits.contains(&0)
-                || limits.iter().copied().try_fold(0_u32, u32::checked_add)
-                    != Some(req.total_capacity)
-            {
-                return Err(inv());
-            }
-            let mut s = lock(&self.state);
-            if inst.retired.load(Ordering::Acquire) {
-                return Err(STATUS_FAILED_PRECONDITION.into());
-            }
-            let pending = s
-                .candidate
-                .upgrade()
-                .filter(|p| !p.retired.load(Ordering::Acquire));
-            let owner = s
-                .owner
-                .as_ref()
-                .filter(|o| !s.releasing_owner && !o.retired.load(Ordering::Acquire));
-            if let Some(cur) = pending.as_ref().or(owner.filter(|o| o.id != inst.id)) {
-                return Err(CallError {
-                    code: STATUS_ALREADY_EXISTS,
-                    message: format!("stream governor already configured by {}", cur.id),
-                    detail: vec![],
-                });
-            }
-            let mut policy = self.default_policy;
-            if !self.host_override {
-                for (t, l) in policy.depths.iter_mut().zip(limits) {
-                    t.streams = l;
-                }
-            }
-            inst.policy
-                .set(policy)
-                .map_err(|_| CallError::from(STATUS_ALREADY_EXISTS))?;
-            if inst.published.load(Ordering::Acquire) {
-                Self::apply(&mut s, inst, policy).map_err(|e| CallError {
-                    code: STATUS_INVALID_ARGUMENT,
-                    message: e.to_string(),
-                    detail: vec![],
-                })?;
-            } else {
-                s.candidate = Arc::downgrade(inst);
-            }
-            Ok(())
-        }
-    }
-
-    pub(crate) struct OwnerTransfer(Control);
-    impl Drop for OwnerTransfer {
-        fn drop(&mut self) {
-            lock(&self.0.state).releasing_owner = false;
-        }
-    }
-
-    struct GovHandler(Control, Arc<Instance>);
-    impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
-        rpc_handler! { self;
-            configure(pkt: h::ConfigureRequest) -> w::Empty { self.0.configure(&self.1, pkt.message)?; Ok(Packet::default()) }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #![allow(clippy::unwrap_used)]
-        use super::*;
-        #[test]
-        fn only_the_owner_can_configure_until_removed() {
-            let control = Control::new(StreamGovernorPolicy::default(), false);
-            let req = h::ConfigureRequest {
-                tiers: (0..3)
-                    .map(|d| h::StreamTier {
-                        min_depth: d,
-                        max_depth: (d < 2).then_some(d),
-                        capacity: 1,
-                        reserved: 1,
-                    })
-                    .collect(),
-                total_capacity: 3,
-            };
-            let inst = |id: &str| {
-                Arc::new(Instance {
-                    id: id.into(),
-                    policy: OnceLock::new(),
-                    retired: AtomicBool::new(false),
-                    published: AtomicBool::new(false),
-                })
-            };
-            let (owner, other) = (inst("test/owner"), inst("test/other"));
-            control.configure(&owner, req.clone()).unwrap();
-            assert_eq!(
-                control.configure(&other, req.clone()).unwrap_err().code,
-                STATUS_ALREADY_EXISTS
-            );
-            control.publish(&owner).unwrap();
-            let empty = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
-            control.retain_owner(&empty).unwrap();
-            assert_eq!(
-                control.configure(&owner, req.clone()).unwrap_err().code,
-                STATUS_FAILED_PRECONDITION
-            );
-            control.configure(&other, req).unwrap();
-        }
-
-        #[test]
-        fn retired_owner_neither_blocks_others_nor_stays_owner() {
-            let control = Control::new(StreamGovernorPolicy::default(), false);
-            let req = h::ConfigureRequest {
-                tiers: (0..3)
-                    .map(|d| h::StreamTier {
-                        min_depth: d,
-                        max_depth: (d < 2).then_some(d),
-                        capacity: 1,
-                        reserved: 1,
-                    })
-                    .collect(),
-                total_capacity: 3,
-            };
-            let inst = |id: &str| {
-                Arc::new(Instance {
-                    id: id.into(),
-                    policy: OnceLock::new(),
-                    retired: AtomicBool::new(false),
-                    published: AtomicBool::new(false),
-                })
-            };
-            let x_v1 = inst("official/x");
-            control.configure(&x_v1, req.clone()).unwrap();
-            control.publish(&x_v1).unwrap();
-            // An upgrade publishes X v2, which does not configure, and retires v1.
-            control.publish(&inst("official/x")).unwrap();
-            x_v1.retire();
-            control.configure(&inst("official/y"), req).unwrap();
-
-            let mut x = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
-                "x",
-                vec![crate::bundle::SourceFile::new(
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: official/x, version: 1.0.0, publisher: official }\n".as_slice(),
-                )],
-            ))
-            .unwrap();
-            x.set_verified_trust(crate::bundle::TrustTier::Official);
-            let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[&x]).unwrap();
-            assert!(catalog.is_official("official/x"));
-            control.retain_owner(&catalog).unwrap();
-            assert!(lock(&control.state).owner.is_none());
-        }
+struct GovHandler(governor::Control, Arc<governor::Instance>);
+impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
+    rpc_handler! { self;
+        configure(pkt: h::ConfigureRequest) -> w::Empty { self.0.configure(&self.1, pkt.message)?; Ok(Packet::default()) }
     }
 }
 

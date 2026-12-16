@@ -25,6 +25,8 @@ pub mod config;
 pub(crate) mod control;
 mod file_changes;
 pub(crate) mod files;
+#[cfg(unix)]
+mod governor;
 mod headless;
 mod headless_run;
 mod host_runtime;

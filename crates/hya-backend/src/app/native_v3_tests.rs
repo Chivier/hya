@@ -168,7 +168,7 @@ impl Fixture {
                 store.clone(),
                 OwnerRunId::new(),
                 config,
-                router.clone(),
+                Default::default(),
                 agent,
                 Arc::new(CategoryRegistry::default()),
             )

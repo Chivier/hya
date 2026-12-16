@@ -85,7 +85,7 @@ pub(crate) struct AppHostRuntime {
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
-    governor: crate::app::native_v3::governor::Control,
+    governor: super::governor::Control,
     #[cfg(test)]
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
@@ -459,7 +459,7 @@ impl AppHostRuntime {
         store: SessionStore,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,
-        #[cfg(test)] _router: Arc<crate::provider::ProviderRouter>,
+        #[cfg(unix)] governor: super::governor::Control,
         default_agent: AgentSpec,
         categories: Arc<CategoryRegistry>,
     ) -> Self {
@@ -477,7 +477,7 @@ impl AppHostRuntime {
             sidecar_environment: OnceLock::new(),
             provider_kinds: OnceLock::new(),
             #[cfg(unix)]
-            governor: crate::app::native_v3::governor::Control::new(Default::default(), false),
+            governor,
             #[cfg(test)]
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
@@ -508,16 +508,7 @@ impl AppHostRuntime {
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_governor(
-        mut self,
-        policy: crate::engine::StreamGovernorPolicy,
-        ov: bool,
-    ) -> Self {
-        self.governor = crate::app::native_v3::governor::Control::new(policy, ov);
-        self
-    }
-    #[cfg(unix)]
-    pub(crate) fn governor(&self) -> &crate::app::native_v3::governor::Control {
+    pub(crate) fn governor(&self) -> &super::governor::Control {
         &self.governor
     }
     #[cfg(test)]
@@ -1739,7 +1730,8 @@ mod tests {
                     store.clone(),
                     OwnerRunId::new(),
                     config_file.clone(),
-                    Arc::clone(&router),
+                    #[cfg(unix)]
+                    Default::default(),
                     agent,
                     Arc::new(CategoryRegistry::default()),
                 )
@@ -1830,7 +1822,8 @@ mod tests {
             store.clone(),
             OwnerRunId::new(),
             dir.join("config.toml"),
-            Arc::clone(&router),
+            #[cfg(unix)]
+            Default::default(),
             agent,
             Arc::new(CategoryRegistry::default()),
         ));
@@ -2019,13 +2012,13 @@ mod tests {
             .unwrap();
 
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(ProviderRouter::new());
         let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());
         let host = AppHostRuntime::new(
             store,
             OwnerRunId::new(),
             dir.path().join("config.toml"),
-            router,
+            #[cfg(unix)]
+            Default::default(),
             agent,
             Arc::new(CategoryRegistry::default()),
         )
@@ -2197,13 +2190,13 @@ assets:
         }
 
         let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(ProviderRouter::new());
         let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());
         let host = AppHostRuntime::new(
             store,
             OwnerRunId::new(),
             dir.path().join("config.toml"),
-            router,
+            #[cfg(unix)]
+            Default::default(),
             agent,
             Arc::new(CategoryRegistry::default()),
         )

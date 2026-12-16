@@ -758,8 +758,8 @@ async fn build_session_engine_inner_excluding(
         store.clone(),
         owner_run_id,
         config_file.clone(),
-        #[cfg(test)]
-        Arc::clone(&router),
+        #[cfg(unix)]
+        super::governor::Control::new(settings.admission(), settings.has_stream_override()),
         agent.clone(),
         Arc::clone(&categories),
     );
@@ -770,9 +770,6 @@ async fn build_session_engine_inner_excluding(
             options.process_kind,
         )?);
     }
-    #[cfg(unix)]
-    let app_host_runtime =
-        app_host_runtime.with_governor(settings.admission(), settings.has_stream_override());
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn HostRuntime> = app_host_runtime.clone();
     let project_plugins = if options.pure || !options.project_plugins {
