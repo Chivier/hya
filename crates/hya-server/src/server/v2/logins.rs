@@ -397,7 +397,7 @@ ep!(list_provider_types(st) -> pb::ListProviderTypesResponse {
 
 ep!(start_provider_login(st, json req: pb::StartProviderLoginRequest) -> pb::ProviderLogin {
     let m = manager(&st)?;
-    let notify = st.clone();
+    let notify = std::sync::Arc::downgrade(&st);
     let snap = m
         .start_login(
             LoginStart {
@@ -413,7 +413,11 @@ ep!(start_provider_login(st, json req: pb::StartProviderLoginRequest) -> pb::Pro
                     .filter(|p| !p.trim().is_empty())
                     .map(crate::provider::SecretString::new),
             },
-            move || notify.notify_catalog_updated(),
+            move || {
+                if let Some(st) = notify.upgrade() {
+                    st.notify_catalog_updated();
+                }
+            },
         )
         .map_err(api_error)?;
     to_pb(&st, snap)

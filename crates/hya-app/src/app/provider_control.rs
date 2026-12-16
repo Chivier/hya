@@ -54,11 +54,15 @@ pub struct ProviderChange {
 }
 #[derive(Clone)]
 pub struct ProviderManager {
+    state: Arc<ProviderState>,
+}
+
+struct ProviderState {
     engine: Arc<SessionEngine>,
-    config_file: Arc<PathBuf>,
+    config_file: PathBuf,
     kinds: Arc<ArcSwap<ProviderKinds>>,
-    lock: Arc<tokio::sync::Mutex<Option<ModelsRev>>>,
-    logins: Arc<crate::app::provider_login::ProviderLogins>,
+    lock: tokio::sync::Mutex<Option<ModelsRev>>,
+    logins: crate::app::provider_login::ProviderLogins,
 }
 
 pub(crate) struct PreparedProviderPublication<'a> {
@@ -72,9 +76,10 @@ pub(crate) struct PreparedProviderPublication<'a> {
 impl PreparedProviderPublication<'_> {
     pub(crate) fn publish(&self) {
         self.manager
+            .state
             .engine
             .publish_provider_catalog(Arc::clone(&self.router), Arc::clone(&self.catalog));
-        self.manager.kinds.store(Arc::clone(&self.kinds));
+        self.manager.state.kinds.store(Arc::clone(&self.kinds));
     }
 }
 
@@ -139,11 +144,13 @@ impl ProviderManager {
         config_file: PathBuf,
     ) -> Self {
         Self {
-            engine,
-            kinds: Arc::new(ArcSwap::from(kinds)),
-            lock: Arc::new(tokio::sync::Mutex::new(ModelsRev::read(&config_file).ok())),
-            config_file: Arc::new(config_file),
-            logins: Arc::default(),
+            state: Arc::new(ProviderState {
+                engine,
+                kinds: Arc::new(ArcSwap::from(kinds)),
+                lock: tokio::sync::Mutex::new(ModelsRev::read(&config_file).ok()),
+                config_file,
+                logins: Default::default(),
+            }),
         }
     }
 
@@ -160,28 +167,33 @@ impl ProviderManager {
         on_refresh: impl FnOnce() + Send + 'static,
     ) -> Result<LoginSnapshot, LoginError> {
         let kinds = self.shared_kinds().load_full();
-        let manager = self.clone();
+        // The login table owns the task. Its completion must not own the
+        // table or engine while waiting for an interactive reply.
+        let owner = Arc::downgrade(&self.state);
         let after: AfterLogin = Box::new(move |provider: String| {
             Box::pin(async move {
                 // The account is saved either way; a failed rebuild only
                 // delays when its models show up.
+                let Some(state) = owner.upgrade() else { return };
+                let manager = ProviderManager { state };
                 match manager.refresh_provider(&provider).await {
                     Ok(_) => on_refresh(),
                     Err(e) => tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}"),
                 }
             })
         });
-        self.logins
-            .start(kinds, start, self.config_file.as_ref().clone(), after)
+        self.state
+            .logins
+            .start(kinds, start, self.state.config_file.clone(), after)
     }
 
     /// The interactive sign-ins this server runs for its clients.
     pub fn logins(&self) -> &crate::app::provider_login::ProviderLogins {
-        &self.logins
+        &self.state.logins
     }
 
     pub fn shared_kinds(&self) -> Arc<ArcSwap<ProviderKinds>> {
-        Arc::clone(&self.kinds)
+        Arc::clone(&self.state.kinds)
     }
 
     async fn build(
@@ -190,17 +202,25 @@ impl ProviderManager {
         mode: DM,
         kinds: &ProviderKinds,
     ) -> anyhow::Result<config::ProviderRebuild> {
-        let s = self.engine.provider_snapshot();
-        config::rebuild_providers_at(&self.config_file, ids, mode, s.catalog(), s.router(), kinds)
-            .await
+        let s = self.state.engine.provider_snapshot();
+        config::rebuild_providers_at(
+            &self.state.config_file,
+            ids,
+            mode,
+            s.catalog(),
+            s.router(),
+            kinds,
+        )
+        .await
     }
 
     pub(crate) async fn prepare_bundle_publication(
         &self,
         bundles: BTreeMap<String, Arc<BundleKinds>>,
     ) -> Result<Option<PreparedProviderPublication<'_>>, CoreError> {
-        let guard = self.lock.lock().await;
+        let guard = self.state.lock.lock().await;
         let Some(kinds) = self
+            .state
             .kinds
             .load()
             .replacement(bundles)
@@ -228,19 +248,20 @@ impl ProviderManager {
         if pending.is_empty() {
             return Ok(false);
         }
-        let _g = self.lock.lock().await;
-        config::update_pending(&self.config_file, &mut pending)?;
+        let _g = self.state.lock.lock().await;
+        config::update_pending(&self.state.config_file, &mut pending)?;
         if pending.is_empty() {
             return Ok(false);
         }
-        let kinds = self.kinds.load_full();
+        let kinds = self.state.kinds.load_full();
         for e in &mut pending {
             e.kinds = Arc::clone(&kinds);
         }
-        let s = self.engine.provider_snapshot();
+        let s = self.state.engine.provider_snapshot();
         let (router, catalog) =
             config::refresh_pending_catalogs(pending, s.catalog(), s.router()).await?;
-        self.engine
+        self.state
+            .engine
             .publish_provider_catalog(Arc::new(router), catalog);
         Ok(true)
     }
@@ -250,11 +271,12 @@ impl ProviderManager {
             .build(
                 Some(&BTreeSet::from([id.to_owned()])),
                 mode,
-                &self.kinds.load_full(),
+                &self.state.kinds.load_full(),
             )
             .await
             .map_err(fail)?;
-        self.engine
+        self.state
+            .engine
             .publish_provider_catalog(Arc::new(r.router), r.catalog);
         Ok(ProviderChange {
             configured: r.configured.contains(id),
@@ -273,25 +295,26 @@ impl ProviderManager {
         mode: DM,
         f: impl FnOnce() -> ApiRes<bool>,
     ) -> ApiRes<ProviderChange> {
-        let _g = self.lock.lock().await;
+        let _g = self.state.lock.lock().await;
         if f()? {
-            self.engine.invalidate_catalog_inputs();
+            self.state.engine.invalidate_catalog_inputs();
         }
         self.rebuild(id, mode).await
     }
 
     pub async fn reload_catalog(&self) -> ApiRes<bool> {
-        let mut prev = self.lock.lock().await;
-        let rev = ModelsRev::read(&self.config_file).map_err(fail)?;
+        let mut prev = self.state.lock.lock().await;
+        let rev = ModelsRev::read(&self.state.config_file).map_err(fail)?;
         if prev.as_ref() == Some(&rev) {
             return Ok(false);
         }
         let r = self
-            .build(None, DM::Never, &self.kinds.load_full())
+            .build(None, DM::Never, &self.state.kinds.load_full())
             .await
             .map_err(fail)?;
-        let changed = self.engine.provider_snapshot().catalog() != r.catalog.as_ref();
-        self.engine
+        let changed = self.state.engine.provider_snapshot().catalog() != r.catalog.as_ref();
+        self.state
+            .engine
             .publish_provider_catalog(Arc::new(r.router), r.catalog);
         *prev = Some(rev);
         Ok(changed)
@@ -302,7 +325,7 @@ impl ProviderManager {
     }
 
     pub fn list_settings(&self) -> ApiRes<Vec<ProviderSettings>> {
-        config::provider_declarations_at(&self.config_file)
+        config::provider_declarations_at(&self.state.config_file)
             .map_err(fail)?
             .into_iter()
             .map(|p| {
@@ -325,7 +348,7 @@ impl ProviderManager {
     }
 
     pub fn list_protocols(&self) -> Vec<pb::ProviderProtocol> {
-        let k = self.kinds.load();
+        let k = self.state.kinds.load();
         k.labels()
             .filter_map(|l| {
                 let p = k.protocol(l)?;
@@ -359,20 +382,20 @@ impl ProviderManager {
         key: Option<&str>,
         proxy: Option<&str>,
     ) -> ApiRes<ProviderChange> {
-        let _g = self.lock.lock().await;
+        let _g = self.state.lock.lock().await;
         let saved = key.map_or(SavedProviderKey::Keep, SavedProviderKey::Set);
         let res = persist_provider_upsert(
-            &self.config_file,
+            &self.state.config_file,
             id,
             kind,
             url,
             saved,
             proxy,
             None,
-            &self.kinds.load_full(),
+            &self.state.kinds.load_full(),
         )
         .await;
-        self.engine.invalidate_catalog_inputs();
+        self.state.engine.invalidate_catalog_inputs();
         res.map_err(edit_err)?;
         self.rebuild(id, DM::ProviderUpsert).await
     }
@@ -384,18 +407,19 @@ impl ProviderManager {
     ///
     /// * `id` - provider id.
     pub async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
-        let _g = self.lock.lock().await;
-        let removed = config::remove_provider_entry(&self.config_file, id).map_err(edit_err)?;
-        self.engine.invalidate_catalog_inputs();
+        let _g = self.state.lock.lock().await;
+        let removed =
+            config::remove_provider_entry(&self.state.config_file, id).map_err(edit_err)?;
+        self.state.engine.invalidate_catalog_inputs();
         self.rebuild(id, DM::Never).await?;
         let references =
-            config::provider_model_references_at(&self.config_file, id).map_err(fail)?;
+            config::provider_model_references_at(&self.state.config_file, id).map_err(fail)?;
         Ok((removed, references))
     }
 
     pub async fn refresh_provider(&self, id: &str) -> ApiRes<ProviderChange> {
         self.mutate(id, DM::Always, || {
-            if config::provider_declarations_at(&self.config_file)
+            if config::provider_declarations_at(&self.state.config_file)
                 .map_err(fail)?
                 .iter()
                 .any(|p| p.id == id)
@@ -417,7 +441,7 @@ impl ProviderManager {
         meta: &config::ModelEntryOverride,
     ) -> ApiRes<ProviderChange> {
         self.mutate(pid, DM::Never, || {
-            config::set_model_entry(&self.config_file, pid, mid, meta).map_err(edit_err)?;
+            config::set_model_entry(&self.state.config_file, pid, mid, meta).map_err(edit_err)?;
             Ok(true)
         })
         .await
@@ -425,7 +449,7 @@ impl ProviderManager {
 
     pub async fn remove_model(&self, pid: &str, mid: &str) -> ApiRes<ProviderChange> {
         self.mutate(pid, DM::Never, || {
-            if config::remove_model_entry(&self.config_file, pid, mid).map_err(edit_err)? {
+            if config::remove_model_entry(&self.state.config_file, pid, mid).map_err(edit_err)? {
                 Ok(true)
             } else {
                 Err(ApiError::not_found(format!(

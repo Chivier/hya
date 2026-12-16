@@ -178,6 +178,16 @@ pub struct ProviderLogins {
     flow: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl Drop for ProviderLogins {
+    fn drop(&mut self) {
+        // Stop waiting for interactive input when the last host goes away.
+        // The normal cancellation gate lets an in-progress save finish.
+        for login in lock(&self.logins).values() {
+            cancel(login);
+        }
+    }
+}
+
 impl std::fmt::Debug for ProviderLogins {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderLogins")
@@ -620,6 +630,56 @@ mod tests {
         panic!("sign-in stayed working: {cur:?}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_for_a_login_does_not_own_its_application() {
+        use crate::app::{PreparedServer, RuntimeFlags, offline_runtime};
+        use hya_store::store::SessionStore;
+        let runtime =
+            offline_runtime(None, kinds(false), Default::default()).with_flags(RuntimeFlags {
+                pure: true,
+                bare: true,
+                ..Default::default()
+            });
+        let store = SessionStore::connect_memory().await.unwrap();
+        let mut app = PreparedServer::build(store, runtime).await.unwrap();
+        let engine = Arc::downgrade(&app.built.engine());
+        let manager = app.built.provider_manager();
+        // Pin the test flow independently of any provider discovery at startup.
+        manager.shared_kinds().store(kinds(false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let first = manager
+            .start_login(
+                LoginStart {
+                    provider: "acme".into(),
+                    oauth_type: "test-plan".into(),
+                    local: false,
+                    label: None,
+                    new_account: false,
+                    account: None,
+                    base_url: None,
+                    proxy: None,
+                },
+                move || {
+                    let _ = tx.send(());
+                },
+            )
+            .unwrap();
+        let current = next(manager.logins(), &first).await;
+        assert!(
+            matches!(current.phase, LoginPhase::Waiting(_)),
+            "{current:?}"
+        );
+        drop(manager);
+        app.built.shutdown().await.unwrap();
+        drop(app);
+        // The answer never arrives. The refresh callback must be dropped, never invoked.
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(3), rx).await, Ok(Err(_))),
+            "pending login kept its host alive or issued an unexpected refresh"
+        );
+        assert!(engine.upgrade().is_none());
+    }
+
     #[tokio::test]
     async fn pasted_code_signs_in_and_saves_the_account() {
         let dir = tempfile::tempdir().unwrap();
@@ -703,6 +763,48 @@ mod tests {
             next(&logins, &saving).await.phase,
             LoginPhase::Succeeded(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_login_table_does_not_abort_a_save_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = ProviderLogins::default();
+        let (started, saving) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let first = launch_with_after(
+            &logins,
+            dir.path(),
+            Box::new(move |_| {
+                Box::pin(async move {
+                    started.send(()).unwrap();
+                    paused.await.unwrap();
+                })
+            }),
+        )
+        .unwrap();
+        let waiting = next(&logins, &first).await;
+        logins
+            .answer(
+                &waiting.id,
+                BTreeMap::from([(CODE_FIELD.into(), "good#state".into())]),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), saving)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut state = logins.find(&first.id).unwrap().state.subscribe();
+        assert_eq!(state.borrow().phase, LoginPhase::Saving);
+        drop(logins);
+        resume.send(()).unwrap();
+        let final_state = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.wait_for(|s| s.phase.finished()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(final_state.phase, LoginPhase::Succeeded(_)));
     }
 
     #[tokio::test]
