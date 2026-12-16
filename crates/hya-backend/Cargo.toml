@@ -38,6 +38,7 @@ hya-daemon = { workspace = true }
 hya-builtins.workspace = true
 hya-engine = { workspace = true }
 hya-native-v3-loader.workspace = true
+hya-domain.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 hya-relay-net = { workspace = true }
 hya-server.workspace = true
@@ -82,7 +83,6 @@ tower = { workspace = true }
 sqlx = { workspace = true }
 ring = { workspace = true }
 libsqlite3-sys = { version = "=0.30.1", default-features = false }
-hya-domain.workspace = true
 sevenz-rust2 = { workspace = true }
 hya-model.workspace = true
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }

@@ -11,7 +11,22 @@ use tokio_util::task::TaskTracker;
 use hya_native_v3_wire::ffi::*;
 
 use crate::payload::{EMPTY, Slab, Slabs};
-use crate::{lock, wait_notify};
+
+async fn wait_notify<T>(notify: &tokio::sync::Notify, mut ready: impl FnMut() -> Option<T>) -> T {
+    loop {
+        let n = notify.notified();
+        if let Some(v) = ready() {
+            return v;
+        }
+        n.await;
+    }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// One record and its host-owned payload. Header extensions are skipped by the transport.
 #[derive(Debug)]

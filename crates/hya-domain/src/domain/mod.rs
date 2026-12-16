@@ -85,8 +85,8 @@ pub use model::{AgentName, ModelRef, ToolName, ToolSchema};
 pub use project::{ProjectChanges, ProjectFileChange, ProjectSessionChange};
 pub use projection::{
     MessageError, MessageProjection, PROJECTION_REDUCER_VERSION, PartProjection, Projection,
-    ProjectionReducer, ProjectionReducerRegistry, RevertProjection, SessionArchiveError,
-    SessionProjection, session_archive_event,
+    ProjectionExtensionState, ProjectionReducer, ProjectionReducerRegistry, RevertProjection,
+    SessionArchiveError, SessionProjection, session_archive_event,
 };
 pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState};
 pub use todo::{TodoItem, TodoStatus};
@@ -94,18 +94,6 @@ pub use tool_error::{Action, PermissionError, Resource, ToolError};
 pub use usage::{
     CostTotal, MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals,
 };
-
-/// Targeted state access for host projection reducers.
-pub trait ProjectionExtensionState {
-    /// Update one bundle's state.
-    fn update_bundle(
-        &mut self,
-        bundle: &str,
-        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, serde_json::Value>),
-    );
-    /// Replace tool eviction notices in newest-message order.
-    fn replace_tool_outputs(&mut self, outputs: Vec<(PartId, String)>);
-}
 
 /// Unix-epoch milliseconds for `Envelope.ts_millis` and DB timestamps.
 #[must_use]

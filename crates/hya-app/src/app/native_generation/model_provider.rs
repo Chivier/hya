@@ -15,7 +15,7 @@ use crate::tool_loader::{
 };
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
+use hya_domain::domain::{Event, MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::provider::protocol,
     ffi::{

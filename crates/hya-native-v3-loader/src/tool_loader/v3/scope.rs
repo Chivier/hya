@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use hya_native_v3_wire::{domain::SessionId, rpc::CallError, wire::bundle as b};
+use hya_domain::domain::SessionId;
+use hya_native_v3_wire::{rpc::CallError, wire::bundle as b};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +19,7 @@ pub(super) type Scopes = Arc<StdMutex<HashMap<u64, Scope>>>;
 
 /// Host-owned authority for staging an extension event and its commit receipt.
 pub type EventStager = dyn Fn(
-        hya_native_v3_wire::domain::Event,
+        hya_domain::domain::Event,
         Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(), crate::tool::host_runtime::HostError>
     + Send

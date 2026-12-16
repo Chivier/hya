@@ -7,9 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{
-    Envelope, Event, FinishCause, FinishReason, Projection, SessionId,
-};
+use hya_domain::domain::{Envelope, Event, FinishCause, FinishReason, Projection, SessionId};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -158,7 +156,7 @@ impl HeadlessRt {
                 model,
                 workdir: a.workdir.to_string_lossy().into_owned(),
                 project: Some(proj.id),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::domain::SessionKind::Project,
                 additional_roots: Vec::new(),
             })
             .await?
@@ -1101,7 +1099,7 @@ pub(crate) fn print_api_report(bundle: &str, api: &str, body: serde_json::Value)
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::EventSeq;
+    use hya_domain::domain::EventSeq;
 
     #[tokio::test]
     async fn second_interrupt_kills_stdio_process_group() {

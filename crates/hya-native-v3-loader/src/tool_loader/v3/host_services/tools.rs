@@ -78,7 +78,7 @@ impl ToolScope {
             outcome: Some(match out {
                 Ok(v) => w::tool_result::Outcome::Output(json(reply, &v)?),
                 Err(e) => {
-                    use hya_native_v3_wire::domain::tool_error::FailureKind as K;
+                    use hya_domain::domain::tool_error::FailureKind as K;
                     let failure = e.failure();
                     let code = match failure.kind() {
                         K::Cancelled => STATUS_CANCELLED,

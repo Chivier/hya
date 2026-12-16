@@ -1,15 +1,16 @@
 //! The CLI supplies its SQLite store and installed update command.
 use super::AppStateBuilder;
-use crate::app::{PreparedServer, RuntimeConfig};
 use crate::store::SessionStore;
-use hya_native_v3_wire::domain::SessionId;
+use hya_app::app::PreparedServer;
+use hya_app::app::RuntimeConfig;
+use hya_domain::domain::SessionId;
 use std::{collections::HashSet, sync::Arc};
 
 pub type ServerRuntime = hya_server::server::ServerRuntime<SessionStore>;
 
 /// Transport adapter for a fully prepared application.
 #[must_use]
-pub struct ServerEngine(PreparedServer);
+pub struct ServerEngine(PreparedServer<SessionStore>);
 impl ServerEngine {
     pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
         PreparedServer::build(store, runtime).await.map(Self)

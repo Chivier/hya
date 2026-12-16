@@ -6,8 +6,8 @@ use crate::tool_loader::{
     Attachment, Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3,
     Payload, Reply, Slab, V3Client,
 };
+use hya_domain::domain::SessionId;
 use hya_native_v3_wire::{
-    domain::SessionId,
     ffi::*,
     rpc::{CallError, Encoded, Method, Packet, WireMessage},
     wire::{self as w},

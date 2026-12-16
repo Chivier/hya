@@ -1,13 +1,6 @@
-use super::{Http, Method, NB, SRes, Sdk, SdkError, Tx, api_err, enc, pb};
+use super::{Http, Method, NB, RemoteTarget, SRes, Sdk, SdkError, Tx, api_err, enc, pb};
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::{net::SocketAddr, time::Duration};
-
-/// Endpoint returned by a supervised `hya remote bridge --json` child.
-/// This type intentionally has no debug or serialization implementation.
-pub struct RemoteTarget {
-    base: String,
-    http: Http,
-}
 
 fn invalid() -> SdkError {
     api_err("invalid_argument", "invalid local bridge credentials").into()

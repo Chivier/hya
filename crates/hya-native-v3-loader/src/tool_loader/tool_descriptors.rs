@@ -321,7 +321,7 @@ mod tests {
     use crate::tool::effects::ResourceKey;
     use crate::tool::{ToolCtx, ToolError};
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::ToolSchema;
+    use hya_domain::domain::ToolSchema;
     use serde_json::json;
 
     struct Named(&'static str);

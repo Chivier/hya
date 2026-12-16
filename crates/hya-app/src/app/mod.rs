@@ -102,13 +102,5 @@ pub use runtime::{
     agent_for_runtime, installed_agent_catalog, offline_runtime, resolve_headless_agent_name,
 };
 
-pub fn host_info() -> crate::plugin::HostInfo {
-    crate::plugin::HostInfo {
-        name: "hya".into(),
-        version: crate::version::BACKEND_VERSION.into(),
-    }
-}
-
-pub fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+pub use control::lock_unpoison;
+pub use plugin_adapter::host_info;

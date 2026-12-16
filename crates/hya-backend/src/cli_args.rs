@@ -9,7 +9,7 @@ use crate::relay_net::proxy::{
 };
 use crate::relay_net::server::{DEFAULT_DRAIN_TIMEOUT, ForwardedHeader};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 
 pub(crate) mod remote;
 

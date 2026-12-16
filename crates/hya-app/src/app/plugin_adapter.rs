@@ -1,5 +1,12 @@
 //! Adapts plugin process handles to the runtime engine's hook, API, and ownership interfaces.
 
+pub fn host_info() -> crate::plugin::HostInfo {
+    crate::plugin::HostInfo {
+        name: "hya".into(),
+        version: crate::version::BACKEND_VERSION.into(),
+    }
+}
+
 use std::borrow::Cow;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,7 +27,7 @@ use crate::tool::{
     ToolPermission, ToolResultPolicy,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId, ToolCallId, ToolSchema};
+use hya_domain::domain::{Envelope, ModelRef, SessionId, ToolCallId, ToolSchema};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -477,7 +484,7 @@ async fn enrich<P: Serialize + Sync, O: DeserializeOwned>(
 }
 
 pub(crate) async fn prepare_plugin_source(id: SourceId, spec: PluginSpec) -> PreparedResult {
-    let (host, fails) = PluginHost::connect_all_observed(vec![spec], crate::app::host_info()).await;
+    let (host, fails) = PluginHost::connect_all_observed(vec![spec], host_info()).await;
     if let Some(e) = fails.into_values().next() {
         return Err((id, format!("PLUGIN_START_FAILED: {e}")));
     }

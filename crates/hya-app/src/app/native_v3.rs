@@ -17,7 +17,7 @@ use crate::tool_loader::{
     Attachment, HostRpc, Incoming, LoadedV3, Reply, V3LoadError, wire_finish_cause,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Event, FinishCause, SessionId};
+use hya_domain::domain::{Event, FinishCause, SessionId};
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{bundle_api, driver, post_write, rewriter, service, uri_handler},

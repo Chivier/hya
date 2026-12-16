@@ -206,7 +206,7 @@ pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCan
         source_digest: p.source_digest,
         prepared_digest: p.prepared.digest().into(),
         prepared_bytes: p.prepared.bytes().to_vec(),
-        installed_at: hya_native_v3_wire::domain::now_millis(),
+        installed_at: hya_domain::domain::now_millis(),
     }
 }
 pub(crate) fn verified_install_candidate(
@@ -215,7 +215,7 @@ pub(crate) fn verified_install_candidate(
     VerifiedInstallCandidate::from_prepared(
         p.source_digest,
         &p.prepared,
-        hya_native_v3_wire::domain::now_millis(),
+        hya_domain::domain::now_millis(),
     )
     .map_err(store_error)
 }

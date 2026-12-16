@@ -20,7 +20,7 @@ use futures::future::BoxFuture;
 pub(crate) use hya_daemon::discovery::{
     DiscoveredLaunch, Discovery, ProfileLaunchSource, log_path, paths, read_discovery,
 };
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;

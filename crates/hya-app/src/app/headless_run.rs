@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use hya_native_v3_wire::domain::{
-    FinishReason, MessageId, PartProjection, Projection, Role, SessionId,
-};
+use hya_domain::domain::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
 use tokio_util::sync::CancellationToken;
 
 use crate::core_kernel::CoreError;
@@ -551,7 +549,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
         use crate::tool::jobs::{JobHub, NewJob};
-        use hya_native_v3_wire::domain::JobEndReason;
+        use hya_domain::domain::JobEndReason;
 
         let session = SessionId::new();
         let hub = std::sync::Arc::new(JobHub::default());

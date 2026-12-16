@@ -501,10 +501,9 @@ async fn open_peers(
                         dir.insert(b.tempdir_in("/tmp")?)
                     }
                 };
-                let sock = d.path().join(format!(
-                    "peer-{}",
-                    hya_native_v3_wire::domain::SessionId::new()
-                ));
+                let sock = d
+                    .path()
+                    .join(format!("peer-{}", hya_domain::domain::SessionId::new()));
                 let lis = UnixListener::bind(&sock)?;
                 (p.name, p.socket) = (s.name.clone(), sock.to_string_lossy().into());
                 peers.push(p);

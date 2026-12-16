@@ -7,9 +7,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Command as ClapCommand;
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2::{ApprovalScope, PageRequest};
-use hya_native_v3_wire::domain::{
-    SessionId, permission::PermissionGrantScope, session_archive_event,
-};
+use hya_domain::domain::{SessionId, permission::PermissionGrantScope, session_archive_event};
 use serde_json::{Value, json};
 
 use crate::app::config::{

@@ -13,7 +13,7 @@ use crate::engine::{
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpExposure, McpServerConfig, McpStatus, PreparedMcpServer};
 use crate::tool::{ToolNamespace, ToolPermission};
-use hya_native_v3_wire::domain::ConfigGeneration;
+use hya_domain::domain::ConfigGeneration;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 

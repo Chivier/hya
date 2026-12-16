@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::domain::ModelRef;
 use toml_edit::Item;
 
 use crate::app::config::{read_document, set_value, table_at, write_document};

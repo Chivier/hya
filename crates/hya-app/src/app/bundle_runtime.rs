@@ -158,7 +158,7 @@ impl NativeGeneration {
         let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
         futures::future::join_all(self.services.iter().map(|s| async move {
             if let Err(e) = s
-                .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
+                .stop(hya_domain::domain::FinishCause::Shutdown, deadline)
                 .await
             {
                 tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
@@ -279,7 +279,7 @@ pub(crate) fn validate_rel_path(p: &str) -> Result<(), CoreError> {
 fn materialize(bundle: &Bundle) -> Result<DirGuard, CoreError> {
     let name = format!(
         "hya-bundle-runtime-{}",
-        hya_native_v3_wire::domain::SessionId::new()
+        hya_domain::domain::SessionId::new()
     );
     let root = std::env::temp_dir().join(name);
     let mut b = std::fs::DirBuilder::new();

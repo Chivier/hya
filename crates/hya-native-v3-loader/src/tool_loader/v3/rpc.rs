@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 #[cfg(test)]
 use hya_native_v3_wire::rpc::FrameBatch;
 use hya_native_v3_wire::{

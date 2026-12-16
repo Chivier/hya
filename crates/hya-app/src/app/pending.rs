@@ -9,10 +9,8 @@ use tokio::time::Instant;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_api::error::Code;
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::permission::{
-    PermissionGrant, PermissionGrantScope, PermissionSource,
-};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::permission::{PermissionGrant, PermissionGrantScope, PermissionSource};
+use hya_domain::domain::{
     Envelope, Event, MessageId, PartProjection, PermissionRequestId, ProjectId, Role, SessionId,
     ToolCallId, ToolPartState,
 };

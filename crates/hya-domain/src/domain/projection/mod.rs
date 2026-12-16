@@ -16,6 +16,18 @@ use crate::domain::permission::{PermissionGrant, PermissionGrantScope};
 use crate::domain::revert::{FileChangeRecord, FileRestore};
 use crate::domain::usage::{CostTotal, MessageUsage, SessionUsage};
 
+/// Targeted state access for host projection reducers.
+pub trait ProjectionExtensionState {
+    /// Update one bundle's state.
+    fn update_bundle(
+        &mut self,
+        bundle: &str,
+        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, serde_json::Value>),
+    );
+    /// Replace tool eviction notices in newest-message order.
+    fn replace_tool_outputs(&mut self, outputs: Vec<(PartId, String)>);
+}
+
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
 pub const PROJECTION_REDUCER_VERSION: u32 = 26;
 
@@ -76,7 +88,7 @@ pub trait ProjectionReducer: Send + Sync {
     /// Apply the extension through targeted state access; return false when full projection is needed.
     fn fold_extension_sparse(
         &self,
-        _state: &mut dyn crate::domain::ProjectionExtensionState,
+        _state: &mut dyn ProjectionExtensionState,
         _event: &Envelope,
     ) -> bool {
         false

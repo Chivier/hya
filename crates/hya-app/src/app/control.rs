@@ -7,13 +7,17 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, RulePermission};
-use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
+use hya_domain::domain::{MessageId, ProjectId, SessionId};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 use crate::plugin::mcp::{McpServerConfig, McpStatus};
 use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
+
+pub fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Application failure with a stable v2 error code.
 #[derive(Debug)]

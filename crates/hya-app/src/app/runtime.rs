@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
+use hya_domain::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 
 use super::control::McpControl;
 use super::tasks::TaskGroup;

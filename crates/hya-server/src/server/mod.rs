@@ -31,8 +31,9 @@ pub use v2::core::{
 };
 pub use v2::{V2Grpc, router};
 
-pub(crate) const MAX_TURN_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_TURN_GRPC_MESSAGE_BYTES: usize = MAX_TURN_REQUEST_BYTES / 4 * 3;
+mod limits;
+pub use limits::MAX_TURN_GRPC_MESSAGE_BYTES;
+pub(crate) use limits::MAX_TURN_REQUEST_BYTES;
 
 macro_rules! str_enum {
     ($(#[$m:meta])* $vis:vis enum $name:ident { $($v:ident => $s:literal),* $(,)? }) => {

@@ -10,7 +10,7 @@ use crate::tool::{
     QuestionOption, QuestionPrompt, Resource, SkillCatalogOrigin, ToolError,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     self as p, ActorClaim, ActorEpoch, MessageId, SESSION_FENCE_CLAIMS, SessionId, TurnId,
 };
 use hya_native_v3_wire::{

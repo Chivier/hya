@@ -1,6 +1,6 @@
 //! Native bundle tool and stateful reducer adapters.
 
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::Ordering::Relaxed;
@@ -10,7 +10,7 @@ use crate::bundle::{Bundle, PreparedNativeCapability};
 use crate::store::{ReducerBatch, ReducerState, StateHandle, StatefulReducer, StoreError};
 use crate::tool::{Notices, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
-use hya_native_v3_wire::domain::{ActorClaim, Envelope, SessionId, ToolSchema};
+use hya_domain::domain::{ActorClaim, Envelope, SessionId, ToolSchema};
 use hya_native_v3_wire::{
     dispatch::bundle::{reducer, tool},
     ffi::*,

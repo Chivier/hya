@@ -35,7 +35,7 @@ use crate::provider::{
     registry::{ModelRegistry, RegistryModel, embedded_registry},
 };
 use crate::tool::PermissionPolicy;
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::domain::ModelRef;
 
 #[derive(Clone, Copy)]
 pub enum SavedProviderKey<'a> {
@@ -3417,14 +3417,12 @@ cost = { input = 3.0, output = 15.0 }
             .capabilities
             .cost;
         assert_eq!(price, ModelCost::checked(3.0, 15.0, Some(0.3), Some(3.75)));
-        let usd = price
-            .unwrap()
-            .usd_for(hya_native_v3_wire::domain::TokenUsage {
-                input: 10_000,
-                output: 5_000,
-                cache_read: 2_000_000,
-                ..Default::default()
-            });
+        let usd = price.unwrap().usd_for(hya_domain::domain::TokenUsage {
+            input: 10_000,
+            output: 5_000,
+            cache_read: 2_000_000,
+            ..Default::default()
+        });
         assert!((usd.unwrap() - 0.705).abs() < 1e-12, "{usd:?}");
         Ok(())
     }

@@ -10,7 +10,7 @@ use crate::provider::{
 use async_trait::async_trait;
 use axum::{Router, body::Body, extract::Request, http::Response, routing::post};
 use futures::StreamExt;
-use hya_native_v3_wire::domain::{FinishReason, Message, ModelRef, Part, PartId};
+use hya_domain::domain::{FinishReason, Message, ModelRef, Part, PartId};
 use serde_json::{Value, json};
 
 use super::*;
@@ -272,7 +272,7 @@ fn concat_slices(slices: &[Bytes]) -> Vec<u8> {
 
 #[tokio::test]
 async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_envelope() {
-    use hya_native_v3_wire::domain::{TokenUsage, ToolCallId, ToolPartState};
+    use hya_domain::domain::{TokenUsage, ToolCallId, ToolPartState};
     use prost::Message as _;
 
     let kinds = kinds();
@@ -490,7 +490,7 @@ async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_en
 #[tokio::test]
 async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
     use crate::tool_loader::{HOST_MESSAGE_BYTES, Reply};
-    use hya_native_v3_wire::domain::ToolSchema;
+    use hya_domain::domain::ToolSchema;
     use hya_native_v3_wire::ffi::{ENCODING_PROTOBUF, STATUS_OK, STATUS_RESOURCE_EXHAUSTED};
 
     let kinds = kinds();

@@ -393,7 +393,7 @@ mod tests {
         CompletionRequest, Decoder, Protocol, ProviderError, ProviderKindEntry, ReasoningEffort,
     };
     use crate::provider::{OAuthCredential, ProviderAuthFlow, ReqwestOAuthHttpClient};
-    use hya_native_v3_wire::domain::{MessageId, SessionId};
+    use hya_domain::domain::{MessageId, SessionId};
 
     #[test]
     fn expiry_skew_and_jwt_email() {

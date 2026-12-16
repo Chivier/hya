@@ -327,7 +327,7 @@ fn agent_configuration(
     for (id, e) in agents {
         if let Some(m) = &e.model {
             cfg.builtin
-                .insert(id.clone(), hya_native_v3_wire::domain::ModelRef::new(m));
+                .insert(id.clone(), hya_domain::domain::ModelRef::new(m));
         }
         if let Some(l) = &e.reasoning {
             let parsed = ReasoningEffort::parse(l)
@@ -410,7 +410,7 @@ impl EngineSettings {
     pub(crate) fn agents(
         &self,
         cats: &CategoryRegistry,
-        servable: impl Fn(&hya_native_v3_wire::domain::ModelRef) -> bool,
+        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
         let (mut ms, eff) = agent_configuration(&self.file.agents)?;
         for m in ms.builtin.values_mut() {

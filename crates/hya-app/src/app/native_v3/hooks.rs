@@ -10,7 +10,7 @@ use crate::tool_loader::{
     Attachment, EventStager, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishReason, ModelRef, SessionId};
+use hya_domain::domain::{Envelope, Event, FinishReason, ModelRef, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::hook,
     ffi,
@@ -32,7 +32,7 @@ pub(super) mod observe {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use crate::tool_loader::{Conduit, Slab};
-    use hya_native_v3_wire::domain::SessionId;
+    use hya_domain::domain::SessionId;
     use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
     use serde::Serialize;
 
@@ -1166,7 +1166,7 @@ impl ScopedHook for Hook {
                 session: Some(_), ..
             } => Some("session.error"),
             Event::MessageFinished {
-                role: hya_native_v3_wire::domain::Role::Assistant,
+                role: hya_domain::domain::Role::Assistant,
                 ..
             } => Some("session.idle"),
             _ => None,

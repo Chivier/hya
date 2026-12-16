@@ -487,7 +487,7 @@ mod tests {
         CompletionRequest, Decoder, OAuthCredential, OAuthHttpClient, OAuthLoginRequest, Protocol,
         ProviderError, ProviderKindEntry, ReasoningEffort, oauth::ProviderAuthFlow,
     };
-    use hya_native_v3_wire::domain::{MessageId, SessionId};
+    use hya_domain::domain::{MessageId, SessionId};
 
     /// A flow that asks for a pasted code and accepts only `good#state`.
     struct TestFlow {

@@ -17,7 +17,7 @@ use crate::tool_loader::{
     encode_v3_message_with_budget,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Event, Message, MessageId, Part, PartId, Role, ToolPartState,
     context::ReasoningReplayPolicy,
     context_tokens::{TokenAccounting, TokenAccountingMode},
@@ -238,7 +238,7 @@ impl RewriteState<'_> {
         }
     }
     fn check_session(&self, s: &str) -> Result<(), CallError> {
-        if s.parse::<hya_native_v3_wire::domain::SessionId>()
+        if s.parse::<hya_domain::domain::SessionId>()
             .is_ok_and(|id| id == self.cx.session)
         {
             Ok(())
@@ -364,7 +364,7 @@ impl rewrite_host::Handler<Incoming, Attachment> for RewriteState<'_> {
                 if let Some(mut m) = models.compact_window(self.cx.model, msgs).await.map_err(|e| CallError { code: STATUS_INTERNAL, message: e.to_string(), detail: Vec::new() })? {
                     if let Some(todos) = self.cx.projection.session.todos.as_deref().filter(|t| !t.is_empty()) {
                         m.push_str("\n\n");
-                        m.push_str(&hya_native_v3_wire::domain::context::render_todos(todos));
+                        m.push_str(&hya_domain::domain::context::render_todos(todos));
                     }
                     pkt.message.marker_body = Some(pkt.attach(Attachment::Bytes { media: MEDIA_TEXT, data: m.into_bytes() })?);
                 }

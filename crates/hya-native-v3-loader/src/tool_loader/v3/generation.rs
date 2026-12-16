@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 #[cfg(test)]
 use hya_native_v3_wire::rpc::FrameBatch;
 use hya_native_v3_wire::{
