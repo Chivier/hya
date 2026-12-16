@@ -669,18 +669,15 @@ impl Inbound {
             };
             let run = lock(&ep.scopes)
                 .get(&opts.context_token)
-                .map(|s| s.run)
-                .unwrap_or_else(crate::tool::deadline::current);
-            let reply = scope::RUN
-                .scope(
-                    run,
-                    contain_future(&ep.bundle_id, async {
-                        let Some(p) = (unsafe { req.receive(&ep.slabs) }) else {
-                            return Reply::status(ffi::STATUS_INVALID_ARGUMENT);
-                        };
-                        dispatch(call.clone(), p).await
-                    }),
-                )
+                .and_then(|s| s.run.clone())
+                .unwrap_or_else(crate::tool::deadline::context);
+            let reply = run
+                .scope(contain_future(&ep.bundle_id, async {
+                    let Some(p) = (unsafe { req.receive(&ep.slabs) }) else {
+                        return Reply::status(ffi::STATUS_INVALID_ARGUMENT);
+                    };
+                    dispatch(call.clone(), p).await
+                }))
                 .await
                 .unwrap_or_else(|msg| {
                     ep.conduits.close_all();
@@ -876,11 +873,11 @@ impl Outbound {
             st.active.insert(id, Pending::default());
             req
         };
-        let run = scope::current_run();
-        scope::apply_run(&mut opts, run);
+        let run = crate::tool::deadline::context();
+        scope::apply_run(&mut opts, run.deadline());
         let scope = scope.map(|mut s| {
             opts.context_token = id;
-            (s.run, s.deadline_mono_ns) = (run, opts.deadline_mono_ns);
+            (s.run, s.deadline_mono_ns) = (Some(run), opts.deadline_mono_ns);
             lock(&self.scopes).insert(id, s);
             id
         });

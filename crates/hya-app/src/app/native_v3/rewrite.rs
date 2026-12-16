@@ -446,7 +446,7 @@ impl PostWriteNormalizer for Normalizer {
                 }
             };
             let res = match guard {
-                Some((tasks, Some(resv))) => tasks.spawn(async move { let _r = resv; run.await }).await
+                Some((tasks, Some(resv))) => tasks.spawn(crate::tool::deadline::inherit(async move { let _r = resv; run.await })).await
                     .unwrap_or_else(|e| Err(crate::tool::host_runtime::HostError::Internal(e.to_string()))),
                 Some((_, None)) => Err(crate::tool::host_runtime::HostError::PermissionDenied("post-write path is outside the live reservation".into())),
                 None => run.await,

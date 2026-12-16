@@ -814,7 +814,7 @@ impl Tool for NativeTool {
                 context_token: token,
                 ..tool_opts(enc)
             };
-            scope::apply_run(&mut opts, scope::current_run());
+            scope::apply_run(&mut opts, crate::tool::deadline::current().as_deref());
             let op = ctx.operation.operation_id().to_string();
             let mut item = b::ToolBatchItem {
                 operation_id: op.clone(),
@@ -849,7 +849,7 @@ impl Tool for NativeTool {
             });
             let context = Scope {
                 session: ctx.session,
-                run: scope::current_run(),
+                run: Some(crate::tool::deadline::context()),
                 deadline_mono_ns: opts.deadline_mono_ns,
                 stage,
                 tool: Some(scope.clone()),

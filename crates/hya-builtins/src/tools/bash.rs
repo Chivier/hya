@@ -118,7 +118,8 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .map_or_else(|| wd.clone(), |p| resolve(&ctx.workdir, p));
     let cwd_s = display_path(&cwd);
     let requested = Duration::from_secs(timeout.unwrap_or(DEFAULT_TIMEOUT_SECS));
-    let dl = deadline::current();
+    let deadline = deadline::current();
+    let dl = deadline.as_deref();
     let limit = match dl {
         Some(d) => {
             let bcap = (d.budget() / 5) * if timeout.is_some() { 2 } else { 1 };
@@ -302,7 +303,7 @@ async fn start_background(
         tty,
         notify,
     }: Background,
-    dl: Option<&'static deadline::RunDeadline>,
+    dl: Option<&deadline::RunDeadline>,
 ) -> Result<Value, ToolError> {
     let session = ctx.session.ok_or_else(|| {
         ToolError::Input("background jobs need a session; run the command in the foreground".into())

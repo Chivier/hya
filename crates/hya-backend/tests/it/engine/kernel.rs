@@ -3657,7 +3657,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
         let run = |command, wait| {
             BudgetGroup::run(
                 command,
-                deadline::current(),
+                Some(deadline.deadline()),
                 &cancel,
                 sleep(wait),
                 (tempfile::tempfile().unwrap(), 1024),

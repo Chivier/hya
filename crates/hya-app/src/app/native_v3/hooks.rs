@@ -111,12 +111,12 @@ pub(super) mod observe {
             let Some(raw) = loaded.get_if_loaded() else {
                 if !loading.swap(true, Ordering::AcqRel) {
                     let (loaded, loading) = (Arc::clone(loaded), Arc::clone(loading));
-                    tokio::spawn(async move {
+                    tokio::spawn(crate::tool::deadline::inherit(async move {
                         if let Err(error) = loaded.get_or_load_async().await {
                             tracing::warn!(%error, "cannot load native library for hook observations");
                         }
                         loading.store(false, Ordering::Release);
-                    });
+                    }));
                 }
                 return Ok(None);
             };

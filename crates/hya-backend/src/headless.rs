@@ -729,16 +729,18 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
             } else {
                 None
             };
-            cmd_exec(
-                run.prompt,
-                store,
-                flags,
-                run.output,
-                run.time_budget,
-                existing,
-                run.actions,
-            )
-            .await
+            let context =
+                crate::tool::deadline::RunContext::new(run.time_budget.map(Duration::from_secs));
+            context
+                .scope(cmd_exec(
+                    run.prompt,
+                    store,
+                    flags,
+                    run.output,
+                    existing,
+                    run.actions,
+                ))
+                .await
         }
     }
 }
@@ -748,14 +750,10 @@ async fn cmd_exec(
     store: SessionStore,
     flags: RunFlags,
     output: ExecOutput,
-    budget: Option<u64>,
     existing: Option<SessionId>,
     actions: Option<crate::cli_args::ActionOutput>,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
-    if let Some(secs) = budget {
-        crate::tool::deadline::install(Duration::from_secs(secs));
-    }
     let es = store.clone();
     let launch = if existing.is_some() {
         Launch::Configured

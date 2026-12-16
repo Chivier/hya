@@ -107,7 +107,8 @@ async fn run_lead(
     let (mut ignored, mut notices, mut last_notice) = (0u32, 0u32, None::<MessageId>);
     let (mut initial_prompt, mut completion_checked, mut ran_known_tool) =
         (Some(initial_prompt), false, false);
-    let deadline = crate::tool::deadline::current();
+    let run_deadline = crate::tool::deadline::current();
+    let deadline = run_deadline.as_deref();
     loop {
         let finish = engine
             .run_headless_lead_turn(

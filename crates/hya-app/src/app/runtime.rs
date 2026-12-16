@@ -1063,7 +1063,7 @@ pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static
     task: F,
 ) -> tokio::task::JoinHandle<()> {
     startup_trace::mark("service", Some(name));
-    tokio::spawn(task)
+    tokio::spawn(crate::tool::deadline::inherit(task))
 }
 
 impl PreparedServer {

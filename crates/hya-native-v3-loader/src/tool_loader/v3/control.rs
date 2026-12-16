@@ -85,7 +85,7 @@ impl Controls {
             dispatch::DEADLINE_SERVICE_GET_WATERMARKS => {
                 decode::<wire::Empty>(enc, msg)?;
                 let resp = scope
-                    .run
+                    .deadline()
                     .map_or_else(GetWatermarksResponse::default, |run| {
                         let at = |w| scope.deadline_mono_ns.saturating_sub(nanos(w));
                         GetWatermarksResponse {
@@ -100,7 +100,7 @@ impl Controls {
             dispatch::DEADLINE_SERVICE_TAKE_NOTICE => {
                 decode::<wire::Empty>(enc, msg)?;
                 let stage = scope
-                    .run
+                    .deadline()
                     .and_then(|r| scope.session.and_then(|s| r.take_notice(s)))
                     .map_or(DeadlineStage::Unspecified, as_wire);
                 encode(
@@ -117,7 +117,7 @@ impl Controls {
                     DeadlineStage::Final | DeadlineStage::Over => Stage::Final,
                     _ => return Err(ffi::STATUS_INVALID_ARGUMENT),
                 };
-                if let (Some(run), Some(session)) = (scope.run, scope.session) {
+                if let (Some(run), Some(session)) = (scope.deadline(), scope.session) {
                     run.mark_notified(session, stage);
                 }
                 encode(enc, &wire::Empty {})

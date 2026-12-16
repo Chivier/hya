@@ -46,8 +46,8 @@ pub fn spawn_cancellable(
         return;
     }
     let stop = stop.clone();
-    tokio::spawn(async move {
+    tokio::spawn(crate::tool::deadline::inherit(async move {
         let _t = tracked;
         tokio::select! { biased; _ = stop.cancelled() => {}, () = future => {} }
-    });
+    }));
 }

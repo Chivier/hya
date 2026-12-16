@@ -1,10 +1,10 @@
 use std::{
-    cell::Cell,
+    cell::RefCell,
     collections::HashMap,
     marker::PhantomData,
     ops::Deref,
     sync::{
-        LazyLock, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -30,7 +30,7 @@ pub struct RunDeadline {
     budget: Duration,
     clock_offset_ns: AtomicU64,
     notified: Mutex<HashMap<SessionId, (Stage, u64)>>,
-    background: BackgroundJobs,
+    background: Arc<BackgroundJobs>,
 }
 #[derive(Debug, Default)]
 struct BackgroundJobs {
@@ -38,75 +38,134 @@ struct BackgroundJobs {
     state: Mutex<(bool, Vec<oneshot::Receiver<()>>)>,
     draining: tokio::sync::Mutex<Vec<oneshot::Receiver<()>>>,
 }
-#[derive(Default)]
-struct ProcessDeadline {
-    deadline: OnceLock<RunDeadline>,
-    unbudgeted: BackgroundJobs,
+/// Budget and shutdown group for one run. Even two runs without a time limit
+/// must be able to stop their workers independently.
+#[derive(Clone)]
+pub struct RunContext {
+    deadline: Option<Arc<RunDeadline>>,
+    jobs: Arc<BackgroundJobs>,
 }
-pub struct ScopedDeadline {
-    deadline: &'static RunDeadline,
-    previous: Option<&'static RunDeadline>,
-    _thread: PhantomData<*const ()>,
+
+impl RunContext {
+    #[must_use]
+    pub fn new(budget: Option<Duration>) -> Self {
+        match budget {
+            Some(budget) => Self::from_deadline(Arc::new(RunDeadline::new(Instant::now(), budget))),
+            None => Self {
+                deadline: None,
+                jobs: Arc::default(),
+            },
+        }
+    }
+
+    fn from_deadline(deadline: Arc<RunDeadline>) -> Self {
+        Self {
+            jobs: Arc::clone(&deadline.background),
+            deadline: Some(deadline),
+        }
+    }
+
+    pub fn deadline(&self) -> Option<&RunDeadline> {
+        self.deadline.as_deref()
+    }
+
+    /// Set the context on each poll, including after migration to a new worker.
+    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        ACTIVE.scope(self, future)
+    }
+
+    pub async fn shutdown_background_jobs(&self) {
+        self.jobs.shutdown().await;
+    }
 }
+
 pub struct BackgroundJobGuard {
     _completion: oneshot::Sender<()>,
 }
 
-static DEADLINE: LazyLock<ProcessDeadline> = LazyLock::new(ProcessDeadline::default);
-thread_local! { static OVERRIDE: Cell<Option<&'static RunDeadline>> = const { Cell::new(None) }; }
+// Process exit still drains jobs started outside any explicit run.
+static PROCESS: LazyLock<RunContext> = LazyLock::new(|| RunContext::new(None));
+tokio::task_local! { static ACTIVE: RunContext; }
+thread_local! {
+    static OVERRIDES: RefCell<Vec<Arc<RunDeadline>>> = const { RefCell::new(Vec::new()) };
+}
 
-pub fn install(budget: Duration) {
-    assert!(
-        DEADLINE
-            .deadline
-            .set(RunDeadline::new(Instant::now(), budget))
-            .is_ok(),
-        "run deadline installed twice"
-    );
+#[must_use]
+pub fn context() -> RunContext {
+    ACTIVE.try_with(Clone::clone).unwrap_or_else(|_| {
+        OVERRIDES
+            .with(|stack| stack.borrow().last().cloned())
+            .map_or_else(|| PROCESS.clone(), RunContext::from_deadline)
+    })
+}
+
+/// Capture before spawning, since Tokio tasks do not inherit task locals.
+pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    context().scope(future)
+}
+
+pub fn current() -> Option<Arc<RunDeadline>> {
+    ACTIVE
+        .try_with(|run| run.deadline.clone())
+        .unwrap_or_else(|_| OVERRIDES.with(|stack| stack.borrow().last().cloned()))
+}
+
+pub async fn shutdown_background_jobs() {
+    context().shutdown_background_jobs().await;
+}
+
+pub fn register_job(
+    d: Option<&RunDeadline>,
+) -> Result<(CancellationToken, BackgroundJobGuard), crate::tool::ToolError> {
+    match d {
+        Some(deadline) => deadline.background.register(),
+        None => context().jobs.register(),
+    }
+}
+
+/// Thread-bound override for synchronous callers and current-thread test runtimes.
+/// Async hosts should use RunContext::scope instead.
+#[must_use]
+pub struct ScopedDeadline {
+    deadline: Arc<RunDeadline>,
+    _thread: PhantomData<*const ()>,
 }
 pub fn install_scoped(budget: Duration) -> ScopedDeadline {
     install_scoped_with_elapsed(budget, Duration::ZERO)
 }
 pub fn install_scoped_with_elapsed(budget: Duration, elapsed: Duration) -> ScopedDeadline {
-    let deadline: &'static RunDeadline = Box::leak(Box::new(RunDeadline::with_elapsed(
-        Instant::now(),
-        budget,
-        elapsed,
-    )));
+    let deadline = Arc::new(RunDeadline::with_elapsed(Instant::now(), budget, elapsed));
+    OVERRIDES.with(|stack| stack.borrow_mut().push(deadline.clone()));
     ScopedDeadline {
         deadline,
-        previous: OVERRIDE.replace(Some(deadline)),
         _thread: PhantomData,
     }
 }
-pub fn current() -> Option<&'static RunDeadline> {
-    OVERRIDE.get().or_else(|| DEADLINE.deadline.get())
-}
-pub async fn shutdown_background_jobs() {
-    if let Some(d) = current() {
-        tokio::join!(d.shutdown_background_jobs(), DEADLINE.unbudgeted.shutdown());
-    } else {
-        DEADLINE.unbudgeted.shutdown().await;
-    }
-}
-pub fn register_job(
-    d: Option<&RunDeadline>,
-) -> Result<(CancellationToken, BackgroundJobGuard), crate::tool::ToolError> {
-    d.map_or(&DEADLINE.unbudgeted, |d| &d.background).register()
-}
-
 impl ScopedDeadline {
-    getters! { pub fn deadline -> &'static RunDeadline: |s| s.deadline; }
+    pub fn deadline(&self) -> &RunDeadline {
+        &self.deadline
+    }
 }
 impl Deref for ScopedDeadline {
     type Target = RunDeadline;
     fn deref(&self) -> &Self::Target {
-        self.deadline
+        &self.deadline
     }
 }
 impl Drop for ScopedDeadline {
     fn drop(&mut self) {
-        OVERRIDE.set(self.previous);
+        OVERRIDES.with(|stack| {
+            stack
+                .borrow_mut()
+                .retain(|d| !Arc::ptr_eq(d, &self.deadline))
+        });
+    }
+}
+
+impl Drop for BackgroundJobs {
+    fn drop(&mut self) {
+        // Cancellation can interrupt the host before it reaches the async drain.
+        self.shutdown.cancel();
     }
 }
 
@@ -150,7 +209,7 @@ impl RunDeadline {
             budget,
             clock_offset_ns: AtomicU64::new(0),
             notified: Mutex::new(HashMap::new()),
-            background: BackgroundJobs::default(),
+            background: Arc::default(),
         }
     }
     pub fn with_elapsed(start: Instant, budget: Duration, elapsed: Duration) -> Self {
@@ -313,5 +372,111 @@ impl RunDeadline {
                 format!("HEADLESS RUN — FINAL {l}s: call `{t}` now with what you have.")
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interleaved_runs_inherit_their_own_clocks_and_shutdown_only_their_jobs() {
+        let budgeted = RunContext::new(Some(Duration::from_secs(60)));
+        let unlimited = RunContext::new(None);
+        let other = RunContext::new(Some(Duration::from_secs(180)));
+        let (tx, rx) = oneshot::channel();
+        let worker = tokio::spawn(budgeted.clone().scope(async move {
+            let deadline = current().unwrap();
+            let (stop, guard) = register_job(Some(&deadline)).unwrap();
+            let (implicit, implicit_guard) = register_job(None).unwrap();
+            let child = tokio::spawn(inherit(async move {
+                tokio::task::yield_now().await;
+                assert!(Arc::ptr_eq(&deadline, &current().unwrap()));
+                assert_eq!(deadline.budget(), Duration::from_secs(60));
+                tx.send(()).unwrap();
+                tokio::join!(stop.cancelled(), implicit.cancelled());
+                drop((guard, implicit_guard));
+            }));
+            child.await.unwrap();
+            assert!(register_job(None).is_err());
+        }));
+        rx.await.unwrap();
+        other
+            .clone()
+            .scope(async {
+                let (live, registration) = register_job(None).unwrap();
+                unlimited
+                    .clone()
+                    .scope(async {
+                        assert!(current().is_none());
+                        let (unlimited_job, token) = register_job(None).unwrap();
+                        budgeted.shutdown_background_jobs().await;
+                        assert!(!unlimited_job.is_cancelled());
+                        assert!(!live.is_cancelled());
+                        drop(token);
+                        shutdown_background_jobs().await;
+                        assert!(unlimited_job.is_cancelled());
+                        assert!(register_job(None).is_err());
+                    })
+                    .await;
+                assert_eq!(current().unwrap().budget(), Duration::from_secs(180));
+                assert!(!live.is_cancelled());
+                drop(registration);
+                shutdown_background_jobs().await;
+                assert!(live.is_cancelled());
+            })
+            .await;
+        worker.await.unwrap();
+        assert!(current().is_none());
+        assert!(register_job(None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_releases_captured_deadline() {
+        let run = RunContext::new(Some(Duration::from_secs(5)));
+        let clock = Arc::downgrade(run.deadline.as_ref().unwrap());
+        let (tx, rx) = oneshot::channel();
+        let handle = tokio::spawn(run.scope(async move {
+            tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        rx.await.unwrap();
+        assert!(clock.upgrade().is_some());
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(clock.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn losing_the_last_run_handle_cancels_only_its_supervised_jobs() {
+        let sibling = RunContext::new(None);
+        let (other, _other_guard) = sibling
+            .clone()
+            .scope(async { register_job(None).unwrap() })
+            .await;
+        for budget in [None, Some(Duration::from_secs(90))] {
+            let run = RunContext::new(budget);
+            let (stop, _guard) = run
+                .clone()
+                .scope(async { register_job(None).unwrap() })
+                .await;
+            assert!(!stop.is_cancelled());
+            drop(run);
+            assert!(stop.is_cancelled());
+            assert!(!other.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn removing_overrides_out_of_order_never_leaks_or_restores_a_dropped_clock() {
+        let outer = install_scoped(Duration::from_secs(60));
+        let first = Arc::downgrade(&current().unwrap());
+        let inner = install_scoped(Duration::from_secs(90));
+        drop(outer);
+        assert!(first.upgrade().is_none());
+        assert_eq!(current().unwrap().budget(), Duration::from_secs(90));
+        drop(inner);
+        assert!(current().is_none());
     }
 }

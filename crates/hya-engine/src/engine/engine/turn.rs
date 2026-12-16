@@ -3170,7 +3170,9 @@ impl Harness for EngineHarness<'_> {
                         && !failure.saw_tool_call
                         && retryable
                         && !self.cancel.is_cancelled()
-                        && dl.is_none_or(|d| d.remaining().saturating_sub(d.final_window()) > w)
+                        && dl
+                            .as_deref()
+                            .is_none_or(|d| d.remaining().saturating_sub(d.final_window()) > w)
                 });
             self.route_failed(failure, &mut retry)?;
             if self.cancel.is_cancelled() {
@@ -3211,7 +3213,7 @@ impl Harness for EngineHarness<'_> {
                 if self.cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                if dl.is_none_or(|d| d.stage() < Stage::Final) {
+                if dl.as_deref().is_none_or(|d| d.stage() < Stage::Final) {
                     return Ok(true);
                 }
                 self.route_failed(failure, &mut None)?;

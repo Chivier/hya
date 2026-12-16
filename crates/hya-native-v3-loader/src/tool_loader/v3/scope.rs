@@ -41,15 +41,6 @@ pub struct CallOptions {
     pub context_token: ffi::Handle,
 }
 
-tokio::task_local! {
-    pub(super) static RUN: Option<&'static RunDeadline>;
-}
-
-pub(super) fn current_run() -> Option<&'static RunDeadline> {
-    RUN.try_with(|run| *run)
-        .unwrap_or_else(|_| deadline::current())
-}
-
 pub(super) fn nanos(d: Duration) -> u64 {
     d.as_nanos().try_into().unwrap_or(u64::MAX)
 }
@@ -83,10 +74,16 @@ pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     pub session: Option<SessionId>,
-    pub run: Option<&'static RunDeadline>,
+    pub run: Option<deadline::RunContext>,
     pub deadline_mono_ns: u64,
     pub stage: Option<Arc<EventStager>>,
     pub tool: Option<Arc<ToolScope>>,
+}
+
+impl Scope {
+    pub fn deadline(&self) -> Option<&RunDeadline> {
+        self.run.as_ref().and_then(deadline::RunContext::deadline)
+    }
 }
 
 pub(super) struct ToolScope {

@@ -544,8 +544,9 @@ impl Lifecycle {
         };
         self.client.outbound.close();
         anchor.get().conduits.close_all();
-        self.runtime
-            .spawn(scope::RUN.scope(scope::current_run(), Arc::clone(self).drain(anchor)));
+        self.runtime.spawn(crate::tool::deadline::inherit(
+            Arc::clone(self).drain(anchor),
+        ));
     }
 
     async fn drain(self: Arc<Self>, anchor: AnchorLease) {

@@ -534,8 +534,9 @@ impl TurnNestedTools {
             self.binding.clone(),
             child_cancel.clone(),
         );
-        let handle =
-            tokio::spawn(async move { eng.run_bound_turn(child, &spec, bind, rc, None).await });
+        let handle = tokio::spawn(crate::tool::deadline::inherit(async move {
+            eng.run_bound_turn(child, &spec, bind, rc, None).await
+        }));
         let out = |status: &str, report: String| NestedAgentRunOutcome {
             handle: child.to_string(),
             session: child.to_string(),

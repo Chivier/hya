@@ -56,7 +56,7 @@ async fn open_model_rx(
         res = router.stream(comp, SessionId::new(), MessageId::new()) => res.map_err(unavail)?,
     };
     let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
+    tokio::spawn(crate::tool::deadline::inherit(async move {
         let pump = async {
             while let Some(item) = stream.next().await {
                 let (c1, c2) = match item {
@@ -101,7 +101,7 @@ async fn open_model_rx(
         if cancelled {
             let _ = tx.send(Err(HostError::Cancelled)).await;
         }
-    });
+    }));
     Ok((model, rx))
 }
 
