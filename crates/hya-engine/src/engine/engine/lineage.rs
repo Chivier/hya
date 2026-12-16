@@ -6,6 +6,13 @@ use hya_domain::domain::{Projection, SessionId};
 use std::path::PathBuf;
 
 impl SessionEngine {
+    /// Return direct children from the same log used for lifecycle writes.
+    pub async fn list_child_sessions(
+        &self,
+        parent: SessionId,
+    ) -> Result<Vec<SessionId>, CoreError> {
+        Ok(self.store.list_child_sessions(parent).await?)
+    }
     pub(crate) async fn session_lineage(
         &self,
         session: SessionId,

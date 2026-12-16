@@ -16,11 +16,11 @@ use arc_swap::ArcSwap;
 use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Uri, header};
 use hya_api::error::Code;
-use hya_api::v2::TurnInfo;
-use hya_native_v3_wire::domain::{Event, FinishCause, MessageId, ProjectId, Projection, SessionId};
+use hya_app::app::runs::{BusyUpdate, RunRegistry};
+use hya_native_v3_wire::domain::{Event, FinishCause, ProjectId, Projection, SessionId};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -715,7 +715,7 @@ async fn reap(st: &ServerState, c: Check) {
             st.watchers.schedule(c.session, Wait::Unwatched);
         }
     } else if p.session.ephemeral {
-        let Some(_q) = st.reserve_quiet(c.session) else {
+        let Some(_q) = st.session_runs().reserve_quiet(c.session) else {
             st.watchers.schedule(c.session, Wait::Unwatched);
             return;
         };
@@ -754,222 +754,6 @@ async fn reap(st: &ServerState, c: Check) {
     }
 }
 
-// --- Run Registry ---
-
-#[derive(Default)]
-struct RunInner {
-    next: AtomicU64,
-    state: Mutex<RunState>,
-    draining: AtomicBool,
-    released: Notify,
-}
-#[derive(Default)]
-struct RunState {
-    runs: HashMap<SessionId, ActiveRun>,
-    deleting: HashSet<SessionId>,
-    completions: HashMap<SessionId, PendingCompletion>,
-    busy_updates: Vec<mpsc::UnboundedSender<BusyUpdate>>,
-}
-struct PendingCompletion {
-    turn: MessageId,
-    result: watch::Sender<Option<CompletionResult>>,
-    deleted: CancellationToken,
-    deferred: Option<TurnInfo>,
-}
-struct ActiveRun {
-    turn: Option<MessageId>,
-    id: u64,
-    token: CancellationToken,
-    admission_closed: Arc<AtomicBool>,
-    quiet: bool,
-}
-pub(crate) struct RunGuard {
-    reg: RunRegistry,
-    session: SessionId,
-    id: u64,
-    token: CancellationToken,
-    closed: Arc<AtomicBool>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct RunRegistry(Arc<RunInner>);
-#[derive(Clone)]
-pub(crate) enum CompletionResult {
-    Finished(TurnInfo),
-    Deleted,
-}
-pub(crate) struct TurnCompletion(RunRegistry, Option<SessionId>, CancellationToken);
-pub(crate) struct DeleteGuard(RunRegistry, Vec<SessionId>);
-
-with_lock!(RunRegistry, |r| &r.0.state => {
-    fn start_with(&self, session: SessionId, quiet: bool) -> Option<RunGuard> |st| {
-        if self.0.draining.load(Ordering::Acquire) || st.deleting.contains(&session) || st.runs.contains_key(&session) || st.completions.contains_key(&session) {
-            return None;
-        }
-        let (id, token, closed) = (self.0.next.fetch_add(1, Ordering::Relaxed), CancellationToken::new(), Arc::new(AtomicBool::new(false)));
-        st.runs.insert(session, ActiveRun { turn: None, id, token: token.clone(), admission_closed: closed.clone(), quiet });
-        if !quiet { st.busy_updates.retain(|tx| tx.send(BusyUpdate::Run(session, true)).is_ok()); }
-        Some(RunGuard { reg: self.clone(), session, id, token, closed })
-    }
-    pub(crate) fn cancel(&self, s: SessionId) -> bool |st| {
-        st.runs.get(&s).map(|r| r.token.clone()).is_some_and(|t| { t.cancel(); true })
-    }
-    pub(crate) fn observe_busy(&self, tx: mpsc::UnboundedSender<BusyUpdate>) |st| {
-        for (&s, r) in &st.runs { if !r.quiet { let _ = tx.send(BusyUpdate::Run(s, true)); } }
-        st.busy_updates.push(tx);
-    }
-    pub(crate) fn is_busy(&self, s: SessionId) -> bool |st| { st.runs.contains_key(&s) }
-    pub(crate) fn active_sessions(&self) -> Vec<SessionId> |st| { st.runs.keys().copied().collect() }
-    pub(crate) fn admitted_turn(&self, s: SessionId) -> Option<MessageId> |st| { st.runs.get(&s).and_then(|r| r.turn) }
-    pub(crate) fn subscribe_completion(&self, s: SessionId, turn: MessageId) -> Option<watch::Receiver<Option<CompletionResult>>> |st| {
-        st.completions.get(&s).filter(|e| e.turn == turn).map(|e| e.result.subscribe())
-    }
-    pub(crate) fn begin_delete(&self, sessions: Vec<SessionId>) -> Option<DeleteGuard> |st| {
-        if sessions.iter().any(|s| st.deleting.contains(s)) { return None; }
-        for s in &sessions { if let Some(r) = st.runs.get(s) { r.admission_closed.store(true, Ordering::Release); } }
-        st.deleting.extend(sessions.iter().copied());
-        Some(DeleteGuard(self.clone(), sessions))
-    }
-});
-
-impl RunRegistry {
-    pub(crate) fn cancel_matching(&self, s: SessionId, turn: &str, f: impl FnOnce()) -> bool {
-        let st = lock(&self.0.state);
-        let Some(r) = st
-            .runs
-            .get(&s)
-            .filter(|r| r.turn.is_some_and(|id| id.to_string() == turn))
-        else {
-            return false;
-        };
-        f();
-        r.token.cancel();
-        true
-    }
-    async fn wait_until(
-        &self,
-        dl: Option<tokio::time::Instant>,
-        pred: impl Fn(&RunState) -> bool,
-    ) -> bool {
-        loop {
-            let n = self.0.released.notified();
-            tokio::pin!(n);
-            n.as_mut().enable();
-            if pred(&lock(&self.0.state)) {
-                return true;
-            }
-            match dl {
-                Some(d) => {
-                    if tokio::time::timeout_at(d, n).await.is_err() {
-                        return pred(&lock(&self.0.state));
-                    }
-                }
-                None => n.await,
-            }
-        }
-    }
-    pub(crate) async fn wait_sessions_idle(&self, sessions: &[SessionId]) {
-        self.wait_until(None, |st| sessions.iter().all(|s| !st.runs.contains_key(s)))
-            .await;
-    }
-    pub(crate) async fn wait_idle(&self, dl: tokio::time::Instant) -> bool {
-        self.wait_until(Some(dl), |st| st.runs.is_empty()).await
-    }
-    pub(crate) fn begin_drain(&self) {
-        self.0.draining.store(true, Ordering::Release);
-    }
-    pub(crate) fn draining(&self) -> bool {
-        self.0.draining.load(Ordering::Acquire)
-    }
-}
-impl RunGuard {
-    pub(crate) fn admitted(&self, turn: MessageId) -> TurnCompletion {
-        let mut st = lock(&self.reg.0.state);
-        if let Some(r) = st.runs.get_mut(&self.session) {
-            r.turn = Some(turn);
-        }
-        let deleted = CancellationToken::new();
-        let entry = PendingCompletion {
-            turn,
-            result: watch::channel(None).0,
-            deleted: deleted.clone(),
-            deferred: None,
-        };
-        st.completions.insert(self.session, entry);
-        TurnCompletion(self.reg.clone(), Some(self.session), deleted)
-    }
-    pub(crate) fn admission_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-    pub(crate) fn token(&self) -> CancellationToken {
-        self.token.clone()
-    }
-}
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        let mut st = lock(&self.reg.0.state);
-        if matches!(st.runs.get(&self.session), Some(a) if a.id == self.id)
-            && let Some(r) = st.runs.remove(&self.session)
-        {
-            if !r.quiet {
-                st.busy_updates
-                    .retain(|tx| tx.send(BusyUpdate::Run(self.session, false)).is_ok());
-            }
-            drop(st);
-            self.reg.0.released.notify_waiters();
-        }
-    }
-}
-impl TurnCompletion {
-    pub(crate) fn publish(mut self, info: TurnInfo) {
-        let Some(s) = self.1.take() else { return };
-        let mut st = lock(&self.0.0.state);
-        if st.deleting.contains(&s) {
-            if let Some(p) = st.completions.get_mut(&s) {
-                p.deferred = Some(info);
-            }
-        } else if let Some(p) = st.completions.remove(&s) {
-            p.result
-                .send_replace(Some(CompletionResult::Finished(info)));
-        }
-    }
-    pub(crate) async fn deleted(&self) {
-        self.2.cancelled().await;
-    }
-}
-impl Drop for TurnCompletion {
-    fn drop(&mut self) {
-        if let Some(s) = self.1 {
-            lock(&self.0.0.state).completions.remove(&s);
-        }
-    }
-}
-impl DeleteGuard {
-    pub(crate) fn deleted(&self) {
-        let mut st = lock(&self.0.0.state);
-        for s in &self.1 {
-            if let Some(p) = st.completions.remove(s) {
-                p.result.send_replace(Some(CompletionResult::Deleted));
-                p.deleted.cancel();
-            }
-        }
-    }
-}
-impl Drop for DeleteGuard {
-    fn drop(&mut self) {
-        let mut st = lock(&self.0.0.state);
-        for s in &self.1 {
-            st.deleting.remove(s);
-            if let Some(info) = st.completions.get_mut(s).and_then(|p| p.deferred.take())
-                && let Some(p) = st.completions.remove(s)
-            {
-                p.result
-                    .send_replace(Some(CompletionResult::Finished(info)));
-            }
-        }
-    }
-}
-
 // --- Session List Busy Index ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,11 +766,6 @@ pub(crate) enum SessionListNotice {
         session: SessionId,
         project: Option<ProjectId>,
     },
-}
-pub(crate) enum BusyUpdate {
-    Engine(SessionActivity),
-    Placement(SessionPlacementChange),
-    Run(SessionId, bool),
 }
 #[derive(Default)]
 struct Tracked {
@@ -1583,60 +1362,6 @@ impl ServerState {
             let _ = self.session_handoffs.send(sid);
         }
     }
-    pub(crate) async fn collect_pinned_sessions(&self) -> Vec<SessionId> {
-        let mut sessions = self.runs.active_sessions();
-        let mut seen: HashSet<_> = sessions.iter().copied().collect();
-        sessions.extend(
-            self.engine
-                .pinned_active_roots()
-                .into_iter()
-                .filter(|s| seen.insert(*s)),
-        );
-        self.descendants(sessions, seen).await
-    }
-    pub(crate) async fn collect_session_tree(&self, root: SessionId) -> Vec<SessionId> {
-        self.descendants(vec![root], HashSet::from([root])).await
-    }
-    // Handoff visits descendants breadth first, skipping unreadable branches.
-    // Deletion must instead propagate every read error before cancelling anything.
-    async fn descendants(
-        &self,
-        mut sessions: Vec<SessionId>,
-        mut seen: HashSet<SessionId>,
-    ) -> Vec<SessionId> {
-        let mut idx = 0;
-        while let Some(&parent) = sessions.get(idx) {
-            if let Ok(children) = self.store().list_child_sessions(parent).await {
-                sessions.extend(children.into_iter().filter(|s| seen.insert(*s)));
-            }
-            idx += 1;
-        }
-        sessions
-    }
-    /// None means the tree was busy and cancellation was not requested.
-    pub(crate) async fn prepare_reload_tree(
-        &self,
-        root: SessionId,
-        force_cancel: bool,
-    ) -> Option<Vec<SessionId>> {
-        let tree = self.collect_session_tree(root).await;
-        if tree.iter().any(|&s| self.is_busy(s)) {
-            if !force_cancel {
-                return None;
-            }
-            self.cancel_tree_and_wait(&tree).await;
-        }
-        Some(tree)
-    }
-    pub(crate) async fn cancel_tree_and_wait(&self, tree: &[SessionId]) -> bool {
-        let mut cancelled = false;
-        for &s in tree {
-            cancelled |= self.cancel_run(s).await;
-        }
-        let _ =
-            tokio::time::timeout(Duration::from_secs(5), self.runs.wait_sessions_idle(tree)).await;
-        cancelled
-    }
     /// Return whether `session` is a root session (has no parent).
     pub(crate) async fn is_root_session(&self, session: SessionId) -> bool {
         matches!(
@@ -1654,80 +1379,18 @@ impl ServerState {
     pub(crate) fn notify_projects_updated(&self) {
         let _ = self.projects_updates.send(());
     }
-    fn start_with(&self, s: SessionId, quiet: bool) -> Option<RunGuard> {
-        (!self.engine.has_active_service_work(s))
-            .then(|| self.runs.start_with(s, quiet))
-            .flatten()
-    }
-    pub(crate) fn start_run(&self, s: SessionId) -> Option<RunGuard> {
-        self.start_with(s, false)
-    }
-    pub(crate) fn reserve_quiet(&self, s: SessionId) -> Option<RunGuard> {
-        self.start_with(s, true)
-    }
-    pub(crate) fn is_busy(&self, s: SessionId) -> bool {
-        self.runs.is_busy(s) || self.engine.has_active_service_work(s) || self.engine.turn_active(s)
-    }
-    pub(crate) async fn cancel_run(&self, s: SessionId) -> bool {
-        let turn = self.engine.stop_user_turn(s).await;
-        let model = self.runs.cancel(s);
-        let service = self.engine.cancel_service_work(s).await;
-        turn || model || service
+    pub(crate) fn session_runs(&self) -> hya_app::app::runs::SessionRuns<'_> {
+        self.runs.for_engine(&self.engine)
     }
     pub(crate) async fn delete_session(&self, session: SessionId) -> Result<bool, ApiError> {
         if let Some(peer) = self.draining_peers.peer_for_session(session) {
             let _ = peer.unpin_and_reload_session(session, true).await;
         }
-        self.engine.ensure_session_delete_allowed(session).await?;
-        let (mut sessions, mut visited, mut i) = (vec![session], HashSet::from([session]), 0);
-        while let Some(&parent) = sessions.get(i) {
-            sessions.extend(
-                self.store()
-                    .list_child_sessions(parent)
-                    .await?
-                    .into_iter()
-                    .filter(|c| visited.insert(*c)),
-            );
-            i += 1;
-        }
-        let deleting = self
-            .runs
-            .begin_delete(sessions.clone())
-            .ok_or_else(ApiError::session_busy)?;
-        let settle = async {
-            for &s in &sessions {
-                self.cancel_run(s).await;
-            }
-            self.runs.wait_sessions_idle(&sessions).await;
-            for &s in &sessions {
-                let _ = self.engine.cancel_service_work(s).await;
-            }
-            for &s in &sessions {
-                self.engine.wait_service_work_idle(s).await?;
-            }
-            for &s in &sessions {
-                self.engine.stop_user_turn(s).await;
-                if !self.engine.wait_turn_idle(s, DRAIN_DEADLINE).await {
-                    return Err(ApiError::unavailable(
-                        "session deletion timed out waiting for turn writers; no sessions were deleted",
-                    ));
-                }
-            }
-            // Idle turns can no longer start jobs. Drain the whole tree under
-            // the same deadline before removing any session's event log.
-            let jobs = crate::tool::jobs::hub();
-            futures::future::join_all(sessions.iter().map(|&s| jobs.drain_for_delete(s))).await;
-            Ok(())
+        let Some(removed) = self.session_runs().delete_session(session).await? else {
+            return Ok(false);
         };
-        tokio::time::timeout(DRAIN_DEADLINE, settle)
-            .await
-            .map_err(|_| ApiError::unavailable("session deletion timed out waiting for active writers; no sessions were deleted"))??;
-        let deleted = self.engine.delete_session(session).await?;
-        if deleted {
-            deleting.deleted();
-            self.forget_sessions(&sessions);
-        }
-        Ok(deleted)
+        self.forget_sessions(&removed);
+        Ok(true)
     }
 }
 
@@ -1778,35 +1441,6 @@ mod tests {
         assert!(w.try_watch(s).is_none());
         drop(r);
         assert!(w.current(&due));
-        let runs = RunRegistry::default();
-        for deleted in [false, true] {
-            let run = runs.start_with(s, false).unwrap();
-            let turn = MessageId::new();
-            let c = run.admitted(turn);
-            let wr = runs.subscribe_completion(s, turn).unwrap();
-            let d = runs.begin_delete(vec![s]).unwrap();
-            drop(run);
-            c.publish(TurnInfo::default());
-            assert!(wr.borrow().is_none());
-            if deleted {
-                d.deleted();
-            }
-            drop(d);
-            assert!(matches!(
-                (&*wr.borrow(), deleted),
-                (Some(CompletionResult::Finished(_)), false)
-                    | (Some(CompletionResult::Deleted), true)
-            ));
-        }
-        let (t1, t2) = (MessageId::new(), MessageId::new());
-        let r1 = runs.start_with(s, false).unwrap();
-        r1.admitted(t1);
-        drop(r1);
-        let r2 = runs.start_with(s, false).unwrap();
-        r2.admitted(t2);
-        assert!(!runs.cancel_matching(s, &t1.to_string(), || panic!("stale")));
-        assert!(runs.cancel_matching(s, &t2.to_string(), || {}));
-        assert!(r2.token().is_cancelled());
     }
 
     #[test]

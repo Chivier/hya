@@ -261,10 +261,14 @@ impl DrainControlHandler for ServerDrainHandler {
         Box::pin(async move {
             // A child cancellation must leave the root tree pinned.
             if !self.state.is_root_session(session).await {
-                return self.state.cancel_run(session).await;
+                return self.state.session_runs().cancel_run(session).await;
             }
-            let tree = self.state.collect_session_tree(session).await;
-            let cancelled = self.state.cancel_tree_and_wait(&tree).await;
+            let tree = self
+                .state
+                .session_runs()
+                .collect_session_tree(session)
+                .await;
+            let cancelled = self.state.session_runs().cancel_tree_and_wait(&tree).await;
             // Publish each ServerStopping event before releasing the sessions.
             self.state.notify_session_handoff(&tree);
             tokio::task::yield_now().await;
@@ -281,7 +285,12 @@ impl DrainControlHandler for ServerDrainHandler {
         force_cancel: bool,
     ) -> BoxFuture<'_, ReloadUnpinResult> {
         Box::pin(async move {
-            let Some(tree) = self.state.prepare_reload_tree(session, force_cancel).await else {
+            let Some(tree) = self
+                .state
+                .session_runs()
+                .prepare_reload_tree(session, force_cancel)
+                .await
+            else {
                 return ReloadUnpinResult {
                     unpinned: false,
                     busy: true,
@@ -1202,7 +1211,11 @@ pub(crate) async fn cmd_serve(
                 // Fast pre-quiesce compatibility gate: reject breaking schema migrations or
                 // event codec downgrades while active sessions are pinned, while allowing
                 // zero-downtime FD handoff when pinned_sessions is empty.
-                let pre_pinned = rt.app_state().collect_pinned_sessions().await;
+                let pre_pinned = rt
+                    .app_state()
+                    .session_runs()
+                    .collect_pinned_sessions()
+                    .await;
                 let inherited_pinned_count = draining_peers.pinned_session_count();
                 let pre_total_pinned = pre_pinned.len() + inherited_pinned_count;
                 if let Some((code, message)) = drain_required(
@@ -1271,7 +1284,11 @@ pub(crate) async fn cmd_serve(
                     }
                 };
                 let drain_url = connect_url(drain_lis.local_addr()?);
-                let pinned_sessions = rt.app_state().collect_pinned_sessions().await;
+                let pinned_sessions = rt
+                    .app_state()
+                    .session_runs()
+                    .collect_pinned_sessions()
+                    .await;
                 let total_pinned = pinned_sessions.len()
                     + suspended
                         .iter()

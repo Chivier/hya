@@ -28,7 +28,7 @@ use crate::engine::{
     context_file_entries, fork_cut,
 };
 use crate::provider::ReasoningEffort;
-use crate::server::runtime::{CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait};
+use crate::server::runtime::{TEMP_CHAT, Wait};
 use crate::server::session_cache::{
     CachedRootMeta, EffortPrefs, MetadataEpoch, ScannedRow, SessionEntry,
 };
@@ -37,6 +37,7 @@ use crate::server::{AppState, ServerState, SharedState};
 use crate::store::{Project, normalize_project_path};
 use crate::tool::ProjectTrust;
 use crate::tool::host_runtime::TurnStart;
+use hya_app::app::runs::{CompletionResult, RunGuard, TurnCompletion};
 
 use super::{
     Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, enum_i32,
@@ -138,7 +139,10 @@ pub(super) async fn reload_session(
             ));
         }
         if req.refresh_context {
-            let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+            let _run = st
+                .session_runs()
+                .start_run(s)
+                .ok_or_else(V2Error::session_busy)?;
             let _ = st
                 .engine
                 .refresh_initial_context(s)
@@ -167,6 +171,7 @@ pub(super) async fn reload_session(
     // Case 2: Request hit draining predecessor ($G_{old}$) directly.
     if st.is_draining() {
         let tree = st
+            .session_runs()
             .prepare_reload_tree(s, req.force_cancel)
             .await
             .ok_or_else(|| {
@@ -190,14 +195,14 @@ pub(super) async fn reload_session(
     }
 
     // Case 3: Steady-state Tier 1 generation rebind on current server.
-    if st.is_busy(s) && !req.force_cancel {
+    if st.session_runs().is_busy(s) && !req.force_cancel {
         st.engine.mark_rebind_on_next_start(s);
         return Err(V2Error::failed_precondition(
             "session has an active turn; pass force_cancel=true or cancel it first",
         ));
     }
     if req.force_cancel {
-        st.prepare_reload_tree(s, true).await;
+        st.session_runs().prepare_reload_tree(s, true).await;
     }
     let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
         Ok(pair) => pair,
@@ -212,7 +217,10 @@ pub(super) async fn reload_session(
         Err(crate::engine::SessionRebindError::Core(err)) => return Err(err.into()),
     };
     if req.refresh_context {
-        let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+        let _run = st
+            .session_runs()
+            .start_run(s)
+            .ok_or_else(V2Error::session_busy)?;
         let _ = st
             .engine
             .refresh_initial_context(s)
@@ -328,7 +336,9 @@ async fn build_session_infos(
     ctx: &mut SessionInfoContext,
 ) -> Result<Vec<pb::SessionInfo>, V2Error> {
     let epoch = st.metadata_epoch();
-    let cached = st.cache.get_sessions_batch(epoch, rows, |s| st.is_busy(s));
+    let cached = st
+        .cache
+        .get_sessions_batch(epoch, rows, |s| st.session_runs().is_busy(s));
     let mut missing = Vec::new();
     for (idx, hit) in cached.iter().enumerate() {
         if hit.is_none() {
@@ -1503,7 +1513,7 @@ impl SessionInfoContext {
                 if seen_root.insert(rk.clone()) {
                     pending_root.push((rk, s, p));
                 }
-            } else if !st.is_busy(s) {
+            } else if !st.session_runs().is_busy(s) {
                 let ik = (p.session.project, w);
                 if seen_idle.insert(ik.clone()) {
                     pending_idle.push((ik, s, p));
@@ -1568,7 +1578,7 @@ async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::Ses
         .await?
         .map_or((0, 0), |r| (r.started_millis, r.updated_millis));
     let proj = st.proj(session).await?;
-    let busy = st.is_busy(session);
+    let busy = st.session_runs().is_busy(session);
     if let Some(info) = st.cache.get_session(epoch, session, &proj, times, busy) {
         return attach_session_cost(st, &proj, info).await;
     }
@@ -1612,7 +1622,7 @@ async fn proj_info(
     };
     let (mut info, busy) = (
         convert::session_info(proj, started, updated),
-        st.is_busy(session),
+        st.session_runs().is_busy(session),
     );
     let mut perm_binding = None;
     if let Some(model) = proj.session.model.as_ref() {
@@ -2137,8 +2147,8 @@ ep!(compact_session(st, path id, json _r: pb::CompactSessionRequest) -> pb::Comp
 ep!(refresh_session_context(st, path id, json _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
     let s = parse_session(&id)?;
     st.require_session(s).await?;
-    if st.is_busy(s) { return Err(V2Error::session_busy()); }
-    let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+    if st.session_runs().is_busy(s) { return Err(V2Error::session_busy()); }
+    let _run = st.session_runs().start_run(s).ok_or_else(V2Error::session_busy)?;
     pb::RefreshSessionContextResponse { pending: st.engine.refresh_initial_context(s).await.map_err(|e| map_session_err(&id, e))? }
 });
 pub(super) async fn revert_session(
@@ -2159,10 +2169,13 @@ pub(super) async fn revert_session(
     } else {
         RevertTarget::Message(parse_msg(&req.message_id)?)
     };
-    if st.is_busy(s) {
+    if st.session_runs().is_busy(s) {
         return Err(V2Error::session_busy());
     }
-    let run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+    let run = st
+        .session_runs()
+        .start_run(s)
+        .ok_or_else(V2Error::session_busy)?;
     let res = if req.undo {
         st.engine.unrevert_session(s).await
     } else {
@@ -2436,13 +2449,15 @@ impl AppState {
         let mut resumed = Vec::new();
         for row in rows {
             let s = row.session;
-            if st.is_busy(s) {
+            if st.session_runs().is_busy(s) {
                 continue;
             }
             let Ok(agent) = session_agent(&st, s, None).await else {
                 continue;
             };
-            let Some(run) = st.start_run(s) else { continue };
+            let Some(run) = st.session_runs().start_run(s) else {
+                continue;
+            };
             if matches!(
                 spawn_turn_run(&st, s, run, agent, None, Admission::Restore).await,
                 Ok(true)
@@ -2542,7 +2557,10 @@ async fn run_shell_turn(
         agent.name = n.clone();
         n
     });
-    let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
+    let run = st
+        .session_runs()
+        .start_run(session)
+        .ok_or_else(V2Error::session_busy)?;
     let (completion, task) = (run.admitted(message), st.clone());
     tokio::spawn(async move {
         let outcome = async {
@@ -2661,7 +2679,10 @@ pub(super) async fn create_turn(
         None => return Err(V2Error::invalid_argument("missing turn kind")),
     };
     let agent = session_agent(&st, session, explicit.as_ref()).await?;
-    let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
+    let run = st
+        .session_runs()
+        .start_run(session)
+        .ok_or_else(V2Error::session_busy)?;
     spawn_turn_run(&st, session, run, agent, explicit, admission).await?;
     Ok(Json(pb::CreateTurnResponse {
         turn: Some(running_info(session, &message.to_string())),
@@ -2682,7 +2703,7 @@ pub(super) async fn get_turn(
         s,
         &turn,
         &*st.proj_core(s).await?,
-        st.is_busy(s),
+        st.session_runs().is_busy(s),
     )))
 }
 pub(super) async fn wait_turn(
@@ -2801,7 +2822,7 @@ pub(super) async fn cancel_turn(
                 if let Some(client) = st_bg.drain_client()
                     && st_bg.is_root_session(s).await
                 {
-                    let tree = st_bg.collect_session_tree(s).await;
+                    let tree = st_bg.session_runs().collect_session_tree(s).await;
                     st_bg.notify_session_handoff(&tree);
                     client.unpin_sessions(tree).await;
                 }
@@ -2817,8 +2838,14 @@ pub(super) async fn cancel_turn(
         if !(st.runs.is_busy(s) || st.engine.turn_active(s)) {
             st.require_session(s).await?;
         }
-        let cancelled = !only_cur && st.cancel_run(s).await;
-        let mut info = projected_turn_info(&st, s, &turn, &*st.proj_core(s).await?, st.is_busy(s));
+        let cancelled = !only_cur && st.session_runs().cancel_run(s).await;
+        let mut info = projected_turn_info(
+            &st,
+            s,
+            &turn,
+            &*st.proj_core(s).await?,
+            st.session_runs().is_busy(s),
+        );
         if cancelled {
             (info.state, info.finish) = (
                 pb::TurnState::Cancelled as i32,
