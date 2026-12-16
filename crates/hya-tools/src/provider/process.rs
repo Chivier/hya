@@ -27,9 +27,8 @@ use crate::plugin::messages::{
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::login::{LoginPrompt, LoginWait};
 use crate::provider::route::{
-    AccountLister, AccountRefresher, AccountResolver, AuthRefresher, CredentialResolver,
+    AccountLister, AccountRefresher, AccountResolver, Attempts, AuthRefresher, CredentialResolver,
     ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, merge_account_headers,
-    retry_delay,
 };
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
@@ -826,15 +825,8 @@ impl ProcessProvider {
         let pinned_base_url = self.effective_base_url(&pinned).to_owned();
         let mut current = pinned.clone();
 
-        let max_attempts = self.retry.max_attempts.max(1);
-        let max_transient = if req.skip_transient_retry {
-            1
-        } else {
-            max_attempts
-        };
-        let started = Instant::now();
+        let mut attempts = Attempts::new(self.retry.max_attempts, req.skip_transient_retry);
         let mut auth_recovered = false;
-        let mut attempt = 0usize;
 
         // Keep one copy of the (possibly multimodal) history across retries.
         // Only the stream id and account material depend on the attempt.
@@ -978,33 +970,7 @@ impl ProcessProvider {
                 }
             }
 
-            if attempt + 1 >= max_transient || !error.is_retryable_before_stream() {
-                if attempt > 0 && error.is_retryable_before_stream() {
-                    let detail = format!(
-                        "after {} attempts over {:.1}s",
-                        attempt + 1,
-                        started.elapsed().as_secs_f64()
-                    );
-                    return Err(match error {
-                        ProviderError::HttpStatus {
-                            status,
-                            message,
-                            retry_after,
-                        } => ProviderError::HttpStatus {
-                            status,
-                            message: format!("{detail}: {message}"),
-                            retry_after,
-                        },
-                        ProviderError::Transport(m) => {
-                            ProviderError::Transport(format!("{detail}: {m}"))
-                        }
-                        other => other,
-                    });
-                }
-                return Err(error);
-            }
-            sleep(retry_delay(&error, attempt, &self.retry)).await;
-            attempt += 1;
+            sleep(attempts.delay(error, &self.retry)?).await;
         }
     }
 }

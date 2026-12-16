@@ -4,7 +4,7 @@ use std::{
     pin::{Pin, pin},
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::route::{RouteModel, RouteModels, retry_delay};
+use super::route::{Attempts, RouteModel, RouteModels};
 // Preserve the original public paths for callers of provider::http.
 pub use super::route::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
@@ -710,16 +710,10 @@ impl HttpProvider {
     ) -> Result<(reqwest::Response, RequestSlot), ProviderError> {
         let (shard, slot) = self.request_slot().await?;
         let client = shard.for_endpoint(url, self.proxy.as_deref())?;
-        let max_attempts = max_attempts.max(1);
-        let max_transient = if skip_transient_retry {
-            1
-        } else {
-            max_attempts
-        };
         let pinned_base_url = self.effective_base_url(pinned).to_owned();
         let mut current = pinned.clone();
-        let (started, mut auth_recovered) = (Instant::now(), false);
-        let mut attempt = 0usize;
+        let mut attempts = Attempts::new(max_attempts, skip_transient_retry);
+        let mut auth_recovered = false;
         loop {
             let (mut headers, attempted) = match body {
                 HttpBody::Bytes(_) => self.build_request_headers(&current, extra, model)?,
@@ -836,33 +830,7 @@ impl HttpProvider {
                     self.response_header_timeout
                 )),
             };
-            if attempt + 1 >= max_transient || !error.is_retryable_before_stream() {
-                if attempt > 0 && error.is_retryable_before_stream() {
-                    let d = format!(
-                        "after {} attempts over {:.1}s",
-                        attempt + 1,
-                        started.elapsed().as_secs_f64()
-                    );
-                    return Err(match error {
-                        ProviderError::HttpStatus {
-                            status,
-                            message,
-                            retry_after,
-                        } => ProviderError::HttpStatus {
-                            status,
-                            message: format!("{d}: {message}"),
-                            retry_after,
-                        },
-                        ProviderError::Transport(m) => {
-                            ProviderError::Transport(format!("{d}: {m}"))
-                        }
-                        other => other,
-                    });
-                }
-                return Err(error);
-            }
-            sleep(retry_delay(&error, attempt, &self.retry)).await;
-            attempt += 1;
+            sleep(attempts.delay(error, &self.retry)?).await;
         }
     }
 }

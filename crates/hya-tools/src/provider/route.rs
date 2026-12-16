@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
     Capabilities, ModelCatalogSource, ModelCompat, ModelCost, ModelRef, ProviderAccountCandidate,
@@ -88,7 +88,51 @@ impl RetryConfig {
     }
 }
 
-pub(crate) fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
+/// Counts only transient failures before the stream starts. A successful
+/// credential refresh does not consume a retry or reset the elapsed time.
+pub(super) struct Attempts {
+    started: Instant,
+    limit: usize,
+    retries: usize,
+}
+
+impl Attempts {
+    pub(super) fn new(limit: usize, skip_retry: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            limit: if skip_retry { 1 } else { limit.max(1) },
+            retries: 0,
+        }
+    }
+
+    pub(super) fn delay(
+        &mut self,
+        mut error: ProviderError,
+        config: &RetryConfig,
+    ) -> Result<Duration, ProviderError> {
+        if !error.is_retryable_before_stream() {
+            return Err(error);
+        }
+        let count = self.retries + 1;
+        if count < self.limit {
+            let delay = retry_delay(&error, self.retries, config);
+            self.retries = count;
+            return Ok(delay);
+        }
+        if self.retries > 0
+            && let ProviderError::HttpStatus { message, .. } | ProviderError::Transport(message) =
+                &mut error
+        {
+            *message = format!(
+                "after {count} attempts over {:.1}s: {message}",
+                self.started.elapsed().as_secs_f64()
+            );
+        }
+        Err(error)
+    }
+}
+
+fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
     if let Some(d) = error.retry_after() {
         return d.min(MAX_RETRY_AFTER).min(retry.backoff_max);
     }
