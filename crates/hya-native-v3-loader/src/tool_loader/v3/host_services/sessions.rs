@@ -285,7 +285,7 @@ rpc_impl! { session_store for SessionStore {
         if sel.contains("session") {
             out.cost = (!v.cost.is_empty()).then_some(h::RecordedCost { amount: v.cost.amount, partial: v.cost.partial });
             out.session = v.id.map(|id| summary(&mut reply, abi::SessionSummaryMeta { session: id, parent: v.parent, agent: v.agent.clone(), model: v.model.clone(), workdir: v.workdir.clone(), title: v.title.clone(), project: v.project, archived: v.is_archived(), metadata: v.metadata.clone().unwrap_or(Value::Null), event_count: proj.last_seq })).transpose()?;
-            (out.session_kind, out.ephemeral, out.permission_mode) = (session_kind(v.kind), v.ephemeral, v.permission_mode.as_deref().map(|m| crate::engine::permission_mode::SessionPermissionMode::from_recorded(m).as_wire()));
+            (out.session_kind, out.ephemeral, out.permission_mode) = (session_kind(v.kind), v.ephemeral, v.permission_mode.as_deref().map(|m| crate::tool::SessionPermissionMode::from_recorded(m).as_wire()));
         }
         if sel.contains("extensions") {
             let mut obs: HashSet<_> = observe_bundles.iter().map(String::as_str).collect();

@@ -283,7 +283,7 @@ impl PluginContributionSet {
                 }
             }
             for label in &p.reasoning_variant_labels {
-                if crate::provider::ReasoningEffort::parse(label).is_none() {
+                if crate::reasoning::ReasoningEffort::parse(label).is_none() {
                     return Err(invalid(format!(
                         "invalid reasoning variant label `{label}`"
                     )));

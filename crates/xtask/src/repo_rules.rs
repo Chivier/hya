@@ -157,10 +157,11 @@ fn native_codec_is_a_crate_api() {
 
 #[test]
 fn native_loader_is_assembled_outside_the_engine() {
+    assert!(!normal_dependencies("hya-native-v3-loader").contains("hya-engine"));
     for (name, imports) in [
         (
             "hya-native-v3-loader",
-            &["hya-native-v3-wire", "hya-engine"][..],
+            &["hya-native-v3-wire", "hya-tools"][..],
         ),
         ("hya-backend", &["hya-native-v3-loader"][..]),
     ] {

@@ -16,7 +16,6 @@ workspace = true
 futures.workspace = true
 hex = "0.4"
 hya-abi-v3-conformance.workspace = true
-hya-engine.workspace = true
 hya-native-v3-wire.workspace = true
 hya-store.workspace = true
 hya-tools.workspace = true
@@ -35,6 +34,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+hya-engine.workspace = true
 hya-domain.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
