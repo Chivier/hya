@@ -1,27 +1,21 @@
 //! MCP configuration and session leases shared by HTTP and gRPC.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{Extensions, HeaderMap};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use futures::{Stream, StreamExt, stream};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::SessionId;
 use serde_json::json;
 use tokio::net::UnixStream;
 
-use crate::engine::{
-    RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, SessionEngine,
-};
-use crate::plugin::mcp::{
-    McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager,
-};
-use crate::server::{ServerState, SharedState, lock};
+use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind};
+use crate::plugin::mcp::{McpClient, McpServerConfig, McpStatus, bridge, manager};
+use crate::server::{ServerState, SharedState};
 use crate::tool::ToolPermission;
 
 use super::{Json, V2Error, V2Res, access::require_local_owner, ep, parse_session};
@@ -108,23 +102,6 @@ mcp_eps! {
     }
 }
 
-static MCP_LEASES: LazyLock<Mutex<HashMap<SessionId, u64>>> = LazyLock::new(Default::default);
-static NEXT_MCP_LEASE: AtomicU64 = AtomicU64::new(0);
-struct McpLease {
-    engine: Arc<SessionEngine>,
-    id: SessionId,
-    seq: u64,
-    _peers: Vec<PreparedMcpServer>,
-}
-impl Drop for McpLease {
-    fn drop(&mut self) {
-        let mut l = lock(&MCP_LEASES);
-        if l.get(&self.id) == Some(&self.seq) {
-            l.remove(&self.id);
-            self.engine.set_session_mcp_sources(self.id, Vec::new());
-        }
-    }
-}
 pub(super) async fn http_open_mcp_session(
     State(st): State<SharedState>,
     ext: Extensions,
@@ -276,29 +253,15 @@ pub(super) async fn open_mcp_session(
         st.require_proj(parse_session(&req.session)?).await?;
         req.session
     };
-    let (id, seq) = (
-        parse_session(&session)?,
-        NEXT_MCP_LEASE.fetch_add(1, Ordering::Relaxed),
-    );
-    {
-        let mut l = lock(&MCP_LEASES);
-        st.engine.set_session_mcp_sources(id, sources);
-        l.insert(id, seq);
-    }
-    let (lease, closed) = (
-        McpLease {
-            engine: st.engine.clone(),
-            id,
-            seq,
-            _peers: peers,
-        },
-        st.streams.closed(),
-    );
+    let lease = st
+        .engine
+        .lease_session_mcp_sources(parse_session(&session)?, sources);
+    let closed = st.streams.closed();
     Ok(
         stream::once(async move { pb::OpenMcpSessionResponse { session } }).chain(
             stream::once(async move {
                 closed.await;
-                drop(lease);
+                drop((lease, peers));
                 None
             })
             .filter_map(futures::future::ready),

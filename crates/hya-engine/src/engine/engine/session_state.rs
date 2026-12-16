@@ -399,6 +399,7 @@ impl SessionEngine {
         deleted: bool,
     ) {
         for &r in removed {
+            self.runtime.set_session_sources(r, Vec::new());
             self.fenced_sidecars.close_session(r).await;
         }
         self.forget_deleted_session_scopes(removed);

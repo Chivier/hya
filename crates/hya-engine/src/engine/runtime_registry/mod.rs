@@ -50,10 +50,38 @@ type SharedSkillDiscover = Arc<dyn Fn(Option<&Path>, &[PathBuf]) -> SkillDiscove
 type ConfigureTools = Arc<dyn Fn(&ToolRegistry) -> RefRes<()> + Send + Sync>;
 type ModelCfg = Arc<AgentModelConfiguration>;
 type SelectedEntry = Arc<(AgentResourcePolicy, [CMap; 3], [BTreeSet<String>; 3])>;
-type SessionEntry = (
-    Vec<RuntimeSource>,
-    Option<(ConfigGeneration, ScopeKey, Arc<RuntimeSnapshot>)>,
-);
+struct SessionEntry {
+    sources: Vec<RuntimeSource>,
+    composed: Option<(ConfigGeneration, ScopeKey, Arc<RuntimeSnapshot>)>,
+    lease: Option<Arc<()>>,
+}
+
+impl SessionEntry {
+    fn new(sources: Vec<RuntimeSource>, lease: Option<Arc<()>>) -> Option<Self> {
+        (!sources.is_empty()).then_some(Self {
+            sources,
+            composed: None,
+            lease,
+        })
+    }
+}
+
+/// Owns only this registration. Closing an old stream cannot detach a newer
+/// editor, and a client that keeps a stream open cannot keep the engine alive.
+#[must_use]
+pub struct SessionSourceLease {
+    registry: Weak<RuntimeRegistry>,
+    session: SessionId,
+    token: Arc<()>,
+}
+
+impl Drop for SessionSourceLease {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.replace_session_sources(self.session, None, Some(&self.token));
+        }
+    }
+}
 
 const KIND: [&str; 3] = ["tool", "skill", "mcp"];
 
@@ -1269,19 +1297,54 @@ impl RuntimeRegistry {
         b.snapshot = Arc::new(cand.into_snapshot(g, b.snapshot.base_tools.clone())?);
         Ok(())
     }
-    pub(crate) fn set_session_sources(&self, s: SessionId, sources: Vec<RuntimeSource>) {
-        let old = {
-            let mut c = lock(&self.session_sources);
-            let old = c.entries.remove(&s);
-            if let Some((_, Some((_, sc, _)))) = &old {
-                c.unlink(sc, s);
-            }
-            if !sources.is_empty() {
-                c.entries.insert(s, (sources, None));
-            }
-            self.invalidate_bindings();
-            old
-        };
+    pub(crate) fn set_session_sources(&self, session: SessionId, sources: Vec<RuntimeSource>) {
+        self.replace_session_sources(session, SessionEntry::new(sources, None), None);
+    }
+    pub(crate) fn lease_session_sources(
+        self: &Arc<Self>,
+        session: SessionId,
+        sources: Vec<RuntimeSource>,
+    ) -> SessionSourceLease {
+        let token = Arc::new(());
+        self.replace_session_sources(
+            session,
+            SessionEntry::new(sources, Some(token.clone())),
+            None,
+        );
+        SessionSourceLease {
+            registry: Arc::downgrade(self),
+            session,
+            token,
+        }
+    }
+    fn replace_session_sources(
+        &self,
+        session: SessionId,
+        next: Option<SessionEntry>,
+        expected: Option<&Arc<()>>,
+    ) {
+        let mut cache = lock(&self.session_sources);
+        if let Some(token) = expected
+            && !cache
+                .entries
+                .get(&session)
+                .and_then(|e| e.lease.as_ref())
+                .is_some_and(|owner| Arc::ptr_eq(owner, token))
+        {
+            return;
+        }
+        let old = cache.entries.remove(&session);
+        if let Some((_, scope, _)) = old.as_ref().and_then(|e| e.composed.as_ref()) {
+            cache.unlink(scope, session);
+        }
+        if let Some(entry) = next {
+            cache.entries.insert(session, entry);
+        } else if old.is_none() {
+            return;
+        }
+        self.invalidate_bindings();
+        // Dropping a source may invoke a peer's shutdown code.
+        drop(cache);
         drop(old);
     }
     fn remember_owners<'a>(&self, sources: impl Iterator<Item = &'a RuntimeSource>) {
@@ -1318,7 +1381,7 @@ impl RuntimeRegistry {
             .remove(key)
             .into_iter()
             .flatten()
-            .filter_map(|s| c.entries.get_mut(&s)?.1.take())
+            .filter_map(|s| c.entries.get_mut(&s)?.composed.take())
             .collect();
         (removed, ret)
     }
@@ -1366,7 +1429,10 @@ impl RuntimeRegistry {
         mut b: TurnBinding,
     ) -> RefRes<TurnBinding> {
         let mut c = lock(&self.session_sources);
-        let Some((sources, composed)) = c.entries.get_mut(&s) else {
+        let Some(SessionEntry {
+            sources, composed, ..
+        }) = c.entries.get_mut(&s)
+        else {
             return Ok(b);
         };
         let (base, scope) = (b.snapshot.generation, b.scope().key());
@@ -3559,6 +3625,50 @@ mod tests {
         let reg = RuntimeRegistry::new(tools, cat);
         reg.set_known_bundle_tools(crate::engine::test_support::first_party_declared_tools());
         reg
+    }
+
+    #[test]
+    fn session_source_leases_observe_replacement_and_are_local_to_a_registry() {
+        let registry = || {
+            let catalog =
+                AgentCatalog::new(Arc::new(BundleCatalog::from_entries([]).unwrap())).unwrap();
+            Arc::new(RuntimeRegistry::new(
+                ToolRegistry::default(),
+                Arc::new(catalog),
+            ))
+        };
+        let sources = || {
+            vec![RuntimeSource::new(
+                RuntimeSourceId::new(RuntimeSourceKind::Mcp, "editor"),
+                [0; 32],
+                Arc::new(()),
+                vec![],
+            )]
+        };
+        let session = SessionId::new();
+        let (a, b) = (registry(), registry());
+        let bound =
+            |reg: &RuntimeRegistry| lock(&reg.session_sources).entries.contains_key(&session);
+        let first = a.lease_session_sources(session, sources());
+        let other = b.lease_session_sources(session, sources());
+        let second = a.lease_session_sources(session, sources());
+        drop(first);
+        assert!(bound(&a));
+        drop(other);
+        assert!(!bound(&b));
+        assert!(bound(&a));
+        let empty = a.lease_session_sources(session, vec![]);
+        assert!(!bound(&a));
+        let current = a.lease_session_sources(session, sources());
+        drop((second, empty));
+        assert!(bound(&a));
+        drop(current);
+        assert!(!bound(&a));
+        let pending = a.lease_session_sources(session, sources());
+        let weak = Arc::downgrade(&a);
+        drop(a);
+        assert!(weak.upgrade().is_none());
+        drop(pending);
     }
 
     #[test]

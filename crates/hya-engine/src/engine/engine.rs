@@ -473,6 +473,14 @@ impl SessionEngine {
     pub fn attach_job_sink(&self, sink: Arc<dyn crate::tool::jobs::JobSink>) {
         let _ = self.job_sink.set(sink);
     }
+    /// Bind a session's MCP sources until this connection drops or a new one replaces it.
+    pub fn lease_session_mcp_sources(
+        &self,
+        session: SessionId,
+        sources: Vec<crate::engine::RuntimeSource>,
+    ) -> crate::engine::runtime_registry::SessionSourceLease {
+        self.runtime.lease_session_sources(session, sources)
+    }
     /// Engine clones, including scoped visitors, share the owner of the turn gate.
     pub fn job_hub(&self) -> &Arc<crate::tool::jobs::JobHub> {
         &self.turn_gate.jobs
