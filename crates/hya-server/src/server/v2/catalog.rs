@@ -1,14 +1,13 @@
 //! `/v2` catalog, provider management, auth, agent-model preferences, bundles, commands, skills, tools, modes, and saved rules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::IntoResponse as _;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
-use hya_domain::domain::{FinishReason, ModelRef, SessionId};
+use hya_domain::domain::SessionId;
 use serde_json::{Map, Value, json};
 
 use crate::app::bundle_control::{self, BundleControl, RegistryControl};
@@ -17,21 +16,20 @@ use crate::app::commands::{
     skill_listing as sup_skills,
 };
 use crate::app::config::ModelEntryOverride;
-use crate::app::provider_control::{ProviderChange, ProviderKeySource};
+use crate::app::provider_catalog::{
+    self, ProviderCatalog, check_model_id, check_provider_id, with_agent_effort,
+};
+use crate::app::provider_control::ProviderChange;
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
 use crate::core_kernel::CoreError;
-use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mode};
-use crate::provider::{
-    ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource,
-    ProviderError, ReasoningEffort, valid_provider_id,
-};
+use crate::engine::{CatalogScope, TurnBinding, permission_mode};
 use crate::server::{BundleControlError, ServerState, SharedState};
 use crate::tool::SkillDiagnostic;
 use hya_session::store::ModelEffortPreference;
 
 use super::{
-    Json, QMap, V2Error, V2Res, catalog_scope, enum_i32, ep, paginate, parse_session,
-    query_request, request_scope, scope_session,
+    Json, QMap, V2Error, V2Res, catalog_scope, ep, paginate, parse_session, query_request,
+    request_scope, scope_session,
 };
 
 pub(crate) async fn agent_rows(
@@ -421,38 +419,6 @@ async fn reload_catalog(st: &ServerState) {
         st.notify_catalog_updated();
     }
 }
-fn auth_status(a: ProviderAuthState) -> i32 {
-    use {ProviderAuthState as A, pb::AuthStatus as P};
-    enum_i32!(a; A::Credentialed => P::Credentialed, A::Unauthenticated => P::Unauthenticated, A::AuthRequired => P::AuthRequired, A::AuthRejected => P::AuthRejected, A::NotApplicable => P::NotApplicable)
-}
-
-pub(crate) fn model_rows(snap: &ProviderCatalogSnapshot) -> Vec<pb::ModelSummary> {
-    let auths: BTreeMap<_, _> = snap
-        .providers()
-        .iter()
-        .map(|p| (p.provider_id.as_str(), auth_status(p.auth)))
-        .collect();
-    snap.models()
-        .iter()
-        .map(|r| pb::ModelSummary {
-            id: format!("{}/{}", r.provider_id, r.model_id),
-            provider_id: r.provider_id.clone(),
-            model_id: r.model_id.clone(),
-            display_name: r.display_name.clone().unwrap_or_default(),
-            reasoning: r.reasoning,
-            auth: auths
-                .get(r.provider_id.as_str())
-                .copied()
-                .unwrap_or(pb::AuthStatus::NotApplicable as i32),
-            context_limit: u64::from(r.capabilities.max_context),
-            output_limit: u64::from(r.capabilities.max_output),
-            source: r.source.as_str().into(),
-            image_input: r.capabilities.image_input,
-            reasoning_variants: r.reasoning_variants.clone(),
-            reasoning_default: r.reasoning_default.map(|e| e.as_str().into()),
-        })
-        .collect()
-}
 pub(crate) fn provider_protocols(st: &ServerState) -> Vec<pb::ProviderProtocol> {
     st.provider_control
         .as_ref()
@@ -460,130 +426,26 @@ pub(crate) fn provider_protocols(st: &ServerState) -> Vec<pb::ProviderProtocol> 
         .unwrap_or_default()
 }
 
-pub(crate) fn provider_rows(
-    st: &ServerState,
-    snap: &ProviderCatalogSnapshot,
-) -> Vec<pb::ProviderSummary> {
-    use {ProviderAuthState as A, ProviderCatalogResult as R};
-    let settings: BTreeMap<_, _> = st
+pub(super) fn provider_catalog(st: &ServerState) -> ProviderCatalog {
+    let catalog = ProviderCatalog::capture(&st.engine);
+    match st
         .provider_control
         .as_ref()
         .and_then(|c| c.list_settings().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-    let ks_auth = |ks| {
-        (if ks == ProviderKeySource::None {
-            pb::AuthStatus::Unauthenticated
-        } else {
-            pb::AuthStatus::Credentialed
-        }) as i32
-    };
-    let mk = |id: &str, auth, result: &str, kind, base_url, proxy, ks: ProviderKeySource| {
-        pb::ProviderSummary {
-            id: id.into(),
-            name: id.into(),
-            auth,
-            result: result.into(),
-            kind,
-            base_url,
-            proxy,
-            key_source: ks.as_str().into(),
-            ..Default::default()
-        }
-    };
-    let mut rows = BTreeMap::new();
-    for p in snap.providers() {
-        let cfg = settings.get(&p.provider_id);
-        let auth = match (p.auth, cfg.map(|c| c.key_source)) {
-            (A::AuthRejected | A::AuthRequired | A::NotApplicable, _) | (_, None) => {
-                auth_status(p.auth)
-            }
-            (_, Some(ks)) => ks_auth(ks),
-        };
-        let res = match p.result {
-            R::Models => "models",
-            R::Empty => "empty",
-            R::Invalid => "invalid",
-            _ => "unavailable",
-        };
-        let kind = cfg.map_or_else(
-            || {
-                if p.source == ProviderCatalogSource::Offline {
-                    String::new()
-                } else {
-                    p.kind.clone()
-                }
-            },
-            |c| c.kind.clone(),
-        );
-        let (base_url, proxy, ks) = cfg.map_or_else(
-            || (String::new(), String::new(), ProviderKeySource::None),
-            |c| (c.base_url.clone(), c.proxy.clone(), c.key_source),
-        );
-        rows.insert(
-            p.provider_id.clone(),
-            mk(&p.provider_id, auth, res, kind, base_url, proxy, ks),
-        );
+    {
+        Some(settings) => catalog.with_settings(settings),
+        None => catalog,
     }
-    for (id, c) in &settings {
-        rows.entry(id.clone()).or_insert_with(|| {
-            mk(
-                id,
-                ks_auth(c.key_source),
-                "unavailable",
-                c.kind.clone(),
-                c.base_url.clone(),
-                c.proxy.clone(),
-                c.key_source,
-            )
-        });
-    }
-    for m in snap.models() {
-        if let Some(r) = rows.get_mut(&m.provider_id) {
-            r.model_count = r.model_count.saturating_add(1);
-        }
-    }
-    rows.into_values().collect()
 }
 
 pub(super) fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderInfo> {
-    let snap = st.engine.provider_catalog_snapshot();
-    let summary = provider_rows(st, &snap).into_iter().find(|r| r.id == pid)?;
-    let models = model_rows(&snap)
-        .into_iter()
-        .filter(|m| m.provider_id == pid)
-        .collect();
-    let supports_oauth = snap
-        .providers()
-        .iter()
-        .any(|p| p.provider_id == pid && p.supports_oauth);
-    Some(pb::ProviderInfo {
-        summary: Some(summary),
-        models,
-        supports_api_key: true,
-        supports_oauth,
-    })
+    provider_catalog(st).provider(pid)
 }
+
 fn p_ctrl(st: &ServerState) -> Result<&ProviderManager, V2Error> {
     st.provider_control
         .as_deref()
         .ok_or_else(|| V2Error::unavailable("provider control is unavailable"))
-}
-fn check_pid(pid: &str) -> Result<(), V2Error> {
-    valid_provider_id(pid).then_some(()).ok_or_else(|| {
-        V2Error::invalid_argument("invalid provider id: use 1-64 ASCII letters, digits, '-' or '_'")
-    })
-}
-fn check_mid(mid: &str) -> Result<String, V2Error> {
-    let m = mid.trim();
-    if m.is_empty() || m.len() > 256 || m.chars().any(char::is_control) {
-        return Err(V2Error::invalid_argument(
-            "invalid model id: 1-256 characters without control characters",
-        ));
-    }
-    Ok(m.to_owned())
 }
 fn p_update(st: &ServerState, pid: &str, ch: ProviderChange) -> pb::ProviderUpdate {
     st.notify_catalog_updated();
@@ -597,7 +459,7 @@ ep!(get_provider(st, path pid as "provider_id", query req: pb::GetProviderReques
     provider_info(&st, &req.provider_id).ok_or_else(|| V2Error::not_found(format!("provider not found: {}", req.provider_id)))?
 });
 ep!(upsert_provider(st, path pid, json req: pb::UpsertProviderRequest) -> pb::ProviderUpdate {
-    check_pid(&pid)?;
+    check_provider_id(&pid)?;
     if pid == "hya" { return Err(V2Error::invalid_argument("provider id `hya` is reserved for the offline provider")); }
     let key = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let proxy = req.proxy.as_deref().map(str::trim);
@@ -608,7 +470,7 @@ pub(super) async fn refresh_provider(
     AxumPath(pid): AxumPath<String>,
     _: Option<Json<pb::RefreshProviderRequest>>,
 ) -> V2Res<pb::ProviderUpdate> {
-    check_pid(&pid)?;
+    check_provider_id(&pid)?;
     Ok(Json(p_update(
         &st,
         &pid,
@@ -620,9 +482,9 @@ pub(super) async fn set_provider_model(
     AxumPath(pid): AxumPath<String>,
     Json(req): Json<pb::SetProviderModelRequest>,
 ) -> V2Res<pb::ProviderUpdate> {
-    check_pid(&pid)?;
+    check_provider_id(&pid)?;
     let (mid, display_name) = (
-        check_mid(&req.model_id)?,
+        check_model_id(&req.model_id)?,
         req.display_name.map(|n| n.trim().to_owned()),
     );
     if display_name
@@ -654,8 +516,8 @@ pub(super) async fn set_provider_model(
     )))
 }
 ep!(remove_provider_model(st, path pid as "provider_id", query req: pb::RemoveProviderModelRequest) -> pb::ProviderUpdate {
-    check_pid(&req.provider_id)?;
-    let mid = check_mid(&req.model_id)?;
+    check_provider_id(&req.provider_id)?;
+    let mid = check_model_id(&req.model_id)?;
     p_update(&st, &pid, p_ctrl(&st)?.remove_model(&pid, &mid).await?)
 });
 pub(super) async fn test_provider_model(
@@ -663,78 +525,9 @@ pub(super) async fn test_provider_model(
     AxumPath(pid): AxumPath<String>,
     Json(req): Json<pb::TestProviderModelRequest>,
 ) -> V2Res<pb::TestProviderModelResponse> {
-    check_pid(&pid)?;
-    let mid = check_mid(&req.model_id)?;
-    let snap = st.engine.provider_catalog_snapshot();
-    if !snap
-        .models()
-        .iter()
-        .any(|r| r.provider_id == pid && r.model_id == mid)
-    {
-        return Err(V2Error::not_found(format!("model not found: {pid}/{mid}")));
-    }
-    let out_toks = snap
-        .providers()
-        .iter()
-        .find(|p| p.provider_id == pid)
-        .map_or(1, |p| p.min_output_tokens);
-    let started = Instant::now();
-    let res = tokio::time::timeout(
-        Duration::from_secs(60),
-        st.engine
-            .probe_model(&ModelRef::new(format!("{pid}/{mid}")), out_toks),
-    )
-    .await;
-    let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-    let cut = |s: String| {
-        s.char_indices()
-            .nth(512)
-            .map_or(s.clone(), |(e, _)| s[..e].to_owned())
-    };
-    let resp = match res {
-        Ok(Ok(r)) => {
-            let fin = r.finish.map_or("", |f| match f {
-                FinishReason::Stop => "stop",
-                FinishReason::ToolCalls => "tool_calls",
-                FinishReason::Length => "length",
-                FinishReason::Cancelled => "cancelled",
-                FinishReason::Error => "error",
-                FinishReason::Refusal => "refusal",
-            });
-            pb::TestProviderModelResponse {
-                ok: true,
-                text: cut(r.text),
-                latency_ms,
-                finish_reason: fin.into(),
-                ..Default::default()
-            }
-        }
-        Ok(Err(e)) => {
-            let error_code = match &e {
-                ProviderError::HttpStatus { status, .. } => format!("http_{status}"),
-                ProviderError::Transport(_) => "transport".into(),
-                ProviderError::UnknownModel(_) => "unknown_model".into(),
-                ProviderError::Incompatible(_) => "incompatible".into(),
-                ProviderError::Encode(_) => "encode".into(),
-                ProviderError::Decode(_) | ProviderError::Json(_) => "decode".into(),
-                ProviderError::AuthExpired { .. } => "auth_expired".into(),
-                _ => "provider_error".into(),
-            };
-            pb::TestProviderModelResponse {
-                latency_ms,
-                error_message: cut(e.to_string()),
-                error_code,
-                ..Default::default()
-            }
-        }
-        Err(_) => pb::TestProviderModelResponse {
-            latency_ms,
-            error_code: "timeout".into(),
-            error_message: "no complete reply within 60 seconds".into(),
-            ..Default::default()
-        },
-    };
-    Ok(Json(resp))
+    Ok(Json(
+        provider_catalog::test_model(&st.engine, &pid, &req.model_id).await?,
+    ))
 }
 
 pub(crate) async fn command_listing(
@@ -946,14 +739,14 @@ ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesRespon
 });
 ep!(list_models(st, query req: pb::ListModelsRequest) -> pb::ListModelsResponse {
     reload_catalog(&st).await;
-    let mut rows = model_rows(&st.engine.provider_catalog_snapshot());
+    let mut rows = ProviderCatalog::capture(&st.engine).models();
     if !req.provider_id.is_empty() { rows.retain(|m| m.provider_id == req.provider_id); }
     let (models, page) = paginate(rows, &req.page)?;
     pb::ListModelsResponse { models, page: Some(page) }
 });
 ep!(list_providers(st, query req: pb::ListProvidersRequest) -> pb::ListProvidersResponse {
     reload_catalog(&st).await;
-    let (providers, page) = paginate(provider_rows(&st, &st.engine.provider_catalog_snapshot()), &req.page)?;
+    let (providers, page) = paginate(provider_catalog(&st).providers(), &req.page)?;
     pb::ListProvidersResponse { providers, page: Some(page), protocols: provider_protocols(&st) }
 });
 ep!(list_commands(st, query req: pb::ListCommandsRequest) -> pb::ListCommandsResponse {
@@ -1006,7 +799,7 @@ ep!(list_saved_rules(st, query req: pb::ListSavedRulesRequest) -> pb::ListSavedR
 ep!(list_agent_models(st, query req: pb::ListAgentModelsRequest) -> pb::ListAgentModelsResponse {
     let (ctrl, b) = (am_ctrl(&st)?, model_binding(&st, &req.directory, &req.session).await?);
     let mut agents = Vec::new();
-    for r in ctrl.states(&b, &st.agent.model) { agents.push(with_agent_effort(&st, &b, r).await?); }
+    for r in ctrl.states(&b, &st.agent.model) { agents.push(with_agent_effort(&st.engine, &b, r).await?); }
     pb::ListAgentModelsResponse { agents }
 });
 
@@ -1066,7 +859,7 @@ pub(super) async fn set_provider_auth(
     AxumPath(pid): AxumPath<String>,
     Json(req): Json<pb::SetProviderAuthRequest>,
 ) -> V2Res<pb::SetProviderAuthResponse> {
-    check_pid(&pid)?;
+    check_provider_id(&pid)?;
     let tok = match &req.secret {
         Some(pb::set_provider_auth_request::Secret::ApiKey(k)) => k.trim(),
         Some(pb::set_provider_auth_request::Secret::Oauth(o)) => o.access_token.trim(),
@@ -1089,13 +882,13 @@ pub(super) async fn set_provider_auth(
     }))
 }
 ep!(remove_provider(st, path pid) -> pb::RemoveProviderResponse {
-    check_pid(&pid)?;
+    check_provider_id(&pid)?;
     let (removed, references) = p_ctrl(&st)?.remove_provider(&pid).await?;
     st.notify_catalog_updated();
     pb::RemoveProviderResponse { removed, references }
 });
 ep!(remove_provider_auth(st, path pid) -> pb::RemoveProviderAuthResponse {
-    check_pid(&pid)?;
+    check_provider_id(&pid)?;
     let ch = p_ctrl(&st)?.remove_key(&pid).await?;
     st.notify_catalog_updated();
     pb::RemoveProviderAuthResponse { provider: ch.configured.then(|| provider_info(&st, &pid)).flatten() }
@@ -1119,30 +912,6 @@ async fn model_binding(st: &ServerState, dir: &str, session: &str) -> Result<Tur
         .engine
         .bind_session_runtime(s, &super::session_workdir(st, s).await?)
         .await?)
-}
-async fn with_agent_effort(
-    st: &ServerState,
-    b: &TurnBinding,
-    mut row: pb::AgentModelState,
-) -> Result<pb::AgentModelState, V2Error> {
-    let authored = b.agent_catalog().resolve(&row.agent_id).and_then(|d| {
-        d.model_policy
-            .reasoning
-            .as_deref()
-            .and_then(ReasoningEffort::parse)
-    });
-    if let Some((e, src)) = st
-        .engine
-        .agent_effort(&row.agent_id, authored, Some(b))
-        .await?
-    {
-        use {AgentEffortSource as S, pb::AgentEffortSource as P};
-        (row.effort, row.effort_source) = (
-            e.as_str().into(),
-            enum_i32!(src; S::Preference => P::Preference, S::Configured => P::Configured, S::Authored => P::Authored),
-        );
-    }
-    Ok(row)
 }
 async fn parse_am_body(
     st: &ServerState,
@@ -1185,7 +954,7 @@ pub(super) async fn set_agent_model(
         .set_state(&b, &id, pref, &st.agent.model)
         .await?;
     st.bump_metadata_epoch();
-    Ok(Json(with_agent_effort(&st, &b, r).await?))
+    Ok(Json(with_agent_effort(&st.engine, &b, r).await?))
 }
 pub(super) async fn save_agent_model_configuration(
     State(st): State<SharedState>,
@@ -1197,7 +966,7 @@ pub(super) async fn save_agent_model_configuration(
         .save_configuration(&b, &id, m, &st.agent.model)
         .await?;
     st.notify_catalog_updated();
-    Ok(Json(with_agent_effort(&st, &b, r).await?))
+    Ok(Json(with_agent_effort(&st.engine, &b, r).await?))
 }
 fn effort_pb(r: ModelEffortPreference) -> pb::ModelEffortPreference {
     pb::ModelEffortPreference {
@@ -1257,11 +1026,7 @@ pub(super) async fn set_agent_effort(
             ));
         }
     };
-    if !effort.is_empty() && ReasoningEffort::parse(&effort).is_none() {
-        return Err(V2Error::invalid_argument(format!(
-            "unknown thinking effort `{effort}`"
-        )));
-    }
+    provider_catalog::validate_agent_effort(&effort)?;
     let dir = body
         .as_ref()
         .and_then(|Json(v)| v.get("directory"))

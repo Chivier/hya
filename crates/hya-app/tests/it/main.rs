@@ -624,3 +624,47 @@ async fn session_reads_combine_replay_and_only_the_current_owner() -> anyhow::Re
     app.built.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_queries_and_probes_need_no_server_or_credential_store() -> anyhow::Result<()> {
+    use hya_api::{error::Code, v2::AuthStatus};
+    use hya_app::app::{
+        provider_catalog::{ProviderCatalog, test_model},
+        provider_control::{ProviderKeySource, ProviderSettings},
+    };
+    let mut app = PreparedServer::build(Journal::default(), runtime()).await?;
+    let engine = app.built.engine();
+    let id = "configured_only";
+    let catalog = ProviderCatalog::capture(&engine);
+    assert!(catalog.provider(id).is_none());
+    let before = catalog.models();
+    let configured = catalog.with_settings([ProviderSettings {
+        id: id.into(),
+        kind: "http".into(),
+        base_url: "https://models.invalid".into(),
+        proxy: String::new(),
+        key_source: ProviderKeySource::Config,
+    }]);
+    let info = configured.provider(id).unwrap();
+    let summary = info.summary.unwrap();
+    assert_eq!(summary.result, "unavailable");
+    assert_eq!(summary.key_source, "config");
+    assert_eq!(summary.model_count, 0);
+    assert_eq!(summary.auth, AuthStatus::Credentialed as i32);
+    assert!(info.models.is_empty());
+    assert_eq!(configured.models(), before);
+    assert!(ProviderCatalog::capture(&engine).provider(id).is_none());
+    assert_eq!(
+        test_model(&engine, id, "unregistered")
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        test_model(&engine, id, " ").await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    app.built.shutdown().await?;
+    Ok(())
+}

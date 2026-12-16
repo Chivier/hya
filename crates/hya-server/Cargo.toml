@@ -33,7 +33,6 @@ hya-daemon = { workspace = true }
 hya-domain.workspace = true
 hya-engine = { workspace = true }
 hya-install-layout.workspace = true
-hya-model.workspace = true
 hya-relay-net = { workspace = true }
 hya-session.workspace = true
 hya-tool-runtime.workspace = true

@@ -462,7 +462,9 @@ mod tests {
             assert_eq!(t.kind, kind);
             assert_eq!(t.fields[0].default_value, t.suggested_provider_id);
             assert_ne!(t.suggested_provider_id, "hya");
-            assert!(crate::provider::valid_provider_id(&t.suggested_provider_id));
+            assert!(
+                crate::app::provider_catalog::check_provider_id(&t.suggested_provider_id).is_ok()
+            );
         }
         let keyed = process_type("x", "", "acme/x".into());
         assert_eq!(keyed.auth, pb::ProviderTypeAuth::ApiKey as i32);

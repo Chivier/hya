@@ -2266,7 +2266,6 @@ dependencies = [
  "hya-domain",
  "hya-engine",
  "hya-install-layout",
- "hya-model",
  "hya-relay-net",
  "hya-session",
  "hya-tool-runtime",

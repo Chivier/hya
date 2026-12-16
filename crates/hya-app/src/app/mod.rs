@@ -72,6 +72,7 @@ pub mod project_bundles;
 pub(crate) mod project_plugins;
 mod project_scope;
 pub mod projects;
+pub mod provider_catalog;
 pub mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds {

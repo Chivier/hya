@@ -121,7 +121,7 @@ impl Scope {
             .map(|s| s.workdir.clone())
             .or_else(|| projects.first()?.roots.first().cloned())
             .unwrap_or_default();
-        let models = catalog::model_rows(&st.engine.provider_catalog_snapshot());
+        let models = crate::app::provider_catalog::ProviderCatalog::capture(&st.engine).models();
         let agents = if loc.directory.is_empty() {
             vec![]
         } else {

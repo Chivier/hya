@@ -217,13 +217,13 @@ async fn build_bootstrap(
     interactions: Vec<pb::Interaction>,
     saved_rules: Vec<pb::SavedRule>,
 ) -> pb::Bootstrap {
-    let snap = st.engine.provider_catalog_snapshot();
+    let providers = catalog::provider_catalog(st);
     pb::Bootstrap {
         location: Some(location_info(st, place.workdir())),
         config: Some(convert::to_struct(st.config.read().await.clone())),
         agents,
-        models: catalog::model_rows(&snap),
-        providers: catalog::provider_rows(st, &snap),
+        models: providers.models(),
+        providers: providers.providers(),
         commands,
         skills,
         tools: catalog::tool_rows(st),
