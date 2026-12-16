@@ -9,7 +9,7 @@ use hya_session::store::application::{
     ModelEffortListing, ProjectAdministration, SavedPermissions, SessionDirectory,
 };
 use hya_session::store::ports::{
-    EventWriter, ProjectCatalog, ProjectionRead, SessionHistory, SessionLineage,
+    EffortPreferences, EventWriter, ProjectCatalog, ProjectionRead, SessionHistory, SessionLineage,
 };
 
 use crate::store::SessionStore;
@@ -23,6 +23,9 @@ impl<T: ProjectionRead + SessionHistory + SessionLineage + SessionDirectory + ?S
 {
 }
 
+pub trait SessionEfforts: ModelEffortListing + EffortPreferences {}
+impl<T: ModelEffortListing + EffortPreferences + ?Sized> SessionEfforts for T {}
+
 pub trait ApplicationLog: SessionQueries + EventWriter {}
 impl<T: SessionQueries + EventWriter + ?Sized> ApplicationLog for T {}
 
@@ -30,7 +33,7 @@ impl<T: SessionQueries + EventWriter + ?Sized> ApplicationLog for T {}
 pub struct ServiceStorage {
     log: Arc<dyn ApplicationLog>,
     pub(super) projects: Arc<dyn ProjectAdministration>,
-    preferences: Arc<dyn ModelEffortListing>,
+    preferences: Arc<dyn SessionEfforts>,
     saved: Arc<dyn SavedPermissions>,
     database: Option<PathBuf>,
 }
@@ -39,7 +42,7 @@ impl ServiceStorage {
     pub fn new(
         log: Arc<dyn ApplicationLog>,
         projects: Arc<dyn ProjectAdministration>,
-        preferences: Arc<dyn ModelEffortListing>,
+        preferences: Arc<dyn SessionEfforts>,
         saved: Arc<dyn SavedPermissions>,
     ) -> Self {
         Self {
@@ -53,7 +56,7 @@ impl ServiceStorage {
     pub fn sessions(&self) -> &dyn SessionQueries {
         self.log.as_ref()
     }
-    pub fn preferences(&self) -> &dyn ModelEffortListing {
+    pub fn preferences(&self) -> &dyn SessionEfforts {
         self.preferences.as_ref()
     }
     pub fn database(&self) -> Option<&Path> {

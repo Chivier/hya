@@ -6,7 +6,6 @@ use super::pending::{PermissionRequests, QuestionRequests};
 use crate::core_kernel::CoreError;
 use crate::engine::SidecarEnvironment;
 use crate::engine::{AgentSpec, CategoryRegistry, FencedSidecars, SessionEngine, StoreHostAdapter};
-use crate::store::SessionStore;
 use crate::tool::host_runtime::{
     HostError, HostRuntimeContext, NativeDriver, TurnStartRequest, TurnStatus, ports,
 };
@@ -14,6 +13,7 @@ use futures::future::BoxFuture;
 #[cfg(unix)]
 use hya_domain::domain::Envelope;
 use hya_domain::domain::{Event, OwnerRunId, SessionId};
+use hya_engine::storage::HostStorage;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -172,7 +172,7 @@ impl AppHostRuntime {
     }
 
     pub fn new(
-        store: SessionStore,
+        store: impl HostStorage + 'static,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,
         #[cfg(unix)] governor: super::governor::Control,

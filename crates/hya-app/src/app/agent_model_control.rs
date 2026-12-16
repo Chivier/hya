@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_api::{error::Code, v2 as pb};
-use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId, now_millis};
+use hya_domain::domain::{AgentName, ModelRef, OwnerRunId, now_millis};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -15,7 +15,8 @@ use crate::engine::{
     SessionEngine, TurnBinding, resolve_configured_agent_model,
 };
 use crate::provider::{ModelRouting, ProviderModel};
-use crate::store::{AgentModelPreference, SessionStore, StoreError};
+use hya_session::store::application::AgentModelPreferences;
+use hya_session::store::{AgentModelPreference, ModelEffortPreference, StoreError};
 
 type Res<T = ()> = Result<T, AgentModelControlError>;
 
@@ -26,7 +27,7 @@ pub struct AgentModelIdentity {
 }
 #[derive(Clone)]
 pub struct PersistentAgentModelControl {
-    store: SessionStore,
+    store: Arc<dyn AgentModelPreferences>,
     owner: OwnerRunId,
     runtime: Arc<RuntimeRegistry>,
     engine: Arc<SessionEngine>,
@@ -91,7 +92,7 @@ async fn run_cfg_io<T: Send + 'static>(
 
 impl PersistentAgentModelControl {
     pub async fn load(
-        store: SessionStore,
+        store: impl AgentModelPreferences + 'static,
         owner: OwnerRunId,
         runtime: Arc<RuntimeRegistry>,
         engine: Arc<SessionEngine>,
@@ -109,7 +110,7 @@ impl PersistentAgentModelControl {
             .collect();
         runtime.publish_agent_model_preferences(prefs.clone());
         Ok(Self {
-            store,
+            store: Arc::new(store),
             owner,
             runtime,
             engine,
@@ -229,9 +230,7 @@ impl PersistentAgentModelControl {
         .await?
     }
 
-    pub async fn list_model_effort_preferences(
-        &self,
-    ) -> Res<Vec<crate::store::ModelEffortPreference>> {
+    pub async fn list_model_effort_preferences(&self) -> Res<Vec<ModelEffortPreference>> {
         Ok(self.store.list_model_effort_preferences().await?)
     }
 

@@ -1,12 +1,12 @@
 //! Application-specific capabilities. Interactive reads may use a reserved
 //! reader pool. A backend that needs no scheduling hint can ignore it.
-use super::ports::{EffortPreferences, ProjectCatalog};
+use super::ports::ProjectCatalog;
 use super::{
-    ModelEffortPreference, PendingResume, Project, SavedPermission, SessionInfo, SessionPlacement,
-    SessionPlacementObserver, StoreError,
+    AgentModelPreference, ModelEffortPreference, PendingResume, Project, SavedPermission,
+    SessionInfo, SessionPlacement, SessionPlacementObserver, StoreError,
 };
 use async_trait::async_trait;
-use hya_domain::domain::{ProjectId, SessionId};
+use hya_domain::domain::{AgentName, OwnerRunId, ProjectId, SessionId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -70,7 +70,51 @@ pub trait SavedPermissions: Send + Sync {
 
 /// Enumerate configured model defaults when listing sessions.
 #[async_trait]
-pub trait ModelEffortListing: EffortPreferences {
+pub trait ModelEffortListing: Send + Sync {
     async fn list_model_effort_preferences(&self)
     -> Result<Vec<ModelEffortPreference>, StoreError>;
+}
+
+/// The model settings controller may edit preferences for its active owner.
+/// Writes must respect the same ownership fence as session changes. A durable
+/// commit must complete before the controller publishes an updated catalog.
+#[async_trait]
+pub trait AgentModelPreferences: ModelEffortListing {
+    async fn list_agent_model_preferences(&self) -> Result<Vec<AgentModelPreference>, StoreError>;
+    async fn upsert_agent_model_preference(
+        &self,
+        owner: OwnerRunId,
+        entry: &AgentModelPreference,
+    ) -> Result<(), StoreError>;
+    async fn remove_agent_model_preference(
+        &self,
+        owner: OwnerRunId,
+        agent: &AgentName,
+    ) -> Result<(), StoreError>;
+    async fn upsert_agent_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        agent_id: &str,
+        effort: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError>;
+    async fn clear_agent_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        agent_id: &str,
+    ) -> Result<(), StoreError>;
+    async fn upsert_model_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        provider_id: &str,
+        model_id: &str,
+        effort: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError>;
+    async fn clear_model_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<(), StoreError>;
 }

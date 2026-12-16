@@ -1,16 +1,18 @@
 //! SQLite implementations of the session capabilities. Local and abstract
 //! callers share the same admission, atomicity and cancellation paths.
 use super::{
-    AgentEffortPreference, BundleClaim, BundleStateEntry, FileBlob, GuardedAppend,
-    ModelEffortPreference, Project, ProjectSummary, ReducerRegistry, SessionInfo, SessionStore,
-    StoreError, StoreHealth, TranscriptChange, TranscriptChanges,
+    AgentEffortPreference, AgentModelPreference, BundleClaim, BundleStateEntry, FileBlob,
+    GuardedAppend, ModelEffortPreference, Project, ProjectSummary, ReducerRegistry, SessionInfo,
+    SessionStore, StoreError, StoreHealth, TranscriptChange, TranscriptChanges,
 };
 use async_trait::async_trait;
 use hya_domain::domain::{
-    Envelope, Event, EventSeq, FinishCause, MessageId, OwnerRunId, ProjectId, Projection, SessionId,
+    AgentName, Envelope, Event, EventSeq, FinishCause, MessageId, OwnerRunId, ProjectId,
+    Projection, SessionId,
 };
 use hya_session::store::application::{
-    ModelEffortListing, ProjectAdministration, SavedPermissions, SessionDirectory,
+    AgentModelPreferences, ModelEffortListing, ProjectAdministration, SavedPermissions,
+    SessionDirectory,
 };
 use hya_session::store::ports::{
     BlobInventory, BlobReader, BundleLeases, BundleState, ClaimFence, EffortPreferences,
@@ -464,5 +466,69 @@ impl ModelEffortListing for SessionStore {
         &self,
     ) -> Result<Vec<ModelEffortPreference>, StoreError> {
         SessionStore::list_model_effort_preferences(self).await
+    }
+}
+
+#[async_trait]
+impl AgentModelPreferences for SessionStore {
+    async fn list_agent_model_preferences(&self) -> Result<Vec<AgentModelPreference>, StoreError> {
+        SessionStore::list_agent_model_preferences(self).await
+    }
+    async fn upsert_agent_model_preference(
+        &self,
+        owner: OwnerRunId,
+        entry: &AgentModelPreference,
+    ) -> Result<(), StoreError> {
+        SessionStore::upsert_agent_model_preference(self, owner, entry).await
+    }
+    async fn remove_agent_model_preference(
+        &self,
+        owner: OwnerRunId,
+        agent: &AgentName,
+    ) -> Result<(), StoreError> {
+        SessionStore::remove_agent_model_preference(self, owner, agent).await
+    }
+    async fn upsert_agent_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        agent_id: &str,
+        effort: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        SessionStore::upsert_agent_effort_preference(self, owner, agent_id, effort, updated_at)
+            .await
+    }
+    async fn clear_agent_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        agent_id: &str,
+    ) -> Result<(), StoreError> {
+        SessionStore::clear_agent_effort_preference(self, owner, agent_id).await
+    }
+    async fn upsert_model_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        provider_id: &str,
+        model_id: &str,
+        effort: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        SessionStore::upsert_model_effort_preference(
+            self,
+            owner,
+            provider_id,
+            model_id,
+            effort,
+            updated_at,
+        )
+        .await
+    }
+    async fn clear_model_effort_preference(
+        &self,
+        owner: OwnerRunId,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<(), StoreError> {
+        SessionStore::clear_model_effort_preference(self, owner, provider_id, model_id).await
     }
 }
