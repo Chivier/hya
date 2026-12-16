@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub struct CommandCatalog<'a> {
     pub engine: &'a Arc<SessionEngine>,
     pub trust_configured: bool,
+    /// Look in the command and commands subdirectories. None disables user files.
+    pub user_root: Option<&'a Path>,
 }
 
 pub const SKILL_COMMAND_PREFIX: &str = "skill:";
@@ -366,7 +368,8 @@ pub async fn command_listing(
             )
         })
         .collect();
-    let user_roots = crate::version::paths::config_dir()
+    let user_roots = st
+        .user_root
         .map(|d| vec![d.join("command"), d.join("commands")])
         .unwrap_or_default();
     for c in proj

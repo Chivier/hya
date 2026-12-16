@@ -374,11 +374,14 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
         .await?;
     let runs = RunRegistry::default();
     let turns = Turns {
-        engine: &engine,
+        catalog: hya_app::app::commands::CommandCatalog {
+            engine: &engine,
+            trust_configured: false,
+            user_root: None,
+        },
         agent: &app.agent,
         queries: &journal,
         runs: &runs,
-        trust_configured: false,
     };
     let before = journal.replay(s).await?;
     assert_eq!(
@@ -416,6 +419,79 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
     assert_eq!(stopped.state, pb::TurnState::Cancelled as i32);
     assert!(run.token().is_cancelled());
     drop((completion, run));
+    app.built.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_and_admission_share_only_the_selected_command_root() -> anyhow::Result<()> {
+    use hya_api::v2::{self as pb, create_turn_request::Kind};
+    use hya_app::app::{
+        commands::{CatalogPlace, CommandCatalog, expand_session_prompt},
+        runs::RunRegistry,
+        sessions::message_text,
+        turns::Turns,
+    };
+    use hya_domain::domain::{Projection, Role};
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let dir = tempfile::tempdir()?;
+    let runs = RunRegistry::default();
+    for name in ["east", "west"] {
+        let path = dir.path().join(name).join("commands");
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join("direction.md"), format!("{name} $ARGUMENTS"))?;
+    }
+    for (root, expected) in [
+        (Some("east"), "east here"),
+        (Some("west"), "west here"),
+        (None, "/direction here"),
+    ] {
+        let path = root.map(|n| dir.path().join(n));
+        let spec = fixtures::project(
+            None,
+            app.agent.name.clone(),
+            app.agent.model.clone(),
+            dir.path().to_string_lossy(),
+        );
+        let s = engine
+            .create_with_options(None, spec, None, false, None)
+            .await?;
+        let catalog = CommandCatalog {
+            engine: &engine,
+            trust_configured: false,
+            user_root: path.as_deref(),
+        };
+        let place = CatalogPlace::for_session(catalog, s).await?;
+        let expansion = expand_session_prompt(catalog, s, &place, "direction", "here")
+            .await
+            .unwrap();
+        assert_eq!(expansion.as_deref(), root.map(|_| expected));
+
+        let turns = Turns {
+            catalog,
+            agent: &app.agent,
+            queries: &journal,
+            runs: &runs,
+        };
+        let cmd = Kind::Command(pb::CommandTurn {
+            command: "direction".into(),
+            arguments: "here".into(),
+            ..Default::default()
+        });
+        let started = turns.create(s, Some(cmd)).await.unwrap().turn.unwrap();
+        let done = turns.wait(s, &started.id, 10_000).await.unwrap();
+        assert_eq!(done.state, pb::TurnState::Finished as i32);
+        let p = Projection::from_events(&journal.replay(s).await?);
+        let user = p
+            .session
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .unwrap();
+        assert_eq!(message_text(&user.parts), expected);
+    }
     app.built.shutdown().await?;
     Ok(())
 }

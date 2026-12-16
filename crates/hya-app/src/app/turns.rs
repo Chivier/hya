@@ -24,11 +24,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// Request-scoped capabilities. The default agent is only read during admission.
 pub struct Turns<'a> {
-    pub engine: &'a Arc<SessionEngine>,
+    pub catalog: CommandCatalog<'a>,
     pub agent: &'a AgentSpec,
     pub queries: &'a dyn SessionQueries,
     pub runs: &'a RunRegistry,
-    pub trust_configured: bool,
 }
 
 /// Only the state needed after the caller has received its admission response.
@@ -36,6 +35,7 @@ struct TurnRunner {
     engine: Arc<SessionEngine>,
     runs: RunRegistry,
     trust_configured: bool,
+    user_root: Option<PathBuf>,
 }
 
 /// An interactive host can acknowledge cancellation immediately and register
@@ -49,13 +49,14 @@ pub struct Cancellation {
 impl Turns<'_> {
     fn runner(&self) -> TurnRunner {
         TurnRunner {
-            engine: self.engine.clone(),
+            engine: self.catalog.engine.clone(),
             runs: self.runs.clone(),
-            trust_configured: self.trust_configured,
+            trust_configured: self.catalog.trust_configured,
+            user_root: self.catalog.user_root.map(PathBuf::from),
         }
     }
     fn session_runs(&self) -> SessionRuns<'_> {
-        self.runs.for_engine(self.engine)
+        self.runs.for_engine(self.catalog.engine)
     }
 
     pub async fn create(
@@ -63,8 +64,11 @@ impl Turns<'_> {
         session: SessionId,
         kind: Option<Kind>,
     ) -> Result<pb::CreateTurnResponse, ApiError> {
-        require_session(self.engine, session).await?;
-        self.engine.ensure_external_turn_allowed(session).await?;
+        require_session(self.catalog.engine, session).await?;
+        self.catalog
+            .engine
+            .ensure_external_turn_allowed(session)
+            .await?;
         let message = MessageId::new();
         let (explicit, admission) = match kind {
             Some(Kind::Prompt(p)) => {
@@ -116,7 +120,7 @@ impl Turns<'_> {
         })
     }
     pub async fn get(&self, s: SessionId, turn: &str) -> Result<pb::TurnInfo, ApiError> {
-        require_session(self.engine, s).await?;
+        require_session(self.catalog.engine, s).await?;
         Ok(projected_turn_info(
             self,
             s,
@@ -136,7 +140,7 @@ impl Turns<'_> {
             .ok()
             .and_then(|t| self.runs.subscribe_completion(s, t))
         else {
-            require_session(self.engine, s).await?;
+            require_session(self.catalog.engine, s).await?;
             return Ok(projected_turn_info(
                 self,
                 s,
@@ -183,21 +187,21 @@ impl Turns<'_> {
         turn: String,
         only_cur: bool,
     ) -> Result<Cancellation, ApiError> {
-        let finish = self.engine.finish_user_stop(s);
+        let finish = self.catalog.engine.finish_user_stop(s);
         let signalled = if only_cur {
             if self.runs.admitted_turn(s).is_some() {
                 self.runs.cancel_matching(s, &turn, || {
-                    self.engine.cancel_user_turn(s);
+                    self.catalog.engine.cancel_user_turn(s);
                 })
             } else {
                 turn.parse()
-                    .is_ok_and(|m| self.engine.cancel_user_turn_matching(s, m))
+                    .is_ok_and(|m| self.catalog.engine.cancel_user_turn_matching(s, m))
             }
         } else {
-            self.engine.cancel_user_turn(s) | self.runs.cancel(s)
+            self.catalog.engine.cancel_user_turn(s) | self.runs.cancel(s)
         };
         if signalled {
-            let eng = self.engine.clone();
+            let eng = self.catalog.engine.clone();
             return Ok(Cancellation {
                 info: pb::TurnInfo {
                     id: turn,
@@ -214,8 +218,8 @@ impl Turns<'_> {
                 })),
             });
         }
-        if !(self.runs.is_busy(s) || self.engine.turn_active(s)) {
-            require_session(self.engine, s).await?;
+        if !(self.runs.is_busy(s) || self.catalog.engine.turn_active(s)) {
+            require_session(self.catalog.engine, s).await?;
         }
         let cancelled = !only_cur && self.session_runs().cancel_run(s).await;
         let mut info = projected_turn_info(
@@ -373,6 +377,7 @@ async fn admit(
                 let commands = CommandCatalog {
                     engine: &st.engine,
                     trust_configured: st.trust_configured,
+                    user_root: st.user_root.as_deref(),
                 };
                 expand_session_prompt(
                     commands,

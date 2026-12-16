@@ -993,6 +993,7 @@ pub struct ServerState {
     pub(crate) pty: super::pty::PtyState,
     default_agent: crate::app::sessions::DefaultAgent,
     pub(crate) scratch_root: Option<PathBuf>,
+    user_command_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
     pub(crate) session_list: broadcast::Sender<SessionListNotice>,
@@ -1094,6 +1095,7 @@ impl AppState {
                 registry_control: None,
                 pty: super::pty::PtyState::default(),
                 default_agent: Default::default(),
+                user_command_root: crate::version::paths::config_dir(),
                 scratch_root: crate::version::paths::cache_dir().map(|d| d.join("scratch")),
                 streams: StreamShutdown::default(),
                 pure_guidance: false,
@@ -1161,6 +1163,12 @@ impl AppStateBuilder {
             state,
         }
     }
+    /// Override the user-level directory shared by command discovery and
+    /// execution. Pass None to read only project and bundled commands.
+    pub fn with_user_command_root(mut self, root: Option<PathBuf>) -> Self {
+        self.state.user_command_root = root;
+        self
+    }
     builder_with! {
         pub fn with_update_control(c: Arc<dyn UpdateControl>) => update_control = Some(c);
         pub fn with_allowed_hosts(h: HostPolicy) => hosts = Arc::new(h);
@@ -1216,15 +1224,15 @@ impl ServerState {
         crate::app::commands::CommandCatalog {
             engine: &self.engine,
             trust_configured: self.controls.rules().is_some(),
+            user_root: self.user_command_root.as_deref(),
         }
     }
     pub(super) fn turns(&self) -> crate::app::turns::Turns<'_> {
         crate::app::turns::Turns {
-            engine: &self.engine,
+            catalog: self.command_catalog(),
             agent: &self.agent,
             queries: self.storage.sessions(),
             runs: &self.runs,
-            trust_configured: self.controls.rules().is_some(),
         }
     }
     pub(super) fn sessions(&self) -> crate::app::sessions::Sessions<'_> {
