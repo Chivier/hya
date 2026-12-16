@@ -163,19 +163,7 @@ pub struct RuntimeConfig {
     pub(crate) active_bundles: Option<ActiveBundles>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RunFlags {
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) runtime: RuntimeFlags,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RuntimeFlags {
-    pub bare: bool,
-    pub bundles: Option<String>,
-    pub pure: bool,
-}
+pub use super::options::RuntimeFlags;
 
 impl RuntimeFlags {
     pub(crate) fn load_provider_kinds(

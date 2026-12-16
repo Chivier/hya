@@ -16,7 +16,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::app::oauth::{self, OAuthLoginOptions};
-use crate::app::provider_control::ProviderManager;
 use crate::app::provider_kinds::ProviderKinds;
 use crate::provider::OAuthError;
 use crate::provider::login::{LoginInteraction, LoginPrompt, LoginWait};
@@ -131,7 +130,7 @@ pub(crate) enum LoginError {
 }
 
 /// Runs once a sign-in has saved its account, with the provider id.
-type AfterLogin = Box<dyn FnOnce(String) -> BoxFuture<'static, ()> + Send>;
+pub(super) type AfterLogin = Box<dyn FnOnce(String) -> BoxFuture<'static, ()> + Send>;
 
 /// Where a sign-in writes; `None` means hya's usual files.
 #[derive(Clone, Debug, Default)]
@@ -188,32 +187,14 @@ impl std::fmt::Debug for ProviderLogins {
 }
 
 impl ProviderLogins {
-    /// Starts a sign-in and returns its first state.
-    ///
-    /// Stop the previous interactive flow before reusing its loopback port.
-    /// A sign-in that has already started saving runs to completion.
-    ///
-    /// * `manager` - provider control, for the flows and the live rebuild.
-    /// * `start` - what to sign in to.
-    /// * `on_refresh` - publishes the updated catalog to connected clients.
+    /// Run a sign-in using the supplied flow snapshot. Once saving finishes,
+    /// the caller decides how to publish the updated account.
     pub(crate) fn start(
         &self,
-        manager: &ProviderManager,
+        kinds: Arc<ProviderKinds>,
         start: LoginStart,
-        on_refresh: impl FnOnce() + Send + 'static,
+        after: AfterLogin,
     ) -> Result<LoginSnapshot, LoginError> {
-        let kinds = manager.shared_kinds().load_full();
-        let manager = manager.clone();
-        let after: AfterLogin = Box::new(move |provider: String| {
-            Box::pin(async move {
-                // The account is saved either way; a failed rebuild only
-                // delays when its models show up.
-                match manager.refresh_provider(&provider).await {
-                    Ok(_) => on_refresh(),
-                    Err(e) => tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}"),
-                }
-            })
-        });
         self.launch(kinds, start, LoginPaths::default(), after)
     }
 

@@ -22,11 +22,15 @@ use crate::plugin::{
     config::{PluginEntry, PluginSpec},
     mcp::McpServerConfig,
 };
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
-use crate::tool::{PermissionModel as PM, PermissionPolicy};
+use crate::provider::ReasoningEffort;
+use crate::tool::PermissionModel as PM;
 
 mod effective;
 mod model_file;
+mod toml_input;
+pub(crate) use toml_input::format_toml_error;
+pub(super) use toml_input::parse_toml_err;
+mod permission_policy;
 pub(crate) mod permissions_file;
 mod provider;
 mod redaction;
@@ -40,15 +44,15 @@ pub use effective::load_effective_config;
 pub use model_file::*;
 pub use permissions_file::*;
 pub(crate) use provider::{
-    DiscoverMode, DiscoveryResult, ProviderRebuild, active_models_path, discover_raw,
-    is_local as is_local_provider, merged_provider_accounts, preset as provider_preset,
-    probe_provider, rebuild_providers, refresh_pending_catalogs, require_endpoint,
-    resolve_probe_target, resolve_secret, store_discovery,
+    DiscoverMode, DiscoveryResult, ProviderRebuild, SavedProviderKey, active_models_path,
+    discover_raw, is_local as is_local_provider, merged_provider_accounts,
+    preset as provider_preset, probe_provider, rebuild_providers, refresh_pending_catalogs,
+    require_endpoint, resolve_probe_target, resolve_secret, store_discovery,
     unavailable_bundles as unavailable_provider_bundles, unknown_kind, update_pending,
     validated_proxy,
 };
 pub use provider::{
-    ParsedConfig, PendingCatalogDiscovery, models_path_from_report, parse, resolve,
+    ParsedConfig, PendingCatalogDiscovery, ResolvedConfig, models_path_from_report, parse, resolve,
     validate_models_file,
 };
 pub use schema::validate_tui_file;
@@ -124,17 +128,6 @@ pub mod schema {
     }
 }
 
-pub struct ResolvedConfig {
-    pub router: ProviderRouter,
-    pub catalog: Arc<ProviderCatalogSnapshot>,
-    pub default_model: String,
-    pub mcp: BTreeMap<String, McpServerConfig>,
-    pub plugins: BTreeMap<String, PluginEntry>,
-    pub default_agent: Option<String>,
-    pub permission: PermissionPolicy,
-    pub pending_discovery: Vec<PendingCatalogDiscovery>,
-    pub settings: EngineSettings,
-}
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CodeJudgeConfig {
@@ -214,6 +207,9 @@ impl Default for BundlesConfig {
 }
 
 toml_structs! {
+    struct ProviderRetryFile {
+        max_attempts: Option<usize>, backoff_base_ms: Option<u64>, backoff_max_ms: Option<u64>,
+    }
     pub(crate) struct FileConfig {
         schema_version: Option<u32>, profile: Option<String>, models_file: Option<String>,
         permissions_file: Option<String>, pub(crate) permission_preset: Option<String>,
@@ -221,7 +217,7 @@ toml_structs! {
         pub(crate) agents: BTreeMap<String, AgentFileSettings>, mcp: BTreeMap<String, McpServerConfig>,
         pub(crate) plugins: BTreeMap<String, PluginEntry>, pub(crate) bundles: BundlesConfig,
         tools: Option<ToolsConfig>, roles: BTreeMap<String, Role>,
-        provider_retry: Option<provider::ProviderRetryFile>, catalog_scopes: Option<CatalogScopesFile>,
+        provider_retry: Option<ProviderRetryFile>, catalog_scopes: Option<CatalogScopesFile>,
         context: Option<ContextFile>, pub(crate) projection_cache_budget_bytes: Option<NonZeroUsize>,
         admission: AdmissionFile,
     }
@@ -397,26 +393,6 @@ pub(crate) fn read_opt(path: &Path) -> anyhow::Result<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
-}
-
-pub(crate) fn format_toml_error(error: &toml::de::Error, raw: &str) -> String {
-    let Some(span) = error.span() else {
-        return error.message().to_owned();
-    };
-    let pre = &raw[..span.start.min(raw.len())];
-    let line = pre.bytes().filter(|&b| b == b'\n').count() + 1;
-    let col = pre.rfind('\n').map_or(pre.chars().count() + 1, |i| {
-        pre[i + 1..].chars().count() + 1
-    });
-    format!("{} (line {line}, column {col})", error.message())
-}
-
-pub(super) fn parse_toml_err<T: serde::de::DeserializeOwned>(
-    raw: &str,
-    label: &str,
-) -> anyhow::Result<T> {
-    toml::from_str(raw)
-        .map_err(|e| anyhow::anyhow!("parse {label}: {}", format_toml_error(&e, raw)))
 }
 
 #[must_use]

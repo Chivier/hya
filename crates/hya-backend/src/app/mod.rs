@@ -45,6 +45,7 @@ pub(crate) mod permission;
 /// Live provider management behind the v1 provider routes.
 mod permissions_control;
 pub(crate) use permissions_control::PermissionsManager;
+mod options;
 /// Adapt plugin process handles to the engine runtime.
 pub mod plugin_adapter;
 /// Resolve plugin specs from config and per-root `.hya/plugins` manifests.
@@ -59,6 +60,7 @@ pub(crate) mod provider_loader;
 pub(crate) mod provider_login;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
+pub(crate) use options::RunFlags;
 mod runtime_reconcile;
 mod runtime_source;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
@@ -87,7 +89,7 @@ pub use runtime::{
     build_session_engine, builtin_agent_catalog, offline_router, open_store, resolve_runtime,
 };
 pub(crate) use runtime::{
-    RunFlags, RuntimeStoreOpenError, agent_for_runtime, installed_agent_catalog, offline_runtime,
+    RuntimeStoreOpenError, agent_for_runtime, installed_agent_catalog, offline_runtime,
     open_ro_store, open_runtime_store, open_runtime_store_handoff, open_runtime_store_or_memory,
     resolve_headless_agent_name,
 };

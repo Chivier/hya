@@ -11,9 +11,11 @@ use hya_api::v2 as pb;
 use super::control::ApiError;
 use crate::app::auth;
 use crate::app::config::{
-    self, ConfigEditError as CE, DiscoverMode as DM, PendingCatalogDiscovery, str_enum,
+    self, ConfigEditError as CE, DiscoverMode as DM, PendingCatalogDiscovery, SavedProviderKey,
+    str_enum,
 };
 use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
+use crate::app::provider_login::{AfterLogin, LoginError, LoginSnapshot, LoginStart};
 use crate::core_kernel::CoreError;
 use crate::engine::SessionEngine;
 
@@ -56,13 +58,6 @@ pub struct ProviderManager {
     kinds: Arc<ArcSwap<ProviderKinds>>,
     lock: Arc<tokio::sync::Mutex<Option<ModelsRev>>>,
     logins: Arc<crate::app::provider_login::ProviderLogins>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum SavedProviderKey<'a> {
-    Keep,
-    Set(&'a str),
-    Remove,
 }
 
 pub(crate) struct PreparedProviderPublication<'a> {
@@ -140,6 +135,33 @@ impl ProviderManager {
             lock: Arc::new(tokio::sync::Mutex::new(ModelsRev::read().ok())),
             logins: Arc::default(),
         }
+    }
+
+    /// Starts a sign-in and returns its first state.
+    ///
+    /// Stop the previous interactive flow before reusing its loopback port.
+    /// A sign-in that has already started saving runs to completion.
+    ///
+    /// * `start` - what to sign in to.
+    /// * `on_refresh` - publishes the updated catalog to connected clients.
+    pub(crate) fn start_login(
+        &self,
+        start: LoginStart,
+        on_refresh: impl FnOnce() + Send + 'static,
+    ) -> Result<LoginSnapshot, LoginError> {
+        let kinds = self.shared_kinds().load_full();
+        let manager = self.clone();
+        let after: AfterLogin = Box::new(move |provider: String| {
+            Box::pin(async move {
+                // The account is saved either way; a failed rebuild only
+                // delays when its models show up.
+                match manager.refresh_provider(&provider).await {
+                    Ok(_) => on_refresh(),
+                    Err(e) => tracing::warn!(%provider, "rebuild after sign-in failed: {e:?}"),
+                }
+            })
+        });
+        self.logins.start(kinds, start, after)
     }
 
     /// The interactive sign-ins this server runs for its clients.

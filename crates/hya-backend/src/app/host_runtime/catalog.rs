@@ -1,6 +1,5 @@
 use super::{AppHostRuntime, bad, denied, map_core, unavail};
 use crate::bundle::{Bundle, PreparedAgent};
-use crate::engine::SidecarEnvironment as _;
 use crate::engine::{
     AgentSpec, SessionEngine, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,

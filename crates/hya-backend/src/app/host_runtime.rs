@@ -3,8 +3,8 @@
 //! corresponding capability modules and never call through the legacy facade.
 
 use super::pending::{PermissionRequests, QuestionRequests};
-use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 use crate::core_kernel::CoreError;
+use crate::engine::SidecarEnvironment;
 use crate::engine::{AgentSpec, CategoryRegistry, FencedSidecars, SessionEngine, StoreHostAdapter};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{
@@ -61,7 +61,7 @@ pub(crate) struct AppHostRuntime {
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
     interactions: OnceLock<HostControls>,
-    sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
+    sidecar_environment: OnceLock<Arc<dyn SidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
     governor: super::governor::Control,
@@ -186,7 +186,7 @@ impl AppHostRuntime {
     pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {
         let _ = self.engine.set(Arc::downgrade(engine));
     }
-    pub(crate) fn attach_sidecar_environment(&self, sidecar: Arc<BundleSidecarEnvironment>) {
+    pub(crate) fn attach_sidecar_environment(&self, sidecar: Arc<dyn SidecarEnvironment>) {
         let _ = self.sidecar_environment.set(sidecar);
     }
     pub(crate) fn driver(&self, name: &str) -> Option<Arc<dyn NativeDriver>> {

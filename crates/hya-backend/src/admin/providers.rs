@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 
+use crate::app::config::SavedProviderKey;
 use crate::app::config::{self, active_config_path};
-use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
+use crate::app::provider_control::persist_provider_upsert;
 use crate::app::{auth, provider_kinds};
 use crate::cli_args::ProviderCommand;
 use crate::cli_io::{ask, print_json, read_stdin_key};

@@ -323,7 +323,7 @@ assets:
         }
         _ => panic!("expected Discovered for subscription auth"),
     }
-    use crate::app::provider_control::SavedProviderKey;
+    use crate::app::config::SavedProviderKey;
     let probed = crate::app::config::probe_provider(
         "anthropic",
         "claude-sdk",

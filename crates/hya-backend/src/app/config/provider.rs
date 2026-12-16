@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     ConfigEditError, EffectiveConfigReport, EngineSettings, FileConfig, PermissionsStore,
-    ResolvedConfig, active_config_path, getters, parse_toml_err, read_opt, resolve_mcp,
+    ProviderRetryFile, active_config_path, getters, parse_toml_err, read_opt, resolve_mcp,
     toml_structs,
 };
 use crate::app::{
@@ -20,9 +20,9 @@ use crate::app::{
         cached_auth_file, merge_account_headers, refresh::ensure_token_for, validate_base_url,
     },
     model_cache::{self as mc, CachedModel, CatalogScope, LiteLlmPrices},
-    provider_control::SavedProviderKey,
     provider_kinds::ProviderKinds,
 };
+use crate::plugin::{config::PluginEntry, mcp::McpServerConfig};
 use crate::provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure as CF, ExposeSecret as _, HttpProvider,
     ModelCatalogSource as MCS, ModelCompat, ModelCost, ModelLimitOverride, OAuthError, Protocol,
@@ -34,7 +34,15 @@ use crate::provider::{
     http::ModelMetadata,
     registry::{ModelRegistry, RegistryModel, embedded_registry},
 };
+use crate::tool::PermissionPolicy;
 use hya_native_v3_wire::domain::ModelRef;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SavedProviderKey<'a> {
+    Keep,
+    Set(&'a str),
+    Remove,
+}
 
 pub(super) const DEFAULT_MODELS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/models.json\nschema_version = 1\n";
@@ -44,9 +52,6 @@ toml_structs! {
     pub(super) struct ModelsFile {
         schema_version: u32, pub(super) catalog: CatalogFile,
         pub(super) providers: BTreeMap<String, ProviderConfig>,
-    }
-    pub(super) struct ProviderRetryFile {
-        max_attempts: Option<usize>, backoff_base_ms: Option<u64>, backoff_max_ms: Option<u64>,
     }
     pub(super) struct DetailedModelConfig {
         id: String, name: Option<String>, kind: Option<String>, reasoning: Option<ReasoningField>,
@@ -114,6 +119,17 @@ pub struct PendingCatalogDiscovery {
     pub(crate) kinds: Arc<ProviderKinds>,
     pub(crate) implicit: bool,
     pub(crate) filtered_registry: bool,
+}
+pub struct ResolvedConfig {
+    pub router: ProviderRouter,
+    pub catalog: Arc<Snap>,
+    pub default_model: String,
+    pub mcp: BTreeMap<String, McpServerConfig>,
+    pub plugins: BTreeMap<String, PluginEntry>,
+    pub default_agent: Option<String>,
+    pub permission: PermissionPolicy,
+    pub pending_discovery: Vec<PendingCatalogDiscovery>,
+    pub settings: EngineSettings,
 }
 pub struct ParsedConfig {
     path: PathBuf,

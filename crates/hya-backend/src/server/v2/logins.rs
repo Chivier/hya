@@ -399,9 +399,7 @@ ep!(start_provider_login(st, json req: pb::StartProviderLoginRequest) -> pb::Pro
     let m = manager(&st)?;
     let notify = st.clone();
     let snap = m
-        .logins()
-        .start(
-            m,
+        .start_login(
             LoginStart {
                 provider: req.provider_id,
                 oauth_type: req.oauth_type,

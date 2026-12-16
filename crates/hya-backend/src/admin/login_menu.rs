@@ -6,7 +6,8 @@ use anyhow::{Context as _, Result, bail};
 
 use super::providers::{normalize_base_url, suggested_id, sync_running_backend};
 use crate::app::config;
-use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
+use crate::app::config::SavedProviderKey;
+use crate::app::provider_control::persist_provider_upsert;
 use crate::app::provider_kinds::{ProviderKinds, suggested_provider_id};
 use crate::cli_io::ask;
 use crate::provider::OAuthKind;
