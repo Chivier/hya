@@ -236,3 +236,20 @@ async fn session_instructions_validate_utf8_bytes_before_writing() {
         Some(exact)
     );
 }
+
+#[tokio::test]
+async fn turn_templates_are_scoped_to_the_lifetime_of_one_engine_family() {
+    let (engine, _, agent) = fixture().await;
+    let (other, _, _) = fixture().await;
+    let caches = Arc::downgrade(&engine.turn_caches);
+    let clone = engine.clone();
+    let s = engine.create(spec(&agent, None)).await.unwrap();
+    run(&engine, s, &agent).await;
+    let (agents, tools, prompts) = clone.turn_caches.counts();
+    assert!(agents > 0 && tools > 0 && prompts > 0);
+    assert_eq!(other.turn_caches.counts(), (0, 0, 0));
+    drop(engine);
+    assert!(caches.upgrade().is_some());
+    drop(clone);
+    assert!(caches.upgrade().is_none());
+}

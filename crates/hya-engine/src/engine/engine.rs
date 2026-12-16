@@ -243,6 +243,7 @@ fn model_fallbacks(
 #[derive(Clone)]
 pub struct SessionEngine {
     workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
+    turn_caches: Arc<turn::TurnCaches>,
     store: Arc<dyn EngineStorage>,
     projects: Arc<dyn ProjectCatalog>,
     preferences: Arc<dyn EffortPreferences>,
@@ -392,6 +393,7 @@ impl SessionEngine {
         };
         Self {
             workspace_watches: Default::default(),
+            turn_caches: Arc::default(),
             store,
             projects,
             preferences,
