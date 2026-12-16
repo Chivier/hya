@@ -25,6 +25,7 @@ mod durable_write;
 /// Typed store errors for the session store.
 pub mod error;
 mod file_blob;
+mod handle;
 mod handoff;
 mod materialize;
 mod migration_compat;
@@ -43,10 +44,11 @@ mod session_placement;
 mod successor;
 mod wal;
 mod write_queue;
+mod write_routing;
 mod writer_handoff;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId};
@@ -58,11 +60,9 @@ pub use stateful_reducer::{
     StatefulReducer,
 };
 
-use connect::MemoryFallbackInfo;
 pub use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
 use io::run_on_detached_thread;
 use preference_cache::PreferenceCache;
-use runtime_owner::RuntimeOwnerState;
 use session_index::SessionSummaryIndex;
 
 pub use bundle_claim::BundleClaim;
@@ -70,6 +70,7 @@ pub use bundle_state::BundleStateEntry;
 pub use durable_write::{ClaimRequest, GuardedAppend};
 pub use error::StoreError;
 pub use file_blob::FileBlob;
+pub use handle::SessionStore;
 pub use handoff::PendingResume;
 pub use hya_domain::domain::OwnerRunId;
 pub use migration_compat::{EVENT_CODEC_VERSION, MigrationCompat};
@@ -88,37 +89,6 @@ pub use write_queue::{
     WriteQueueConfig, WriteQueueMetrics,
 };
 pub use writer_handoff::{DelegatedWriteTransport, HandoffQuiesceGuard};
-
-/// SQLite-backed session event log, bundle storage/claims, and related tables.
-///
-/// Construct with [`SessionStore::connect`] (file) or [`SessionStore::connect_memory`].
-/// Projection is folded on read via `hya_domain::domain::Projection` — there is no separate
-/// materialized read model; folds are cached (in-process and as durable
-/// snapshots) as a pure cache of that reducer, shared by every clone.
-#[derive(Clone)]
-pub struct SessionStore {
-    writer_pool: sqlx::SqlitePool,
-    read_pool: sqlx::SqlitePool,
-    interactive_reads: sqlx::SqlitePool,
-    write_queue: Option<write_queue::WriteQueue>,
-    read_timeout: Duration,
-    runtime_owner: Arc<RuntimeOwnerState>,
-    projections: Arc<ProjectionCache>,
-    placements: Arc<session_placement::PlacementFeed>,
-    session_index: Arc<SessionSummaryIndex>,
-    preferences: Arc<PreferenceCache>,
-    pending_resume_nonempty: Arc<AtomicBool>,
-    read_only: bool,
-    project_changes_indexed: bool,
-    memory_fallback: Option<Arc<MemoryFallbackInfo>>,
-    exit_reported: Arc<std::sync::atomic::AtomicBool>,
-    handoff: Arc<writer_handoff::WriterHandoffState>,
-    /// In-memory stores only: an idle connection that keeps the database
-    /// alive. SQLite drops an in-memory database with its last connection,
-    /// and the pool closes its one connection when a query future is dropped
-    /// mid-flight (a cancelled turn), reconnecting to a fresh, empty database.
-    _memory_keeper: Option<Arc<Mutex<sqlx::SqliteConnection>>>,
-}
 
 tokio::task_local! {
     static PROJECTION_READS: std::cell::Cell<usize>;

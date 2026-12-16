@@ -12,6 +12,7 @@ use hya_sqlite_migrations::embedded_migrator;
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+use crate::store::handle::MemoryFallbackInfo;
 use crate::store::migration_compat::{
     MigrationCompat, STORE_MIGRATION_COMPAT, STORE_MIGRATIONS, min_online_handoff_from_version_for,
     pending_migration_compat_for, run_migrations_with_compat,
@@ -22,7 +23,7 @@ use crate::store::runtime_owner::{
 };
 use crate::store::session_index::SessionSummaryIndex;
 use crate::store::wal::{self, WalCheckpointer, WalProgress};
-use crate::store::writer_handoff::WriterHandoffState;
+use crate::store::write_routing::WriterHandoffState;
 use crate::store::{
     DatabasePaths, ExitDrainReport, OPEN_TIMEOUT, ProjectionCache, READ_TIMEOUT, SessionStore,
     StoreError, StoreHealth, WRITE_TIMEOUT, WriteQueueConfig, WriteQueueMetrics, database_paths,
@@ -87,12 +88,6 @@ pub(super) fn is_open_storage_fault(error: &StoreError) -> bool {
         },
         other => other.is_storage_fault(),
     }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct MemoryFallbackInfo {
-    path: PathBuf,
-    reason: String,
 }
 
 impl SessionStore {

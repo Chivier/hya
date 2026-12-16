@@ -8,104 +8,16 @@
 //! the sole SQLite writer while pinned sessions in the predecessor finish natively.
 
 use crate::store::error::sqlite;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
+use super::write_routing::WriterHandoffState;
 use hya_domain::domain::{Envelope, OwnerRunId, SessionId};
-use tokio::sync::Notify;
 
 use crate::store::runtime_owner::RuntimeOwnerState;
 use crate::store::write_queue::{RawTxGuard, WriteQueue};
 use crate::store::{SessionStore, StoreError};
 
 pub use hya_session::store::DelegatedWriteTransport;
-
-enum HandoffPhase {
-    Direct,
-    Quiescing,
-    Delegated(Arc<dyn DelegatedWriteTransport>),
-}
-
-/// Lock-free steady-state gate controlling local vs delegated SQLite writes.
-pub(crate) struct WriterHandoffState {
-    active: AtomicBool,
-    phase: Mutex<HandoffPhase>,
-    settled: Notify,
-}
-
-impl WriterHandoffState {
-    pub(crate) fn new() -> Self {
-        Self {
-            active: AtomicBool::new(false),
-            phase: Mutex::new(HandoffPhase::Direct),
-            settled: Notify::new(),
-        }
-    }
-
-    /// Fast-path check: returns `None` immediately with one atomic load in steady state.
-    /// If quiescing for handoff, waits until commit (returns `Some(transport)`) or abort
-    /// (returns `None`).
-    #[inline]
-    pub(crate) async fn delegated_or_wait(&self) -> Option<Arc<dyn DelegatedWriteTransport>> {
-        if !self.active.load(Ordering::Acquire) {
-            return None;
-        }
-        loop {
-            let notified = self.settled.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let guard = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-                match &*guard {
-                    HandoffPhase::Direct => return None,
-                    HandoffPhase::Delegated(transport) => return Some(Arc::clone(transport)),
-                    HandoffPhase::Quiescing => {}
-                }
-            }
-            notified.await;
-        }
-    }
-
-    pub(crate) fn is_delegated(&self) -> bool {
-        if !self.active.load(Ordering::Acquire) {
-            return false;
-        }
-        matches!(
-            *self.phase.lock().unwrap_or_else(PoisonError::into_inner),
-            HandoffPhase::Delegated(_)
-        )
-    }
-
-    fn begin_quiesce(&self) -> Result<(), StoreError> {
-        let mut guard = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        match *guard {
-            HandoffPhase::Direct => {
-                *guard = HandoffPhase::Quiescing;
-                self.active.store(true, Ordering::Release);
-                Ok(())
-            }
-            HandoffPhase::Quiescing | HandoffPhase::Delegated(_) => {
-                Err(StoreError::RuntimeOwnerBusy)
-            }
-        }
-    }
-
-    fn commit(&self, transport: Arc<dyn DelegatedWriteTransport>) {
-        let mut guard = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = HandoffPhase::Delegated(transport);
-        self.active.store(true, Ordering::Release);
-        drop(guard);
-        self.settled.notify_waiters();
-    }
-
-    fn abort(&self) {
-        let mut guard = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = HandoffPhase::Direct;
-        self.active.store(false, Ordering::Release);
-        drop(guard);
-        self.settled.notify_waiters();
-    }
-}
 
 /// Exclusive quiesce guard held during Tier 2 SQLite writer handoff.
 ///

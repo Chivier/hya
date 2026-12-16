@@ -9,7 +9,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use crate::store::{OwnerRunId, SessionStore, StoreError};
+use crate::store::{OwnerRunId, StoreError};
 
 pub(super) struct RuntimeOwnerState {
     paths: Option<DatabasePaths>,
@@ -31,6 +31,10 @@ impl Drop for RuntimeOwnerLock {
 }
 
 impl RuntimeOwnerState {
+    pub(super) fn paths(&self) -> Option<&DatabasePaths> {
+        self.paths.as_ref()
+    }
+
     pub(super) fn memory() -> Self {
         Self {
             paths: None,
@@ -47,7 +51,7 @@ impl RuntimeOwnerState {
         }
     }
 
-    fn claim(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+    pub(super) fn claim(&self, owner: OwnerRunId) -> Result<(), StoreError> {
         let mut claim = self
             .claim
             .lock()
@@ -91,7 +95,7 @@ impl RuntimeOwnerState {
         }
     }
 
-    fn release(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+    pub(super) fn release(&self, owner: OwnerRunId) -> Result<(), StoreError> {
         let mut claim = self
             .claim
             .lock()
@@ -232,33 +236,5 @@ pub(super) fn acquire_runtime_owner_lock_with(
                 return Err(runtime_owner_lock_error(Some(path), source));
             }
         }
-    }
-}
-
-impl SessionStore {
-    /// On-disk database and runtime files, when this store is file-backed.
-    pub fn paths(&self) -> Option<&DatabasePaths> {
-        self.runtime_owner.paths.as_ref()
-    }
-
-    /// Claim this store as the runtime owner for startup recovery and Workflow control.
-    ///
-    /// File-backed stores hold an exclusive lock next to the canonical SQLite file
-    /// until explicitly released after drain or every clone of this store is dropped.
-    /// In-memory stores retain the
-    /// owner identity in the store instance. Repeating the claim with the same owner
-    /// is idempotent; a different owner is rejected while the claim is held.
-    pub fn claim_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
-        self.runtime_owner.claim(owner)
-    }
-    /// Release this store's runtime-owner claim before a successor opens it.
-    /// The caller must have quiesced all writes first.
-    pub fn release_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
-        self.runtime_owner.release(owner)
-    }
-
-    /// Require a matching runtime-owner claim before a startup-only mutation.
-    pub(crate) fn require_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
-        self.runtime_owner.require(owner)
     }
 }

@@ -6,7 +6,7 @@ use hya_domain::domain::{Envelope, Event, SessionId};
 use hya_domain::domain::{EventSeq, ProjectId};
 use sqlx::SqliteConnection;
 
-use crate::store::{SessionStore, StoreError};
+use crate::store::StoreError;
 
 /// Archive and unarchive rows of `event_log`: the exact predicate of the
 /// partial index `event_log_session_archive`, so lookups can use it.
@@ -47,6 +47,14 @@ pub(crate) struct PlacementFeed {
 }
 
 impl PlacementFeed {
+    pub(super) fn subscribe(&self, observer: &Arc<SessionPlacementObserver>) {
+        self.observers
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(observer));
+    }
+
     pub(crate) fn observed(&self) -> bool {
         self.observers.get().is_some()
     }
@@ -92,24 +100,11 @@ impl PlacementFeed {
     }
 }
 
-impl SessionStore {
-    /// Enqueue placement changes from the writer before reading a startup snapshot.
-    /// Retain the observer while subscribed. It runs under the writer's
-    /// publication barrier and must only enqueue the supplied change.
-    pub fn observe_session_placements(&self, observer: &Arc<SessionPlacementObserver>) {
-        self.placements
-            .observers
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::downgrade(observer));
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::store::SessionStore;
     use hya_domain::domain::{MessageId, PartId, SessionKind};
     use sqlx::Row as _;
 
