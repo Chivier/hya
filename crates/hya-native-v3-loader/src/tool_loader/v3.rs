@@ -73,6 +73,7 @@ pub use rpc::{Call, CallOptions, EventStager, HostRpc, Incoming, Reply, reserve_
 
 /// The native ABI major used by the C loader.
 pub const ABI_VERSION_V3: u32 = ffi::ABI_MAJOR;
+const _: () = assert!(ABI_VERSION_V3 == crate::bundle::NATIVE_ABI_MAJOR);
 
 /// Revisions implemented by the native v3 host on this platform.
 pub const ABI_V3_REVISIONS: &[(&str, u32, u32)] = if cfg!(unix) {

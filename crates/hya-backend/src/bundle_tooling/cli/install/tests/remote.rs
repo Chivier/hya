@@ -73,7 +73,7 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
         manifest.push_str("runtime: { kind: native, abi_version: 3, library: libfixture.so }\n");
         files.push(SourceFile::new(
             "libfixture.so",
-            crate::bundle_tooling::package::native_library_fixture(crate::version::TARGET),
+            crate::package_fixture::native_library_fixture(crate::version::TARGET),
         ));
         "native"
     } else {
@@ -164,7 +164,7 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
             "bundle.yaml",
             "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, encoding: protobuf, required_interfaces: [{ interface_id: 1, min_revision: 2 }] }\n",
         ),
-        SourceFile::new("libfixture.so", crate::bundle_tooling::package::native_library_fixture(&target.target)),
+        SourceFile::new("libfixture.so", crate::package_fixture::native_library_fixture(&target.target)),
     ])).unwrap();
     let path = "v2/artifacts/v3-demo-abi3.hyabundle";
     // Deliberately leave the v3 artifact absent: its requirements must reject it
@@ -213,7 +213,7 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
             "bundle.yaml",
             "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, encoding: protobuf, required_interfaces: [{ interface_id: 1, min_revision: 1 }] }\n",
         ),
-        SourceFile::new("libfixture.so", crate::bundle_tooling::package::native_library_fixture(&target.target)),
+        SourceFile::new("libfixture.so", crate::package_fixture::native_library_fixture(&target.target)),
     ])).unwrap();
     let sha = hex::encode(Sha256::digest(&compatible));
     write(&root.join(path), &compatible);
@@ -335,7 +335,7 @@ async fn check_skipped_namespace_owner(cwd: &Path, standalone: &Value) {
             ),
             SourceFile::new(
                 "libfixture.so",
-                crate::bundle_tooling::package::native_library_fixture(&target.target),
+                crate::package_fixture::native_library_fixture(&target.target),
             ),
         ],
     );

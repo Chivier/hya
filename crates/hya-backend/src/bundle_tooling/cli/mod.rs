@@ -978,7 +978,8 @@ mod verify_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::bundle::prepare::prepare_package;
-    use crate::bundle_tooling::package::{native_library_fixture, validate_native_library_bytes};
+    use crate::bundle_tooling::package::validate_native_library_bytes;
+    use crate::package_fixture::native_library_fixture;
     #[tokio::test]
     async fn verify_strict_descriptors_secrets_and_native_headers() {
         let dir = tempfile::tempdir().unwrap();

@@ -22,6 +22,7 @@ ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
+sha2.workspace = true
 sevenz-rust2 = { workspace = true }
 
 [dev-dependencies]

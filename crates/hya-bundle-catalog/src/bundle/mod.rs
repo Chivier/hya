@@ -995,17 +995,23 @@ pub fn native_library_identity(b: &Bundle) -> Option<(&str, &str)> {
         })?;
     Some((lib, sha))
 }
+/// ABI accepted in prepared manifests, including offline package inspection.
+pub const NATIVE_ABI_MAJOR: u32 = 3;
+
 pub fn require_native_abi(bid: &str, major: Option<u32>) -> Res<()> {
     match major {
-        Some(3) => Ok(()),
+        Some(NATIVE_ABI_MAJOR) => Ok(()),
         Some(m @ (1 | 2)) => bail_manifest!(
             bid,
             "native ABI {m} is retired; run `hya bundle upgrade --all -y` or port the bundle using docs/developers/native-abi.md"
         ),
-        Some(m) => bail_manifest!(bid, "unsupported runtime.abi_version {m}; expected 3"),
+        Some(m) => bail_manifest!(
+            bid,
+            "unsupported runtime.abi_version {m}; expected {NATIVE_ABI_MAJOR}"
+        ),
         None => bail_manifest!(
             bid,
-            "native runtime requires explicit runtime.abi_version: 3; see docs/developers/native-abi.md"
+            "native runtime requires explicit runtime.abi_version: {NATIVE_ABI_MAJOR}; see docs/developers/native-abi.md"
         ),
     }
 }

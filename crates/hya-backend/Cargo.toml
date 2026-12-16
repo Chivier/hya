@@ -78,7 +78,6 @@ ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
-sevenz-rust2 = { workspace = true }
 sha2 = { workspace = true }
 sigstore-types = { version = "0.17", default-features = false }
 sqlx = { workspace = true }
@@ -98,6 +97,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+sevenz-rust2 = { workspace = true }
 hya-model.workspace = true
 async-trait = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }

@@ -1005,7 +1005,7 @@ fn build_archive_fixture(version: &str) -> CachedArchiveFixture {
             manifest.into_bytes(),
         )],
     );
-    let archive = crate::bundle_tooling::write_public_package(&source).unwrap();
+    let archive = hya_bundle_package::package::write_public_package(&source).unwrap();
     let sha = Sha256::digest(&archive).into();
     let prep = inspect_public_package_prepared_only(&archive).unwrap();
     let cand = BundleInstallCandidate {
@@ -1070,7 +1070,8 @@ async fn assert_archive_tier(
 async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::bundle::{BundleSource, SourceFile};
-    use crate::bundle_tooling::package::{encode_public_package, native_library_fixture};
+    use crate::package_fixture::native_library_fixture;
+    use hya_bundle_package::package::encode_public_package;
 
     let dir = tempfile::tempdir()?;
     let mut reg =
@@ -1084,7 +1085,7 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
             SourceFile::new("native/libdemo.so", bytes),
         ]
     };
-    let archive = crate::bundle_tooling::write_public_package(&BundleSource::new(
+    let archive = hya_bundle_package::package::write_public_package(&BundleSource::new(
         "test/arch",
         files(lib.clone()),
     ))?;
