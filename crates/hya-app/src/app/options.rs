@@ -12,4 +12,5 @@ pub struct RuntimeFlags {
     pub bare: bool,
     pub bundles: Option<String>,
     pub pure: bool,
+    pub trust: super::config::ProjectTrustStatus,
 }

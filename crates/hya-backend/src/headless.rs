@@ -210,16 +210,8 @@ impl HeadlessRt {
     }
 }
 
-pub(crate) fn apply_trust_override(cli: &Cli) -> crate::app::config::ProjectTrustStatus {
-    let t = cli
-        .trust
-        .as_deref()
-        .and_then(crate::app::config::ProjectTrust::parse);
-    crate::app::config::set_cli_trust_override(t);
-    t
-}
 pub(crate) fn preflight_project_trust(cli: &Cli) -> Result<()> {
-    crate::app::config::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
+    crate::app::config::preflight_trust(&std::env::current_dir()?, cli.trust_override())
 }
 
 struct JsonStream<W: Write> {

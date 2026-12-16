@@ -152,6 +152,7 @@ pub struct EngineSettings {
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
+    pub(crate) launch_trust: ProjectTrustStatus,
     pub(crate) permission_mode: RuntimePermissionMode,
 }
 #[derive(Debug)]

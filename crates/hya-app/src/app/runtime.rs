@@ -295,6 +295,7 @@ impl RuntimeConfig {
     }
 
     pub fn with_flags(mut self, flags: RuntimeFlags) -> Self {
+        self.settings.launch_trust = flags.trust;
         if flags.bare {
             self.settings
                 .set_builtin_bundles(BuiltinBundleSelection::bare());
@@ -785,6 +786,16 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
     let (permission, asks) = PermissionPlane::new(PermissionPolicy::with_mode(process_model));
+    if settings.launch_trust.is_some() {
+        let store = match settings.permissions_store.take() {
+            Some(store) => store,
+            None => Arc::new(config::PermissionsStore::with_preset(
+                config::path_for_config(&settings.resolved_config_file())?,
+                settings.file.permission_preset.clone(),
+            )?),
+        };
+        settings.permissions_store = Some(store.for_launch(settings.launch_trust));
+    }
     let permissions = settings
         .permissions_store
         .as_ref()
@@ -1102,6 +1113,90 @@ mod tests {
     use super::*;
 
     use hya_store::store::SessionStore;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_launches_keep_separate_trust_across_policy_reloads() -> anyhow::Result<()> {
+        use config::ProjectTrust::{All, Limited};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("permissions.toml");
+        let write_trust = |level| {
+            std::fs::write(
+                &path,
+                format!(
+                    "schema_version = 1\n[projects.'{}']\ntrust = '{level}'\n",
+                    root.display()
+                ),
+            )
+        };
+        write_trust("limited")?;
+        let store = Arc::new(config::PermissionsStore::open(path.clone())?);
+        let start = |trust| {
+            let mut runtime =
+                offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default());
+            runtime.settings.permissions_store = Some(store.clone());
+            let runtime = runtime.with_flags(RuntimeFlags {
+                trust,
+                pure: true,
+                bare: true,
+                ..Default::default()
+            });
+            async move {
+                let log = SessionStore::connect_memory().await?;
+                PreparedServer::build(log, runtime).await
+            }
+        };
+        let (mut elevated, mut restricted, mut configured) =
+            tokio::try_join!(start(Some(All)), start(Some(Limited)), start(None))?;
+        let roots = std::slice::from_ref(&root);
+        let trust = |app: &PreparedServer<SessionStore>| -> anyhow::Result<_> {
+            let snapshot = app.built.catalog_refresh().permissions_snapshot()?;
+            Ok(config::runtime_roots_trust(&snapshot, roots))
+        };
+        assert_eq!(trust(&elevated)?.trusted_all_roots, roots);
+        assert!(trust(&restricted)?.trusted_all_roots.is_empty());
+        assert!(trust(&configured)?.trusted_all_roots.is_empty());
+        assert!(
+            config::effective_roots_trust(
+                elevated
+                    .built
+                    .catalog_refresh()
+                    .permissions_snapshot()?
+                    .as_ref(),
+                roots,
+            )
+            .trusted_all_roots
+            .is_empty()
+        );
+
+        write_trust("all")?;
+        assert_eq!(trust(&configured)?.trusted_all_roots, roots);
+        assert!(trust(&restricted)?.trusted_all_roots.is_empty());
+        write_trust("none")?;
+        for app in [&elevated, &restricted, &configured] {
+            assert!(trust(app)?.has_blocked);
+            assert!(
+                app.built
+                    .engine()
+                    .validate_scope_trust(&root, roots)
+                    .is_err()
+            );
+        }
+        // An unrecognized key must not inject a decision or erase the last valid denial.
+        std::fs::write(&path, "schema_version = 1\nlaunch_trust = 'all'\n")?;
+        assert!(config::PermissionsStore::open(path.clone()).is_err());
+        assert!(trust(&elevated)?.has_blocked);
+        write_trust("limited")?;
+        assert_eq!(trust(&elevated)?.trusted_all_roots, roots);
+        assert!(trust(&configured)?.trusted_all_roots.is_empty());
+        assert!(trust(&restricted)?.trusted_all_roots.is_empty());
+        tokio::try_join!(
+            elevated.built.shutdown(),
+            restricted.built.shutdown(),
+            configured.built.shutdown()
+        )?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_startup_releases_runtime_owner() {

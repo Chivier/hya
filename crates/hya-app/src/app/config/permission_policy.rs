@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, ensure};
@@ -20,7 +20,6 @@ use ProjectTrust as PT;
 
 pub(crate) const DEFAULT_PERMISSIONS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/permissions.json\nschema_version = 1\n";
-static CLI_TRUST: RwLock<ProjectTrustStatus> = RwLock::new(None);
 
 fn parse_mode<'de, D: Deserializer<'de>>(d: D) -> Result<PM, D::Error> {
     let s = String::deserialize(d)?;
@@ -34,9 +33,12 @@ fn opt_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PM>, D::Error> {
     parse_mode(d).map(Some)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsFile {
+    /// Attached only to a launch-local snapshot. Never accepted from the file.
+    #[serde(skip)]
+    launch_trust: ProjectTrustStatus,
     pub schema_version: u32,
     // An explicit "default" must win over a non-interactive fallback.
     #[serde(default, deserialize_with = "opt_mode")]
@@ -58,7 +60,7 @@ pub struct PermissionsFile {
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectPermissionsConfig>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PermissionPresetConfig {
     #[serde(deserialize_with = "opt_mode")]
@@ -69,7 +71,7 @@ pub(crate) struct PermissionPresetConfig {
     pub allow: Vec<String>,
     pub additional_directories: Vec<PathBuf>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectPermissionsConfig {
     pub trust: ProjectTrustStatus,
@@ -158,13 +160,6 @@ impl PermissionsFile {
         }
         Ok(out)
     }
-}
-
-pub fn set_cli_trust_override(t: ProjectTrustStatus) {
-    *CLI_TRUST.write().unwrap_or_else(|e| e.into_inner()) = t;
-}
-pub(crate) fn cli_trust_override() -> ProjectTrustStatus {
-    *CLI_TRUST.read().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) fn project_key(path: &Path) -> anyhow::Result<String> {
@@ -264,7 +259,7 @@ pub fn effective_roots_trust(f: &PermissionsFile, roots: &[PathBuf]) -> RootsTru
     roots_trust(f, roots, None)
 }
 pub fn runtime_roots_trust(f: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
-    roots_trust(f, roots, cli_trust_override())
+    roots_trust(f, roots, f.launch_trust)
 }
 
 fn roots_trust(f: &PermissionsFile, roots: &[PathBuf], ov: ProjectTrustStatus) -> RootsTrust {
@@ -292,7 +287,7 @@ fn roots_trust(f: &PermissionsFile, roots: &[PathBuf], ov: ProjectTrustStatus) -
 }
 
 pub(crate) fn path_is_blocked(f: &PermissionsFile, path: &Path) -> anyhow::Result<bool> {
-    Ok(cli_trust_override() == Some(PT::None)
+    Ok(f.launch_trust == Some(PT::None)
         || recorded_trust(f, &canonical_path(path)?) == Some(PT::None))
 }
 
@@ -479,7 +474,7 @@ pub(super) fn validate(f: &PermissionsFile) -> anyhow::Result<()> {
     compile(spec).map(|_| ())
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Stamp(Option<SystemTime>, [u8; 32]);
 fn stamp(meta: Option<fs::Metadata>, raw: &str) -> Stamp {
     Stamp(
@@ -532,6 +527,21 @@ impl PermissionsStore {
             state: Mutex::new((Some(stamp(meta, &raw)), Arc::new(snap), None)),
         })
     }
+    /// Fork the active snapshot only for a different launch decision. Keep
+    /// the last valid rules even when the file currently has a parse error.
+    pub(crate) fn for_launch(self: &Arc<Self>, trust: ProjectTrustStatus) -> Arc<Self> {
+        let state = self.lock();
+        if state.1.launch_trust == trust {
+            return Arc::clone(self);
+        }
+        let mut snapshot = (*state.1).clone();
+        snapshot.launch_trust = trust;
+        Arc::new(Self {
+            path: self.path.clone(),
+            preset: self.preset.clone(),
+            state: Mutex::new((state.0.clone(), Arc::new(snapshot), state.2.clone())),
+        })
+    }
     pub fn snapshot(&self) -> Arc<PermissionsFile> {
         self.lock().1.clone()
     }
@@ -555,7 +565,8 @@ impl PermissionsStore {
             return Ok(false);
         }
         match parse_validated(&raw, &self.path, self.preset.as_deref()) {
-            Ok(f) => {
+            Ok(mut f) => {
+                f.launch_trust = st.1.launch_trust;
                 (st.1, st.2) = (Arc::new(f), None);
                 Ok(true)
             }

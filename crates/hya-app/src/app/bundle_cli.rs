@@ -93,6 +93,7 @@ async fn invoke_offline(
             &cwd,
             &roots,
             flags.pure || sel.is_bare(),
+            flags.trust,
         )?,
     };
     #[cfg(unix)]
@@ -169,6 +170,7 @@ fn build_read_only_scope_snapshot(
     cwd: &Path,
     roots: &[PathBuf],
     pure: bool,
+    launch_trust: super::config::ProjectTrustStatus,
 ) -> anyhow::Result<ScopeCatalogSnapshot> {
     let mut diags: Vec<String> = active
         .unreadable
@@ -181,9 +183,11 @@ fn build_read_only_scope_snapshot(
             .iter()
             .map(|(_, warning)| warning.clone()),
     );
-    let perms =
-        crate::app::config::PermissionsStore::open(crate::app::config::active_permissions_path()?)?
-            .snapshot();
+    let perms = std::sync::Arc::new(super::config::PermissionsStore::open(
+        super::config::active_permissions_path()?,
+    )?)
+    .for_launch(launch_trust)
+    .snapshot();
     let trust = crate::app::config::permissions_file::runtime_roots_trust(&perms, roots);
     anyhow::ensure!(
         !trust.has_blocked && !crate::app::config::permissions_file::path_is_blocked(&perms, cwd)?,

@@ -280,11 +280,17 @@ cli_enums! {
 pub(crate) type Cli = Root<Command>;
 
 impl Cli {
+    pub(crate) fn trust_override(&self) -> crate::app::config::ProjectTrustStatus {
+        self.trust
+            .as_deref()
+            .and_then(crate::app::config::ProjectTrust::parse)
+    }
     pub(crate) fn run_flags(&self) -> anyhow::Result<crate::app::RunFlags> {
         Ok(crate::app::RunFlags {
             model: merge_model_effort(self.model.clone(), self.effort.clone())?,
             yolo: self.yolo,
             runtime: crate::app::RuntimeFlags {
+                trust: self.trust_override(),
                 bare: self.bare,
                 bundles: self.bundles.clone(),
                 pure: self.pure,

@@ -221,8 +221,6 @@ async fn run_bundle_command(
     validate_flag_caps(&cli, label, route.flag_caps())?;
     if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
         headless::preflight_project_trust(&cli)?;
-    } else {
-        headless::apply_trust_override(&cli);
     }
     let flags = cli.run_flags()?;
     if let bundle_cli::Route::Api {
@@ -315,6 +313,7 @@ fn run(mut cli: Cli, rt: Option<tokio::runtime::Runtime>) -> Result<()> {
 
 async fn run_async(mut cli: Cli) -> Result<()> {
     let rt_flags = || app::RuntimeFlags {
+        trust: None,
         bare: cli.bare,
         bundles: cli.bundles.clone(),
         pure: cli.pure,
