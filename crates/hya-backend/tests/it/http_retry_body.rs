@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn serializes_once_across_oauth_and_engine_round_retries() {
     let (route, requests) = oauth_round_retry_route("fixture").await;
-    let router = Arc::new(ProviderRouter::new().with_http(Arc::new(route)));
+    let router = Arc::new(ProviderRouter::new().with(Arc::new(route)));
     let engine = support::engine_with_router_and_runtime(
         router,
         support::builtin_test_runtime(),

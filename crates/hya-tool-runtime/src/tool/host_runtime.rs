@@ -18,8 +18,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-pub use crate::provider::ProviderAccountCandidate;
 use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource};
+pub use hya_model::provider::ProviderAccountCandidate;
 
 pub const SIDECAR_LOST: &str = "sidecar lost";
 pub const SHELL_COMMAND: &str = "!";

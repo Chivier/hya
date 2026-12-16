@@ -69,7 +69,7 @@ pub trait ModelHost: Send + Sync {
         m: &'a ModelRef,
         msgs: &'a [Message],
     ) -> BoxFuture<'a, Result<Option<String>, ToolError>>;
-    fn model_cost(&self, _model: &ModelRef) -> Option<crate::provider::ModelCost> {
+    fn model_cost(&self, _model: &ModelRef) -> Option<hya_model::provider::ModelCost> {
         None
     }
     fn summarize_window<'a>(

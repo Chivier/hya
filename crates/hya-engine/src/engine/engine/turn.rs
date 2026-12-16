@@ -42,7 +42,7 @@ use crate::engine::prompt::{
 use crate::engine::runtime_registry::{BundleSourceIdentity, CompiledResourceView};
 use crate::engine::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
 use crate::engine::{AgentResourcePolicy, TurnBinding};
-use crate::provider::http::RequestBodyCache;
+use crate::provider::RequestBodyCache;
 use crate::provider::router::{BatchEventStream, CompletionRequestView, ResolvedRoute};
 use crate::provider::{
     Capabilities, CompletionRequest, ProviderError, ProviderRetryClass, ProviderRouter,

@@ -8,7 +8,7 @@ use hya_domain::domain::{
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
-const INVALID_ARGUMENTS: &str = "invalid_json_arguments";
+use crate::provider::INVALID_ARGUMENTS;
 
 pub struct ToolResult<'a> {
     pub text: String,
@@ -69,10 +69,7 @@ pub fn tool_input(state: &ToolPartState) -> &Value {
     }
 }
 
-#[must_use]
-pub fn invalid_tool_arguments(input: &Value) -> Option<&str> {
-    input.get(INVALID_ARGUMENTS)?.get("error")?.as_str()
-}
+pub use crate::provider::invalid_tool_arguments;
 
 #[must_use]
 pub fn wire_tool_call_id<'a>(

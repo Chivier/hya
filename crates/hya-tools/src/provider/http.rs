@@ -28,7 +28,7 @@ pub use super::route::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
     CredentialResolver, ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig,
 };
-pub use crate::provider::router::BatchEventStream;
+pub use crate::provider::{RequestBodyCache, router::BatchEventStream};
 use crate::provider::{
     router::CompletionRequestView, stream_error::classify_error_frame, wire::push_coalesced, *,
 };
@@ -70,7 +70,7 @@ struct PreparedRequest {
     body: Bytes,
 }
 #[derive(Default)]
-pub struct RequestBodyCache {
+struct HttpRequestCache {
     prepared: Vec<(Arc<()>, BTreeMap<String, String>, PreparedRequest)>,
     tool_revision: Option<u64>,
     host_encoders: Vec<HostEncoderCache>,
@@ -166,15 +166,15 @@ enum HttpBody<'a> {
     },
 }
 
-impl RequestBodyCache {
-    pub fn invalidate_from(&mut self, n: usize) {
+impl RequestCacheEntry for HttpRequestCache {
+    fn invalidate_from(&mut self, n: usize) {
         for e in &mut self.host_encoders {
             e.unchanged = e.unchanged.min(n);
             e.prepared = None;
         }
     }
 
-    pub fn begin_request(&mut self, n: usize, rev: Option<u64>) {
+    fn begin_request(&mut self, n: usize, rev: Option<u64>) {
         self.prepared.clear();
         self.invalidate_from(n);
         self.tool_revision = rev;
@@ -315,6 +315,7 @@ impl HttpProvider {
         req: &mut CompletionRequest,
         cache: Option<&mut RequestBodyCache>,
     ) -> Result<PreparedRequest, ProviderError> {
+        let cache = cache.and_then(RequestBodyCache::for_adapter::<HttpRequestCache>);
         let served = self
             .route
             .served_model_name(&req.model)
@@ -483,6 +484,7 @@ impl HttpProvider {
             resolved.credential.as_ref(),
             resolved.session_headers,
         );
+        let cache = cache.and_then(RequestBodyCache::for_adapter::<HttpRequestCache>);
         let (mut temp, tool_rev);
         let entry = if let Some(c) = cache {
             tool_rev = c.tool_revision;
@@ -889,6 +891,24 @@ impl Provider for HttpProvider {
 
     fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
         self.accounts.candidates()
+    }
+
+    async fn stream_batches(
+        &self,
+        req: CompletionRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        HttpProvider::stream_batches(self, req, s, m).await
+    }
+
+    async fn stream_view(
+        &self,
+        view: CompletionRequestView<'_>,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        HttpProvider::stream_view(self, view, s, m).await
     }
 
     async fn stream(

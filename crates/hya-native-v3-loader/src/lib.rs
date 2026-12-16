@@ -6,7 +6,7 @@ pub mod tool_loader;
 #[cfg(test)]
 pub(crate) use hya_engine::engine;
 pub(crate) use hya_store::{bundle, store};
-pub(crate) use hya_tools::tool;
+pub(crate) use hya_tool_runtime::tool;
 pub(crate) use hya_version as version;
 
 #[cfg(test)]

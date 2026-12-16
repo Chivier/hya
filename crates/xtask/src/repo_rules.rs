@@ -53,6 +53,8 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-native-v3-loader",
         "hya-relay-net",
         "hya-store",
+        "hya-model",
+        "hya-tool-runtime",
         "hya-tools",
         "hya-version",
     ] {
@@ -128,7 +130,14 @@ fn protocol_helpers_are_independent() {
 
 #[test]
 fn core_crates_do_not_build_the_native_transport() {
-    for package in ["hya-store", "hya-tools", "hya-daemon", "hya-engine"] {
+    for package in [
+        "hya-store",
+        "hya-model",
+        "hya-tool-runtime",
+        "hya-tools",
+        "hya-daemon",
+        "hya-engine",
+    ] {
         let dependencies = normal_dependencies(package);
         assert!(
             dependencies.contains("hya-domain"),
@@ -146,6 +155,26 @@ fn core_crates_do_not_build_the_native_transport() {
                             | "hya-backend"
                     ),
                 "{package} depends on {name} through its normal dependency graph"
+            );
+        }
+    }
+}
+
+#[test]
+fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
+    for package in [
+        "hya-model",
+        "hya-tool-runtime",
+        "hya-engine",
+        "hya-native-v3-loader",
+    ] {
+        for dependency in normal_dependencies(package) {
+            assert!(
+                !matches!(
+                    dependency.as_str(),
+                    "hya-tools" | "reqwest" | "rquickjs" | "oxc_parser"
+                ),
+                "{package} pulled in implementation {dependency}"
             );
         }
     }
@@ -183,7 +212,7 @@ fn native_loader_is_assembled_outside_the_engine() {
     for (name, imports) in [
         (
             "hya-native-v3-loader",
-            &["hya-native-v3-wire", "hya-tools"][..],
+            &["hya-native-v3-wire", "hya-tool-runtime"][..],
         ),
         ("hya-backend", &["hya-native-v3-loader"][..]),
     ] {

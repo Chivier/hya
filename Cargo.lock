@@ -1779,7 +1779,9 @@ dependencies = [
  "gif",
  "hashlink",
  "hya-domain",
+ "hya-model",
  "hya-store",
+ "hya-tool-runtime",
  "hya-tools",
  "hya-version",
  "image-webp",
@@ -1810,6 +1812,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-model"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hya-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "hya-native-v3-loader"
 version = "0.0.0"
 dependencies = [
@@ -1818,9 +1833,10 @@ dependencies = [
  "hya-abi-v3-conformance",
  "hya-domain",
  "hya-engine",
+ "hya-model",
  "hya-native-v3-wire",
  "hya-store",
- "hya-tools",
+ "hya-tool-runtime",
  "hya-version",
  "libc",
  "prost",
@@ -1972,13 +1988,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-tool-runtime"
+version = "0.0.0"
+dependencies = [
+ "brush-parser",
+ "futures",
+ "hya-domain",
+ "hya-model",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smallvec",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "hya-tools"
 version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "async-trait",
  "base64 0.22.1",
- "brush-parser",
  "bytes",
  "chrono",
  "eventsource-stream",
@@ -1989,6 +2025,8 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "hya-domain",
+ "hya-model",
+ "hya-tool-runtime",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -2003,7 +2041,6 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "rcgen",
- "regex",
  "reqwest",
  "rquickjs",
  "rustls",
@@ -2012,7 +2049,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smallvec",
  "tempfile",
  "thiserror",
  "tokio",

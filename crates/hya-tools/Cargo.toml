@@ -16,7 +16,6 @@ workspace = true
 allocator-api2 = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-brush-parser = "0.5"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 eventsource-stream = { workspace = true }
@@ -26,6 +25,8 @@ futures-io = { workspace = true }
 hashbrown = { workspace = true }
 httpdate = { workspace = true }
 hya-domain.workspace = true
+hya-model.workspace = true
+hya-tool-runtime.workspace = true
 hya-version = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
@@ -37,7 +38,6 @@ oxc_parser = { workspace = true }
 oxc_semantic = { workspace = true }
 oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
-regex = { workspace = true }
 reqwest = { workspace = true }
 rquickjs = { workspace = true }
 rustls = { workspace = true }
@@ -46,7 +46,6 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-smallvec = "1"
 tempfile = "3"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

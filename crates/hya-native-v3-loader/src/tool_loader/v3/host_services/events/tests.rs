@@ -11,7 +11,7 @@ async fn bundle_event_subscription_never_sees_compaction_progress() {
     let agents = AgentCatalog::new(Arc::new(crate::bundle::BundleCatalog::default())).unwrap();
     let engine = SessionEngine::new(
         crate::store::SessionStore::connect_memory().await.unwrap(),
-        Arc::new(hya_tools::provider::ProviderRouter::new()),
+        Arc::new(hya_model::provider::ProviderRouter::new()),
         Arc::new(RuntimeRegistry::new(
             ToolRegistry::default(),
             Arc::new(agents),

@@ -1,4 +1,5 @@
 use super::*;
+use async_trait::async_trait;
 use futures::stream;
 use hya_domain::domain::{FinishReason, Part, PartId, Role};
 

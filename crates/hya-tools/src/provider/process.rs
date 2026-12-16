@@ -945,6 +945,15 @@ impl Provider for ProcessProvider {
         self.accounts.candidates()
     }
 
+    async fn stream_batches(
+        &self,
+        req: CompletionRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        ProcessProvider::stream_batches(self, req, s, m).await
+    }
+
     async fn stream(
         &self,
         req: CompletionRequest,

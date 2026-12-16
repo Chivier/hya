@@ -6,8 +6,9 @@ extern crate self as hya_engine;
 pub mod core_kernel;
 pub mod engine;
 
+pub(crate) use hya_model::provider;
 pub(crate) use hya_store::{bundle, store};
-pub(crate) use hya_tools::{provider, tool};
+pub(crate) use hya_tool_runtime::tool;
 pub(crate) use hya_version as version;
 
 #[cfg(test)]

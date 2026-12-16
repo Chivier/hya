@@ -1,130 +1,35 @@
 use crate::provider::{
     Capabilities, CompactedWindow, CompletionRequest, EventStream, Provider,
     ProviderCatalogSnapshot, ProviderError, ProviderModel, ReasoningEffort, ReasoningReplayPolicy,
-    http::{HttpProvider, RequestBodyCache},
     preflight,
 };
-use futures::{
-    StreamExt as _,
-    future::Either,
-    stream::{BoxStream, iter},
-};
-use hya_domain::domain::{Event, Message, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{Message, MessageId, ModelRef, SessionId};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
 };
 
-pub type BatchEventStream = BoxStream<'static, Result<Vec<Event>, ProviderError>>;
+pub use super::{BatchEventStream, CompletionRequestView};
+use futures::{StreamExt as _, future::Either, stream::iter};
+
 type RouteIndex = HashMap<String, Option<Arc<ResolvedRoute>>>;
 
-pub(crate) fn flatten_batches(stream: BatchEventStream) -> EventStream {
+pub fn flatten_batches(stream: BatchEventStream) -> EventStream {
     Box::pin(stream.flat_map(|i| match i {
         Ok(e) => Either::Left(iter(e.into_iter().map(Ok))),
         Err(e) => Either::Right(iter(std::iter::once(Err(e)))),
     }))
 }
 
-pub struct CompletionRequestView<'a> {
-    request: &'a mut CompletionRequest,
-    model: &'a ModelRef,
-    reasoning: Option<ReasoningEffort>,
-    body_cache: Option<&'a mut RequestBodyCache>,
-    account_selector: Option<String>,
-    skip_transient_retry: bool,
-}
-
-impl<'a> CompletionRequestView<'a> {
-    pub fn new(
-        request: &'a mut CompletionRequest,
-        model: &'a ModelRef,
-        reasoning: Option<ReasoningEffort>,
-    ) -> Self {
-        let account_selector = request.account_selector.clone();
-        let skip_transient_retry = request.skip_transient_retry;
-        Self {
-            request,
-            model,
-            reasoning,
-            body_cache: None,
-            account_selector,
-            skip_transient_retry,
-        }
-    }
-    #[must_use]
-    pub fn with_body_cache(mut self, c: &'a mut RequestBodyCache) -> Self {
-        self.body_cache = Some(c);
-        self
-    }
-    #[must_use]
-    pub fn with_account_selector(mut self, selector: Option<String>) -> Self {
-        self.account_selector = selector;
-        self
-    }
-    #[must_use]
-    pub fn with_skip_transient_retry(mut self, skip: bool) -> Self {
-        self.skip_transient_retry = skip;
-        self
-    }
-    pub fn model(&self) -> &ModelRef {
-        self.model
-    }
-    pub fn request(&self) -> &CompletionRequest {
-        self.request
-    }
-    pub fn account_selector(&self) -> Option<&str> {
-        self.account_selector.as_deref()
-    }
-    pub fn skip_transient_retry(&self) -> bool {
-        self.skip_transient_retry
-    }
-    pub(crate) fn into_host_parts(
-        self,
-    ) -> (
-        &'a CompletionRequest,
-        &'a ModelRef,
-        Option<ReasoningEffort>,
-        Option<&'a mut RequestBodyCache>,
-        Option<String>,
-        bool,
-    ) {
-        (
-            self.request,
-            self.model,
-            self.reasoning,
-            self.body_cache,
-            self.account_selector,
-            self.skip_transient_retry,
-        )
-    }
-    pub(crate) fn encode<T>(
-        self,
-        f: impl FnOnce(&mut CompletionRequest, Option<&mut RequestBodyCache>) -> T,
-    ) -> T {
-        let req = self.request;
-        let (m, r, mo, h) = (
-            std::mem::replace(&mut req.model, self.model.clone()),
-            std::mem::replace(&mut req.reasoning, self.reasoning),
-            req.max_output_tokens,
-            req.headers.clone(),
-        );
-        let res = f(req, self.body_cache);
-        (req.model, req.reasoning, req.max_output_tokens, req.headers) = (m, r, mo, h);
-        res
-    }
-}
-
 #[derive(Default, Clone)]
 pub struct ProviderRouter {
     providers: Vec<Arc<dyn Provider>>,
-    http: HashMap<usize, Arc<HttpProvider>>,
     catalog_snapshot: Option<Arc<ProviderCatalogSnapshot>>,
     routes: Arc<RwLock<RouteIndex>>,
 }
 
 pub struct ResolvedRoute {
     provider: Arc<dyn Provider>,
-    http: Option<Arc<HttpProvider>>,
     caps: Capabilities,
     tool_images: bool,
     replay: ReasoningReplayPolicy,
@@ -150,9 +55,9 @@ impl ProviderRouter {
         self.routes = Arc::default();
         self
     }
+    /// Compatibility alias. Registration and batch dispatch are transport independent.
     #[must_use]
-    pub fn with_http(mut self, p: Arc<HttpProvider>) -> Self {
-        self.http.insert(self.providers.len(), Arc::clone(&p));
+    pub fn with_http<P: Provider + 'static>(self, p: Arc<P>) -> Self {
         self.with(p)
     }
     #[must_use]
@@ -199,15 +104,7 @@ impl ProviderRouter {
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&dyn Provider) -> bool) {
-        let mut http = std::mem::take(&mut self.http);
-        for (i, p) in std::mem::take(&mut self.providers).into_iter().enumerate() {
-            if keep(p.as_ref()) {
-                if let Some(r) = http.remove(&i) {
-                    self.http.insert(self.providers.len(), r);
-                }
-                self.providers.push(p);
-            }
-        }
+        self.providers.retain(|p| keep(p.as_ref()));
         (self.catalog_snapshot, self.routes) = (None, Arc::default());
     }
 
@@ -221,14 +118,13 @@ impl ProviderRouter {
         {
             return r.clone();
         }
-        let found = self.providers.iter().enumerate().find_map(|(i, p)| {
+        let found = self.providers.iter().find_map(|p| {
             let caps = p.capabilities(model)?;
             Some(Arc::new(ResolvedRoute {
                 tool_images: p.sends_tool_images(&caps),
                 replay: p.reasoning_replay_policy(),
                 reasoning_default: p.reasoning_default(model),
                 provider: Arc::clone(p),
-                http: self.http.get(&i).cloned(),
                 caps,
             }))
         });
@@ -333,16 +229,7 @@ impl ResolvedRoute {
         s: SessionId,
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        let req = self.prepare(req)?;
-        if let Some(http) = &self.http {
-            return http.stream_batches(req, s, m).await;
-        }
-        Ok(Box::pin(
-            self.provider
-                .stream(req, s, m)
-                .await?
-                .map(|i| i.map(|e| vec![e])),
-        ))
+        self.provider.stream_batches(self.prepare(req)?, s, m).await
     }
 
     pub async fn stream_view(
@@ -351,31 +238,11 @@ impl ResolvedRoute {
         s: SessionId,
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        preflight(&self.caps, view.request)?;
+        preflight(&self.caps, view.request())?;
         if !self.caps.reasoning_request {
-            view.reasoning = None;
+            view.clear_reasoning();
         }
-        if let Some(http) = &self.http {
-            return http.stream_view(view, s, m).await;
-        }
-        let mut req = view.request.clone();
-        (
-            req.model,
-            req.reasoning,
-            req.account_selector,
-            req.skip_transient_retry,
-        ) = (
-            view.model.clone(),
-            view.reasoning,
-            view.account_selector,
-            view.skip_transient_retry,
-        );
-        Ok(Box::pin(
-            self.provider
-                .stream(req, s, m)
-                .await?
-                .map(|i| i.map(|e| vec![e])),
-        ))
+        self.provider.stream_view(view, s, m).await
     }
 
     pub async fn compact(

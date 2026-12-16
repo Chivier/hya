@@ -30,6 +30,8 @@ hya-proto-build = { path = "crates/hya-proto-build" }
 hya-protojson = { path = "crates/hya-protojson" }
 hya-relay-net = { path = "crates/hya-relay-net" }
 hya-store = { path = "crates/hya-store" }
+hya-model = { path = "crates/hya-model" }
+hya-tool-runtime = { path = "crates/hya-tool-runtime" }
 hya-tools = { path = "crates/hya-tools" }
 hya-version = { path = "crates/hya-version" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---

@@ -135,22 +135,8 @@ pub(crate) struct ProviderRebuild {
     pub configured: BTreeSet<String>,
     pub discovery: BTreeMap<String, DiscoveryResult>,
 }
-enum PlannedRoute {
-    Http(Arc<HttpProvider>),
-    Process(Arc<crate::provider::ProcessProvider>),
-}
-
-impl PlannedRoute {
-    fn catalog(&self) -> Vec<ProviderModel> {
-        match self {
-            Self::Http(h) => crate::provider::Provider::catalog(h.as_ref()),
-            Self::Process(p) => crate::provider::Provider::catalog(p.as_ref()),
-        }
-    }
-}
-
 struct Plan {
-    routes: Vec<PlannedRoute>,
+    routes: Vec<Arc<dyn crate::provider::Provider>>,
     models: Vec<ProviderModel>,
     state: ProviderCatalogState,
 }
@@ -1352,7 +1338,7 @@ fn build_route(
     kinds: &ProviderKinds,
     ms: Vec<ModelEntry>,
     sh: bool,
-) -> anyhow::Result<PlannedRoute> {
+) -> anyhow::Result<Arc<dyn crate::provider::Provider>> {
     // A model can override the provider's default protocol.
     require_endpoint(kinds, &p.id, pr.kind(), &p.base_url).map_err(anyhow::Error::msg)?;
     let pc = p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache());
@@ -1423,7 +1409,7 @@ fn build_route(
         }))
     };
     macro_rules! finish {
-        ($route:expr, $variant:ident) => {{
+        ($route:expr) => {{
             let mut r = $route
                 .with_models(models)
                 .with_prompt_cache(pc)
@@ -1443,7 +1429,7 @@ fn build_route(
                     }))
                     .with_account_lister(Arc::new(move || live.list_candidates()));
             }
-            Ok(PlannedRoute::$variant(Arc::new(r)))
+            Ok(Arc::new(r))
         }};
     }
 
@@ -1456,7 +1442,7 @@ fn build_route(
             cred.route(),
             [],
         );
-        return finish!(r, Process);
+        return finish!(r);
     }
     let mut r = if kinds
         .protocol("openai")
@@ -1470,7 +1456,7 @@ fn build_route(
     if let Some(c) = kinds.host_codec(r.kind()) {
         r = r.with_host_codec(c.clone());
     }
-    finish!(r, Http)
+    finish!(r)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1985,10 +1971,7 @@ fn splice(
     };
     for p in plans {
         for r in p.routes {
-            router = match r {
-                PlannedRoute::Http(h) => router.with_http(h),
-                PlannedRoute::Process(pr) => router.with(pr),
-            };
+            router = router.with(r);
         }
     }
     if offline {
