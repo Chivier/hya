@@ -3,9 +3,11 @@ mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
 mod events;
+mod hook_captures;
 mod host_runtime;
 mod lineage;
 mod locks;
+mod observers;
 mod permissions;
 mod pinned;
 #[cfg(test)]
@@ -274,7 +276,7 @@ pub struct SessionEngine {
     bus: EventBus,
     token_accounting: TokenAccounting,
     hooks: Arc<HookChain>,
-    session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
+    session_bundle_hooks: Arc<hook_captures::SessionHookMap>,
     transient_state: host_runtime::TransientState,
     staged_events: host_runtime::StagedEvents,
     tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
@@ -285,7 +287,7 @@ pub struct SessionEngine {
     stream_governor: Arc<stream_governor::StreamGovernor>,
     permission_mode_revisions: permissions::ModeRevisions,
     round_retry_waits: &'static [Duration],
-    event_observers: Arc<events::EventObserverDispatcher>,
+    event_observers: Arc<observers::EventObserverDispatcher>,
     job_sink: Arc<std::sync::OnceLock<Arc<dyn crate::tool::jobs::JobSink>>>,
 }
 
@@ -431,7 +433,7 @@ impl SessionEngine {
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
-            event_observers: Arc::new(events::EventObserverDispatcher::new()),
+            event_observers: Arc::new(observers::EventObserverDispatcher::new()),
             job_sink: Arc::default(),
         }
     }
