@@ -789,3 +789,95 @@ fn provider_setup_and_sign_in_views_work_without_a_server() {
     assert!(result.provider.is_some());
     assert_eq!(result.models, ["first"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_respects_busy_runs_dropped_claims_and_late_writes() -> anyhow::Result<()> {
+    use hya_api::v2 as pb;
+    use hya_app::app::{
+        HostControls,
+        runs::RunRegistry,
+        service_storage::ServiceStorage,
+        sessions::{DefaultAgent, SessionDefaults, Sessions, retention::ReapPlan},
+    };
+
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let services = ServiceStorage::from(journal.clone());
+    let runs = RunRegistry::default();
+    let scratch = tempfile::tempdir()?;
+    let defaults = SessionDefaults {
+        fallback: &app.agent,
+        preferred: &DefaultAgent::default(),
+        models: None,
+        scratch_root: Some(scratch.path()),
+    };
+    let commands = Sessions {
+        engine: &engine,
+        controls: &HostControls::new(services.clone()),
+        runs: &runs,
+        storage: &services,
+    };
+    let create = |temp_chat: bool, ephemeral: bool| {
+        commands.create(
+            pb::CreateSessionRequest {
+                kind: pb::SessionKind::Temporary as i32,
+                temp_chat,
+                ephemeral,
+                ..Default::default()
+            },
+            &defaults,
+            |_| {},
+        )
+    };
+    let chat = create(true, false).await.unwrap();
+    let idle = create(false, true).await.unwrap();
+    let plain = create(false, false).await.unwrap();
+    let mut hints = HashSet::new();
+    commands
+        .scan_unwatched(|s| {
+            hints.insert(s);
+        })
+        .await;
+    assert_eq!(hints, HashSet::from([chat, idle]));
+    assert!(matches!(
+        commands.prepare_reap(chat).await?,
+        ReapPlan::TemporaryChat
+    ));
+    assert!(matches!(
+        commands.prepare_reap(plain).await?,
+        ReapPlan::Keep
+    ));
+    let active = runs.for_engine(&engine).start_run(idle).unwrap();
+    assert!(matches!(
+        commands.prepare_reap(idle).await?,
+        ReapPlan::Retry
+    ));
+    drop(active);
+    let pending = commands.prepare_reap(idle).await?;
+    assert!(matches!(&pending, ReapPlan::Ephemeral(_)));
+    assert!(runs.for_engine(&engine).start_run(idle).is_none());
+    drop(pending);
+    let ReapPlan::Ephemeral(stale) = commands.prepare_reap(idle).await? else {
+        anyhow::bail!("dropping a pending claim failed to release its reservation")
+    };
+    engine.set_title(idle, "Late write".into()).await?;
+    let mut invalidated = false;
+    assert!(!stale.commit(|| invalidated = true).await?);
+    assert!(!invalidated && !journal.replay(idle).await?.is_empty());
+    let fresh = create(false, true).await.unwrap();
+    let ReapPlan::Ephemeral(leaf) = commands.prepare_reap(fresh).await? else {
+        anyhow::bail!("a new unused leaf should be eligible")
+    };
+    assert!(
+        leaf.commit(|| {
+            assert!(runs.for_engine(&engine).start_run(fresh).is_none());
+            invalidated = true;
+        })
+        .await?
+    );
+    assert!(invalidated && journal.replay(fresh).await?.is_empty());
+    assert!(!journal.replay(plain).await?.is_empty());
+    app.built.shutdown().await?;
+    Ok(())
+}

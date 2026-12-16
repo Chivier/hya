@@ -1,5 +1,7 @@
 //! Session commands shared by host entry points. All writes use engine operations.
 //! Admission, placement and validation happen before the corresponding writes.
+pub mod retention;
+
 use super::{
     HostControls, PersistentAgentModelControl,
     control::{ApiError, parse_msg, parse_project, parse_session},

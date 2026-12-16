@@ -17,7 +17,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Uri, header};
 use hya_api::error::Code;
 use hya_app::app::runs::{BusyUpdate, RunRegistry};
-use hya_domain::domain::{Event, FinishCause, ProjectId, Projection, SessionId};
+use hya_domain::domain::{FinishCause, ProjectId, Projection, SessionId};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, watch};
@@ -544,7 +544,7 @@ where
 
 // --- Ephemeral Reaper ---
 
-pub(crate) use crate::app::sessions::is_temp_chat;
+use crate::app::sessions::retention::ReapPlan;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EphemeralGrace {
     pub unwatched: Duration,
@@ -676,24 +676,20 @@ fn spawn_reaper(state: SharedState) {
     let st = state.clone();
     state.spawn_background(async move {
         let scan = async {
-            let Ok(rows) = st.store().list_sessions_in(None).await else { return };
-            for r in rows {
-                let due = if r.events > 256 {
-                    st.store().replay_page(r.session, 0, 16).await.is_ok_and(|h| {
-                        h.iter().any(|e| matches!(&e.event, Event::SessionMetadataSet { metadata, .. } if is_temp_chat(Some(metadata))))
-                    })
-                } else {
-                    st.store().read_projection_core(r.session).await.is_ok_and(|p| is_temp_chat(p.session.metadata.as_ref()) || p.session.ephemeral)
-                };
-                if due { st.watchers.schedule(r.session, Wait::Startup); }
-            }
+            st.sessions()
+                .scan_unwatched(|session| st.watchers.schedule(session, Wait::Startup))
+                .await;
         };
         let drive = async {
             while let Some(c) = checks.recv().await {
                 let s = st.clone();
                 st.spawn_background(async move {
                     let g = s.ephemeral_grace;
-                    let d = match c.wait { Wait::Unwatched => g.unwatched, Wait::Unclaimed => g.unclaimed, Wait::Startup => g.startup };
+                    let d = match c.wait {
+                        Wait::Unwatched => g.unwatched,
+                        Wait::Unclaimed => g.unclaimed,
+                        Wait::Startup => g.startup,
+                    };
                     tokio::time::sleep(d).await;
                     reap(&s, c).await;
                 });
@@ -707,57 +703,42 @@ async fn reap(st: &ServerState, c: Check) {
     if !st.watchers.current(&c) {
         return;
     }
-    let Ok(p) = st.store().read_projection_core(c.session).await else {
-        st.watchers.forget(&c);
+    let pending_leaf = match st.sessions().prepare_reap(c.session).await {
+        Ok(ReapPlan::Keep) => {
+            st.watchers.forget(&c);
+            return;
+        }
+        Ok(ReapPlan::Retry) => {
+            st.watchers.schedule(c.session, Wait::Unwatched);
+            return;
+        }
+        Ok(ReapPlan::TemporaryChat) => None,
+        Ok(ReapPlan::Ephemeral(leaf)) => Some(leaf),
+        Err(error) => {
+            tracing::warn!(session = %c.session, %error, "ephemeral reap retries after an eligibility check failure");
+            st.watchers.schedule(c.session, Wait::Unwatched);
+            return;
+        }
+    };
+    // Recheck after awaiting the log. A viewer may have joined during preparation.
+    let Some(mut guard) = st.watchers.begin_reap(&c) else {
         return;
     };
-    if is_temp_chat(p.session.metadata.as_ref()) {
-        let Some(mut r) = st.watchers.begin_reap(&c) else {
-            return;
-        };
-        if st.delete_session(c.session).await.is_ok() {
-            r.2 = true;
-        } else {
-            drop(r);
-            st.watchers.schedule(c.session, Wait::Unwatched);
-        }
-    } else if p.session.ephemeral {
-        let Some(_q) = st.session_runs().reserve_quiet(c.session) else {
-            st.watchers.schedule(c.session, Wait::Unwatched);
-            return;
-        };
-        let candidate = match st.engine.prepare_ephemeral_reap(c.session).await {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => {
-                st.watchers.forget(&c);
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after an eligibility check failure");
-                st.watchers.schedule(c.session, Wait::Unwatched);
-                return;
-            }
-        };
-        let Some(mut r) = st.watchers.begin_reap(&c) else {
-            return;
-        };
-        match candidate.commit().await {
-            Ok(true) => {
-                r.2 = true;
-                st.forget_sessions(&[c.session]);
-            }
-            Ok(false) => {
-                drop(r);
-                st.watchers.schedule(c.session, Wait::Unwatched);
-            }
+    let removed = match pending_leaf {
+        None => st.delete_session(c.session).await.is_ok(),
+        Some(leaf) => match leaf.commit(|| st.forget_sessions(&[c.session])).await {
+            Ok(done) => done,
             Err(error) => {
                 tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a delete failure");
-                drop(r);
-                st.watchers.schedule(c.session, Wait::Unwatched);
+                false
             }
-        }
+        },
+    };
+    if removed {
+        guard.2 = true;
     } else {
-        st.watchers.forget(&c);
+        drop(guard);
+        st.watchers.schedule(c.session, Wait::Unwatched);
     }
 }
 

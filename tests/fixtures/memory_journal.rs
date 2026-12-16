@@ -192,8 +192,24 @@ impl SessionLifecycle for Journal {
     ) -> Result<Option<(MessageId, Vec<Envelope>)>> {
         Ok(None)
     }
-    async fn delete_session_leaf_at(&self, _: SessionId, _: EventSeq) -> Result<bool> {
-        unsupported("deletion")
+    async fn delete_session_leaf_at(&self, id: SessionId, observed: EventSeq) -> Result<bool> {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .rows
+            .get(&id)
+            .and_then(|log| log.last())
+            .map(|e| e.seq)
+            != Some(observed)
+            || state
+                .rows
+                .values()
+                .any(|log| Projection::from_events(log).session.parent == Some(id))
+        {
+            return Ok(false);
+        }
+        state.rows.remove(&id);
+        state.blobs.retain(|(session, _), _| *session != id);
+        Ok(true)
     }
     async fn delete_session_tree(&self, _: SessionId) -> Result<(bool, Vec<SessionId>)> {
         unsupported("deletion")
