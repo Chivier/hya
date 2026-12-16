@@ -58,7 +58,12 @@ cp sdk/Cargo.lock.abi sdk/Cargo.lock
 Keep the unpacked workspace together. In `abi-manifest.json`, an absent `sdk_layout`
 or a value of `1` denotes the two original crates. Layout `2` includes `hya-domain`
 as a sibling of `hya-native-v3-wire`. Layout `3` adds the [hya-bus](hya-bus.md)
-entry point. Use the corresponding archived SDK with an older host. The host checks the target, ABI major,
+entry point. The optional `sdk_features` array lists supported authoring APIs.
+Gate `Router::binary_driver` on the exact `"binary_driver"` entry. Older
+layout 3 archives omit the list and still support ordinary directory calls.
+Treat missing features as unavailable. This compile-time flag grants no runtime
+authority. The actual host must also accept the optional slot and authorize
+the operation. Use the corresponding archived SDK with an older host. The host checks the target, ABI major,
 workspace members, lock entries and resolved crate paths before building a bundle.
 Bundle source can continue to import `hya_bundle_sdk` and its existing domain paths.
 Both paths refer to the same Rust types. The host and SDK use

@@ -10,6 +10,18 @@ struct Scenario {
     args: Value,
     policy: Value,
     runs: Vec<Run>,
+    binary: Option<BinaryCase>,
+}
+
+/// The external author owns the codec and supplies known bytes in both directions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinaryCase {
+    schema_sha256: String,
+    request_hex: String,
+    provider: String,
+    revision: u32,
+    response_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +93,35 @@ agents: [{ id: build, role: main, prompt: build.md }]
         )
         .unwrap();
         refresh.refresh_explicit(&runtime).await.unwrap();
+        if let Some(case) = &scenario.binary {
+            let call = driver.run_binary(
+                BinaryDriverRequest {
+                    session: f.root,
+                    schema_sha256: hex::decode(&case.schema_sha256)
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                    payload: hex::decode(&case.request_hex).unwrap(),
+                    deadline_mono_ns: 0,
+                },
+                CancellationToken::new(),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(30), call)
+                .await
+                .unwrap();
+            if run.grant {
+                let reply = result.unwrap();
+                assert_eq!(reply.provider, case.provider);
+                assert_eq!(reply.revision, case.revision);
+                assert_eq!(reply.payload, hex::decode(&case.response_hex).unwrap());
+            } else {
+                assert!(matches!(result, Err(HostError::NotFound(_))), "{result:?}");
+            }
+            eprintln!(
+                "binary grant={} revision={} verified",
+                run.grant, case.revision
+            );
+        }
         let call = driver.run(
             DriverRequest {
                 session: f.root,
