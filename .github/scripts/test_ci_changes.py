@@ -674,6 +674,7 @@ class WorkflowTests(unittest.TestCase):
                 "hya-native-v3-wire", "hya-engine", "hya-abi-v3-conformance", "xtask",
             },
             "tests/fixtures/bundle_source.rs": {"hya-backend", "hya-store"},
+            "tests/fixtures/counting_allocator.rs": {"hya-engine", "hya-store"},
             "tests/fixtures/engine.rs": {"hya-backend", "hya-engine"},
             "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
             "tests/fixtures/store.rs": {"hya-backend", "hya-store"},
