@@ -1889,6 +1889,7 @@ dependencies = [
  "futures",
  "hya-database-paths",
  "hya-domain",
+ "hya-install-layout",
  "hya-session",
  "hya-store",
  "libc",
@@ -1979,6 +1980,17 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "hya-install-layout"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -97,7 +97,7 @@ async fn delegated_writes_distinguish_store_errors_from_unexpected_responses() {
 
 #[tokio::test]
 async fn control_socket_binds_at_the_unix_address_limit() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     // Exercise the longest legal hashed address on this platform. A
     // temporary name made by appending a suffix would fail to bind.
     let path = (1..)

@@ -52,6 +52,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-daemon",
         "hya-domain",
         "hya-engine",
+        "hya-install-layout",
         "hya-native-v3-loader",
         "hya-relay-net",
         "hya-session",
@@ -326,6 +327,16 @@ fn implementations_are_imported_via_cargo() {
         assert!(
             !source.contains("hya-native-v3-wire/src/codec.rs"),
             "{path} must use the wire crate, not compile a private copy of its codec"
+        );
+    }
+}
+
+#[test]
+fn release_layout_is_independent_of_daemon_and_database() {
+    for dep in normal_dependencies("hya-install-layout") {
+        assert!(
+            !dep.starts_with("hya-") && !dep.starts_with("sqlx") && dep != "tokio",
+            "release layout pulled in {dep}"
         );
     }
 }

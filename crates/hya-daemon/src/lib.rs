@@ -3,4 +3,4 @@
 
 pub mod discovery;
 pub mod handoff;
-pub mod install_layout;
+pub use hya_install_layout as install_layout;

@@ -18,6 +18,7 @@ arc-swap.workspace = true
 futures.workspace = true
 hya-database-paths.workspace = true
 hya-domain.workspace = true
+hya-install-layout.workspace = true
 hya-session.workspace = true
 libc.workspace = true
 serde.workspace = true

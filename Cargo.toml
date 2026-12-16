@@ -38,6 +38,7 @@ hya-relay-net = { path = "crates/hya-relay-net" }
 hya-runtime-catalog = { path = "crates/hya-runtime-catalog" }
 hya-session = { path = "crates/hya-session" }
 hya-store = { path = "crates/hya-store" }
+hya-install-layout = { path = "crates/hya-install-layout" }
 hya-model = { path = "crates/hya-model" }
 hya-tool-runtime = { path = "crates/hya-tool-runtime" }
 hya-code-mode = { path = "crates/hya-code-mode" }
