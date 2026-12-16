@@ -18,7 +18,6 @@ use hya_domain::domain::{ModelRef, ProjectId, Projection, SessionId};
 use serde_json::Value;
 
 use crate::app::commands::CatalogPlace;
-use crate::core_kernel::CoreError;
 use crate::engine::{CatalogScope, EffortSource, TurnBinding, context_file_entries};
 use crate::provider::ReasoningEffort;
 use crate::server::runtime::Wait;
@@ -114,10 +113,8 @@ pub(super) async fn reload_session(
     let req: pb::ReloadSessionRequest = body_or_default(&body)?;
     st.require_session(s).await?;
     let latest_gen = st.server_generation();
-
-    // Case 1: Session is currently pinned on a draining predecessor ($G_{old}$) while
-    // this request arrived on the active successor ($G_{new}$).
-    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+    // Only this adapter knows whether a predecessor still owns the session.
+    let (prev_gen, new_gen) = if let Some(peer) = st.draining_peers.peer_for_session(s) {
         let res = peer
             .unpin_and_reload_session(s, req.force_cancel)
             .await
@@ -129,38 +126,8 @@ pub(super) async fn reload_session(
                 "session has an active turn; pass force_cancel=true or cancel it first",
             ));
         }
-        if req.refresh_context {
-            let _run = st
-                .session_runs()
-                .start_run(s)
-                .ok_or_else(V2Error::session_busy)?;
-            let _ = st
-                .engine
-                .refresh_initial_context(s)
-                .await
-                .map_err(|e| map_session_err(&id, e))?;
-        }
-        st.bump_metadata_epoch();
-        st.notify_session_generation_changed(
-            s,
-            pb::SessionGenerationChanged {
-                runtime_generation: latest_gen,
-                latest_generation: latest_gen,
-                reload_pending: false,
-            },
-        );
-        let info = projection_info(&st, s).await?;
-        return Ok(Json(pb::ReloadSessionResponse {
-            session: Some(info),
-            previous_generation: latest_gen.saturating_sub(1),
-            new_generation: latest_gen,
-            handoff_required: false,
-            target_url: String::new(),
-        }));
-    }
-
-    // Case 2: Request hit draining predecessor ($G_{old}$) directly.
-    if st.is_draining() {
+        (latest_gen.saturating_sub(1), latest_gen)
+    } else if st.is_draining() {
         let tree = st
             .session_runs()
             .prepare_reload_tree(s, req.force_cancel)
@@ -183,40 +150,11 @@ pub(super) async fn reload_session(
             handoff_required: true,
             target_url,
         }));
-    }
-
-    // Case 3: Steady-state Tier 1 generation rebind on current server.
-    if st.session_runs().is_busy(s) && !req.force_cancel {
-        st.engine.mark_rebind_on_next_start(s);
-        return Err(V2Error::failed_precondition(
-            "session has an active turn; pass force_cancel=true or cancel it first",
-        ));
-    }
-    if req.force_cancel {
-        st.session_runs().prepare_reload_tree(s, true).await;
-    }
-    let (prev_gen, new_gen) = match st.engine.rebind_session_generation(s) {
-        Ok(pair) => pair,
-        Err(crate::engine::SessionRebindError::Busy) => {
-            return Err(V2Error::failed_precondition(
-                "session tree has active work; pass force_cancel=true or wait for idle",
-            ));
-        }
-        Err(crate::engine::SessionRebindError::NotFound) => {
-            return Err(V2Error::session_not_found(&s.to_string()));
-        }
-        Err(crate::engine::SessionRebindError::Core(err)) => return Err(err.into()),
+    } else {
+        st.sessions().rebind(s,req.force_cancel).await?
     };
     if req.refresh_context {
-        let _run = st
-            .session_runs()
-            .start_run(s)
-            .ok_or_else(V2Error::session_busy)?;
-        let _ = st
-            .engine
-            .refresh_initial_context(s)
-            .await
-            .map_err(|e| map_session_err(&id, e))?;
+        st.sessions().refresh_context(s).await?;
     }
     let effective_new = new_gen.max(st.server_generation());
     st.bump_metadata_epoch();
@@ -1682,9 +1620,6 @@ pub(super) async fn fork_session(
     }))
 }
 
-fn map_session_err(id: &str, err: CoreError) -> V2Error {
-    crate::app::sessions::map_session_err(id, err).into()
-}
 ep!(compact_session(st, path id, json _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
     let s = parse_session(&id)?;
     st.sessions().compact(s).await?

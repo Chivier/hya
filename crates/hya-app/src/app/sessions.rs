@@ -580,6 +580,30 @@ impl Sessions<'_> {
             strategy: strategy.as_str().into(),
         })
     }
+    /// Rebind an idle local session tree to the latest runtime generation.
+    /// The host handles process ownership and notifies its subscribers.
+    pub async fn rebind(&self, s: SessionId, force_cancel: bool) -> Result<(u64, u64), ApiError> {
+        self.require(s).await?;
+        if self.session_runs().is_busy(s) && !force_cancel {
+            self.engine.mark_rebind_on_next_start(s);
+            return Err(ApiError::failed_precondition(
+                "session has an active turn; pass force_cancel=true or cancel it first",
+            ));
+        }
+        if force_cancel {
+            self.session_runs().prepare_reload_tree(s, true).await;
+        }
+        match self.engine.rebind_session_generation(s) {
+            Ok(pair) => Ok(pair),
+            Err(crate::engine::SessionRebindError::Busy) => Err(ApiError::failed_precondition(
+                "session tree has active work; pass force_cancel=true or wait for idle",
+            )),
+            Err(crate::engine::SessionRebindError::NotFound) => {
+                Err(ApiError::session_not_found(&s.to_string()))
+            }
+            Err(crate::engine::SessionRebindError::Core(err)) => Err(err.into()),
+        }
+    }
     pub async fn refresh_context(
         &self,
         s: SessionId,
@@ -642,7 +666,7 @@ impl Sessions<'_> {
     }
 }
 
-pub fn map_session_err(id: &str, err: CoreError) -> ApiError {
+fn map_session_err(id: &str, err: CoreError) -> ApiError {
     match err {
         CoreError::Invalid(m) if m == "session not found" => ApiError::session_not_found(id),
         CoreError::Invalid(m) if m == "session busy" => ApiError::session_busy(),

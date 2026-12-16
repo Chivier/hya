@@ -331,7 +331,13 @@ async fn session_commands_work_without_a_transport_or_database() -> anyhow::Resu
     let held = runs.for_engine(&engine).start_run(s).unwrap();
     let err = commands.refresh_context(s).await.unwrap_err();
     assert_eq!(err.code(), Code::SessionBusy);
+    let error = commands.rebind(s, false).await.unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(!held.token().is_cancelled());
     drop(held);
+    let (_, generation) = commands.rebind(s, false).await.unwrap();
+    assert_eq!(generation, engine.current_generation_id());
+    assert!(!engine.session_generation_info(s).reload_pending);
     let (target, prompt) = commands
         .fork(s, pb::ForkSessionRequest::default(), &app.agent)
         .await

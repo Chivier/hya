@@ -27,9 +27,6 @@ impl ApiError {
     pub(crate) fn session_not_found(s: &str) -> Self {
         crate::app::control::ApiError::session_not_found(s).into()
     }
-    pub(crate) fn session_busy() -> Self {
-        crate::app::control::ApiError::session_busy().into()
-    }
     pub(crate) fn unavailable(m: impl Into<String>) -> Self {
         Self::new(Code::Unavailable, m)
     }
