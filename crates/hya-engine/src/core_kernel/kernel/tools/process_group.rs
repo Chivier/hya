@@ -1,6 +1,9 @@
 //! Unix process group supervision for Bash calls.
 
-use super::bash::Output;
+use super::capture::Output;
+use super::process_identity::capture_marker;
+#[cfg(target_os = "linux")]
+use super::process_identity::{ProcStat, open_pidfd};
 use super::tool_owner;
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
@@ -418,12 +421,6 @@ async fn wait_for_group_stop(pgid: u32) -> io::Result<()> {
     .map_err(io::Error::other)?
 }
 
-pub(super) fn capture_marker() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct WriterScope {
@@ -597,17 +594,6 @@ fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
-}
-
 async fn wait_leader(pgid: u32) -> io::Result<ExitStatus> {
     #[cfg(target_os = "macos")]
     if let Ok(queue) = super::darwin::exit_queue(pgid)
@@ -675,33 +661,6 @@ fn peek_exit(pgid: u32) -> io::Result<Option<ExitStatus>> {
         libc::CLD_DUMPED => (st & 0x7f) | 0x80,
         _ => st,
     })))
-}
-
-#[cfg(target_os = "linux")]
-pub(super) struct ProcStat {
-    pub(super) live: bool,
-    parent: u32,
-    group: u32,
-    /// `PF_*` flags (field 9).
-    pub(super) flags: u32,
-    pub(super) start: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl ProcStat {
-    pub(super) fn read(p: &std::path::Path) -> Option<Self> {
-        let b = std::fs::read(p.join("stat")).ok()?;
-        let mut f = std::str::from_utf8(&b[b.iter().rposition(|&c| c == b')')? + 1..])
-            .ok()?
-            .split_ascii_whitespace();
-        Some(Self {
-            live: !matches!(f.next()?, "Z" | "X" | "x"),
-            parent: f.next()?.parse().ok()?,
-            group: f.next()?.parse().ok()?,
-            flags: f.nth(3)?.parse().ok()?,
-            start: f.nth(12)?.parse().ok()?,
-        })
-    }
 }
 
 fn group_live(pgid: u32) -> bool {

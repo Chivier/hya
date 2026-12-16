@@ -3,8 +3,8 @@
 
 pub(super) mod spawn;
 
-use super::tool_owner::tracked::{Identity, MAX_PASSES, Owner, Verdict, verdict};
-use super::tool_owner::{CAPTURE_SCOPE_ENV, OWNER_ENV};
+use super::process_identity::CAPTURE_SCOPE_ENV;
+use super::process_identity::{Identity, MAX_PASSES, Owner, Verdict, process, start, verdict};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::ffi::CString;
 use std::io;
@@ -43,43 +43,6 @@ struct ShmInfo {
     stat: libc::vinfo_stat,
     mapping: u64,
     name: [u8; libc::PATH_MAX as usize],
-}
-
-fn process(pid: u32) -> io::Result<libc::proc_bsdinfo> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: the buffer matches PROC_PIDTBSDINFO. Only use complete results.
-    unsafe {
-        if libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        ) != size
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.assume_init())
-    }
-}
-
-fn start(info: &libc::proc_bsdinfo) -> u64 {
-    info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
-}
-
-pub(super) fn identity() -> Option<Identity> {
-    let pid = std::process::id();
-    let info = process(pid).ok()?;
-    Some(Identity {
-        owner: Owner {
-            ns: 0,
-            pid,
-            start: start(&info),
-        },
-        uid: info.pbi_uid,
-        inherited: std::env::var(OWNER_ENV).ok().and_then(|s| Owner::parse(&s)),
-    })
 }
 
 fn alive(owner: &Owner) -> bool {
@@ -233,7 +196,7 @@ pub(super) fn mark(
 ) -> io::Result<std::sync::Arc<OwnedFd>> {
     // 20 bytes encode to 27 characters, even after millions of calls.
     // Background jobs also need unique names until shm_unlink completes.
-    let scope = scope.unwrap_or_else(super::process_group::capture_marker);
+    let scope = scope.unwrap_or_else(super::process_identity::capture_marker);
     let mut bytes = [0; 20];
     bytes[..4].copy_from_slice(&owner.pid.to_be_bytes());
     bytes[4..12].copy_from_slice(&owner.start.to_be_bytes());
@@ -600,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_exec_keeps_scope_and_sweep_spares_live_owners() {
-        let me = identity().unwrap();
+        let me = super::super::process_identity::identity().unwrap();
         let gone = Owner {
             start: me.owner.start + 1,
             ..me.owner
@@ -608,7 +571,7 @@ mod tests {
         let spawn = |owner: Owner, scope| {
             let mut cmd = Command::new("/bin/sleep");
             cmd.arg("20").kill_on_drop(true);
-            super::super::tool_owner::mark_environment(&mut cmd, owner, Some(scope));
+            super::super::process_identity::mark_environment(&mut cmd, owner, Some(scope));
             let descriptor = mark(&mut cmd, owner, Some(scope)).unwrap();
             // The environment is readable on some Darwin hosts. Check both channels.
             assert_eq!(

@@ -1,6 +1,6 @@
 //! Standard `read` tool for `hya-core`.
 
-use super::{
+use super::arguments::{
     MAX_CODING_OUTPUT_BYTES as MAX_OUT, args, assert_external_directory, cap, check_cancel, ensure,
     map_handle_error, relative_title, resolve,
 };

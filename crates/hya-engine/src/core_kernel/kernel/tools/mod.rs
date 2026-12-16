@@ -1,13 +1,21 @@
 //! The kernel's eight standard tools plus `skill`.
 
+mod arguments;
+use arguments::{
+    args, assert_external_directory, cap, check_cancel, ensure, map_handle_error, relative_title,
+    resolve,
+};
 mod bash;
 pub mod blocking_mutation;
+mod capture;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod grep;
 mod job;
 #[cfg(unix)]
 pub mod process_group;
+#[cfg(unix)]
+mod process_identity;
 mod pty;
 mod read;
 #[cfg(unix)]
@@ -21,17 +29,17 @@ pub use hya_domain::domain::context::TODO_TOOL as TODO;
 use crate::core_kernel::output_cap::cap_tool_output_with_policy;
 use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};
 use crate::tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
-use crate::tool::path::{absolutize, display_path, normalize, resolve_file};
+use crate::tool::path::display_path;
 use crate::tool::tool::obj_schema;
 use crate::tool::tool_host::FileWrite;
 use crate::tool::{
-    Action, AliasVisibility, ProjectScope, ResolvedTool, Resource, SkillCatalogOrigin, Tool,
-    ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
+    Action, AliasVisibility, ResolvedTool, Resource, SkillCatalogOrigin, Tool, ToolCtx, ToolError,
+    ToolPermission, ToolRegistry, ToolResultPolicy,
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use hya_domain::domain::{TodoItem, TodoStatus, ToolSchema};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
@@ -43,13 +51,7 @@ pub const BASH: &str = "bash";
 pub const JOB: &str = "job";
 pub const SKILL: &str = "skill";
 pub const SKILL_PROMPT: &str = "load a skill's instructions";
-pub(super) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 const OP_HINT: &str = r#"use add, edit, status, or remove; for example {"op":"add","content":"report.json exists and validates"}"#;
-
-macro_rules! ensure {
-    ($c:expr, $($t:tt)+) => { if !($c) { return Err(ToolError::Input(format!($($t)+))); } };
-}
-pub(super) use ensure;
 
 #[derive(Clone, Copy)]
 enum StdTool {
@@ -347,64 +349,6 @@ pub(crate) fn check_action(
     Ok(())
 }
 
-pub(super) fn cap(v: Value) -> Result<Value, ToolError> {
-    Ok(cap_tool_output_with_policy(v, ToolResultPolicy::Coding))
-}
-pub(super) fn args<T: DeserializeOwned>(input: Value) -> Result<T, ToolError> {
-    serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))
-}
-pub(super) fn workdir_normalized(wd: &Path) -> PathBuf {
-    normalize(&absolutize(wd))
-}
-pub(super) fn resolve(wd: &Path, path: &str) -> PathBuf {
-    resolve_file(&workdir_normalized(wd), path)
-}
-pub(super) fn relative_title(path: &Path, wd: &Path) -> String {
-    path.strip_prefix(workdir_normalized(wd))
-        .map_or_else(|_| display_path(path), display_path)
-}
-pub(super) fn check_cancel(ctx: &ToolCtx) -> Result<(), ToolError> {
-    (!ctx.cancel.is_cancelled())
-        .then_some(())
-        .ok_or(ToolError::Cancelled)
-}
-pub(super) async fn assert_external_directory(
-    ctx: &ToolCtx,
-    target: &Path,
-    is_dir: bool,
-) -> Result<(), ToolError> {
-    let f = |s: &ProjectScope| {
-        if is_dir {
-            s.outside_directory_pattern(target)
-        } else {
-            s.outside_dir_pattern(target)
-        }
-    };
-    ProjectScope::for_ctx(ctx)
-        .authorize(&ctx.permission, target, f)
-        .await?;
-    Ok(())
-}
-pub(super) fn map_handle_error(e: HandleError) -> ToolError {
-    match e {
-        HandleError::NotFound(h) => ToolFailure::new(
-            FailureKind::Io,
-            "HANDLE_NOT_FOUND",
-            format!("{h} does not exist"),
-        )
-        .into(),
-        HandleError::PermissionDenied(m) => ToolFailure::new(
-            FailureKind::Permission,
-            "PERMISSION_DENIED",
-            format!("permission denied: {m}"),
-        )
-        .retryable(false)
-        .into(),
-        HandleError::Io(e) => ToolError::Io(e),
-        HandleError::Handler(m) => ToolError::Other(m),
-        o => ToolError::Input(o.to_string()),
-    }
-}
 pub(in crate::core_kernel::kernel) fn check_rewrite_input(input: &Value) -> Result<(), ToolError> {
     ensure!(
         matches!(input.get("summary"), Some(Value::String(_))),

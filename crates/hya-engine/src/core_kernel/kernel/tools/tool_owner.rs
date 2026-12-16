@@ -31,10 +31,7 @@
 //! owner). The kill pins the process with a pidfd (Linux) or an audit
 //! token (macOS) and rechecks its start time and marker first.
 
-/// Environment variable that names the hya process owning a tool process.
-pub const OWNER_ENV: &str = "HYA_TOOL_OWNER";
-/// Environment variable that identifies a foreground Bash invocation.
-pub const CAPTURE_SCOPE_ENV: &str = "HYA_CAPTURE_SCOPE";
+pub use super::process_identity::{CAPTURE_SCOPE_ENV, OWNER_ENV};
 /// Hidden subcommand: `<owner>` runs the watchdog, [`ORPHANS_ARG`] the startup sweep.
 pub const WATCHDOG_ARG: &str = "__reap-tools";
 /// Argument of [`WATCHDOG_ARG`] that runs the startup sweep.
@@ -75,18 +72,6 @@ pub fn sweep_orphans_in_background() {
     tracked::sweep_in_background();
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn mark_environment(
-    cmd: &mut tokio::process::Command,
-    owner: tracked::Owner,
-    scope: Option<u64>,
-) {
-    cmd.env(OWNER_ENV, owner.encode());
-    if let Some(id) = scope {
-        cmd.env(CAPTURE_SCOPE_ENV, format!("{}-{id}", owner.pid));
-    }
-}
-
 /// Mark `cmd` as a tool process of this hya process and make sure the
 /// watchdog runs before it starts.
 pub(super) fn mark(
@@ -96,7 +81,7 @@ pub(super) fn mark(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(me) = tracked::Identity::current() {
         tracked::ensure_watchdog(me);
-        mark_environment(cmd, me.owner, scope);
+        super::process_identity::mark_environment(cmd, me.owner, scope);
         #[cfg(target_os = "macos")]
         match super::darwin::mark(cmd, me.owner, scope) {
             Ok(fd) => return Some(fd),
@@ -114,8 +99,11 @@ pub(super) fn mark(
 pub(super) mod tracked {
     #[cfg(target_os = "macos")]
     use super::super::darwin;
+    pub(crate) use super::super::process_identity::{Identity, Owner};
     #[cfg(target_os = "linux")]
-    use super::super::process_group::{ProcStat, open_pidfd};
+    use super::super::process_identity::{MAX_PASSES, ProcStat, open_pidfd};
+    #[cfg(target_os = "linux")]
+    pub(crate) use super::super::process_identity::{Verdict, verdict};
     use super::{ORPHANS_ARG, OWNER_ENV, WATCHDOG_ARG};
     #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd as _;
@@ -123,10 +111,10 @@ pub(super) mod tracked {
     use std::os::unix::fs::MetadataExt as _;
     #[cfg(target_os = "linux")]
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     #[cfg(target_os = "linux")]
     use std::sync::mpsc;
-    use std::sync::{Mutex, OnceLock};
     #[cfg(target_os = "linux")]
     use std::time::Duration;
 
@@ -137,9 +125,6 @@ pub(super) mod tracked {
     /// handles only these owners.
     #[cfg(debug_assertions)]
     const TEST_SWEEP_OWNERS: &str = "HYA_TEST_SWEEP_OWNERS";
-    /// Passes over the process table that still found a process to kill, at most.
-    /// Repeating catches children forked while a pass ran.
-    pub(crate) const MAX_PASSES: usize = 50;
     /// How long one `environ` read may block before the sweep skips the process.
     #[cfg(target_os = "linux")]
     const ENV_TIMEOUT: Duration = Duration::from_secs(1);
@@ -149,133 +134,6 @@ pub(super) mod tracked {
     /// `PF_EXITING` in `/proc/<pid>/stat` flags: the process is exiting.
     #[cfg(target_os = "linux")]
     pub(crate) const PF_EXITING: u32 = 0x4;
-
-    /// A hya process: its PID namespace, PID, and start time (clock ticks
-    /// after boot on Linux, epoch microseconds on macOS).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct Owner {
-        pub(crate) ns: u64,
-        pub(crate) pid: u32,
-        pub(crate) start: u64,
-    }
-
-    impl Owner {
-        pub(crate) fn parse(s: &str) -> Option<Self> {
-            let mut f = s.split(':');
-            let o = Self {
-                ns: f.next()?.parse().ok()?,
-                pid: f.next()?.parse().ok()?,
-                start: f.next()?.parse().ok()?,
-            };
-            (f.next().is_none() && o.pid > 0).then_some(o)
-        }
-
-        pub(crate) fn encode(self) -> String {
-            format!("{}:{}:{}", self.ns, self.pid, self.start)
-        }
-
-        /// The marker in a `/proc/<pid>/environ` block, if any.
-        pub(crate) fn in_environ(env: &[u8]) -> Option<Self> {
-            let key = OWNER_ENV.as_bytes();
-            env.split(|&b| b == 0)
-                .find_map(|var| var.strip_prefix(key)?.strip_prefix(b"="))
-                .and_then(|v| std::str::from_utf8(v).ok())
-                .and_then(Self::parse)
-        }
-
-        /// Whether the owner still runs: same PID, same start time, not a zombie.
-        #[cfg(target_os = "linux")]
-        pub(crate) fn alive(&self, proc: &Path) -> bool {
-            ProcStat::read(&proc.join(self.pid.to_string()))
-                .is_some_and(|s| s.live && s.start == self.start)
-        }
-    }
-
-    /// The process doing a sweep.
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct Identity {
-        pub(crate) owner: Owner,
-        pub(crate) uid: u32,
-        /// The marker this process inherited, when it runs inside a tool
-        /// process itself. Its own non-tool children carry it too.
-        pub(crate) inherited: Option<Owner>,
-    }
-
-    impl Identity {
-        pub(crate) fn current() -> Option<Self> {
-            static ME: OnceLock<Option<Identity>> = OnceLock::new();
-            #[cfg(target_os = "macos")]
-            {
-                *ME.get_or_init(darwin::identity)
-            }
-            #[cfg(target_os = "linux")]
-            *ME.get_or_init(|| {
-                let proc = Path::new(PROC);
-                let ns = std::fs::read_link(proc.join("self/ns/pid")).ok()?;
-                let ns = ns
-                    .to_str()?
-                    .strip_prefix("pid:[")?
-                    .strip_suffix(']')?
-                    .parse()
-                    .ok()?;
-                let start = ProcStat::read(&proc.join("self"))?.start;
-                let inherited = std::fs::read(proc.join("self/environ"))
-                    .ok()
-                    .and_then(|e| Owner::in_environ(&e));
-                Some(Self {
-                    owner: Owner {
-                        ns,
-                        pid: std::process::id(),
-                        start,
-                    },
-                    uid: unsafe { libc::geteuid() },
-                    inherited,
-                })
-            })
-        }
-    }
-
-    /// What the sweep does with one process.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum Verdict {
-        Skip(&'static str),
-        Kill(Owner),
-    }
-
-    /// Decide about process `pid` owned by `uid` with marker `owner`.
-    /// `select` limits which owners this sweep handles; `alive` tells
-    /// whether an owner still runs.
-    pub(crate) fn verdict(
-        me: &Identity,
-        pid: u32,
-        uid: u32,
-        owner: Option<Owner>,
-        select: impl Fn(&Owner) -> bool,
-        alive: impl Fn(&Owner) -> bool,
-    ) -> Verdict {
-        if pid == me.owner.pid {
-            return Verdict::Skip("self");
-        }
-        if uid != me.uid {
-            return Verdict::Skip("other user");
-        }
-        let Some(owner) = owner else {
-            return Verdict::Skip("no marker");
-        };
-        if owner.ns != me.owner.ns {
-            return Verdict::Skip("other PID namespace");
-        }
-        if Some(owner) == me.inherited {
-            return Verdict::Skip("owner of this process");
-        }
-        if !select(&owner) {
-            return Verdict::Skip("not selected");
-        }
-        if alive(&owner) {
-            return Verdict::Skip("owner running");
-        }
-        Verdict::Kill(owner)
-    }
 
     /// Kill the processes under `proc` that [`verdict`] selects, repeating
     /// until a pass finds none. Returns how many were signalled.

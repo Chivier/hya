@@ -1,6 +1,6 @@
 //! Standard `job` tool: list, wait for, and stop background `bash` jobs.
 
-use super::{args, cap, check_cancel, ensure};
+use super::arguments::{args, cap, check_cancel, ensure};
 use crate::tool::jobs::{self, JobInfo, fmt_elapsed};
 use crate::tool::{ToolCtx, ToolError, deadline, path::display_path};
 use hya_domain::domain::JobEndReason;

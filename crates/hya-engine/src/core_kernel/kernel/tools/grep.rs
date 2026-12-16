@@ -1,6 +1,6 @@
 //! Pure-Rust `grep` tool with `.gitignore`/`.ignore`, scope, and permission checks.
 
-use super::{
+use super::arguments::{
     MAX_CODING_OUTPUT_BYTES as MAX_OUT, args, cap, check_cancel, ensure, workdir_normalized,
 };
 use crate::core_kernel::output_cap::serialized_string_len;
