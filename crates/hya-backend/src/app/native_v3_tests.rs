@@ -1315,6 +1315,12 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .with_question_requests(question_requests)
         .build();
     f.host.attach_interactions(&state.controls, &state.handlers);
+    let duplicate = crate::app::tasks::TaskGroup::default();
+    f.host.attach_interactions(&state.controls, &duplicate);
+    assert!(
+        duplicate.tasks.is_empty(),
+        "repeated attachment must not subscribe twice"
+    );
     assert_eq!(
         f.rpc_packet(
             interactions::RESPOND_INTERACTION,

@@ -432,9 +432,7 @@ async fn bundle_event_subscription_never_sees_compaction_progress() {
         replay: None,
         catching_up: false,
         delivery: DELIVERY_LOSSLESS_ORDERED,
-        host: Arc::new(CountingHost {
-            appended: Arc::new(AtomicUsize::new(0)),
-        }),
+        sessions: ports::HostPorts::from_runtime(Arc::new(abi::NoHost)).sessions,
     };
     let mut stream = engine.bus().subscribe_session_arc(session);
 

@@ -364,12 +364,18 @@ impl AppHostRuntime {
         }
     }
 
+    pub(super) fn ports(self: &Arc<Self>) -> ports::HostPorts {
+        ports::HostPorts::from_runtime(self.clone())
+    }
+
     pub(crate) fn attach_interactions(
         self: &Arc<Self>,
         controls: &HostControls,
         handlers: &super::tasks::TaskGroup,
     ) {
-        let _ = self.interactions.set(controls.clone());
+        if self.interactions.set(controls.clone()).is_err() {
+            return;
+        }
         for rx in [
             controls.permissions.subscribe(),
             controls.questions.subscribe(),
@@ -1717,6 +1723,135 @@ mod tests {
     use crate::provider::ProviderRouter;
     use crate::provider_test_support::{FakeProvider, FakeStep};
     use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+
+    #[tokio::test]
+    async fn host_polls_and_drops_on_its_runtime_unless_in_an_observer() {
+        use tokio::runtime::{Handle, Id};
+
+        struct Record<'a> {
+            log: &'a Mutex<Vec<(Id, &'static str)>>,
+            ready: bool,
+        }
+        impl Future for Record<'_> {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                let id = Handle::current().id();
+                self.log.lock().unwrap().push((id, "poll"));
+                if self.ready {
+                    self.log.lock().unwrap().push((id, "complete"));
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl Drop for Record<'_> {
+            fn drop(&mut self) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((Handle::current().id(), "drop"));
+            }
+        }
+        fn probe(host: &AppHostRuntime, expected: Id) {
+            let before = Handle::current().id();
+            let log = Mutex::new(Vec::new());
+            for ready in [true, false] {
+                let mut fut = Box::pin(host.on_host(Record { log: &log, ready }));
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert_eq!(fut.as_mut().poll(&mut cx).is_ready(), ready);
+                drop(fut);
+                assert_eq!(Handle::current().id(), before);
+            }
+            assert_eq!(
+                log.into_inner().unwrap(),
+                [
+                    (expected, "poll"),
+                    (expected, "complete"),
+                    (expected, "drop"),
+                    (expected, "poll"),
+                    (expected, "drop"),
+                ]
+            );
+        }
+        struct Observer(Weak<AppHostRuntime>, Mutex<Vec<Id>>);
+        impl NativeHook for Observer {
+            fn id(&self) -> &'static str {
+                "runtime-observer"
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::EventObserve]
+            }
+            fn on_event(&self, _: &Envelope) {
+                let host = self.0.upgrade().unwrap();
+                let here = Handle::current().id();
+                assert_ne!(here, host.tokio_handle.id());
+                probe(&host, here);
+                self.1.lock().unwrap().push(here);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let host = Arc::new(AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            #[cfg(unix)]
+            Default::default(),
+            crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.path().into()),
+            Arc::new(CategoryRegistry::default()),
+        ));
+        let ports = host.ports();
+        assert!(matches!(
+            ports.feed.subscribe(),
+            Err(HostError::Unavailable(_))
+        ));
+        let observer = Arc::new(Observer(Arc::downgrade(&host), Mutex::new(Vec::new())));
+        let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
+        let engine = Arc::new(
+            SessionEngine::new(
+                store,
+                FakeProvider::scripted(vec![]).router(),
+                Arc::new(RuntimeRegistry::from_snapshot(
+                    ToolRegistry::default().snapshot(),
+                    Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
+                )),
+                PermissionPlane::new(PermissionPolicy::default()).0,
+                EventBus::default(),
+            )
+            .with_hooks(observer.clone()),
+        );
+        let engine_weak = Arc::downgrade(&engine);
+        let count = Arc::strong_count(&engine);
+        host.attach_engine(&engine);
+        let facade: Arc<dyn HostRuntime> = Arc::new(host.ports());
+        assert_eq!(Arc::strong_count(&engine), count);
+        assert!(facade.subscribe().is_ok());
+        let here = Handle::current().id();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let _entered = other.enter();
+                assert_ne!(Handle::current().id(), here);
+                probe(&host, here);
+            });
+        });
+        engine.publish_envelopes(vec![Envelope {
+            seq: EventSeq(1),
+            ts_millis: 1,
+            event: Event::SessionTitled {
+                session: SessionId::new(),
+                title: "probe".into(),
+            },
+        }]);
+        engine.flush_event_observers().await;
+        assert_eq!(observer.1.lock().unwrap().len(), 1);
+        drop(engine);
+        assert!(engine_weak.upgrade().is_none());
+        assert!(matches!(facade.subscribe(), Err(HostError::Unavailable(_))));
+    }
 
     #[tokio::test]
     async fn host_runtime_config_catalog_and_model_handoff() {

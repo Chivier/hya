@@ -401,6 +401,10 @@ pub enum PermissionChoice {
     Invalid,
 }
 
+pub mod ports;
+
+/// Backwards-compatible facade for embedders and partial hosts. New services
+/// should depend on the capabilities in [`ports`] individually.
 pub trait HostRuntime: Send + Sync {
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         None

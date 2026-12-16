@@ -4,7 +4,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::tool::host_runtime as abi;
+use crate::tool::host_runtime::{self as abi, ports};
 use crate::tool::{
     Action, NestedAgentRunRequest, ProjectScope, QuestionAnswer, QuestionInfo, QuestionKind,
     QuestionOption, QuestionPrompt, Resource, SkillCatalogOrigin, ToolError,
@@ -133,12 +133,58 @@ fn check_session_metadata(metadata: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
-struct Services {
+// The generation owns its dispatch table. Each generated service is implemented
+// on a separate type, so a handler cannot reach unrelated host capabilities.
+struct Fences {
     bundle: String,
-    host: Arc<dyn abi::HostRuntime>,
-    prepared_api: Option<Arc<dyn PreparedApi>>,
+    claims: Arc<dyn ports::ClaimLease>,
+}
+struct SessionStore {
+    fences: Arc<Fences>,
+    sessions: Arc<dyn ports::SessionRead>,
+    commits: Arc<dyn ports::SessionCommit>,
+    status: Arc<dyn ports::RuntimeStatus>,
     prepared_commit: std::sync::Mutex<()>,
+}
+struct BundleStorage {
+    fences: Arc<Fences>,
+    state: Arc<dyn ports::BundleState>,
+    transient: Arc<dyn ports::TransientState>,
+}
+struct TurnRunner {
+    fences: Arc<Fences>,
+    turns: Arc<dyn ports::TurnControl>,
+    status: Arc<dyn ports::RuntimeStatus>,
+}
+struct ModelCaller {
+    bundle: String,
+    models: Arc<dyn ports::ModelCalls>,
+}
+struct EventBus {
+    bundle: String,
     events: Option<Arc<EventSource>>,
+    sessions: Arc<dyn ports::SessionRead>,
+    feed: Arc<dyn ports::EventFeed>,
+    commits: Arc<dyn ports::SessionCommit>,
+}
+struct CatalogReader {
+    bundle: String,
+    catalog: Arc<dyn ports::OfflineCatalogRead>,
+    agents: Arc<dyn ports::AgentCatalog>,
+    authorization: Arc<dyn ports::Authorization>,
+}
+struct ExtensionRegistry {
+    prepared_api: Option<Arc<dyn PreparedApi>>,
+    extensions: Arc<dyn ports::ExtensionDispatch>,
+}
+struct ToolHost;
+struct BusyLeases;
+struct ProviderAccounts {
+    accounts: Arc<dyn ports::ProviderAccounts>,
+}
+struct Interactions {
+    bundle: String,
+    interactions: Arc<dyn ports::Interactions>,
 }
 struct Prepared(p::Event);
 
@@ -152,6 +198,13 @@ macro_rules! runtime_interfaces {
         }
     };
 }
+
+macro_rules! services {
+    ($($n:ident => $m:ident),+ $(,)?) => {
+        struct Services { $($m: $n,)+ }
+    };
+}
+runtime_interfaces!(services);
 
 /// The runtime reverse interfaces offered before a session host is attached.
 pub const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
@@ -175,12 +228,73 @@ pub fn runtime_host_rpc_with_events(
     prepared_api: Option<Arc<dyn PreparedApi>>,
     events: Option<Arc<EventSource>>,
 ) -> HostRpc {
-    let svc = Arc::new(Services {
-        bundle: bundle.to_owned(),
-        host,
+    runtime_host_rpc_with_ports(
+        bundle,
+        ports::HostPorts::from_runtime(host),
         prepared_api,
-        prepared_commit: std::sync::Mutex::new(()),
         events,
+    )
+}
+
+/// Assemble a generation from explicit capabilities and separate peer services.
+pub fn runtime_host_rpc_with_ports(
+    bundle: &str,
+    ports: ports::HostPorts,
+    prepared_api: Option<Arc<dyn PreparedApi>>,
+    events: Option<Arc<EventSource>>,
+) -> HostRpc {
+    let fences = Arc::new(Fences {
+        bundle: bundle.into(),
+        claims: ports.claims,
+    });
+    let svc = Arc::new(Services {
+        session_store: SessionStore {
+            fences: Arc::clone(&fences),
+            sessions: Arc::clone(&ports.sessions),
+            commits: Arc::clone(&ports.commits),
+            status: Arc::clone(&ports.status),
+            prepared_commit: std::sync::Mutex::new(()),
+        },
+        bundle_storage: BundleStorage {
+            fences: Arc::clone(&fences),
+            state: ports.state,
+            transient: ports.transient,
+        },
+        turn_runner: TurnRunner {
+            fences,
+            turns: ports.turns,
+            status: ports.status,
+        },
+        model_caller: ModelCaller {
+            bundle: bundle.into(),
+            models: ports.models,
+        },
+        event_bus: EventBus {
+            bundle: bundle.into(),
+            events,
+            sessions: ports.sessions,
+            feed: ports.feed,
+            commits: ports.commits,
+        },
+        catalog_reader: CatalogReader {
+            bundle: bundle.into(),
+            catalog: ports.catalog,
+            agents: ports.agents,
+            authorization: ports.authorization,
+        },
+        extension_registry: ExtensionRegistry {
+            prepared_api,
+            extensions: ports.extensions,
+        },
+        tool_host: ToolHost,
+        busy_leases: BusyLeases,
+        provider_accounts: ProviderAccounts {
+            accounts: ports.accounts,
+        },
+        interactions: Interactions {
+            bundle: bundle.into(),
+            interactions: ports.interactions,
+        },
     });
     macro_rules! route {
         ($($n:ident => $m:ident),+ $(,)?) => {
@@ -203,7 +317,7 @@ pub fn runtime_host_rpc_with_events(
                             Err(STATUS_RESOURCE_EXHAUSTED.into())
                         } else {
                             match o.interface_id {
-                                $($m::ID => $m::dispatch(&*svc, &call, $m::REVISION, o.method_id, o.encoding, pkt).await,)+
+                                $($m::ID => $m::dispatch(&svc.$m, &call, $m::REVISION, o.method_id, o.encoding, pkt).await,)+
                                 _ => Err(STATUS_UNIMPLEMENTED.into()),
                             }.and_then(|p| bounded_with(p, max_msg))
                         };
@@ -674,14 +788,14 @@ wire_conv! {
     };
 }
 
-impl Services {
+impl SessionStore {
     async fn check_session_creation(
         &self,
         event: &p::Event,
         created: &mut HashSet<SessionId>,
     ) -> Result<()> {
         if let p::Event::SessionCreated { session, .. } = event
-            && (!created.insert(*session) || self.host.session_exists(*session).await.he()?)
+            && (!created.insert(*session) || self.sessions.session_exists(*session).await.he()?)
         {
             return Err(error(
                 STATUS_PERMISSION_DENIED,
@@ -690,16 +804,19 @@ impl Services {
         }
         Ok(())
     }
+}
 
-    fn own(&self, bundle: &str, op: &str) -> Result<()> {
-        if bundle == self.bundle {
-            return Ok(());
-        }
-        Err(host_error(abi::HostError::PermissionDenied(format!(
-            "bundle `{}` cannot perform `{op}` in namespace `{bundle}`",
-            self.bundle
-        ))))
+fn own(caller: &str, bundle: &str, op: &str) -> Result<()> {
+    if bundle == caller {
+        return Ok(());
     }
+    Err(host_error(abi::HostError::PermissionDenied(format!(
+        "bundle `{}` cannot perform `{op}` in namespace `{bundle}`",
+        caller
+    ))))
+}
+
+impl Fences {
     fn check_claim_ns(&self, bundle: &str, meta: &Value) -> Result<()> {
         let ok = if bundle == SESSION_FENCE_CLAIMS {
             meta.get("holder").and_then(Value::as_str) == Some(&self.bundle)
@@ -724,7 +841,7 @@ impl Services {
     }
     async fn stored_holder(&self, key: &str) -> Result<abi::BundleClaimLease> {
         let lease = self
-            .host
+            .claims
             .read_claim(SESSION_FENCE_CLAIMS, key)
             .await
             .he()?
@@ -773,6 +890,9 @@ impl Services {
             owner_run_id,
         }))
     }
+}
+
+impl SessionStore {
     fn consume_prepared(&self, call: &Incoming, grants: &[(u64, p::Event)]) -> Result<()> {
         if grants.is_empty() {
             return Ok(());
@@ -797,6 +917,9 @@ impl Services {
         }
         Ok(())
     }
+}
+
+impl Fences {
     async fn turn_req(
         &self,
         i: &h::TurnStartInput,
@@ -917,7 +1040,7 @@ struct Observations {
     replay: Option<(SessionId, u64)>,
     catching_up: bool,
     delivery: u32,
-    host: Arc<dyn abi::HostRuntime>,
+    sessions: Arc<dyn ports::SessionRead>,
 }
 impl Observations {
     async fn next(&mut self) -> Result<Vec<p::Envelope>> {
@@ -927,7 +1050,7 @@ impl Observations {
         {
             loop {
                 let entries = self
-                    .host
+                    .sessions
                     .read_events(sess, Some(p::EventSeq(cur)), Some(PAGE_ITEMS))
                     .await
                     .he()?;
@@ -1308,7 +1431,7 @@ async fn apply_effect(
 
 macro_rules! rpc_impl {
     (tool { $($m:ident ($c:ident, $scope:ident, $r:ident: $in:ty) -> $out:ty => $body:expr),* $(,)? }) => {
-        impl tool_host::Handler<Incoming, Attachment> for Services {
+        impl tool_host::Handler<Incoming, Attachment> for ToolHost {
             $(async fn $m(&self, $c: &Incoming, mut $r: Request<$in>) -> Response<$out> {
                 let _ = &mut $r;
                 let $scope = $c.tool_scope()?;
@@ -1323,8 +1446,8 @@ macro_rules! rpc_impl {
             })*
         }
     };
-    ($svc:ident { $($m:ident ($s:ident, $c:ident, $r:ident: $in:ty) -> $out:ty => $body:expr),* $(,)? }) => {
-        impl $svc::Handler<Incoming, Attachment> for Services {
+    ($svc:ident for $handler:ident { $($m:ident ($s:ident, $c:ident, $r:ident: $in:ty) -> $out:ty => $body:expr),* $(,)? }) => {
+        impl $svc::Handler<Incoming, Attachment> for $handler {
             $(async fn $m(&$s, $c: &Incoming, mut $r: Request<$in>) -> Response<$out> {
                 let _ = &mut $r;
                 #[allow(dead_code)]
@@ -1339,16 +1462,16 @@ macro_rules! rpc_impl {
     };
 }
 
-impl busy_leases::Handler<Incoming, Attachment> for Services {}
+impl busy_leases::Handler<Incoming, Attachment> for BusyLeases {}
 
-rpc_impl! { session_store {
-    session_exists(self, _c, r: w::SessionRef) -> h::SessionExistsResponse => ok(h::SessionExistsResponse { exists: self.host.session_exists(parse(&r.message.session)?).await.he()? }),
+rpc_impl! { session_store for SessionStore {
+    session_exists(self, _c, r: w::SessionRef) -> h::SessionExistsResponse => ok(h::SessionExistsResponse { exists: self.sessions.session_exists(parse(&r.message.session)?).await.he()? }),
     read_events(self, c, r: h::ReadEventsRequest) -> h::ReadEventsResponse => {
         let (sess, rng) = (parse(&r.message.session)?, r.message.range.unwrap_or_default());
         let (max, after, through) = (limit(rng.limit), rng.after.unwrap_or_default(), rng.through.unwrap_or(u64::MAX));
         let mut resp = Packet::<h::ReadEventsResponse, _>::default();
         if after >= through { return Ok(resp); }
-        let entries = self.host.read_events(sess, Some(p::EventSeq(after)), Some(max + 1)).await.he()?;
+        let entries = self.sessions.read_events(sess, Some(p::EventSeq(after)), Some(max + 1)).await.he()?;
         for item in entries.iter().take_while(|e| e.seq.0 <= through) {
             if resp.message.envelopes.len() == max { resp.message.next_after = resp.message.envelopes.last().map(|e| e.seq); break; }
             let cp = resp.attachments.len();
@@ -1365,21 +1488,21 @@ rpc_impl! { session_store {
         Ok(resp)
     },
     append_events(self, c, r: h::AppendEventsRequest) -> h::AppendEventsResponse => {
-        let (sess, fence) = (parse(&r.message.session)?, self.fence(r.message.fence.as_ref()).await?);
+        let (sess, fence) = (parse(&r.message.session)?, self.fences.fence(r.message.fence.as_ref()).await?);
         check_writes(r.message.events.len())?;
         let evs: Vec<_> = r.message.events.iter().cloned().map(|e| decode_v3_event(&r, sess, e)).collect::<Result<_>>()?;
         let mut created = HashSet::new();
         for e in &evs {
-            if let p::Event::Extension { bundle, .. } = e { self.own(bundle, "append_events")?; }
+            if let p::Event::Extension { bundle, .. } = e { own(&self.fences.bundle, bundle, "append_events")?; }
             self.check_session_creation(e, &mut created).await?;
         }
         precheck_append_events_response(&evs, c.options.encoding)?;
-        let res = self.host.append_events(sess, fence, evs).await.he()?;
+        let res = self.commits.append_events(sess, fence, evs).await.he()?;
         ok_with(|out| { for e in &res { let w = bounded_envelope(out, e, c.options.encoding)?; out.message.envelopes.push(w); } Ok(()) })
     },
     append_extension_event(self, c, r: h::AppendExtensionEventRequest) -> h::AppendExtensionEventResponse => {
         let m = &r.message;
-        self.own(&m.bundle, "append_extension_event")?;
+        own(&self.fences.bundle, &m.bundle, "append_extension_event")?;
         let (sess, payload) = (parse(&m.session)?, body(&r, &m.payload)?);
         // A tool can echo the calling turn's fence even when another bundle owns the
         // session lease. Storage still checks the actor claim atomically on append.
@@ -1388,15 +1511,15 @@ rpc_impl! { session_store {
         {
             (scope.ctx.operation.actor_claim(), Some(scope.active()?))
         } else {
-            (self.fence(m.fence.as_ref()).await?, None)
+            (self.fences.fence(m.fence.as_ref()).await?, None)
         };
-        let entry = self.host.append_extension_event(sess, &m.bundle, &m.kind, payload, fence).await.he()?;
+        let entry = self.commits.append_extension_event(sess, &m.bundle, &m.kind, payload, fence).await.he()?;
         ok_with(|out| { out.message.envelope = Some(bounded_envelope(out, &entry, c.options.encoding)?); Ok(()) })
     },
     read_projection(self, c, r: h::ReadProjectionRequest) -> h::ReadProjectionResponse => {
         let h::ReadProjectionRequest { session, field_mask, range, page, observe_bundles } = r.message;
         let sel = mask(field_mask.as_ref(), &["session","last_seq","through_seq","revision","extensions","messages","messages.text","messages.tools","messages.tool_bodies","messages.reasoning"], &["session","last_seq"])?;
-        let proj = self.host.read_projection(parse(&session)?).await.he()?;
+        let proj = self.sessions.read_projection(parse(&session)?).await.he()?;
         let v = &proj.session;
         let mut reply = Packet::<h::ReadProjectionResponse, _>::default();
         let mut out = h::ProjectionView { revision: proj.last_seq, through_seq: proj.last_seq, ..Default::default() };
@@ -1407,7 +1530,7 @@ rpc_impl! { session_store {
         }
         if sel.contains("extensions") {
             let mut obs: HashSet<_> = observe_bundles.iter().map(String::as_str).collect();
-            obs.insert(&self.bundle);
+            obs.insert(&self.fences.bundle);
             if obs.len() > PAGE_ITEMS { return Err(invalid("too many observed bundle namespaces")); }
             for (b, val) in &proj.extensions { if obs.contains(b.as_str()) { out.extensions.push(h::ExtensionState { bundle: b.clone(), value: Some(json(&mut reply, val)?) }); } }
         }
@@ -1423,7 +1546,7 @@ rpc_impl! { session_store {
                 }
                 start = end.saturating_sub(rng.tail as usize);
             }
-            let (off, max, key) = cursor(page.as_ref(), &(&self.bundle, &session, proj.last_seq, &field_mask, &rng, &observe_bundles))?;
+            let (off, max, key) = cursor(page.as_ref(), &(&self.fences.bundle, &session, proj.last_seq, &field_mask, &rng, &observe_bundles))?;
             let mut next = start.saturating_add(off);
             if next > end { return Err(invalid("cursor past message range")); }
             let stop = end.min(next.saturating_add(max.min(limit(rng.limit))));
@@ -1453,8 +1576,8 @@ rpc_impl! { session_store {
         Ok(reply)
     },
     read_extension_state(self, _c, r: h::ReadExtensionStateRequest) -> h::ReadExtensionStateResponse => {
-        let proj = self.host.read_projection(parse(&r.message.session)?).await.he()?;
-        let b = if r.message.bundle.is_empty() { &self.bundle } else { &r.message.bundle };
+        let proj = self.sessions.read_projection(parse(&r.message.session)?).await.he()?;
+        let b = if r.message.bundle.is_empty() { &self.fences.bundle } else { &r.message.bundle };
         ok_with(|out| {
             out.message.revision = proj.last_seq;
             if let Some(v) = proj.extensions.get(b) { out.message.value = Some(json(out, &select_json(v.clone(), r.message.field_mask.as_ref())?)?); }
@@ -1462,22 +1585,22 @@ rpc_impl! { session_store {
         })
     },
     session_metadata(self, _c, r: w::SessionRef) -> h::SessionMetadataResponse => {
-        let m = self.host.session_metadata(parse(&r.message.session)?).await.he()?;
+        let m = self.sessions.session_metadata(parse(&r.message.session)?).await.he()?;
         ok_with(|out| { out.message.metadata = m.map(|v| summary(out, v)).transpose()?; Ok(()) })
     },
-    runtime_owner_id(self, _c, _r: w::Empty) -> h::RuntimeOwnerIdResponse => ok(h::RuntimeOwnerIdResponse { owner_run_id: self.host.runtime_owner_id().map(|i| i.as_uuid().to_string()) }),
+    runtime_owner_id(self, _c, _r: w::Empty) -> h::RuntimeOwnerIdResponse => ok(h::RuntimeOwnerIdResponse { owner_run_id: self.status.runtime_owner_id().map(|i| i.as_uuid().to_string()) }),
     find_sessions_with_extension(self, _c, r: h::FindSessionsWithExtensionRequest) -> h::FindSessionsWithExtensionResponse => {
         let h::FindSessionsWithExtensionRequest { bundle, kind, page } = r.message;
-        let mut ss = self.host.find_sessions_with_extension(&bundle, &kind).await.he()?;
+        let mut ss = self.sessions.find_sessions_with_extension(&bundle, &kind).await.he()?;
         ss.sort_unstable();
-        let (off, max, key) = cursor(page.as_ref(), &(&self.bundle, &bundle, &kind))?;
+        let (off, max, key) = cursor(page.as_ref(), &(&self.fences.bundle, &bundle, &kind))?;
         let total = ss.len();
         ok(h::FindSessionsWithExtensionResponse { sessions: ss.into_iter().skip(off).take(max).map(|i| i.to_string()).collect(), next_cursor: next_cursor(key, off.saturating_add(max), total) })
     },
     stage_extension_event(self, c, r: h::StageExtensionEventRequest) -> w::Empty => {
         let m = &r.message;
         let (stage, _active) = c.event_stager(m.staging_token)?;
-        if m.bundle != self.bundle { return Err(err(STATUS_PERMISSION_DENIED, "cannot stage a foreign extension event")); }
+        if m.bundle != self.fences.bundle { return Err(err(STATUS_PERMISSION_DENIED, "cannot stage a foreign extension event")); }
         let on_commit = m.receipt_id.map(|id| c.commit_receipt(id, m.staging_token)).transpose()?;
         stage(p::Event::Extension { session: parse(&m.target_session)?, bundle: m.bundle.clone(), kind: m.kind.clone(), payload: body(&r, &m.payload)? }, on_commit).he()?;
         Ok(Packet::default())
@@ -1491,20 +1614,20 @@ rpc_impl! { session_store {
             let sess = parse(&w.session)?;
             let ev = decode_v3_event(&r, sess, required(w.event.clone(), "event")?)?;
             match (&ev, &w.capability) {
-                (p::Event::Extension { bundle, .. }, Some(tok)) if bundle != &self.bundle => grants.push((tok.token, ev.clone())),
-                (p::Event::Extension { bundle, .. }, None) if bundle != &self.bundle => return Err(err(STATUS_PERMISSION_DENIED, "foreign event requires a prepared capability")),
+                (p::Event::Extension { bundle, .. }, Some(tok)) if bundle != &self.fences.bundle => grants.push((tok.token, ev.clone())),
+                (p::Event::Extension { bundle, .. }, None) if bundle != &self.fences.bundle => return Err(err(STATUS_PERMISSION_DENIED, "foreign event requires a prepared capability")),
                 (_, Some(_)) => return Err(invalid("unexpected prepared capability")),
                 _ => {}
             }
             self.check_session_creation(&ev, &mut created).await?;
             events.push((sess, ev));
         }
-        for e in &m.acquire { let cl = decode_claim(&r, e)?; self.check_claim_req(&cl)?; acquire.push(cl); }
-        for e in &m.release { let l = decode_lease(&r, e)?; self.check_claim_lease(&l).await?; release.push(l); }
+        for e in &m.acquire { let cl = decode_claim(&r, e)?; self.fences.check_claim_req(&cl)?; acquire.push(cl); }
+        for e in &m.release { let l = decode_lease(&r, e)?; self.fences.check_claim_lease(&l).await?; release.push(l); }
         precheck_append_batch_response(&events, &acquire, c.options.encoding)?;
-        let batch = abi::AppendBatch { fence: self.fence(m.fence.as_ref()).await?, expect: m.expect.iter().map(|e| Ok((parse(&e.session)?, p::EventSeq(e.seq)))).collect::<Result<_>>()?, events, acquire, release };
+        let batch = abi::AppendBatch { fence: self.fences.fence(m.fence.as_ref()).await?, expect: m.expect.iter().map(|e| Ok((parse(&e.session)?, p::EventSeq(e.seq)))).collect::<Result<_>>()?, events, acquire, release };
         self.consume_prepared(c, &grants)?;
-        let res = self.host.append_batch(batch).await.he()?;
+        let res = self.commits.append_batch(batch).await.he()?;
         ok_with(|out| {
             for e in &res.envelopes { let w = bounded_envelope(out, e, c.options.encoding)?; out.message.envelopes.push(w); }
             for l in res.acquired { let w = encode_lease(out, l)?; out.message.acquired.push(w); }
@@ -1514,8 +1637,8 @@ rpc_impl! { session_store {
     project_changes(self, c, r: h::ProjectChangesRequest) -> h::ProjectChangesResponse => {
         let h::ProjectChangesRequest { project, since_millis, limit: req_lim, exclude_session, page } = r.message;
         let lim = if req_lim == 0 { 200 } else { req_lim.min(200) };
-        let ch = self.host.project_changes(parse(&project)?, since_millis, lim as usize, exclude_session.as_deref().map(parse).transpose()?).await.he()?;
-        let (off, max, key) = cursor(page.as_ref(), &(&self.bundle, project, since_millis, lim, exclude_session))?;
+        let ch = self.sessions.project_changes(parse(&project)?, since_millis, lim as usize, exclude_session.as_deref().map(parse).transpose()?).await.he()?;
+        let (off, max, key) = cursor(page.as_ref(), &(&self.fences.bundle, project, since_millis, lim, exclude_session))?;
         let total = ch.sessions.len().max(ch.files.len());
         let (mut ss, mut fs, mut reply) = (ch.sessions.into_iter().skip(off), ch.files.into_iter().skip(off), h::ProjectChangesResponse::default());
         for next in off..total.min(off.saturating_add(max)) {
@@ -1531,25 +1654,25 @@ rpc_impl! { session_store {
         }
         ok(reply)
     },
-    allowed_workspace_roots(self, _c, _r: w::Empty) -> h::AllowedWorkspaceRootsResponse => ok(h::AllowedWorkspaceRootsResponse { roots: self.host.allowed_workspace_roots().await.he()?.iter().map(|p| path_bytes(p)).collect() }),
+    allowed_workspace_roots(self, _c, _r: w::Empty) -> h::AllowedWorkspaceRootsResponse => ok(h::AllowedWorkspaceRootsResponse { roots: self.sessions.allowed_workspace_roots().await.he()?.iter().map(|p| path_bytes(p)).collect() }),
 }}
 
-rpc_impl! { bundle_storage {
+rpc_impl! { bundle_storage for BundleStorage {
     get_transient_state(self, _c, r: h::TransientStateKey) -> h::GetTransientStateResponse => {
-        let v = self.host.get_transient_state(&r.message.bundle, parse(&r.message.session)?, &r.message.key).he()?;
+        let v = self.transient.get_transient_state(&r.message.bundle, parse(&r.message.session)?, &r.message.key).he()?;
         ok_with(|out| { out.message.value = v.as_ref().map(|v| json(out, v)).transpose()?; Ok(()) })
     },
     set_transient_state(self, _c, r: h::SetTransientStateRequest) -> w::Empty => {
         let k = required(r.message.key.as_ref(), "transient state key")?;
         let (sess, val) = (parse(&k.session)?, decode_body(&r, &r.message.value)?);
-        self.own(&k.bundle, "set_transient_state")?;
-        self.host.set_transient_state(&k.bundle, sess, &k.key, val).he()?;
+        own(&self.fences.bundle, &k.bundle, "set_transient_state")?;
+        self.transient.set_transient_state(&k.bundle, sess, &k.key, val).he()?;
         Ok(Packet::default())
     },
     subscribe_transient_state(self, c, r: h::TransientStateKey) -> h::SubscribeTransientStateResponse => {
         c.require_counted()?;
         let h::TransientStateKey { bundle, session, key } = r.message;
-        let mut rx = self.host.subscribe_transient_state(&bundle, parse(&session)?, &key).he()?;
+        let mut rx = self.transient.subscribe_transient_state(&bundle, parse(&session)?, &key).he()?;
         for rev in 0u64.. {
             c.wait_for_frame_credit().await?;
             let val = rx.borrow_and_update().clone();
@@ -1561,40 +1684,40 @@ rpc_impl! { bundle_storage {
         Ok(Packet::default())
     },
     get_state(self, _c, r: h::StateKey) -> h::GetStateResponse => {
-        let e = self.host.get_state(&r.message.bundle, &r.message.scope, &r.message.key).await.he()?;
+        let e = self.state.get_state(&r.message.bundle, &r.message.scope, &r.message.key).await.he()?;
         ok_with(|out| { out.message.entry = e.map(|e| encode_entry(out, e)).transpose()?; Ok(()) })
     },
     put_state(self, _c, r: h::PutStateRequest) -> h::PutStateResponse => {
         let k = required(r.message.key.as_ref(), "state key")?;
         let val = body(&r, &r.message.value)?;
-        self.own(&k.bundle, "put_state")?;
-        let e = self.host.put_state(&k.bundle, &k.scope, &k.key, val, r.message.expected_version).await.he()?;
+        own(&self.fences.bundle, &k.bundle, "put_state")?;
+        let e = self.state.put_state(&k.bundle, &k.scope, &k.key, val, r.message.expected_version).await.he()?;
         ok_with(|out| { out.message.entry = Some(encode_entry(out, e)?); Ok(()) })
     },
     acquire_claim(self, _c, r: h::ClaimRequest) -> h::ClaimLease => {
-        let cl = decode_claim(&r, &r.message)?; self.check_claim_req(&cl)?;
-        let l = self.host.acquire_claim(cl).await.he()?;
+        let cl = decode_claim(&r, &r.message)?; self.fences.check_claim_req(&cl)?;
+        let l = self.fences.claims.acquire_claim(cl).await.he()?;
         ok_with(|out| { out.message = encode_lease(out, l)?; Ok(()) })
     },
     renew_claim(self, _c, r: h::RenewClaimRequest) -> h::ClaimLease => {
-        let l = decode_lease(&r, required(r.message.lease.as_ref(), "lease")?)?; self.check_claim_lease(&l).await?;
-        let res = self.host.renew_claim(&l, r.message.ttl_millis).await.he()?;
+        let l = decode_lease(&r, required(r.message.lease.as_ref(), "lease")?)?; self.fences.check_claim_lease(&l).await?;
+        let res = self.fences.claims.renew_claim(&l, r.message.ttl_millis).await.he()?;
         ok_with(|out| { out.message = encode_lease(out, res)?; Ok(()) })
     },
     release_claim(self, _c, r: h::ClaimLease) -> w::Empty => {
-        let l = decode_lease(&r, &r.message)?; self.check_claim_lease(&l).await?;
-        self.host.release_claim(&l).await.he()?;
+        let l = decode_lease(&r, &r.message)?; self.fences.check_claim_lease(&l).await?;
+        self.fences.claims.release_claim(&l).await.he()?;
         Ok(Packet::default())
     },
     read_claim(self, _c, r: h::ReadClaimRequest) -> h::ReadClaimResponse => {
-        let l = self.host.read_claim(claim_ns(&r.message.bundle), &r.message.resource_key).await.he()?;
+        let l = self.fences.claims.read_claim(claim_ns(&r.message.bundle), &r.message.resource_key).await.he()?;
         ok_with(|out| { out.message.lease = l.map(|l| encode_lease(out, l)).transpose()?; Ok(()) })
     },
     list_claims(self, _c, r: h::ListClaimsRequest) -> h::ListClaimsResponse => {
         let b = claim_ns(&r.message.bundle);
-        let mut ls = self.host.list_claims(b).await.he()?;
+        let mut ls = self.fences.claims.list_claims(b).await.he()?;
         ls.sort_unstable_by(|a, b| a.resource_key.cmp(&b.resource_key));
-        let (off, max, key) = cursor(r.message.page.as_ref(), &(&self.bundle, b))?;
+        let (off, max, key) = cursor(r.message.page.as_ref(), &(&self.fences.bundle, b))?;
         ok_with(|out| {
             out.message.next_cursor = next_cursor(key, off.saturating_add(max), ls.len());
             for l in ls.into_iter().skip(off).take(max) { let w = encode_lease(out, l)?; out.message.leases.push(w); }
@@ -1628,23 +1751,23 @@ async fn turn_started(call: &Incoming) -> Result<Option<abi::TurnStarted>> {
     })))
 }
 
-rpc_impl! { turn_runner {
+rpc_impl! { turn_runner for TurnRunner {
     run_turn(self, c, r: h::TurnStartInput) -> h::TurnOutcome => {
-        let req = self.turn_req(&r.message, decode_body(&r, &r.message.metadata)?).await?;
+        let req = self.fences.turn_req(&r.message, decode_body(&r, &r.message.metadata)?).await?;
         let started = turn_started(c).await?;
-        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, None, started, cx)).await?)
+        turn_outcome(cancellable(c, |cx| self.turns.run_bundle_turn(&self.fences.bundle, req, None, started, cx)).await?)
     },
     run_turn_with_admission(self, c, r: h::RunTurnWithAdmissionRequest) -> h::TurnOutcome => {
         let handle = r.message.admission_handle; c.peer(admission::ID, handle)?;
         let inp = required(r.message.turn.as_ref(), "turn")?;
-        let req = self.turn_req(inp, decode_body(&r, &inp.metadata)?).await?;
+        let req = self.fences.turn_req(inp, decode_body(&r, &inp.metadata)?).await?;
         let adm = Arc::new(Admission { call: c.clone(), session: req.session, request: bundle::AdmitRequest { handle, session: inp.session.clone(), fence: inp.actor_claim.clone(), turn_id: None } });
         let started = turn_started(c).await?;
-        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, Some(adm), started, cx)).await?)
+        turn_outcome(cancellable(c, |cx| self.turns.run_bundle_turn(&self.fences.bundle, req, Some(adm), started, cx)).await?)
     },
     stop_fenced_sidecar(self, _c, r: w::SessionFence) -> w::Empty => {
-        let cl = required(self.fence(Some(&r.message)).await?, "session fence")?;
-        self.host.stop_fenced_sidecar(cl).await.he()?;
+        let cl = required(self.fences.fence(Some(&r.message)).await?, "session fence")?;
+        self.turns.stop_fenced_sidecar(cl).await.he()?;
         Ok(Packet::default())
     },
     spawn_session_and_run(self, c, r: h::SpawnSessionAndRunRequest) -> h::TurnOutcome => {
@@ -1653,11 +1776,11 @@ rpc_impl! { turn_runner {
         check_session_metadata(metadata.as_ref())?;
         let req = abi::TurnSpawnRequest { parent: i.parent.as_deref().map(parse).transpose()?, agent: i.agent.clone().into(), model: i.model.as_ref().map(model_ref), workdir: i.workdir.clone().map(path), title: i.title.clone(), prompt: i.prompt.clone(), metadata };
         let started = turn_started(c).await?;
-        turn_outcome(cancellable(c, |cx| self.host.spawn_bundle_session_and_run(&self.bundle, req, started, cx)).await?)
+        turn_outcome(cancellable(c, |cx| self.turns.spawn_bundle_session_and_run(&self.fences.bundle, req, started, cx)).await?)
     },
-    cancel_turn(self, _c, r: h::CancelTurnRequest) -> h::CancelTurnResponse => ok(h::CancelTurnResponse { signalled: self.host.cancel_turn(parse(&r.message.session)?, r.message.reason, r.message.turn_id).await.he()? }),
+    cancel_turn(self, _c, r: h::CancelTurnRequest) -> h::CancelTurnResponse => ok(h::CancelTurnResponse { signalled: self.turns.cancel_turn(parse(&r.message.session)?, r.message.reason, r.message.turn_id).await.he()? }),
     turn_status(self, _c, r: w::SessionRef) -> h::TurnStatusResponse => {
-        let (st, diagnostic, turn_id) = match self.host.turn_status(parse(&r.message.session)?).await.he()? {
+        let (st, diagnostic, turn_id) = match self.turns.turn_status(parse(&r.message.session)?).await.he()? {
             abi::TurnStatus::Idle => (h::TurnState::Idle, None, None),
             abi::TurnStatus::Running(id) => (h::TurnState::Running, None, Some(id.to_string())),
             abi::TurnStatus::Completed => (h::TurnState::Completed, None, None),
@@ -1667,16 +1790,16 @@ rpc_impl! { turn_runner {
         ok(h::TurnStatusResponse { state: st as i32, diagnostic, turn_id })
     },
     user_text(self, _c, r: h::UserTextRequest) -> h::UserTextResponse => {
-        let v = self.host.user_text(parse(&r.message.session)?, r.message.text).await.he()?;
+        let v = self.turns.user_text(parse(&r.message.session)?, r.message.text).await.he()?;
         ok_with(|out| { (out.message.text, out.message.text_body) = text(out, &v)?; Ok(()) })
     },
-    drain_cause(self, _c, _r: w::Empty) -> h::DrainCauseResponse => ok(h::DrainCauseResponse { cause: self.host.drain_cause().map(cause) }),
+    drain_cause(self, _c, _r: w::Empty) -> h::DrainCauseResponse => ok(h::DrainCauseResponse { cause: self.status.drain_cause().map(cause) }),
 }}
 
-rpc_impl! { model_caller {
+rpc_impl! { model_caller for ModelCaller {
     complete(self, c, r: h::ModelCall) -> h::CompleteResponse => {
         let req = model_call(&r)?;
-        let resp = cancellable(c, |cx| self.host.complete(req, cx)).await?;
+        let resp = cancellable(c, |cx| self.models.complete(req, cx)).await?;
         ok_with(|out| {
             let (text_v, text_body) = text(out, &resp.text)?;
             let (reasoning, reasoning_body) = match resp.reasoning { Some(rs) => { let (i, b) = text(out, &rs)?; (b.is_none().then_some(i), b) } None => (None, None) };
@@ -1689,7 +1812,7 @@ rpc_impl! { model_caller {
         c.require_counted()?;
         let (req, cancel) = (model_call(&r)?, CancellationToken::new());
         let _guard = cancel.clone().drop_guard();
-        let mut rx = tokio::select! { _ = c.cancelled() => return Err(STATUS_CANCELLED.into()), res = self.host.stream(req, cancel.clone()) => res.he()? };
+        let mut rx = tokio::select! { _ = c.cancelled() => return Err(STATUS_CANCELLED.into()), res = self.models.stream(req, cancel.clone()) => res.he()? };
         loop {
             c.wait_for_frame_credit().await?;
             let Some(item) = (tokio::select! { _ = c.cancelled() => return Err(STATUS_CANCELLED.into()), i = rx.recv() => i }) else { break };
@@ -1711,17 +1834,17 @@ rpc_impl! { model_caller {
     compact_window(self, _c, r: h::CompactWindowRequest) -> h::CompactWindowResponse => {
         let m = model_ref(required(r.message.model.as_ref(), "model")?);
         let msgs: Vec<_> = r.message.messages.iter().map(|row| decode_message(&r, row)).collect::<Result<_>>()?;
-        let marker = self.host.compact_window(&m, &msgs).await.he()?;
+        let marker = self.models.compact_window(&m, &msgs).await.he()?;
         ok_with(|out| { if let Some(mk) = marker { let (i, b) = text(out, &mk)?; out.message.marker = b.is_none().then_some(i); out.message.marker_body = b; } Ok(()) })
     },
     resolve_model_route(self, _c, r: h::ResolveModelRouteRequest) -> h::ResolvedModelRoute => {
         let entries: Vec<_> = r.message.candidates.into_iter().map(|row| Ok(abi::ModelRouteEntry { model: model_ref(&required(row.model, "model")?), reasoning: row.reasoning })).collect::<Result<_>>()?;
-        ok(encode_route(self.host.resolve_model_route(&entries).await.he()?))
+        ok(encode_route(self.models.resolve_model_route(&entries).await.he()?))
     },
     model_catalog(self, _c, r: h::ModelCatalogRequest) -> h::ModelCatalogResponse => {
         let fields = ["default_model", "providers", "models", "categories"];
         let sel = mask(r.message.field_mask.as_ref(), &fields, &fields)?;
-        let cat = self.host.model_catalog().await.he()?;
+        let cat = self.models.model_catalog().await.he()?;
         let (off, max, key) = cursor(r.message.page.as_ref(), &(&self.bundle, "models", &r.message.field_mask))?;
         let total = [sel.contains("models").then_some(cat.models.len()), sel.contains("categories").then_some(cat.categories.len()), sel.contains("providers").then_some(cat.providers.len())].into_iter().flatten().max().unwrap_or(0);
         ok(h::ModelCatalogResponse {
@@ -1734,7 +1857,7 @@ rpc_impl! { model_caller {
     },
 }}
 
-rpc_impl! { event_bus {
+rpc_impl! { event_bus for EventBus {
     subscribe(self, c, r: h::SubscribeRequest) -> h::SubscribeResponse => {
         let s = r.message.filter.unwrap_or_default();
         let filter = Arc::new(Filter { sessions: s.sessions.iter().map(|x| parse(x)).collect::<Result<_>>()?, kinds: s.event_kinds.into_iter().collect(), owners: s.owner_bundles.into_iter().collect() });
@@ -1743,8 +1866,8 @@ rpc_impl! { event_bus {
             Ok(w::DeliveryClass::LosslessOrdered) => DELIVERY_LOSSLESS_ORDERED, Ok(w::DeliveryClass::Conflatable) => DELIVERY_CONFLATABLE,
             Ok(w::DeliveryClass::Droppable) => DELIVERY_DROPPABLE, _ => return Err(invalid("a delivery class is required")),
         };
-        let receiver = match &self.events { Some(src) => { let f = Arc::clone(&filter); src(Arc::new(move |e| f.matches(e))).he()? } None => self.host.subscribe().he()? };
-        let mut obs = Observations { receiver, filter, replay, catching_up: replay.is_some(), delivery, host: Arc::clone(&self.host) };
+        let receiver = match &self.events { Some(src) => { let f = Arc::clone(&filter); src(Arc::new(move |e| f.matches(e))).he()? } None => self.feed.subscribe().he()? };
+        let mut obs = Observations { receiver, filter, replay, catching_up: replay.is_some(), delivery, sessions: Arc::clone(&self.sessions) };
         if c.require_counted().is_ok() {
             loop {
                 let items = tokio::select! { _ = c.cancelled() => return Err(STATUS_CANCELLED.into()), res = obs.next() => res? };
@@ -1762,36 +1885,36 @@ rpc_impl! { event_bus {
     },
     publish_extension(self, _c, r: h::PublishExtensionRequest) -> w::Empty => {
         let (sess, payload) = (parse(&r.message.session)?, body(&r, &r.message.payload)?);
-        self.own(&r.message.bundle, "publish_extension")?;
-        self.host.publish_extension(sess, &r.message.bundle, &r.message.kind, payload).await.he()?;
+        own(&self.bundle, &r.message.bundle, "publish_extension")?;
+        self.commits.publish_extension(sess, &r.message.bundle, &r.message.kind, payload).await.he()?;
         Ok(Packet::default())
     },
 }}
 
-rpc_impl! { catalog_reader {
+rpc_impl! { catalog_reader for CatalogReader {
     get_agent(self, _c, r: h::GetAgentRequest) -> h::GetAgentResponse => {
         let fields = ["name","description","system","model_policy","resources","role","color","prompt_source","prompt_digest","workdir","can_spawn","private","advertise","handoff","hook_refs"];
         let sel = mask(r.message.field_mask.as_ref(), &fields, &fields)?;
-        let res = self.host.get_agent(&r.message.name.into(), r.message.session.as_deref().map(parse).transpose()?).await.he()?;
+        let res = self.agents.get_agent(&r.message.name.into(), r.message.session.as_deref().map(parse).transpose()?).await.he()?;
         ok(h::GetAgentResponse { agent: res.as_ref().map(|v| agent_desc(v, &sel)) })
     },
     get_bundle(self, _c, r: h::GetBundleRequest) -> h::GetBundleResponse => {
         let fields = mask(r.message.field_mask.as_ref(), BUNDLE_FIELDS, BUNDLE_DEFAULT)?;
-        let res = self.host.get_bundle(&r.message.id).await.he()?;
+        let res = self.catalog.get_bundle(&r.message.id).await.he()?;
         ok_with(|out| { out.message.bundle = res.as_ref().map(|v| bundle_desc(out, v, &fields)).transpose()?; Ok(()) })
     },
     bundle_config(self, _c, r: h::BundleConfigRequest) -> h::BundleConfigResponse => {
         let target = if r.message.bundle.is_empty() { &self.bundle } else { &r.message.bundle };
         if target != &self.bundle { return Err(err(STATUS_PERMISSION_DENIED, "bundle configuration is private to its owner")); }
-        let val = self.host.bundle_config(target).await.he()?;
+        let val = self.catalog.bundle_config(target).await.he()?;
         ok_with(|out| { out.message.config = Some(json(out, &select_json(val, r.message.field_mask.as_ref())?)?); Ok(()) })
     },
     global_config(self, _c, r: h::GlobalConfigRequest) -> h::GlobalConfigResponse => {
-        let val = self.host.global_config().await.he()?;
+        let val = self.agents.global_config().await.he()?;
         ok_with(|out| { out.message.config = Some(json(out, &select_json(val, r.message.field_mask.as_ref())?)?); Ok(()) })
     },
     get_runtime_context(self, _c, _r: w::Empty) -> w::RuntimeContext => {
-        let Some(context) = self.host.runtime_context().await.he()? else {
+        let Some(context) = self.catalog.runtime_context().await.he()? else {
             return ok(w::RuntimeContext::default());
         };
         let process_kind = match context.process_kind {
@@ -1811,7 +1934,7 @@ rpc_impl! { catalog_reader {
         let h::ResolveScopeCatalogRequest { session, directory, page, field_mask } = r.message;
         let fields = ["workdir", "project_roots", "bundles", "runtime_fingerprint", "diagnostics"];
         let sel = mask(field_mask.as_ref(), &fields, &fields)?;
-        let snap = self.host.resolve_scope_catalog(session.as_deref().map(parse).transpose()?, directory.clone().map(path).as_deref()).await.he()?;
+        let snap = self.catalog.resolve_scope_catalog(session.as_deref().map(parse).transpose()?, directory.clone().map(path).as_deref()).await.he()?;
         let (off, max, key) = cursor(page.as_ref(), &(&self.bundle, session, directory, &field_mask, &snap.runtime_fingerprint))?;
         ok_with(|out| {
             out.message = h::ResolveScopeCatalogResponse {
@@ -1830,29 +1953,29 @@ rpc_impl! { catalog_reader {
         })
     },
     agent_call_options(self, _c, r: h::AgentCallOptionsRequest) -> h::AgentCallOptionsResponse => {
-        let res = self.host.agent_call_options(parse(&r.message.session)?, &r.message.agent.into()).await.he()?;
+        let res = self.agents.agent_call_options(parse(&r.message.session)?, &r.message.agent.into()).await.he()?;
         ok(res.map_or_else(Default::default, |v| h::AgentCallOptionsResponse { system: v.system, model: v.model.as_ref().map(model), reasoning: v.reasoning }))
     },
     authorize_agent_run(self, _c, r: h::AuthorizeAgentRunRequest) -> w::Empty => {
-        self.host.authorize_agent_run(parse(&r.message.session)?, &r.message.caller.into(), &r.message.agent.into()).await.he()?;
+        self.authorization.authorize_agent_run(parse(&r.message.session)?, &r.message.caller.into(), &r.message.agent.into()).await.he()?;
         Ok(Packet::default())
     },
     authorize_permission(self, _c, r: h::AuthorizePermissionRequest) -> w::Empty => {
         let act = required(r.message.action, "permission action")?;
         if act.name.trim().is_empty() { return Err(invalid("empty permission action")); }
-        self.host.authorize_permission(Action::custom(act.name), decode_perm_res(r.message.resource)?, r.message.tool.as_deref(), r.message.read_only).await.he()?;
+        self.authorization.authorize_permission(Action::custom(act.name), decode_perm_res(r.message.resource)?, r.message.tool.as_deref(), r.message.read_only).await.he()?;
         Ok(Packet::default())
     },
 }}
 
-rpc_impl! { extension_registry {
-    has_bundle(self, _c, r: h::HasBundleRequest) -> h::HasBundleResponse => ok(h::HasBundleResponse { present: self.host.has_bundle(&r.message.bundle).await.he()? }),
+rpc_impl! { extension_registry for ExtensionRegistry {
+    has_bundle(self, _c, r: h::HasBundleRequest) -> h::HasBundleResponse => ok(h::HasBundleResponse { present: self.extensions.has_bundle(&r.message.bundle).await.he()? }),
     invoke_bundle_api(self, c, r: w::BundleApiCall) -> h::InvokeBundleApiResponse => {
         use {p::bundle::ApiMethod as D, w::HttpMethod as W};
         let target = &r.message.bundle;
         let method = match W::try_from(r.message.method) { Ok(W::Get) => D::Get, Ok(W::Post) => D::Post, Ok(W::Put) => D::Put, Ok(W::Patch) => D::Patch, Ok(W::Delete) => D::Delete, _ => return Err(invalid("unsupported HTTP method")) };
         let inv = abi::BundleApiInvocation { bundle: target.clone(), method, session: r.message.session.as_deref().map(parse).transpose()?, path: r.message.path.clone(), query: r.message.query.clone().into_iter().collect(), body: body(&r, &r.message.body)? };
-        let (res, offered) = match &self.prepared_api { Some(api) => api.invoke(inv).await.he()?, None => (self.host.invoke_bundle_api(inv).await.he()?, vec![]) };
+        let (res, offered) = match &self.prepared_api { Some(api) => api.invoke(inv).await.he()?, None => (self.extensions.invoke_bundle_api(inv).await.he()?, vec![]) };
         ok_with(|out| {
             out.message.result = Some(w::BundleApiResult { status: res.status.into(), body: Some(json(out, &res.body)?), prepared_event_offers: vec![] });
             if !(200..300).contains(&res.status) { return Ok(()); }
@@ -1867,9 +1990,9 @@ rpc_impl! { extension_registry {
             Ok(())
         })
     },
-    has_hook(self, _c, r: h::HasHookRequest) -> h::HasHookResponse => ok(h::HasHookResponse { present: self.host.has_hook(r.message.session.as_deref().map(parse).transpose()?, &r.message.point).await.he()? }),
+    has_hook(self, _c, r: h::HasHookRequest) -> h::HasHookResponse => ok(h::HasHookResponse { present: self.extensions.has_hook(r.message.session.as_deref().map(parse).transpose()?, &r.message.point).await.he()? }),
     invoke_hook(self, _c, r: h::InvokeHookRequest) -> h::InvokeHookResponse => {
-        let out_v = self.host.invoke_hook(r.message.session.as_deref().map(parse).transpose()?, &r.message.point, body(&r, &r.message.input)?).await.he()?;
+        let out_v = self.extensions.invoke_hook(r.message.session.as_deref().map(parse).transpose()?, &r.message.point, body(&r, &r.message.input)?).await.he()?;
         ok_with(|out| { out.message.output = out_v.as_ref().map(|v| json(out, v)).transpose()?; Ok(()) })
     },
 }}
@@ -1887,10 +2010,10 @@ fn wire_account_candidate(c: abi::ProviderAccountCandidate) -> bundle::AccountCa
     }
 }
 
-rpc_impl! { provider_accounts {
+rpc_impl! { provider_accounts for ProviderAccounts {
     list_accounts(self, _c, r: h::ListAccountsRequest) -> h::ListAccountsResponse => {
         let groups = self
-            .host
+            .accounts
             .list_provider_accounts(r.message.provider.as_deref())
             .await
             .he()?;
@@ -1906,7 +2029,7 @@ rpc_impl! { provider_accounts {
     },
     set_active_account(self, _c, r: h::SetActiveAccountRequest) -> h::SetActiveAccountResponse => {
         let updated = self
-            .host
+            .accounts
             .set_active_provider_account(&r.message.provider, &r.message.account_ref)
             .await
             .he()?;
@@ -1916,7 +2039,7 @@ rpc_impl! { provider_accounts {
     },
     probe_account(self, _c, r: h::ProbeAccountRequest) -> h::ProbeAccountResponse => {
         let res = self
-            .host
+            .accounts
             .probe_provider_account(&r.message.provider, &r.message.account_ref)
             .await
             .he()?;
@@ -2046,12 +2169,12 @@ fn from_v3_response(r: h::RespondInteractionRequest) -> abi::InteractionResponse
     });
     abi::InteractionResponse { id: r.id, reply }
 }
-rpc_impl! { interactions {
+rpc_impl! { interactions for Interactions {
     list_interactions(self, _c, r: h::ListInteractionsRequest) -> h::ListInteractionsResponse => {
-        ok(h::ListInteractionsResponse { interactions: self.host.list_interactions(&self.bundle, r.message.session.as_deref().map(parse).transpose()?).await.he()?.into_iter().map(to_v3_interaction).collect() })
+        ok(h::ListInteractionsResponse { interactions: self.interactions.list_interactions(&self.bundle, r.message.session.as_deref().map(parse).transpose()?).await.he()?.into_iter().map(to_v3_interaction).collect() })
     },
     respond_interaction(self, _c, r: h::RespondInteractionRequest) -> w::Empty => {
-        self.host.respond_interaction(&self.bundle, from_v3_response(r.message)).await.he()?;
+        self.interactions.respond_interaction(&self.bundle, from_v3_response(r.message)).await.he()?;
         Ok(Packet::default())
     },
 }}

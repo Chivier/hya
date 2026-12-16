@@ -14,8 +14,9 @@ pub use v3::{
     V3LoadError, check_bundle_v3_compatibility, decode_v3_event, decode_v3_message,
     encode_v3_message, encode_v3_message_with_budget, has_v3_library_available, is_v3_bundle,
     load_bundle_v3, load_bundle_v3_with_host, prepare_v3_tools, prepare_v3_tools_lazy,
-    reserve_v3_scope_token, runtime_host_rpc, runtime_host_rpc_with_events, stateful_reducer_lazy,
-    stateful_reducer_lazy_with_digest, wire_actor_claim, wire_model_ref,
+    reserve_v3_scope_token, runtime_host_rpc, runtime_host_rpc_with_events,
+    runtime_host_rpc_with_ports, stateful_reducer_lazy, stateful_reducer_lazy_with_digest,
+    wire_actor_claim, wire_model_ref,
 };
 #[cfg(unix)]
 pub use v3::{Attachment, conformance};

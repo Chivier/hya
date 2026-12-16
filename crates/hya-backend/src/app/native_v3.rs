@@ -541,9 +541,9 @@ fn attach_generation(
         Arc::new(rewrite::Scopes::default()),
         Arc::clone(host),
     );
-    let rpc = crate::tool_loader::runtime_host_rpc_with_events(
+    let rpc = crate::tool_loader::runtime_host_rpc_with_ports(
         &bundle.identity().id,
-        host.clone(),
+        host.ports(),
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
