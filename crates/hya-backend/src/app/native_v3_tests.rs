@@ -38,6 +38,40 @@ use crate::tool_loader::Attachment;
 
 const ID: &str = "test/host-peer";
 
+#[tokio::test]
+async fn pending_and_attached_generation_route_oauth_independently() {
+    let fixture = Fixture::build_without_direct_load().await;
+    let bundle = &prepared().bundles()[0];
+    let generation = Arc::new(Negotiated::load(bundle, false).unwrap());
+    let oauth = Arc::new(model_provider::Flows::default()).offer();
+    let runtime = &generation.runtime;
+    assert!(matches!(
+        reverse_route(session_store::ID, &oauth, runtime),
+        Err(STATUS_UNAVAILABLE)
+    ));
+    assert!(std::ptr::eq(
+        reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
+        &oauth
+    ));
+    assert!(matches!(
+        reverse_route(oauth_host::ID, &HostRpc::default(), runtime),
+        Err(STATUS_UNAVAILABLE)
+    ));
+    attach_generation(bundle, &fixture.host, false, generation.clone(), true).unwrap();
+    let first = reverse_route(session_store::ID, &oauth, runtime).unwrap();
+    assert!(first.interfaces.starts_with(RUNTIME_HOST_INTERFACES));
+    assert!(std::ptr::eq(
+        reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
+        &oauth
+    ));
+    let error = attach_generation(bundle, &fixture.host, false, generation.clone(), true)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("already attached"));
+    assert!(std::ptr::eq(first, runtime.get().unwrap()));
+    generation.loaded.shutdown().await;
+}
+
 fn prepared() -> &'static PreparedCatalog {
     static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| prepare_host_peer(1))

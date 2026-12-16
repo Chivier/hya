@@ -482,3 +482,48 @@ impl HostRuntime for ReadOnlyCliHostRuntime {
         Box::pin(async move { Ok(self.snapshot.clone()) })
     }
 }
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use hya_native_v3_wire::domain::bundle::AgentRole;
+
+    #[tokio::test]
+    async fn offline_snapshot_does_not_grant_extension_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "test/cli";
+        let bundle = crate::fixtures::agent_bundle(
+            id.into(),
+            "1.0.0",
+            "digest".into(),
+            crate::fixtures::prepared_agent("main", AgentRole::Main),
+        );
+        let snapshot = ScopeCatalogSnapshot {
+            workdir: dir.path().into(),
+            project_roots: Vec::new(),
+            bundles: vec![bundle.clone()],
+            runtime_fingerprint: "snapshot".into(),
+            diagnostics: Vec::new(),
+        };
+        let host = ReadOnlyCliHostRuntime {
+            config_file: dir.path().join("config.toml"),
+            runtime_context: None,
+            snapshot: snapshot.clone(),
+        };
+        assert_eq!(host.get_bundle(id).await.unwrap(), Some(bundle));
+        assert_eq!(host.get_bundle("missing").await.unwrap(), None);
+        assert!(host.runtime_context().await.unwrap().is_none());
+        assert_eq!(
+            host.resolve_scope_catalog(Some(SessionId::new()), Some(Path::new("/other")))
+                .await
+                .unwrap(),
+            snapshot
+        );
+        assert!(!host.has_bundle(id).await.unwrap());
+        assert!(matches!(
+            host.read_projection(SessionId::new()).await,
+            Err(HostError::Unavailable(_))
+        ));
+    }
+}

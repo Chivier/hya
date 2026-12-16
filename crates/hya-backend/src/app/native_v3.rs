@@ -284,6 +284,22 @@ fn granted_of(loaded: &LoadedV3) -> Vec<u32> {
     .collect()
 }
 
+// OAuth has an independent lifetime. An unmounted runtime must never
+// intercept OAuth calls or accept session operations.
+fn reverse_route<'a>(
+    interface: u32,
+    oauth: &'a HostRpc,
+    runtime: &'a OnceLock<HostRpc>,
+) -> Result<&'a HostRpc, StatusCode> {
+    let rpc = if interface == oauth_host::ID {
+        Some(oauth)
+    } else {
+        runtime.get()
+    };
+    rpc.filter(|rpc| rpc.dispatch.is_some())
+        .ok_or(STATUS_UNAVAILABLE)
+}
+
 fn load_raw(
     bundle: &Bundle,
     official: bool,
@@ -309,14 +325,11 @@ fn load_raw(
     let rpc = HostRpc {
         interfaces,
         dispatch: Some(Arc::new(move |call, packet| {
-            let d = if call.options.interface_id == oauth_host::ID {
-                oauth_rpc.dispatch.clone()
-            } else {
-                rt.get().and_then(|r| r.dispatch.clone())
-            };
-            match d {
-                Some(d) => d(call, packet),
-                None => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
+            match reverse_route(call.options.interface_id, &oauth_rpc, &rt) {
+                Ok(HostRpc {
+                    dispatch: Some(d), ..
+                }) => d(call, packet),
+                _ => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
             }
         })),
     };

@@ -2004,6 +2004,72 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[tokio::test]
+    async fn unconfigured_host_retains_negotiation_and_default_outcomes() {
+        use abi::HostRuntime as _;
+        let host = Arc::new(abi::NoHost);
+        let rpc = runtime_host_rpc("test/bundle", host.clone(), None);
+        assert_eq!(
+            rpc.interfaces,
+            [
+                ("hya.native.v3.host.SessionStore", 1, 1),
+                ("hya.native.v3.host.BundleStorage", 2, 1),
+                ("hya.native.v3.host.TurnRunner", 3, 2),
+                ("hya.native.v3.host.ModelCaller", 4, 1),
+                ("hya.native.v3.host.EventBus", 5, 1),
+                ("hya.native.v3.host.CatalogReader", 6, 2),
+                ("hya.native.v3.host.ExtensionRegistry", 7, 1),
+                ("hya.native.v3.host.ToolHost", 13, 2),
+                ("hya.native.v3.host.BusyLeases", 10, 1),
+                ("hya.native.v3.host.ProviderAccounts", 14, 1),
+                ("hya.native.v3.host.Interactions", 15, 1),
+            ]
+        );
+        let id = SessionId::new();
+        assert!(!host.session_exists(id).await.unwrap());
+        assert!(host.session_metadata(id).await.unwrap().is_none());
+        assert!(host.read_events(id, None, None).await.unwrap().is_empty());
+        assert!(matches!(
+            host.turn_status(id).await,
+            Ok(abi::TurnStatus::Idle)
+        ));
+        assert!(matches!(
+            host.append_events(id, None, vec![]).await,
+            Err(abi::HostError::Unavailable(_))
+        ));
+        let caller = p::AgentName::new("caller");
+        host.authorize_agent_run(id, &caller, &caller)
+            .await
+            .unwrap();
+        assert!(matches!(
+            host.authorize_permission(Action::Tool, Resource::Tool("probe".into()), None, true)
+                .await,
+            Err(abi::HostError::PermissionDenied(_))
+        ));
+        let dispatch = rpc.dispatch.unwrap();
+        for (bundle, expected) in [
+            ("", STATUS_OK),
+            ("test/bundle", STATUS_OK),
+            ("other/bundle", STATUS_PERMISSION_DENIED),
+        ] {
+            let call = Incoming::for_test(CallOptions {
+                interface_id: catalog_reader::ID,
+                method_id: catalog_reader::BUNDLE_CONFIG.id.method,
+                encoding: ENCODING_PROTOBUF,
+                context_token: 0,
+                budget_ns: 0,
+                deadline_mono_ns: 0,
+            });
+            let pkt = Packet::<_, Attachment>::new(h::BundleConfigRequest {
+                bundle: bundle.into(),
+                ..Default::default()
+            })
+            .encode(ENCODING_PROTOBUF)
+            .unwrap();
+            assert_eq!(dispatch(call, pkt).await.code, expected);
+        }
+    }
+
     struct CountingHost {
         appended: Arc<AtomicUsize>,
     }
