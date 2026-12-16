@@ -1991,7 +1991,7 @@ pub(super) async fn fork_session(
     if envs.is_empty() {
         return Err(V2Error::session_not_found(&id));
     }
-    let proj = Projection::from_events(&envs);
+    let mut proj = Projection::from_events(&envs);
     let workdir = canonical_workdir(
         proj.session
             .workdir
@@ -2010,7 +2010,7 @@ pub(super) async fn fork_session(
     } else {
         ForkAt::Head
     };
-    let before = fork_cut(&envs, &proj, at).map_err(|e| match e {
+    let before = fork_cut(&envs, &mut proj, at).map_err(|e| match e {
         ForkError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
         ForkError::NotUserMessage(_) => V2Error::invalid_argument(e.to_string()),
     })?;

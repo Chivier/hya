@@ -1129,6 +1129,8 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     run_prompt(&app, &session, "first").await;
     run_prompt(&app, &session, "second").await;
 
+    let events = ok_get(&app, &format!("/v2/sessions/{session}/events")).await;
+    let cutoff = &events["events"].as_array().unwrap().last().unwrap()["seq"];
     let collector = collect_sse(
         &app,
         &format!("/v2/sessions/{session}/events/stream"),
@@ -1167,6 +1169,25 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
             "compactionApplied"
         ),
         applied
+    );
+
+    // The new summary sits between two turns that both started before the cutoff.
+    let fork = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/fork"),
+        json!({"untilSeq": cutoff}),
+    )
+    .await;
+    let fork_id = id_str(&fork["session"]["id"]);
+    let copied = ok_get(&app, &format!("/v2/sessions/{fork_id}/messages")).await;
+    assert_eq!(
+        copied["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| id_str(&m["role"]))
+            .collect::<Vec<_>>(),
+        ["ROLE_USER", "ROLE_ASSISTANT", "ROLE_USER", "ROLE_ASSISTANT"]
     );
 
     // gRPC CompactSession reports the same record.

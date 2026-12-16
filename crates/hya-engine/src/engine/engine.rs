@@ -1530,12 +1530,14 @@ impl CompleteText for SessionEngine {
         })
     }
 }
+/// Resolve the exclusive boundary, filtering the fork's local projection in
+/// place when a sequence cut cannot be represented by a single boundary.
 pub fn fork_cut(
     envs: &[Envelope],
-    proj: &Projection,
+    proj: &mut Projection,
     at: ForkAt,
 ) -> Result<Option<MessageId>, ForkError> {
-    let msgs = &proj.session.messages;
+    let msgs = &mut proj.session.messages;
     match at {
         ForkAt::Head => Ok(None),
         ForkAt::Message(id) => match msgs.iter().find(|m| m.id == id) {
@@ -1552,7 +1554,15 @@ pub fn fork_cut(
                     _ => None,
                 })
                 .collect();
-            Ok(msgs.iter().find(|m| after.contains(&m.id)).map(|m| m.id))
+            let Some(first) = msgs.iter().position(|m| after.contains(&m.id)) else {
+                return Ok(None);
+            };
+            // Compaction can move a newer marker ahead of older messages.
+            if msgs[first + 1..].iter().any(|m| !after.contains(&m.id)) {
+                msgs.retain(|m| !after.contains(&m.id));
+                return Ok(None);
+            }
+            Ok(Some(msgs[first].id))
         }
     }
 }
