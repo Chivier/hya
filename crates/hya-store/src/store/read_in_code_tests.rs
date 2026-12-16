@@ -413,7 +413,7 @@ async fn pre_index_db() -> (Db, sqlx::SqliteConnection) {
     .await
     .unwrap();
     // Migrations 1-4 only: the schema before the project-change indexes.
-    crate::store::embedded_migrator(&crate::store::connect::STORE_MIGRATIONS[..4])
+    crate::store::embedded_migrator(&crate::store::migration_compat::STORE_MIGRATIONS[..4])
         .await
         .unwrap()
         .run(&mut conn)

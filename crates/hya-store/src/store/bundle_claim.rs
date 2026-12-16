@@ -5,7 +5,7 @@
 //! TTL `expires_at`, and opaque JSON `metadata`.
 
 use super::claim_sql::{
-    active_query, decode_claim, stale, validate_bundle, validate_bundle_and_key,
+    self, active_query, decode_claim, stale, validate_bundle, validate_bundle_and_key,
 };
 use crate::store::error::sqlite;
 use hya_domain::domain::{OwnerRunId, now_millis};
@@ -73,7 +73,7 @@ impl SessionStore {
                 metadata.cloned(),
             ),
             move |(bundle, claim_key, owner, metadata), conn| {
-                Box::pin(Self::acquire_bundle_claim_on(
+                Box::pin(claim_sql::acquire_bundle_claim_on(
                     conn,
                     bundle,
                     claim_key,
@@ -126,7 +126,7 @@ impl SessionStore {
             bytes,
             (claim.clone(), metadata.cloned()),
             move |(claim, metadata), conn| {
-                Box::pin(Self::renew_bundle_claim_on(
+                Box::pin(claim_sql::renew_bundle_claim_on(
                     conn,
                     claim,
                     ttl_ms,
@@ -168,7 +168,7 @@ impl SessionStore {
             MutationKind::BundleClaim,
             bytes,
             claim.clone(),
-            move |claim, conn| Box::pin(Self::release_bundle_claim_on(conn, claim, now_ms)),
+            move |claim, conn| Box::pin(claim_sql::release_bundle_claim_on(conn, claim, now_ms)),
         )
         .await
     }
@@ -204,7 +204,7 @@ impl SessionStore {
                 metadata.cloned(),
             ),
             move |(bundle, claim_key, new_owner, metadata), conn| {
-                Box::pin(Self::takeover_bundle_claim_on(
+                Box::pin(claim_sql::takeover_bundle_claim_on(
                     conn,
                     bundle,
                     claim_key,
@@ -252,7 +252,7 @@ impl SessionStore {
         claim: &BundleClaim,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        Self::fence_bundle_claim_on(tx, claim, now_ms).await
+        claim_sql::fence_bundle_claim_on(tx, claim, now_ms).await
     }
 
     /// Fetch the active, non-expired claim for `(bundle, claim_key)` at `now_ms`.

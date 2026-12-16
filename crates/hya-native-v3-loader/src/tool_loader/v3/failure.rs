@@ -1,6 +1,6 @@
 //! Negotiation and load errors shared by all native loading paths.
-use super::ABI_VERSION_V3;
 use hya_native_v3_wire::ffi;
+use hya_native_v3_wire::ffi::ABI_MAJOR as ABI_VERSION_V3;
 use thiserror::Error;
 /// A v3 library failed to load or negotiate with this host.
 #[derive(Debug, Error)]

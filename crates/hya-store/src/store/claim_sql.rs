@@ -1,5 +1,5 @@
 //! Lease validation and transaction-local claim operations. No queue submission.
-use super::{BundleClaim, SessionStore, StoreError};
+use super::{BundleClaim, StoreError};
 use crate::store::error::sqlite;
 use sqlx::Row;
 
@@ -100,178 +100,179 @@ pub(super) fn decode_claim(row: sqlx::sqlite::SqliteRow) -> Result<BundleClaim, 
     })
 }
 
-impl SessionStore {
-    pub(super) async fn acquire_bundle_claim_on(
-        conn: &mut sqlx::SqliteConnection,
-        bundle: &str,
-        claim_key: &str,
-        owner: &str,
-        ttl_ms: Option<u64>,
-        metadata: Option<&serde_json::Value>,
-        now_ms: i64,
-    ) -> Result<BundleClaim, StoreError> {
-        validate_claim_args(bundle, claim_key, owner)?;
-        let expires_at = compute_expires_at(now_ms, ttl_ms);
-        let metadata_json = match metadata {
-            Some(value) => serde_json::to_string(value)?,
-            None => "{}".to_string(),
-        };
-        let row = sqlx::query(
-            "INSERT INTO bundle_claim \
-             (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state) \
-             VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'active') \
-             ON CONFLICT(bundle, claim_key) DO UPDATE SET \
-                 owner = excluded.owner, \
-                 epoch = bundle_claim.epoch + 1, \
-                 expires_at = excluded.expires_at, \
-                 metadata = excluded.metadata, \
-                 acquired_at = excluded.acquired_at, \
-                 updated_at = excluded.updated_at, \
-                 state = 'active' \
-             WHERE (bundle_claim.state = 'released' \
-                    OR (bundle_claim.expires_at IS NOT NULL AND bundle_claim.expires_at <= ?)) \
-               AND bundle_claim.epoch < 9223372036854775807 \
-             RETURNING bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at",
-        )
-        .bind(bundle)
-        .bind(claim_key)
-        .bind(owner)
-        .bind(expires_at)
-        .bind(metadata_json)
-        .bind(now_ms)
-        .bind(now_ms)
-        .bind(now_ms)
-        .fetch_optional(&mut *conn)
-        .await.map_err(sqlite)?;
+pub(super) async fn acquire_bundle_claim_on(
+    conn: &mut sqlx::SqliteConnection,
+    bundle: &str,
+    claim_key: &str,
+    owner: &str,
+    ttl_ms: Option<u64>,
+    metadata: Option<&serde_json::Value>,
+    now_ms: i64,
+) -> Result<BundleClaim, StoreError> {
+    validate_claim_args(bundle, claim_key, owner)?;
+    let expires_at = compute_expires_at(now_ms, ttl_ms);
+    let metadata_json = match metadata {
+        Some(value) => serde_json::to_string(value)?,
+        None => "{}".to_string(),
+    };
+    let row = sqlx::query(
+        "INSERT INTO bundle_claim \
+         (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state) \
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'active') \
+         ON CONFLICT(bundle, claim_key) DO UPDATE SET \
+             owner = excluded.owner, \
+             epoch = bundle_claim.epoch + 1, \
+             expires_at = excluded.expires_at, \
+             metadata = excluded.metadata, \
+             acquired_at = excluded.acquired_at, \
+             updated_at = excluded.updated_at, \
+             state = 'active' \
+         WHERE (bundle_claim.state = 'released' \
+                OR (bundle_claim.expires_at IS NOT NULL AND bundle_claim.expires_at <= ?)) \
+           AND bundle_claim.epoch < 9223372036854775807 \
+         RETURNING bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at",
+    )
+    .bind(bundle)
+    .bind(claim_key)
+    .bind(owner)
+    .bind(expires_at)
+    .bind(metadata_json)
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(now_ms)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(sqlite)?;
 
-        match row {
-            Some(row) => decode_claim(row),
-            None => Err(StoreError::BundleClaimConflict {
-                bundle: bundle.to_owned(),
-                claim_key: claim_key.to_owned(),
-            }),
-        }
+    match row {
+        Some(row) => decode_claim(row),
+        None => Err(StoreError::BundleClaimConflict {
+            bundle: bundle.to_owned(),
+            claim_key: claim_key.to_owned(),
+        }),
     }
-    pub(super) async fn release_bundle_claim_on(
-        conn: &mut sqlx::SqliteConnection,
-        claim: &BundleClaim,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        let epoch = checked_epoch(claim)?;
-        let updated = sqlx::query(
-            "UPDATE bundle_claim SET state = 'released', updated_at = ? \
-             WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ? AND state = 'active'",
-        )
-        .bind(now_ms)
-        .bind(&claim.bundle)
-        .bind(&claim.claim_key)
-        .bind(&claim.owner)
-        .bind(epoch)
-        .execute(&mut *conn)
-        .await
-        .map_err(sqlite)?;
-        if updated.rows_affected() == 1 {
-            return Ok(());
-        }
-        let state: Option<String> = sqlx::query_scalar(
-            "SELECT state FROM bundle_claim \
-             WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ?",
-        )
-        .bind(&claim.bundle)
-        .bind(&claim.claim_key)
-        .bind(&claim.owner)
-        .bind(epoch)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(sqlite)?;
-        if state.as_deref() == Some("released") {
-            return Ok(());
-        }
-        Err(stale(claim))
+}
+pub(super) async fn release_bundle_claim_on(
+    conn: &mut sqlx::SqliteConnection,
+    claim: &BundleClaim,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let epoch = checked_epoch(claim)?;
+    let updated = sqlx::query(
+        "UPDATE bundle_claim SET state = 'released', updated_at = ? \
+         WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ? AND state = 'active'",
+    )
+    .bind(now_ms)
+    .bind(&claim.bundle)
+    .bind(&claim.claim_key)
+    .bind(&claim.owner)
+    .bind(epoch)
+    .execute(&mut *conn)
+    .await
+    .map_err(sqlite)?;
+    if updated.rows_affected() == 1 {
+        return Ok(());
     }
-    pub(super) async fn takeover_bundle_claim_on(
-        conn: &mut sqlx::SqliteConnection,
-        bundle: &str,
-        claim_key: &str,
-        new_owner: &str,
-        ttl_ms: Option<u64>,
-        metadata: Option<&serde_json::Value>,
-        now_ms: i64,
-    ) -> Result<(BundleClaim, u64), StoreError> {
-        validate_claim_args(bundle, claim_key, new_owner)?;
-        let expires_at = compute_expires_at(now_ms, ttl_ms);
-        let metadata_json = metadata.map(serde_json::to_string).transpose()?;
-        let row = sqlx::query(
-            "UPDATE bundle_claim SET \
-                 owner = ?, \
-                 epoch = epoch + 1, \
-                 expires_at = ?, \
-                 metadata = COALESCE(?, metadata), \
-                 updated_at = ? \
-             WHERE bundle = ? AND claim_key = ? AND state = 'active' \
-               AND epoch < 9223372036854775807 \
-             RETURNING bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at",
-        )
-        .bind(new_owner)
-        .bind(expires_at)
-        .bind(metadata_json)
-        .bind(now_ms)
-        .bind(bundle)
-        .bind(claim_key)
+    let state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM bundle_claim \
+         WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ?",
+    )
+    .bind(&claim.bundle)
+    .bind(&claim.claim_key)
+    .bind(&claim.owner)
+    .bind(epoch)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(sqlite)?;
+    if state.as_deref() == Some("released") {
+        return Ok(());
+    }
+    Err(stale(claim))
+}
+pub(super) async fn takeover_bundle_claim_on(
+    conn: &mut sqlx::SqliteConnection,
+    bundle: &str,
+    claim_key: &str,
+    new_owner: &str,
+    ttl_ms: Option<u64>,
+    metadata: Option<&serde_json::Value>,
+    now_ms: i64,
+) -> Result<(BundleClaim, u64), StoreError> {
+    validate_claim_args(bundle, claim_key, new_owner)?;
+    let expires_at = compute_expires_at(now_ms, ttl_ms);
+    let metadata_json = metadata.map(serde_json::to_string).transpose()?;
+    let row = sqlx::query(
+        "UPDATE bundle_claim SET \
+             owner = ?, \
+             epoch = epoch + 1, \
+             expires_at = ?, \
+             metadata = COALESCE(?, metadata), \
+             updated_at = ? \
+         WHERE bundle = ? AND claim_key = ? AND state = 'active' \
+           AND epoch < 9223372036854775807 \
+         RETURNING bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at",
+    )
+    .bind(new_owner)
+    .bind(expires_at)
+    .bind(metadata_json)
+    .bind(now_ms)
+    .bind(bundle)
+    .bind(claim_key)
+    .fetch_optional(conn)
+    .await
+    .map_err(sqlite)?;
+    let Some(row) = row else {
+        return Err(StoreError::BundleClaimUnavailable {
+            bundle: bundle.to_owned(),
+            claim_key: claim_key.to_owned(),
+        });
+    };
+    let claim = decode_claim(row)?;
+    let previous_epoch = claim.epoch.saturating_sub(1);
+    Ok((claim, previous_epoch))
+}
+pub(super) async fn renew_bundle_claim_on(
+    conn: &mut sqlx::SqliteConnection,
+    claim: &BundleClaim,
+    ttl_ms: Option<u64>,
+    metadata: Option<&serde_json::Value>,
+    now_ms: i64,
+) -> Result<BundleClaim, StoreError> {
+    let epoch = checked_epoch(claim)?;
+    let expires_at = compute_expires_at(now_ms, ttl_ms);
+    let metadata_json = metadata.map(serde_json::to_string).transpose()?;
+    let row = sqlx::query(
+        "UPDATE bundle_claim SET \
+             expires_at = ?, \
+             metadata = COALESCE(?, metadata), \
+             updated_at = ? \
+         WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ? \
+           AND state = 'active' \
+           AND (expires_at IS NULL OR expires_at > ?) \
+         RETURNING bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at",
+    )
+    .bind(expires_at)
+    .bind(metadata_json)
+    .bind(now_ms)
+    .bind(&claim.bundle)
+    .bind(&claim.claim_key)
+    .bind(&claim.owner)
+    .bind(epoch)
+    .bind(now_ms)
+    .fetch_optional(conn)
+    .await
+    .map_err(sqlite)?;
+    decode_claim(row.ok_or_else(|| stale(claim))?)
+}
+pub(super) async fn fence_bundle_claim_on(
+    conn: &mut sqlx::SqliteConnection,
+    claim: &BundleClaim,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    active_query(claim, now_ms)?
         .fetch_optional(conn)
-        .await.map_err(sqlite)?;
-        let Some(row) = row else {
-            return Err(StoreError::BundleClaimUnavailable {
-                bundle: bundle.to_owned(),
-                claim_key: claim_key.to_owned(),
-            });
-        };
-        let claim = decode_claim(row)?;
-        let previous_epoch = claim.epoch.saturating_sub(1);
-        Ok((claim, previous_epoch))
-    }
-    pub(super) async fn renew_bundle_claim_on(
-        conn: &mut sqlx::SqliteConnection,
-        claim: &BundleClaim,
-        ttl_ms: Option<u64>,
-        metadata: Option<&serde_json::Value>,
-        now_ms: i64,
-    ) -> Result<BundleClaim, StoreError> {
-        let epoch = checked_epoch(claim)?;
-        let expires_at = compute_expires_at(now_ms, ttl_ms);
-        let metadata_json = metadata.map(serde_json::to_string).transpose()?;
-        let row = sqlx::query(
-            "UPDATE bundle_claim SET \
-                 expires_at = ?, \
-                 metadata = COALESCE(?, metadata), \
-                 updated_at = ? \
-             WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ? \
-               AND state = 'active' \
-               AND (expires_at IS NULL OR expires_at > ?) \
-             RETURNING bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at",
-        )
-        .bind(expires_at)
-        .bind(metadata_json)
-        .bind(now_ms)
-        .bind(&claim.bundle)
-        .bind(&claim.claim_key)
-        .bind(&claim.owner)
-        .bind(epoch)
-        .bind(now_ms)
-        .fetch_optional(conn)
-        .await.map_err(sqlite)?;
-        decode_claim(row.ok_or_else(|| stale(claim))?)
-    }
-    pub(super) async fn fence_bundle_claim_on(
-        conn: &mut sqlx::SqliteConnection,
-        claim: &BundleClaim,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        active_query(claim, now_ms)?
-            .fetch_optional(conn)
-            .await
-            .map_err(sqlite)?
-            .map(|_| ())
-            .ok_or_else(|| stale(claim))
-    }
+        .await
+        .map_err(sqlite)?
+        .map(|_| ())
+        .ok_or_else(|| stale(claim))
 }

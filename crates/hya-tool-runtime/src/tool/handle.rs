@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use super::preview::MAX_FILE_URI_BODY;
 use crate::tool::{SkillPlane, path::open_regular_file};
 
 static NEXT_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
-pub(super) const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
 
 str_enum! { #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum HandleScheme { Artifact => "artifact", Skill => "skill", Local => "local" } }
 

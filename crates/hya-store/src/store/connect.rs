@@ -8,12 +8,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
+use hya_sqlite_migrations::embedded_migrator;
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::store::migration_compat::{
-    MigrationCompat, STORE_MIGRATION_COMPAT, min_online_handoff_from_version_for,
+    MigrationCompat, STORE_MIGRATION_COMPAT, STORE_MIGRATIONS, min_online_handoff_from_version_for,
     pending_migration_compat_for, run_migrations_with_compat,
 };
 use crate::store::preference_cache::PreferenceCache;
@@ -31,45 +31,6 @@ use crate::store::{
 
 // A busy disk can delay both pool acquisition and release of SQLite locks.
 const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
-
-pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
-    (1, "init", include_str!("../../migrations/0001_init.sql")),
-    (
-        2,
-        "session fence claims",
-        include_str!("../../migrations/0002_session_fence_claims.sql"),
-    ),
-    (
-        3,
-        "session fence holder",
-        include_str!("../../migrations/0003_session_fence_holder.sql"),
-    ),
-    (
-        4,
-        "bundle state scope version",
-        include_str!("../../migrations/0004_bundle_state_scope_version.sql"),
-    ),
-    (
-        5,
-        "project changes indexes",
-        include_str!("../../migrations/0005_project_changes_indexes.sql"),
-    ),
-    (
-        6,
-        "permission grant index",
-        include_str!("../../migrations/0006_permission_grant_index.sql"),
-    ),
-    (
-        7,
-        "session archive lookup",
-        include_str!("../../migrations/0007_session_archive_lookup.sql"),
-    ),
-    (
-        8,
-        "perf event log indexes",
-        include_str!("../../migrations/0008_perf_event_log_indexes.sql"),
-    ),
-];
 
 use super::io::run_on_detached_thread;
 

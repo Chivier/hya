@@ -3171,7 +3171,7 @@ async fn try_fast_fenced_mixed_batch(
     let started = Instant::now();
     let now = now_millis();
     for claim in &unique_claims {
-        match crate::store::SessionStore::fence_bundle_claim_on(&mut *tx, claim, now).await {
+        match crate::store::claim_sql::fence_bundle_claim_on(&mut *tx, claim, now).await {
             Ok(()) => {}
             Err(err) if err.is_storage_fault() || wal::hit_ceiling(&err) => return Err(err),
             Err(_) => return Ok(FastFencedOutcome::Fallback),

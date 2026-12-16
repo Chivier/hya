@@ -8,6 +8,8 @@ use hya_domain::domain::context_tokens::{CalibratedTokenizer, Tokenizer};
 use regex::Regex;
 use serde_json::Value;
 
+/// The same size bound applies when choosing a preview and reading the file body.
+pub(super) const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
 const MAX_TERMS: usize = 16;
 const TOP: usize = 32;
 const LINE_BYTES: usize = 768;
@@ -35,7 +37,7 @@ impl Preview {
 
     /// Only offer selection if the same body will be searchable via read.
     pub fn eligible(bytes: u64) -> bool {
-        bytes > 4096 && bytes <= super::handle::MAX_FILE_URI_BODY
+        bytes > 4096 && bytes <= MAX_FILE_URI_BODY
     }
 
     pub fn excerpt(&self, body: &str) -> String {

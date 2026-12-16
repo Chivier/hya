@@ -27,7 +27,7 @@ use super::rpc::{
     ReversePeer, call_opts, lock, next_call_id,
 };
 use super::{
-    LoadedV3, V3Failure,
+    V3Failure,
     completions::{CompletionHub, ToolBatchMetrics},
     control::Controls,
     ffi, scope,
@@ -538,7 +538,7 @@ impl Lifecycle {
         }
     }
 
-    fn start(self: &Arc<Self>) {
+    pub(super) fn start(self: &Arc<Self>) {
         let Some(anchor) = lock(&self.anchor).take() else {
             return;
         };
@@ -636,37 +636,27 @@ impl Lifecycle {
     }
 }
 
-impl LoadedV3 {
-    #[doc(hidden)]
-    pub fn shutdown_result(&self) -> watch::Receiver<Option<ShutdownReport>> {
-        self.lifecycle.result.subscribe()
+impl Lifecycle {
+    pub(super) fn shutdown_result(&self) -> watch::Receiver<Option<ShutdownReport>> {
+        self.result.subscribe()
     }
 
     #[cfg(test)]
-    pub(crate) fn set_teardown_deadline(&self, deadline: Duration) {
-        *lock(&self.lifecycle.teardown_deadline) = deadline;
+    pub(super) fn set_teardown_deadline(&self, deadline: Duration) {
+        *lock(&self.teardown_deadline) = deadline;
     }
 
-    /// Obtain a client for this generation. Calls are refused after shutdown starts.
-    pub fn client(&self) -> V3Client {
-        self.lifecycle.client.clone()
+    pub(super) fn client(&self) -> V3Client {
+        self.client.clone()
     }
-    /// Delegate service lifecycle to the application.
-    pub fn manage_services_externally(&self) {
-        *lock(&self.lifecycle.client.bindings.managed_services) = Some(HashSet::new());
+    pub(super) fn manage_services_externally(&self) {
+        *lock(&self.client.bindings.managed_services) = Some(HashSet::new());
     }
-    /// Stop admission, cancel and drain both directions, stop exported services, and release resources.
-    pub async fn shutdown(&self) -> ShutdownReport {
-        let mut res = self.lifecycle.result.subscribe();
-        self.lifecycle.start();
+    pub(super) async fn shutdown(self: &Arc<Self>) -> ShutdownReport {
+        let mut res = self.shutdown_result();
+        self.start();
         let _ = res.wait_for(Option::is_some).await;
         res.borrow().clone().unwrap_or_default()
-    }
-}
-
-impl Drop for LoadedV3 {
-    fn drop(&mut self) {
-        self.lifecycle.start();
     }
 }
 

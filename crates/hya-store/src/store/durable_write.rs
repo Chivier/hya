@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use hya_domain::domain::{Envelope, EventSeq, SessionId};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
-use crate::store::{BundleClaim, SessionStore, StoreError};
+use crate::store::{BundleClaim, StoreError, claim_sql};
 
 pub use hya_session::store::ClaimRequest;
 
@@ -105,13 +105,13 @@ impl Guards {
         now: i64,
     ) -> Result<Vec<BundleClaim>, StoreError> {
         if let Some(fence) = &self.fence {
-            SessionStore::fence_bundle_claim_on(conn, fence, now).await?;
+            claim_sql::fence_bundle_claim_on(conn, fence, now).await?;
         }
         crate::store::expect_last_seqs_on(conn, &self.expect).await?;
         let mut acquired = Vec::with_capacity(self.acquire.len());
         for request in &self.acquire {
             acquired.push(
-                SessionStore::acquire_bundle_claim_on(
+                claim_sql::acquire_bundle_claim_on(
                     conn,
                     &request.bundle,
                     &request.claim_key,
@@ -132,7 +132,7 @@ impl Guards {
         now: i64,
     ) -> Result<(), StoreError> {
         for claim in &self.release {
-            SessionStore::release_bundle_claim_on(conn, claim, now).await?;
+            claim_sql::release_bundle_claim_on(conn, claim, now).await?;
         }
         Ok(())
     }

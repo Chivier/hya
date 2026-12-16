@@ -15,7 +15,7 @@ use sqlx::Row as _;
 use sqlx::migrate::{MigrateError, Migrator};
 
 use crate::store::StoreError;
-use crate::store::connect::STORE_MIGRATIONS;
+use hya_sqlite_migrations::EmbeddedMigrations;
 
 /// Prefix for per-migration compatibility rows stored in `schema_meta`.
 pub(crate) const MIGRATION_COMPAT_META_PREFIX: &str = "migration_compat.";
@@ -24,6 +24,45 @@ pub(crate) const MIGRATION_COMPAT_META_PREFIX: &str = "migration_compat.";
 pub const EVENT_CODEC_VERSION: u32 = 1;
 
 pub use hya_session::store::MigrationCompat;
+
+pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
+    (1, "init", include_str!("../../migrations/0001_init.sql")),
+    (
+        2,
+        "session fence claims",
+        include_str!("../../migrations/0002_session_fence_claims.sql"),
+    ),
+    (
+        3,
+        "session fence holder",
+        include_str!("../../migrations/0003_session_fence_holder.sql"),
+    ),
+    (
+        4,
+        "bundle state scope version",
+        include_str!("../../migrations/0004_bundle_state_scope_version.sql"),
+    ),
+    (
+        5,
+        "project changes indexes",
+        include_str!("../../migrations/0005_project_changes_indexes.sql"),
+    ),
+    (
+        6,
+        "permission grant index",
+        include_str!("../../migrations/0006_permission_grant_index.sql"),
+    ),
+    (
+        7,
+        "session archive lookup",
+        include_str!("../../migrations/0007_session_archive_lookup.sql"),
+    ),
+    (
+        8,
+        "perf event log indexes",
+        include_str!("../../migrations/0008_perf_event_log_indexes.sql"),
+    ),
+];
 
 /// Compatibility classification for every entry in [`STORE_MIGRATIONS`], in
 /// matching version order.
