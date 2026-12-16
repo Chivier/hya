@@ -2632,24 +2632,44 @@ async fn runtime_records(
             let db = std::sync::Mutex::new(
                 tokio::runtime::Handle::current().block_on(tx.lock_handle())?,
             );
+            let decode = |record: &BundleRegistryRecord, rowid, len| {
+                let (len, blob) = blob::Blob::open(&db, rowid, len)?;
+                // The label alone cannot grant official trust. Verify the signature
+                // before opening the archive. A miss falls back to full verification.
+                let official = record.trust_tier == TrustTier::Official;
+                let archive = if official {
+                    let sha = record.archive_sha256.as_ref()?;
+                    if &record.source_digest != sha {
+                        return None;
+                    }
+                    let sig = record.sigstore_bundle_json.as_deref()?;
+                    verifier
+                        .as_ref()?
+                        .verify_artifact_bundle(*sha, sig, &policy)
+                        .ok()?;
+                    let path = archive_path_in(archive_cache_dir.as_deref()?, sha);
+                    Some((open_archive(&path).ok()?.0, sha))
+                } else {
+                    None
+                };
+                let mut catalog = PreparedCatalog::try_decode_native_metadata(
+                    len,
+                    &record.prepared_digest,
+                    archive,
+                    |offset, buf| blob.read(offset, buf),
+                )?;
+                if official {
+                    catalog.set_verified_trust(TrustTier::Official);
+                }
+                Some(catalog)
+            };
             deferred.sort_unstable_by_key(|&(len, _, _)| std::cmp::Reverse(len));
             let work = deferred.into_iter().enumerate().collect();
             for (rowid, index, catalog) in map_queue(work, |(len, rowid, index)| {
                 let record = &records[index];
-                let verified = blob::decode(
-                    &db,
-                    rowid,
-                    len,
-                    record,
-                    archive_cache_dir.as_deref(),
-                    |sha, sig| {
-                        verifier
-                            .as_ref()
-                            .is_some_and(|v| v.verify_artifact_bundle(sha, sig, &policy).is_ok())
-                    },
-                )
-                .and_then(|p| check_record_identity(record, p).ok())
-                .filter(|p| extract_native_library(&dir, &p.bundles()[0]).is_ok());
+                let verified = decode(record, rowid, len)
+                    .and_then(|p| check_record_identity(record, p).ok())
+                    .filter(|p| extract_native_library(&dir, &p.bundles()[0]).is_ok());
                 (rowid, index, verified)
             }) {
                 if let Some(p) = catalog {
