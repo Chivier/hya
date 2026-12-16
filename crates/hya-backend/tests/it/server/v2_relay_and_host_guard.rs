@@ -1321,7 +1321,9 @@ async fn editing_a_disabled_grant_does_not_open_a_room() {
     use hya_backend::relay_net::device::Device;
 
     let proxy = Relay::start().await;
-    let b = backend(host_config(None)).await;
+    // Use normal reconnect timing. The accelerated fixture can make the
+    // retiring host reconnect while its replacement is starting.
+    let b = backend(RelayHostConfig::default()).await;
     let sdk = Sdk::for_local_daemon(&b.local, "").unwrap();
     let settings = pb::RemoteSettings {
         enabled: true,
@@ -1371,6 +1373,14 @@ async fn editing_a_disabled_grant_does_not_open_a_room() {
     assert_eq!(status.connected_rooms, 0);
     sdk.set_remote_settings(&settings).await.unwrap();
     assert_eq!(sdk.remote_devices().await.unwrap().grants, vec![changed]);
+    // Enabling access starts the host loop before the restored room is online.
+    tokio::time::timeout(WAIT, async {
+        while sdk.remote_status().await.unwrap().connected_rooms != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the restored room never connected");
     drop(device.open(&grant.ticket).await.unwrap());
     b.relay.shutdown().await;
     proxy.stop().await;
