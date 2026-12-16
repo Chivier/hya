@@ -5,9 +5,9 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-pub use hya_native_v3_wire::domain::hook_matcher::glob_match;
-pub use hya_native_v3_wire::domain::tool_error::{Action, PermissionError, Resource};
-use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
+pub use hya_domain::domain::hook_matcher::glob_match;
+pub use hya_domain::domain::tool_error::{Action, PermissionError, Resource};
+use hya_domain::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
 use policy::{Subject, invocation_subjects};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

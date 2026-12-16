@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::size_of;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Envelope, Event, FileRestore, MessageId, MessageProjection, Projection, SessionProjection,
 };
 
@@ -189,12 +189,11 @@ impl Overlay {
                     };
                     FileRestore::merge_undos(&mut merged, previous);
                     self.revert_files_in_base = false;
-                    self.scratch.session.revert =
-                        Some(hya_native_v3_wire::domain::RevertProjection {
-                            message: *message,
-                            files: merged,
-                            hidden: Vec::new(),
-                        });
+                    self.scratch.session.revert = Some(hya_domain::domain::RevertProjection {
+                        message: *message,
+                        files: merged,
+                        hidden: Vec::new(),
+                    });
                     self.park_message();
                     self.scratch_bytes = projection_size::projection_bytes(&self.scratch);
                 }
@@ -482,7 +481,7 @@ pub(super) fn metadata(base: &Projection) -> Projection {
             files: files.clone(),
             revert: revert
                 .as_ref()
-                .map(|revert| hya_native_v3_wire::domain::RevertProjection {
+                .map(|revert| hya_domain::domain::RevertProjection {
                     message: revert.message,
                     hidden: Vec::new(),
                     files: Vec::new(),
@@ -503,9 +502,7 @@ pub(super) fn metadata(base: &Projection) -> Projection {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{
-        CompactionStrategy, EventSeq, PartId, Role, SessionId, StepCut,
-    };
+    use hya_domain::domain::{CompactionStrategy, EventSeq, PartId, Role, SessionId, StepCut};
 
     fn envelope(seq: u64, event: Event) -> Envelope {
         crate::events::envelope(EventSeq(seq), seq as i64, event)
@@ -543,9 +540,9 @@ mod tests {
         let revert = |message, saved, error| Event::SessionReverted {
             session,
             message,
-            files: vec![hya_native_v3_wire::domain::FileRestore {
+            files: vec![hya_domain::domain::FileRestore {
                 path: "file".into(),
-                restored: hya_native_v3_wire::domain::FileState::Absent,
+                restored: hya_domain::domain::FileState::Absent,
                 saved,
                 observed: false,
                 pinned: false,
@@ -556,14 +553,14 @@ mod tests {
             session,
             files: Vec::new(),
         };
-        let saved = hya_native_v3_wire::domain::FileState::Stored {
+        let saved = hya_domain::domain::FileState::Stored {
             hash: "original".into(),
             size: 8,
         };
         let skipped = || {
             revert(
                 tail,
-                hya_native_v3_wire::domain::FileState::Omitted {
+                hya_domain::domain::FileState::Omitted {
                     size: 3_000_000,
                     reason: "too_large".into(),
                 },

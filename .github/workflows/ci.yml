@@ -263,6 +263,17 @@ jobs:
           cargo test --locked \
             --workspace --exclude hya-e2e \
             --features xtask/codegen -- sdk_example_uses_real_tool_conduit --ignored
+      - name: Install and invoke a pinned bundle from the standalone SDK
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' && needs.changes.outputs.abi_v3 == 'true' }}
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          sdk=$(mktemp -d)
+          "$RUNNER_TEMP/ci-bins/xtask" package-abi-v3-sdk --out "$sdk"
+          python3 .github/scripts/abi-v3-source.py --host "$RUNNER_TEMP/ci-bins/hya" \
+            --sdk "$sdk"/hya-abi-v3-sdk-*.tar.gz --source registry
       - name: generated v2 API and relay drift check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |

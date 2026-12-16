@@ -3,7 +3,7 @@
 use crate::tool::handle::{ArtifactId, ArtifactStore};
 use crate::tool::preview::Preview;
 use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
-use hya_native_v3_wire::domain::{Message, Part, ToolPartState, context::current_turn_start};
+use hya_domain::domain::{Message, Part, ToolPartState, context::current_turn_start};
 use serde_json::{Map, Value, json};
 
 pub(crate) struct ModelResults {
@@ -465,9 +465,7 @@ mod tests {
 
     #[test]
     fn recent_results_are_bounded_to_ranked_sources_in_this_transcript() {
-        use hya_native_v3_wire::domain::{
-            AgentName, MessageId, ModelRef, PartId, ToolCallId, ToolName,
-        };
+        use hya_domain::domain::{AgentName, MessageId, ModelRef, PartId, ToolCallId, ToolName};
         let parts = (0..7).map(|i| Part::Tool {
             id: PartId::new(), call_id: ToolCallId::new(), name: ToolName::new("bash"),
             state: ToolPartState::Completed {

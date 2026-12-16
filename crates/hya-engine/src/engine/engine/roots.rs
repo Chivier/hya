@@ -1,6 +1,6 @@
 use super::SessionEngine;
 use crate::{core_kernel::CoreError, tool::GrantScope};
-use hya_native_v3_wire::domain::{Projection, SessionId, SessionKind};
+use hya_domain::domain::{Projection, SessionId, SessionKind};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone)]

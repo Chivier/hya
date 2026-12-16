@@ -9,7 +9,7 @@ use futures::{
     future::Either,
     stream::{BoxStream, iter},
 };
-use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{Event, Message, MessageId, ModelRef, SessionId};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},

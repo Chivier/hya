@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::domain::ToolSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

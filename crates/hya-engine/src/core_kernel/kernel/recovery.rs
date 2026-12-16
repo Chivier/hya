@@ -1,7 +1,7 @@
 //! Derive advice from completed steps, never from the ordering of streamed deltas.
 //! A hint cannot execute a tool, grant permission, or declare a task complete.
 
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     MessageId, PartProjection as Part, Projection, Role, ToolPartState, ToolSchema,
     context::TOOL_RECOVERY_NOTICE_PREFIX,
 };
@@ -272,8 +272,8 @@ fn literal_alternatives(request: &str) -> Vec<&str> {
     }
 }
 
-pub(super) fn recall(parts: &mut [hya_native_v3_wire::domain::Part], user: Option<&str>) {
-    use hya_native_v3_wire::domain::Part as P;
+pub(super) fn recall(parts: &mut [hya_domain::domain::Part], user: Option<&str>) {
+    use hya_domain::domain::Part as P;
     if let [P::Text { text, .. }] = parts
         && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
         && text.ends_with(RECALL)
@@ -372,7 +372,7 @@ pub(super) fn notice(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{Envelope, EventSeq, PartId, SessionId, ToolCallId};
+    use hya_domain::domain::{Envelope, EventSeq, PartId, SessionId, ToolCallId};
     use serde_json::json;
 
     #[test]
@@ -554,7 +554,7 @@ mod tests {
             AttachmentData, projection_to_messages, projection_to_transcript,
         };
         use super::super::round::system_message_events;
-        use hya_native_v3_wire::domain::{Message, Part as P};
+        use hya_domain::domain::{Message, Part as P};
         let session = SessionId::new();
         let (mut p, m) = project(vec![vec![error()]]);
         let mut user = p.session.messages[0].clone();
@@ -587,8 +587,8 @@ mod tests {
             args.0, &p, args.1, args.2
         )));
         for finish in [
-            hya_native_v3_wire::domain::FinishReason::Refusal,
-            hya_native_v3_wire::domain::FinishReason::Stop,
+            hya_domain::domain::FinishReason::Refusal,
+            hya_domain::domain::FinishReason::Stop,
         ] {
             let mut closed = p.clone();
             closed.session.messages[1].finish = Some(finish);

@@ -1,6 +1,6 @@
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
+use hya_domain::domain::{Envelope, Event, SessionId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
@@ -309,7 +309,7 @@ type SessionStreams = HashMap<(SessionId, bool), broadcast::Sender<Arc<BusEvent>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{EventSeq, MessageId, PartId};
+    use hya_domain::domain::{EventSeq, MessageId, PartId};
 
     #[test]
     fn bus_capacity_clamping_and_post_subscribe_delivery() {

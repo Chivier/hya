@@ -2,7 +2,7 @@ use super::SessionEngine;
 use crate::core_kernel::CoreError;
 use crate::engine::generation::{RuntimeGeneration, publish_generation};
 use crate::engine::runtime_registry::BundleSelection;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};

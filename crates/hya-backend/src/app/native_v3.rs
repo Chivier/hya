@@ -284,6 +284,22 @@ fn granted_of(loaded: &LoadedV3) -> Vec<u32> {
     .collect()
 }
 
+// OAuth has an independent lifetime. An unmounted runtime must never
+// intercept OAuth calls or accept session operations.
+fn reverse_route<'a>(
+    interface: u32,
+    oauth: &'a HostRpc,
+    runtime: &'a OnceLock<HostRpc>,
+) -> Result<&'a HostRpc, StatusCode> {
+    let rpc = if interface == oauth_host::ID {
+        Some(oauth)
+    } else {
+        runtime.get()
+    };
+    rpc.filter(|rpc| rpc.dispatch.is_some())
+        .ok_or(STATUS_UNAVAILABLE)
+}
+
 fn load_raw(
     bundle: &Bundle,
     official: bool,
@@ -309,14 +325,11 @@ fn load_raw(
     let rpc = HostRpc {
         interfaces,
         dispatch: Some(Arc::new(move |call, packet| {
-            let d = if call.options.interface_id == oauth_host::ID {
-                oauth_rpc.dispatch.clone()
-            } else {
-                rt.get().and_then(|r| r.dispatch.clone())
-            };
-            match d {
-                Some(d) => d(call, packet),
-                None => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
+            match reverse_route(call.options.interface_id, &oauth_rpc, &rt) {
+                Ok(HostRpc {
+                    dispatch: Some(d), ..
+                }) => d(call, packet),
+                _ => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
             }
         })),
     };
@@ -325,13 +338,30 @@ fn load_raw(
     Ok(loaded)
 }
 
-pub(crate) fn load_read_only(
+/// Offline callers can supply a catalog only. Use the normal unconfigured
+/// behavior for all other capabilities, including extension dispatch.
+pub(super) fn offline_ports(
+    host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
+) -> crate::tool::host_runtime::ports::HostPorts {
+    use crate::tool::host_runtime::{NoHost, ports::HostPorts};
+    HostPorts {
+        catalog: Arc::new(host),
+        ..HostPorts::from_runtime(Arc::new(NoHost))
+    }
+}
+
+pub(super) fn load_read_only(
     bundle: &Bundle,
-    host: Arc<dyn crate::tool::host_runtime::HostRuntime>,
+    host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
     let loaded = crate::tool_loader::load_bundle_v3_with_host(
         bundle,
-        crate::tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
+        crate::tool_loader::runtime_host_rpc_with_ports(
+            &bundle.identity().id,
+            offline_ports(host),
+            None,
+            None,
+        ),
     )?;
     loaded.manage_services_externally();
     Ok(loaded)
@@ -495,9 +525,9 @@ fn attach_generation(
         Arc::new(rewrite::Scopes::default()),
         Arc::clone(host),
     );
-    let rpc = crate::tool_loader::runtime_host_rpc_with_events(
+    let rpc = crate::tool_loader::runtime_host_rpc_with_ports(
         &bundle.identity().id,
-        host.clone(),
+        host.ports(),
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
@@ -1649,3 +1679,5 @@ impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
 #[cfg(test)]
 #[path = "native_v3_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::prepared as test_host_catalog;

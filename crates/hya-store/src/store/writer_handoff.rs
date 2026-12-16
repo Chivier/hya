@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, OwnerRunId, SessionId};
+use hya_domain::domain::{Envelope, Event, FinishCause, OwnerRunId, SessionId};
 use tokio::sync::Notify;
 
 use crate::store::write_queue::RawTxGuard;
@@ -340,7 +340,7 @@ mod tests {
     use std::sync::Arc;
 
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::domain::{
         Envelope, Event, FinishCause, MessageId, OwnerRunId, Role, SessionId,
     };
 

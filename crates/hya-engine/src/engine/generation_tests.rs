@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{Envelope, SessionId};
+use hya_domain::domain::{Envelope, SessionId};
 use hya_store::store::{
     ReducerBatch, ReducerRegistry, ReducerState, SessionStore, StateHandle, StatefulReducer,
     StoreError,

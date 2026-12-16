@@ -3,7 +3,7 @@ use super::{SessionEngine, projection_workdir};
 use crate::core_kernel::CoreError;
 use crate::provider::COMPACT_CONTEXT_MARKER;
 use crate::tool::rewrite::RewriteCtx;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Message, MessageId, MessageProjection, ModelRef, PartProjection, Projection, Role,
     SessionId, context::TOOL_RECOVERY_NOTICE_PREFIX,
 };

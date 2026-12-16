@@ -5,7 +5,7 @@ pub use crate::bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 use crate::core_kernel::CoreError;
 use crate::store::SessionStore;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Event, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
 };
 use serde::{Deserialize, Serialize};

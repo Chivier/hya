@@ -2,7 +2,7 @@ use super::SessionEngine;
 use crate::engine::catalog_scope::{ScopeKey, ScopePin};
 use crate::engine::hooks::{HookChain, NativeHook, activation_hook_for};
 use crate::engine::runtime_registry::{BoundAgentHook, TurnBinding};
-use hya_native_v3_wire::domain::{ConfigGeneration, SessionId};
+use hya_domain::domain::{ConfigGeneration, SessionId};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
@@ -322,7 +322,7 @@ mod tests {
     use crate::core_kernel::kernel::Emit;
     use crate::engine::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
     use crate::engine::hooks::publish_counts::CAPTURE_LOCKS;
-    use hya_native_v3_wire::domain::Event;
+    use hya_domain::domain::Event;
     use std::time::Duration;
 
     #[tokio::test]

@@ -5,10 +5,8 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-pub use hya_native_v3_wire::domain::tool_error::ToolError;
-use hya_native_v3_wire::domain::{
-    ActorClaim, OperationId, SessionId, ToolCallId, ToolName, ToolSchema,
-};
+pub use hya_domain::domain::tool_error::ToolError;
+use hya_domain::domain::{ActorClaim, OperationId, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,8 +23,7 @@ use crate::tool::{
     skill::SkillPlane,
 };
 
-pub const RESERVED_KERNEL_TOOLS: [&str; 2] =
-    ["rewrite", hya_native_v3_wire::domain::context::TODO_TOOL];
+pub const RESERVED_KERNEL_TOOLS: [&str; 2] = ["rewrite", hya_domain::domain::context::TODO_TOOL];
 pub fn is_reserved_kernel_tool(name: &str) -> bool {
     RESERVED_KERNEL_TOOLS.contains(&name)
 }

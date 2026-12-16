@@ -1,5 +1,5 @@
 use crate::bundle::{AgentRole, PreparedAgent};
-use hya_native_v3_wire::domain::AgentName;
+use hya_domain::domain::AgentName;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 

@@ -34,7 +34,7 @@ use crate::tool::{
     rewrite::Rewriter,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ConfigGeneration, ModelRef, SessionId, ToolName, ToolSchema};
+use hya_domain::domain::{ConfigGeneration, ModelRef, SessionId, ToolName, ToolSchema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;

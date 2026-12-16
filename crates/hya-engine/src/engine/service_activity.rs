@@ -1,7 +1,7 @@
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
 use crate::tool::host_runtime::HostError;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio_util::sync::CancellationToken;

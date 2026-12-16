@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
+use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
 use sqlx::{Row, SqliteConnection};
 
 use crate::store::{SessionStore, StoreError, decode_session_key};
@@ -212,7 +212,7 @@ impl SessionStore {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{MessageId, PartId, SessionKind};
+    use hya_domain::domain::{MessageId, PartId, SessionKind};
 
     #[tokio::test]
     async fn memory_guarded_append_notifies_placement_observer() {
@@ -387,11 +387,7 @@ mod tests {
                 session,
                 vec![
                     crate::events::project_session(session, None, "build", "fake", "/tmp"),
-                    crate::events::started(
-                        session,
-                        message,
-                        hya_native_v3_wire::domain::Role::Assistant,
-                    ),
+                    crate::events::started(session, message, hya_domain::domain::Role::Assistant),
                 ],
             )
             .await
@@ -411,10 +407,10 @@ mod tests {
                 &Event::MessageFinished {
                     session,
                     message,
-                    role: hya_native_v3_wire::domain::Role::Assistant,
-                    finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
+                    role: hya_domain::domain::Role::Assistant,
+                    finish: hya_domain::domain::FinishReason::Cancelled,
                     tokens: None,
-                    cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
+                    cause: Some(hya_domain::domain::FinishCause::Shutdown),
                 },
             )
             .await

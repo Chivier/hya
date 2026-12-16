@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, SessionId};
+use hya_domain::domain::{Envelope, Event, FinishCause, SessionId};
 use hya_store::store::{
     BundleClaim, BundleStateEntry, DelegatedWriteTransport, GuardedAppend, SavedPermission,
     SessionStore, StoreError,

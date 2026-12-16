@@ -8,7 +8,7 @@ use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Event, FinishReason, ModelRef, ProjectId, Projection, SessionId, SessionKind,
 };
 use serde_json::json;
@@ -243,7 +243,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
 async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
     use crate::tool::{GrantScope, Invocation, Mode, Resource, ToolPermission};
-    use hya_native_v3_wire::domain::ToolCallId;
+    use hya_domain::domain::ToolCallId;
 
     let engine = super::read_in_code_tests::engine().await;
     let dir = tempfile::tempdir().unwrap();
@@ -473,7 +473,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
 async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
     use crate::tool::{Invocation, Mode, Resource, ToolPermission};
-    use hya_native_v3_wire::domain::ToolCallId;
+    use hya_domain::domain::ToolCallId;
 
     let engine = super::read_in_code_tests::engine().await;
     let dir = tempfile::tempdir().unwrap();

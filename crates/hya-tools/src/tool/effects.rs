@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-pub use hya_native_v3_wire::domain::effects::{EffectClass, EffectSelector, Exclusivity};
+pub use hya_domain::domain::effects::{EffectClass, EffectSelector, Exclusivity};
 use serde_json::Value;
 
 use crate::tool::{

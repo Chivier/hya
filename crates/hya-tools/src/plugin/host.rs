@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -22,7 +22,7 @@ use crate::plugin::messages::{
 use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
 use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId, ToolName, ToolSchema};
+use hya_domain::domain::{Envelope, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
@@ -895,11 +895,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
-        let envelope = hya_native_v3_wire::domain::Envelope {
-            seq: hya_native_v3_wire::domain::EventSeq(0),
+        let envelope = hya_domain::domain::Envelope {
+            seq: hya_domain::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_native_v3_wire::domain::Event::SessionTitled {
-                session: hya_native_v3_wire::domain::SessionId::new(),
+            event: hya_domain::domain::Event::SessionTitled {
+                session: hya_domain::domain::SessionId::new(),
                 title: "queued".into(),
             },
         };
@@ -975,11 +975,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
-        let envelope = |title: &str| hya_native_v3_wire::domain::Envelope {
-            seq: hya_native_v3_wire::domain::EventSeq(0),
+        let envelope = |title: &str| hya_domain::domain::Envelope {
+            seq: hya_domain::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_native_v3_wire::domain::Event::SessionTitled {
-                session: hya_native_v3_wire::domain::SessionId::new(),
+            event: hya_domain::domain::Event::SessionTitled {
+                session: hya_domain::domain::SessionId::new(),
                 title: title.into(),
             },
         };

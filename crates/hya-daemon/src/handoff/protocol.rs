@@ -1,7 +1,7 @@
 //! Version negotiation and the messages exchanged between daemon generations.
 use std::path::PathBuf;
 
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, SessionId};
+use hya_domain::domain::{Envelope, Event, FinishCause, SessionId};
 use hya_store::store::{
     BundleClaim, BundleStateEntry, GuardedAppend, MigrationCompat, SavedPermission, StoreError,
 };

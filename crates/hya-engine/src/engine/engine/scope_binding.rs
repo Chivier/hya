@@ -15,7 +15,7 @@ use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{BundleApiError, RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
 use crate::provider::ProviderRouter;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
 };

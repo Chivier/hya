@@ -13,7 +13,7 @@ Design principles:
      backend behavioral breaks are always caught, while skipping mock-backend
      `frontend` unit tests unless a cross-boundary contract/adapter path changed.
    - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, the
-     `hya-native-v3-wire` domain, `hya-backend` server/plugin/frontend/permission
+     `hya-domain`, `hya-backend` server/plugin/frontend/permission
      seams, `hya-plugin*`, `versions.toml`, generated contract files, or any
      new unmapped `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
@@ -119,7 +119,7 @@ CONTRACT_PREFIXES = (
     "crates/hya-backend/tests/fixtures/plugin/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
-    "crates/hya-native-v3-wire/src/domain/",
+    "crates/hya-domain/src/",
     ".github/actions/setup-bun/",
 )
 
@@ -148,23 +148,22 @@ ABI_V3_PREFIXES = (
     ".cargo/",
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
+    "crates/hya-domain/",
+    "crates/hya-native-v3-loader/",
     "crates/hya-abi-v3-conformance/",
-    "crates/hya-engine/src/tool_loader/",
-    "crates/hya-engine/tests/fixtures/build_v3.rs",
-    "crates/hya-engine/tests/fixtures/test_v3_bundle.c",
-    "crates/hya-engine/tests/fixtures/v3_exception.cc",
-    "crates/hya-engine/tests/fixtures/v3_extensions.c",
-    "crates/hya-engine/tests/fixtures/v3_prefix.",
-    "crates/hya-engine/tests/fixtures/v3_rpc.c",
-    "crates/hya-engine/tests/fixtures/v3_tool_fixture.c",
     "crates/hya-bundle-sdk/",
     "crates/hya-backend/src/app/native_v3",
+    "crates/hya-backend/src/app/host_runtime",
+    "crates/hya-tools/src/tool/host_runtime",
+    "crates/hya-backend/src/bundle_tooling/registry/",
+    "crates/hya-backend/tests/fixtures/cli-driver-example/",
     "crates/hya-store/src/bundle/native_v3",
     ".github/actions/setup-rust/",
 )
 
 ABI_V3_FILES = {
     ".github/scripts/abi-v3-matrix.sh",
+    ".github/scripts/abi-v3-source.py",
     ".github/scripts/abi-v3-release-matrix.py",
     ".github/scripts/release_ci.py",
     ".github/workflows/release.yml",

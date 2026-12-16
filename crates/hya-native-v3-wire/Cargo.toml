@@ -21,16 +21,15 @@ path = "tests/it/main.rs"
 workspace = true
 
 [dependencies]
+hya-domain = { path = "../hya-domain" }
 base64.workspace = true
 indexmap.workspace = true
 memchr.workspace = true
 prost.workspace = true
-rand_core.workspace = true
 serde.workspace = true
 serde_core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true
@@ -40,6 +39,7 @@ prost-types.workspace = true
 prost.workspace = true
 
 [dev-dependencies]
+uuid.workspace = true
 futures.workspace = true
 libc.workspace = true
 prost-types.workspace = true

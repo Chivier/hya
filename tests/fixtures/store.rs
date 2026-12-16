@@ -1,6 +1,6 @@
 //! Helpers for test arrangements that require successful writes.
 //! Pass the session explicitly, including for cross-session and invalid inputs.
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, SessionId};
+use hya_domain::domain::{Envelope, Event, EventSeq, SessionId};
 use hya_store::store::SessionStore;
 
 pub(crate) trait TestLog {

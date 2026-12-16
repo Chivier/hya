@@ -1,6 +1,6 @@
 //! Generic bundle-scoped key/value state storage (`bundle_state`).
 
-use hya_native_v3_wire::domain::now_millis;
+use hya_domain::domain::now_millis;
 use sqlx::Row;
 
 use crate::store::durable_write::MutationKind;

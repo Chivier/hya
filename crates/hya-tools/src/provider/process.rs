@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream;
-use hya_native_v3_wire::domain::{Event, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{Event, MessageId, ModelRef, SessionId};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;

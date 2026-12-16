@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use hya_domain::domain::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 

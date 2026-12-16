@@ -36,12 +36,15 @@ CONSUMERS = {
     "public/schema/v3/*.json": ("hya-backend",),
     "scripts/hya-install.sh": ("hya-backend", "xtask"),
     "versions.toml": ("hya-version", "xtask"),
-    NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-engine"),
+    NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-native-v3-loader"),
+    "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
+    "crates/hya-tools/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-backend", "hya-engine"),
+    "crates/hya-native-v3-wire/src/codec.rs": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/bundle_source.rs": ("hya-backend", "hya-store"),
     "tests/fixtures/counting_allocator.rs": ("hya-engine", "hya-store"),
-    "tests/fixtures/engine.rs": ("hya-backend", "hya-engine"),
+    "tests/fixtures/engine.rs": ("hya-backend", "hya-engine", "hya-native-v3-loader"),
     "tests/fixtures/events.rs": ("hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"),
     "tests/fixtures/store.rs": ("hya-backend", "hya-store"),
     "tests/fixtures/provider_test_support.rs": ("hya-backend", "hya-engine"),
@@ -103,6 +106,8 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-e2e":
             out.append((".", "echo 'hya-e2e: run the touched module: cargo test -p hya-e2e --test it <pNN_module>::'"))
             continue
+        if crate == "hya-native-v3-wire":
+            out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
         if crate == "hya-backend":
             out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer"))
         features = " --all-features" if crate in {"xtask", "hya-api"} else ""

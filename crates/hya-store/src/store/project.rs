@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-use hya_native_v3_wire::domain::{ProjectId, now_millis};
+use hya_domain::domain::{ProjectId, now_millis};
 use sqlx::Row;
 
 use crate::store::{SessionStore, StoreError, decode_session_key};

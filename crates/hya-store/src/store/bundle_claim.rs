@@ -4,7 +4,7 @@
 //! `(bundle, claim_key)` lease carrying `owner`, monotonic `epoch`, optional
 //! TTL `expires_at`, and opaque JSON `metadata`.
 
-use hya_native_v3_wire::domain::{OwnerRunId, now_millis};
+use hya_domain::domain::{OwnerRunId, now_millis};
 use sqlx::Row;
 
 use crate::store::durable_write::MutationKind;

@@ -7,7 +7,7 @@ use crate::provider::{
         wire_tool_call_id,
     },
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Event, FinishReason, Message, MessageId, Part, PartId, Role, SessionId, TokenUsage, ToolName,
     context::REASONING_CONTENT_TYPE,
 };
@@ -217,7 +217,7 @@ fn chat_body<'a>(
                 &mut messages,
                 parts,
                 r_field,
-                hya_native_v3_wire::domain::context::same_model_id(model, &req.model),
+                hya_domain::domain::context::same_model_id(model, &req.model),
                 &images,
                 replays,
             )?,

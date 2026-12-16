@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
 
-use hya_native_v3_wire::domain::{Envelope, Event, ProjectId, SessionId};
+use hya_domain::domain::{Envelope, Event, ProjectId, SessionId};
 use sqlx::{Row as _, SqlitePool};
 
 use crate::store::{SessionInfo, StoreError, decode_session_key};

@@ -3,7 +3,7 @@
 //! an explicit Event literal at the call site.
 #![allow(dead_code)]
 
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef, PartId, Role,
     SessionId, SessionKind, ToolCallId, ToolName,
 };

@@ -6,9 +6,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
-use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::context::ReasoningReplayPolicy;
+use hya_domain::domain::context_tokens::TokenAccounting;
+use hya_domain::domain::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishCause, FinishReason, MessageId, ModelRef,
     PartId, PartProjection, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName,
     ToolSchema,
@@ -262,7 +262,7 @@ pub(super) mod messages {
     use std::fmt::Write as _;
     use std::path::Path;
 
-    use hya_native_v3_wire::domain::{ModelRef, Projection, Role, ToolSchema};
+    use hya_domain::domain::{ModelRef, Projection, Role, ToolSchema};
 
     pub(super) use crate::core_kernel::kernel::request::AttachmentData;
     use crate::core_kernel::kernel::request::compacted_messages;
@@ -484,7 +484,7 @@ pub(super) mod rewrite_host {
 
     use futures::StreamExt as _;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::domain::{
         ActorClaim, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Projection,
         SessionId,
     };
@@ -1830,7 +1830,7 @@ impl SessionEngine {
                 session,
                 id: j.id.clone(),
                 exit_code: None,
-                reason: hya_native_v3_wire::domain::JobEndReason::Lost,
+                reason: hya_domain::domain::JobEndReason::Lost,
             })
             .collect();
         if !lost.is_empty() {

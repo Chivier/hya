@@ -91,7 +91,7 @@ impl From<Response> for Result<Encoded<AttachmentData>, CallError> {
         }
     }
 }
-impl crate::conversion::CodecAttachment for AttachmentData {
+impl crate::codec::CodecAttachment for AttachmentData {
     fn owned(media: u32, bytes: Vec<u8>) -> Self {
         Self { media, bytes }
     }

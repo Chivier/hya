@@ -1,6 +1,6 @@
 use crate::bundle::ModelPolicy;
 use crate::engine::{agent_catalog::AgentDefinition as D, engine::AgentSpec};
-use hya_native_v3_wire::domain::ModelRef as M;
+use hya_domain::domain::ModelRef as M;
 use std::collections::HashMap;
 
 type OkFn<'a> = &'a dyn Fn(&M) -> bool;

@@ -3,7 +3,7 @@
 use crate::fixtures::TestTurn as _;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, Projection, SessionId};
+use hya_domain::domain::{AgentName, Event, ModelRef, Projection, SessionId};
 use sha2::{Digest as _, Sha256};
 
 use crate::engine::{

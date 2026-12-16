@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, FinishReason, MessageId, Role, SessionId, ToolCallId, ToolName,
 };
 use serde_json::Value;

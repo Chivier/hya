@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Event, JobEndReason, SessionId, ToolCallId, now_millis};
+use hya_domain::domain::{Event, JobEndReason, SessionId, ToolCallId, now_millis};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 

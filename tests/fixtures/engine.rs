@@ -2,14 +2,14 @@
 //! Keep non-default fields at the call site when testing special cases.
 #![allow(dead_code)]
 
-use hya_engine::engine::{AgentSpec, CreateSession, SessionEngine};
-use hya_native_v3_wire::domain::bundle::{
+use hya_domain::domain::bundle::{
     AgentRole, Bundle, BundleIdentity, BundleToolPlane, HandoffPolicy, ModelPolicy, PreparedAgent,
     ResourceView,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, FinishReason, MessageId, ModelRef, SessionId, SessionKind, ToolName, ToolSchema,
 };
+use hya_engine::engine::{AgentSpec, CreateSession, SessionEngine};
 use std::path::PathBuf;
 
 pub(crate) fn agent(

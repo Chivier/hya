@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 
 pub(super) fn unknown_tool(name: &str) -> ToolFailure {
     ToolFailure::new(

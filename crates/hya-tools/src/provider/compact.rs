@@ -1,8 +1,6 @@
 use crate::provider::ProviderError;
-use hya_native_v3_wire::domain::context::TODO_LIST_HEADER;
-pub use hya_native_v3_wire::domain::context::{
-    COMPACT_CONTEXT_MARKER, RESPONSES_COMPACT_ITEMS_MARKER,
-};
+use hya_domain::domain::context::TODO_LIST_HEADER;
+pub use hya_domain::domain::context::{COMPACT_CONTEXT_MARKER, RESPONSES_COMPACT_ITEMS_MARKER};
 use serde_json::{Value, json};
 
 #[must_use]

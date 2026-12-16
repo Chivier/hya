@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{future::ready, stream};
-use hya_native_v3_wire::domain::*;
+use hya_domain::domain::*;
 use hya_tools::provider::*;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -53,6 +53,7 @@ pub mod fake {
         turn: AtomicUsize,
         max_context: u32,
         tool_images: bool,
+        priced_model: Option<(ModelRef, ModelCost)>,
         reasoning_default: Option<ReasoningEffort>,
         requests: Mutex<Vec<CompletionRequest>>,
     }
@@ -77,6 +78,10 @@ pub mod fake {
                 max_context: 200_000,
                 ..Self::default()
             }
+        }
+        pub fn with_price(mut self, model: ModelRef, cost: ModelCost) -> Self {
+            self.priced_model = Some((model, cost));
+            self
         }
         pub fn with_max_context(mut self, n: u32) -> Self {
             self.max_context = n;
@@ -133,8 +138,13 @@ pub mod fake {
         fn sends_tool_images(&self, c: &Capabilities) -> bool {
             c.image_input == Some(true)
         }
-        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
+        fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
             let mut c = Capabilities {
+                cost: self
+                    .priced_model
+                    .as_ref()
+                    .filter(|(id, _)| id == model)
+                    .map(|(_, cost)| *cost),
                 streaming_tool_calls: true,
                 usage_reporting: true,
                 max_context: self.max_context,

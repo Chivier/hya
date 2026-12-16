@@ -5,7 +5,7 @@ use crate::{
     store::TranscriptChange,
     tool::rewrite::ModelWindow,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part as P, PartId,
     PartProjection as PP, Projection, Role, ToolPartState as TS, ToolSchema,
     context::{
@@ -739,7 +739,7 @@ impl RequestTokenEstimate {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::domain::{
         AgentName, CompactionStrategy, Event, EventSeq, FinishReason, MessageId, Part, SessionId,
         TokenUsage, ToolCallId, ToolName,
     };

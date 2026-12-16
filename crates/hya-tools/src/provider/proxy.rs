@@ -69,7 +69,7 @@ mod tests {
     };
     use futures::StreamExt as _;
     use http_body_util::Full;
-    use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
+    use hya_domain::domain::{MessageId, ModelRef, SessionId};
     use hyper::{Response, server::conn::http1, service::service_fn};
     use hyper_util::rt::TokioIo;
     use std::{

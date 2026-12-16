@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId};
+use hya_domain::domain::{MessageId, SessionId, ToolCallId};
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;

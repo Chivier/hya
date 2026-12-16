@@ -54,7 +54,7 @@ use crate::tool::{
 };
 use arc_swap::ArcSwap;
 use futures::{StreamExt as _, future::BoxFuture};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, Message,
     MessageId, MessageProjection, ModelRef, OwnerRunId, Part, PartId, PartProjection, Projection,
     Role, SessionId, ToolCallId,
@@ -358,8 +358,8 @@ impl SessionEngine {
     /// Combine the supplied session fold with the folds of all of its descendants.
     pub async fn session_total_cost(
         &self,
-        projection: &hya_native_v3_wire::domain::Projection,
-    ) -> Result<hya_native_v3_wire::domain::CostTotal, CoreError> {
+        projection: &hya_domain::domain::Projection,
+    ) -> Result<hya_domain::domain::CostTotal, CoreError> {
         let mut cost = projection.session.cost;
         if let Some(root) = projection.session.id {
             let mut visited = std::collections::HashSet::from([root]);

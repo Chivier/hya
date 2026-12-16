@@ -771,7 +771,7 @@ async fn build_session_engine_inner_excluding(
         )?);
     }
     let app_host_runtime = Arc::new(app_host_runtime);
-    let host_runtime: Arc<dyn HostRuntime> = app_host_runtime.clone();
+    let host_runtime: Arc<dyn HostRuntime> = Arc::new(app_host_runtime.ports());
     let project_plugins = if options.pure || !options.project_plugins {
         ProjectPluginSettings::disabled()
     } else {

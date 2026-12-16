@@ -3,7 +3,7 @@
 use super::{args, cap, check_cancel, ensure};
 use crate::tool::jobs::{self, JobInfo, fmt_elapsed};
 use crate::tool::{ToolCtx, ToolError, deadline, path::display_path};
-use hya_native_v3_wire::domain::JobEndReason;
+use hya_domain::domain::JobEndReason;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;

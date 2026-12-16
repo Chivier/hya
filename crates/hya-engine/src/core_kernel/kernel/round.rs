@@ -5,8 +5,8 @@ use crate::{
     tool::deadline::{RunDeadline, Stage},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture};
-use hya_native_v3_wire::domain::tool_error::ToolFailure;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::tool_error::ToolFailure;
+use hya_domain::domain::{
     Event as E, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     UsagePurpose,
 };

@@ -8,7 +8,7 @@ use crate::{
     core_kernel::error::CoreError,
     store::{FileBlob, SessionStore},
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Event, FileChange, FileState, MessageId, SessionId, ToolCallId, event::FileStamp,
 };
 use serde_json::Value;

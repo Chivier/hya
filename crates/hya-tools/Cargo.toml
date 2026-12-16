@@ -25,7 +25,7 @@ futures-channel = { workspace = true }
 futures-io = { workspace = true }
 hashbrown = { workspace = true }
 httpdate = { workspace = true }
-hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
+hya-domain.workspace = true
 hya-version = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }

@@ -48,7 +48,9 @@ fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
         "hya-backend",
         "hya-daemon",
+        "hya-domain",
         "hya-engine",
+        "hya-native-v3-loader",
         "hya-relay-net",
         "hya-store",
         "hya-tools",
@@ -64,28 +66,119 @@ fn foundation_crates_have_no_feature_splits() {
     }
 }
 
-// Check the standalone bundle graph, not a workspace build unified with the host.
-// Either feature makes enable_io retain a signal socketpair per resident cdylib.
-#[test]
-fn native_bundle_runtime_has_no_tokio_signal_driver() {
+// Inspect each root separately. A workspace build would unify host features
+// into the SDK, and direct edges alone would miss a transitive dependency.
+fn normal_tree(package: &str) -> String {
     let out = Command::new(env!("CARGO"))
         .args([
-            "tree",
-            "--locked",
-            "-p",
-            "hya-bundle-sdk",
-            "--edges",
-            "normal",
-            "--prefix",
-            "none",
-            "--format",
+            "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none", "--format",
             "{p} {f}",
         ])
         .current_dir(crate::root())
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "{package}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let tree = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(tree.split_whitespace().next(), Some(package));
+    tree
+}
+
+fn normal_dependencies(package: &str) -> BTreeSet<String> {
+    normal_tree(package)
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn domain_is_independent_of_host_and_transport() {
+    for name in normal_dependencies("hya-domain") {
+        assert!(
+            !name.starts_with("hya-")
+                && !name.starts_with("prost")
+                && !name.starts_with("sqlx")
+                && !matches!(name.as_str(), "tokio" | "tokio-util" | "libloading"),
+            "unexpected domain dependency {name}"
+        );
+    }
+    let wire = normal_dependencies("hya-native-v3-wire");
+    assert!(wire.contains("hya-domain"));
+    assert!(
+        wire.iter()
+            .all(|p| !p.starts_with("hya-") || p == "hya-domain")
+    );
+}
+
+#[test]
+fn core_crates_do_not_build_the_native_transport() {
+    for package in ["hya-store", "hya-tools", "hya-daemon", "hya-engine"] {
+        let dependencies = normal_dependencies(package);
+        assert!(
+            dependencies.contains("hya-domain"),
+            "{package} must use the shared domain"
+        );
+        for name in dependencies {
+            assert!(
+                !name.starts_with("prost")
+                    && !matches!(
+                        name.as_str(),
+                        "hya-native-v3-wire"
+                            | "hya-native-v3-loader"
+                            | "hya-abi-v3-conformance"
+                            | "hya-bundle-sdk"
+                            | "hya-backend"
+                    ),
+                "{package} depends on {name} through its normal dependency graph"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_codec_is_a_crate_api() {
+    for path in tracked_files()
+        .iter()
+        .filter(|p| p.starts_with("crates/") && p.ends_with(".rs"))
+    {
+        if path.ends_with("/xtask/src/repo_rules.rs") {
+            continue;
+        }
+        assert!(
+            !read(path).contains("hya-native-v3-wire/src/codec.rs"),
+            "{path} must use the wire crate, not compile a private copy of its codec"
+        );
+    }
+}
+
+#[test]
+fn native_loader_is_assembled_outside_the_engine() {
+    for (name, imports) in [
+        (
+            "hya-native-v3-loader",
+            &["hya-native-v3-wire", "hya-engine"][..],
+        ),
+        ("hya-backend", &["hya-native-v3-loader"][..]),
+    ] {
+        let manifest = toml_file(&format!("crates/{name}/Cargo.toml"));
+        for import in imports {
+            assert!(
+                get(&manifest, &format!("dependencies.{import}")).is_some(),
+                "{name} must depend on {import}"
+            );
+        }
+    }
+}
+
+// Check the standalone bundle graph, not a workspace build unified with the host.
+// Either feature makes enable_io retain a signal socketpair per resident cdylib.
+#[test]
+fn native_bundle_runtime_has_no_tokio_signal_driver() {
+    let tree = normal_tree("hya-bundle-sdk");
     let mut tokio = tree
         .lines()
         .filter(|line| line.starts_with("tokio v"))

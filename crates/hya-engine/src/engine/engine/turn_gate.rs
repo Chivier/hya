@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
+use hya_domain::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
