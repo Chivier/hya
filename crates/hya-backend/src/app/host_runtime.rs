@@ -1101,6 +1101,37 @@ impl AppHostRuntime {
     }
 }
 
+impl super::job_sink::JobHost for AppHostRuntime {
+    fn record_job_event(
+        &self,
+        session: SessionId,
+        event: Event,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.append_events(session, None, vec![event])
+                .await
+                .map(|_| ())
+        })
+    }
+    fn job_busy(&self, session: SessionId) -> BoxFuture<'_, bool> {
+        Box::pin(
+            async move { matches!(self.turn_status(session).await, Ok(TurnStatus::Running(_))) },
+        )
+    }
+    fn can_wake(&self, session: SessionId) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            matches!(self.session_metadata(session).await, Ok(Some(m)) if !m.archived)
+        })
+    }
+    fn try_start(&self, request: TurnStartRequest) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.run_turn(request, CancellationToken::new())
+                .await
+                .map(|_| ())
+        })
+    }
+}
+
 macro_rules! host_storage {
     ($($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty => ($($call:expr),*);)*) => {
         $(fn $fn_name<'a>(&'a self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
