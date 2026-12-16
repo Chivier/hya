@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
 #[cfg(test)]
@@ -17,6 +17,7 @@ use hya_native_v3_wire::{
     rpc::{CallError, Method, Packet, WireMessage},
 };
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::conduit::Conduits;
 use super::control::{self, Controls, Scope};
@@ -213,6 +214,7 @@ struct Credit {
     remaining: u64,
     cancelled: bool,
     terminal: bool,
+    bus_cancel: Option<CancellationToken>,
     provisional: Vec<ffi::Handle>,
     provisional_conduits: Vec<ffi::ConduitHandle>,
 }
@@ -232,6 +234,7 @@ struct InboundCall {
 pub struct Incoming {
     /// Call header options.
     pub options: CallOptions,
+    pub(super) grant_revision: u32,
     inner: Arc<InboundCall>,
     endpoint: Arc<Inbound>,
 }
@@ -241,6 +244,9 @@ impl InboundCall {
         let mut st = lock(&self.state);
         if !st.terminal && !st.cancelled {
             st.cancelled = true;
+            if let Some(token) = &st.bus_cancel {
+                token.cancel();
+            }
             self.changed.notify_waiters();
         }
     }
@@ -300,9 +306,46 @@ impl Incoming {
         });
         Self {
             options,
+            grant_revision: hya_native_v3_wire::dispatch::REVISIONS
+                .iter()
+                .find(|(_, id, _)| *id == options.interface_id)
+                .map_or(1, |(_, _, r)| *r),
             inner,
             endpoint,
         }
+    }
+
+    /// A reverse hya-bus request borrows the scope of a live session call
+    /// on this very endpoint. Neither the payload nor the plugin supplies its session.
+    pub(super) fn bus_context(&self) -> Result<super::BusContext, CallError> {
+        let token = self.options.context_token;
+        if token == 0 {
+            return Err(ffi::STATUS_PERMISSION_DENIED.into());
+        }
+        let (session, parent_deadline, cancel) = {
+            let mut scopes = lock(&self.endpoint.controls.scopes);
+            let scope = scopes
+                .get_mut(&token)
+                .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+            let session = scope.session.ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+            let cancel = scope.bus_lifetime.get_or_insert_default().child_token();
+            (session, scope.deadline_mono_ns, cancel)
+        };
+        let mut st = lock(&self.inner.state);
+        if st.cancelled || st.terminal {
+            return Err(ffi::STATUS_CANCELLED.into());
+        }
+        st.bus_cancel = Some(cancel.clone());
+        let requested = self.options.deadline_mono_ns;
+        let deadline_mono_ns = match (parent_deadline, requested) {
+            (0, t) | (t, 0) => t,
+            (p, r) => p.min(r),
+        };
+        Ok(super::BusContext {
+            session,
+            deadline_mono_ns,
+            cancel,
+        })
     }
 
     pub(crate) fn call_id(&self) -> u64 {
@@ -517,7 +560,7 @@ impl Incoming {
 
 #[derive(Default)]
 struct InboundState {
-    grants: HashSet<u32>,
+    grants: HashMap<u32, u32>,
     encodings: Vec<i32>,
     dispatch: Option<Arc<HostDispatch>>,
     accepting: bool,
@@ -562,7 +605,7 @@ impl Inbound {
     pub(super) fn activate(
         &self,
         dispatch: Option<Arc<HostDispatch>>,
-        grants: HashSet<u32>,
+        grants: HashMap<u32, u32>,
         encodings: Vec<i32>,
     ) {
         let mut st = lock(&self.state);
@@ -576,7 +619,7 @@ impl Inbound {
         id: u64,
         opts: CallOptions,
         call: Arc<InboundCall>,
-    ) -> Result<Arc<HostDispatch>, ffi::StatusCode> {
+    ) -> Result<(Arc<HostDispatch>, u32), ffi::StatusCode> {
         let mut st = lock(&self.state);
         if !st.accepting {
             return Err(ffi::STATUS_UNAVAILABLE);
@@ -584,17 +627,18 @@ impl Inbound {
         if !st.encodings.contains(&(opts.encoding as i32)) {
             return Err(ffi::STATUS_INVALID_ARGUMENT);
         }
-        let d = st
-            .dispatch
-            .as_ref()
-            .filter(|_| st.grants.contains(&opts.interface_id))
-            .cloned()
-            .ok_or(ffi::STATUS_UNIMPLEMENTED)?;
+        let (Some(d), Some(&revision)) = (&st.dispatch, st.grants.get(&opts.interface_id)) else {
+            return Err(ffi::STATUS_UNIMPLEMENTED);
+        };
+        if opts.context_token & EXECUTE_ONLY != 0 {
+            return Err(ffi::STATUS_PERMISSION_DENIED);
+        }
+        let d = Arc::clone(d);
         if st.active.contains_key(&id) {
             return Err(ffi::STATUS_ALREADY_EXISTS);
         }
         st.active.insert(id, call);
-        Ok(d)
+        Ok((d, revision))
     }
     pub(super) fn cancel(&self, id: u64) {
         if let Some(c) = lock(&self.state).active.get(&id) {
@@ -666,7 +710,7 @@ impl Inbound {
             slabs: Arc::clone(&self.slabs),
             handles: Arc::clone(&self.handles),
         });
-        let dispatch = match self.admit(id, opts, Arc::clone(&inner)) {
+        let (dispatch, grant_revision) = match self.admit(id, opts, Arc::clone(&inner)) {
             Ok(d) => d,
             Err(code) => {
                 unsafe { discard(h.attachments, &self.slabs) };
@@ -681,6 +725,7 @@ impl Inbound {
         self.runtime.spawn(async move {
             let call = Incoming {
                 options: opts,
+                grant_revision,
                 inner,
                 endpoint: Arc::clone(&ep),
             };
@@ -820,12 +865,18 @@ enum Delivery {
     Terminal(Reply),
 }
 
+// Execute receives a non-delegable context, even for providers that also
+// implement other interfaces. It cannot acquire a scope or be replayed after
+// completion. Normal scope tokens are issued only from the low half.
+const EXECUTE_ONLY: u64 = 1 << 63;
 static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
 #[allow(deprecated)]
 pub(super) fn next_call_id() -> Option<u64> {
     NEXT_CALL
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id < EXECUTE_ONLY).then_some(id + 1)
+        })
         .ok()
 }
 
@@ -881,7 +932,9 @@ impl Outbound {
         scope: Option<Scope>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
-        let request = {
+        let run = control::current_run();
+        control::apply_run(&mut opts, run);
+        let (request, scope) = {
             let mut st = lock(&self.state);
             if !st.callable || (!st.accepting && !teardown) {
                 return Err(ffi::STATUS_UNAVAILABLE);
@@ -894,17 +947,23 @@ impl Outbound {
                 return Err(ffi::STATUS_UNIMPLEMENTED);
             }
             let req = EncodedPayload::new(payload, &self.slabs)?;
+            // Publish the scope before making the call visible to cancel/close.
+            let scope = if opts.interface_id
+                == hya_native_v3_wire::dispatch::bundle::capability_provider::ID
+            {
+                opts.context_token = EXECUTE_ONLY | id;
+                None
+            } else {
+                scope.map(|mut s| {
+                    opts.context_token = id;
+                    (s.run, s.deadline_mono_ns) = (run, opts.deadline_mono_ns);
+                    lock(&self.controls.scopes).insert(id, s);
+                    id
+                })
+            };
             st.active.insert(id, Pending::default());
-            req
+            (req, scope)
         };
-        let run = control::current_run();
-        control::apply_run(&mut opts, run);
-        let scope = scope.map(|mut s| {
-            opts.context_token = id;
-            (s.run, s.deadline_mono_ns) = (run, opts.deadline_mono_ns);
-            lock(&self.controls.scopes).insert(id, s);
-            id
-        });
         let (reply, result) = oneshot::channel();
         let frame_cb = frame.as_ref().map(|_| outbound_frame as ffi::FrameBatchFn);
         let sink = if let Some(mut handler) = frame {
@@ -1059,6 +1118,9 @@ impl Outbound {
             return None;
         }
         p.cancelled = true;
+        if let Some(scope) = lock(&self.controls.scopes).get_mut(&id) {
+            scope.bus_lifetime.get_or_insert_default().cancel();
+        }
         p.returned
             .then(|| self.signal_cancel(id, p.cancel_token))
             .flatten()
@@ -1212,9 +1274,13 @@ unsafe extern "C" fn outbound_complete(
     if let Err(msg) = contain(&call.owner.bundle_id, || {
         if let Some(tok) = call.scope
             && let Some(scope) = lock(&call.owner.controls.scopes).remove(&tok)
-            && let Some(tool) = scope.tool
         {
-            tool.expired.cancel();
+            if let Some(expired) = scope.bus_lifetime {
+                expired.cancel();
+            }
+            if let Some(tool) = scope.tool {
+                tool.expired.cancel();
+            }
         }
         match &call.result {
             CompletionSink::Stream(send) => {
@@ -1256,3 +1322,6 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod bus_tests;

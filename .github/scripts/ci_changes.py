@@ -152,6 +152,7 @@ ABI_V3_PREFIXES = (
     "crates/hya-native-v3-loader/",
     "crates/hya-abi-v3-conformance/",
     "crates/hya-bundle-sdk/",
+    "crates/hya-bus/",
     "crates/hya-backend/src/app/native_v3",
     "crates/hya-backend/src/app/host_runtime",
     "crates/hya-tools/src/tool/host_runtime",

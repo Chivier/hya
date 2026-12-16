@@ -94,12 +94,17 @@ def package_ring_violations(root: pathlib.Path = ROOT) -> list[str]:
     places: dict[str, str] = {}
     for group in ("r0", "r1", "r2", "entry", "clients", "bundle_sdk", "repo_tooling"):
         for d in rings.get(group, []):
-            places[d] = "native_wire" if d == "crates/hya-native-v3-wire" else group
+            places[d] = {
+                "crates/hya-native-v3-wire": "native_wire",
+                "crates/hya-bus": "bus_facade",
+            }.get(d, group)
 
     def may_depend_on(own: str, dep: str) -> bool:
         if own in ("repo_tooling", "entry") or (own == "bundle_sdk" and dep == "native_wire"):
             return True
-        if own in ("bundle_sdk", "native_wire") or dep == "bundle_sdk":
+        if own == "bus_facade":
+            return dep == "bundle_sdk"
+        if own in ("bundle_sdk", "native_wire") or dep in ("bundle_sdk", "bus_facade"):
             return False
         if dep == "native_wire":
             return True

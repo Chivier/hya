@@ -76,7 +76,7 @@ impl CachedBundleSource {
         let failed = self
             .native
             .as_ref()
-            .is_some_and(|n| n.failed.load(Ordering::Acquire));
+            .is_some_and(|n| n.failed.load(Ordering::Acquire) || n.loaded.bus.stale());
         #[cfg(not(unix))]
         let failed = false;
         failed
@@ -150,15 +150,27 @@ impl NativeGeneration {
                 "start native v3 service `{name}`: {e}"
             )));
         }
+        self.loaded.bus.started();
         Ok(())
     }
 
     pub(crate) fn retire(&self) {
+        self.loaded.bus.retire();
         self.retired.store(true, Ordering::Release);
     }
 
-    pub(crate) async fn stop_services(&self) {
+    pub(crate) async fn stop_services(self: &Arc<Self>) {
         self.retire();
+        let generation = self.clone();
+        self.loaded
+            .bus
+            .after_drain(async move {
+                generation.stop_ready_services().await;
+            })
+            .await;
+    }
+
+    async fn stop_ready_services(&self) {
         let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
         futures::future::join_all(self.services.iter().map(|s| async move {
             if let Err(e) = s
@@ -235,15 +247,22 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
         Box::pin(async move {
             #[cfg(unix)]
             if let Some(n) = &self.native {
-                n.stop_services().await;
-                let report = n.loaded.shutdown().await;
-                if !report.service_errors.is_empty() {
-                    tracing::warn!(
-                        bundle = n.loaded.description.bundle_id,
-                        ?report,
-                        "native v3 service stop failed"
-                    );
-                }
+                n.retire();
+                let retired = n.clone();
+                n.loaded
+                    .bus
+                    .after_drain(async move {
+                        retired.stop_ready_services().await;
+                        let report = retired.loaded.shutdown().await;
+                        if !report.service_errors.is_empty() {
+                            tracing::warn!(
+                                bundle = retired.loaded.description.bundle_id,
+                                ?report,
+                                "native v3 service stop failed"
+                            );
+                        }
+                    })
+                    .await;
             }
             if let Some(p) = &self.plugin {
                 p.shutdown().await;
@@ -1022,6 +1041,17 @@ pub(crate) async fn prepare_source(
     }
     #[cfg(unix)]
     {
+        if let Some(n) = &native {
+            source = source.with_bus_instance(n.loaded.bus.id());
+        }
+        if let (Some(n), Some(host)) = (&native, parts.host_runtime)
+            && !n.loaded.description.capability_offers.is_empty()
+            && host.bus_enabled()
+        {
+            let offers = crate::app::native_v3::bus::offers(n, host)
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            source = source.with_bus(offers);
+        }
         publishes_modes |= !native_hooks.is_empty();
         source = source.with_native_integrations(
             native_hooks,

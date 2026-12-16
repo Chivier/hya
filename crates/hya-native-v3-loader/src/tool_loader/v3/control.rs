@@ -44,7 +44,7 @@ fn nanos(d: Duration) -> u64 {
     d.as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
-fn monotonic_ns() -> u64 {
+pub(super) fn monotonic_ns() -> u64 {
     let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
     assert_eq!(
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) },
@@ -77,6 +77,8 @@ pub(super) struct Scope {
     pub deadline_mono_ns: u64,
     pub stage: Option<Arc<super::rpc::EventStager>>,
     pub tool: Option<Arc<super::exports::ToolScope>>,
+    /// Created only when the first bus request borrows this call.
+    pub bus_lifetime: Option<CancellationToken>,
 }
 
 #[derive(Default)]

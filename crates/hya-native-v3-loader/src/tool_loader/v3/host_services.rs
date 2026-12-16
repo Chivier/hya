@@ -325,7 +325,7 @@ pub fn runtime_host_rpc_with_ports(
                             Err(STATUS_RESOURCE_EXHAUSTED.into())
                         } else {
                             match o.interface_id {
-                                $($m::ID => $m::dispatch(&svc.$m, &call, $m::REVISION, o.method_id, o.encoding, pkt).await,)+
+                                $($m::ID => $m::dispatch(&svc.$m, &call, call.grant_revision, o.method_id, o.encoding, pkt).await,)+
                                 _ => Err(STATUS_UNIMPLEMENTED.into()),
                             }.and_then(|p| bounded_with(p, max_msg))
                         };

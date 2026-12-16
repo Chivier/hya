@@ -1,0 +1,94 @@
+# hya-bus
+
+Use **hya-bus** when one native extension needs a capability another extension can provide. A driver can call a text normalizer implemented by a bundle that also owns a hook or runs a service. Both authors share the contract. Neither needs to know which other interfaces the peer implements.
+
+## What changes for authors
+
+Install and sign the bundle as described in [Building bundles](bundles.md). Keep the [Native v3](native-abi.md) entry point. For new inter-plugin calls, publish a contract and use the directory in place of probing bundle names and manually invoking matching hooks. Existing hooks keep their ordering, return and authorization semantics. Session mutations, event reducers, provider streams and permission decisions continue to use the corresponding host interfaces.
+
+Use the source SDK shipped with this host build (layout 3). Depend on `hya-bus` for the public interface. It shares native types and registration macros with `hya-bundle-sdk`, which remains available for existing plugins. Import one entry point per crate. Older hosts that only understand SDK layouts 1 and 2 must keep their corresponding source SDK.
+
+```toml
+[dependencies]
+hya-bus = { path = "../sdk/crates/hya-bus" }
+```
+
+Only trusted native libraries should be loaded. They share the host process. Protocol checks restrict host-mediated operations and cannot sandbox native code.
+
+## Enable authorized routes
+
+Set `HYA_BUS_POLICY` to the absolute path of a JSON file **before starting the server**. The bus has no routes by default. Each rule names an exact caller and provider, operation, major, revision and SHA-256 digest. An optional `session` restricts that rule to one session ID. The caller and provider must both be present in the bound session view. The following policy permits only the first revision of the sample operation.
+
+```json
+{
+  "rules": [
+    {
+      "caller": "test/bus-client",
+      "provider": "test/bus-a",
+      "namespace": "test/text",
+      "operation": "normalize",
+      "major": 1,
+      "revision": 1,
+      "schema_sha256": "902bef3ca7ef6f2aad163a43ffa460e2879f7666602af2c6474305fd01b95212"
+    }
+  ]
+}
+```
+
+This sample hashes the UTF-8 bytes of `UTF-8 String -> UTF-8 String, trim` without a newline. Use a versioned contract file covering both request and reply in a real integration. Its bytes must match at both ends. Transport encoding is independent of the contract. The host checks the digest and envelope, and each peer validates the application bytes it decodes.
+
+Set `"discover_only": true` next to `"rules"` to allow discovery without execution. It defaults to false. Edit the configured file and explicitly refresh the installed bundle catalog with `hya bundle refresh` to replace the rule set. An unreadable or invalid file clears all routes. To withdraw access use `{"rules":[]}` and refresh. Calls already admitted may complete. A change to the environment variable itself requires a server restart. A newly enabled interface requires a fresh negotiation. Unconfigured and offline hosts keep their original interface set.
+
+Installing, disabling or replacing a plugin updates the global catalog. An existing session keeps its pinned view until a session reload (for example, `/reload`) can take effect. New sessions see the published view. Revoking access in the policy applies to pinned sessions too. A retired provider rejects fresh execution even when its metadata remains pinned.
+
+## Publish
+
+Include `apis` in `runtime.capabilities` alongside your existing roles. In `BundleAuthor::describe` call `hya_bus::offer(&mut description, 42, "normalize", false, [spec])`. The arguments select the export handle, name, service startup requirement and supported exact revisions. Register `hya_bus::register_interface!(router, provider)` after importing `hya_bus::provider`. Implement `provider::Handler` for your bundle. Check the handle and contract in `ExecuteCapabilityRequest`, decode the payload, and return the same exact contract and the encoded response in `ExecuteCapabilityResponse`.
+
+Use nonzero handles and one row per supported revision. Namespace and operation are each at most 64 bytes, use lower-case ASCII letters, digits, underscores, dots, hyphens or slashes, and cannot contain empty, dot or parent path segments. The first namespace segment cannot be `hya` or `host`. Major and revision numbers are positive. Each bundle can advertise up to 64 rows. Offering a capability does not publish an HTTP route or require a directory grant. A native service must successfully finish START before its capability can run.
+
+## Consume
+
+For optional support, add the interface to `runtime` in `bundle.yaml`, keeping any other declarations.
+
+```yaml
+optional_interfaces:
+  - { interface_id: 16, min_revision: 1 }
+```
+
+Add `bus::requirement()` to `DescribeResponse.optional`. For a mandatory dependency use `required_interfaces` and `DescribeResponse.requires` instead. The two lists cannot contain the same interface. Use `bus::available(ctx)` for a pre-call fallback to older hosts. Do not replay a failed invocation via another path.
+
+```rust
+use hya_bus::{CallContext, CallError, Spec, discover, invoke, status::STATUS_FAILED_PRECONDITION};
+
+async fn normalize(ctx: &CallContext<'_>, spec: Spec, text: &str)
+    -> Result<Vec<u8>, CallError>
+{
+    let result = discover(ctx, &[spec], None).await?;
+    let row = result.selected().ok_or(STATUS_FAILED_PRECONDITION)?;
+    let reply = invoke(ctx, &row.spec, Some(&row.provider), text.as_bytes().to_vec()).await?;
+    Ok(reply.payload)
+}
+```
+
+Discover accepts one to eight distinct revisions of one operation and major. It reports up to 32 compatible visible rows. If there are more, narrow the request to a provider. The highest compatible revision wins. When multiple providers tie, `selected()` returns `None`. Use `matches()` to present the choices, then select explicitly. A missing or hidden provider returns NOT_FOUND. Visible but incompatible contracts and ambiguous invocations return FAILED_PRECONDITION.
+
+If the caller already knows the exact revision it can invoke directly. Each invocation binds once and resolves afresh. Supplying a provider fixes its logical identity. Omitting it allows substitution only for the same exact revision and digest. No response contains a native handle. Inputs and outputs are limited to 24 KiB each without attachments. Each encoded control message must fit in 64 KiB. A provider cannot forward the Execute context to another host call. Cancellation propagates from the parent call.
+
+## Observe changes
+
+Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_change().await?` for a long-running consumer. `watch.current()` reports the initial state. The SDK checks on demand at intervals clamped to 100 ms through 60 s. The watcher shares the original call lifetime. It creates no background subscription and records only the latest visible result. Intermediate changes can coalesce. Replacing an instance with an identical public contract does not produce a change. A pinned session continues to see its bound view. Always revalidate through Invoke.
+
+## How the host routes a call
+
+1. **Catalog**. The engine indexes active source slots in each effective snapshot, including composite session views. It preserves source order and only inspects the requested operation bucket for discovery.
+2. **Selection**. The backend applies the current policy. The engine filters by provider and exact accepted contract, using the same session binding throughout each operation.
+3. **Execution**. The native adapter shares an activation attempt, checks service readiness, retirement, policy and cancellation, and targets one physical instance. A per-host wait graph rejects cyclic dependencies. The loader checks the negotiated revision and live parent scope. A retiring generation accepts no new executions and drains its current calls before stopping its services. If a plugin fails to acknowledge cancellation within the teardown budget, cleanup waits in the background while the generation stays alive.
+4. **Compatibility**. Handshake 100 revision 2 adds field 12 to DescribeResponse. Host CapabilityDirectory 16 revision 1 provides Discover and Invoke. Bundle CapabilityProvider 112 revision 1 provides Execute. ExtensionRegistry 7 remains at revision 1. The C tables are unchanged.
+
+The repository contains working examples in `crates/hya-backend/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
+
+```sh
+cargo build --locked -p hya-backend --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
+cargo test --locked -p hya-backend --lib hya_bus_driver_discovers_then_invokes_across_refresh
+```

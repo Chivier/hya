@@ -23,6 +23,7 @@ pub use hya_native_v3_wire::{conversion, dispatch, wire};
 /// JSON values for tool arguments, API bodies, and bundle state.
 pub use serde_json;
 
+pub mod bus;
 pub mod conduit;
 pub mod reducer;
 pub mod test_host;

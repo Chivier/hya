@@ -62,6 +62,10 @@ impl TestHost {
         }
         Self(bundle.into(), Arc::default(), grants, Arc::default(), None)
     }
+    /// Simulate negotiation with a host that did not grant an optional interface.
+    pub fn remove_interface(&mut self, id: u32) {
+        self.2.retain(|g| g.interface_id != id);
+    }
     /// Set the observer for staged receipts. It runs outside the state lock.
     pub fn observe_commits(
         &mut self,

@@ -93,6 +93,9 @@
   "hya.native.v3.bundle.CompactionInput": {
     "messagesTokenEstimate": "18446744073709551615"
   },
+  "hya.native.v3.bundle.ExecuteCapabilityRequest": {
+    "handle": "18446744073709551615"
+  },
   "hya.native.v3.bundle.ExportRef": {
     "handle": "18446744073709551615"
   },
@@ -179,6 +182,9 @@
     "handle": "18446744073709551615"
   },
   "hya.native.v3.bundle.WriteRequest": {
+    "handle": "18446744073709551615"
+  },
+  "hya.native.v3.handshake.CapabilityOffer": {
     "handle": "18446744073709551615"
   },
   "hya.native.v3.handshake.ConduitDeclaration": {

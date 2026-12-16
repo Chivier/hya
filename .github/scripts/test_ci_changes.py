@@ -135,6 +135,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-native-v3-loader/src/tool_loader/v3/host_services.rs",
             "crates/hya-native-v3-loader/tests/fixtures/v3_rpc.c",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
+            "crates/hya-bus/src/lib.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-backend/src/app/native_v3.rs",
             "crates/hya-backend/src/app/host_runtime.rs",

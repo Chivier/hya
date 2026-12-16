@@ -24,6 +24,21 @@ name = "test_v3_provider_peer"
 path = "tests/fixtures/test_v3_provider_peer.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "test_bus_client"
+path = "tests/fixtures/bus/client.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "test_bus_a"
+path = "tests/fixtures/bus/a.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "test_bus_b"
+path = "tests/fixtures/bus/b.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
 
@@ -91,6 +106,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+hya-bus = { path = "../hya-bus" }
 async-trait = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 png = "0.18"

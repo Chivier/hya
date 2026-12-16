@@ -24,6 +24,7 @@ enum Place {
     Entry,
     Client,
     BundleSdk,
+    BusFacade,
     Domain,
     NativeWire,
     RepoTooling,
@@ -33,9 +34,12 @@ impl Place {
     fn may_depend_on(self, dep: Place) -> bool {
         match (self, dep) {
             (Place::Domain, _) => false,
+            // The public author entry can reach wire only through its SDK.
+            (Place::BusFacade, dep) => dep == Place::BundleSdk,
             (Place::NativeWire, Place::Domain) => true,
             (Place::BundleSdk, Place::NativeWire) | (Place::RepoTooling | Place::Entry, _) => true,
-            (Place::BundleSdk | Place::NativeWire, _) | (_, Place::BundleSdk) => false,
+            (Place::BundleSdk | Place::NativeWire, _)
+            | (_, Place::BundleSdk | Place::BusFacade) => false,
             (_, Place::NativeWire) => true,
             (Place::Ring(own), Place::Ring(other)) => other <= own,
             (Place::Ring(_), _) => false,
@@ -63,6 +67,8 @@ impl Rings {
                     d.as_str(),
                     if d == "crates/hya-domain" {
                         Place::Domain
+                    } else if d == "crates/hya-bus" {
+                        Place::BusFacade
                     } else if d == "crates/hya-native-v3-wire" {
                         Place::NativeWire
                     } else {
@@ -233,6 +239,29 @@ pub fn violations(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn bus_facade_has_only_one_inward_edge() {
+        assert!(Place::BusFacade.may_depend_on(Place::BundleSdk));
+        assert!(!Place::BundleSdk.may_depend_on(Place::BusFacade));
+        for layer in [
+            Place::Entry,
+            Place::Domain,
+            Place::NativeWire,
+            Place::Ring(0),
+            Place::Client,
+        ] {
+            assert!(!Place::BusFacade.may_depend_on(layer));
+        }
+        for layer in [
+            Place::Domain,
+            Place::NativeWire,
+            Place::Ring(0),
+            Place::Client,
+        ] {
+            assert!(!layer.may_depend_on(Place::BusFacade));
+        }
+    }
 
     #[test]
     fn ring_rules_and_violation_detection() {

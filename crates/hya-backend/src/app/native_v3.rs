@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::host_runtime::AppHostRuntime;
 
+pub(crate) mod bus;
 mod hooks;
 pub(crate) mod model_provider;
 mod rewrite;
@@ -180,6 +181,7 @@ pub(crate) struct LazyLoaded {
     oauth: Arc<model_provider::Flows>,
     runtime: Arc<OnceLock<HostRpc>>,
     loaded: OnceLock<Arc<LoadedV3>>,
+    pub(crate) bus: bus::Instance,
     // Serialises loads; a failed load is not cached, so the next use retries it.
     load_gate: Mutex<()>,
     services_ready: OnceLock<tokio::sync::watch::Receiver<bool>>,
@@ -209,6 +211,7 @@ impl LazyLoaded {
             loaded,
             load_gate: Mutex::new(()),
             services_ready: OnceLock::new(),
+            bus: Default::default(),
         }
     }
 
@@ -233,8 +236,36 @@ impl LazyLoaded {
         if let Some(l) = self.loaded.get() {
             return Ok(Arc::clone(l));
         }
-        let raw = load_raw(&self.bundle, self.official, &self.oauth, &self.runtime)
-            .map_err(|e| e.to_string())?;
+        let offer_bus = self.runtime.get().is_some_and(|rpc| {
+            rpc.interfaces
+                .iter()
+                .any(|&(_, id, _)| id == crate::tool_loader::BUS_INTERFACE.1)
+        });
+        let raw = load_raw(
+            &self.bundle,
+            self.official,
+            &self.oauth,
+            &self.runtime,
+            offer_bus,
+        )
+        .map_err(|e| e.to_string())?;
+        if raw.description.capability_offers != self.description.capability_offers
+            || (!self.description.capability_offers.is_empty()
+                && (raw.description.exports != self.description.exports
+                    || raw.description.requires != self.description.requires
+                    || raw.description.optional != self.description.optional))
+        {
+            self.bus.invalidate();
+            if let Some(pending) = descriptor_cache::prepare_entry(
+                &self.bundle,
+                self.official,
+                &raw.description,
+                granted_of(&raw),
+            ) {
+                descriptor_cache::store_batch(vec![pending]);
+            }
+            return Err("hya-bus descriptor changed during activation".into());
+        }
         Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
     }
 
@@ -305,9 +336,13 @@ fn load_raw(
     official: bool,
     oauth: &Arc<model_provider::Flows>,
     runtime: &Arc<OnceLock<HostRpc>>,
+    offer_bus: bool,
 ) -> anyhow::Result<LoadedV3> {
     let rt = Arc::clone(runtime);
     let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+    if offer_bus {
+        interfaces.push(crate::tool_loader::BUS_INTERFACE);
+    }
     interfaces.push((
         "hya.native.v3.host.RewriteHost",
         host::rewrite_host::ID,
@@ -383,6 +418,12 @@ impl Negotiated {
         oauth: Arc<model_provider::Flows>,
         runtime: Arc<OnceLock<HostRpc>>,
     ) -> anyhow::Result<Self> {
+        bus::validate(
+            &desc,
+            bundle
+                .runtime()
+                .is_some_and(|r| r.capabilities.contains(&Cap::Apis)),
+        )?;
         let loaded = Arc::new(LazyLoaded::new(
             bundle,
             official,
@@ -400,8 +441,13 @@ impl Negotiated {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
-        let (neg, pending) = Self::load_eager_with_pending(bundle, official)?;
+        Self::load_for_host(bundle, official, false)
+    }
+
+    fn load_for_host(bundle: &Bundle, official: bool, offer_bus: bool) -> anyhow::Result<Self> {
+        let (neg, pending) = Self::load_eager_with_pending(bundle, official, offer_bus)?;
         if let Some(p) = pending {
             descriptor_cache::store_batch(vec![p]);
         }
@@ -411,12 +457,13 @@ impl Negotiated {
     pub(crate) fn load_eager_with_pending(
         bundle: &Bundle,
         official: bool,
+        offer_bus: bool,
     ) -> anyhow::Result<(Self, Option<descriptor_cache::PendingDescriptor>)> {
         let (rt, oauth) = (
             Arc::new(OnceLock::new()),
             Arc::new(model_provider::Flows::default()),
         );
-        let raw = Arc::new(load_raw(bundle, official, &oauth, &rt)?);
+        let raw = Arc::new(load_raw(bundle, official, &oauth, &rt, offer_bus)?);
         let granted = granted_of(&raw);
         let pending =
             descriptor_cache::prepare_entry(bundle, official, &raw.description, granted.clone());
@@ -494,10 +541,13 @@ pub(crate) async fn load_generation_async(
             Some(c) => Arc::new(c),
             None => {
                 let b = bundle.clone();
-                tokio::task::spawn_blocking(move || Negotiated::load(&b, official))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
-                    .into()
+                let offer_bus = host.bus_enabled();
+                tokio::task::spawn_blocking(move || {
+                    Negotiated::load_for_host(&b, official, offer_bus)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
+                .into()
             }
         },
     };
@@ -531,6 +581,35 @@ fn attach_generation(
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
+    anyhow::ensure!(
+        host.bus_enabled()
+            || !gen_
+                .loaded
+                .description
+                .requires
+                .iter()
+                .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0),
+        "required hya-bus interface is disabled"
+    );
+    let rpc = if gen_
+        .loaded
+        .description
+        .requires
+        .iter()
+        .chain(&gen_.loaded.description.optional)
+        .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0)
+        && host.bus_enabled()
+    {
+        crate::tool_loader::with_bus(
+            rpc,
+            Arc::new(bus::Directory {
+                host: host.clone(),
+                caller: Arc::downgrade(&gen_.loaded),
+            }),
+        )
+    } else {
+        rpc
+    };
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
     let (rpc, governor) = if official {
         let inst = governor::Instance::for_bundle(&bundle.identity().id);
@@ -1432,7 +1511,7 @@ pub(crate) mod descriptor_cache {
 
     use super::lock;
 
-    const CACHE_FILE: &str = "native-v3-descriptors-v1.bin";
+    const CACHE_FILE: &str = "native-v3-descriptors-v2.bin";
     const MAX_BYTES: usize = 16 * 1024 * 1024;
 
     #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -1499,7 +1578,7 @@ pub(crate) mod descriptor_cache {
 
     fn encode_file(entries: &CacheMap) -> Option<Vec<u8>> {
         let f = DiskFile {
-            version: 2,
+            version: 3,
             abi: ABI_VERSION_V3,
             hya_version: crate::version::VERSION.into(),
             entries: entries
@@ -1512,7 +1591,7 @@ pub(crate) mod descriptor_cache {
 
     fn decode_file(bytes: &[u8]) -> Option<CacheMap> {
         let f: DiskFile = serde_json::from_slice(bytes).ok()?;
-        (f.version == 2 && f.abi == ABI_VERSION_V3 && f.hya_version == crate::version::VERSION)
+        (f.version == 3 && f.abi == ABI_VERSION_V3 && f.hya_version == crate::version::VERSION)
             .then(|| f.entries.into_iter().collect())
     }
 

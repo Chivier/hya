@@ -1639,6 +1639,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "hya-api",
+ "hya-bus",
  "hya-cli-driver-example",
  "hya-daemon",
  "hya-domain",
@@ -1704,6 +1705,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "hya-bus"
+version = "0.1.0"
+dependencies = [
+ "hya-bundle-sdk",
 ]
 
 [[package]]

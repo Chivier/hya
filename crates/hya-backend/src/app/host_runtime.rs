@@ -65,6 +65,10 @@ pub(crate) struct AppHostRuntime {
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
     governor: super::governor::Control,
+    #[cfg(unix)]
+    pub(crate) bus_waits: Arc<super::native_v3::bus::Waits>,
+    #[cfg(unix)]
+    pub(crate) bus_policy: Arc<super::native_v3::bus::Policy>,
     #[cfg(test)]
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
@@ -81,7 +85,7 @@ pub(crate) struct HostControls {
     pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
-struct HostContextFuture<F> {
+pub(super) struct HostContextFuture<F> {
     handle: tokio::runtime::Handle,
     future: std::mem::ManuallyDrop<F>,
 }
@@ -130,13 +134,35 @@ impl AppHostRuntime {
             provider_kinds: OnceLock::new(),
             #[cfg(unix)]
             governor,
+            #[cfg(unix)]
+            bus_waits: Arc::default(),
+            #[cfg(unix)]
+            bus_policy: Arc::new(super::native_v3::bus::Policy::from_path(None)),
             #[cfg(test)]
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_bus_policy(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.bus_policy = Arc::new(super::native_v3::bus::Policy::from_path(path));
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn bus_enabled(&self) -> bool {
+        self.bus_policy.enabled()
+    }
+
     pub(crate) fn with_runtime_context(mut self, context: HostRuntimeContext) -> Self {
+        #[cfg(unix)]
+        if matches!(
+            context.process_kind,
+            crate::tool::host_runtime::HostProcessKind::Server
+        ) {
+            self.bus_policy = Arc::new(super::native_v3::bus::Policy::from_env());
+        }
         self.runtime_context = Some(context);
         self
     }
@@ -198,7 +224,7 @@ impl AppHostRuntime {
             .and_then(Weak::upgrade)
             .ok_or_else(|| unavail("session engine is not attached"))
     }
-    fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
+    pub(super) fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
         let obs = self
             .engine
             .get()

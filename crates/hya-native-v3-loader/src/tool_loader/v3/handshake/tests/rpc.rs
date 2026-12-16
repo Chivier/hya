@@ -497,7 +497,7 @@ fn stress(streaming: bool) {
                 Reply::new(ffi::STATUS_OK, vec![])
             })
         })),
-        [1].into_iter().collect(),
+        [(1, 1)].into_iter().collect(),
         vec![ffi::ENCODING_PROTOBUF as i32],
     );
     let next = std::sync::atomic::AtomicU64::new(1);

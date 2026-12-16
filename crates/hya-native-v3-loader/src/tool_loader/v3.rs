@@ -10,6 +10,8 @@ use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 use thiserror::Error;
 
 #[cfg(unix)]
+mod bus;
+#[cfg(unix)]
 mod control;
 #[cfg(unix)]
 mod exports;
@@ -29,6 +31,8 @@ use hya_abi_v3_conformance::conduit;
 pub use hya_abi_v3_conformance::conformance;
 use hya_abi_v3_conformance::payload;
 
+#[cfg(unix)]
+pub use bus::{BUS_INTERFACE, BusContext, BusHost, with_bus};
 #[cfg(unix)]
 pub use conduit::Conduit;
 #[cfg(unix)]
@@ -124,7 +128,14 @@ pub struct LoadedV3 {
 impl LoadedV3 {
     /// Whether the bundle negotiated a reverse interface.
     pub fn granted(&self, id: u32) -> bool {
-        self.grants.iter().any(|g| g.interface_id == id)
+        self.granted_revision(id).is_some()
+    }
+    /// Revision actually granted by this generation's negotiation.
+    pub fn granted_revision(&self, id: u32) -> Option<u32> {
+        self.grants
+            .iter()
+            .find(|g| g.interface_id == id)
+            .map(|g| g.revision)
     }
 }
 

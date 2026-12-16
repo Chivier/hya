@@ -10,6 +10,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<Arc<ProviderKinds>> {
+    load_for_host(active, false).await
+}
+
+/// Provider preload precedes runtime attachment. Never negotiate the directory
+/// for CLI, account discovery or pure hosts, even when the server configured it.
+pub(super) async fn load_for_host(
+    active: &ActiveBundles,
+    server: bool,
+) -> anyhow::Result<Arc<ProviderKinds>> {
+    #[cfg(unix)]
+    let offer_bus = server && crate::app::native_v3::bus::Policy::configured();
+    #[cfg(not(unix))]
+    let _ = server;
     let mut native_specs = Vec::new();
     let mut process_specs = Vec::new();
     // A bundle that fails to load is skipped and reported as unavailable.
@@ -76,7 +89,7 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
         if !misses.is_empty() {
             let tasks = misses.into_iter().map(|(id, b, off)| {
                 tokio::task::spawn_blocking(move || {
-                    let res = Negotiated::load_eager_with_pending(&b, off);
+                    let res = Negotiated::load_eager_with_pending(&b, off, offer_bus);
                     (id, b, off, res)
                 })
             });

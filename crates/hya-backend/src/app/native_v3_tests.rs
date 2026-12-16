@@ -81,6 +81,9 @@ pub(in crate::app) fn prepared() -> &'static PreparedCatalog {
 #[path = "../../../../tests/fixtures/native_library.rs"]
 pub(super) mod native_library;
 
+#[path = "../../tests/fixtures/bus/roundtrip.rs"]
+mod bus_roundtrip;
+
 fn host_peer_library_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
@@ -185,6 +188,17 @@ impl Fixture {
         tools: Vec<(Arc<dyn crate::tool::Tool>, crate::tool::ToolPermission)>,
         extra_hook: Option<crate::engine::HookEntry>,
     ) -> Self {
+        Self::build_with_policy(scripts, install_hooks, direct_load, tools, extra_hook, None).await
+    }
+
+    async fn build_with_policy(
+        scripts: Vec<Vec<FakeStep>>,
+        install_hooks: bool,
+        direct_load: bool,
+        tools: Vec<(Arc<dyn crate::tool::Tool>, crate::tool::ToolPermission)>,
+        extra_hook: Option<crate::engine::HookEntry>,
+        policy: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
         let config = dir.path().join("config.toml");
@@ -212,6 +226,11 @@ impl Fixture {
                 agent,
                 Arc::new(CategoryRegistry::default()),
             )
+            .with_bus_policy(policy.map(|json| {
+                let file = dir.path().join("bus-policy.json");
+                std::fs::write(&file, json).unwrap();
+                file
+            }))
             .with_account_files(dir.path().join("auth.json"), dir.path().join("models.toml")),
         );
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);

@@ -332,3 +332,12 @@ message ConduitRef {
   uint64 conduit_cap = 2;
   uint64 max_record_bytes = 3;
 }
+
+// X1. One exact revision and the SHA-256 of the agreed contract artifact.
+message CapabilitySpec {
+  string namespace = 1;
+  string operation = 2;
+  uint32 major = 3;
+  uint32 revision = 4;
+  bytes schema_sha256 = 5;
+}

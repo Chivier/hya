@@ -684,6 +684,7 @@ async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
             false,
             &Arc::new(Flows::default()),
             &Arc::new(OnceLock::new()),
+            false,
         )
         .unwrap(),
     );

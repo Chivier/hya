@@ -887,6 +887,7 @@ impl Tool for NativeTool {
                 deadline_mono_ns: opts.deadline_mono_ns,
                 stage,
                 tool: Some(scope.clone()),
+                bus_lifetime: Some(scope.expired.clone()),
             };
             let att = raw_args(&client.outbound.tool_metrics, raw.as_deref(), &input)?;
             if self.conduit {

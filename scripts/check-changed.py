@@ -37,6 +37,15 @@ CONSUMERS = {
     "scripts/hya-install.sh": ("hya-backend", "xtask"),
     "versions.toml": ("hya-version", "xtask"),
     NATIVE_HEADER: ("hya-abi-v3-conformance", "hya-native-v3-loader"),
+    # Changes on either side of the directory must exercise the real cdylibs.
+    "crates/hya-bus/*": ("hya-bundle-sdk", "hya-backend", "xtask"),
+    "crates/hya-bundle-sdk/src/bus*": ("hya-bus", "hya-backend"),
+    "crates/hya-engine/src/engine/*hya_bus.rs": ("hya-backend",),
+    "crates/hya-engine/src/engine/runtime_registry/directory.rs": ("hya-backend",),
+    "crates/hya-native-v3-loader/src/tool_loader/v3/bus*": ("hya-backend",),
+    "crates/hya-backend/src/app/native_v3/bus*": ("hya-engine", "hya-native-v3-loader"),
+    "crates/hya-backend/tests/fixtures/bus/*": ("hya-bus", "hya-bundle-sdk"),
+    "proto/hya/native/v3/*": ("hya-abi-v3-conformance", "hya-native-v3-loader", "hya-bundle-sdk", "hya-bus", "hya-backend"),
     "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
     "crates/hya-tools/src/tool/host_runtime*": ("hya-native-v3-loader", "hya-backend", "hya-engine"),
     "crates/hya-native-v3-wire/src/codec.rs": ("hya-abi-v3-conformance", "hya-native-v3-loader"),
@@ -109,7 +118,7 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-native-v3-wire":
             out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
         if crate == "hya-backend":
-            out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer"))
+            out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer --example test_bus_client --example test_bus_a --example test_bus_b"))
         features = " --all-features" if crate in {"xtask", "hya-api"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")

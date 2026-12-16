@@ -357,7 +357,11 @@ fn load_entry_with_library(
                 }
             })
         })),
-        neg.request.granted.iter().map(|g| g.interface_id).collect(),
+        neg.request
+            .granted
+            .iter()
+            .map(|g| (g.interface_id, g.revision))
+            .collect(),
         neg.request.encodings.clone(),
     );
     Ok(LoadedV3 {

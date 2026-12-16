@@ -13,6 +13,7 @@ pub mod generation;
 #[cfg(test)]
 mod generation_tests;
 pub mod hooks;
+pub mod hya_bus;
 pub mod permission_mode;
 pub(crate) mod prompt;
 pub mod runtime_registry;

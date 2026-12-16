@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -40,7 +40,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
 
+mod directory;
 use RuntimeRefreshError as RRE;
+use directory::SnapshotDirectory;
 
 type RefRes<T> = Result<T, RuntimeRefreshError>;
 type BRes<T> = Result<T, BE>;
@@ -158,14 +160,16 @@ pub struct RuntimeSource {
     skills: Vec<RuntimeSourceSkill>,
     resources: Arc<BTreeMap<String, Value>>,
     schemas: Vec<SourceSchema>,
-    hooks: Vec<HookEntry>,
-    native_hooks: Vec<HookEntry>,
+    hooks: Arc<[HookEntry]>,
+    native_hooks: Arc<[HookEntry]>,
+    offers: Arc<[crate::engine::hya_bus::Offer]>,
+    bus_instance: u64,
     rewriters: Vec<Arc<dyn Rewriter>>,
     normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
     uri_handlers: Vec<(String, Arc<dyn DynamicUriHandler>)>,
     stateful: bool,
     commands: Vec<BundleCommandTemplate>,
-    apis: Option<SourceApis>,
+    apis: Option<Arc<SourceApis>>,
     permission_modes: Vec<RuntimePermissionMode>,
 }
 pub struct RuntimeCandidate {
@@ -190,6 +194,7 @@ pub(crate) struct RuntimeSnapshot {
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     global_plugin_hooks: Option<Arc<HookChain>>,
+    directory: Arc<SnapshotDirectory>,
     masks: Arc<SMap>,
     schemes: Arc<BTreeMap<String, SchemeBinding>>,
     rewriters: Vec<Arc<dyn Rewriter>>,
@@ -495,6 +500,7 @@ impl RuntimeSourceSkill {
 }
 impl RuntimeSource {
     setters!(
+        with_bus_instance(bus_instance: u64),
         with_commands(commands: Vec<BundleCommandTemplate>),
         with_stateful(stateful: bool),
         with_skills(skills: Vec<RuntimeSourceSkill>),
@@ -507,7 +513,7 @@ impl RuntimeSource {
         pub permission_modes -> &[RuntimePermissionMode] : permission_modes;
     }
     pub fn apis(&self) -> Option<&SourceApis> {
-        self.apis.as_ref()
+        self.apis.as_deref()
     }
     pub fn new(
         id: RuntimeSourceId,
@@ -525,8 +531,10 @@ impl RuntimeSource {
             skills: Vec::new(),
             resources: Arc::default(),
             schemas: Vec::new(),
-            hooks: Vec::new(),
-            native_hooks: Vec::new(),
+            hooks: Arc::default(),
+            native_hooks: Arc::default(),
+            offers: Arc::default(),
+            bus_instance: 0,
             rewriters: Vec::new(),
             normalizers: Vec::new(),
             uri_handlers: Vec::new(),
@@ -540,7 +548,8 @@ impl RuntimeSource {
         self
     }
     pub fn with_hooks(mut self, hook: Arc<dyn NativeHook>) -> Self {
-        self.hooks = vec![HookEntry::retaining(hook, Arc::clone(&self.owner)).with_live_events()];
+        self.hooks =
+            Arc::new([HookEntry::retaining(hook, Arc::clone(&self.owner)).with_live_events()]);
         self
     }
     pub fn with_permission_modes(mut self, mut modes: Vec<RuntimePermissionMode>) -> Self {
@@ -554,10 +563,12 @@ impl RuntimeSource {
         provider: Arc<dyn BundleApiProvider>,
     ) -> Self {
         apis.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        self.apis = (!apis.is_empty()).then(|| SourceApis {
-            apis,
-            provider,
-            _owner: Some(Arc::clone(&self.owner)),
+        self.apis = (!apis.is_empty()).then(|| {
+            Arc::new(SourceApis {
+                apis,
+                provider,
+                _owner: Some(Arc::clone(&self.owner)),
+            })
         });
         self
     }
@@ -661,6 +672,8 @@ impl RuntimeCandidate {
             && self.sources.iter().all(|(id, a)| {
                 s.sources.get(id).is_some_and(|b| {
                     a.declaration_digest == b.declaration_digest
+                        && a.bus_instance == b.bus_instance
+                        && a.same_bus(b)
                         && a.stateful == b.stateful
                         && a.commands == b.commands
                         && Arc::ptr_eq(&a.owner, &b.owner)
@@ -671,7 +684,7 @@ impl RuntimeCandidate {
                         && a.hooks.len() == b.hooks.len()
                         && a.hooks
                             .iter()
-                            .zip(&b.hooks)
+                            .zip(b.hooks.iter())
                             .all(|(x, y)| Arc::ptr_eq(x.hook(), y.hook()))
                         && match (&a.apis, &b.apis) {
                             (Some(x), Some(y)) => {
@@ -739,6 +752,7 @@ impl RuntimeCandidate {
             basic.snapshot()
         };
         Ok(RuntimeSnapshot {
+            directory: Arc::new(SnapshotDirectory::build(&catalog, &sources)),
             generation,
             catalog,
             base_tools,
@@ -762,6 +776,7 @@ impl RuntimeCandidate {
     pub fn upsert_sources(&mut self, sources: Vec<RuntimeSource>) -> RefRes<()> {
         let mut ids = BTreeSet::new();
         for s in &sources {
+            s.validate_bus()?;
             if !ids.insert(&s.id) {
                 return Err(inv(format!("duplicate runtime source {}", s.id)));
             }
@@ -1042,6 +1057,7 @@ impl RuntimeRegistry {
         };
         let snap = RuntimeSnapshot {
             generation: ConfigGeneration::INITIAL,
+            directory: Arc::default(),
             catalog,
             base_tools: tools.clone(),
             basic_tools: tools.clone(),
@@ -1269,7 +1285,7 @@ impl RuntimeRegistry {
         self.active()
             .sources
             .values()
-            .flat_map(|s| &s.native_hooks)
+            .flat_map(|s| s.native_hooks.iter())
             .any(|e| e.hook().declared_points().iter().any(|p| p == point))
     }
     pub fn effective_schemes(&self) -> RuntimeEffectiveSchemes {
@@ -1302,10 +1318,12 @@ impl RuntimeRegistry {
     fn remember_owners<'a>(&self, sources: impl Iterator<Item = &'a RuntimeSource>) {
         let mut os = lock(&self.source_owners);
         os.retain(|o| o.strong_count() > 0);
-        for s in sources {
-            let w = Arc::downgrade(&s.owner);
-            if !os.iter().any(|k| k.ptr_eq(&w)) {
-                os.push(w);
+        // Keep the first registration order for shutdown. A live weak
+        // reference keeps its allocation address unique for this pass.
+        let mut seen: HashSet<_> = os.iter().map(|w| w.as_ptr().cast::<()>()).collect();
+        for source in sources {
+            if seen.insert(Arc::as_ptr(&source.owner).cast::<()>()) {
+                os.push(Arc::downgrade(&source.owner));
             }
         }
     }
@@ -1364,6 +1382,7 @@ impl RuntimeRegistry {
         let next = next_gen(&mut g)?;
         let mut snap = (*cur).clone();
         (snap.generation, snap.catalog) = (next, catalog);
+        snap.directory = Arc::new(SnapshotDirectory::build(&snap.catalog, &snap.sources));
         let snap = Arc::new(snap);
         self.active.store(Arc::clone(&snap));
         let retired: Vec<_> = lock(&self.scopes)
@@ -1757,11 +1776,7 @@ impl SelectedBundle {
         }
     }
     fn allowed_in(&self, b: &TurnBinding) -> bool {
-        self.2.as_ref().is_none_or(|d| {
-            b.scope().project_roots().iter().any(|r| d.starts_with(r))
-                && b.trusted_skill_roots()
-                    .is_none_or(|rs| rs.iter().any(|r| d.starts_with(r)))
-        })
+        self.2.as_ref().is_none_or(|d| b.allows_bundle_dir(d))
     }
 }
 impl BundleSelection {
@@ -1794,6 +1809,16 @@ impl BundleSelection {
 }
 
 impl TurnBinding {
+    fn allows_bundle_dir(&self, dir: &Path) -> bool {
+        self.scope()
+            .project_roots()
+            .iter()
+            .any(|r| dir.starts_with(r))
+            && self
+                .trusted_skill_roots()
+                .is_none_or(|rs| rs.iter().any(|r| dir.starts_with(r)))
+    }
+
     pub(crate) fn drivers_named<'a>(
         &'a self,
         name: &'a str,
@@ -2012,10 +2037,7 @@ impl TurnBinding {
         })
     }
     fn is_agentless_bundle(&self, bid: &str) -> bool {
-        self.bundle_catalog()
-            .bundles()
-            .iter()
-            .any(|b| b.identity().id == bid && b.agents().is_empty())
+        self.snapshot.directory.agentless(bid)
     }
     fn installed_stateful_hooks(&self) -> impl Iterator<Item = &HookEntry> {
         let pdirs = self.project_bundle_dirs();
@@ -2023,7 +2045,7 @@ impl TurnBinding {
             .sources
             .values()
             .filter(|s| s.stateful && !pdirs.contains_key(&s.id.configured_id))
-            .flat_map(|s| &s.native_hooks)
+            .flat_map(|s| s.native_hooks.iter())
     }
     pub(crate) fn stateful_native_hook_chain(&self) -> Option<Arc<HookChain>> {
         if self.project_bundle_dirs().is_empty() {
@@ -2043,32 +2065,17 @@ impl TurnBinding {
         }
     }
     pub fn bundle_hook_entries(&self, bid: &str) -> &[HookEntry] {
-        if !active_bundle_ids(&self.snapshot).contains(bid) {
-            return &[];
-        }
-        self.snapshot
-            .sources
-            .get(&RuntimeSourceId::bundle(bid))
-            .map_or(&[], |s| {
-                if s.native_hooks.is_empty() {
-                    &s.hooks
-                } else {
-                    &s.native_hooks
-                }
-            })
+        self.snapshot.directory.hooks(bid)
     }
     pub(crate) fn scope_hooks_for_agent(&self, agent: &str) -> Vec<BoundAgentHook> {
-        let (global, stateful) = (
-            self.global_plugin_hooks(),
-            self.installed_stateful_hooks().collect::<Vec<_>>(),
-        );
+        let excluded: HashSet<_> = self
+            .global_plugin_hooks()
+            .iter()
+            .chain(self.installed_stateful_hooks())
+            .map(HookEntry::identity)
+            .collect();
         let mut out = self.bound_hooks_for_agent(agent);
-        out.retain(|h| {
-            !global
-                .iter()
-                .chain(stateful.iter().copied())
-                .any(|s| Arc::ptr_eq(s.hook(), &h.source))
-        });
+        out.retain(|h| !excluded.contains(&Arc::as_ptr(&h.source).cast::<()>()));
         out
     }
     pub fn has_selected_bundle_sidecar_capability(&self, sid: &str) -> BRes<bool> {
@@ -2099,7 +2106,7 @@ impl TurnBinding {
             return None;
         }
         let hs = if src.native_hooks.is_empty() {
-            src.hooks.clone()
+            src.hooks.to_vec()
         } else {
             let p = [format!("{bid}/hook/permission.approve")];
             src.native_hooks
@@ -2181,21 +2188,24 @@ impl TurnBinding {
         let Some(agent) = self.resolve_agent(id) else {
             return Vec::new();
         };
-        let (owner, global) = (agent.origin.bundle_id(), self.global_plugin_hooks());
-        let mut srcs: Vec<_> = self.snapshot.sources.values().collect();
-        srcs.sort_by_key(|s| match s.id.kind {
-            RuntimeSourceKind::Plugin if !s.project_plugin => 0,
-            RuntimeSourceKind::Bundle => 1,
-            _ => 2,
-        });
-        let ph = srcs
-            .into_iter()
-            .filter(|s| {
-                s.id.kind == RuntimeSourceKind::Plugin
-                    || (s.id.kind == RuntimeSourceKind::Bundle
-                        && owner != Some(s.id.configured_id())
-                        && self.is_agentless_bundle(s.id.configured_id()))
+        let owner = agent.origin.bundle_id();
+        let sources = self.snapshot.sources.values();
+        let plugins = |project| {
+            sources.clone().filter(move |s| {
+                s.id.kind == RuntimeSourceKind::Plugin && s.project_plugin == project
             })
+        };
+        let global: HashSet<_> = plugins(false)
+            .flat_map(|s| s.hooks.iter().map(HookEntry::identity))
+            .collect();
+        let bundles = sources.clone().filter(|s| {
+            s.id.kind == RuntimeSourceKind::Bundle
+                && owner != Some(s.id.configured_id())
+                && self.is_agentless_bundle(s.id.configured_id())
+        });
+        let ph = plugins(false)
+            .chain(bundles)
+            .chain(plugins(true))
             .flat_map(|s| s.hooks.iter().cloned());
         let mut hooks: Vec<_> = self
             .native_hooks()
@@ -2203,7 +2213,7 @@ impl TurnBinding {
             .chain(ph)
             .map(|e| {
                 let source = Arc::clone(e.hook());
-                let dispatcher = if global.iter().any(|g| Arc::ptr_eq(g.hook(), e.hook())) {
+                let dispatcher = if global.contains(&e.identity()) {
                     e.without_events()
                 } else {
                     e
@@ -2220,7 +2230,7 @@ impl TurnBinding {
             && !p.canonical_hook_ids.is_empty()
             && let Some(src) = self.snapshot.sources.get(&RuntimeSourceId::bundle(bid))
         {
-            for e in &src.hooks {
+            for e in src.hooks.iter() {
                 let ids = Arc::clone(&p.canonical_hook_ids);
                 hooks.push(BoundAgentHook {
                     source: Arc::clone(e.hook()),
@@ -3150,14 +3160,6 @@ fn is_model_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
-fn active_bundle_ids(snap: &RuntimeSnapshot) -> BTreeSet<&str> {
-    snap.catalog
-        .bundles()
-        .bundles()
-        .iter()
-        .map(|b| b.identity().id.as_str())
-        .collect()
-}
 fn snap_scheme_chain(snap: &RuntimeSnapshot, scheme: &str) -> Vec<(String, String)> {
     snap.sources
         .values()
@@ -3170,17 +3172,10 @@ fn snap_scheme_chain(snap: &RuntimeSnapshot, scheme: &str) -> Vec<(String, Strin
         .collect()
 }
 fn snap_bundle_apis(snap: &RuntimeSnapshot, bid: &str) -> Option<SourceApis> {
-    active_bundle_ids(snap)
-        .contains(bid)
-        .then(|| {
-            snap.sources
-                .get(&RuntimeSourceId::bundle(bid))
-                .and_then(|s| s.apis.clone())
-        })
-        .flatten()
+    snap.directory.apis(bid)
 }
 fn snap_published_apis(snap: &RuntimeSnapshot) -> Vec<PublishedBundleApis> {
-    let active = active_bundle_ids(snap);
+    let active = &snap.directory;
     snap.sources
         .iter()
         .filter(|(id, _)| {
@@ -3195,7 +3190,7 @@ fn snap_published_apis(snap: &RuntimeSnapshot) -> Vec<PublishedBundleApis> {
         .collect()
 }
 fn snap_permission_modes(snap: &RuntimeSnapshot) -> Vec<PublishedPermissionMode> {
-    let active = active_bundle_ids(snap);
+    let active = &snap.directory;
     snap.sources
         .iter()
         .filter(|(id, _)| {

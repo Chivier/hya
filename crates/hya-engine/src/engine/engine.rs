@@ -4,6 +4,7 @@ mod admission;
 pub(crate) mod bundle_sessions;
 mod events;
 mod host_runtime;
+mod hya_bus;
 mod nested_tools;
 mod permissions;
 #[cfg(test)]

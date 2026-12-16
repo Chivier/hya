@@ -2280,7 +2280,7 @@ pub(crate) mod source_build {
         let mut patches = Vec::new();
         // The domain crate is reached via wire's relative path. Only the
         // public entry points replace dependencies from crates.io.
-        for n in sdk::PATCH_CRATES {
+        for n in layout.patch_crates() {
             let v = toml::Value::String(
                 sdk.join("crates")
                     .join(n)

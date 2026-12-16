@@ -1371,6 +1371,10 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
             if !self.base_catalogs().unreadable_errors.is_empty() {
                 self.initialized.store(false, Ordering::Release);
             }
+            #[cfg(unix)]
+            if let Some(host) = self.host_runtime() {
+                host.bus_policy.reload();
+            }
             let changed = self.refresh(runtime, true, true).await?;
             let base = self.base_catalogs();
             if base.unreadable_errors.is_empty() {

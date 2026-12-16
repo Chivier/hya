@@ -16,6 +16,8 @@ If you only need prompt templates, `*.hya.md` workflows, or a quick TypeScript h
 
 ---
 
+For a session-scoped call from one plugin to another, start with [hya-bus](hya-bus.md). It supplies discovery, version negotiation and a single-target invocation over this ABI.
+
 ## How the ABI v3 Boundary Works
 
 A native bundle is a standard dynamic library (`.so` on Linux, `.dylib` on macOS) loaded into the Hya daemon across a strict C11 boundary defined in `crates/hya-native-v3-wire/include/hya_bundle.h` and `proto/hya/native/v3`:
@@ -53,7 +55,8 @@ cp sdk/Cargo.lock.abi sdk/Cargo.lock
 
 Keep the unpacked workspace together. In `abi-manifest.json`, an absent `sdk_layout`
 or a value of `1` denotes the two original crates. Layout `2` includes `hya-domain`
-as a sibling of `hya-native-v3-wire`. The host checks the target, ABI major,
+as a sibling of `hya-native-v3-wire`. Layout `3` adds the [hya-bus](hya-bus.md)
+entry point. Use the corresponding archived SDK with an older host. The host checks the target, ABI major,
 workspace members, lock entries and resolved crate paths before building a bundle.
 Bundle source can continue to import `hya_bundle_sdk` and its existing domain paths.
 Both paths refer to the same Rust types. The host and SDK use

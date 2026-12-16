@@ -10,7 +10,9 @@ use toml::{Table, Value};
 
 const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
 const TARGET: &str = env!("HYA_TARGET_TRIPLE");
-const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire", "hya-domain"];
+const PRIMARY: &str = "hya-bus";
+const SDK: &str = "hya-bundle-sdk";
+const V3_CRATES: &[&str] = &[PRIMARY, SDK, "hya-native-v3-wire", "hya-domain"];
 
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let [flag, out] = args.as_slice() else {
@@ -67,7 +69,7 @@ pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
 }
 
 pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
-    let (primary, staging) = ("hya-bundle-sdk", tempfile::tempdir()?);
+    let staging = tempfile::tempdir()?;
     let (sdk, mut deps, mut sdk_ver) = (staging.path(), BTreeSet::new(), String::new());
     let mut fields = BTreeSet::new();
     for &name in V3_CRATES {
@@ -80,11 +82,15 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
         // shipped. Leaving their explicit targets breaks standalone checks.
         t.remove("test");
         t.remove("dev-dependencies");
-        if name == primary {
-            sdk_ver = t["package"]["version"]
+        if matches!(name, PRIMARY | SDK) {
+            let version = t["package"]["version"]
                 .as_str()
-                .context("missing SDK version")?
-                .to_owned();
+                .context("missing SDK version")?;
+            ensure!(
+                sdk_ver.is_empty() || sdk_ver == version,
+                "hya-bus and hya-bundle-sdk versions must match"
+            );
+            sdk_ver = version.to_owned();
         }
         // Sibling crates use relative paths. Only inherited entries need
         // declarations in the smaller SDK workspace.
@@ -127,7 +133,11 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
     ws.remove("exclude");
     ws.insert(
         "default-members".into(),
-        Value::Array(vec![Value::String(format!("crates/{primary}"))]),
+        Value::Array(
+            [PRIMARY, SDK]
+                .map(|name| Value::String(format!("crates/{name}")))
+                .into(),
+        ),
     );
     for (key, keep) in [("package", fields), ("dependencies", deps)] {
         ws.get_mut(key)
@@ -148,7 +158,7 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
         "--target",
         TARGET,
         "-p",
-        primary,
+        PRIMARY,
     ];
     crate::run_cmd(
         Command::new(cargo)
@@ -158,7 +168,7 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
         "resolve ABI SDK lockfile",
     )?;
     fs::rename(sdk.join("Cargo.lock"), sdk.join("Cargo.lock.abi"))?;
-    let info = serde_json::json!({"abi_major": 3, "sdk_layout": 2, "sdk_version": sdk_ver, "target": TARGET});
+    let info = serde_json::json!({"abi_major": 3, "sdk_layout": 3, "sdk_version": sdk_ver, "target": TARGET});
     let mut json = serde_json::to_vec_pretty(&info)?;
     json.push(b'\n');
     crate::write_file(&sdk.join("abi-manifest.json"), &json)?;
@@ -184,7 +194,7 @@ mod tests {
         let info: serde_json::Value =
             serde_json::from_slice(&fs::read(sdk.path().join("abi-manifest.json"))?)?;
         assert_eq!(info["abi_major"], 3);
-        assert_eq!(info["sdk_layout"], 2);
+        assert_eq!(info["sdk_layout"], 3);
         assert_eq!(info["target"], TARGET);
         assert_eq!(
             sorted_entries(&sdk.path().join("crates"))?.len(),
@@ -195,7 +205,7 @@ mod tests {
         assert!(deps.get("hya-domain").is_none());
         assert!(deps.get("hya-native-v3-wire").is_none());
         assert!(workspace["workspace"]["package"].get("version").is_none());
-        for name in V3_CRATES {
+        for &name in V3_CRATES {
             let path = sdk.path().join("crates").join(name).join("Cargo.toml");
             let package: Table = toml::from_str(&fs::read_to_string(path)?)?;
             assert!(
@@ -204,7 +214,17 @@ mod tests {
             );
             assert!(package.get("dev-dependencies").is_none());
         }
-        assert!(sdk.path().join("Cargo.lock.abi").is_file());
+        let lock: Table = toml::from_str(&fs::read_to_string(sdk.path().join("Cargo.lock.abi"))?)?;
+        let packages = lock["package"]
+            .as_array()
+            .context("missing SDK lock packages")?;
+        for &name in V3_CRATES {
+            let entries = packages
+                .iter()
+                .filter(|p| p["name"].as_str() == Some(name))
+                .count();
+            assert_eq!(entries, 1, "expected exactly one locked {name}");
+        }
         Ok(())
     }
 }

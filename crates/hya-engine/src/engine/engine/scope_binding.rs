@@ -84,7 +84,7 @@ fn proj_scope(id: ProjectId, roots: Vec<String>) -> CatalogScope {
         roots: roots.into_iter().map(PathBuf::from).collect(),
     }
 }
-fn session_workdir(s: Sid, p: &Projection) -> R<PathBuf> {
+pub(super) fn session_workdir(s: Sid, p: &Projection) -> R<PathBuf> {
     if p.session.id != Some(s) {
         return Err(E::Invalid(format!("session not found: {s}")));
     }
