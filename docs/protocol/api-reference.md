@@ -4406,6 +4406,7 @@ working directory still asks.
 | `prompt` (2) | `oneof `kind`: PromptTurn` | Turn payload; exactly one kind is set. Admit a user prompt. |
 | `command` (3) | `oneof `kind`: CommandTurn` | Admit a slash command. |
 | `shell` (4) | `oneof `kind`: ShellTurn` | Admit a direct shell execution. |
+| `await_background_work` (5) | `bool` | Prompt and command turns only. Keep the turn open after its last model round until the background work it leaves behind has finished and been reported: finite background jobs of the session (not `service` jobs), turns of its subagent sessions, and the wake-up turns that deliver their results to this session. `WaitTurn` then reports the outcome of the last of those turns, and the session stays busy for new turns until then. Cancelling the turn also cancels that work: it stops the session's finite jobs and subagent turns and cancels session service work such as title generation. Servers that predate the field reject it with `invalid_argument`. |
 
 ### `CreateTurnResponse`
 

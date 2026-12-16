@@ -1015,10 +1015,33 @@ struct RunState {
     completions: HashMap<SessionId, PendingCompletion>,
     busy_updates: Vec<mpsc::UnboundedSender<BusyUpdate>>,
 }
+/// What a turn awaiting background work still waits for (`ServerState::background_work`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundWork {
+    /// Nothing: the turn can end.
+    Idle,
+    /// Work runs or a turn is about to start.
+    Running,
+    /// Subagent work ended; a wake-up turn may still follow within this time.
+    Quieting(Duration),
+}
+
+/// How long a turn awaiting background work stays open after the last turn
+/// or bundle call in its session tree when it created or ran subagents and
+/// no bundle reports the session's work ([`crate::engine::BACKGROUND_WORK_KEY`]),
+/// as with multi-agent bundles older than 0.2.6. Such a supervisor requests
+/// the lead's wake-up turn within milliseconds of the child's mail, or polls
+/// a busy lead every 100 ms; the largest gap seen end to end (debug build,
+/// loaded host) was about 0.35 s.
+pub(crate) const CHILD_QUIET: Duration = Duration::from_millis(500);
+
 struct PendingCompletion {
     turn: MessageId,
     result: watch::Sender<Option<CompletionResult>>,
     deleted: CancellationToken,
+    /// Cancelled when a client cancels the turn after its run ended, while
+    /// it still waits for session work (`RunRegistry::cancel_completion`).
+    cancel: CancellationToken,
     deferred: Option<TurnInfo>,
 }
 struct ActiveRun {
@@ -1043,7 +1066,12 @@ pub(crate) enum CompletionResult {
     Finished(TurnInfo),
     Deleted,
 }
-pub(crate) struct TurnCompletion(RunRegistry, Option<SessionId>, CancellationToken);
+pub(crate) struct TurnCompletion(
+    RunRegistry,
+    Option<SessionId>,
+    CancellationToken,
+    CancellationToken,
+);
 pub(crate) struct DeleteGuard(RunRegistry, Vec<SessionId>);
 
 with_lock!(RunRegistry, |r| &r.0.state => {
@@ -1091,6 +1119,21 @@ impl RunRegistry {
         r.token.cancel();
         true
     }
+    /// Cancel the pending completion of `s`: the turn's run has ended but its
+    /// completion still waits for session work. With `turn`, only when it is
+    /// that turn's completion.
+    pub(crate) fn cancel_completion(&self, s: SessionId, turn: Option<&str>) -> bool {
+        let st = lock(&self.0.state);
+        let Some(p) = st
+            .completions
+            .get(&s)
+            .filter(|p| turn.is_none_or(|t| p.turn.to_string() == t))
+        else {
+            return false;
+        };
+        p.cancel.cancel();
+        true
+    }
     async fn wait_until(
         &self,
         dl: Option<tokio::time::Instant>,
@@ -1133,15 +1176,16 @@ impl RunGuard {
         if let Some(r) = st.runs.get_mut(&self.session) {
             r.turn = Some(turn);
         }
-        let deleted = CancellationToken::new();
+        let (deleted, cancel) = (CancellationToken::new(), CancellationToken::new());
         let entry = PendingCompletion {
             turn,
             result: watch::channel(None).0,
             deleted: deleted.clone(),
+            cancel: cancel.clone(),
             deferred: None,
         };
         st.completions.insert(self.session, entry);
-        TurnCompletion(self.reg.clone(), Some(self.session), deleted)
+        TurnCompletion(self.reg.clone(), Some(self.session), deleted, cancel)
     }
     pub(crate) fn admission_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -1180,6 +1224,10 @@ impl TurnCompletion {
     }
     pub(crate) async fn deleted(&self) {
         self.2.cancelled().await;
+    }
+    /// Resolves once a client cancelled the turn (`RunRegistry::cancel_completion`).
+    pub(crate) async fn cancelled(&self) {
+        self.3.cancelled().await;
     }
 }
 impl Drop for TurnCompletion {
@@ -1939,6 +1987,73 @@ impl ServerState {
         let model = self.runs.cancel(s);
         let service = self.engine.cancel_service_work(s).await;
         turn || model || service
+    }
+    /// Background work of root `s` that a turn awaiting it (admitted at `f`)
+    /// still waits for. Running: a finite job runs or a wake-up turn is
+    /// delivering job notices (job wakes are claimed when the job ends), a
+    /// subagent session of the tree is busy, a bundle call on a session of
+    /// the tree is in flight (a turn request waking it, mail), or a bundle
+    /// reports pending work on `s` ([`crate::engine::BACKGROUND_WORK_KEY`]:
+    /// the multi-agent supervisor owes the lead a wake-up turn for child
+    /// mail or team quiescence). A bundle that reports no pending work ends
+    /// the wait. When no bundle reports it, the supervisor's wake-ups are
+    /// approximated: Quieting while subagent work of this turn ended less
+    /// than [`CHILD_QUIET`] ago. Old, idle jobs and subagents cost nothing.
+    pub(crate) async fn background_work(
+        &self,
+        s: SessionId,
+        f: &super::v2::core::FollowStart,
+    ) -> BackgroundWork {
+        if crate::tool::jobs::hub().awaits_delivery(s) {
+            return BackgroundWork::Running;
+        }
+        let tree = self.collect_session_tree(s).await;
+        if tree
+            .iter()
+            .any(|&c| self.engine.bundle_active(c) || (c != s && self.is_busy(c)))
+        {
+            return BackgroundWork::Running;
+        }
+        match self.engine.bundle_background_work(s) {
+            Some(true) => return BackgroundWork::Running,
+            Some(false) => return BackgroundWork::Idle,
+            None => {}
+        }
+        let created = tree.iter().any(|c| !f.tree.contains(c));
+        let ran = tree
+            .iter()
+            .filter(|&&c| c != s)
+            .filter_map(|&c| self.engine.turn_released_at(c))
+            .filter(|&t| t >= f.since)
+            .max();
+        if !created && ran.is_none() {
+            return BackgroundWork::Idle;
+        }
+        let last = ran
+            .into_iter()
+            .chain(self.engine.turn_released_at(s))
+            .max()
+            .unwrap_or(f.since);
+        match CHILD_QUIET.checked_sub(last.elapsed()) {
+            Some(left) if !left.is_zero() => BackgroundWork::Quieting(left),
+            _ => BackgroundWork::Idle,
+        }
+    }
+    /// Stop the work a cancelled prompt turn leaves on root `s`: its turn and
+    /// those of its subagents, session service work (such as a title call),
+    /// and with `jobs` its finite background jobs, so none of it wakes the
+    /// session afterwards.
+    pub(crate) async fn stop_prompt_work(&self, s: SessionId, jobs: bool) {
+        let stop_jobs = async {
+            if jobs {
+                crate::tool::jobs::hub().stop_finite(s).await;
+            }
+        };
+        let stop_turns = async {
+            self.engine.stop_user_turn(s).await;
+            self.engine.cancel_service_work(s).await;
+        };
+        tokio::join!(stop_jobs, stop_turns);
     }
     pub(crate) async fn delete_session(&self, session: SessionId) -> Result<bool, ApiError> {
         if let Some(peer) = self.draining_peers.peer_for_session(session) {
