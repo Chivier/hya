@@ -10,7 +10,7 @@ use crate::tool::host_runtime::{
     HostError, HostRuntimeContext, NativeDriver, TurnStartRequest, TurnStatus, ports,
 };
 use futures::future::BoxFuture;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 use hya_domain::domain::Envelope;
 use hya_domain::domain::{Event, OwnerRunId, SessionId};
 use hya_engine::storage::HostStorage;
@@ -20,11 +20,11 @@ use std::fmt::Display;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "native-v3"))]
 use std::sync::PoisonError;
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -62,7 +62,7 @@ pub(crate) struct AppHostRuntime {
     interactions: OnceLock<Weak<HostControls>>,
     sidecar_environment: OnceLock<Arc<dyn SidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_registry::ProviderKinds>>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     governor: super::governor::Control,
     #[cfg(test)]
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
@@ -173,7 +173,7 @@ impl AppHostRuntime {
         store: impl HostStorage + 'static,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,
-        #[cfg(unix)] governor: super::governor::Control,
+        #[cfg(all(unix, feature = "native-v3"))] governor: super::governor::Control,
         default_agent: AgentSpec,
         categories: Arc<CategoryRegistry>,
     ) -> Self {
@@ -190,7 +190,7 @@ impl AppHostRuntime {
             interactions: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
             provider_kinds: OnceLock::new(),
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             governor,
             #[cfg(test)]
             declared_hooks: Default::default(),
@@ -221,7 +221,7 @@ impl AppHostRuntime {
         self
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) fn governor(&self) -> &super::governor::Control {
         &self.governor
     }
@@ -231,14 +231,14 @@ impl AppHostRuntime {
         self.models_file = Some(models_file);
         self
     }
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, unix, feature = "native-v3"))]
     pub(crate) fn declare_native_v3_hook_points(&self, pts: &[String]) {
         self.declared_hooks
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(pts.iter().cloned());
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) fn subscribe_native_events(
         &self,
         interest: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,

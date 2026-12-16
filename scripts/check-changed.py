@@ -133,8 +133,10 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
             out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
         if crate == "hya-app":
             out.append((".", "cargo build -p hya-app --example test_v3_host_peer --example test_v3_provider_peer"))
-        features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build"} else ""
+        features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build", "hya-bundle-catalog"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
+        if crate in {"hya-app", "hya-server"}:
+            out.append((".", f"cargo test -p {crate} --no-default-features && cargo clippy -p {crate} --no-default-features --all-targets -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")
            for f in files):
         out.append((".", "cargo test -p xtask --bin xtask -- repo_rules boundary"))

@@ -19,7 +19,7 @@ license = "MIT"
 [workspace.dependencies]
 # --- internal crates (path deps) ---
 hya-abi-v3-conformance = { path = "crates/hya-abi-v3-conformance" }
-hya-app = { path = "crates/hya-app" }
+hya-app = { path = "crates/hya-app", default-features = false }
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
 hya-builtins = { path = "crates/hya-builtins" }

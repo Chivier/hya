@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::app::files::DirGuard;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 use crate::app::native_generation::{Negotiated, model_provider::NativeKind};
 use crate::bundle::Bundle;
 use crate::plugin::PluginHost;
@@ -43,14 +43,12 @@ impl ProcessProviderHost {
 }
 
 pub(crate) enum BundleKinds {
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     Native {
         digest: String,
         generation: Arc<Negotiated>,
         official: bool,
     },
-    #[cfg(not(unix))]
-    NativeStub,
     Process {
         digest: String,
         host: Arc<ProcessProviderHost>,
@@ -129,7 +127,7 @@ impl ProviderKinds {
         self.kinds.register(src, entry)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     fn register_host(&mut self, src: &str, k: &NativeKind) -> Result<(), KindConflict> {
         let kind = k.entry.protocol.kind().to_owned();
         let mut seen = std::collections::HashSet::from([kind.as_str()]);
@@ -227,7 +225,7 @@ impl ProviderKinds {
         v.into_iter()
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) fn preloaded(&self, b: &Bundle, official: bool) -> Option<Arc<Negotiated>> {
         let l = self.bundles.get(&b.identity().id)?;
         match l.as_ref() {
@@ -294,7 +292,7 @@ impl ProviderKinds {
 impl BundleKinds {
     fn same_gen(a: &Arc<Self>, b: &Arc<Self>) -> bool {
         match (a.as_ref(), b.as_ref()) {
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             (
                 BundleKinds::Native { generation: ag, .. },
                 BundleKinds::Native { generation: bg, .. },
@@ -302,27 +300,21 @@ impl BundleKinds {
             (BundleKinds::Process { host: ah, .. }, BundleKinds::Process { host: bh, .. }) => {
                 Arc::ptr_eq(ah, bh)
             }
+            #[cfg(all(unix, feature = "native-v3"))]
             _ => Arc::ptr_eq(a, b),
         }
     }
 
-    #[cfg(any(test, not(unix)))]
+    #[cfg(all(test, unix, feature = "native-v3"))]
     pub(crate) fn load(b: &Bundle, official: bool) -> anyhow::Result<Self> {
-        #[cfg(unix)]
-        return Ok(Self::negotiated(
+        Ok(Self::negotiated(
             b,
             official,
             Arc::new(Negotiated::load(&b.clone().into(), official)?),
-        ));
-        #[cfg(not(unix))]
-        {
-            let _ = official;
-            crate::tool_loader::load_bundle_v3(b)?;
-            Ok(Self::NativeStub)
-        }
+        ))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) fn negotiated(b: &Bundle, official: bool, generation: Arc<Negotiated>) -> Self {
         Self::Native {
             digest: b.digest().to_owned(),
@@ -342,14 +334,12 @@ impl BundleKinds {
 
     fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             BundleKinds::Native { generation, .. } => {
                 for k in &generation.kinds {
                     kinds.register_host(id, k)?;
                 }
             }
-            #[cfg(not(unix))]
-            BundleKinds::NativeStub => {}
             BundleKinds::Process { kinds: pk, .. } => {
                 for k in pk {
                     kinds.register_process(id, k)?;

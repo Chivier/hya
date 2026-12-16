@@ -46,7 +46,6 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 #[test]
 fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
-        "hya-app",
         "hya-backend",
         "hya-database-paths",
         "hya-daemon",
@@ -55,11 +54,9 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-install-layout",
         "hya-native-v3-loader",
         "hya-relay-net",
-        "hya-server",
         "hya-session",
         "hya-sqlite-migrations",
         "hya-store",
-        "hya-bundle-catalog",
         "hya-bundle-package",
         "hya-builtins",
         "hya-model",
@@ -86,11 +83,15 @@ fn foundation_crates_have_no_feature_splits() {
 // Inspect each root separately. A workspace build would unify host features
 // into the SDK, and direct edges alone would miss a transitive dependency.
 fn normal_tree(package: &str) -> String {
+    dependency_tree(package, &["--edges", "normal"])
+}
+
+fn dependency_tree(package: &str, options: &[&str]) -> String {
     let out = Command::new(env!("CARGO"))
         .args([
-            "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none", "--format",
-            "{p} {f}",
+            "tree", "--locked", "-p", package, "--prefix", "none", "--format", "{p} {f}",
         ])
+        .args(options)
         .current_dir(crate::root())
         .output()
         .unwrap();
@@ -373,6 +374,56 @@ fn release_layout_is_independent_of_daemon_and_database() {
             !dep.starts_with("hya-") && !dep.starts_with("sqlx") && dep != "tokio",
             "release layout pulled in {dep}"
         );
+    }
+}
+
+#[test]
+fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
+    for (package, allowed) in [
+        ("hya-bundle-catalog", &["tool-descriptors"][..]),
+        ("hya-app", &["default", "native-v3"][..]),
+        ("hya-server", &["default", "native-v3"][..]),
+    ] {
+        let manifest = toml_file(&format!("crates/{package}/Cargo.toml"));
+        let names: BTreeSet<_> = manifest["features"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, allowed.iter().copied().collect(), "{package}");
+    }
+
+    let tree = normal_tree("hya-engine");
+    assert!(
+        !tree
+            .lines()
+            .any(|r| r.starts_with("hya-bundle-catalog ") && r.contains("tool-descriptors"))
+    );
+    for package in ["hya-app", "hya-server"] {
+        let default = normal_tree(package);
+        assert!(
+            default
+                .lines()
+                .any(|r| r.starts_with("hya-native-v3-loader ")),
+            "{package} lost native support by default"
+        );
+        // Include build dependencies and test fixtures. A host opting out of
+        // native bundles must also be testable without building an ABI peer.
+        let portable = dependency_tree(
+            package,
+            &["--no-default-features", "--edges", "normal,build,dev"],
+        );
+        for line in portable.lines() {
+            let name = line.split_whitespace().next().unwrap();
+            assert!(
+                !matches!(
+                    name,
+                    "hya-native-v3-loader" | "hya-native-v3-wire" | "hya-abi-v3-conformance"
+                ),
+                "{package} without native-v3 still builds {name}"
+            );
+        }
     }
 }
 

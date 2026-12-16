@@ -91,7 +91,7 @@ async fn host_polls_and_drops_on_its_runtime_unless_in_an_observer() {
         store.clone(),
         OwnerRunId::new(),
         dir.path().join("config.toml"),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         Default::default(),
         crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.path().into()),
         Arc::new(CategoryRegistry::default()),
@@ -198,7 +198,7 @@ async fn host_runtime_config_catalog_and_model_handoff() {
                 store.clone(),
                 OwnerRunId::new(),
                 config_file.clone(),
-                #[cfg(unix)]
+                #[cfg(all(unix, feature = "native-v3"))]
                 Default::default(),
                 agent,
                 Arc::new(CategoryRegistry::default()),
@@ -377,7 +377,7 @@ async fn model_call_rejects_json_schema_and_unknown_reasoning_effort() {
         store.clone(),
         OwnerRunId::new(),
         dir.join("config.toml"),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         Default::default(),
         agent,
         Arc::new(CategoryRegistry::default()),
@@ -572,7 +572,7 @@ async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bear
         store,
         OwnerRunId::new(),
         dir.path().join("config.toml"),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         Default::default(),
         agent,
         Arc::new(CategoryRegistry::default()),
@@ -746,7 +746,7 @@ assets:
         store,
         OwnerRunId::new(),
         dir.path().join("config.toml"),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         Default::default(),
         agent,
         Arc::new(CategoryRegistry::default()),

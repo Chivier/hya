@@ -263,7 +263,7 @@ impl EngineSettings {
     pub fn permissions_store(&self) -> Option<&Arc<PermissionsStore>> {
         self.permissions_store.as_ref()
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) fn has_stream_override(&self) -> bool {
         self.file.admission.streams.is_some()
     }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, TokenUsage,
 };
 use serde_json::json;
@@ -612,7 +612,7 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
     };
     use crate::tool::{PermissionPlane, PermissionPolicy};
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionKind};
+    use hya_domain::domain::{AgentName, FinishReason, ModelRef, SessionKind};
     use hya_store::store::SessionStore;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -892,10 +892,10 @@ assets:
         .session
         .messages
         .iter()
-        .filter(|m| m.role == hya_native_v3_wire::domain::Role::Assistant)
+        .filter(|m| m.role == hya_domain::domain::Role::Assistant)
         .flat_map(|m| m.parts.iter())
         .filter_map(|p| match p {
-            hya_native_v3_wire::domain::PartProjection::Text { text, .. } => Some(text.as_str()),
+            hya_domain::domain::PartProjection::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();

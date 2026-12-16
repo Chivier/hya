@@ -2,7 +2,7 @@
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, start_process_provider_host};
 use crate::app::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 use crate::app::native_generation::{Negotiated, descriptor_cache};
 use crate::app::provider_registry::{BundleKinds, ProviderKinds};
 use crate::bundle::{PreparedJsRuntimeMode, PreparedNativeCapability, PreparedRuntimeKind};
@@ -64,7 +64,7 @@ pub(super) async fn load_from_file(
         }
     }
     let mut bundles = BTreeMap::new();
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     {
         let mut misses = Vec::new();
         for (id, b, off) in native_specs {
@@ -108,14 +108,10 @@ pub(super) async fn load_from_file(
             descriptor_cache::store_batch(pending);
         }
     }
-    #[cfg(not(unix))]
-    for (id, b, off) in native_specs {
-        match BundleKinds::load(b.bundle(), off) {
-            Ok(k) => {
-                bundles.insert(id, Arc::new(k));
-            }
-            Err(e) => failed.push((id, anyhow::anyhow!("{e:#}"))),
-        }
+    #[cfg(not(all(unix, feature = "native-v3")))]
+    for (id, _, _) in native_specs {
+        let error = anyhow::Error::msg(super::native_v3::unavailable(&id));
+        failed.push((id, error));
     }
     if !process_specs.is_empty() {
         let tasks = process_specs

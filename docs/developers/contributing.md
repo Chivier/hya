@@ -93,6 +93,27 @@ to exercise replacement, failed writes, replay and shutdown. Inspect the product
 closure separately with `cargo tree -p hya-app -e normal,build`. Test fixtures can
 also use the SQLite adapters.
 
+### Embedding without native libraries
+
+Both `hya-app` and `hya-server` enable `native-v3` by default. An embedding
+application that only needs core tools, process plugins or offline turns can
+disable the default features on **both** dependencies. The CLI enables the
+native host explicitly. Cargo unifies features in a build, so verify the
+dependency tree with the embedding application as the root.
+
+```toml
+[dependencies]
+hya-app = { path = "../hya/crates/hya-app", default-features = false }
+hya-server = { path = "../hya/crates/hya-server", default-features = false }
+```
+
+A disabled host reports an unavailable native provider and rejects native
+bundle activation before loading a library. Process tools still read their
+declared effects through the bundle catalog's `tool-descriptors` feature.
+The server uses the application's feature selection and keeps the same HTTP
+and gRPC request policies. Exercise this build in isolation with
+`cargo test -p hya-app -p hya-server --no-default-features`.
+
 ### Where should my change go?
 
 Import shared values from `hya_domain::domain`. The native loader and the engine

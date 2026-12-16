@@ -76,7 +76,7 @@ mod tests {
                 store.clone(),
                 owner,
                 dir.path().join("config.toml"),
-                #[cfg(unix)]
+                #[cfg(all(unix, feature = "native-v3"))]
                 Default::default(),
                 crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.path().into()),
                 Arc::new(CategoryRegistry::default()),

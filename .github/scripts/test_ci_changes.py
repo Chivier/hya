@@ -738,6 +738,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn((".", "bash tests/install_script.sh"),
                              commands([path, "crates/hya-backend/src/main.rs"]))
         self.assertEqual([d for d, _ in commands([f"{bun}/src/index.ts"]) if d != "."], [bun])
+        for package in ("hya-app", "hya-server"):
+            cmds = [cmd for _, cmd in commands([f"crates/{package}/src/lib.rs"])]
+            self.assertTrue(any(f"cargo test -p {package} --no-default-features" in cmd for cmd in cmds))
+        self.assertTrue(any("cargo test -p hya-bundle-catalog --all-features" in cmd
+                            for _, cmd in commands(["crates/hya-bundle-catalog/src/bundle/tool_descriptor.rs"])))
         codec = "crates/hya-native-v3-wire/src/codec.rs"
         self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd
                             for _, cmd in commands([codec])))

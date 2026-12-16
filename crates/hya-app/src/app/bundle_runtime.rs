@@ -6,7 +6,7 @@ pub use commands::commands_from_bundles;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::bundle_config::{
@@ -65,25 +65,25 @@ macro_rules! ensure_inv {
 pub(crate) struct CachedBundleSource {
     pub(crate) source: RuntimeSource,
     pub(crate) providers: Option<Arc<BundleKinds>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) native: Option<Arc<NativeGeneration>>,
 }
 
 impl CachedBundleSource {
     /// Whether the source's native services failed to start, which shut its library down.
     pub(crate) fn failed(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let failed = self
             .native
             .as_ref()
             .is_some_and(|n| n.failed.load(Ordering::Acquire));
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "native-v3")))]
         let failed = false;
         failed
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 pub(crate) struct NativeGeneration {
     pub(crate) loaded: Arc<crate::app::native_rpc::LazyLoaded>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
@@ -105,26 +105,27 @@ pub(crate) struct BundleRuntimeConfig {
 struct BundleOwner {
     plugin: Option<Arc<PluginHostAdapter>>,
     _process_host: Option<Arc<ProcessProviderHost>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     native: Option<Arc<NativeGeneration>>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
     _root: Option<DirGuard>,
 }
 
 pub(crate) struct BundleRuntimeParts<'a> {
-    pub(crate) reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    pub(crate) reads: Option<&'a Arc<dyn crate::engine::HostSessionReads>>,
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) preload: Option<Arc<crate::app::native_generation::Negotiated>>,
     pub(crate) preload_process: Option<Arc<ProcessProviderHost>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) defer_cached_services: bool,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) skip_services: bool,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 impl NativeGeneration {
     pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
         if self.retired.load(Ordering::Acquire) {
@@ -204,18 +205,18 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
             .as_deref()
             .map(|p| p as &dyn crate::engine::hooks::ChatParamsHook)
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     fn register_native_tools(&self, reg: &crate::tool::ToolRegistry) -> Result<(), String> {
         if let Some(n) = &self.native {
             n.tools.register(reg)?;
         }
         Ok(())
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     fn native_tools(&self) -> Option<&crate::tool::ToolRegistrySnapshot> {
         Some(self.native.as_ref()?.tools.exports())
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
         self.native
             .iter()
@@ -223,13 +224,13 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
             .map(|s| s as Arc<dyn crate::engine::PushService>)
             .collect()
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     fn drivers(&self) -> &[Arc<dyn crate::tool::host_runtime::NativeDriver>] {
         self.native.as_ref().map_or(&[], |n| &n.drivers)
     }
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             if let Some(n) = &self.native {
                 n.stop_services().await;
                 let report = n.loaded.shutdown().await;
@@ -651,7 +652,7 @@ pub(crate) async fn prepare_source(
         rt.capabilities
             .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
             use crate::app::native_v3::PeerSource;
@@ -729,18 +730,17 @@ pub(crate) async fn prepare_source(
                 declares_providers,
             )
         };
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, feature = "native-v3")))]
     let (mut bundle_providers, stateful) = {
-        if crate::tool_loader::is_v3_bundle(bundle) {
-            crate::tool_loader::load_bundle_v3(bundle)
-                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        if is_native_runtime(bundle) {
+            return Err(CoreError::Invalid(super::native_v3::unavailable(id)));
         }
         (None, declares_providers)
     };
     let mut owner = BundleOwner {
         plugin: None,
         _process_host: None,
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         native: native.clone(),
         _mcp: Vec::new(),
         _root: None,
@@ -811,7 +811,7 @@ pub(crate) async fn prepare_source(
                     PluginHost::connect(
                         spec.in_bundle(root.to_path_buf()),
                         crate::app::host_info(),
-                        parts.reads.map(session_usage_reader),
+                        parts.reads.cloned().map(session_usage_reader),
                     )
                     .await
                     .map_err(|e| invalid("start bundle process", e))?,
@@ -1016,13 +1016,14 @@ pub(crate) async fn prepare_source(
     .with_schemas(claims)
     .with_stateful(stateful)
     .with_commands(commands);
-    let mut publishes_modes = hooks.is_some();
+    let publishes_modes = hooks.is_some();
+    #[cfg(all(unix, feature = "native-v3"))]
+    let publishes_modes = publishes_modes || !native_hooks.is_empty();
     if let Some(h) = hooks {
         source = source.with_hooks(h);
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     {
-        publishes_modes |= !native_hooks.is_empty();
         source = source.with_native_integrations(
             native_hooks,
             regs.rewriters,
@@ -1041,7 +1042,7 @@ pub(crate) async fn prepare_source(
             .collect();
         source = source.with_permission_modes(modes);
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     if let Some((a, p)) = native_apis {
         source = source.with_apis(a, p);
     }
@@ -1051,7 +1052,7 @@ pub(crate) async fn prepare_source(
     Ok(CachedBundleSource {
         source,
         providers: bundle_providers,
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         native,
     })
 }
@@ -1597,4 +1598,60 @@ pub(crate) mod sidecar {
             .map(|_| ())
             .map_err(|e| invalid("bundle sidecar Skill declaration", e))
     }
+}
+
+#[cfg(all(test, not(feature = "native-v3")))]
+#[tokio::test]
+async fn disabled_native_runtime_reports_the_bundle_without_loading_a_library() -> anyhow::Result<()>
+{
+    use crate::app::bundle_config::BundleConfigResolver;
+    use crate::app::installed_bundle_refresh::ActiveBundles;
+    use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+
+    let manifest = r#"kind: Bundle
+schema_version: 2
+identity: { id: test/native, version: 1.0.0, publisher: test }
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 2, min_revision: 1 }
+    - { interface_id: 203, min_revision: 2 }
+  library: native/provider.so
+  capabilities: [providers]
+"#;
+    let catalog = prepare_package(BundleSource::new(
+        "disabled-native",
+        vec![
+            SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
+            SourceFile::new("native/provider.so", b"not a library".to_vec()),
+        ],
+    ))?;
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("config.toml");
+    let location =
+        BundleConfigResolver::new(file.clone(), BTreeMap::new()).location("test/native")?;
+    let config = BundleRuntimeConfig::capture(catalog.bundle(), None, location);
+    let source = prepare_source(
+        &catalog,
+        BundleRuntimeParts {
+            reads: None,
+            official: false,
+            preload_process: None,
+        },
+        &config,
+    )
+    .await;
+    let reason = "native bundle test/native requires the native-v3 feature";
+    assert!(matches!(source, Err(CoreError::Invalid(ref message)) if message == reason));
+    let active = ActiveBundles {
+        installed: vec![catalog],
+        ..Default::default()
+    };
+    let kinds = super::provider_loader::load_from_file(&active, &file).await?;
+    assert_eq!(
+        kinds.unavailable().collect::<Vec<_>>(),
+        [("test/native", reason)]
+    );
+    Ok(())
 }

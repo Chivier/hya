@@ -1,6 +1,7 @@
 use super::{AppHostRuntime, bad, map_core};
 use crate::engine::{BundleApiCall, BundleApiError, HookChain, SessionEngine};
 use crate::tool::host_runtime::{BundleApiInvocation, BundleApiResult, HostError, ports};
+#[cfg(all(unix, feature = "native-v3"))]
 use futures::future::BoxFuture;
 use hya_domain::domain::{Event, SessionId};
 use serde_json::Value;
@@ -150,7 +151,7 @@ impl ports::ExtensionDispatch for AppHostRuntime {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 impl crate::tool_loader::PreparedApi for AppHostRuntime {
     fn invoke<'a>(
         &'a self,

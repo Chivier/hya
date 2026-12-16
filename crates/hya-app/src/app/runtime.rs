@@ -238,7 +238,7 @@ pub struct BuiltSessionEngine<S> {
     host_runtime: Arc<dyn HostRuntime>,
     app_host_runtime: Arc<AppHostRuntime>,
     lifecycle: RuntimeTaskOwner,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     deferred_services_ready: Option<tokio::sync::watch::Receiver<bool>>,
     runtime_owner: Option<OwnerRunId>,
 }
@@ -527,7 +527,7 @@ impl<S: RuntimeLifecycle> BuiltSessionEngine<S> {
     }
 
     pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         if let Some(mut ready_rx) = self.deferred_services_ready.clone() {
             let (engine, stop) = (Arc::clone(&self.engine), self.lifecycle.work.stop.clone());
             spawn_service(
@@ -753,7 +753,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         store.clone(),
         owner_run_id,
         config_file.clone(),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         super::governor::Control::new(settings.admission(), settings.has_stream_override()),
         agent.clone(),
         Arc::clone(&categories),
@@ -877,7 +877,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     let (agent_cfg, agent_efforts) =
         settings.agents(&categories, |m| router.resolve(m).is_some())?;
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, feature = "native-v3")))]
     engine.configure_stream_governor(settings.admission())?;
     let engine = Arc::new(
         engine
@@ -910,7 +910,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     app_host_runtime.attach_engine(&engine);
     super::job_sink::AppJobSink::attach(&app_host_runtime, &engine);
     app_host_runtime.attach_sidecar_environment(sidecar_env);
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     app_host_runtime.governor().attach(&engine)?;
     match installed_refresh
         .refresh_watched(&engine.runtime_registry())
@@ -924,7 +924,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         }
         Err(e) => return Err(e.into()),
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     let deferred_services_ready = {
         let deferred = installed_refresh.take_deferred_services();
         if deferred.is_empty() {
@@ -1067,7 +1067,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         agent_model_control,
         catalog_refresh,
         provider_manager,
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         deferred_services_ready,
         runtime_owner: owner_guard.owner.take(),
     })

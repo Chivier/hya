@@ -1,6 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+#[cfg(all(unix, feature = "native-v3"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -8,9 +9,9 @@ use crate::tool::host_runtime::HostProcessKind;
 
 use super::installed_source::{InstalledSource, RegistryRead, Target};
 use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
-use crate::app::bundle_runtime::{
-    BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource, NativeGeneration,
-};
+#[cfg(all(unix, feature = "native-v3"))]
+use crate::app::bundle_runtime::NativeGeneration;
+use crate::app::bundle_runtime::{BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource};
 use crate::app::provider_registry::{BundleKinds, ProviderKinds};
 use crate::app::{ProviderManager, lock_unpoison};
 use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
@@ -47,9 +48,12 @@ impl PreloadedRegistry {
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ActiveBundles {
     pub(crate) installed: Vec<PreparedCatalog>,
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) profile_overrides: BundleProfileOverrides,
     pub(crate) unreadable: Vec<(String, String)>,
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) unsatisfied: Unsatisfied,
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) prerequisite_failures: PrerequisiteFailures,
     pub(crate) preloaded: Option<PreloadedRegistry>,
 }
@@ -82,16 +86,16 @@ pub struct InstalledBundleRefresh {
     source: InstalledSource,
     config_file: PathBuf,
     state: Mutex<RefreshState>,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     retry_pending: AtomicBool,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     starting_services: AtomicBool,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     defer_cached_services: AtomicBool,
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pending_deferred_services:
         std::sync::Mutex<Vec<(Weak<NativeGeneration>, tokio::sync::watch::Sender<bool>)>>,
-    #[cfg(all(unix, test))]
+    #[cfg(all(unix, test, feature = "native-v3"))]
     stop_services_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
@@ -104,9 +108,9 @@ pub struct InstalledBundleRefresh {
     process_kind: HostProcessKind,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 struct StartingServices<'a>(&'a AtomicBool);
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 impl Drop for StartingServices<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -135,10 +139,15 @@ pub(crate) fn resolve_active_bundles_from(
     let mut prerequisite_failures = PrerequisiteFailures::default();
     prerequisite_failures.add_disabled(off, |c| bundle_requirements(c.bundle()));
     let (kept, unsatisfied) = retain_satisfied(enabled, &mut prerequisite_failures);
+    #[cfg(not(all(unix, feature = "native-v3")))]
+    let _ = unsatisfied;
     ActiveBundles {
         installed: kept.into_iter().cloned().collect(),
+        #[cfg(all(unix, feature = "native-v3"))]
         unsatisfied,
+        #[cfg(all(unix, feature = "native-v3"))]
         prerequisite_failures,
+        #[cfg(all(unix, feature = "native-v3"))]
         profile_overrides,
         unreadable: Vec::new(),
         preloaded: None,
@@ -414,8 +423,8 @@ async fn compose_with_options(
     process_kind: HostProcessKind,
     defer_cached_services: bool,
 ) -> Result<Composition, CoreError> {
-    #[cfg(not(unix))]
-    let _ = defer_cached_services;
+    #[cfg(not(all(unix, feature = "native-v3")))]
+    let _ = (host_runtime, defer_cached_services);
     fn is_en<'a>(c: &'a PreparedCatalog, disabled: &BTreeSet<String>) -> Option<&'a Bundle> {
         c.bundles()
             .first()
@@ -488,39 +497,23 @@ async fn compose_with_options(
         let source = match cache.get(&key) {
             Some(s) if !s.failed() => s,
             _ => {
-                let (preload_native, preload_process) = {
-                    let s = cache.lock();
-                    (
-                        {
-                            #[cfg(unix)]
-                            {
-                                s.startup_provider_kinds
-                                    .as_ref()
-                                    .and_then(|k| k.preloaded(bundle, official))
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                ()
-                            }
-                        },
-                        s.startup_provider_kinds
-                            .as_ref()
+                let parts = {
+                    let cache = cache.lock();
+                    let startup = cache.startup_provider_kinds.as_ref();
+                    BundleRuntimeParts {
+                        reads,
+                        #[cfg(all(unix, feature = "native-v3"))]
+                        host_runtime,
+                        official,
+                        #[cfg(all(unix, feature = "native-v3"))]
+                        preload: startup.and_then(|k| k.preloaded(bundle, official)),
+                        preload_process: startup
                             .and_then(|k| k.preloaded_process(bundle, config.digest(), official)),
-                    )
-                };
-                #[cfg(not(unix))]
-                let _ = preload_native;
-                let parts = BundleRuntimeParts {
-                    reads: reads.cloned(),
-                    host_runtime,
-                    official,
-                    #[cfg(unix)]
-                    preload: preload_native,
-                    preload_process,
-                    #[cfg(unix)]
-                    defer_cached_services,
-                    #[cfg(unix)]
-                    skip_services,
+                        #[cfg(all(unix, feature = "native-v3"))]
+                        defer_cached_services,
+                        #[cfg(all(unix, feature = "native-v3"))]
+                        skip_services,
+                    }
                 };
                 crate::app::bundle_runtime::prepare_source(owner, parts, &config)
                     .await
@@ -736,15 +729,15 @@ impl InstalledBundleRefresh {
             io_tasks: None,
             config_file: crate::app::config::active_config_path(),
             state: Mutex::default(),
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             retry_pending: AtomicBool::new(false),
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             starting_services: AtomicBool::new(false),
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             defer_cached_services: AtomicBool::new(false),
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "native-v3"))]
             pending_deferred_services: std::sync::Mutex::new(Vec::new()),
-            #[cfg(all(unix, test))]
+            #[cfg(all(unix, test, feature = "native-v3"))]
             stop_services_gate: None,
             sources: Arc::new(SourceCache::default()),
             builtin_selection: BuiltinBundleSelection::full(),
@@ -786,13 +779,13 @@ impl InstalledBundleRefresh {
         self
     }
     pub(crate) fn with_defer_cached_services(self, defer: bool) -> Self {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         self.defer_cached_services.store(defer, Ordering::Release);
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "native-v3")))]
         let _ = defer;
         self
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) fn take_deferred_services(
         &self,
     ) -> Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)> {
@@ -801,7 +794,7 @@ impl InstalledBundleRefresh {
             .filter_map(|(native, ready)| Some((native.upgrade()?, ready)))
             .collect()
     }
-    #[cfg(all(unix, test))]
+    #[cfg(all(unix, test, feature = "native-v3"))]
     pub(crate) fn with_stop_services_gate(
         mut self,
         gate: Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
@@ -840,7 +833,7 @@ impl InstalledBundleRefresh {
     }
     /// Re-prepares bundles after a deferred service START failed: the failed generation is
     /// already published, and an unchanged registry would otherwise skip the refresh.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) async fn refresh_after_failed_start(
         &self,
         runtime: &RuntimeRegistry,
@@ -857,7 +850,7 @@ impl InstalledBundleRefresh {
         inspect_configs: bool,
         explicit: bool,
     ) -> Result<bool, CoreError> {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         if !explicit && self.starting_services.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -879,7 +872,7 @@ impl InstalledBundleRefresh {
         if reverify {
             state.applied = None;
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         if self.retry_pending.swap(false, Ordering::AcqRel) {
             state.applied = None;
         }
@@ -913,13 +906,13 @@ impl InstalledBundleRefresh {
         let installed = loaded.map_or_else(Vec::new, |l| l.bundles.clone());
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let engine = self
             .host_runtime()
             .map(|h| h.engine())
             .transpose()
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let _owner_transfer = self.host_runtime().map(|h| {
             h.governor().stage_owner_transfer(|id| {
                 self.builtin_selection.is_enabled(id)
@@ -930,7 +923,7 @@ impl InstalledBundleRefresh {
                     })
             })
         });
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let previous_native: BTreeMap<String, Arc<NativeGeneration>> = {
             let c = self.sources.lock();
             c.base
@@ -977,9 +970,9 @@ impl InstalledBundleRefresh {
             }
             slots.push((catalog, Some(id)));
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let defer = !explicit && self.defer_cached_services.swap(false, Ordering::AcqRel);
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "native-v3")))]
         let defer = false;
         let composed = futures::future::join_all(slots.iter().map(|(cat, active)| async {
             active.as_ref()?;
@@ -1006,7 +999,7 @@ impl InstalledBundleRefresh {
                 Arc<PreparedCatalog>,
                 String,
                 Composition,
-                #[cfg(unix)] Vec<Arc<NativeGeneration>>,
+                #[cfg(all(unix, feature = "native-v3"))] Vec<Arc<NativeGeneration>>,
             ),
         }
         let mut resolved = Vec::with_capacity(slots.len());
@@ -1030,7 +1023,7 @@ impl InstalledBundleRefresh {
                     };
                     match valid {
                         Ok(upd) => {
-                            #[cfg(unix)]
+                            #[cfg(all(unix, feature = "native-v3"))]
                             let to_start = c
                                 .sources
                                 .values()
@@ -1047,9 +1040,9 @@ impl InstalledBundleRefresh {
                             } else if provs.is_none() {
                                 provider_candidates.remove(&id);
                             }
-                            #[cfg(unix)]
+                            #[cfg(all(unix, feature = "native-v3"))]
                             resolved.push(Slot::Ok(cat, id, c, to_start));
-                            #[cfg(not(unix))]
+                            #[cfg(not(all(unix, feature = "native-v3")))]
                             resolved.push(Slot::Ok(cat, id, c));
                         }
                         Err(e) => {
@@ -1065,9 +1058,9 @@ impl InstalledBundleRefresh {
                 (Some(id), None) => resolved.push(Slot::Fail(id)),
             }
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let mut deferred_services = Vec::new();
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let svc_results: Vec<Option<Result<(), CoreError>>> = {
             if defer {
                 for slot in &mut resolved {
@@ -1112,7 +1105,7 @@ impl InstalledBundleRefresh {
                 vec![None; resolved.len()]
             }
         };
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "native-v3")))]
         let svc_results: Vec<Option<Result<(), CoreError>>> = vec![None; resolved.len()];
         let mut published = Vec::with_capacity(resolved.len());
         let mut sources = BTreeMap::new();
@@ -1173,7 +1166,7 @@ impl InstalledBundleRefresh {
             sources,
             watched,
         };
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         let retired_native: Vec<_> = previous_native
             .values()
             .filter(|old| {
@@ -1210,7 +1203,7 @@ impl InstalledBundleRefresh {
                     cand.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
                 },
                 || {
-                    #[cfg(unix)]
+                    #[cfg(all(unix, feature = "native-v3"))]
                     if let (Some(engine), Some(host)) = (&engine, self.host_runtime()) {
                         let gens: Vec<_> = composition
                             .sources
@@ -1249,7 +1242,7 @@ impl InstalledBundleRefresh {
                     }
                     // Mark retired generations synchronously before the new snapshot becomes
                     // visible, so no concurrent deferred START can fire before the STOP task runs.
-                    #[cfg(unix)]
+                    #[cfg(all(unix, feature = "native-v3"))]
                     for n in &retired_native {
                         n.retire();
                     }
@@ -1257,7 +1250,7 @@ impl InstalledBundleRefresh {
                 },
             )
             .map_err(CoreError::runtime_refresh)?;
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         for n in &retired_native {
             n.retire();
         }
@@ -1267,7 +1260,7 @@ impl InstalledBundleRefresh {
         runtime.set_known_bundle_tools(known_tools);
         self.sources
             .commit_base(composition.sources, &runtime.scope_keys());
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         if !deferred_services.is_empty() {
             lock_unpoison(&self.pending_deferred_services).extend(deferred_services);
         }
@@ -1286,7 +1279,7 @@ impl InstalledBundleRefresh {
         }
         self.sources.lock().startup_provider_kinds.take();
         state.applied = Some(generation);
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "native-v3"))]
         {
             drop((_owner_transfer, state));
             // Detached: the retired generations already left the base, so a dropped request

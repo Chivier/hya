@@ -25,7 +25,7 @@ pub mod config;
 pub mod control;
 mod file_changes;
 pub mod files;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 mod governor;
 mod headless;
 mod headless_run;
@@ -36,14 +36,25 @@ pub mod installed_bundle_refresh;
 mod job_sink;
 pub mod mcp;
 pub mod model_cache;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 mod native_generation;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 mod native_rpc;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "native-v3"))]
 mod native_test_support;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-v3"))]
 mod native_v3;
+#[cfg(not(all(unix, feature = "native-v3")))]
+mod native_v3 {
+    pub(super) fn unavailable(id: &str) -> String {
+        let requirement = if cfg!(feature = "native-v3") {
+            "a Unix host"
+        } else {
+            "the native-v3 feature"
+        };
+        format!("native bundle {id} requires {requirement}")
+    }
+}
 /// Interactive OAuth login and access-token refresh.
 pub mod oauth;
 pub mod pending;
