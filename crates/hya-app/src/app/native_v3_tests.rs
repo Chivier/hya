@@ -16,7 +16,6 @@ use crate::engine::{
     RuntimeRegistry, SessionEngine,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
-use crate::store::SessionStore;
 use crate::tool::host_runtime::{
     HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
     ports::{Interactions as _, SessionRead as _},
@@ -31,6 +30,7 @@ use hya_native_v3_wire::{
     rpc::{CallError, Encoded, Method, WireMessage},
     wire::{host as h, stream},
 };
+use hya_store::store::SessionStore;
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 

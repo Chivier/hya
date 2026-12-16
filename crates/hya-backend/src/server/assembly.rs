@@ -10,6 +10,16 @@ use anyhow::Context;
 use hya_native_v3_wire::domain::{FinishCause, OwnerRunId, SessionId};
 use std::{collections::HashSet, sync::Arc};
 
+impl From<SessionStore> for super::ServerStorage {
+    fn from(store: SessionStore) -> Self {
+        let update_database = store.paths().map(|p| p.database.clone());
+        Self {
+            service: store.into(),
+            update_database,
+        }
+    }
+}
+
 #[must_use]
 pub struct ServerRuntime {
     built: BuiltSessionEngine,

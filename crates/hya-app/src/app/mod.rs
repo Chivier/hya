@@ -93,14 +93,12 @@ pub use installed_bundle_refresh::InstalledBundleRefresh;
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::{
-    BuiltSessionEngine, EngineBuild, OfflineNotice, PreparedServer, RuntimeConfig, RuntimeFlags,
-    agent_base_with_model, agent_with_model, bare_tool_registry, build_session_engine,
-    builtin_agent_catalog, offline_router, open_store, resolve_runtime,
+    ApplicationStorage, BuiltSessionEngine, EngineBuild, OfflineNotice, PreparedServer,
+    RuntimeConfig, RuntimeFlags, agent_base_with_model, agent_with_model, bare_tool_registry,
+    build_session_engine, builtin_agent_catalog, offline_router, resolve_runtime,
 };
 pub use runtime::{
-    RuntimeStoreOpenError, agent_for_runtime, installed_agent_catalog, offline_runtime,
-    open_ro_store, open_runtime_store, open_runtime_store_handoff, open_runtime_store_or_memory,
-    resolve_headless_agent_name,
+    agent_for_runtime, installed_agent_catalog, offline_runtime, resolve_headless_agent_name,
 };
 
 pub fn host_info() -> crate::plugin::HostInfo {

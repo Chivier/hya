@@ -606,7 +606,6 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
     use crate::provider::{
         ProcessProvider, Provider as _, ProviderAccountCandidate, ProviderError, ProviderRouter,
     };
-    use crate::store::SessionStore;
     use crate::tool::host_runtime::{
         HookPoint, HostError, NativeHook, NativeProviderAccountSelectInput,
         NativeProviderAccountSelectOutcome, NativeProviderAttemptObservation,
@@ -614,6 +613,7 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
     use crate::tool::{PermissionPlane, PermissionPolicy};
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionKind};
+    use hya_store::store::SessionStore;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 

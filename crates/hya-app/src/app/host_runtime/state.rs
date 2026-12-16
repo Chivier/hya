@@ -55,10 +55,10 @@ mod tests {
     use super::AppHostRuntime;
     use crate::engine::{AgentCatalog, CategoryRegistry, EventBus, RuntimeRegistry, SessionEngine};
     use crate::provider_test_support::FakeProvider;
-    use crate::store::SessionStore;
     use crate::tool::host_runtime::{BundleStateEntry, HostError, HostRuntime as _, NoHost, ports};
     use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
     use hya_domain::domain::{OwnerRunId, SessionId};
+    use hya_store::store::SessionStore;
     use serde_json::{Value, json};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

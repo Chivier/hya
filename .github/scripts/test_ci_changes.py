@@ -708,6 +708,7 @@ class WorkflowTests(unittest.TestCase):
                 "hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader", "hya-runtime-catalog",
             },
             "tests/fixtures/catalogs.rs": {"hya-backend", "hya-engine", "hya-runtime-catalog", "hya-store"},
+            "tests/fixtures/memory_journal.rs": {"hya-app", "hya-engine"},
             "tests/fixtures/engine.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-loader"},
             "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
             "tests/fixtures/store.rs": {"hya-backend", "hya-store"},

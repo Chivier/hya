@@ -27,8 +27,6 @@ use super::service_storage::{PermissionStorage, SessionQueries};
 use super::tasks::TaskGroup;
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::{SessionEngine, StepApprovalBatch};
-#[cfg(test)]
-use crate::store::SessionStore;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
 };
@@ -38,6 +36,8 @@ use crate::tool::{
     Resource, format_rule_for_grant,
 };
 use hya_session::store::{SavedPermission, StoreError, application::with_interactive_reads};
+#[cfg(test)]
+use hya_store::store::SessionStore;
 
 const GLOBAL_PROJECT: &str = "global";
 const MAX_PENDING_GROUPS: usize = 32;

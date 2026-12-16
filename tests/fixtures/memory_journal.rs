@@ -1,4 +1,4 @@
-//! Minimal external adapter used by the engine contract tests. It has no
+//! In-memory event log for the public engine and application tests. It has no
 //! write queue or projection cache. Every read folds the committed envelopes.
 //! No extension leases, crash recovery, or durable acknowledgements are offered.
 use async_trait::async_trait;
@@ -7,7 +7,7 @@ use hya_domain::domain::{
 };
 use hya_session::store::{ports::*, *};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,6 +21,9 @@ struct State {
     rows: HashMap<SessionId, Vec<Envelope>>,
     blobs: HashMap<(SessionId, String), Vec<u8>>,
     reject_next: bool,
+    owner: Option<OwnerRunId>,
+    fail_recovery: bool,
+    actions: Vec<Step>,
 }
 
 #[derive(Clone, Default)]
@@ -284,5 +287,59 @@ impl EffortPreferences for Journal {
     }
     async fn list_agent_effort_preferences(&self) -> Result<Vec<AgentEffortPreference>> {
         Ok(vec![])
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum Step {
+    Claim(OwnerRunId),
+    Recover(HashSet<SessionId>),
+    Drain,
+    Release(OwnerRunId),
+}
+
+impl Journal {
+    pub fn fail_recovery(&self) {
+        self.0.lock().unwrap().fail_recovery = true;
+    }
+    pub fn actions(&self) -> Vec<Step> {
+        self.0.lock().unwrap().actions.clone()
+    }
+}
+
+#[async_trait]
+impl application::RuntimeLifecycle for Journal {
+    fn claim_runtime_owner(&self, owner: OwnerRunId) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if state.owner.is_some() {
+            return Err(StoreError::RuntimeOwnerBusy);
+        }
+        state.owner = Some(owner);
+        state.actions.push(Step::Claim(owner));
+        Ok(())
+    }
+    fn release_runtime_owner(&self, owner: OwnerRunId) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        assert_eq!(state.owner.take(), Some(owner));
+        state.actions.push(Step::Release(owner));
+        Ok(())
+    }
+    async fn recover_interrupted_turns_excluding(
+        &self,
+        owner: OwnerRunId,
+        exclude: &HashSet<SessionId>,
+    ) -> Result<InterruptedTurnRecovery> {
+        let mut state = self.0.lock().unwrap();
+        assert_eq!(state.owner, Some(owner));
+        state.actions.push(Step::Recover(exclude.clone()));
+        if std::mem::take(&mut state.fail_recovery) {
+            return Err(StoreError::InvalidEvent("injected recovery failure".into()));
+        }
+        Ok(InterruptedTurnRecovery::default())
+    }
+    async fn drain_before_exit(&self) {
+        let mut state = self.0.lock().unwrap();
+        assert!(state.owner.is_some());
+        state.actions.push(Step::Drain);
     }
 }

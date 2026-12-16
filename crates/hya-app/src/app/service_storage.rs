@@ -1,9 +1,6 @@
 //! Storage inputs for serving application requests. Keep the read side
 //! separate from the log writer used to record permission decisions.
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use hya_session::store::application::{
     ModelEffortListing, ProjectAdministration, SavedPermissions, SessionDirectory,
@@ -11,8 +8,6 @@ use hya_session::store::application::{
 use hya_session::store::ports::{
     EffortPreferences, EventWriter, ProjectCatalog, ProjectionRead, SessionHistory, SessionLineage,
 };
-
-use crate::store::SessionStore;
 
 pub trait SessionQueries:
     ProjectionRead + SessionHistory + SessionLineage + SessionDirectory
@@ -35,7 +30,6 @@ pub struct ServiceStorage {
     pub(super) projects: Arc<dyn ProjectAdministration>,
     preferences: Arc<dyn SessionEfforts>,
     saved: Arc<dyn SavedPermissions>,
-    database: Option<PathBuf>,
 }
 
 impl ServiceStorage {
@@ -50,7 +44,6 @@ impl ServiceStorage {
             projects,
             preferences,
             saved,
-            database: None,
         }
     }
     pub fn sessions(&self) -> &dyn SessionQueries {
@@ -58,9 +51,6 @@ impl ServiceStorage {
     }
     pub fn preferences(&self) -> &dyn SessionEfforts {
         self.preferences.as_ref()
-    }
-    pub fn database(&self) -> Option<&Path> {
-        self.database.as_deref()
     }
     pub(super) fn permission_storage(&self) -> PermissionStorage {
         PermissionStorage {
@@ -71,14 +61,13 @@ impl ServiceStorage {
     }
 }
 
-impl From<SessionStore> for ServiceStorage {
-    fn from(store: SessionStore) -> Self {
-        let database = store.paths().map(|p| p.database.clone());
+impl<T> From<T> for ServiceStorage
+where
+    T: ApplicationLog + ProjectAdministration + SessionEfforts + SavedPermissions + 'static,
+{
+    fn from(store: T) -> Self {
         let store = Arc::new(store);
-        Self {
-            database,
-            ..Self::new(store.clone(), store.clone(), store.clone(), store)
-        }
+        Self::new(store.clone(), store.clone(), store.clone(), store)
     }
 }
 

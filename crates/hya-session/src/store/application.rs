@@ -22,6 +22,28 @@ pub fn interactive_read() -> bool {
     INTERACTIVE_READ.try_with(|()| ()).is_ok()
 }
 
+/// Exclusive ownership of a live event log. All handles for the same log
+/// must observe the claim. Recovery skips handoff sessions owned by a peer.
+#[async_trait]
+pub trait RuntimeLifecycle: Send + Sync {
+    /// A hint for stores that retain materialized projections.
+    fn with_projection_cache_budget(self, _bytes: std::num::NonZeroUsize) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
+    fn claim_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError>;
+    fn release_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError>;
+    async fn recover_interrupted_turns_excluding(
+        &self,
+        owner: OwnerRunId,
+        exclude: &std::collections::HashSet<SessionId>,
+    ) -> Result<super::InterruptedTurnRecovery, StoreError>;
+    /// Flush accepted work before the claim is released.
+    async fn drain_before_exit(&self);
+}
+
 /// Session lists, eligible resumptions and live placement changes.
 #[async_trait]
 pub trait SessionDirectory: Send + Sync {

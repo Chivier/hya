@@ -9,7 +9,7 @@ use hya_engine::{core_kernel, engine};
 use hya_native_v3_loader::tool_loader;
 use hya_plugin_host::plugin;
 use hya_providers::provider;
-use hya_store::store;
+use hya_session::store;
 use hya_tool_runtime::tool;
 use hya_version as version;
 

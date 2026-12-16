@@ -24,7 +24,7 @@ pub use crate::bundle_tooling::admin::{BundleControlError, BundleListing};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 pub use runtime::{
     AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, ServerReloadControl,
-    ShutdownReason, StreamShutdown,
+    ServerStorage, ShutdownReason, StreamShutdown,
 };
 pub(crate) use runtime::{ServerState, compute_tui_build_id};
 pub(crate) use v2::catalog_scope;

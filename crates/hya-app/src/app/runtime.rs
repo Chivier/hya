@@ -12,7 +12,7 @@ use super::tasks::TaskGroup;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::app::agent_model_control::PersistentAgentModelControl;
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
-use crate::app::config::{self, getters};
+use crate::app::config;
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::installed_bundle_refresh::{
     ActiveBundles, PreloadedRegistry, resolve_active_bundles,
@@ -38,12 +38,14 @@ use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, Reas
 use hya_builtins::tools::standard_registry;
 // Preserve the app::runtime path for callers of the server adapter.
 pub use super::host_info;
-use crate::store::SessionStore;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
 use crate::tool::{
     AskRequest, InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy,
     QuestionRequest, ToolPermission,
 };
+use hya_engine::storage::{EngineStorage, HostStorage};
+use hya_session::store::application::{AgentModelPreferences, RuntimeLifecycle};
+use hya_session::store::ports::EffortPreferences;
 
 pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
 pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
@@ -190,13 +192,36 @@ struct RuntimeTaskOwner {
     io_tasks: tokio_util::task::TaskTracker,
 }
 
-struct RuntimeOwnerGuard {
-    store: SessionStore,
+/// Requirements for assembling a complete local application. Clones must
+/// share the log and owner claim. Components receive narrower capabilities.
+pub trait ApplicationStorage:
+    EngineStorage
+    + HostStorage
+    + AgentModelPreferences
+    + EffortPreferences
+    + RuntimeLifecycle
+    + Clone
+    + 'static
+{
+}
+impl<T> ApplicationStorage for T where
+    T: EngineStorage
+        + HostStorage
+        + AgentModelPreferences
+        + EffortPreferences
+        + RuntimeLifecycle
+        + Clone
+        + 'static
+{
+}
+
+struct RuntimeOwnerGuard<S: RuntimeLifecycle> {
+    store: S,
     owner: Option<OwnerRunId>,
 }
 #[must_use]
-pub struct BuiltSessionEngine {
-    storage: SessionStore,
+pub struct BuiltSessionEngine<S> {
+    storage: S,
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
     catalog_refresh: Arc<ProjectScopeRefresh>,
@@ -212,8 +237,8 @@ pub struct BuiltSessionEngine {
     runtime_owner: Option<OwnerRunId>,
 }
 #[must_use]
-pub struct PreparedServer {
-    pub built: BuiltSessionEngine,
+pub struct PreparedServer<S> {
+    pub built: BuiltSessionEngine<S>,
     pub agent: Arc<AgentSpec>,
     pub default_agent: Option<String>,
     pub pure: bool,
@@ -390,90 +415,36 @@ async fn configured_runtime(
     })
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{context}")]
-pub struct RuntimeStoreOpenError {
-    context: String,
-    #[source]
-    source: crate::store::StoreError,
-}
-
-impl RuntimeStoreOpenError {
-    pub fn is_owner_busy(&self) -> bool {
-        matches!(self.source, crate::store::StoreError::RuntimeOwnerBusy)
+impl<S: RuntimeLifecycle> BuiltSessionEngine<S> {
+    #[must_use]
+    pub fn catalog_refresh(&self) -> Arc<ProjectScopeRefresh> {
+        Arc::clone(&self.catalog_refresh)
+    }
+    #[must_use]
+    pub fn provider_manager(&self) -> Arc<ProviderManager> {
+        Arc::clone(&self.provider_manager)
+    }
+    #[must_use]
+    pub fn owner_run_id(&self) -> Option<OwnerRunId> {
+        self.runtime_owner
+    }
+    #[must_use]
+    pub fn engine(&self) -> Arc<SessionEngine> {
+        Arc::clone(&self.engine)
+    }
+    #[must_use]
+    pub fn host_runtime(&self) -> Arc<dyn HostRuntime> {
+        Arc::clone(&self.host_runtime)
+    }
+    #[must_use]
+    pub fn agent_model_control(&self) -> PersistentAgentModelControl {
+        self.agent_model_control.clone()
+    }
+    #[must_use]
+    pub fn mcp_control(&self) -> Arc<dyn McpControl> {
+        Arc::clone(&self.mcp_control)
     }
 
-    fn into_anyhow(self) -> anyhow::Error {
-        anyhow::Error::new(self.source).context(self.context)
-    }
-}
-
-pub async fn open_runtime_store(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
-    open_store_inner(db, false, false).await
-}
-
-pub async fn open_runtime_store_handoff(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
-    open_store_inner(db, false, true).await
-}
-
-pub async fn open_runtime_store_or_memory(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
-    let store = open_store_inner(db, true, false).await?;
-    if let Some((path, reason)) = store.memory_fallback() {
-        eprintln!(
-            "warning: could not open store at {} ({reason}); running in memory — nothing will be persisted",
-            path.display()
-        );
-    }
-    Ok(store)
-}
-
-async fn open_store_inner(
-    db: &str,
-    fallback: bool,
-    handoff: bool,
-) -> Result<SessionStore, RuntimeStoreOpenError> {
-    // This process can run tools: stop those that hya processes which died
-    // without cleaning up left behind.
-    hya_builtins::tools::tool_owner::sweep_orphans_in_background();
-    let res = match (db, fallback, handoff) {
-        ("", _, _) => SessionStore::connect_memory().await,
-        (_, _, true) => SessionStore::connect_runtime_handoff(db).await,
-        (_, true, false) => SessionStore::connect_runtime_or_memory(db).await,
-        (_, false, false) => SessionStore::connect_runtime(db).await,
-    };
-    res.map_err(|source| RuntimeStoreOpenError {
-        context: if db.is_empty() {
-            "open in-memory store".into()
-        } else {
-            format!("open store at {db}")
-        },
-        source,
-    })
-}
-
-pub async fn open_ro_store(db: &str) -> anyhow::Result<SessionStore> {
-    SessionStore::connect_read_only(db)
-        .await
-        .with_context(|| format!("open existing database read-only at {db}"))
-}
-
-pub async fn open_store(db: &str) -> anyhow::Result<SessionStore> {
-    open_runtime_store(db)
-        .await
-        .map_err(RuntimeStoreOpenError::into_anyhow)
-}
-
-getters!(BuiltSessionEngine {
-    pub catalog_refresh -> Arc<ProjectScopeRefresh>: |s| Arc::clone(&s.catalog_refresh);
-    pub provider_manager -> Arc<ProviderManager>: |s| Arc::clone(&s.provider_manager);
-    pub owner_run_id -> Option<OwnerRunId>: |s| s.runtime_owner;
-    pub engine -> Arc<SessionEngine>: |s| Arc::clone(&s.engine);
-    pub host_runtime -> Arc<dyn HostRuntime>: |s| Arc::clone(&s.host_runtime);
-    pub agent_model_control -> PersistentAgentModelControl: |s| s.agent_model_control.clone();
-    pub mcp_control -> Arc<dyn McpControl>: |s| Arc::clone(&s.mcp_control);
-});
-
-impl BuiltSessionEngine {
     pub fn attach_interactions(
         &self,
         controls: &Arc<super::HostControls>,
@@ -484,7 +455,7 @@ impl BuiltSessionEngine {
     }
 
     /// Administrative access belongs to the runtime that opened this store.
-    pub fn store(&self) -> &SessionStore {
+    pub fn store(&self) -> &S {
         &self.storage
     }
 
@@ -546,7 +517,7 @@ impl BuiltSessionEngine {
     pub fn drain_turns(
         &self,
         cause: FinishCause,
-    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
+    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<S> {
         let (engine, shutdown) = (self.engine.clone(), self.lifecycle.work.shutdown());
         async move {
             engine.begin_drain(cause);
@@ -558,7 +529,7 @@ impl BuiltSessionEngine {
     pub fn drain(
         &self,
         cause: FinishCause,
-    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
+    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<S> {
         let (turns, engine, io_tasks) = (
             self.drain_turns(cause),
             self.engine.clone(),
@@ -579,9 +550,7 @@ impl BuiltSessionEngine {
     }
 
     pub async fn finish_shutdown(&mut self) -> Result<(), CoreError> {
-        self.storage
-            .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
-            .await;
+        self.storage.drain_before_exit().await;
         if let Some(owner) = self.runtime_owner.take() {
             self.storage.release_runtime_owner(owner)?;
         }
@@ -642,7 +611,7 @@ pub fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelR
     out
 }
 
-impl Drop for RuntimeOwnerGuard {
+impl<S: RuntimeLifecycle> Drop for RuntimeOwnerGuard<S> {
     fn drop(&mut self) {
         if let Some(o) = self.owner.take()
             && let Err(e) = self.store.release_runtime_owner(o)
@@ -652,15 +621,15 @@ impl Drop for RuntimeOwnerGuard {
     }
 }
 
-pub async fn build_session_engine(
-    store: SessionStore,
+pub async fn build_session_engine<S: ApplicationStorage>(
+    store: S,
     router: ProviderRouter,
     agent: &AgentSpec,
     mcp: BTreeMap<String, McpServerConfig>,
     plugins: Vec<PluginSpec>,
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
-) -> anyhow::Result<BuiltSessionEngine> {
+) -> anyhow::Result<BuiltSessionEngine<S>> {
     build_session_engine_inner(
         store,
         router,
@@ -675,8 +644,8 @@ pub async fn build_session_engine(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_session_engine_inner(
-    store: SessionStore,
+async fn build_session_engine_inner<S: ApplicationStorage>(
+    store: S,
     router: ProviderRouter,
     agent: &AgentSpec,
     mcp: BTreeMap<String, McpServerConfig>,
@@ -684,7 +653,7 @@ async fn build_session_engine_inner(
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
-) -> anyhow::Result<BuiltSessionEngine> {
+) -> anyhow::Result<BuiltSessionEngine<S>> {
     build_session_engine_inner_excluding(
         store,
         router,
@@ -700,8 +669,8 @@ async fn build_session_engine_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_session_engine_inner_excluding(
-    store: SessionStore,
+async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
+    store: S,
     router: ProviderRouter,
     agent: &AgentSpec,
     mcp: BTreeMap<String, McpServerConfig>,
@@ -710,7 +679,7 @@ async fn build_session_engine_inner_excluding(
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
     exclude_recovery: &HashSet<SessionId>,
-) -> anyhow::Result<BuiltSessionEngine> {
+) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
     let store = settings
@@ -725,17 +694,14 @@ async fn build_session_engine_inner_excluding(
         store: store.clone(),
         owner: Some(owner_run_id),
     };
-    if exclude_recovery.is_empty() {
-        store
-            .recover_interrupted_turns(owner_run_id)
-            .await
-            .context("close turns a stopped process left open")?;
-    } else {
-        store
-            .recover_interrupted_turns_excluding(owner_run_id, exclude_recovery)
-            .await
-            .context("close non-pinned turns a stopped process left open")?;
-    }
+    store
+        .recover_interrupted_turns_excluding(owner_run_id, exclude_recovery)
+        .await
+        .context(if exclude_recovery.is_empty() {
+            "close turns a stopped process left open"
+        } else {
+            "close non-pinned turns a stopped process left open"
+        })?;
     startup_trace::mark("interrupted_turns_recovered", None);
     startup_trace::mark("store_recovery", None);
     let (builtins, categories, router) = (
@@ -1066,13 +1032,13 @@ pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static
     tokio::spawn(crate::tool::deadline::inherit(task))
 }
 
-impl PreparedServer {
-    pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
+impl<S: ApplicationStorage> PreparedServer<S> {
+    pub async fn build(store: S, runtime: RuntimeConfig) -> anyhow::Result<Self> {
         Self::build_with_handoff(store, runtime, &HashSet::new()).await
     }
 
     pub async fn build_with_handoff(
-        store: SessionStore,
+        store: S,
         mut runtime: RuntimeConfig,
         exclude_recovery: &HashSet<SessionId>,
     ) -> anyhow::Result<Self> {
@@ -1124,28 +1090,10 @@ impl PreparedServer {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn open_store_strict_vs_fallback_and_owner_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let (strict, fb) = (dir.path().join("strict"), dir.path().join("fallback"));
-        std::fs::create_dir_all(&strict).unwrap();
-        std::fs::create_dir_all(&fb).unwrap();
-        assert!(
-            open_store(&strict.to_string_lossy())
-                .await
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("open store")
-        );
-        assert!(
-            open_runtime_store_or_memory(&fb.to_string_lossy())
-                .await
-                .unwrap()
-                .memory_fallback()
-                .is_some()
-        );
+    use hya_store::store::SessionStore;
 
+    #[tokio::test]
+    async fn failed_startup_releases_runtime_owner() {
         let store = SessionStore::connect_memory().await.unwrap();
         let first = OwnerRunId::new();
         store.claim_runtime_owner(first).unwrap();

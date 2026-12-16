@@ -8,12 +8,12 @@ use tokio_util::sync::CancellationToken;
 use crate::app::BuiltSessionEngine;
 use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
 
-pub fn prepare_driver(
-    built: &BuiltSessionEngine,
+pub fn prepare_driver<S: hya_session::store::application::RuntimeLifecycle>(
+    built: &BuiltSessionEngine<S>,
     name: &str,
     request: DriverRequest,
     cancel: CancellationToken,
-) -> anyhow::Result<impl Future<Output = Result<DriverReport, HostError>> + use<>> {
+) -> anyhow::Result<impl Future<Output = Result<DriverReport, HostError>> + use<S>> {
     let bundle = name.split_once(':').map_or(name, |(b, _)| b);
     let driver: Arc<dyn NativeDriver> = built.driver(name).ok_or_else(|| {
         anyhow::anyhow!(

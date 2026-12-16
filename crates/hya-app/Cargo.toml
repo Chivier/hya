@@ -38,7 +38,6 @@ hya-builtins.workspace = true
 hya-engine = { workspace = true }
 hya-native-v3-loader.workspace = true
 hya-session.workspace = true
-hya-store = { workspace = true }
 hya-code-mode.workspace = true
 hya-plugin-host.workspace = true
 hya-providers.workspace = true
@@ -64,6 +63,7 @@ hya-native-v3-wire.workspace = true
 tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+hya-store = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 http-body-util = { workspace = true }

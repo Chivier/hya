@@ -945,6 +945,22 @@ fn spawn_background_drivers(
     spawn_reaper(state.clone());
 }
 
+/// Host-specific information needed by the updater travels with the server,
+/// outside the session and application storage contracts.
+pub struct ServerStorage {
+    pub(super) service: ServiceStorage,
+    pub(super) update_database: Option<PathBuf>,
+}
+
+impl From<ServiceStorage> for ServerStorage {
+    fn from(service: ServiceStorage) -> Self {
+        Self {
+            service,
+            update_database: None,
+        }
+    }
+}
+
 // --- AppState, AppStateBuilder, ServerState ---
 
 #[derive(Clone)]
@@ -961,6 +977,7 @@ pub struct AppStateBuilder {
 #[derive(Clone)]
 pub struct ServerState {
     pub(super) storage: ServiceStorage,
+    pub(super) update_database: Option<PathBuf>,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     pub(super) parents: SessionParents,
@@ -1042,16 +1059,20 @@ impl AppState {
         report
     }
     pub fn builder(
-        store: impl Into<ServiceStorage>,
+        store: impl Into<ServerStorage>,
         engine: Arc<SessionEngine>,
         agent: Arc<AgentSpec>,
     ) -> AppStateBuilder {
         let handlers = Arc::<TaskGroup>::default();
-        let store = store.into();
+        let ServerStorage {
+            service: store,
+            update_database,
+        } = store.into();
         let (busy_updates, busy_rx) = mpsc::unbounded_channel();
         AppStateBuilder {
             state: ServerState {
                 storage: store.clone(),
+                update_database,
                 tasks: handlers.tracker(),
                 stop: handlers.stop_token(),
                 parents: SessionParents::default(),

@@ -232,7 +232,7 @@ fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bo
 /// instead of skipping it. When the daemon's DB is a standard profile DB, returns
 /// `None` so all active profile daemons upgrade together.
 fn custom_db_arg_for_update(st: &ServerState) -> Option<String> {
-    let db_path = st.storage.database()?;
+    let db_path = st.update_database.as_deref()?;
     let profiles = crate::app::config::state::profile_dbs().unwrap_or_default();
     if is_db_in_profile_list(db_path, &profiles) {
         None

@@ -2,7 +2,6 @@ use super::AppHostRuntime;
 use crate::engine::{AgentCatalog, CategoryRegistry, EventBus, RuntimeRegistry, SessionEngine};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
-use crate::store::SessionStore;
 use crate::tool::host_runtime::{
     HookPoint, HostError, HostProcessKind, HostRuntime, HostRuntimeContext, ModelCallRequest,
     ModelRouteEntry, ModelStreamChunk, NativeHook, ports,
@@ -11,6 +10,7 @@ use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
 use hya_domain::domain::{
     Envelope, Event, EventSeq, FinishReason, MessageId, OwnerRunId, SessionId,
 };
+use hya_store::store::SessionStore;
 use ports::{AgentCatalog as _, ModelCalls as _, OfflineCatalogRead as _, ProviderAccounts as _};
 use serde_json::Value;
 use std::future::Future;

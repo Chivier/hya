@@ -11,8 +11,8 @@ use hya_domain::domain::{
     Projection, SessionId,
 };
 use hya_session::store::application::{
-    AgentModelPreferences, ModelEffortListing, ProjectAdministration, SavedPermissions,
-    SessionDirectory,
+    AgentModelPreferences, ModelEffortListing, ProjectAdministration, RuntimeLifecycle,
+    SavedPermissions, SessionDirectory,
 };
 use hya_session::store::ports::{
     BlobInventory, BlobReader, BundleLeases, BundleState, ClaimFence, EffortPreferences,
@@ -27,6 +27,29 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[async_trait]
+impl RuntimeLifecycle for SessionStore {
+    fn with_projection_cache_budget(self, bytes: std::num::NonZeroUsize) -> Self {
+        SessionStore::with_projection_cache_budget(self, bytes)
+    }
+    fn claim_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+        SessionStore::claim_runtime_owner(self, owner)
+    }
+    fn release_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+        SessionStore::release_runtime_owner(self, owner)
+    }
+    async fn recover_interrupted_turns_excluding(
+        &self,
+        owner: OwnerRunId,
+        exclude: &std::collections::HashSet<SessionId>,
+    ) -> Result<super::InterruptedTurnRecovery, StoreError> {
+        SessionStore::recover_interrupted_turns_excluding(self, owner, exclude).await
+    }
+    async fn drain_before_exit(&self) {
+        self.drain_and_report_exit(super::EXIT_DRAIN_TIMEOUT).await;
+    }
+}
 
 impl TranscriptCursor for TranscriptChanges {
     fn take(&mut self, after: u64, through: u64) -> Option<Vec<TranscriptChange>> {

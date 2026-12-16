@@ -6,7 +6,8 @@ mod catalog;
 mod fake;
 #[path = "../../../../tests/fixtures/engine.rs"]
 mod fixtures;
-mod journal;
+#[path = "../../../../tests/fixtures/memory_journal.rs"]
+pub mod journal;
 
 use fake::{FakeProvider, FakeStep};
 use hya_bundle_catalog::bundle::BundleCatalog;
