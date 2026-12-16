@@ -21,7 +21,7 @@ use crate::app::{
     provider_kinds::{BundleKinds, ProcessProviderHost},
 };
 use crate::bundle::{
-    Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
+    Bundle, PreparedApi, PreparedCatalog, PreparedProcessExtension, PreparedProcessKind,
     PreparedResource, PreparedSchema,
 };
 use crate::core_kernel::CoreError;
@@ -112,10 +112,6 @@ struct BundleOwner {
 }
 
 pub(crate) struct BundleRuntimeParts<'a> {
-    pub(crate) process: Option<&'a PreparedProcessExtension>,
-    pub(crate) schemas: &'a [PreparedSchema],
-    pub(crate) apis: &'a [PreparedApi],
-    pub(crate) permission_modes: &'a [PreparedPermissionMode],
     pub(crate) reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
@@ -592,41 +588,45 @@ pub(crate) fn prepared_bundle_skill_exports(
 }
 
 pub(crate) async fn prepare_source(
-    bundle: &Bundle,
+    catalog: &PreparedCatalog,
     parts: BundleRuntimeParts<'_>,
     config: &BundleRuntimeConfig,
 ) -> Result<CachedBundleSource, CoreError> {
+    let bundle = catalog.bundle();
     let id = &bundle.identity().id;
+    let process = catalog.bundle_process(id);
+    let apis = catalog.bundle_apis(id);
+    let permission_modes = catalog.bundle_permission_modes(id);
     let fp = fingerprint(bundle, config, parts.official)?;
     let commands = commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
-    let implicit =
-        if !is_native_runtime(bundle) && parts.process.is_none() && bundle.agents().is_empty() {
-            let eps: BTreeSet<_> = bundle
-                .tools()
-                .iter()
-                .chain(bundle.hooks())
-                .map(|r| r.source_path.as_str())
-                .collect();
-            if eps.is_empty() {
-                None
-            } else {
-                let mut cmd = crate::app::plugins::bundle_sidecar_command().ok_or_else(|| {
-                    CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
-                })?;
-                cmd.extend(["--plugin-id".into(), bundle.namespace().into()]);
-                for p in eps {
-                    cmd.extend(["--bundle-extension".into(), format!("${{BUNDLE_ROOT}}/{p}")]);
-                }
-                Some(PreparedProcessExtension {
-                    kind: PreparedProcessKind::Bun,
-                    command: cmd,
-                    timeout_ms: None,
-                })
-            }
-        } else {
+    let implicit = if !is_native_runtime(bundle) && process.is_none() && bundle.agents().is_empty()
+    {
+        let eps: BTreeSet<_> = bundle
+            .tools()
+            .iter()
+            .chain(bundle.hooks())
+            .map(|r| r.source_path.as_str())
+            .collect();
+        if eps.is_empty() {
             None
-        };
-    let process = parts.process.or(implicit.as_ref());
+        } else {
+            let mut cmd = crate::app::plugins::bundle_sidecar_command().ok_or_else(|| {
+                CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
+            })?;
+            cmd.extend(["--plugin-id".into(), bundle.namespace().into()]);
+            for p in eps {
+                cmd.extend(["--bundle-extension".into(), format!("${{BUNDLE_ROOT}}/{p}")]);
+            }
+            Some(PreparedProcessExtension {
+                kind: PreparedProcessKind::Bun,
+                command: cmd,
+                timeout_ms: None,
+            })
+        }
+    } else {
+        None
+    };
+    let process = process.or(implicit.as_ref());
     let contribs = PluginContributionSet {
         skills: bundle
             .skills()
@@ -641,7 +641,7 @@ pub(crate) async fn prepare_source(
     };
     let skills = prepared_bundle_skill_exports(id, bundle.skills(), &contribs)
         .map_err(|e| invalid("prepare bundle Skills", e))?;
-    let mut claims = bundle_schema_claims(id, parts.schemas, bundle.tools())
+    let mut claims = bundle_schema_claims(id, catalog.bundle_schemas(id), bundle.tools())
         .map_err(|e| invalid("prepare bundle schema claims", e))?;
     let mut exports = Vec::new();
     if let Some(rt) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
@@ -659,7 +659,7 @@ pub(crate) async fn prepare_source(
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
             let (generation, mut regs, services) = crate::app::native_v3::load_generation_async(
-                bundle,
+                catalog.runtime_bundle(),
                 host,
                 parts.official,
                 parts.preload,
@@ -672,7 +672,7 @@ pub(crate) async fn prepare_source(
             let providers = declares_providers
                 .then(|| Arc::new(BundleKinds::negotiated(bundle, parts.official, generation)));
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
-            let has_modes = !parts.permission_modes.is_empty();
+            let has_modes = !permission_modes.is_empty();
             let bundle_digest = Some(bundle.digest().to_owned());
             let (tools, hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
                 (
@@ -850,7 +850,7 @@ pub(crate) async fn prepare_source(
                 d_hooks == a_hooks,
                 "bundle `{id}` process hooks differ from declared resources"
             );
-            let d_apis: BTreeSet<_> = parts.apis.iter().map(|a| a.id.as_str()).collect();
+            let d_apis: BTreeSet<_> = apis.iter().map(|a| a.id.as_str()).collect();
             let raw_apis = host.declared_apis();
             let a_apis: BTreeSet<_> = raw_apis.iter().map(|a| a.name.as_str()).collect();
             ensure_inv!(
@@ -858,7 +858,7 @@ pub(crate) async fn prepare_source(
                 "bundle `{id}` process APIs differ from declared: expected {d_apis:?}, got {a_apis:?}"
             );
             let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
-            if !parts.apis.is_empty() {
+            if !apis.is_empty() {
                 api_provider = Some(adapter.clone() as Arc<dyn crate::engine::BundleApiProvider>);
             }
             for (_, set) in host.contributions() {
@@ -1031,8 +1031,7 @@ pub(crate) async fn prepare_source(
         );
     }
     if publishes_modes {
-        let modes = parts
-            .permission_modes
+        let modes = permission_modes
             .iter()
             .map(|m| crate::engine::RuntimePermissionMode {
                 id: m.id.clone(),
@@ -1047,7 +1046,7 @@ pub(crate) async fn prepare_source(
         source = source.with_apis(a, p);
     }
     if let Some(p) = api_provider {
-        source = source.with_apis(source_apis(bundle, parts.apis)?, p);
+        source = source.with_apis(source_apis(bundle, apis)?, p);
     }
     Ok(CachedBundleSource {
         source,

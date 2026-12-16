@@ -34,7 +34,7 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
                     .and_then(|()| crate::bundle::BundleCatalog::from_verified_catalogs(&[cat]))
                     .map(|c| c.is_official(&id));
                 match off {
-                    Ok(off) => native_specs.push((id, b.clone(), off)),
+                    Ok(off) => native_specs.push((id, cat.runtime_bundle().clone(), off)),
                     Err(e) => failed.push((id, e.into())),
                 }
             }
@@ -66,7 +66,7 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
                 Ok(Some(neg)) => {
                     bundles.insert(
                         id,
-                        Arc::new(BundleKinds::negotiated(&b, off, Arc::new(neg))),
+                        Arc::new(BundleKinds::negotiated(b.bundle(), off, Arc::new(neg))),
                     );
                 }
                 Ok(None) => misses.push((id, b, off)),
@@ -96,7 +96,7 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
                 }
                 bundles.insert(
                     id,
-                    Arc::new(BundleKinds::negotiated(&b, off, Arc::new(neg))),
+                    Arc::new(BundleKinds::negotiated(b.bundle(), off, Arc::new(neg))),
                 );
             }
             descriptor_cache::store_batch(pending);
@@ -104,7 +104,7 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     }
     #[cfg(not(unix))]
     for (id, b, off) in native_specs {
-        match BundleKinds::load(&b, off) {
+        match BundleKinds::load(b.bundle(), off) {
             Ok(k) => {
                 bundles.insert(id, Arc::new(k));
             }

@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::bundle::{Bundle, PreparedNativeCapability as Cap};
+use crate::bundle::{Bundle, PreparedNativeCapability as Cap, RuntimeBundle};
 use crate::core_kernel::CoreError;
 use crate::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
@@ -56,13 +56,13 @@ pub(super) fn offline_ports(
 }
 
 pub(super) fn load_read_only(
-    bundle: &Bundle,
+    source: &RuntimeBundle,
     host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
-    let loaded = crate::tool_loader::load_bundle_v3_with_host(
-        bundle,
+    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(
+        source,
         crate::tool_loader::runtime_host_rpc_with_ports(
-            &bundle.identity().id,
+            &source.bundle().identity().id,
             offline_ports(host),
             None,
             None,
@@ -96,13 +96,13 @@ pub(crate) fn load_generation(
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let g = match preload {
         Some(g) => g,
-        None => Arc::new(Negotiated::load(bundle, official)?),
+        None => Arc::new(Negotiated::load(&bundle.clone().into(), official)?),
     };
     attach_generation(bundle, host, official, g, false)
 }
 
 pub(crate) async fn load_generation_async(
-    bundle: &Bundle,
+    source: &RuntimeBundle,
     host: &Arc<AppHostRuntime>,
     official: bool,
     preload: Option<Arc<Negotiated>>,
@@ -111,18 +111,19 @@ pub(crate) async fn load_generation_async(
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let gen_ = match preload {
         Some(g) => g,
-        None => match Negotiated::try_load_cached(bundle, official)? {
+        None => match Negotiated::try_load_cached(source, official)? {
             Some(c) => Arc::new(c),
             None => {
-                let b = bundle.clone();
-                tokio::task::spawn_blocking(move || Negotiated::load(&b, official))
+                let source = source.clone();
+                tokio::task::spawn_blocking(move || Negotiated::load(&source, official))
                     .await
                     .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
                     .into()
             }
         },
     };
-    let (gen_, regs, svcs) = attach_generation(bundle, host, official, gen_, skip_services)?;
+    let (gen_, regs, svcs) =
+        attach_generation(source.bundle(), host, official, gen_, skip_services)?;
     if (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID))
         && !(defer_cached_services && gen_.loaded.get_if_loaded().is_none())
     {

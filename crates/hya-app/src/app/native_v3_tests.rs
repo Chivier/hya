@@ -45,7 +45,7 @@ const ID: &str = "test/host-peer";
 async fn pending_and_attached_generation_route_oauth_independently() {
     let fixture = Fixture::build_without_direct_load().await;
     let bundle = &prepared().bundles()[0];
-    let generation = Arc::new(Negotiated::load(bundle, false).unwrap());
+    let generation = Arc::new(Negotiated::load(&bundle.clone().into(), false).unwrap());
     let oauth = Arc::new(model_provider::Flows::default()).offer();
     let runtime = &generation.runtime;
     assert!(matches!(
@@ -787,11 +787,11 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
 // Hold StableEnvGuard from priming through refresh because HYA_HOME selects the cache.
 async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
     let bundle = &catalog.bundles()[0];
-    if Negotiated::try_load_cached(bundle, false)
+    if Negotiated::try_load_cached(&bundle.clone().into(), false)
         .unwrap()
         .is_none()
     {
-        let primed = Negotiated::load(bundle, false).unwrap();
+        let primed = Negotiated::load(&bundle.clone().into(), false).unwrap();
         if let Some(raw) = primed.loaded.get_if_loaded() {
             raw.shutdown().await;
         }
@@ -2391,7 +2391,7 @@ async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() 
 async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
     use crate::tool::post_write::PostWriteNormalizer;
     let bundle = &crate::app::native_test_support::provider_catalog().bundles()[0];
-    let generation = Negotiated::load(bundle, false).unwrap();
+    let generation = Negotiated::load(&bundle.clone().into(), false).unwrap();
     let loaded = generation.loaded.get_or_load_sync().unwrap();
     let normalizer = crate::app::native_v3::rewrite::Normalizer {
         peer: crate::app::native_v3::PeerSource::Eager(&loaded).peer(),

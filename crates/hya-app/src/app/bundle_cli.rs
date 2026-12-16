@@ -13,9 +13,7 @@ use crate::app::installed_bundle_refresh::{
 use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, prepare_project_bundle_dir,
 };
-use crate::bundle::{
-    ApiScope, Bundle, BundleCatalog, CliCommand, PreparedCatalog, PreparedRuntimeKind,
-};
+use crate::bundle::{ApiScope, Bundle, BundleCatalog, CliCommand, PreparedRuntimeKind};
 use crate::engine::BundleApiReply;
 use crate::tool::host_runtime::{
     HostError, HostProcessKind, HostRuntimeContext, ScopeCatalogSnapshot, ports::OfflineCatalogRead,
@@ -229,12 +227,12 @@ async fn invoke_offline(
     let active = resolve_active_bundles(&sel, pure)
         .await
         .context("resolve active bundles")?;
-    let target = active
+    let catalog = active
         .installed
         .iter()
-        .flat_map(PreparedCatalog::bundles)
-        .find(|b| b.identity().id == bid)
+        .find(|c| c.bundle().identity().id == bid)
         .with_context(|| format!("bundle `{bid}` is not active"))?;
+    let target = catalog.bundle();
     let Some(rt) = target
         .runtime()
         .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
@@ -259,7 +257,7 @@ async fn invoke_offline(
     };
     #[cfg(unix)]
     {
-        let loaded = crate::app::native_v3::load_read_only(target, host)?;
+        let loaded = crate::app::native_v3::load_read_only(catalog.runtime_bundle(), host)?;
         invoke_and_shutdown(target, loaded, aid, body, !read_only).await
     }
     #[cfg(not(unix))]
@@ -519,7 +517,8 @@ mod tests {
                     diagnostics: vec![],
                 },
             };
-            let loaded = crate::app::native_v3::load_read_only(bundle, host).unwrap();
+            let loaded =
+                crate::app::native_v3::load_read_only(&bundle.clone().into(), host).unwrap();
             let report = loaded.shutdown_result();
             let result =
                 invoke_and_shutdown(bundle, loaded, endpoint, Value::Null, stateless).await;

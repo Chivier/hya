@@ -134,7 +134,7 @@ impl PreparedCatalog {
                 Some(digests),
             )
             .ok()?;
-            Arc::get_mut(&mut result.bundle)?.extensions[index].binary_base64 = None;
+            Arc::get_mut(&mut result.runtime.bundle)?.extensions[index].binary_base64 = None;
             Some(result)
         };
         match archive {

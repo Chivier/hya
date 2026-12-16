@@ -4,8 +4,6 @@ mod library;
 mod tool_descriptors;
 mod v3;
 
-#[cfg(unix)]
-pub use library::register_native_cache_dir;
 pub use tool_descriptors::tool_effect_selector;
 pub use v3::{
     ABI_V3_REVISIONS, ABI_VERSION_V3, Call, CallOptions, Conduit, EventStager, HOST_MESSAGE_BYTES,
@@ -22,3 +20,5 @@ pub use v3::{
 pub use v3::{Attachment, ToolBatchMetrics, conformance};
 #[cfg(unix)]
 pub use v3::{TEARDOWN_DEADLINE, v3_event_kind, wire_finish_cause};
+#[cfg(unix)]
+pub use v3::{has_runtime_v3_library_available, load_runtime_bundle_v3_with_host};

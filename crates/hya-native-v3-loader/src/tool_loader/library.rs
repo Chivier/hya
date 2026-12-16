@@ -10,8 +10,6 @@ use std::os::unix::fs::{
 };
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
 pub(crate) fn snapshot_in(dir: &Path, digest_hex: &str) -> io::Result<tempfile::NamedTempFile> {
@@ -85,48 +83,30 @@ pub(crate) fn open_private_library(path: &Path) -> io::Result<(File, &Path)> {
     Ok((file, parent))
 }
 
+/// A registry-backed catalog may only search its own extraction directory.
+/// Unbound packages retain the standalone CLI and development caches.
 #[cfg(unix)]
-static EXTRA_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-
-/// Register a registry-owned native library cache directory (`<registry_parent>/native`).
-#[cfg(unix)]
-pub fn register_native_cache_dir(dir: PathBuf) {
-    let mut dirs = EXTRA_DIRS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    dirs.retain(|d| d != &dir && d.is_dir());
-    if dirs.len() >= 64 {
-        let drop_n = dirs.len() - 63;
-        dirs.drain(..drop_n);
+pub(crate) fn find_cached_library_path(
+    digest_hex: &str,
+    registry_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = registry_dir {
+        let path = crate::bundle::native_library_path_in(dir, digest_hex)?;
+        return verify_private_library_path(&path).ok().map(|()| path);
     }
-    dirs.push(dir);
-}
-
-#[cfg(unix)]
-pub(crate) fn find_cached_library_path(digest_hex: &str) -> Option<PathBuf> {
     if digest_hex.len() != 64 || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let (lower, ext) = (
-        digest_hex.to_ascii_lowercase(),
-        std::env::consts::DLL_EXTENSION,
-    );
-    let file = format!("{lower}.{ext}");
-    let extra = EXTRA_DIRS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let lower = digest_hex.to_ascii_lowercase();
+    let ext = std::env::consts::DLL_EXTENSION;
     let cache = crate::version::paths::cache_dir().map(|r| {
         r.join("native-tools")
             .join(&lower)
             .join(format!("libhya-native-v3.{ext}"))
     });
     crate::version::paths::data_dir()
-        .map(|d| d.join("bundles/native").join(&file))
+        .and_then(|d| crate::bundle::native_library_path_in(&d.join("bundles/native"), &lower))
         .into_iter()
-        .chain(extra.into_iter().rev().map(|d| d.join(&file)))
         .chain(cache)
         .find(|p| verify_private_library_path(p).is_ok())
 }
@@ -147,6 +127,38 @@ pub(crate) fn symbol(handle: usize, name: &[u8]) -> Result<usize, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn cache_lookup_is_scoped_to_the_owning_registry() -> std::io::Result<()> {
+        let cache = || {
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+        };
+        let a = cache()?;
+        let b = cache()?;
+        let digest = "BA".repeat(32);
+        let path = |dir| {
+            crate::bundle::native_library_path_in(dir, &digest)
+                .ok_or_else(|| std::io::Error::other("test digest"))
+        };
+        let first = path(a.path())?;
+        let second = path(b.path())?;
+        let find = |dir| super::find_cached_library_path(&digest, Some(dir));
+        for file in [&first, &second] {
+            std::fs::write(file, b"staged bytes")?;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+        }
+        assert_eq!(find(a.path()).as_ref(), Some(&first));
+        assert_eq!(find(b.path()).as_ref(), Some(&second));
+        std::fs::remove_file(&second)?;
+        assert_eq!(find(b.path()), None);
+        std::os::unix::fs::symlink(&first, &second)?;
+        assert_eq!(find(b.path()), None);
+        assert_eq!(find(a.path()), Some(first));
+        assert!(super::find_cached_library_path("../escape", Some(a.path())).is_none());
+        Ok(())
+    }
 
     #[test]
     fn open_private_library_rejects_unsafe_files() -> std::io::Result<()> {

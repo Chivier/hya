@@ -1,6 +1,6 @@
 //! Lazy peer lifetime, bounded RPC calls and attachment codecs.
 use crate::app::lock_unpoison as lock;
-use crate::bundle::Bundle;
+use crate::bundle::RuntimeBundle;
 use crate::tool::host_runtime::HostError;
 use crate::tool_loader::{
     Attachment, Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3,
@@ -139,15 +139,15 @@ where
     rpc
 }
 
-pub(super) fn load_raw(bundle: &Bundle, rpc: HostRpc) -> anyhow::Result<LoadedV3> {
-    let loaded = crate::tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
+pub(super) fn load_raw(source: &RuntimeBundle, rpc: HostRpc) -> anyhow::Result<LoadedV3> {
+    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(source, rpc)?;
     loaded.manage_services_externally();
     Ok(loaded)
 }
 
 pub(crate) struct LazyLoaded {
     pub(crate) description: Arc<w::handshake::DescribeResponse>,
-    bundle: Bundle,
+    source: RuntimeBundle,
     granted_interfaces: Vec<u32>,
     rpc: HostRpc,
     loaded: OnceLock<Arc<LoadedV3>>,
@@ -158,7 +158,7 @@ pub(crate) struct LazyLoaded {
 
 impl LazyLoaded {
     pub(super) fn new(
-        bundle: &Bundle,
+        source: &RuntimeBundle,
         description: Arc<w::handshake::DescribeResponse>,
         granted_interfaces: Vec<u32>,
         eager: Option<Arc<LoadedV3>>,
@@ -170,7 +170,7 @@ impl LazyLoaded {
         }
         Self {
             description,
-            bundle: bundle.clone(),
+            source: source.clone(),
             granted_interfaces,
             rpc,
             loaded,
@@ -200,7 +200,7 @@ impl LazyLoaded {
         if let Some(l) = self.loaded.get() {
             return Ok(Arc::clone(l));
         }
-        let raw = load_raw(&self.bundle, self.rpc.clone()).map_err(|e| e.to_string())?;
+        let raw = load_raw(&self.source, self.rpc.clone()).map_err(|e| e.to_string())?;
         Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
     }
 

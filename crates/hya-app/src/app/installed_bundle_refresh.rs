@@ -468,10 +468,6 @@ async fn compose_with_options(
     );
     let bundles =
         Arc::new(BundleCatalog::from_verified_catalogs(&refs).map_err(CoreError::bundle)?);
-    let schema_rows: Vec<_> = refs
-        .iter()
-        .flat_map(|c| c.schemas().iter().cloned())
-        .collect();
     let mut sources = BTreeMap::new();
     let mut watched = Vec::new();
     for bundle in bundles.bundles() {
@@ -480,16 +476,16 @@ async fn compose_with_options(
             bundle_id: id.clone(),
             source: Box::new(e),
         };
-        let process = refs.iter().find_map(|c| c.bundle_process(id));
-        let schemas = schema_rows
-            .iter()
-            .find(|r| &r.bundle_id == id)
-            .map_or(&[][..], |r| r.schemas.as_slice());
         let owner = refs
             .iter()
-            .find(|c| c.bundles().iter().any(|b| &b.identity().id == id));
-        let apis = owner.map_or(&[][..], |c| c.bundle_apis(id));
-        let permission_modes = owner.map_or(&[][..], |c| c.bundle_permission_modes(id));
+            .copied()
+            .find(|c| &c.bundle().identity().id == id)
+            .ok_or_else(|| {
+                attr(CoreError::Invalid(format!(
+                    "missing catalog for bundle {id}"
+                )))
+            })?;
+        let process = owner.bundle_process(id);
         let loc = resolver.location(id).map_err(|e| {
             attr(CoreError::Invalid(format!(
                 "resolve the bundle configuration: {e}"
@@ -539,10 +535,6 @@ async fn compose_with_options(
                 #[cfg(not(unix))]
                 let _ = preload_native;
                 let parts = BundleRuntimeParts {
-                    process,
-                    schemas,
-                    apis,
-                    permission_modes,
                     reads: reads.cloned(),
                     host_runtime,
                     official,
@@ -554,7 +546,7 @@ async fn compose_with_options(
                     #[cfg(unix)]
                     skip_services,
                 };
-                crate::app::bundle_runtime::prepare_source(bundle, parts, &config)
+                crate::app::bundle_runtime::prepare_source(owner, parts, &config)
                     .await
                     .map_err(attr)?
             }

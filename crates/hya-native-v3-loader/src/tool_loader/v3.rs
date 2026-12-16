@@ -151,6 +151,17 @@ fn v3_library_resource(bundle: &Bundle) -> Result<(&PreparedResource, &str, bool
 #[cfg(unix)]
 #[must_use]
 pub fn has_v3_library_available(bundle: &Bundle) -> bool {
+    has_library(bundle, None)
+}
+
+#[cfg(unix)]
+#[must_use]
+pub fn has_runtime_v3_library_available(source: &crate::bundle::RuntimeBundle) -> bool {
+    has_library(source.bundle(), source.native_cache_dir())
+}
+
+#[cfg(unix)]
+fn has_library(bundle: &Bundle, cache_dir: Option<&std::path::Path>) -> bool {
     let Ok((res, sha, _)) = v3_library_resource(bundle) else {
         return false;
     };
@@ -159,7 +170,7 @@ pub fn has_v3_library_available(bundle: &Bundle) -> bool {
             .ok()
             .and_then(library_cache::cached_handle)
             .is_some()
-        || crate::tool_loader::library::find_cached_library_path(sha).is_some()
+        || crate::tool_loader::library::find_cached_library_path(sha, cache_dir).is_some()
 }
 
 /// Stage and negotiate a v3 bundle's embedded library with a minimal host.
@@ -183,6 +194,24 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
 /// Stage and negotiate a bundle with application-supplied reverse RPCs.
 #[cfg(unix)]
 pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV3, V3LoadError> {
+    load_with_cache(bundle, None, rpc)
+}
+
+/// Load a prepared source using the extraction directory bound by its registry.
+#[cfg(unix)]
+pub fn load_runtime_bundle_v3_with_host(
+    source: &crate::bundle::RuntimeBundle,
+    rpc: HostRpc,
+) -> Result<LoadedV3, V3LoadError> {
+    load_with_cache(source.bundle(), source.native_cache_dir(), rpc)
+}
+
+#[cfg(unix)]
+fn load_with_cache(
+    bundle: &Bundle,
+    cache_dir: Option<&std::path::Path>,
+    rpc: HostRpc,
+) -> Result<LoadedV3, V3LoadError> {
     check_bundle_v3_compatibility(bundle)?;
     let id = bundle.identity();
     (|| {
@@ -201,7 +230,7 @@ pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV
                 meta.as_ref(),
             );
         }
-        if let Some(p) = crate::tool_loader::library::find_cached_library_path(sha) {
+        if let Some(p) = crate::tool_loader::library::find_cached_library_path(sha, cache_dir) {
             return platform::load_from_path(
                 &p,
                 sha,

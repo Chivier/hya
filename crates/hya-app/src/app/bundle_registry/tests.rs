@@ -651,6 +651,11 @@ async fn registry_disabled_native_extract_and_descriptors() -> Result<(), Box<dy
 
     let (g, cats, unrd) = reg.verified_catalogs().await?;
     assert_eq!((g, cats.len(), unrd.len()), (1, 1, 0));
+    assert_eq!(
+        cats[0].runtime_bundle().native_cache_dir(),
+        Some(reg.native_cache_dir().as_path())
+    );
+    assert!(prep.runtime_bundle().native_cache_dir().is_none());
     assert!(
         cats[0].bundles()[0]
             .extensions()
@@ -670,12 +675,20 @@ async fn registry_disabled_native_extract_and_descriptors() -> Result<(), Box<dy
     assert!(!extracted.exists());
     let (_, recovered, unrd) = reg.verified_catalogs().await?;
     assert_eq!((recovered.len(), unrd.len()), (1, 0));
+    assert_eq!(
+        recovered[0].runtime_bundle().native_cache_dir(),
+        Some(reg.native_cache_dir().as_path())
+    );
     assert_eq!(std::fs::read(&extracted)?, lib_bytes);
 
     // Tampering with extracted .so invalidates fast check and re-extracts original bytes.
     std::fs::write(&extracted, b"tampered-native-bytes")?;
     let (_, recovered, unrd) = reg.verified_catalogs().await?;
     assert_eq!((recovered.len(), unrd.len()), (1, 0));
+    assert_eq!(
+        recovered[0].runtime_bundle().native_cache_dir(),
+        Some(reg.native_cache_dir().as_path())
+    );
     assert_eq!(std::fs::read(&extracted)?, lib_bytes);
 
     reg.store_native_descriptor("test/native", prep.digest(), b"pb")

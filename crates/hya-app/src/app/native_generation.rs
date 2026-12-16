@@ -3,7 +3,7 @@ pub(crate) mod descriptor_cache;
 pub(super) mod model_provider;
 
 use crate::app::native_rpc::{LazyLoaded, load_raw};
-use crate::bundle::{Bundle, PreparedNativeCapability as Cap};
+use crate::bundle::{Bundle, PreparedNativeCapability as Cap, RuntimeBundle};
 use crate::tool_loader::{HostRpc, LoadedV3, RUNTIME_HOST_INTERFACES, Reply};
 use hya_native_v3_wire::{
     dispatch::{
@@ -108,7 +108,7 @@ pub(crate) struct Negotiated {
 
 impl Negotiated {
     fn assemble(
-        bundle: &Bundle,
+        source: &RuntimeBundle,
         desc: Arc<w::handshake::DescribeResponse>,
         granted: Vec<u32>,
         eager: Option<Arc<LoadedV3>>,
@@ -119,8 +119,8 @@ impl Negotiated {
             oauth,
             rpc,
         } = offers;
-        let loaded = Arc::new(LazyLoaded::new(bundle, desc, granted, eager, rpc));
-        let kinds = model_provider::registrations(bundle, &loaded, &oauth)?;
+        let loaded = Arc::new(LazyLoaded::new(source, desc, granted, eager, rpc));
+        let kinds = model_provider::registrations(source.bundle(), &loaded, &oauth)?;
         Ok(Self {
             loaded,
             kinds,
@@ -128,8 +128,8 @@ impl Negotiated {
         })
     }
 
-    pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
-        let (neg, pending) = Self::load_eager_with_pending(bundle, official)?;
+    pub(crate) fn load(source: &RuntimeBundle, official: bool) -> anyhow::Result<Self> {
+        let (neg, pending) = Self::load_eager_with_pending(source, official)?;
         if let Some(p) = pending {
             descriptor_cache::store_batch(vec![p]);
         }
@@ -137,24 +137,29 @@ impl Negotiated {
     }
 
     pub(crate) fn load_eager_with_pending(
-        bundle: &Bundle,
+        source: &RuntimeBundle,
         official: bool,
     ) -> anyhow::Result<(Self, Option<descriptor_cache::PendingDescriptor>)> {
+        let bundle = source.bundle();
         let offers = Offers::new(bundle, official);
-        let raw = Arc::new(load_raw(bundle, offers.rpc.clone())?);
+        let raw = Arc::new(load_raw(source, offers.rpc.clone())?);
         let granted = granted_of(&raw);
         let pending =
             descriptor_cache::prepare_entry(bundle, official, &raw.description, granted.clone());
         let desc = Arc::new(raw.description.clone());
         Ok((
-            Self::assemble(bundle, desc, granted, Some(raw), offers)?,
+            Self::assemble(source, desc, granted, Some(raw), offers)?,
             pending,
         ))
     }
 
-    pub(crate) fn try_load_cached(bundle: &Bundle, official: bool) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn try_load_cached(
+        source: &RuntimeBundle,
+        official: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let bundle = source.bundle();
         crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
-        if !crate::tool_loader::has_v3_library_available(bundle) {
+        if !crate::tool_loader::has_runtime_v3_library_available(source) {
             return Ok(None);
         }
         let Some(c) = descriptor_cache::lookup(bundle, official) else {
@@ -162,7 +167,7 @@ impl Negotiated {
         };
         let offers = Offers::new(bundle, official);
         Ok(Some(Self::assemble(
-            bundle,
+            source,
             c.description,
             c.granted_interfaces,
             None,

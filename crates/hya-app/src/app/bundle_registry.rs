@@ -734,8 +734,6 @@ impl BundleRegistry {
                 .fetch_one(&pool)
                 .await?;
         let archive_store = resolve_archive_store(Path::new(&db_filename));
-        #[cfg(unix)]
-        crate::tool_loader::register_native_cache_dir(native_cache_dir.clone());
         Ok(Self {
             pool,
             native_cache_dir,
@@ -2667,7 +2665,10 @@ async fn runtime_records(
                 (rowid, index, verified)
             }) {
                 if let Some(p) = catalog {
-                    ready.insert(records[index].bundle_id.clone(), p);
+                    ready.insert(
+                        records[index].bundle_id.clone(),
+                        p.into_runtime_metadata_in(&dir),
+                    );
                 } else {
                     misses.push((rowid, index));
                 }
@@ -2737,7 +2738,7 @@ async fn verify_records_parallel<T: Send + 'static>(
             prepared.set_verified_trust(trust_tier);
             if let Some(dir) = native_cache_dir.as_deref() {
                 match extract_native_library(dir, prepared.bundle()) {
-                    Ok(_) => prepared = prepared.into_runtime_metadata(),
+                    Ok(_) => prepared = prepared.into_runtime_metadata_in(dir),
                     Err(error) => tracing::warn!(
                         bundle_id = %record.bundle_id,
                         %error,

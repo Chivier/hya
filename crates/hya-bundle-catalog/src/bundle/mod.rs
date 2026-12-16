@@ -349,10 +349,38 @@ pub struct PreparedBundleIndex {
     pub digest: String,
     pub agent_ids: Vec<AgentName>,
 }
+/// A package's runtime metadata and, after extraction, its own native library directory.
+/// The directory is local state. It cannot be supplied by a manifest, serialized, or
+/// included in semantic identity. Clones retain this source across deferred loads.
+#[derive(Clone, Debug)]
+pub struct RuntimeBundle {
+    bundle: Arc<Bundle>,
+    native_cache_dir: Option<Arc<Path>>,
+}
+
+impl RuntimeBundle {
+    pub fn bundle(&self) -> &Bundle {
+        &self.bundle
+    }
+
+    pub fn native_cache_dir(&self) -> Option<&Path> {
+        self.native_cache_dir.as_deref()
+    }
+}
+
+impl From<Bundle> for RuntimeBundle {
+    fn from(bundle: Bundle) -> Self {
+        Self {
+            bundle: Arc::new(bundle),
+            native_cache_dir: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedCatalog {
     pub trust_tier: TrustTier,
-    pub(crate) bundle: Arc<Bundle>,
+    runtime: RuntimeBundle,
     pub(crate) index: Vec<PreparedBundleIndex>,
     pub(crate) schemas: Vec<PreparedBundleSchemas>,
     pub(crate) process_extensions: Vec<PreparedBundleProcess>,
@@ -492,8 +520,11 @@ impl PreparedCatalog {
     }
     /// A prepared package contains exactly one bundle. Only a `BundleCatalog`
     /// combines multiple packages.
+    pub fn runtime_bundle(&self) -> &RuntimeBundle {
+        &self.runtime
+    }
     pub fn bundle(&self) -> &Bundle {
-        &self.bundle
+        self.runtime.bundle()
     }
     pub fn bundles(&self) -> &[Bundle] {
         std::slice::from_ref(self.bundle())
@@ -524,7 +555,7 @@ impl PreparedCatalog {
         &self.digest
     }
     pub fn with_native_artifact(&self, art: PreparedNativeArtifact) -> Res<Self> {
-        let mut b = self.bundle.as_ref().clone();
+        let mut b = self.bundle().clone();
         b.runtime
             .as_mut()
             .ok_or(BundleError::NonCanonicalPreparedCatalog)?
@@ -544,7 +575,7 @@ impl PreparedCatalog {
             .runtime()
             .and_then(|r| r.native_artifact.clone())
         {
-            let bundle = Arc::make_mut(&mut self.bundle);
+            let bundle = Arc::make_mut(&mut self.runtime.bundle);
             bundle
                 .runtime
                 .as_mut()
@@ -575,18 +606,29 @@ impl PreparedCatalog {
         doc.trust_tier = trust_tier;
         Ok(doc)
     }
+    /// Associate a host-managed directory only after the registry has extracted
+    /// and verified the native payload. The loader still checks the file on use.
+    #[must_use]
+    pub fn into_runtime_metadata_in(self, dir: &Path) -> Self {
+        let mut catalog = self.into_runtime_metadata();
+        if native_library_identity(catalog.bundle()).is_some() {
+            catalog.runtime.native_cache_dir = Some(Arc::from(dir));
+        }
+        catalog
+    }
+
     /// Drop the original JSON and extracted library after verification.
     /// Preserve the validated metadata and reuse the bundle when uniquely owned.
     #[must_use]
     pub fn into_runtime_metadata(mut self) -> Self {
         self.bytes = Vec::new();
         if self
-            .bundle
+            .bundle()
             .runtime
             .as_ref()
             .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native)
         {
-            strip_native_payload(Arc::make_mut(&mut self.bundle));
+            strip_native_payload(Arc::make_mut(&mut self.runtime.bundle));
         }
         self
     }
@@ -594,7 +636,7 @@ impl PreparedCatalog {
     #[must_use]
     pub fn without_native_library_payload(&self) -> Self {
         let mut doc = catalog_from_bundle(
-            without_native_library_payload(self.bundle.as_ref()),
+            without_native_library_payload(self.bundle()),
             Vec::new(),
             self.digest.clone(),
         );
@@ -627,7 +669,7 @@ impl BundleCatalog {
     }
     pub fn from_verified_catalogs(catalogs: &[&PreparedCatalog]) -> Res<Self> {
         Self::from_entries(catalogs.iter().map(|c| BundleCatalogEntry {
-            bundle: Arc::clone(&c.bundle),
+            bundle: Arc::clone(&c.runtime.bundle),
             verified: Some((c.digest.clone(), c.trust_tier)),
         }))
     }
@@ -1964,7 +2006,7 @@ fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> Prepar
             digest: bundle.digest.clone(),
             agent_ids: bundle.agents.iter().map(|a| a.id.clone()).collect(),
         }],
-        bundle: Arc::new(bundle),
+        runtime: bundle.into(),
         bytes,
         digest,
     }
@@ -2035,7 +2077,7 @@ fn validate_decoded_catalog(
     streamed: Option<StreamedDigests>,
 ) -> Res<PreparedCatalog> {
     let doc = catalog_from_bundle(bundle, bytes, digest);
-    let (b, id) = (doc.bundle.as_ref(), doc.bundle.identity.id.as_str());
+    let (b, id) = (doc.bundle(), doc.bundle().identity.id.as_str());
     if !prepared_bundle_is_canonical(b) {
         return Err(BundleError::NonCanonicalPreparedCatalog);
     }

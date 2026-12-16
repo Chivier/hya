@@ -313,7 +313,7 @@ impl BundleKinds {
         return Ok(Self::negotiated(
             b,
             official,
-            Arc::new(Negotiated::load(b, official)?),
+            Arc::new(Negotiated::load(&b.clone().into(), official)?),
         ));
         #[cfg(not(unix))]
         {
