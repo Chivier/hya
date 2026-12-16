@@ -14,16 +14,23 @@ pub(super) struct Edge<'a>(&'a Waits, u64, u64);
 impl Waits {
     pub(super) fn enter(&self, caller: u64, provider: u64) -> Result<Edge<'_>, Error> {
         let mut graph = lock(&self.0);
-        let mut stack = vec![provider];
-        let mut seen = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if id == caller {
-                return Err(Error::Unavailable);
-            }
-            if seen.insert(id)
-                && let Some(outgoing) = graph.get(&id)
-            {
-                stack.extend(outgoing.keys().copied());
+        if caller == provider {
+            return Err(Error::Unavailable);
+        }
+        // A leaf cannot close a cycle. In particular a single hop needs
+        // neither a work stack nor a visited set.
+        if let Some(next) = graph.get(&provider) {
+            let mut stack: Vec<_> = next.keys().copied().collect();
+            let mut seen = HashSet::new();
+            while let Some(id) = stack.pop() {
+                if id == caller {
+                    return Err(Error::Unavailable);
+                }
+                if seen.insert(id)
+                    && let Some(outgoing) = graph.get(&id)
+                {
+                    stack.extend(outgoing.keys().copied());
+                }
             }
         }
         *graph

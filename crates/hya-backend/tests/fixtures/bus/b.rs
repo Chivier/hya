@@ -77,6 +77,36 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Localized {
         if input["locale"] != "en" {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
+        // Explicit fault injection for the host's Execute boundary tests.
+        if let Some(mode) = input["test_reply"].as_str() {
+            let mut reply = Packet::new(ExecuteCapabilityResponse {
+                exact: msg.exact,
+                payload: Vec::new(),
+            });
+            match mode {
+                "below" => reply.message.payload = vec![7; bus::MAX_PAYLOAD - 1],
+                "at" => reply.message.payload = vec![7; bus::MAX_PAYLOAD],
+                "above" => reply.message.payload = vec![7; bus::MAX_PAYLOAD + 1],
+                "wrong-contract" => reply.message.exact = Some(contract::spec(1)),
+                "oversize-frame" => {
+                    let mut spec = contract::spec(2);
+                    spec.namespace = "x".repeat(64 * 1024);
+                    reply.message.exact = Some(spec);
+                }
+                "empty-attachment" | "attachment" => {
+                    reply.attach(AttachmentData {
+                        media: 0,
+                        bytes: if mode == "attachment" {
+                            vec![1]
+                        } else {
+                            Vec::new()
+                        },
+                    })?;
+                }
+                _ => return Err(STATUS_INVALID_ARGUMENT.into()),
+            }
+            return Ok(reply);
+        }
         let text = input["text"].as_str().ok_or(STATUS_INVALID_ARGUMENT)?;
         Ok(Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,

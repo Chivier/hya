@@ -214,24 +214,32 @@ impl Endpoint for Provider {
             let lazy = &generation.loaded;
             let instance = &lazy.bus;
             let _edge = self.waits.enter(ctx.caller_instance, instance.id())?;
-            let loaded = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-                () = instance.retiring() => return Err(Error::Unavailable),
-                result=async {
-                    lazy.wait_services_ready().await;
-                    if !generation.services.is_empty() && !instance.started.load(Ordering::Acquire) {
-                        return Err(Error::Unavailable)
-                    }
-                    instance.load(lazy).await
-                }=>result?,
+            // Hot providers without a service have no START barrier. Avoid
+            // registering two waiters for a load that has already completed.
+            // Admission below still checks retirement, revocation and cancellation.
+            let loaded = if generation.services.is_empty()
+                && let Some(raw) = lazy.get_if_loaded()
+            {
+                Arc::clone(raw)
+            } else {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                    () = instance.retiring() => return Err(Error::Unavailable),
+                    result = async {
+                        lazy.wait_services_ready().await;
+                        if !generation.services.is_empty() && !instance.started.load(Ordering::Acquire) {
+                            return Err(Error::Unavailable)
+                        }
+                        instance.load(lazy).await
+                    } => result?,
+                }
             };
             let method = capability_provider::EXECUTE;
             let encoding = loaded.encoding as u32;
-            let exact = write_spec(spec.clone());
             let packet = Packet::new(ExecuteCapabilityRequest {
                 handle: self.handle,
-                exact: Some(exact.clone()),
+                exact: Some(write_spec(spec.clone())),
                 payload,
             })
             .encode(encoding)
@@ -290,7 +298,7 @@ impl Endpoint for Provider {
                     _ => Error::BadReply,
                 })?
                 .message;
-            if response.exact.as_ref() != Some(&exact) {
+            if response.exact.and_then(|raw| read_spec(raw).ok()).as_ref() != Some(spec) {
                 return Err(Error::BadReply);
             }
             if response.payload.len() > bus::MAX_PAYLOAD {

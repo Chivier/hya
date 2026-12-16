@@ -588,10 +588,20 @@ impl SessionEngine {
         });
     }
     pub async fn admit_session_scope_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
+        self.admit_scope_work(session, true).await
+    }
+
+    /// A capability executes against the same work binding, but cannot
+    /// read skills. Keep trust checks, hook sync, session pins and leases.
+    pub(super) async fn admit_bus_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
+        self.admit_scope_work(session, false).await
+    }
+
+    async fn admit_scope_work(&self, session: Sid, skills: bool) -> R<SessionScopeWorkLease> {
         let root = self.bundle_root(session).await?;
         let bw = self.turn_gate.bundle_sessions.start(session, false);
         let (scope, w) = self.catalog_place_for_session(session).await?;
-        let opts = BindOpts::new(BundleBind::Work, true, true);
+        let opts = BindOpts::new(BundleBind::Work, skills, true);
         let binding = self.bind_selected(&scope, &w, session, root, opts).await?;
         let work = &self.scope_invalidations.admitted_work;
         let cancel = {

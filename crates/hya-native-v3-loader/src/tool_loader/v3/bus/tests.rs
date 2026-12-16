@@ -370,3 +370,53 @@ async fn even_an_empty_attachment_rejects_an_otherwise_valid_frame_before_dispat
         }
     }
 }
+
+// The two independent limits can interact, especially when protojson
+// expands a bytes field into base64. Keep all four dimensions independent.
+#[tokio::test]
+async fn invoke_payload_and_control_frame_cross_product() {
+    const MAX: usize = 24 * 1024;
+    let payloads = [MAX - 1, MAX, MAX + 1];
+    let frames = [
+        HOST_MESSAGE_BYTES - 1,
+        HOST_MESSAGE_BYTES,
+        HOST_MESSAGE_BYTES + 1,
+    ];
+    for enc in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
+        for input in payloads {
+            for request_len in frames {
+                let request = sized(enc, request_len, |id| InvokeCapabilityRequest {
+                    preferred_provider: Some(id),
+                    payload: vec![0xff; input],
+                    ..Default::default()
+                });
+                let admit = request_len <= HOST_MESSAGE_BYTES && input <= MAX;
+                for output in payloads {
+                    for reply_len in frames {
+                        let response = sized(enc, reply_len, |provider| InvokeCapabilityResponse {
+                            served_by: Some(CapabilityMatch {
+                                provider,
+                                spec: None,
+                            }),
+                            payload: vec![0xfe; output],
+                        });
+                        let expected = (admit && reply_len <= HOST_MESSAGE_BYTES && output <= MAX)
+                            .then(|| encoded(enc, response.clone()));
+                        check_limits(
+                            enc,
+                            directory::INVOKE.id.method,
+                            Peer {
+                                invocation: Some(response),
+                                ..Default::default()
+                            },
+                            encoded(enc, request.clone()),
+                            admit,
+                            expected,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+}

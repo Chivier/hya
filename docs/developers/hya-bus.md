@@ -87,6 +87,20 @@ Discover accepts one to eight distinct revisions of one operation and major. It 
 
 If the caller already knows the exact revision it can invoke directly. Each invocation binds once and resolves afresh. Supplying a provider fixes its logical identity. Omitting it allows substitution only for the same exact revision and digest. No response contains a native handle. Inputs and outputs are limited to 24 KiB each without attachments. Each encoded control message must fit in 64 KiB. A provider cannot forward the Execute context to another host call. Cancellation propagates from the parent call.
 
+### Repeated calls
+
+When the business protocol fixes the revision and digest and permits any unique compatible provider, use one call per operation.
+
+```rust
+let reply = hya_bus::bus::invoke(ctx, &spec, None, payload).await?;
+```
+
+Use discovery when you need to choose a revision, present a choice, or distinguish an empty directory before deciding whether to use another route. A missing response after dispatch does not establish that the operation had no effect. Never automatically retry a write through a second provider.
+
+A session driver can make multiple calls during its existing run. Keep each call within its own live parent context. Reusing a value such as the contract digest is safe. Caching permissions, native handles or a previous session binding can route work to a retired instance.
+
+The host checks the current project roots and pins the work view for each invocation. It skips skill enumeration for capability calls, since Execute cannot access skills. Lookup walks only the operation bucket, with at most eight accepted revisions per row. It retains the first match inline and continues checking for ties and overflow. A loaded provider without services still passes the retirement, policy, deadline and cancellation checks before Execute. Service providers keep their START barrier.
+
 ## Observe changes
 
 Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_change().await?` for a long-running consumer. `watch.current()` reports the initial state. The SDK checks on demand at intervals clamped to 100 ms through 60 s. The watcher shares the original call lifetime. It creates no background subscription and records only the latest visible result. Intermediate changes can coalesce. Replacing an instance with an identical public contract does not produce a change. A pinned session continues to see its bound view. Always revalidate through Invoke.

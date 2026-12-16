@@ -47,7 +47,7 @@ impl SessionEngine {
             return Err(Error::Cancelled);
         }
         let lease = self
-            .admit_session_scope_work(ctx.session)
+            .admit_bus_work(ctx.session)
             .await
             .map_err(|_| Error::Unavailable)?;
         let binding = lease.binding();

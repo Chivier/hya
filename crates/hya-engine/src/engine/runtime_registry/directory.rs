@@ -153,13 +153,13 @@ impl SnapshotDirectory {
         if preferred.is_some_and(|p| p.trim().is_empty() || p.len() > 128) {
             return Err(Error::Invalid);
         }
-        let mut schemas = HashMap::with_capacity(accept.len());
-        for s in accept {
+        // At most eight revisions, usually one. Keep the request borrowed.
+        for (index, s) in accept.iter().enumerate() {
             s.validate()?;
             if s.namespace != first.namespace
                 || s.operation != first.operation
                 || s.major != first.major
-                || schemas.insert(s.revision, &s.schema_sha256).is_some()
+                || accept[..index].iter().any(|a| a.revision == s.revision)
             {
                 return Err(Error::Invalid);
             }
@@ -170,9 +170,8 @@ impl SnapshotDirectory {
             .and_then(|ops| ops.get(&first.operation))
             .ok_or(Error::Missing)?;
         let mut seen = false;
-        let mut matches = Vec::new();
+        let mut matches = Resolution::default();
         let mut highest = 0;
-        let mut winner = None;
         for &Slot { source, row } in bucket {
             let slot = &self.sources[source];
             let offer = &slot.offers[row];
@@ -181,50 +180,84 @@ impl SnapshotDirectory {
                 continue;
             }
             seen = true;
-            if first.major != s.major || schemas.get(&s.revision).copied() != Some(&s.schema_sha256)
+            if first.major != s.major
+                || !accept
+                    .iter()
+                    .any(|a| a.revision == s.revision && a.schema_sha256 == s.schema_sha256)
             {
                 continue;
             }
-            if matches.len() == MAX_MATCHES {
-                return Err(Error::Limit);
-            }
+            let index = matches.push((&slot.id, offer))?;
             if s.revision > highest {
                 highest = s.revision;
-                winner = Some((matches.len(), offer));
+                matches.winner = Some(index);
             } else if s.revision == highest {
-                winner = None;
+                matches.winner = None;
             }
-            matches.push(Match {
-                provider: slot.id.to_string(),
-                spec: s.clone(),
-            });
         }
-        if matches.is_empty() {
+        if matches.first.is_none() {
             return Err(if seen {
                 Error::Incompatible
             } else {
                 Error::Missing
             });
         }
-        Ok(Resolution { matches, winner })
+        Ok(matches)
     }
 }
 
+type Candidate<'a> = (&'a str, &'a Offer);
+
+/// Keep the usual single hit inline. A caller that only needs the winner
+/// never copies losing contracts. Still scan for ties and the 33rd match.
+#[derive(Default)]
 pub(crate) struct Resolution<'a> {
-    matches: Vec<Match>,
-    winner: Option<(usize, &'a Offer)>,
+    first: Option<Candidate<'a>>,
+    rest: Vec<Candidate<'a>>,
+    winner: Option<usize>,
 }
 
 impl<'a> Resolution<'a> {
-    pub(crate) fn discovery(self) -> Discovery {
-        Discovery {
-            matches: self.matches,
-            selected_index: self.winner.map(|(i, _)| i),
+    fn push(&mut self, row: Candidate<'a>) -> Result<usize, Error> {
+        if self.first.is_none() {
+            self.first = Some(row);
+            return Ok(0);
+        }
+        if self.rest.len() == MAX_MATCHES - 1 {
+            return Err(Error::Limit);
+        }
+        self.rest.push(row);
+        Ok(self.rest.len())
+    }
+
+    fn public((provider, offer): Candidate<'_>) -> Match {
+        Match {
+            provider: provider.into(),
+            spec: offer.spec.clone(),
         }
     }
-    pub(crate) fn single(mut self) -> Result<(Match, &'a Offer), Error> {
-        let (index, offer) = self.winner.ok_or(Error::Ambiguous)?;
-        Ok((self.matches.swap_remove(index), offer))
+
+    pub(crate) fn discovery(self) -> Discovery {
+        Discovery {
+            matches: self
+                .first
+                .into_iter()
+                .chain(self.rest)
+                .map(Self::public)
+                .collect(),
+            selected_index: self.winner,
+        }
+    }
+
+    pub(crate) fn single(self) -> Result<(Match, &'a Offer), Error> {
+        let index = self.winner.ok_or(Error::Ambiguous)?;
+        let row = self
+            .first
+            .into_iter()
+            .chain(self.rest)
+            .nth(index)
+            .ok_or(Error::Missing)?;
+        Ok((Self::public(row), row.1))
     }
 }
 

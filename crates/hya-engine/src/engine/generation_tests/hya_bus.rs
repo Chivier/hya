@@ -563,3 +563,5 @@ fn catalog_only_refresh_hides_old_api_and_hooks_on_new_binding_only() {
         assert_eq!(binding.bundle_apis(A).is_some(), expected == 1);
     }
 }
+
+mod shadow;
