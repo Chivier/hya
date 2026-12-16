@@ -196,7 +196,12 @@ impl Fixture {
             .await
             .unwrap()
             .id;
-        let router = FakeProvider::scripted_turns(scripts).router();
+        let router = FakeProvider::scripted_turns(scripts)
+            .with_price(
+                "fake/priced".into(),
+                crate::provider::ModelCost::checked(2.0, 4.0, None, None).unwrap(),
+            )
+            .router();
         let agent = crate::fixtures::agent("build", "fake", dir.path().into());
         let host = Arc::new(
             AppHostRuntime::new(
@@ -428,7 +433,7 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
 #[tokio::test]
 async fn failed_host_batches_keep_leases_and_history_and_publish_nothing() {
     use crate::tool::host_runtime::{AppendBatch, BundleClaimRequest, HostRuntime as _};
-    use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, UsagePurpose};
+    use hya_domain::domain::{ActorClaim, ActorEpoch};
 
     let f = Fixture::build_without_direct_load().await;
     let host = f.host.ports();
@@ -514,42 +519,63 @@ async fn failed_host_batches_keep_leases_and_history_and_publish_nothing() {
         live.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-    // The fake provider has no price. Neither append path may trust a
-    // caller-supplied estimate for a host-priced side call.
+}
+
+#[tokio::test]
+async fn side_call_cost_is_recomputed_before_commit_and_publish() {
+    use crate::tool::host_runtime::AppendBatch;
+    use hya_domain::domain::{TokenUsage, UsagePurpose};
+
+    let f = Fixture::build_without_direct_load().await;
+    let host = f.host.ports();
+    let s = f.root;
+    let mut live = f.engine.bus().subscribe();
     for purpose in [UsagePurpose::Title, UsagePurpose::Compaction] {
-        let usage = Event::UsageRecorded {
-            session: s,
-            message: None,
-            step: None,
-            model: "fake".into(),
-            purpose,
-            tokens: Default::default(),
-            cost: Some(99.0),
-        };
-        let result = if purpose == UsagePurpose::Title {
-            host.commits
-                .append_events(s, None, vec![usage])
-                .await
-                .unwrap()
-        } else {
-            host.commits
-                .append_batch(AppendBatch {
-                    events: vec![(s, usage)],
+        // A missing price clears the caller estimate. A configured price must
+        // reach the returned envelope, the bus and the log at the same cut.
+        for (model, reported, expected) in [
+            ("fake", Some(99.0), None),
+            ("fake/priced", None, Some(1.0)),
+            ("fake/priced", Some(99.0), Some(1.0)),
+        ] {
+            let usage = Event::UsageRecorded {
+                session: s,
+                message: None,
+                step: None,
+                model: model.into(),
+                purpose,
+                tokens: TokenUsage {
+                    input: 250_000,
+                    output: 125_000,
                     ..Default::default()
-                })
-                .await
-                .unwrap()
-                .envelopes
-        };
-        assert!(matches!(
-            result[0].event,
-            Event::UsageRecorded { cost: None, .. }
-        ));
-        assert_eq!(live.try_recv().unwrap(), result[0]);
-        assert_eq!(
-            f.engine.store().replay(s).await.unwrap().last(),
-            result.first()
-        );
+                },
+                cost: reported,
+            };
+            let result = if purpose == UsagePurpose::Title {
+                host.commits
+                    .append_events(s, None, vec![usage])
+                    .await
+                    .unwrap()
+            } else {
+                host.commits
+                    .append_batch(AppendBatch {
+                        events: vec![(s, usage)],
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .envelopes
+            };
+            assert!(matches!(
+                result[0].event,
+                Event::UsageRecorded { cost, .. } if cost == expected
+            ));
+            assert_eq!(live.try_recv().unwrap(), result[0]);
+            assert_eq!(
+                f.engine.store().replay(s).await.unwrap().last(),
+                result.first()
+            );
+        }
     }
 }
 
