@@ -6,7 +6,8 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail, ensure};
 use toml::Value;
 
-use super::{V3, inside};
+use super::paths::inside;
+use crate::tool_loader::ABI_VERSION_V3 as V3;
 
 pub(super) const PATCH_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 const DOMAIN: &str = "hya-domain";
