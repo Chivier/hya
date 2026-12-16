@@ -395,7 +395,7 @@ pub(crate) async fn parse_bundled(
             .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp)
     {
         // A bundle that fails to load must not hide the help itself.
-        match crate::app::provider_kinds::load_for_selection(
+        match crate::app::provider_loader::load_for_selection(
             choice.bare,
             choice.bundles.as_deref(),
             choice.pure,

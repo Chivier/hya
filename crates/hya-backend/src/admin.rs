@@ -20,7 +20,7 @@ use crate::app::config::{
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
 use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use crate::app::{auth, files::env_path, open_ro_store, provider_kinds};
+use crate::app::{auth, files::env_path, open_ro_store, provider_kinds, provider_loader};
 use crate::cli_args::*;
 use crate::cli_io::{print_json, read_secret_prompt, write_stdout_ok};
 use crate::daemon::{self, Writer};
@@ -174,7 +174,7 @@ async fn load_catalog(
         (rt.router, rt.catalog, rt.kinds, rt.pending_discovery)
     } else {
         let kinds =
-            provider_kinds::load_for_selection(flags.bare, flags.bundles.as_deref(), flags.pure)
+            provider_loader::load_for_selection(flags.bare, flags.bundles.as_deref(), flags.pure)
                 .await?;
         let res =
             config::resolve(config::parse()?.context("models.toml is missing")?, &kinds).await?;
@@ -1279,7 +1279,7 @@ pub(crate) async fn cmd_acp_login(
             .into_iter()
             .find(|d| d.id == provider);
         if let Some(d) = declaration {
-            let kinds = provider_kinds::load_for_selection(
+            let kinds = provider_loader::load_for_selection(
                 flags.bare,
                 flags.bundles.as_deref(),
                 flags.pure,
@@ -1394,7 +1394,7 @@ pub(crate) async fn cmd_auth(
             base_url,
             ..
         } => {
-            let kinds = provider_kinds::load_for_selection(
+            let kinds = provider_loader::load_for_selection(
                 flags.bare,
                 flags.bundles.as_deref(),
                 flags.pure,
@@ -1499,9 +1499,13 @@ pub(crate) async fn cmd_auth(
             })?;
             let lbl = cred_label(logout.credential());
             let kinds = if logout.credential().oauth().is_some() {
-                provider_kinds::load_for_selection(flags.bare, flags.bundles.as_deref(), flags.pure)
-                    .await
-                    .ok()
+                provider_loader::load_for_selection(
+                    flags.bare,
+                    flags.bundles.as_deref(),
+                    flags.pure,
+                )
+                .await
+                .ok()
             } else {
                 None
             };
@@ -1699,7 +1703,7 @@ pub(crate) async fn cmd_provider(
                 }
                 None => None,
             };
-            let kinds = provider_kinds::load_for_selection(
+            let kinds = provider_loader::load_for_selection(
                 flags.bare,
                 flags.bundles.as_deref(),
                 flags.pure,

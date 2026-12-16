@@ -11,7 +11,7 @@ use hya_native_v3_wire::domain::{
 use serde_json::json;
 
 use crate::app::installed_bundle_refresh::ActiveBundles;
-use crate::app::provider_kinds::load_from_active;
+use crate::app::provider_loader::load_from_active;
 use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
 use crate::provider::{
     AuthPresence, CompletionRequest, ProviderDiscoveryOutcome, ReasoningEffort,

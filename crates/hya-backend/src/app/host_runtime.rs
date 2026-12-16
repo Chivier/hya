@@ -2056,7 +2056,7 @@ mod tests {
             AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
         };
         use crate::app::installed_bundle_refresh::ActiveBundles;
-        use crate::app::provider_kinds::load_from_active;
+        use crate::app::provider_loader::load_from_active;
         use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
         use std::collections::BTreeMap;
 

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::*;
+use crate::app::{installed_bundle_refresh::ActiveBundles, provider_loader::load_from_active};
 use crate::bundle::{BundleSource, PreparedCatalog, SourceFile, prepare::prepare_package};
 
 const GOOD_PY: &str = r#"import json, sys

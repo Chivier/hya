@@ -1,4 +1,4 @@
-//! Environment paths, per-file locks and staged writes for local settings.
+//! Environment paths, staged writes, file locks and directory cleanup.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
@@ -57,4 +57,13 @@ pub(super) fn stage_replace(
     }
     tmp.as_file().sync_all()?;
     Ok(tmp)
+}
+
+pub(crate) struct DirGuard(pub(crate) Option<PathBuf>);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
 }
