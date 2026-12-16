@@ -197,15 +197,18 @@ impl OAuthHttpClient for OAuthHttp {
 }
 
 #[tokio::test]
-async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
-    let root = tempfile::tempdir().unwrap();
-    let mut env = crate::app::test_env::EnvGuard::new();
-    env.set("HYA_HOME", root.path());
+async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() -> anyhow::Result<()> {
+    let Some(root) = crate::app::test_env::isolated_home(
+        oauth_control_resolves_scoped_tokens_and_returns_host_credential,
+    )?
+    else {
+        return Ok(());
+    };
     let kinds = kinds();
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
     assert!(flow.supports_loopback());
     assert!(flow.requires_loopback());
-    let host_id = root.path().join("data/oauth-host-id");
+    let host_id = root.join("data/oauth-host-id");
     let http = Arc::new(OAuthHttp {
         host_id: host_id.clone(),
     });
@@ -225,6 +228,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     std::fs::remove_file(&host_id).unwrap();
     assert_eq!(flow.refresh(&cred, http).await.unwrap(), cred);
     assert!(!host_id.exists());
+    Ok(())
 }
 
 fn encode_input<'a>(

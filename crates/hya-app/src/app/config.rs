@@ -1377,10 +1377,13 @@ mod tests {
 
     #[test]
     fn login_names_respect_protocols_disabled_entries_and_saved_keys() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let mut env = crate::app::test_env::EnvGuard::new();
-        env.set("HYA_HOME", home.path());
-        let dir = home.path().join("config");
+        let Some(home) = crate::app::test_env::isolated_home(
+            login_names_respect_protocols_disabled_entries_and_saved_keys,
+        )?
+        else {
+            return Ok(());
+        };
+        let dir = home.join("config");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
             dir.join("models.toml"),
@@ -1434,7 +1437,6 @@ base_url = "https://example.invalid"
     #[test]
     fn shared_project_profile_blocks_bypass_preset_and_ignores_project_permissions_file()
     -> anyhow::Result<()> {
-        let _env = crate::app::test_env::StableEnvGuard::new();
         let dir = tempfile::tempdir()?;
         let (cfg, profs, proj) = (
             dir.path().join("config.toml"),

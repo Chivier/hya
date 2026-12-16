@@ -3246,11 +3246,13 @@ headers = { X-Tenant = "configured" }
 
     #[tokio::test]
     async fn litellm_prices_are_a_provider_scoped_last_fallback() -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut env = crate::app::test_env::EnvGuard::new();
-        env.set("HYA_HOME", tmp.path());
-        env.remove("HYA_DISABLE_MODELS_FETCH");
-        let config = tmp.path().join("config");
+        let Some(tmp) = crate::app::test_env::isolated_home_with_catalogs(
+            litellm_prices_are_a_provider_scoped_last_fallback,
+        )?
+        else {
+            return Ok(());
+        };
+        let config = tmp.join("config");
         let cache = crate::version::paths::cache_dir().unwrap();
         std::fs::create_dir_all(&config)?;
         std::fs::create_dir_all(&cache)?;
@@ -3346,11 +3348,13 @@ models = ["hya-fixture-base", "hya-fixture-bare"]
 
     #[tokio::test]
     async fn partial_cost_override_keeps_fetched_cache_rates() -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut env = crate::app::test_env::EnvGuard::new();
-        env.set("HYA_HOME", tmp.path());
-        env.remove("HYA_DISABLE_MODELS_FETCH");
-        let config = tmp.path().join("config");
+        let Some(tmp) = crate::app::test_env::isolated_home_with_catalogs(
+            partial_cost_override_keeps_fetched_cache_rates,
+        )?
+        else {
+            return Ok(());
+        };
+        let config = tmp.join("config");
         let cache = crate::version::paths::cache_dir().unwrap();
         std::fs::create_dir_all(&config)?;
         std::fs::create_dir_all(&cache)?;
@@ -3395,14 +3399,17 @@ cost = { input = 3.0, output = 15.0 }
     }
 
     #[tokio::test]
-    async fn invalid_saved_credential_only_disables_its_provider() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut env = crate::app::test_env::EnvGuard::new();
-        env.set("HYA_HOME", tmp.path());
-        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
-        std::fs::create_dir_all(tmp.path().join("data")).unwrap();
+    async fn invalid_saved_credential_only_disables_its_provider() -> anyhow::Result<()> {
+        let Some(tmp) = crate::app::test_env::isolated_home(
+            invalid_saved_credential_only_disables_its_provider,
+        )?
+        else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(tmp.join("config")).unwrap();
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
         std::fs::write(
-            tmp.path().join("config/models.toml"),
+            tmp.join("config/models.toml"),
             r#"schema_version = 1
 [catalog]
 discover_local = false
@@ -3421,7 +3428,7 @@ models = ["m"]
         .unwrap();
         // A blank `expires_at` makes the openai entry fail to load.
         std::fs::write(
-            tmp.path().join("data/auth.json"),
+            tmp.join("data/auth.json"),
             r#"{"anthropic":{"type":"api","token":"sk-ant-valid"},"openai":{"type":"oauth","oauth_type":"chatgpt-plan","access_token":"a","refresh_token":"r","expires_at":""}}"#,
         )
         .unwrap();
@@ -3442,5 +3449,6 @@ models = ["m"]
             .find(|s| s.provider_id == "openai")
             .unwrap();
         assert_eq!(openai.result, PCR::Unsupported);
+        Ok(())
     }
 }

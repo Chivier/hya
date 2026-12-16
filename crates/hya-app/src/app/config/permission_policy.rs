@@ -569,7 +569,7 @@ impl PermissionsStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::permissions_file::{PERMS_ENV, set_project_trust};
+    use super::super::permissions_file::set_project_trust;
     use super::*;
 
     #[test]
@@ -658,8 +658,13 @@ mod tests {
 
     #[test]
     fn unresolvable_or_colliding_project_keys_keep_the_file_loadable() -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let Some(tmp) = crate::app::test_env::isolated_home(
+            unresolvable_or_colliding_project_keys_keep_the_file_loadable,
+        )?
+        else {
+            return Ok(());
+        };
+        let root = tmp.canonicalize()?;
         fs::write(root.join("file"), "")?;
         std::os::unix::fs::symlink(root.join("loop"), root.join("loop"))?;
         let healthy = root.join("healthy");
@@ -683,10 +688,7 @@ mod tests {
             assert_eq!(recorded_trust(&f, &healthy), Some(PT::All));
             assert!(f.projects.contains_key(stale.to_str().unwrap_or_default()));
 
-            let mut env = crate::app::test_env::EnvGuard::new();
-            env.set(PERMS_ENV, &perms);
             set_project_trust(&root.join("config.toml"), &healthy, PT::Limited)?;
-            drop(env);
             let f = PermissionsStore::open(perms.clone())?.snapshot();
             assert_eq!(recorded_trust(&f, &healthy), Some(PT::Limited));
         }

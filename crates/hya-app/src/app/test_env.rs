@@ -1,72 +1,52 @@
-//! One gate for unit tests that read or change process environment and cwd.
+//! Tests needing a private HYA_HOME run in an exact child test. A lock around
+//! environment writers cannot protect unrelated readers in a concurrent loader.
 
-#![allow(clippy::unwrap_used)]
-
-use std::ffi::{OsStr, OsString};
+use anyhow::Context as _;
 use std::path::PathBuf;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::process::Command;
 
-static ENV_LOCK: RwLock<()> = RwLock::new(());
-
-pub(crate) struct StableEnvGuard {
-    _lock: RwLockReadGuard<'static, ()>,
+pub(crate) fn isolated_home<F>(test: F) -> anyhow::Result<Option<PathBuf>> {
+    run(test, false)
 }
 
-impl StableEnvGuard {
-    pub fn new() -> Self {
-        Self {
-            _lock: ENV_LOCK
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        }
-    }
+pub(crate) fn isolated_home_with_catalogs<F>(test: F) -> anyhow::Result<Option<PathBuf>> {
+    run(test, true)
 }
 
-pub(crate) struct EnvGuard {
-    _lock: RwLockWriteGuard<'static, ()>,
-    saved: Vec<(String, Option<OsString>)>,
-    current_dir: Option<PathBuf>,
-}
-
-impl EnvGuard {
-    pub fn new() -> Self {
-        Self {
-            _lock: ENV_LOCK
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            saved: Vec::new(),
-            current_dir: None,
-        }
+fn run<F>(_test: F, cached_catalogs: bool) -> anyhow::Result<Option<PathBuf>> {
+    const CASE: &str = "HYA_TEST_PRIVATE_HOME_CASE";
+    let (_, name) = std::any::type_name::<F>()
+        .split_once("::")
+        .context("missing test function path")?;
+    if std::env::var(CASE).as_deref() == Ok(name) {
+        return Ok(Some(
+            std::env::var_os("HYA_HOME")
+                .context("missing child home")?
+                .into(),
+        ));
     }
-
-    fn save(&mut self, name: &str) {
-        if !self.saved.iter().any(|(key, _)| key == name) {
-            self.saved.push((name.to_string(), std::env::var_os(name)));
-        }
+    let dir = tempfile::tempdir()?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--exact", name])
+        .env(CASE, name)
+        .env("HYA_HOME", dir.path())
+        .env(
+            "HYA_PERMISSIONS_CONFIG",
+            dir.path().join("permissions.toml"),
+        )
+        .env_remove("HYA_CONFIG")
+        .env_remove("HYA_MODELS_CONFIG");
+    if cached_catalogs {
+        cmd.env("HYA_TEST_CACHED_CATALOGS", "1")
+            .env_remove("HYA_DISABLE_MODELS_FETCH");
     }
-
-    pub fn set(&mut self, name: &str, value: impl AsRef<OsStr>) {
-        self.save(name);
-        unsafe { std::env::set_var(name, value) };
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn remove(&mut self, name: &str) {
-        self.save(name);
-        unsafe { std::env::remove_var(name) };
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        if let Some(cwd) = &self.current_dir {
-            std::env::set_current_dir(cwd).unwrap();
-        }
-        for (name, previous) in self.saved.iter().rev() {
-            match previous {
-                Some(value) => unsafe { std::env::set_var(name, value) },
-                None => unsafe { std::env::remove_var(name) },
-            }
-        }
-    }
+    let out = cmd.output().context("run isolated home test")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    anyhow::ensure!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "expected exactly one passing child test {name} ({})\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(None)
 }

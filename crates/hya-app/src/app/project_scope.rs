@@ -1200,7 +1200,6 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
 fn unchanged_scope_watches_preserve_input_generation() -> anyhow::Result<()> {
     use crate::engine::AgentCatalog;
     use crate::tool::ToolRegistry;
-    let _env = super::test_env::StableEnvGuard::new();
     // Watch a fresh scope without generating filesystem events during setup.
     // FSEvents can deliver a fixture's earlier mkdir/config writes after watch().
     let dir = &std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
