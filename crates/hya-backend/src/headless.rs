@@ -16,6 +16,7 @@ use crate::cli_args::Cli;
 use crate::engine::{AgentSpec, CreateSession, render_transcript};
 use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
+use crate::tool::deadline::shutdown_background_jobs;
 use crate::{bundle_cli, daemon, jobj};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -167,24 +168,25 @@ impl HeadlessRt {
         Ok(s)
     }
 
-    async fn run_work<T>(
+    // Build work in its pinned slot, then borrow it for the race and drain.
+    async fn run_work<T, F: Future<Output = T>>(
         &self,
         sigs: &mut Signals,
         cancel: &CancellationToken,
-        work: impl Future<Output = T>,
+        work: impl FnOnce() -> F,
     ) -> (T, Option<StopSignal>) {
-        tokio::pin!(work);
+        let mut work = std::pin::pin!(work());
         let stop = tokio::select! { out = &mut work => return (out, None), s = sigs.recv() => s };
         eprintln!("hya: stopping — draining in-flight turns (Ctrl-C again to exit now)");
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
         let st = self.built.engine().store().clone();
         let (out, _, ()) = sigs
-            .guard_turns(&st, async {
+            .guard_turns(&st, || async {
                 tokio::join!(
                     &mut work,
                     self.built.drain_turns(stop.cause()),
-                    crate::tool::deadline::shutdown_background_jobs()
+                    shutdown_background_jobs()
                 )
             })
             .await;
@@ -626,17 +628,19 @@ pub(crate) fn read_prompt_arg(mut prompt: String) -> Result<String> {
     Ok(prompt)
 }
 
-async fn race_start<T>(
+// Construct the future in select! so it has a single slot and is dropped
+// before the signal arm begins shutdown.
+async fn race_start<T, F: Future<Output = Result<T>>>(
     sigs: &mut Signals,
     st: &SessionStore,
-    fut: impl Future<Output = Result<T>>,
+    start: impl FnOnce() -> F,
 ) -> Result<T> {
     tokio::select! {
-        r = fut => r,
+        r = start() => r,
         stop = sigs.recv() => {
             eprintln!("hya: stopping — draining store before exit");
             sigs.drain_store_on_exit(st, true).await;
-            crate::tool::deadline::shutdown_background_jobs().await;
+            shutdown_background_jobs().await;
             exit_stopped(stop);
         }
     }
@@ -746,19 +750,15 @@ async fn cmd_exec(
     } else {
         Launch::FreshRun
     };
-    let mut rt = match race_start(&mut sigs, &es, HeadlessRt::start(store, flags, launch)).await {
+    let mut rt = match race_start(&mut sigs, &es, || HeadlessRt::start(store, flags, launch)).await
+    {
         Ok(r) => r,
         Err(e) => {
-            sigs.guard_drain(
-                &es,
-                false,
-                crate::tool::deadline::shutdown_background_jobs(),
-            )
-            .await;
+            sigs.guard_drain(&es, false, shutdown_background_jobs).await;
             return Err(e);
         }
     };
-    let session = match race_start(&mut sigs, &es, rt.open_session(existing, "headless")).await {
+    let session = match race_start(&mut sigs, &es, || rt.open_session(existing, "headless")).await {
         Ok(s) => s,
         Err(e) => {
             let _ = rt.shutdown().await;
@@ -781,31 +781,25 @@ async fn cmd_exec(
         });
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
-            .run_work(
-                &mut sigs,
-                &cancel,
-                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt),
-            )
+            .run_work(&mut sigs, &cancel, || {
+                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt)
+            })
             .await;
         let stopped = stop.is_some();
-        sigs.guard_drain(
-            &es,
-            stopped,
-            crate::tool::deadline::shutdown_background_jobs(),
-        )
-        .await;
+        sigs.guard_drain(&es, stopped, shutdown_background_jobs)
+            .await;
         if !stopped {
             let cause = if turn.is_err() {
                 FinishCause::LeaderFailed
             } else {
                 FinishCause::Shutdown
             };
-            sigs.guard_drain(&es, false, rt.built.drain_turns(cause))
+            sigs.guard_drain(&es, false, || rt.built.drain_turns(cause))
                 .await;
         }
         if let Some((task, tx)) = jp.take() {
             let st = eng.store().clone();
-            sigs.guard_drain(&es, stopped, async move {
+            sigs.guard_drain(&es, stopped, || async move {
                 let _ = tx.send(());
                 task.await
                     .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
@@ -815,7 +809,7 @@ async fn cmd_exec(
             .await?;
         } else if turn.is_ok() {
             let proj = sigs
-                .guard_drain(&es, stopped, eng.read_projection_shared(session))
+                .guard_drain(&es, stopped, || eng.read_projection_shared(session))
                 .await?;
             print!("{}", render_transcript(&proj));
             let _ = std::io::stdout().flush();
@@ -824,13 +818,9 @@ async fn cmd_exec(
     }
     .await;
     let stopped = body.as_ref().ok().is_some_and(|(_, s)| s.is_some());
-    let shut = sigs.guard_drain(&es, stopped, rt.shutdown()).await;
-    sigs.guard_drain(
-        &es,
-        stopped,
-        crate::tool::deadline::shutdown_background_jobs(),
-    )
-    .await;
+    let shut = sigs.guard_drain(&es, stopped, || rt.shutdown()).await;
+    sigs.guard_drain(&es, stopped, shutdown_background_jobs)
+        .await;
     let (turn, stop) = body?;
     shut?;
     exit_if_stopped(stop);
@@ -845,11 +835,9 @@ pub(crate) async fn cmd_driver(
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
-    let mut rt = race_start(
-        &mut sigs,
-        &st,
-        HeadlessRt::start(st.clone(), flags, Launch::FreshRun),
-    )
+    let mut rt = race_start(&mut sigs, &st, || {
+        HeadlessRt::start(st.clone(), flags, Launch::FreshRun)
+    })
     .await?;
     let session = match rt.open_session(None, "headless").await {
         Ok(s) => s,
@@ -867,7 +855,7 @@ pub(crate) async fn cmd_driver(
         args,
     };
     let res = match prepare_driver(&rt.built, driver, req, cancel.clone()) {
-        Ok(w) => Ok(rt.run_work(&mut sigs, &cancel, w).await),
+        Ok(w) => Ok(rt.run_work(&mut sigs, &cancel, || w).await),
         Err(e) => Err(e),
     };
     let shut = rt.shutdown().await;
@@ -1010,7 +998,7 @@ pub(crate) async fn cmd_bundle_api(
 ) -> Result<()> {
     let body = jobj! { "args": args, "cwd": std::env::current_dir()?.to_string_lossy() };
     let (es, mut sigs) = (store.clone(), Signals::install()?);
-    let (mut rt, call, created) = race_start(&mut sigs, &es, async {
+    let (mut rt, call, created) = race_start(&mut sigs, &es, || async {
         let launch = if offline {
             Launch::Offline
         } else {
@@ -1064,7 +1052,7 @@ pub(crate) async fn cmd_bundle_api(
     let eng = rt.built.engine();
     let cancel = CancellationToken::new();
     let (reply, stop) = rt
-        .run_work(&mut sigs, &cancel, eng.invoke_bundle_api(call))
+        .run_work(&mut sigs, &cancel, || eng.invoke_bundle_api(call))
         .await;
     let unused = match created {
         Some((s, seq))
@@ -1079,7 +1067,8 @@ pub(crate) async fn cmd_bundle_api(
         }
         _ => Ok(None),
     };
-    sigs.guard_drain(&es, stop.is_some(), rt.shutdown()).await?;
+    sigs.guard_drain(&es, stop.is_some(), || rt.shutdown())
+        .await?;
     exit_if_stopped(stop);
     if let Some(s) = unused? {
         es.delete_session(s).await?;
@@ -1156,7 +1145,7 @@ mod tests {
             }
             assert_eq!(sigs.recv().await, StopSignal::Interrupt);
             eprintln!("draining");
-            sigs.guard_drain(&store, true, std::future::pending::<()>())
+            sigs.guard_drain(&store, true, std::future::pending::<()>)
                 .await;
             unreachable!();
         }

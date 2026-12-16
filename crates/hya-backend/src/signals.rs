@@ -81,35 +81,33 @@ impl Signals {
     }
     // During an active turn, allow work to finish even on another TERM or HUP.
     // Keep the unbiased race between completion, SIGQUIT and a second Ctrl-C.
-    pub(crate) async fn guard_turns<T>(
+    pub(crate) async fn guard_turns<T, F: Future<Output = T>>(
         &mut self,
         st: &SessionStore,
-        work: impl Future<Output = T>,
+        work: impl FnOnce() -> F,
     ) -> T {
         tokio::select! {
-            out = work => out,
+            out = work() => out,
             _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
             _ = self.int.recv() => StopSignal::Interrupt.abort_drain(st, true).await,
         }
     }
-    pub(crate) async fn guard_drain<T>(
+    pub(crate) async fn guard_drain<T, F: Future<Output = T>>(
         &mut self,
         st: &SessionStore,
         already: bool,
-        fut: impl Future<Output = T>,
+        fut: impl FnOnce() -> F,
     ) -> T {
         tokio::select! {
             biased;
             sig = self.recv() => sig.abort_drain(st, already).await,
-            out = fut => out,
+            out = fut() => out,
         }
     }
     pub(crate) async fn drain_store_on_exit(&mut self, st: &SessionStore, already: bool) {
-        self.guard_drain(
-            st,
-            already,
-            st.drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT),
-        )
+        self.guard_drain(st, already, || {
+            st.drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
+        })
         .await;
     }
 }
