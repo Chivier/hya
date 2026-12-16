@@ -1,6 +1,7 @@
 //! Every visitor operation starts here, including the gRPC binding's unary
 //! requests. Scope is resolved on the host; unrecognised operations are denied.
-use super::{Principal, denied, failure, manager};
+use super::super::access::{Scope, denied, failure, manager, missing};
+use super::Principal;
 use crate::server::{
     ServerState, SharedState,
     v2::{self, Json, QMap, V2Error, catalog, convert, core, extra, parse_session, query_request},
@@ -12,66 +13,11 @@ use axum::{
 };
 use hya_api::v2::{self as pb, remote_scope::Resource};
 use serde::de::DeserializeOwned;
-use std::collections::HashSet;
 
 mod events;
-pub(in crate::server::v2) mod sandbox;
 pub(in crate::server::v2) use events::frames;
 
-fn missing() -> V2Error {
-    V2Error::not_found("resource not found")
-}
-
-enum Scope {
-    Sessions(HashSet<String>),
-    Project(String),
-}
 impl Scope {
-    async fn load(st: &ServerState, p: &Principal) -> Result<Self, V2Error> {
-        if !p.valid() || p.owner() {
-            return Err(denied());
-        }
-        let resource = p
-            .grant
-            .scope
-            .as_ref()
-            .and_then(|s| s.resource.as_ref())
-            .ok_or_else(denied)?;
-        match resource {
-            Resource::ProjectId(id) => Ok(Self::Project(id.clone())),
-            Resource::SessionId(id) => {
-                let mut ids: HashSet<_> = manager(st)?
-                    .forks(p)
-                    .await
-                    .map_err(|_| denied())?
-                    .into_iter()
-                    .collect();
-                ids.insert(id.clone());
-                Ok(Self::Sessions(ids))
-            }
-        }
-    }
-    async fn check(&self, st: &ServerState, id: &str) -> Result<(), V2Error> {
-        let sid = parse_session(id).map_err(|_| missing())?;
-        if sid.to_string() != id {
-            return Err(missing());
-        }
-        match self {
-            Self::Sessions(ids) => {
-                if !ids.contains(id) {
-                    return Err(missing());
-                }
-                st.require_session(sid).await.map_err(|_| missing())?;
-            }
-            Self::Project(project) => {
-                let proj = st.require_proj_core(sid).await.map_err(|_| missing())?;
-                if proj.session.project != Some(v2::parse_project(project)?) {
-                    return Err(missing());
-                }
-            }
-        }
-        Ok(())
-    }
     fn project(&self) -> Option<&str> {
         match self {
             Self::Project(p) => Some(p),
@@ -296,7 +242,7 @@ pub(super) async fn dispatch(
                 r.session
             };
             scope.check(st, &id).await?;
-            let wd = core::session_workdir(st, parse_session(&id)?).await?;
+            let wd = v2::session_workdir(st, parse_session(&id)?).await?;
             if !matches!(r.shell.as_str(), "" | "bash" | "/bin/bash")
                 || !r.env.is_empty()
                 || [&r.directory, &r.cwd]
@@ -477,8 +423,8 @@ pub(super) async fn dispatch(
                 _ => return Err(denied()),
             }
             turn.session = id.to_owned();
-            let wd = core::session_workdir(st, sid).await?;
-            let tools = sandbox::tools(
+            let wd = v2::session_workdir(st, sid).await?;
+            let tools = v2::visitor_sandbox::tools(
                 wd,
                 p.cancel.clone(),
                 p.grant.allow_bash,

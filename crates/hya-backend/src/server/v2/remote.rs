@@ -1,8 +1,9 @@
 //! Paired access is an extension of authenticated I/O. A header alone must
 //! never manufacture a principal or turn a legacy relay into a local owner.
-use super::{Json, V2Error, V2Res, core, extra, parse_project};
+use super::access::{denied, failure, manager, require_local_owner};
+use super::{Json, V2Error, V2Res, core, ep, parse_project};
 pub(super) use crate::server::relay_host::remote::Principal;
-use crate::server::{ServerState, SharedState, relay_host::remote::Manager};
+use crate::server::{ServerState, SharedState};
 use axum::{
     extract::{Path, Request, State},
     http::{Extensions, HeaderMap, header},
@@ -10,17 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hya_api::{error::Code, v2 as pb};
-use std::sync::Arc;
 
-fn denied() -> V2Error {
-    V2Error::new(Code::PermissionDenied, "remote access denied")
-}
-fn failure(err: anyhow::Error) -> V2Error {
-    V2Error::failed_precondition(err.to_string())
-}
-fn manager(st: &ServerState) -> Result<Arc<Manager>, V2Error> {
-    st.relay.remote().map_err(failure)
-}
 fn empty() -> V2Res<pb::RemoteEmpty> {
     Ok(Json(pb::RemoteEmpty {}))
 }
@@ -67,7 +58,7 @@ async fn authorize(
     method: &str,
 ) -> Result<(), V2Error> {
     let Some(p) = ext.get::<Principal>() else {
-        return extra::require_local_owner(ext, headers);
+        return require_local_owner(ext, headers);
     };
     if path == "/v2/remote/me"
         || (method == "DELETE" && path.strip_prefix("/v2/remote/grants/") == Some(&p.grant.id))
@@ -104,65 +95,36 @@ pub(super) async fn me(ext: Extensions) -> V2Res<pb::RemoteGrant> {
             }),
     ))
 }
-pub(super) async fn status(State(st): State<SharedState>) -> V2Res<pb::RemoteStatus> {
-    Ok(Json(manager(&st)?.status().await))
-}
-pub(super) async fn diagnose(State(st): State<SharedState>) -> V2Res<pb::RemoteStatus> {
+ep!(status(st) -> pb::RemoteStatus {
+    manager(&st)?.status().await
+});
+ep!(diagnose(st) -> pb::RemoteStatus {
     let m = manager(&st)?;
     m.diagnose().await.map_err(failure)?;
-    Ok(Json(m.status().await))
-}
-pub(super) async fn configure(
-    State(st): State<SharedState>,
-    ext: Extensions,
-    Json(s): Json<pb::RemoteSettings>,
-) -> V2Res<pb::RemoteStatus> {
+    m.status().await
+});
+ep!(configure(st, extensions ext, json s: pb::RemoteSettings) -> pb::RemoteStatus {
     if ext.get::<Principal>().is_some() && !s.registration_key.is_empty() {
         return Err(denied());
     }
-    Ok(Json(
-        manager(&st)?
-            .configure(s, ext.get::<Principal>())
-            .await
-            .map_err(failure)?,
-    ))
-}
+    manager(&st)?.configure(s, ext.get::<Principal>()).await.map_err(failure)?
+});
 fn caller(ext: &Extensions) -> Result<&str, V2Error> {
     ext.get::<Principal>()
         .map(|p| p.session.as_str())
         .ok_or_else(denied)
 }
-pub(super) async fn challenge(
-    State(st): State<SharedState>,
-    ext: Extensions,
-) -> V2Res<pb::RemoteUnlock> {
-    Ok(Json(
-        manager(&st)?
-            .unlock(caller(&ext)?, None)
-            .await
-            .map_err(failure)?,
-    ))
-}
-pub(super) async fn unlock(
-    State(st): State<SharedState>,
-    ext: Extensions,
-    Json(r): Json<pb::RemoteUnlock>,
-) -> V2Res<pb::RemoteUnlock> {
-    Ok(Json(
-        manager(&st)?
-            .unlock(caller(&ext)?, Some(&r.challenge))
-            .await
-            .map_err(failure)?,
-    ))
-}
-pub(super) async fn lock(State(st): State<SharedState>, ext: Extensions) -> V2Res<pb::RemoteEmpty> {
+ep!(challenge(st, extensions ext) -> pb::RemoteUnlock {
+    manager(&st)?.unlock(caller(&ext)?, None).await.map_err(failure)?
+});
+ep!(unlock(st, extensions ext, json r: pb::RemoteUnlock) -> pb::RemoteUnlock {
+    manager(&st)?.unlock(caller(&ext)?, Some(&r.challenge)).await.map_err(failure)?
+});
+ep!(lock(st, extensions ext) -> pb::RemoteEmpty {
     manager(&st)?.lock(caller(&ext)?).await;
-    empty()
-}
-pub(super) async fn pair(
-    State(st): State<SharedState>,
-    Json(r): Json<pb::CreatePairingRequest>,
-) -> V2Res<pb::RemotePairing> {
+    pb::RemoteEmpty {}
+});
+ep!(pair(st, json r: pb::CreatePairingRequest) -> pb::RemotePairing {
     if let Some(scope) = r.scope.as_ref().and_then(|s| s.resource.as_ref()) {
         match scope {
             pb::remote_scope::Resource::SessionId(s) => {
@@ -176,46 +138,22 @@ pub(super) async fn pair(
             }
         }
     }
-    Ok(Json(manager(&st)?.issue(r).await.map_err(failure)?))
-}
-pub(super) async fn pairing(
-    State(st): State<SharedState>,
-    Path(id): Path<String>,
-) -> V2Res<pb::RemotePairing> {
-    Ok(Json(
-        manager(&st)?.pairing(&id, None).await.map_err(failure)?,
-    ))
-}
-pub(super) async fn approve(
-    State(st): State<SharedState>,
-    Path(id): Path<String>,
-    Json(r): Json<pb::ApprovePairingRequest>,
-) -> V2Res<pb::RemotePairing> {
-    Ok(Json(
-        manager(&st)?
-            .pairing(&id, Some(&r.request_id))
-            .await
-            .map_err(failure)?,
-    ))
-}
-pub(super) async fn cancel(
-    State(st): State<SharedState>,
-    Path(id): Path<String>,
-) -> V2Res<pb::RemoteEmpty> {
+    manager(&st)?.issue(r).await.map_err(failure)?
+});
+ep!(pairing(st, path id) -> pb::RemotePairing {
+    manager(&st)?.pairing(&id, None).await.map_err(failure)?
+});
+ep!(approve(st, path id, json r: pb::ApprovePairingRequest) -> pb::RemotePairing {
+    manager(&st)?.pairing(&id, Some(&r.request_id)).await.map_err(failure)?
+});
+ep!(cancel(st, path id) -> pb::RemoteEmpty {
     manager(&st)?.cancel(&id).await;
-    empty()
-}
-pub(super) async fn devices(
-    State(st): State<SharedState>,
-    axum::extract::Query(q): axum::extract::Query<super::QMap>,
-) -> V2Res<pb::RemoteDevices> {
-    let req: pb::ListRemoteDevicesRequest = super::query_request(&[], &q)?;
+    pb::RemoteEmpty {}
+});
+ep!(devices(st, query req: pb::ListRemoteDevicesRequest) -> pb::RemoteDevices {
     let (grants, page) = super::paginate(manager(&st)?.devices().await, &req.page)?;
-    Ok(Json(pb::RemoteDevices {
-        grants,
-        page: Some(page),
-    }))
-}
+    pb::RemoteDevices { grants, page: Some(page) }
+});
 pub(super) async fn revoke(
     ext: Extensions,
     State(st): State<SharedState>,

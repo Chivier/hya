@@ -1,51 +1,41 @@
-//! `/v2` interactions, messages, MCP, MCP session leases, bundle APIs, PTY runtime+WS, and relay control.
+//! `/v2` interactions, messages, bundle APIs, PTY runtime+WS, and relay control.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::convert::Infallible;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
-use std::net::SocketAddr;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
-use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures::{SinkExt, Stream, StreamExt, stream};
+use futures::{SinkExt, StreamExt};
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
-use hya_native_v3_wire::domain::{
-    MessageId, MessageProjection, PartId, Role, SessionId, TodoItem, TodoStatus,
-};
+use hya_native_v3_wire::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{RwLock, broadcast, oneshot};
 
 use crate::app::pending::{PermissionReply, PermissionRequestView, QuestionRequestView};
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
-    RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, SessionEngine,
-};
-use crate::plugin::mcp::{
-    McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager,
 };
 use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
 use crate::server::session_cache::MessagesQueryKey;
-use crate::server::{Origin, ServerState, SharedState, lock};
-use crate::tool::ToolPermission;
-use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
+use crate::server::{ServerState, SharedState};
+use crate::tool::permission_batch::GrantId;
 
-use super::convert::{message as msg_info, to_pb_value, to_struct};
+use super::access::require_local_owner;
+use super::convert::{message as msg_info, session_grant, to_pb_value, to_struct, todo_list};
+use super::visitor_sandbox::Sandbox;
 use super::{
     Json, QMap, V2Error, V2Res, drain, enum_i32, ep, paginate, parse_session, scope_directory,
 };
@@ -65,11 +55,7 @@ pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
     items.extend(drain::pending_interactions(st, None).await);
     items
 }
-pub(super) async fn list_interactions(
-    State(st): State<SharedState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::ListInteractionsResponse> {
-    let req: pb::ListInteractionsRequest = super::query_request(&[], &q)?;
+ep!(list_interactions(st, query req: pb::ListInteractionsRequest) -> pb::ListInteractionsResponse {
     let want_s = (!req.session.is_empty())
         .then(|| parse_session(&req.session))
         .transpose()?;
@@ -110,11 +96,11 @@ pub(super) async fn list_interactions(
         items.extend(drain::pending_interactions(&st, want_t).await);
     }
     let (interactions, page) = paginate(items, &req.page)?;
-    Ok(Json(pb::ListInteractionsResponse {
+    pb::ListInteractionsResponse {
         interactions,
         page: Some(page),
-    }))
-}
+    }
+});
 pub(super) async fn respond_interaction(
     State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
@@ -290,17 +276,6 @@ ep!(list_interaction_members(st, path id as "request", query req: pb::ListIntera
         other => other?,
     }
 });
-pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> pb::SessionGrant {
-    use {ApprovalScope as A, pb::ApprovalScope as P};
-    pb::SessionGrant {
-        id: id.0.to_string(),
-        session: session.to_string(),
-        tool_or_effect: g.tool_or_effect,
-        pattern: g.pattern,
-        remaining_budget: g.remaining_budget,
-        scope: enum_i32!(g.scope; A::Call => P::Call, A::Step => P::Step, A::Turn => P::Turn, A::Session => P::Session),
-    }
-}
 ep!(list_session_grants(st, query req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
     let s = parse_session(&req.session)?;
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
@@ -550,302 +525,6 @@ ep!(get_session_todo(st, path id) -> pb::TodoList {
     let p = st.require_proj_core(parse_session(&id)?).await?;
     todo_list(p.session.todos.as_deref().unwrap_or_default())
 });
-pub(crate) fn todo_list(items: &[TodoItem]) -> pb::TodoList {
-    use {TodoStatus as S, pb::TodoStatus as P};
-    pb::TodoList {
-        items: items
-            .iter()
-            .map(|i| pb::TodoItem {
-                id: i.id.clone(),
-                content: i.content.clone(),
-                status: enum_i32!(i.status; S::Pending => P::Pending, S::InProgress => P::InProgress, S::Blocked => P::Blocked, S::Completed => P::Completed),
-            })
-            .collect(),
-    }
-}
-
-// --- MCP & MCP Session Leases ---
-
-fn mcp_server_pb(
-    name: &str,
-    status: &McpStatus,
-    tools: Option<&Vec<String>>,
-) -> pb::McpServerStatus {
-    use pb::McpServerState as S;
-    let (state, error, auth_required) = match status {
-        McpStatus::Connecting => (S::Desired, String::new(), false),
-        McpStatus::Connected => (S::Connected, String::new(), false),
-        McpStatus::Disabled => (S::Disconnected, String::new(), false),
-        McpStatus::Failed { error } => (S::Failed, error.clone(), false),
-        McpStatus::NeedsAuth => (S::Desired, String::new(), true),
-        McpStatus::NeedsClientRegistration { error } => (S::Failed, error.clone(), true),
-    };
-    let tools = if matches!(status, McpStatus::Connected) {
-        tools.cloned().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    pb::McpServerStatus {
-        name: name.into(),
-        state: state as i32,
-        error,
-        auth_required,
-        tools,
-    }
-}
-async fn mcp_one(st: &ServerState, name: &str) -> pb::McpServerStatus {
-    let (s, t) = (st.mcp_control.status().await, st.mcp_control.tools().await);
-    mcp_server_pb(
-        name,
-        s.get(name).unwrap_or(&McpStatus::Disabled),
-        t.get(name),
-    )
-}
-ep!(mcp_status(st) -> pb::GetMcpStatusResponse {
-    let (s, t) = (st.mcp_control.status().await, st.mcp_control.tools().await);
-    pb::GetMcpStatusResponse { servers: s.iter().map(|(n, st)| mcp_server_pb(n, st, t.get(n))).collect() }
-});
-ep!(mcp_add(st, json req: pb::AddMcpServerRequest) -> pb::McpServerStatus {
-    let cfg = match req.transport {
-        Some(pb::add_mcp_server_request::Transport::Command(c)) => McpServerConfig {
-            command: std::iter::once(c.command).chain(c.args).collect(),
-            env: (!c.env.is_empty()).then(|| c.env.into_iter().collect()),
-            enabled: req.enabled,
-            ..McpServerConfig::default()
-        },
-        Some(pb::add_mcp_server_request::Transport::Url(u)) => McpServerConfig { url: Some(u.url), enabled: req.enabled, ..McpServerConfig::default() },
-        None => return Err(V2Error::invalid_argument("missing mcp transport")),
-    };
-    st.mcp_control
-        .upsert(req.name.clone(), cfg)
-        .await
-        .map_err(|e| if e.starts_with("duplicate tool name") { V2Error::unavailable(e) } else { V2Error::internal(e) })?;
-    mcp_one(&st, &req.name).await
-});
-async fn mcp_toggle(st: &ServerState, name: String, enable: bool) -> V2Res<pb::McpServerStatus> {
-    if !st
-        .mcp_control
-        .set_enabled(name.clone(), enable)
-        .await
-        .map_err(V2Error::unavailable)?
-    {
-        return Err(V2Error::not_found(format!("unknown mcp server: {name}")));
-    }
-    Ok(Json(mcp_one(st, &name).await))
-}
-macro_rules! mcp_eps {
-    (toggle: { $($f:ident = $en:expr;)* } stub: { $($sf:ident -> pb::$R:ident = $msg:expr;)* }) => {
-        $(pub(super) async fn $f(State(st): State<SharedState>, AxumPath(n): AxumPath<String>) -> V2Res<pb::McpServerStatus> { mcp_toggle(&st, n, $en).await })*
-        $(pub(super) async fn $sf(AxumPath(n): AxumPath<String>) -> V2Res<pb::$R> { let _ = &n; Err(V2Error::unavailable($msg(&n))) })*
-    };
-}
-mcp_eps! {
-    toggle: { mcp_connect = true; mcp_disconnect = false; }
-    stub: {
-        mcp_start_auth -> pb::StartMcpAuthResponse = |n: &str| format!("mcp oauth start is not wired for {n}");
-        mcp_complete_auth -> pb::McpServerStatus = |n: &str| format!("mcp oauth completion is not wired for {n}");
-        mcp_remove_auth -> pb::RemoveMcpAuthResponse = |_: &str| "mcp credential removal is not wired".to_owned();
-    }
-}
-
-static MCP_LEASES: LazyLock<Mutex<HashMap<SessionId, u64>>> = LazyLock::new(Default::default);
-static NEXT_MCP_LEASE: AtomicU64 = AtomicU64::new(0);
-struct McpLease {
-    engine: Arc<SessionEngine>,
-    id: SessionId,
-    seq: u64,
-    _peers: Vec<PreparedMcpServer>,
-}
-impl Drop for McpLease {
-    fn drop(&mut self) {
-        let mut l = lock(&MCP_LEASES);
-        if l.get(&self.id) == Some(&self.seq) {
-            l.remove(&self.id);
-            self.engine.set_session_mcp_sources(self.id, Vec::new());
-        }
-    }
-}
-pub(super) async fn http_open_mcp_session(
-    State(st): State<SharedState>,
-    ext: Extensions,
-    headers: HeaderMap,
-    Json(req): Json<pb::OpenMcpSessionRequest>,
-) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, V2Error> {
-    require_local_owner(&ext, &headers)?;
-    let s = open_mcp_session(st, req)
-        .await?
-        .map(|f| Ok(SseEvent::default().data(json!({"session": f.session}).to_string())));
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
-}
-async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, V2Error> {
-    if peer.url.is_empty() {
-        let bad = || {
-            V2Error::invalid_argument("expected a private hya ACP socket owned by the daemon user")
-        };
-        let p = Path::new(&peer.socket);
-        let dir = p.parent().ok_or_else(bad)?;
-        let starts = |path: &Path, pfx| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(pfx))
-        };
-        if dir.parent() != Some(Path::new("/tmp"))
-            || !starts(dir, "hya-acp-")
-            || !starts(p, "peer-")
-        {
-            return Err(bad());
-        }
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        let (dm, sm) = (
-            tokio::fs::symlink_metadata(dir).await.map_err(|_| bad())?,
-            tokio::fs::symlink_metadata(p).await.map_err(|_| bad())?,
-        );
-        if !dm.is_dir()
-            || dm.mode() & 0o077 != 0
-            || dm.uid() != uid
-            || !sm.file_type().is_socket()
-            || sm.uid() != uid
-        {
-            return Err(bad());
-        }
-        let stream = UnixStream::connect(p).await.map_err(|_| bad())?;
-        if stream.peer_cred().map_err(|_| bad())?.uid() != uid {
-            return Err(bad());
-        }
-        let (r, w) = stream.into_split();
-        return Ok(McpClient::new(r, w));
-    }
-    if !peer.socket.is_empty()
-        || !(peer.url.starts_with("http://") || peer.url.starts_with("https://"))
-    {
-        return Err(V2Error::invalid_argument(format!(
-            "MCP server `{}` needs either a socket or an http(s) url",
-            peer.name
-        )));
-    }
-    let hdrs: Vec<_> = peer
-        .headers
-        .iter()
-        .map(|h| (h.name.clone(), h.value.clone()))
-        .collect();
-    let invalid = |e| V2Error::invalid_argument(format!("MCP server `{}`: {e}", peer.name));
-    match peer.transport.as_str() {
-        "" | "http" => McpClient::connect_streamable_http(peer.url.clone(), &hdrs).map_err(invalid),
-        "sse" => {
-            // A streamable client checks the url and headers without connecting,
-            // so a failed SSE connect below is a startup failure, not bad input.
-            McpClient::connect_streamable_http(peer.url.clone(), &hdrs).map_err(invalid)?;
-            McpClient::connect_classic_sse(&peer.url, &hdrs)
-                .await
-                .map_err(|e| mcp_startup_failed(&peer.name, "connect", &e))
-        }
-        other => Err(V2Error::invalid_argument(format!(
-            "unknown MCP transport `{other}`"
-        ))),
-    }
-}
-
-/// A valid MCP peer that could not start. Clients may show only this message,
-/// so it names the server and the failing phase. It never includes the url or
-/// header values, which can carry credentials.
-fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> V2Error {
-    V2Error::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
-}
-pub(super) async fn open_mcp_session(
-    st: SharedState,
-    req: pb::OpenMcpSessionRequest,
-) -> Result<impl Stream<Item = pb::OpenMcpSessionResponse> + Send + use<>, V2Error> {
-    if req.session.is_empty() && req.peers.is_empty() {
-        return Err(V2Error::invalid_argument("MCP peers required"));
-    }
-    if req.session.is_empty()
-        && (!Path::new(&req.workdir).is_absolute()
-            || !tokio::fs::metadata(&req.workdir)
-                .await
-                .is_ok_and(|m| m.is_dir()))
-    {
-        return Err(V2Error::invalid_argument(
-            "absolute workdir or an existing session required",
-        ));
-    }
-    let (mut names, mut peers, mut sources) = (HashSet::new(), Vec::new(), Vec::new());
-    for peer in req.peers {
-        if !bridge::valid_server_name(&peer.name) || !names.insert(peer.name.clone()) {
-            return Err(V2Error::invalid_argument(
-                "MCP names must be distinct namespace segments",
-            ));
-        }
-        let client = connect_mcp_peer(&peer).await?;
-        let prep = manager::prepare_peer(peer.name.clone(), client)
-            .await
-            .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
-        let exports = prep
-            .tools_with_effects()
-            .iter()
-            .map(|(tool, effects)| {
-                let name = tool.name();
-                RuntimeSourceExport::tool(name, name, Vec::new(), tool.clone(), ToolPermission::Mcp)
-                    .with_effect_selector(effects.clone())
-            })
-            .collect();
-        sources.push(
-            RuntimeSource::new(
-                RuntimeSourceId::new(RuntimeSourceKind::Mcp, peer.name),
-                [0; 32],
-                Arc::new(()),
-                exports,
-            )
-            .with_resources(prep.resources()),
-        );
-        peers.push(prep);
-    }
-    let session = if req.session.is_empty() {
-        let creq = pb::CreateSessionRequest {
-            workdir: Some(req.workdir),
-            model: req.model,
-            ephemeral: req.ephemeral,
-            temp_chat: req.temp_chat,
-            ..Default::default()
-        };
-        let Json(c) = super::core::create_session(State(st.clone()), Json(creq)).await?;
-        c.session
-            .ok_or_else(|| V2Error::invalid_argument("missing created session"))?
-            .id
-    } else {
-        st.require_proj(parse_session(&req.session)?).await?;
-        req.session
-    };
-    let (id, seq) = (
-        parse_session(&session)?,
-        NEXT_MCP_LEASE.fetch_add(1, Ordering::Relaxed),
-    );
-    {
-        let mut l = lock(&MCP_LEASES);
-        st.engine.set_session_mcp_sources(id, sources);
-        l.insert(id, seq);
-    }
-    let (lease, closed) = (
-        McpLease {
-            engine: st.engine.clone(),
-            id,
-            seq,
-            _peers: peers,
-        },
-        st.streams.closed(),
-    );
-    Ok(
-        stream::once(async move { pb::OpenMcpSessionResponse { session } }).chain(
-            stream::once(async move {
-                closed.await;
-                drop(lease);
-                None
-            })
-            .filter_map(futures::future::ready),
-        ),
-    )
-}
-
 // --- Bundle API ---
 
 pub(super) fn decode_bundle_body(bytes: &[u8]) -> Result<Value, BundleApiError> {
@@ -877,11 +556,7 @@ fn bundle_err_resp(e: BundleApiError) -> Response {
     }
     r
 }
-pub(super) async fn list_bundle_apis(
-    State(st): State<SharedState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::ListBundleApisResponse> {
-    let req: pb::ListBundleApisRequest = super::query_request(&[], &q)?;
+ep!(list_bundle_apis(st, query req: pb::ListBundleApisRequest) -> pb::ListBundleApisResponse {
     let pub_apis = match super::scope_session(&st, &req.session).await? {
         Some(s) => st.engine.session_bundle_apis(s).await?,
         None => {
@@ -909,8 +584,8 @@ pub(super) async fn list_bundle_apis(
         })
         .collect();
     apis.sort_unstable_by(|a, b| a.bundle.cmp(&b.bundle).then_with(|| a.api.cmp(&b.api)));
-    Ok(Json(pb::ListBundleApisResponse { apis }))
-}
+    pb::ListBundleApisResponse { apis }
+});
 pub(super) async fn invoke_session_bundle(
     State(st): State<SharedState>,
     AxumPath((id, b, _)): AxumPath<(String, String, String)>,
@@ -1033,7 +708,7 @@ struct VisitorPty {
     revision: u64,
     session: String,
     revoked: tokio_util::sync::CancellationToken,
-    sandbox: super::remote::visitor::sandbox::Sandbox,
+    sandbox: Sandbox,
 }
 struct PtySession {
     owner: Option<(String, u64, String)>,
@@ -1220,7 +895,7 @@ pub(super) async fn visitor_pty(
     cwd: std::path::PathBuf,
     p: &super::remote::Principal,
 ) -> V2Res<pb::PtySession> {
-    let sandbox = super::remote::visitor::sandbox::Sandbox::prepare(cwd.clone())
+    let sandbox = Sandbox::prepare(cwd.clone())
         .await
         .map_err(|_| V2Error::failed_precondition("visitor sandbox unavailable"))?;
     if !p.valid() || !p.grant.allow_shell {
@@ -1469,34 +1144,6 @@ async fn pty_ws_loop(st: SharedState, id: String, cursor: Option<i64>, sock: Web
 
 // --- Relay Control ---
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct GrpcPeer(pub(crate) SocketAddr);
-pub(super) fn check_loopback(
-    relay: bool,
-    peer: Option<SocketAddr>,
-    headers: Option<&HeaderMap>,
-) -> Result<(), &'static str> {
-    if relay {
-        Err("relay control is loopback-only: refused for relay request")
-    } else if peer.is_none() {
-        Err("relay control is loopback-only: unknown client address")
-    } else if !peer.is_some_and(|p| p.ip().is_loopback()) {
-        Err("relay control is loopback-only: non-loopback client")
-    } else if headers.is_some_and(|h| h.contains_key("origin") || h.contains_key("sec-fetch-site"))
-    {
-        Err("relay control is refused for browser requests")
-    } else {
-        Ok(())
-    }
-}
-pub(super) fn require_local_owner(ext: &Extensions, h: &HeaderMap) -> Result<(), V2Error> {
-    let peer = ext
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0)
-        .or_else(|| ext.get::<GrpcPeer>().map(|p| p.0));
-    check_loopback(Origin::of(ext) == Origin::Relay, peer, Some(h))
-        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
-}
 fn relay_status_pb(s: RelayStatus) -> pb::RelayStatus {
     use {RelayState as R, pb::RelayState as P};
     let since = s.connected_since.and_then(|t| {

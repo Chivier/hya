@@ -35,16 +35,6 @@ use super::{
     query_request, request_scope, scope_session,
 };
 
-pub(crate) fn model_ref(reference: &str) -> Option<pb::ModelRef> {
-    let (provider, rest) = reference.split_once('/')?;
-    let (model, variant) = rest.split_once('#').map_or((rest, ""), |(m, v)| (m, v));
-    Some(pb::ModelRef {
-        provider_id: provider.into(),
-        model_id: model.into(),
-        variant: variant.into(),
-    })
-}
-
 pub(crate) async fn resolve_new_session_agent_model(
     st: &ServerState,
     scope: &CatalogScope,
@@ -113,7 +103,11 @@ pub(crate) async fn agent_rows(
         .map(|a| {
             let summary = pb::AgentSummary {
                 name: a.stable_id.into(),
-                model: a.model_policy.model.as_deref().and_then(model_ref),
+                model: a
+                    .model_policy
+                    .model
+                    .as_deref()
+                    .and_then(super::convert::model_ref),
                 description: a.description.unwrap_or_default().into(),
                 hidden: a.private,
             };
@@ -1191,7 +1185,7 @@ async fn model_binding(st: &ServerState, dir: &str, session: &str) -> Result<Tur
     st.require_session(s).await?;
     Ok(st
         .engine
-        .bind_session_runtime(s, &super::core::session_workdir(st, s).await?)
+        .bind_session_runtime(s, &super::session_workdir(st, s).await?)
         .await?)
 }
 async fn with_agent_effort(

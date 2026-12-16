@@ -81,16 +81,9 @@ pub(super) fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::Locat
         tui_web_build_id: st.tui_web_build_id(),
     }
 }
-pub(super) async fn location(
-    State(st): State<SharedState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::LocationInfo> {
-    let req: pb::GetLocationRequest = query_request(&[], &q)?;
-    Ok(Json(location_info(
-        &st,
-        request_scope(&req.directory)?.as_deref(),
-    )))
-}
+ep!(location(st, query req: pb::GetLocationRequest) -> pb::LocationInfo {
+    location_info(&st, request_scope(&req.directory)?.as_deref())
+});
 pub(super) async fn reload_server(
     State(st): State<SharedState>,
     body: axum::body::Bytes,
@@ -712,7 +705,7 @@ pub(super) async fn hydrate_tui(
                 msgs,
                 more,
                 cur,
-                Some(extra::todo_list(
+                Some(convert::todo_list(
                     p.session.todos.as_deref().unwrap_or_default(),
                 )),
             )
@@ -945,14 +938,10 @@ fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>,
     Ok(items)
 }
 
-pub(super) async fn get_vcs_status(
-    State(st): State<SharedState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::VcsStatus> {
-    let req: pb::GetVcsStatusRequest = query_request(&[], &q)?;
+ep!(get_vcs_status(st, query req: pb::GetVcsStatusRequest) -> pb::VcsStatus {
     let w = scope_directory(&req.directory)?;
     check_trust(&st, &w.to_string_lossy())?;
-    let snap = tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
+    tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
         let branch = git_run(&w, &["branch", "--show-current"])
             .ok()
             .map(|s| s.trim().to_owned())
@@ -988,9 +977,8 @@ pub(super) async fn get_vcs_status(
         })
     })
     .await
-    .map_err(|e| V2Error::internal(format!("read VCS status: {e}")))??;
-    Ok(Json(snap))
-}
+    .map_err(|e| V2Error::internal(format!("read VCS status: {e}")))??
+});
 
 pub(super) async fn get_vcs_diff(
     State(st): State<SharedState>,
@@ -1182,7 +1170,7 @@ pub(super) async fn acp_session_defaults(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> V2Res<AcpSessionDefaultsResponse> {
-    extra::require_local_owner(request.extensions(), &headers)?;
+    super::access::require_local_owner(request.extensions(), &headers)?;
     let Json(req) =
         <Json<AcpSessionDefaultsRequest> as axum::extract::FromRequest<_>>::from_request(
             request, &st,
@@ -1216,7 +1204,7 @@ pub(super) async fn acp_session_defaults(
     modes.extend(binding.published_permission_modes());
     Ok(Json(AcpSessionDefaultsResponse {
         permission_mode,
-        model: catalog::model_ref(&model.to_string()),
+        model: convert::model_ref(&model.to_string()),
         modes: modes
             .into_iter()
             .map(catalog::permission_mode_summary)
@@ -2190,19 +2178,6 @@ pub(super) async fn revert_session(
 
 // --- Turns ---
 
-pub(crate) async fn session_workdir(
-    st: &ServerState,
-    session: SessionId,
-) -> Result<PathBuf, CoreError> {
-    st.store()
-        .read_projection_core(session)
-        .await?
-        .session
-        .workdir
-        .as_ref()
-        .map(PathBuf::from)
-        .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))
-}
 async fn session_agent(
     st: &ServerState,
     session: SessionId,

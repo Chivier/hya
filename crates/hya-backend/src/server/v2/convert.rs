@@ -18,7 +18,8 @@ use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as
 use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
 use hya_native_v3_wire::domain::{
     CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId,
-    PartId, ProjectId, Role, SessionId, SessionKind, TokenUsage, ToolPartState,
+    PartId, ProjectId, Role, SessionId, SessionKind, TodoItem, TodoStatus, TokenUsage,
+    ToolPartState,
 };
 use serde_json::Value as J;
 use tokio::sync::broadcast::{
@@ -32,6 +33,44 @@ use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
 use crate::server::{ServerState, SharedState};
+
+use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
+
+pub(crate) fn model_ref(reference: &str) -> Option<pb::ModelRef> {
+    let (provider, rest) = reference.split_once('/')?;
+    let (model, variant) = rest.split_once('#').map_or((rest, ""), |(m, v)| (m, v));
+    Some(pb::ModelRef {
+        provider_id: provider.into(),
+        model_id: model.into(),
+        variant: variant.into(),
+    })
+}
+
+pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> pb::SessionGrant {
+    use {ApprovalScope as A, pb::ApprovalScope as P};
+    pb::SessionGrant {
+        id: id.0.to_string(),
+        session: session.to_string(),
+        tool_or_effect: g.tool_or_effect,
+        pattern: g.pattern,
+        remaining_budget: g.remaining_budget,
+        scope: enum_i32!(g.scope; A::Call => P::Call, A::Step => P::Step, A::Turn => P::Turn, A::Session => P::Session),
+    }
+}
+
+pub(crate) fn todo_list(items: &[TodoItem]) -> pb::TodoList {
+    use {TodoStatus as S, pb::TodoStatus as P};
+    pb::TodoList {
+        items: items
+            .iter()
+            .map(|i| pb::TodoItem {
+                id: i.id.clone(),
+                content: i.content.clone(),
+                status: enum_i32!(i.status; S::Pending => P::Pending, S::InProgress => P::InProgress, S::Blocked => P::Blocked, S::Completed => P::Completed),
+            })
+            .collect(),
+    }
+}
 
 pub(crate) fn finish_reason(f: FinishReason) -> i32 {
     use pb::FinishReason as R;
@@ -154,10 +193,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
         parent: opt_str(s.parent.as_ref()),
         title: s.title.clone().unwrap_or_default(),
         agent: opt_str(s.agent.as_ref()),
-        model: s
-            .model
-            .as_ref()
-            .and_then(|m| super::catalog::model_ref(&m.to_string())),
+        model: s.model.as_ref().and_then(|m| model_ref(&m.to_string())),
         workdir: s.workdir.clone().unwrap_or_default(),
         time_created: timestamp(started_ms),
         time_updated: timestamp(updated_ms),
@@ -564,7 +600,7 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             cost: *cost,
         }),
         Event::TodosUpdated { todos, .. } => P::TodoUpdated(pb::TodoUpdated {
-            items: super::extra::todo_list(todos).items,
+            items: todo_list(todos).items,
         }),
         Event::SessionReverted { message, files, .. } => P::SessionReverted(pb::SessionReverted {
             message_id: message.to_string(),
@@ -1452,7 +1488,7 @@ fn session_list_item(n: SessionListNotice) -> StreamItem {
 fn grant_frame(e: SessionGrantChange) -> pb::StreamFrame {
     use pb::SessionGrantChange as G;
     let change = enum_i32!(e.kind; GK::Created => G::Created, GK::Revoked => G::Revoked, GK::Exhausted => G::Exhausted, GK::Updated => G::Updated);
-    let grant = Some(super::extra::session_grant(e.session, e.id, e.grant));
+    let grant = Some(session_grant(e.session, e.id, e.grant));
     notice_frame(
         &e.session.to_string(),
         P::SessionGrantChanged(pb::SessionGrantChanged { grant, change }),
