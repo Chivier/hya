@@ -703,19 +703,18 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
                 let mut list = store.list_sessions().await?;
                 list.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-                let mut fb = None;
+                let mut matched = None;
                 for row in list {
                     let p = store.read_projection_shared(row.session).await?;
                     if p.session.parent.is_some() || p.session.archived_at_millis().is_some() {
                         continue;
                     }
                     if p.session.workdir.as_deref() == Some(cwd.as_str()) {
-                        fb = Some(row.session);
+                        matched = Some(row.session);
                         break;
                     }
-                    fb.get_or_insert(row.session);
                 }
-                Some(fb.context("no active session found to --continue")?)
+                Some(matched.context("no active session found to --continue")?)
             } else {
                 None
             };
