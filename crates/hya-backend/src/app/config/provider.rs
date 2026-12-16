@@ -358,6 +358,17 @@ pub fn models_path_from_report(cfg: &Path, r: &EffectiveConfigReport) -> PathBuf
     )
 }
 
+pub(super) fn models_path(cfg: &Path) -> anyhow::Result<PathBuf> {
+    Ok(models_path_from_report(
+        cfg,
+        &super::load_existing_layers(cfg, &[])?,
+    ))
+}
+
+pub(crate) fn active_models_path() -> anyhow::Result<PathBuf> {
+    models_path(&active_config_path())
+}
+
 pub(super) fn parse_models(raw: &str) -> anyhow::Result<ModelsFile> {
     let m: ModelsFile = parse_toml_err(raw, "hya models.toml")?;
     ensure!(
@@ -1748,7 +1759,7 @@ pub(crate) async fn probe_provider(
         SavedProviderKey::Keep => {
             // Use the same account, headers and endpoint as live discovery
             // when previewing the current provider with its saved credentials.
-            let models = load_models_at(&super::active_models_path()?)?;
+            let models = load_models_at(&active_models_path()?)?;
             if let Some(existing) = models.providers.get(id).filter(|e| e.enabled)
                 && let (known_kind, known_url) = existing.endpoint(id)?
                 && known_url.trim_end_matches('/') == url
@@ -2318,6 +2329,23 @@ pub(crate) struct ProbeAccountTarget {
     pub(crate) proxy: Option<String>,
 }
 
+fn account_store(path: Option<&Path>) -> Option<Arc<CachedAuth>> {
+    path.map(Path::to_path_buf)
+        .or_else(crate::app::auth::auth_file_path)
+        .map(cached_auth_file)
+}
+
+fn account_providers(path: Option<&Path>, expand: bool) -> anyhow::Result<Vec<ParsedProvider>> {
+    let file = match path {
+        Some(path) => load_models_at(path)?,
+        None => match active_models_path() {
+            Ok(path) => load_models_at(&path)?,
+            Err(_) => ModelsFile::default(),
+        },
+    };
+    resolve_providers_filtered(&file, None, None, expand)
+}
+
 pub(crate) fn merged_provider_accounts(
     auth_file: Option<&Path>,
     models_file: Option<&Path>,
@@ -2326,102 +2354,76 @@ pub(crate) fn merged_provider_accounts(
     if let Some(p) = provider_filter {
         crate::app::auth::validate_provider_id(p)?;
     }
-    let models = match models_file {
-        Some(path) => load_models_at(path)?,
-        None => match super::active_models_path() {
-            Ok(path) => load_models_at(&path)?,
-            Err(_) => ModelsFile::default(),
-        },
-    };
-    let mut parsed_map: BTreeMap<String, ParsedProvider> = BTreeMap::new();
-    for p in resolve_providers_filtered(&models, None, None, false)? {
-        parsed_map.insert(p.id.clone(), p);
-    }
-    let auth_map = match auth_file
-        .map(Path::to_path_buf)
-        .or_else(crate::app::auth::auth_file_path)
-    {
-        Some(path) => {
-            let cache = crate::app::auth::cached_auth_file(path);
-            match provider_filter {
-                Some(p) => {
-                    let metas = cache.accounts_meta(p, false)?;
-                    if metas.is_empty() {
-                        BTreeMap::new()
-                    } else {
-                        BTreeMap::from([(p.to_owned(), metas)])
-                    }
-                }
-                None => cache.all_accounts_meta(false)?,
+    let providers = account_providers(models_file, false)?;
+    let mut auth_map = match (account_store(auth_file), provider_filter) {
+        (None, _) => BTreeMap::new(),
+        (Some(cache), None) => cache.all_accounts_meta(false)?,
+        (Some(cache), Some(id)) => {
+            let saved = cache.accounts_meta(id, false)?;
+            if saved.is_empty() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(id.to_owned(), saved)])
             }
         }
-        None => BTreeMap::new(),
     };
-    let mut provider_ids: BTreeSet<String> = BTreeSet::new();
-    match provider_filter {
-        Some(p) => {
-            if auth_map.contains_key(p)
-                || parsed_map
-                    .get(p)
-                    .is_some_and(|cfg| !cfg.accounts.is_empty())
-            {
-                provider_ids.insert(p.to_owned());
-            }
+    // Keep the configured default URL even for providers with only saved accounts.
+    let mut sources = BTreeMap::new();
+    for p in providers {
+        if provider_filter.is_some_and(|id| id != p.id) {
+            continue;
         }
-        None => {
-            provider_ids.extend(auth_map.keys().cloned());
-            for (id, cfg) in &parsed_map {
-                if !cfg.accounts.is_empty() {
-                    provider_ids.insert(id.clone());
-                }
-            }
+        let saved = auth_map.remove(&p.id);
+        if saved.is_some() || !p.accounts.is_empty() {
+            sources.insert(
+                p.id,
+                (Some(p.base_url), p.accounts, saved.unwrap_or_default()),
+            );
         }
     }
-    let mut groups = Vec::with_capacity(provider_ids.len());
-    for pid in provider_ids {
-        let default_url = parsed_map
-            .get(&pid)
-            .map(|p| p.base_url.as_str())
-            .or_else(|| preset(&pid).map(|pr| pr.1));
-        let default_host = default_url.and_then(crate::app::auth::base_url_host);
-        let mut cands = Vec::new();
-        if let Some(metas) = auth_map.get(&pid) {
-            for m in metas {
-                cands.push(ProviderAccountCandidate {
-                    account_id: m.account_id.clone(),
-                    label: m.label.clone(),
-                    auth_kind: m.auth_kind.clone(),
-                    email: m.email.clone(),
-                    base_url_host: m.base_url_host.clone().or_else(|| default_host.clone()),
-                    active: m.active,
-                    signed_in: m.signed_in,
-                    expired: m.expired,
-                });
-            }
+    for (id, saved) in auth_map {
+        sources.insert(id, (None, Vec::new(), saved));
+    }
+    let mut groups = Vec::with_capacity(sources.len());
+    for (pid, (url, accounts, saved)) in sources {
+        let default_host = url
+            .as_deref()
+            .or_else(|| preset(&pid).map(|p| p.1))
+            .and_then(crate::app::auth::base_url_host);
+        let mut cands = Vec::with_capacity(saved.len() + accounts.len());
+        for m in saved {
+            cands.push(ProviderAccountCandidate {
+                account_id: m.account_id,
+                label: m.label,
+                auth_kind: m.auth_kind,
+                email: m.email,
+                base_url_host: m.base_url_host.or_else(|| default_host.clone()),
+                active: m.active,
+                signed_in: m.signed_in,
+                expired: m.expired,
+            });
         }
-        if let Some(cfg) = parsed_map.get(&pid) {
-            for acc in &cfg.accounts {
-                let signed_in = acc
-                    .api_key
+        for acc in accounts {
+            let signed_in = acc
+                .api_key
+                .as_deref()
+                .and_then(|raw| resolve_secret(raw).ok())
+                .is_some_and(|s| !s.trim().is_empty())
+                || is_local(&pid);
+            cands.push(ProviderAccountCandidate {
+                account_id: format!("cfg:{}", acc.label),
+                label: Some(acc.label),
+                auth_kind: "config_api".into(),
+                email: None,
+                base_url_host: acc
+                    .base_url
                     .as_deref()
-                    .and_then(|raw| resolve_secret(raw).ok())
-                    .is_some_and(|s| !s.trim().is_empty())
-                    || is_local(&pid);
-                cands.push(ProviderAccountCandidate {
-                    account_id: format!("cfg:{}", acc.label),
-                    label: Some(acc.label.clone()),
-                    auth_kind: "config_api".into(),
-                    email: None,
-                    base_url_host: acc
-                        .base_url
-                        .as_deref()
-                        .and_then(crate::app::auth::base_url_host)
-                        .or_else(|| default_host.clone()),
-                    active: false,
-                    signed_in,
-                    expired: false,
-                });
-            }
+                    .and_then(crate::app::auth::base_url_host)
+                    .or_else(|| default_host.clone()),
+                active: false,
+                signed_in,
+                expired: false,
+            });
         }
         groups.push((pid, cands));
     }
@@ -2438,119 +2440,98 @@ pub(crate) async fn resolve_probe_target(
     use crate::tool::host_runtime::HostError;
     crate::app::auth::validate_provider_id(provider)
         .map_err(|e| HostError::InvalidInput(e.to_string()))?;
-    let models = match models_file {
-        Some(path) => load_models_at(path),
-        None => match super::active_models_path() {
-            Ok(path) => load_models_at(&path),
-            Err(_) => Ok(ModelsFile::default()),
-        },
-    }
-    .map_err(|e| HostError::Internal(e.to_string()))?;
-    let parsed = resolve_providers_filtered(&models, None, None, true)
+    let parsed = account_providers(models_file, true)
         .map_err(|e| HostError::Internal(e.to_string()))?
         .into_iter()
         .find(|p| p.id == provider);
-    let provider_kind = parsed
-        .as_ref()
-        .map(|p| p.kind.clone())
-        .or_else(|| preset(provider).map(|pr| pr.0.to_owned()))
-        .unwrap_or_else(|| "openai".to_owned());
-    let default_base_url = parsed
-        .as_ref()
-        .map(|p| p.base_url.clone())
-        .or_else(|| preset(provider).map(|pr| pr.1.to_owned()));
-    let provider_headers = parsed
-        .as_ref()
-        .map(|p| p.headers.clone())
-        .unwrap_or_default();
-    let provider_proxy = parsed.as_ref().and_then(|p| p.proxy.clone());
-
-    let resolve_decl = |label: &str| -> Option<Result<ProbeAccountTarget, HostError>> {
-        let acc = parsed
-            .as_ref()?
-            .accounts
-            .iter()
-            .find(|a| a.label == label)?;
-        let Some(base_url) = acc.base_url.clone().or_else(|| default_base_url.clone()) else {
-            return Some(Err(HostError::InvalidInput(format!(
-                "provider `{provider}` account `cfg:{label}` has no base_url"
-            ))));
-        };
-        let credential = match acc.api_key.as_deref() {
-            Some(raw) => match resolve_secret(raw) {
-                Ok(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| RouteCredential::new(t.to_owned(), None))
-                }
-                Err(e) => return Some(Err(HostError::InvalidInput(e.to_string()))),
-            },
-            None => None,
-        };
-        let headers = merge_account_headers(provider_headers.iter().chain(&acc.headers));
-        Some(Ok(ProbeAccountTarget {
-            provider_id: provider.to_owned(),
-            kind: provider_kind.clone(),
-            base_url,
-            credential,
-            headers,
-            proxy: provider_proxy.clone(),
-        }))
+    let (kind, base, headers, proxy, accounts) = match parsed {
+        Some(p) => (p.kind, Some(p.base_url), p.headers, p.proxy, p.accounts),
+        None => {
+            let preset = preset(provider);
+            (
+                preset.map_or("openai", |p| p.0).to_owned(),
+                preset.map(|p| p.1.to_owned()),
+                BTreeMap::new(),
+                None,
+                Vec::new(),
+            )
+        }
     };
-
-    if let Some(label) = account_ref.strip_prefix("cfg:") {
-        return resolve_decl(label).unwrap_or_else(|| {
-            Err(HostError::NotFound(format!(
-                "provider `{provider}` has no account `{account_ref}`"
-            )))
-        });
-    }
-
-    if let Some(path) = auth_file
-        .map(Path::to_path_buf)
-        .or_else(crate::app::auth::auth_file_path)
+    // A qualified label never consults saved accounts. Bare references try
+    // the saved id first, then the configured label if the id is absent.
+    let label = account_ref.strip_prefix("cfg:");
+    let saved = if label.is_none()
+        && let Some(cache) = account_store(auth_file)
     {
-        let cache = crate::app::auth::cached_auth_file(path);
         match cache.credential_for(provider, Some(account_ref), false) {
-            Ok(Some(entry)) => {
-                let (entry, credential) =
-                    resolve_saved_route(kinds, &cache, provider, entry, provider_proxy.as_deref())
-                        .await
-                        .map_err(map_oauth_err)
-                        .map_err(|e| HostError::Unavailable(e.to_string()))?;
-                let Some(base_url) = entry
-                    .base_url()
-                    .map(str::to_owned)
-                    .or_else(|| default_base_url.clone())
-                else {
-                    return Err(HostError::InvalidInput(format!(
-                        "provider `{provider}` account `{account_ref}` has no base_url"
-                    )));
-                };
-                let headers = merge_account_headers(provider_headers.iter().chain(entry.headers()));
-                return Ok(ProbeAccountTarget {
-                    provider_id: provider.to_owned(),
-                    kind: provider_kind,
-                    base_url,
-                    credential,
-                    headers,
-                    proxy: provider_proxy,
-                });
-            }
-            Ok(None) => {}
+            Ok(Some(entry)) => Some(
+                resolve_saved_route(kinds, &cache, provider, entry, proxy.as_deref())
+                    .await
+                    .map_err(map_oauth_err)
+                    .map_err(|e| HostError::Unavailable(e.to_string()))?,
+            ),
+            Ok(None) => None,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 return Err(HostError::PermissionDenied(e.to_string()));
             }
             Err(e) => return Err(HostError::Storage(e.to_string())),
         }
-    }
-
-    if let Some(res) = resolve_decl(account_ref) {
-        return res;
-    }
-
-    Err(HostError::NotFound(format!(
-        "provider `{provider}` has no account `{account_ref}`"
-    )))
+    } else {
+        None
+    };
+    let (base_url, credential, headers) = if let Some((entry, credential)) = saved {
+        let url = entry
+            .base_url()
+            .map(str::to_owned)
+            .or(base)
+            .ok_or_else(|| {
+                HostError::InvalidInput(format!(
+                    "provider `{provider}` account `{account_ref}` has no base_url"
+                ))
+            })?;
+        (
+            url,
+            credential,
+            merge_account_headers(headers.iter().chain(entry.headers())),
+        )
+    } else {
+        let label = label.unwrap_or(account_ref);
+        let acc = accounts
+            .into_iter()
+            .find(|a| a.label == label)
+            .ok_or_else(|| {
+                HostError::NotFound(format!(
+                    "provider `{provider}` has no account `{account_ref}`"
+                ))
+            })?;
+        let url = acc.base_url.or(base).ok_or_else(|| {
+            HostError::InvalidInput(format!(
+                "provider `{provider}` account `cfg:{label}` has no base_url"
+            ))
+        })?;
+        let credential = acc
+            .api_key
+            .as_deref()
+            .map(resolve_secret)
+            .transpose()
+            .map_err(|e| HostError::InvalidInput(e.to_string()))?
+            .and_then(|s| {
+                (!s.trim().is_empty()).then(|| RouteCredential::new(s.trim().to_owned(), None))
+            });
+        (
+            url,
+            credential,
+            merge_account_headers(headers.iter().chain(&acc.headers)),
+        )
+    };
+    Ok(ProbeAccountTarget {
+        provider_id: provider.to_owned(),
+        kind,
+        base_url,
+        credential,
+        headers,
+        proxy,
+    })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 use toml::Value as TV;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value, value};
 
 use crate::app::files::{atomic_replace, env_path, lock_for, stage_replace};
 use crate::app::provider_kinds::ProviderKinds;
@@ -22,9 +22,11 @@ use crate::plugin::{
     config::{PluginEntry, PluginSpec},
     mcp::McpServerConfig,
 };
-use crate::provider::{OAuthError, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
+mod effective;
+mod model_file;
 pub(crate) mod permissions_file;
 mod provider;
 mod redaction;
@@ -34,13 +36,16 @@ pub(crate) mod user_settings;
 pub(crate) use super::auth::validate_base_url;
 pub(crate) use redaction::redact_config_json;
 
+pub use effective::load_effective_config;
+pub use model_file::*;
 pub use permissions_file::*;
 pub(crate) use provider::{
-    DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, is_local as is_local_provider,
-    merged_provider_accounts, preset as provider_preset, probe_provider, rebuild_providers,
-    refresh_pending_catalogs, require_endpoint, resolve_probe_target, resolve_secret,
-    store_discovery, unavailable_bundles as unavailable_provider_bundles, unknown_kind,
-    update_pending, validated_proxy,
+    DiscoverMode, DiscoveryResult, ProviderRebuild, active_models_path, discover_raw,
+    is_local as is_local_provider, merged_provider_accounts, preset as provider_preset,
+    probe_provider, rebuild_providers, refresh_pending_catalogs, require_endpoint,
+    resolve_probe_target, resolve_secret, store_discovery,
+    unavailable_bundles as unavailable_provider_bundles, unknown_kind, update_pending,
+    validated_proxy,
 };
 pub use provider::{
     ParsedConfig, PendingCatalogDiscovery, models_path_from_report, parse, resolve,
@@ -148,7 +153,7 @@ pub(crate) struct AgentFileSettings {
 
 #[derive(Debug, Default)]
 pub struct EngineSettings {
-    pub(crate) startup_provider_kinds: Option<Arc<crate::app::provider_kinds::ProviderKinds>>,
+    pub(crate) startup_provider_kinds: Option<Arc<ProviderKinds>>,
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
@@ -957,91 +962,6 @@ pub(crate) fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()
     Ok(())
 }
 
-pub fn load_effective_config(
-    cfg: &Path,
-    roots: &[PathBuf],
-) -> anyhow::Result<EffectiveConfigReport> {
-    let mut r = load_existing_layers(cfg, roots)?;
-    if r.project_selected_preset().is_some() {
-        let path = permissions_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
-        r.validate_project_permission_preset(&PermissionsStore::open(path)?.snapshot())?;
-    }
-    add_external_bundles(cfg, &mut r)?;
-    let mut set = |path: &[&str], val: TV, env: &str| {
-        set_path(
-            &mut r.table,
-            &mut r.provenance,
-            path,
-            val,
-            CS::Env(env.into()),
-        );
-    };
-    for (key, env) in [
-        ("permissions_file", "HYA_PERMISSIONS_CONFIG"),
-        ("models_file", "HYA_MODELS_CONFIG"),
-    ] {
-        if let Some(path) = env_path(env) {
-            set(&[key], path.to_string_lossy().into_owned().into(), env);
-        }
-    }
-    if let Ok(m) = std::env::var("HYA_MODEL") {
-        set(&["default_model"], m.into(), "HYA_MODEL");
-    }
-    if let Ok(v) = std::env::var("HYA_TOKEN_ACCOUNTING")
-        && TokenAccountingMode::parse(&v).is_some()
-    {
-        set(
-            &["context", "token_accounting"],
-            v.into(),
-            "HYA_TOKEN_ACCOUNTING",
-        );
-    }
-    let ints: [(&str, &[&str], i64, i64); 4] = [
-        (
-            "HYA_COMPACT_MAX_CONTEXT",
-            &["context", "compact_max_context"],
-            0,
-            i64::from(u32::MAX),
-        ),
-        (
-            "HYA_PROVIDER_RETRY_MAX_ATTEMPTS",
-            &["provider_retry", "max_attempts"],
-            0,
-            i64::MAX,
-        ),
-        (
-            "HYA_PROVIDER_RETRY_BACKOFF_BASE_MS",
-            &["provider_retry", "backoff_base_ms"],
-            1,
-            i64::MAX,
-        ),
-        (
-            "HYA_PROVIDER_RETRY_BACKOFF_MAX_MS",
-            &["provider_retry", "backoff_max_ms"],
-            1,
-            i64::MAX,
-        ),
-    ];
-    for (env, path, min, max) in ints {
-        if let Ok(v) = std::env::var(env)
-            && let Ok(n) = v.trim().parse::<i64>()
-            && (min..=max).contains(&n)
-        {
-            set(path, n.into(), env);
-        }
-    }
-    if let Some(spec) = builtin_bundle_spec() {
-        set_builtin(
-            &mut r,
-            BuiltinBundleSelection::parse_spec(&spec)?,
-            CS::Env(BUILTIN_BUNDLES_ENV.into()),
-        )?;
-    }
-    r.settings.file = parse_config(&toml::to_string(&r.table)?)
-        .with_context(|| format!("load effective config for {}", cfg.display()))?;
-    Ok(r)
-}
-
 pub(crate) fn load_existing_layers(
     cfg: &Path,
     roots: &[PathBuf],
@@ -1300,25 +1220,6 @@ impl EffectiveConfigReport {
         }
         Ok(())
     }
-    pub(crate) fn validate(&self, cfg: &Path) -> anyhow::Result<()> {
-        self.validate_with_permissions(cfg, permissions_file::path_for_config(cfg)?)
-            .map(drop)
-    }
-    fn validate_with_permissions(
-        &self,
-        cfg: &Path,
-        path: PathBuf,
-    ) -> anyhow::Result<Arc<PermissionsFile>> {
-        (|| -> anyhow::Result<_> {
-            let s =
-                PermissionsStore::with_preset(path, self.settings.file.permission_preset.clone())?;
-            let permissions = s.snapshot();
-            self.validate_project_permission_preset(&permissions)?;
-            resolve_mcp(&self.settings.file)?;
-            Ok(permissions)
-        })()
-        .with_context(|| format!("validate effective config for {}", cfg.display()))
-    }
     pub(crate) fn apply_cli(
         &mut self,
         model: Option<String>,
@@ -1456,365 +1357,6 @@ pub(crate) fn set_value(t: &mut dyn TableLike, key: &str, new: impl Into<Value>)
     }
 }
 
-pub(crate) fn active_models_path() -> anyhow::Result<PathBuf> {
-    let cfg = active_config_path();
-    Ok(models_path_from_report(
-        &cfg,
-        &load_existing_layers(&cfg, &[])?,
-    ))
-}
-
-pub(crate) fn parse_models_document(
-    path: &Path,
-    raw: Option<String>,
-) -> Result<DocumentMut, ConfigEditError> {
-    let raw = raw.unwrap_or_else(|| provider::DEFAULT_MODELS_TOML.to_owned());
-    provider::parse_models(&raw).with_context(|| format!("load {}", path.display()))?;
-    raw.parse()
-        .map_err(|e| ConfigEditError::Io(anyhow::Error::from(e)))
-}
-
-pub(crate) fn validate_models_document(doc: &DocumentMut) -> Result<String, ConfigEditError> {
-    validate_models_document_for(doc, None, None)
-}
-
-/// Validates the enabled providers in `only`, or all of them when `only` is `None`.
-fn validate_models_document_for(
-    doc: &DocumentMut,
-    only: Option<&BTreeSet<String>>,
-    kinds: Option<&ProviderKinds>,
-) -> Result<String, ConfigEditError> {
-    let s = doc.to_string();
-    let entries = provider::parse_models(&s)
-        .and_then(|f| provider::resolve_providers_filtered(&f, None, only, false))
-        .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
-    if let Some(kinds) = kinds {
-        for p in entries {
-            p.validate_endpoints(kinds)
-                .map_err(ConfigEditError::Invalid)?;
-        }
-    }
-    Ok(s)
-}
-
-fn edit_models_locked<R>(
-    path: &Path,
-    kinds: Option<&ProviderKinds>,
-    f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
-) -> Result<R, ConfigEditError> {
-    let mut doc = parse_models_document(path, read_opt(path)?)?;
-    let (dirty, out) = f(&mut doc)?;
-    if dirty {
-        let s = validate_models_document_for(&doc, None, kinds)?;
-        save_doc(path, &s)?;
-    }
-    Ok(out)
-}
-
-fn edit_models<R>(
-    cfg: &Path,
-    kinds: Option<&ProviderKinds>,
-    f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
-) -> Result<R, ConfigEditError> {
-    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
-    let _lock = lock_for(&path)?;
-    edit_models_locked(&path, kinds, f)
-}
-
-/// Creates `[providers.<id>]` for an OAuth login when it is missing and leaves an
-/// existing entry untouched. Returns the entry's `kind` and `base_url`.
-pub fn ensure_oauth_provider(
-    cfg: &Path,
-    id: &str,
-    kind: &str,
-    url: &str,
-) -> anyhow::Result<(Option<String>, Option<String>)> {
-    let provider = edit_models(cfg, None, |doc| {
-        oauth_provider_entry(doc, id, kind, url, None)
-    })?;
-    Ok((provider.kind, provider.base_url))
-}
-
-/// Creates the entry when it is missing and sets its `proxy` when one is
-/// given. Returns whether the document changed, and the entry.
-fn oauth_provider_entry(
-    doc: &mut DocumentMut,
-    id: &str,
-    kind: &str,
-    url: &str,
-    proxy: Option<&str>,
-) -> Result<(bool, provider::ProviderConfig), ConfigEditError> {
-    let providers = table_at(doc.as_table_mut(), "providers")?;
-    let created = !providers
-        .get(id)
-        .is_some_and(|p| p.as_table_like().is_some());
-    if created {
-        let entry = table_at(providers, id)?;
-        set_value(entry, "kind", kind);
-        set_value(entry, "base_url", url);
-        entry.insert("models", value(Array::new()));
-    }
-    let mut changed = created;
-    if let Some(px) = proxy {
-        let entry = table_at(providers, id)?;
-        if entry.get("proxy").and_then(Item::as_str) != Some(px) {
-            set_value(entry, "proxy", px);
-            changed = true;
-        }
-    }
-    let provider = provider::parse_models(&doc.to_string())?
-        .providers
-        .remove(id)
-        .with_context(|| format!("read provider {id}"))?;
-    Ok((changed, provider))
-}
-
-pub(super) struct OAuthProviderConfig {
-    pub path: PathBuf,
-    pub kind: Option<String>,
-    pub base_url: Option<String>,
-    pub headers: BTreeMap<String, String>,
-    /// The entry's `proxy`, after this sign-in's change.
-    pub proxy: Option<String>,
-}
-
-/// The `proxy` configured for provider `id`, validated.
-///
-/// * `cfg` - the active `config.toml`, which locates `models.toml`.
-/// * `id` - provider id.
-pub(crate) fn configured_proxy(cfg: &Path, id: &str) -> anyhow::Result<Option<String>> {
-    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
-    let file = provider::load_models_at(&path)?;
-    validated_proxy(id, file.providers.get(id).and_then(|p| p.proxy.as_deref()))
-}
-
-pub(super) fn with_oauth_provider<R>(
-    cfg: &Path,
-    kinds: &super::provider_kinds::ProviderKinds,
-    id: &str,
-    kind: &str,
-    url: &str,
-    proxy: Option<&str>,
-    save_credential: impl FnOnce(
-        &OAuthProviderConfig,
-        Option<tempfile::NamedTempFile>,
-    ) -> Result<R, OAuthError>,
-) -> Result<(OAuthProviderConfig, R), OAuthError> {
-    let config_error = |e: anyhow::Error| OAuthError::Config(e.to_string());
-    let report = load_existing_layers(cfg, &[]).map_err(config_error)?;
-    let path = models_path_from_report(cfg, &report);
-    let _lock = lock_for(&path).map_err(config_error)?;
-    let mut doc = parse_models_document(&path, read_opt(&path).map_err(config_error)?)
-        .map_err(|e| config_error(e.into()))?;
-    let (created, provider) =
-        oauth_provider_entry(&mut doc, id, kind, url, proxy).map_err(|e| config_error(e.into()))?;
-    // A new or changed entry publishes the whole document, so validate all of it. An untouched
-    // entry leaves models.toml as is and runtime rebuilds only this provider, so validate it alone.
-    let only = (!created).then(|| BTreeSet::from([id.to_owned()]));
-    let body = validate_models_document_for(&doc, only.as_ref(), Some(kinds))
-        .map_err(|e| config_error(e.into()))?;
-    let pending = created
-        .then(|| stage_doc(&path, &body))
-        .transpose()
-        .map_err(config_error)?;
-    let provider_config = OAuthProviderConfig {
-        path,
-        kind: provider.effective_kind(id).map(str::to_owned),
-        base_url: provider.effective_base_url(id).map(str::to_owned),
-        headers: provider::expand_hdrs(&provider.headers, true).map_err(config_error)?,
-        proxy: validated_proxy(id, provider.proxy.as_deref()).map_err(config_error)?,
-    };
-    // Keep the models lock through credential save and publication or rollback.
-    let saved = save_credential(&provider_config, pending)?;
-    Ok((provider_config, saved))
-}
-
-/// Creates or updates `[providers.<id>]` with its kind and base URL.
-///
-/// * `url` - the base URL; empty removes `base_url`, for a kind that needs
-///   none.
-/// * `proxy` - `Some(url)` writes `proxy`, `Some("")` removes it, `None`
-///   leaves it as it is.
-/// * `kinds` - active protocols for checking the provider and its model overrides.
-pub fn upsert_provider_entry(
-    cfg: &Path,
-    id: &str,
-    kind: &str,
-    url: &str,
-    proxy: Option<&str>,
-    kinds: &ProviderKinds,
-) -> Result<bool, ConfigEditError> {
-    edit_models(cfg, Some(kinds), |doc| {
-        let ps = table_at(doc.as_table_mut(), "providers")?;
-        let created = !ps.contains_key(id);
-        let p = table_at(ps, id)?;
-        set_value(p, "kind", kind);
-        if url.is_empty() {
-            p.remove("base_url");
-        } else {
-            set_value(p, "base_url", url);
-        }
-        match proxy.map(str::trim) {
-            Some("") => {
-                p.remove("proxy");
-            }
-            Some(px) => set_value(p, "proxy", px),
-            None => {}
-        }
-        if !p.contains_key("models") {
-            p.insert("models", value(Array::new()));
-        }
-        Ok((true, created))
-    })
-}
-
-fn model_id_of(v: &Value) -> Option<&str> {
-    v.as_str()
-        .or_else(|| v.as_inline_table()?.get("id")?.as_str())
-        .map(str::trim)
-}
-
-fn provider_at<'a>(
-    doc: &'a mut DocumentMut,
-    id: &str,
-) -> Result<&'a mut dyn TableLike, ConfigEditError> {
-    doc.get_mut("providers")
-        .and_then(Item::as_table_like_mut)
-        .and_then(|p| p.get_mut(id))
-        .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| ConfigEditError::NotFound(format!("provider not configured: {id}")))
-}
-
-fn patch_model(e: &mut dyn TableLike, m: &ModelEntryOverride) -> anyhow::Result<()> {
-    match m.display_name.as_deref().map(str::trim) {
-        Some("") => {
-            e.remove("name");
-        }
-        Some(n) => set_value(e, "name", n),
-        None => {}
-    }
-    if m.context_limit.is_some() || m.output_limit.is_some() {
-        let lim = table_at(e, "limit")?;
-        for (k, v) in [("context", m.context_limit), ("output", m.output_limit)] {
-            match v {
-                Some(0) => {
-                    lim.remove(k);
-                }
-                Some(t) => set_value(lim, k, i64::from(t)),
-                None => {}
-            }
-        }
-        if lim.is_empty() {
-            e.remove("limit");
-        }
-    }
-    if let Some(r) = m.reasoning
-        && !(r && e.get("reasoning").and_then(Item::as_table_like).is_some())
-    {
-        set_value(e, "reasoning", r);
-    }
-    Ok(())
-}
-
-pub fn set_model_entry(
-    cfg: &Path,
-    pid: &str,
-    mid: &str,
-    meta: &ModelEntryOverride,
-) -> Result<(), ConfigEditError> {
-    edit_models(cfg, None, |doc| {
-        let p = provider_at(doc, pid)?;
-        if !p.contains_key("models") {
-            p.insert("models", value(Array::new()));
-        }
-        let ms = p.get_mut("models").context("missing models")?;
-        if let Some(t) = ms.as_table_like_mut() {
-            patch_model(table_at(t, mid)?, meta)?;
-        } else if let Some(ts) = ms.as_array_of_tables_mut() {
-            if let Some(e) = ts
-                .iter_mut()
-                .find(|e| e.get("id").and_then(Item::as_str).map(str::trim) == Some(mid))
-            {
-                patch_model(e, meta)?;
-            } else {
-                let mut e = Table::new();
-                e.insert("id", value(mid));
-                patch_model(&mut e, meta)?;
-                ts.push(e);
-            }
-        } else {
-            let arr = ms.as_array_mut().context("models must be an array")?;
-            let pos = arr.iter().position(|e| model_id_of(e) == Some(mid));
-            let mut e = pos
-                .and_then(|i| arr.get(i)?.as_inline_table().cloned())
-                .unwrap_or_else(|| {
-                    let mut t = InlineTable::new();
-                    t.insert("id", Value::from(mid));
-                    t
-                });
-            patch_model(&mut e, meta)?;
-            let val = if e.len() == 1 {
-                Value::from(mid)
-            } else {
-                Value::InlineTable(e)
-            };
-            match pos {
-                Some(i) => {
-                    arr.replace(i, val);
-                }
-                None => arr.push(val),
-            }
-        }
-        Ok((true, ()))
-    })
-}
-
-pub fn remove_model_entry(cfg: &Path, pid: &str, mid: &str) -> Result<bool, ConfigEditError> {
-    edit_models(cfg, None, |doc| {
-        let Some(ms) = provider_at(doc, pid)?.get_mut("models") else {
-            return Ok((false, false));
-        };
-        let r = if let Some(t) = ms.as_table_like_mut() {
-            t.remove(mid).is_some()
-        } else if let Some(ts) = ms.as_array_of_tables_mut() {
-            let idx: Vec<_> = ts
-                .iter()
-                .enumerate()
-                .filter_map(|(i, t)| {
-                    (t.get("id").and_then(Item::as_str).map(str::trim) == Some(mid)).then_some(i)
-                })
-                .collect();
-            for &i in idx.iter().rev() {
-                ts.remove(i);
-            }
-            !idx.is_empty()
-        } else {
-            let arr = ms.as_array_mut().context("models must be an array")?;
-            let n = arr.len();
-            arr.retain(|e| model_id_of(e) != Some(mid));
-            arr.len() != n
-        };
-        Ok((r, r))
-    })
-}
-
-pub(crate) fn remove_provider_entry(cfg: &Path, id: &str) -> Result<bool, ConfigEditError> {
-    // Match the models-then-auth lock order of with_oauth_provider.
-    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
-    let _lock = lock_for(&path)?;
-    let removed = edit_models_locked(&path, None, |doc| {
-        let r = doc
-            .get_mut("providers")
-            .and_then(Item::as_table_like_mut)
-            .and_then(|p| p.remove(id))
-            .is_some();
-        Ok((r, r))
-    })?;
-    super::auth::remove_token(id).map_err(anyhow::Error::from)?;
-    super::model_cache::remove_provider(id).map_err(anyhow::Error::from)?;
-    Ok(removed)
-}
-
 pub(crate) fn set_default_model(cfg: &Path, model: &str) -> Result<(), ConfigEditError> {
     let model = model.trim();
     if model.is_empty() {
@@ -1850,65 +1392,6 @@ pub(crate) fn provider_model_references(pid: &str) -> anyhow::Result<Vec<String>
         .filter(|(k, _)| *k != "providers")
         .for_each(|(k, v)| walk(v, k, &pre, &mut out));
     Ok(out)
-}
-
-/// Keep disabled providers and orphaned credentials reserved. OAuth can
-/// reuse a name only if the enabled entry uses the flow's own protocol.
-pub(crate) fn available_provider_id(
-    kinds: &ProviderKinds,
-    base: String,
-    reuse_kind: Option<&str>,
-) -> anyhow::Result<String> {
-    let models = provider::load_models_at(&active_models_path()?)?;
-    let saved: BTreeSet<_> = super::auth::list_tokens()?.into_iter().collect();
-    let available = |id: &str| match models.providers.get(id) {
-        None => !saved.contains(id),
-        Some(p) => {
-            p.enabled
-                && reuse_kind.is_some_and(|kind| {
-                    p.effective_kind(id)
-                        .and_then(|label| kinds.protocol(label))
-                        .is_some_and(|protocol| protocol.kind() == kind)
-                })
-        }
-    };
-    let mut id = base.clone();
-    let mut n = 2;
-    while !available(&id) {
-        let suffix = format!("-{n}");
-        // Provider ids are ASCII and at most 64 bytes.
-        id = format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())]);
-        n += 1;
-    }
-    Ok(id)
-}
-
-pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
-    provider::load_models_at(&active_models_path()?)?
-        .providers
-        .into_iter()
-        .filter(|(_, p)| p.enabled)
-        .map(|(id, p)| {
-            let (kind, url) = p.endpoint(&id)?;
-            let pk = provider::preset(&id).is_some_and(|(_, _, ks)| {
-                ks.iter()
-                    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-            });
-            Ok(ProviderDeclaration {
-                kind: kind.into(),
-                base_url: url.into(),
-                proxy: p
-                    .proxy
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty())
-                    .map(crate::provider::redact_proxy_url)
-                    .unwrap_or_default(),
-                inline_api_key: p.api_key.as_deref().map_or(pk, |k| !k.trim().is_empty()),
-                id,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
