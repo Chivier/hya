@@ -415,42 +415,19 @@ async fn account_resolution_switches_base_url_bearer_and_extra_headers() {
 #[tokio::test]
 async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() {
     // 1. 429 with Retry-After: 60 hits upstream once when skip_transient_retry = true.
-    let listener_429 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr_429 = listener_429.local_addr().unwrap();
     let hits_429 = Arc::new(AtomicUsize::new(0));
-    let hits_429_task = hits_429.clone();
-    let srv_429 = tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener_429.accept().await else {
-                break;
-            };
-            let hits = hits_429_task.clone();
-            tokio::spawn(async move {
-                let _ = http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(socket),
-                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                            let hits = hits.clone();
-                            async move {
-                                hits.fetch_add(1, Relaxed);
-                                req.into_body().collect().await.unwrap();
-                                Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(429)
-                                        .header("retry-after", "60")
-                                        .body(Full::new(hyper::body::Bytes::from_static(
-                                            b"rate limited",
-                                        )))
-                                        .unwrap(),
-                                )
-                            }
-                        }),
-                    )
-                    .await;
-            });
-        }
-    });
-    let url_429 = format!("http://127.0.0.1:{}/v1", addr_429.port());
+    let hits = hits_429.clone();
+    let (origin, srv_429) = test_server::spawn(move |req| async move {
+        hits.fetch_add(1, Relaxed);
+        req.into_body().collect().await.unwrap();
+        Response::builder()
+            .status(429)
+            .header("retry-after", "60")
+            .body(Full::new(Bytes::from_static(b"rate limited")))
+            .unwrap()
+    })
+    .await;
+    let url_429 = format!("{origin}/v1");
     let route_429 =
         HttpProvider::new_openai_chat("test", &url_429, None, ["model".to_owned()]).unwrap();
     let body = Bytes::from_static(b"{}");
@@ -483,50 +460,17 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
     srv_429.abort();
 
     // 2. 401 with skip_transient_retry = true still runs one OAuth refresh for that account.
-    let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr_401 = listener_401.local_addr().unwrap();
-    let srv_401 = tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener_401.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let _ = http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(socket),
-                        service_fn(
-                            move |req: hyper::Request<hyper::body::Incoming>| async move {
-                                let auth = req
-                                    .headers()
-                                    .get("authorization")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_owned);
-                                req.into_body().collect().await.unwrap();
-                                if auth.as_deref() == Some("Bearer fresh-token") {
-                                    Ok::<_, Infallible>(
-                                        Response::builder()
-                                            .status(200)
-                                            .body(Full::new(hyper::body::Bytes::from_static(b"ok")))
-                                            .unwrap(),
-                                    )
-                                } else {
-                                    Ok::<_, Infallible>(
-                                        Response::builder()
-                                            .status(401)
-                                            .body(Full::new(hyper::body::Bytes::from_static(
-                                                b"expired",
-                                            )))
-                                            .unwrap(),
-                                    )
-                                }
-                            },
-                        ),
-                    )
-                    .await;
-            });
+    let (origin, srv_401) = test_server::spawn(|req| async move {
+        let auth = test_server::authorization(&req);
+        req.into_body().collect().await.unwrap();
+        if auth.as_deref() == Some("Bearer fresh-token") {
+            test_server::reply(200, b"ok")
+        } else {
+            test_server::reply(401, b"expired")
         }
-    });
-    let url_401 = format!("http://127.0.0.1:{}/v1", addr_401.port());
+    })
+    .await;
+    let url_401 = format!("{origin}/v1");
     let current_token = Arc::new(Mutex::new("stale-token".to_owned()));
     let current_token_resolve = current_token.clone();
     let current_token_refresh = current_token.clone();
@@ -583,37 +527,16 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
 #[tokio::test]
 async fn host_encoder_cache_isolates_entries_per_account_and_base_url() {
     async fn spawn_ok_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
-        let hits_task = hits.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let hits = hits_task.clone();
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(
-                            TokioIo::new(socket),
-                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                                let hits = hits.clone();
-                                async move {
-                                    assert_eq!(req.headers()["x-tenant"], "account");
-                                    hits.fetch_add(1, Relaxed);
-                                    req.into_body().collect().await.unwrap();
-                                    Ok::<_, Infallible>(Response::new(Full::new(
-                                        hyper::body::Bytes::from_static(b""),
-                                    )))
-                                }
-                            }),
-                        )
-                        .await;
-                });
-            }
-        });
-        (format!("http://127.0.0.1:{}/v1", addr.port()), hits, handle)
+        let count = hits.clone();
+        let (origin, handle) = test_server::spawn(move |req| async move {
+            assert_eq!(req.headers()["x-tenant"], "account");
+            count.fetch_add(1, Relaxed);
+            req.into_body().collect().await.unwrap();
+            Response::new(Full::new(Bytes::new()))
+        })
+        .await;
+        (format!("{origin}/v1"), hits, handle)
     }
 
     struct CountingProtocol {

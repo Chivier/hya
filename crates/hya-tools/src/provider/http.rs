@@ -2109,126 +2109,28 @@ mod stream_tests {
         pump.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn retry_pins_account_and_never_sends_account_b_credential_to_endpoint_a() {
-        use futures::StreamExt as _;
-        use http_body_util::Full;
-        use hyper::{Response, server::conn::http1, service::service_fn};
-        use hyper_util::rt::TokioIo;
-        use std::convert::Infallible;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
+    fn retry_account(key: &str, token: impl Into<String>, endpoint: String) -> ResolvedAccount {
+        ResolvedAccount {
+            account_key: key.into(),
+            credential: Some(RouteCredential::new(token, None)),
+            session_headers: false,
+            base_url_override: Some(endpoint),
+            extra_headers: BTreeMap::new(),
+        }
+    }
 
-        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_a = listener_a.local_addr().unwrap();
-        let endpoint_a = format!("http://127.0.0.1:{}/v1", addr_a.port());
-        let endpoint_b = "http://127.0.0.1:1/v1".to_owned();
+    fn retry_provider(base: &str, max_attempts: usize) -> HttpProvider {
+        HttpProvider::new_openai_chat("openai", base, None, ["gpt-test".to_owned()])
+            .unwrap()
+            .with_retry(RetryConfig {
+                max_attempts,
+                backoff_base: Duration::from_millis(5),
+                backoff_max: Duration::from_millis(20),
+            })
+    }
 
-        let active = Arc::new(Mutex::new("1".to_owned()));
-        let seen_auth_a = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-        let hits_a = Arc::new(AtomicUsize::new(0));
-
-        let active_srv = active.clone();
-        let seen_srv = seen_auth_a.clone();
-        let hits_srv = hits_a.clone();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = listener_a.accept().await else {
-                    break;
-                };
-                let active = active_srv.clone();
-                let seen = seen_srv.clone();
-                let hits = hits_srv.clone();
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(
-                            TokioIo::new(socket),
-                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                                let active = active.clone();
-                                let seen = seen.clone();
-                                let hits = hits.clone();
-                                async move {
-                                    let auth = req
-                                        .headers()
-                                        .get("authorization")
-                                        .and_then(|v| v.to_str().ok())
-                                        .map(str::to_owned);
-                                    seen.lock().unwrap().push(auth);
-                                    let n = hits.fetch_add(1, Ordering::SeqCst);
-                                    if n == 0 {
-                                        // Simulate SetActiveAccount switching active slot from A ("1")
-                                        // to B ("2") while this request is in retry backoff.
-                                        *active.lock().unwrap() = "2".into();
-                                        Ok::<_, Infallible>(
-                                            Response::builder()
-                                                .status(429)
-                                                .body(Full::new(hyper::body::Bytes::from_static(
-                                                    b"rate limited",
-                                                )))
-                                                .unwrap(),
-                                        )
-                                    } else {
-                                        let sse = concat!(
-                                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok-from-a\"}}]}\n\n",
-                                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                                            "data: [DONE]\n\n"
-                                        );
-                                        Ok::<_, Infallible>(
-                                            Response::builder()
-                                                .status(200)
-                                                .header("content-type", "text/event-stream")
-                                                .body(Full::new(hyper::body::Bytes::from_static(
-                                                    sse.as_bytes(),
-                                                )))
-                                                .unwrap(),
-                                        )
-                                    }
-                                }
-                            }),
-                        )
-                        .await;
-                });
-            }
-        });
-
-        let active_res = active.clone();
-        let ep_a = endpoint_a.clone();
-        let ep_b = endpoint_b.clone();
-        let provider =
-            HttpProvider::new_openai_chat("openai", &endpoint_a, None, ["gpt-test".to_owned()])
-                .unwrap()
-                .with_retry(RetryConfig {
-                    max_attempts: 3,
-                    backoff_base: Duration::from_millis(5),
-                    backoff_max: Duration::from_millis(20),
-                })
-                .with_account_resolver(Arc::new(move |sel| {
-                    let active = active_res.clone();
-                    let ep_a = ep_a.clone();
-                    let ep_b = ep_b.clone();
-                    Box::pin(async move {
-                        let key = sel.unwrap_or_else(|| active.lock().unwrap().clone());
-                        match key.as_str() {
-                            "1" => Ok(ResolvedAccount {
-                                account_key: "1".into(),
-                                credential: Some(RouteCredential::new("sk-account-A", None)),
-                                session_headers: false,
-                                base_url_override: Some(ep_a),
-                                extra_headers: BTreeMap::new(),
-                            }),
-                            "2" => Ok(ResolvedAccount {
-                                account_key: "2".into(),
-                                credential: Some(RouteCredential::new("sk-account-B", None)),
-                                session_headers: false,
-                                base_url_override: Some(ep_b),
-                                extra_headers: BTreeMap::new(),
-                            }),
-                            other => Err(ProviderError::Http(format!("unknown account {other}"))),
-                        }
-                    })
-                }));
-
-        let req = CompletionRequest {
+    fn retry_request() -> CompletionRequest {
+        CompletionRequest {
             model: ModelRef::new("gpt-test"),
             messages: Vec::new(),
             tools: Vec::new(),
@@ -2239,14 +2141,64 @@ mod stream_tests {
             headers: BTreeMap::new(),
             account_selector: None,
             skip_transient_retry: false,
-        };
+        }
+    }
+
+    async fn read_reply(provider: &HttpProvider) {
+        use futures::StreamExt as _;
+
         let mut st = provider
-            .stream(req, SessionId::new(), MessageId::new())
+            .stream(retry_request(), SessionId::new(), MessageId::new())
             .await
             .unwrap();
         while let Some(ev) = st.next().await {
             ev.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn retry_pins_account_and_never_sends_account_b_credential_to_endpoint_a() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(Mutex::new("1".to_owned()));
+        let seen_auth_a = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let active_srv = active.clone();
+        let seen = seen_auth_a.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (origin, srv) = test_server::spawn(move |req| async move {
+            let auth = test_server::authorization(&req);
+            seen.lock().unwrap().push(auth);
+            if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Switch active slots while the original request is in retry backoff.
+                *active_srv.lock().unwrap() = "2".into();
+                test_server::reply(429, b"rate limited")
+            } else {
+                test_server::sse(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok-from-a\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ))
+            }
+        })
+        .await;
+        let endpoint_a = format!("{origin}/v1");
+        let endpoint_b = "http://127.0.0.1:1/v1".to_owned();
+
+        let provider = retry_provider(&endpoint_a, 3).with_account_resolver(Arc::new(move |sel| {
+            let active = active.clone();
+            let ep_a = endpoint_a.clone();
+            let ep_b = endpoint_b.clone();
+            Box::pin(async move {
+                let key = sel.unwrap_or_else(|| active.lock().unwrap().clone());
+                match key.as_str() {
+                    "1" => Ok(retry_account("1", "sk-account-A", ep_a)),
+                    "2" => Ok(retry_account("2", "sk-account-B", ep_b)),
+                    other => Err(ProviderError::Http(format!("unknown account {other}"))),
+                }
+            })
+        }));
+
+        read_reply(&provider).await;
         srv.abort();
 
         // Both the initial request and the retry after 429 must send account A's key
@@ -2263,97 +2215,34 @@ mod stream_tests {
 
     #[tokio::test]
     async fn oauth_401_refresh_pins_slot_and_aborts_if_base_url_changes() {
-        use futures::StreamExt as _;
-        use http_body_util::Full;
-        use hyper::{Response, server::conn::http1, service::service_fn};
-        use hyper_util::rt::TokioIo;
-        use std::convert::Infallible;
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let ep_a = format!("http://127.0.0.1:{}/v1", addr.port());
-        let ep_changed = format!("http://127.0.0.1:{}/v2-changed", addr.port());
-
         let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-        let seen_srv = seen_auth.clone();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let seen = seen_srv.clone();
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(
-                            TokioIo::new(socket),
-                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                                let seen = seen.clone();
-                                async move {
-                                    let auth = req
-                                        .headers()
-                                        .get("authorization")
-                                        .and_then(|v| v.to_str().ok())
-                                        .map(str::to_owned);
-                                    seen.lock().unwrap().push(auth.clone());
-                                    if auth.as_deref() == Some("Bearer tok-a-refreshed") {
-                                        let sse = concat!(
-                                            "data: {\"choices\":[{\"delta\":{\"content\":\"refreshed-ok\"}}]}\n\n",
-                                            "data: [DONE]\n\n"
-                                        );
-                                        Ok::<_, Infallible>(
-                                            Response::builder()
-                                                .status(200)
-                                                .header("content-type", "text/event-stream")
-                                                .body(Full::new(hyper::body::Bytes::from_static(
-                                                    sse.as_bytes(),
-                                                )))
-                                                .unwrap(),
-                                        )
-                                    } else {
-                                        Ok::<_, Infallible>(
-                                            Response::builder()
-                                                .status(401)
-                                                .body(Full::new(hyper::body::Bytes::from_static(
-                                                    b"expired",
-                                                )))
-                                                .unwrap(),
-                                        )
-                                    }
-                                }
-                            }),
-                        )
-                        .await;
-                });
+        let seen = seen_auth.clone();
+        let (origin, srv) = test_server::spawn(move |req| async move {
+            let auth = test_server::authorization(&req);
+            seen.lock().unwrap().push(auth.clone());
+            if auth.as_deref() == Some("Bearer tok-a-refreshed") {
+                test_server::sse(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"refreshed-ok\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                ))
+            } else {
+                test_server::reply(401, b"expired")
             }
-        });
+        })
+        .await;
+        let ep_a = format!("{origin}/v1");
+        let ep_changed = format!("{origin}/v2-changed");
 
-        // Subcase 1: active changes from "1" to "2" before 401 refresh; refresh must target
-        // pinned selector Some("1") and send slot 1's refreshed token, never slot 2's.
-        let active = Arc::new(Mutex::new("1".to_owned()));
-        let slot1_token = Arc::new(Mutex::new("tok-a-stale".to_owned()));
-        let slot1_url = Arc::new(Mutex::new(ep_a.clone()));
-        let refresh_selectors = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-
-        let make_provider = |active: Arc<Mutex<String>>,
-                             slot1_token: Arc<Mutex<String>>,
-                             slot1_url: Arc<Mutex<String>>,
-                             refresh_selectors: Arc<Mutex<Vec<Option<String>>>>,
-                             mutate_url: Option<String>| {
+        let make_provider = |mutate_url: Option<String>| {
+            let active = Arc::new(Mutex::new("1".to_owned()));
+            let token = Arc::new(Mutex::new("tok-a-stale".to_owned()));
+            let url = Arc::new(Mutex::new(ep_a.clone()));
+            let selectors = Arc::new(Mutex::new(Vec::new()));
             let active_r = active.clone();
-            let tok_r = slot1_token.clone();
-            let url_r = slot1_url.clone();
-            let tok_ref = slot1_token;
-            let url_ref = slot1_url;
-            let sel_ref = refresh_selectors;
-            let active_ref = active;
-            HttpProvider::new_openai_chat("openai", &ep_a, None, ["gpt-test".to_owned()])
-                .unwrap()
-                .with_retry(RetryConfig {
-                    max_attempts: 2,
-                    backoff_base: Duration::from_millis(5),
-                    backoff_max: Duration::from_millis(20),
-                })
+            let tok_r = token.clone();
+            let url_r = url.clone();
+            let sel_ref = selectors.clone();
+            let provider = retry_provider(&ep_a, 2)
                 .with_account_resolver(Arc::new(move |sel| {
                     let active = active_r.clone();
                     let tok = tok_r.clone();
@@ -2361,32 +2250,25 @@ mod stream_tests {
                     Box::pin(async move {
                         let key = sel.unwrap_or_else(|| active.lock().unwrap().clone());
                         match key.as_str() {
-                            "1" => Ok(ResolvedAccount {
-                                account_key: "1".into(),
-                                credential: Some(RouteCredential::new(
-                                    tok.lock().unwrap().clone(),
-                                    None,
-                                )),
-                                session_headers: false,
-                                base_url_override: Some(url.lock().unwrap().clone()),
-                                extra_headers: BTreeMap::new(),
-                            }),
-                            "2" => Ok(ResolvedAccount {
-                                account_key: "2".into(),
-                                credential: Some(RouteCredential::new("tok-b-secret", None)),
-                                session_headers: false,
-                                base_url_override: Some("http://127.0.0.1:1/v1".into()),
-                                extra_headers: BTreeMap::new(),
-                            }),
+                            "1" => Ok(retry_account(
+                                "1",
+                                tok.lock().unwrap().clone(),
+                                url.lock().unwrap().clone(),
+                            )),
+                            "2" => Ok(retry_account(
+                                "2",
+                                "tok-b-secret",
+                                "http://127.0.0.1:1/v1".into(),
+                            )),
                             other => Err(ProviderError::Http(format!("unknown {other}"))),
                         }
                     })
                 }))
                 .with_account_refresher(Arc::new(move |sel, _stale| {
-                    let tok = tok_ref.clone();
-                    let url = url_ref.clone();
+                    let tok = token.clone();
+                    let url = url.clone();
                     let sels = sel_ref.clone();
-                    let active = active_ref.clone();
+                    let active = active.clone();
                     let mutate_url = mutate_url.clone();
                     Box::pin(async move {
                         sels.lock().unwrap().push(sel);
@@ -2397,35 +2279,14 @@ mod stream_tests {
                         }
                         Ok(())
                     })
-                }))
+                }));
+            (provider, selectors)
         };
 
-        let provider = make_provider(
-            active,
-            slot1_token,
-            slot1_url,
-            refresh_selectors.clone(),
-            None,
-        );
-        let mk_req = || CompletionRequest {
-            model: ModelRef::new("gpt-test"),
-            messages: Vec::new(),
-            tools: Vec::new(),
-            system: None,
-            max_output_tokens: None,
-            temperature: None,
-            reasoning: None,
-            headers: BTreeMap::new(),
-            account_selector: None,
-            skip_transient_retry: false,
-        };
-        let mut st = provider
-            .stream(mk_req(), SessionId::new(), MessageId::new())
-            .await
-            .unwrap();
-        while let Some(ev) = st.next().await {
-            ev.unwrap();
-        }
+        // Subcase 1: active changes from "1" to "2" before 401 refresh; refresh must target
+        // pinned selector Some("1") and send slot 1's refreshed token, never slot 2's.
+        let (provider, refresh_selectors) = make_provider(None);
+        read_reply(&provider).await;
         assert_eq!(*refresh_selectors.lock().unwrap(), vec![Some("1".into())]);
         assert_eq!(
             *seen_auth.lock().unwrap(),
@@ -2438,15 +2299,9 @@ mod stream_tests {
         // Subcase 2: slot 1's base_url mutates during 401 refresh -> attempt must abort cleanly
         // without posting the refreshed credential to the stale endpoint.
         seen_auth.lock().unwrap().clear();
-        let provider2 = make_provider(
-            Arc::new(Mutex::new("1".to_owned())),
-            Arc::new(Mutex::new("tok-a-stale".to_owned())),
-            Arc::new(Mutex::new(ep_a.clone())),
-            Arc::new(Mutex::new(Vec::new())),
-            Some(ep_changed),
-        );
+        let (provider2, _) = make_provider(Some(ep_changed));
         let err = match provider2
-            .stream(mk_req(), SessionId::new(), MessageId::new())
+            .stream(retry_request(), SessionId::new(), MessageId::new())
             .await
         {
             Ok(_) => panic!("expected abort when pinned base_url changed during refresh"),
@@ -2469,3 +2324,6 @@ mod stream_tests {
 mod output_limit_tests;
 #[cfg(test)]
 mod shard_tests;
+
+#[cfg(test)]
+mod test_server;
