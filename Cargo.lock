@@ -1628,6 +1628,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
+ "hashlink",
  "hex",
  "http-body-util",
  "hya-api",

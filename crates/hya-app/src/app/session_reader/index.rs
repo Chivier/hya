@@ -1,16 +1,13 @@
-//! Derived HTTP responses and session ancestry. Projection replay remains the source of truth.
+//! Per-host metadata and ancestry. Never cache descendant costs, live busy
+//! state, a transport, or an engine handle in this index.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
-use axum::body::Bytes;
+use crate::app::{control::lock_unpoison as lock, service_storage::SessionQueries};
+use crate::{engine::TurnBinding, provider::ReasoningEffort};
 use hashlink::LinkedHashMap;
 use hya_api::v2 as pb;
-use hya_domain::domain::{MessageId, MessageProjection, ProjectId, Projection, SessionId};
-
-use super::{lock, with_lock};
-use crate::engine::TurnBinding;
-use crate::provider::ReasoningEffort;
-use hya_app::app::service_storage::SessionQueries;
+use hya_domain::domain::{ProjectId, Projection, SessionId};
 use hya_session::store::SessionInfo;
 
 fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -21,17 +18,17 @@ fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct SessionParents {
+pub struct SessionParents {
     parents: Arc<RwLock<HashMap<SessionId, Option<SessionId>>>>,
 }
 impl SessionParents {
-    pub(super) fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
+    pub fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
         if rlock(&self.parents).contains_key(&s) {
             return;
         }
         wlock(&self.parents).entry(s).or_insert(p);
     }
-    pub(super) fn forget_session(&self, s: SessionId) {
+    pub fn forget_session(&self, s: SessionId) {
         self.forget_sessions(&[s]);
     }
     pub(super) fn forget_sessions(&self, sessions: &[SessionId]) {
@@ -40,7 +37,7 @@ impl SessionParents {
             p.remove(s);
         }
     }
-    pub(super) fn fast_parent(
+    pub fn fast_parent(
         &self,
         store: &dyn SessionQueries,
         session: SessionId,
@@ -64,7 +61,7 @@ impl SessionParents {
         }
         None
     }
-    pub(super) async fn resolve_parent(
+    pub async fn resolve_parent(
         &self,
         store: &dyn SessionQueries,
         session: SessionId,
@@ -80,7 +77,7 @@ impl SessionParents {
     }
 }
 
-pub(super) type ScannedRow = (SessionInfo, Arc<Projection>);
+pub type ScannedRow = (SessionInfo, Arc<Projection>);
 
 const MAX_CACHED_SESSIONS: usize = 512;
 const MAX_CACHED_ROOT_META: usize = 256;
@@ -129,11 +126,11 @@ struct SessionMetadataCacheInner {
     sessions: LinkedHashMap<SessionId, (MetadataEpoch, SessionEntry)>,
 }
 
-/// These caches cover the same sessions, but use independent locks. Never
-/// hold a message lock while calling into the metadata cache or vice versa.
+/// Use one index for the lifetime of one application. Clear removed sessions
+/// when applying a placement change or a handoff.
 #[derive(Default)]
-pub(super) struct SessionCache {
-    messages: Mutex<MessageCacheInner>,
+pub struct SessionIndex {
+    pub parents: SessionParents,
     metadata: Mutex<SessionMetadataCacheInner>,
 }
 
@@ -149,22 +146,34 @@ fn trim<K: Eq + std::hash::Hash, V>(entries: &mut LinkedHashMap<K, V>, limit: us
     }
 }
 
-with_lock!(SessionCache, |c| &c.metadata => {
-    pub(super) fn get_effort_prefs(&self, epoch: MetadataEpoch) -> Option<Arc<EffortPrefs>> |g| {
-        g.effort_prefs.as_ref().filter(|(e, _)| *e == epoch).map(|(_, p)| Arc::clone(p))
+impl SessionIndex {
+    pub(super) fn get_effort_prefs(&self, epoch: MetadataEpoch) -> Option<Arc<EffortPrefs>> {
+        let g = lock(&self.metadata);
+        g.effort_prefs
+            .as_ref()
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, p)| Arc::clone(p))
     }
-    pub(super) fn put_effort_prefs(&self, epoch: MetadataEpoch, prefs: Arc<EffortPrefs>) |g| {
+    pub(super) fn put_effort_prefs(&self, epoch: MetadataEpoch, prefs: Arc<EffortPrefs>) {
+        let mut g = lock(&self.metadata);
         g.effort_prefs = Some((epoch, prefs));
     }
-    pub(super) fn get_root_meta(&self, epoch: MetadataEpoch, key: &RootKey) -> Option<CachedRootMeta> |g| {
+    pub(super) fn get_root_meta(
+        &self,
+        epoch: MetadataEpoch,
+        key: &RootKey,
+    ) -> Option<CachedRootMeta> {
+        let mut g = lock(&self.metadata);
         let entry = g.root_meta.to_back(key)?;
         (entry.epoch == epoch).then(|| entry.clone())
     }
-    pub(super) fn put_root_meta(&self, key: RootKey, meta: CachedRootMeta) |g| {
+    pub(super) fn put_root_meta(&self, key: RootKey, meta: CachedRootMeta) {
+        let mut g = lock(&self.metadata);
         g.root_meta.insert(key, meta);
         trim(&mut g.root_meta, MAX_CACHED_ROOT_META);
     }
-    pub(super) fn set_root_perm_mode(&self, epoch: MetadataEpoch, key: &RootKey, mode: String) |g| {
+    pub(super) fn set_root_perm_mode(&self, epoch: MetadataEpoch, key: &RootKey, mode: String) {
+        let mut g = lock(&self.metadata);
         if let Some(entry) = g.root_meta.get_mut(key)
             && entry.epoch == epoch
         {
@@ -172,23 +181,43 @@ with_lock!(SessionCache, |c| &c.metadata => {
         }
     }
 
-    pub(super) fn get_session(&self, epoch: MetadataEpoch, session: SessionId,
-        proj: &Arc<Projection>, times: SessionTimes, busy: bool) -> Option<pb::SessionInfo> |g| {
-        g.lookup(epoch, session, proj, times, || busy)
+    pub(super) fn get_session(
+        &self,
+        epoch: MetadataEpoch,
+        session: SessionId,
+        proj: &Arc<Projection>,
+        times: SessionTimes,
+    ) -> Option<pb::SessionInfo> {
+        let mut g = lock(&self.metadata);
+        g.lookup(epoch, session, proj, times)
     }
-    pub(super) fn get_sessions_batch(&self, epoch: MetadataEpoch, rows: &[&ScannedRow],
-        is_busy: impl Fn(SessionId) -> bool) -> Vec<Option<pb::SessionInfo>> |g| {
-        rows.iter().map(|(r, p)| {
-            let times = (r.started_millis, r.updated_millis);
-            g.lookup(epoch, r.session, p, times, || is_busy(r.session))
-        }).collect()
+    pub(super) fn get_sessions_batch(
+        &self,
+        epoch: MetadataEpoch,
+        rows: &[&ScannedRow],
+    ) -> Vec<Option<pb::SessionInfo>> {
+        let mut g = lock(&self.metadata);
+        rows.iter()
+            .map(|(r, p)| {
+                let times = (r.started_millis, r.updated_millis);
+                g.lookup(epoch, r.session, p, times)
+            })
+            .collect()
     }
-    pub(super) fn put_session(&self, epoch: MetadataEpoch, session: SessionId,
-        proj: &Arc<Projection>, times: SessionTimes, info: pb::SessionInfo) |g| {
-        g.sessions.insert(session, (epoch, SessionEntry::new(proj, times, info)));
+    pub(super) fn put_session(
+        &self,
+        epoch: MetadataEpoch,
+        session: SessionId,
+        proj: &Arc<Projection>,
+        times: SessionTimes,
+        info: pb::SessionInfo,
+    ) {
+        let mut g = lock(&self.metadata);
+        g.sessions
+            .insert(session, (epoch, SessionEntry::new(proj, times, info)));
         trim(&mut g.sessions, MAX_CACHED_SESSIONS);
     }
-});
+}
 
 impl SessionMetadataCacheInner {
     fn lookup(
@@ -197,7 +226,6 @@ impl SessionMetadataCacheInner {
         session: SessionId,
         proj: &Arc<Projection>,
         times: SessionTimes,
-        busy: impl FnOnce() -> bool,
     ) -> Option<pb::SessionInfo> {
         let (cached_epoch, entry) = self.sessions.to_back(&session)?;
         if *cached_epoch != epoch
@@ -207,46 +235,11 @@ impl SessionMetadataCacheInner {
         {
             return None;
         }
-        let mut info = entry.info.clone();
-        info.busy = busy();
-        Some(info)
+        Some(entry.info.clone())
     }
 }
 
-const MAX_CACHED_MESSAGE_RESPONSES: usize = 64;
-const MAX_CACHED_MESSAGE_JSONS: usize = 1024;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct MessagesQueryKey {
-    pub(super) session: SessionId,
-    pub(super) tail: u32,
-    pub(super) before: String,
-    pub(super) cursor: String,
-    pub(super) limit: u32,
-}
-
-struct CachedResponse {
-    proj: Weak<Projection>,
-    last_seq: u64,
-    etag: String,
-    body: Bytes,
-}
-
-struct CachedMessage {
-    /// Exact projected message snapshot used to produce `json`. Comparing the
-    /// full `MessageProjection` prevents stale HTTP cache hits on same-ms
-    /// equal-length `TextReplace` or any other in-place part/metadata mutation.
-    message: MessageProjection,
-    json: Bytes,
-}
-
-#[derive(Default)]
-struct MessageCacheInner {
-    responses: LinkedHashMap<MessagesQueryKey, CachedResponse>,
-    messages: LinkedHashMap<(SessionId, MessageId), CachedMessage>,
-}
-
-impl SessionCache {
+impl SessionIndex {
     pub(super) fn put_sessions_batch(
         &self,
         epoch: MetadataEpoch,
@@ -262,15 +255,11 @@ impl SessionCache {
         trim(&mut g.sessions, MAX_CACHED_SESSIONS);
     }
 
-    pub(super) fn forget_sessions(&self, sessions: &[SessionId]) {
+    pub fn forget_sessions(&self, sessions: &[SessionId]) {
         if sessions.is_empty() {
             return;
         }
-        {
-            let mut g = lock(&self.messages);
-            g.responses.retain(|k, _| !sessions.contains(&k.session));
-            g.messages.retain(|(s, _), _| !sessions.contains(s));
-        }
+        self.parents.forget_sessions(sessions);
         let mut g = lock(&self.metadata);
         for s in sessions {
             g.sessions.remove(s);
@@ -279,39 +268,3 @@ impl SessionCache {
             .retain(|(root, _, _), _| !sessions.contains(root));
     }
 }
-
-with_lock!(SessionCache, |c| &c.messages => {
-    pub(super) fn get_response(&self, key: &MessagesQueryKey, proj: &Arc<Projection>)
-        -> Option<(Bytes, String)> |g| {
-        let entry = g.responses.to_back(key)?;
-        (entry.last_seq == proj.last_seq && same_snapshot(&entry.proj, proj))
-            .then(|| (entry.body.clone(), entry.etag.clone()))
-    }
-
-    pub(super) fn get_messages_batch(&self, session: SessionId, slice: &[MessageProjection],
-        cacheable: &[bool]) -> Vec<Option<Bytes>> |g| {
-        slice.iter().zip(cacheable).map(|(m, &can_cache)| {
-            if !can_cache {
-                return None;
-            }
-            let entry = g.messages.to_back(&(session, m.id))?;
-            (entry.message == *m).then(|| entry.json.clone())
-        }).collect()
-    }
-
-    pub(super) fn put_response_and_messages(&self, session: SessionId,
-        new_messages: Vec<(MessageId, MessageProjection, Bytes)>, key: MessagesQueryKey,
-        proj: &Arc<Projection>, etag: String, body: Bytes) |g| {
-        for (id, message, json) in new_messages {
-            g.messages.insert((session, id), CachedMessage { message, json });
-        }
-        trim(&mut g.messages, MAX_CACHED_MESSAGE_JSONS);
-        g.responses.insert(key, CachedResponse {
-            proj: Arc::downgrade(proj),
-            last_seq: proj.last_seq,
-            etag,
-            body,
-        });
-        trim(&mut g.responses, MAX_CACHED_MESSAGE_RESPONSES);
-    }
-});

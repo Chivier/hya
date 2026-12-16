@@ -1,6 +1,7 @@
 //! Consolidated server runtime: infra, host guard, ephemeral reaper, run registry, busy index, state.
 
-use super::session_cache::{SessionCache, SessionParents};
+use super::message_cache::MessageCache;
+use crate::app::session_reader::{SessionIndex, SessionReader};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -844,7 +845,7 @@ impl BusyIndex {
 
 fn spawn_busy_tracker(state: &SharedState, mut updates: mpsc::UnboundedReceiver<BusyUpdate>) {
     let tx = state.busy_updates.clone();
-    let parents = state.parents.clone();
+    let parents = state.session_index.parents.clone();
     let placement: Arc<SessionPlacementObserver> = Arc::new(move |c| {
         match c {
             SessionPlacementChange::Created(s, par, _) => parents.record_parent(s, par),
@@ -974,8 +975,8 @@ pub struct ServerState {
     pub(super) update_control: Option<Arc<dyn UpdateControl>>,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
-    pub(super) parents: SessionParents,
-    pub(super) cache: Arc<SessionCache>,
+    pub(super) session_index: Arc<SessionIndex>,
+    pub(super) message_cache: Arc<MessageCache>,
     pub engine: Arc<SessionEngine>,
     pub agent: Arc<AgentSpec>,
     pub(crate) runs: RunRegistry,
@@ -1070,8 +1071,8 @@ impl AppState {
                 update_control: None,
                 tasks: handlers.tracker(),
                 stop: handlers.stop_token(),
-                parents: SessionParents::default(),
-                cache: Arc::default(),
+                session_index: Arc::default(),
+                message_cache: Arc::default(),
                 runs: RunRegistry::default(),
                 controls: Arc::new(
                     HostControls::new(store).with_child_session_pin(move |child| {
@@ -1213,8 +1214,8 @@ impl ServerState {
     }
 
     fn forget_sessions(&self, sessions: &[SessionId]) {
-        self.parents.forget_sessions(sessions);
-        self.cache.forget_sessions(sessions);
+        self.session_index.forget_sessions(sessions);
+        self.message_cache.forget_sessions(sessions);
     }
 
     pub(super) fn store(&self) -> &dyn SessionQueries {
@@ -1276,11 +1277,8 @@ impl ServerState {
     pub(crate) fn is_project_busy(&self, p: ProjectId) -> bool {
         self.busy_projects.load().contains(&p)
     }
-    pub(crate) fn metadata_epoch(&self) -> (u64, u64) {
-        (
-            self.controls.catalog().epoch(),
-            self.engine.runtime_registry().binding_revision(),
-        )
+    pub(super) fn reader(&self) -> SessionReader<'_> {
+        SessionReader::new(&self.sessions(), &self.session_index).with_owner(self)
     }
     pub(crate) fn bump_metadata_epoch(&self) {
         self.controls.catalog().invalidate();
@@ -1407,7 +1405,10 @@ impl ServerState {
     /// Return whether `session` is a root session (has no parent).
     pub async fn is_root_session(&self, session: SessionId) -> bool {
         matches!(
-            self.parents.resolve_parent(self.store(), session).await,
+            self.session_index
+                .parents
+                .resolve_parent(self.store(), session)
+                .await,
             Some(None)
         )
     }

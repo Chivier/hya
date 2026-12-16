@@ -26,8 +26,8 @@ use crate::app::pending::PermissionReply;
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
 };
+use crate::server::message_cache::MessagesQueryKey;
 use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
-use crate::server::session_cache::MessagesQueryKey;
 use crate::server::{ServerState, SharedState};
 use crate::tool::permission_batch::GrantId;
 
@@ -366,7 +366,7 @@ pub(super) async fn list_messages(
             .map_or_else(String::new, |pg| pg.cursor.clone()),
         limit: req.page.as_ref().map_or(0, |pg| pg.limit),
     };
-    if let Some((body, etag)) = st.cache.get_response(&key, &p) {
+    if let Some((body, etag)) = st.message_cache.get_response(&key, &p) {
         return Ok(super::json_etag_response(&headers, &etag, body));
     }
     let (slice, page) = message_slice(&p.session.messages, &req)?;
@@ -384,7 +384,7 @@ pub(super) async fn list_messages(
             .iter()
             .map(|m| m.finish.is_some() || m.role != Role::Assistant)
             .collect();
-        let cached = st.cache.get_messages_batch(s, slice, &cacheable);
+        let cached = st.message_cache.get_messages_batch(s, slice, &cacheable);
         let mut cap = 64usize;
         for hit in &cached {
             cap = cap.saturating_add(match hit {
@@ -428,8 +428,14 @@ pub(super) async fn list_messages(
     out.hash(&mut etag_hasher);
     let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
     let body = Bytes::from(out);
-    st.cache
-        .put_response_and_messages(s, new_messages, key, &p, etag.clone(), body.clone());
+    st.message_cache.put_response_and_messages(
+        s,
+        new_messages,
+        key,
+        &p,
+        etag.clone(),
+        body.clone(),
+    );
     Ok(super::json_etag_response(&headers, &etag, body))
 }
 pub(super) async fn get_message(

@@ -13,12 +13,11 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::Response;
 use futures::Stream;
 pub(crate) use hya_api::binding::{from_struct, to_pb_value, to_struct};
-use hya_api::protobuf::Timestamp;
 use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
-use hya_domain::domain::projection::{MessageProjection, PartProjection, Projection};
+use hya_domain::domain::projection::{MessageProjection, PartProjection};
 use hya_domain::domain::{
-    CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, MessageId, PartId, ProjectId,
-    Role, SessionId, SessionKind, TodoItem, TodoStatus, TokenUsage, ToolPartState,
+    Envelope, Event, FinishCause, MessageId, PartId, ProjectId, Role, SessionId, TodoItem,
+    TodoStatus, TokenUsage, ToolPartState,
 };
 use serde_json::Value as J;
 use tokio::sync::broadcast::{
@@ -30,20 +29,12 @@ use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
 use crate::app::pending::{InteractionClient, PendingEvent, PendingReceiver};
 use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
-use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
+use crate::server::runtime::{SessionListNotice, WatchGuard};
 use crate::server::{ServerState, SharedState};
 
 use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
 
-pub(crate) fn model_ref(reference: &str) -> Option<pb::ModelRef> {
-    let (provider, rest) = reference.split_once('/')?;
-    let (model, variant) = rest.split_once('#').map_or((rest, ""), |(m, v)| (m, v));
-    Some(pb::ModelRef {
-        provider_id: provider.into(),
-        model_id: model.into(),
-        variant: variant.into(),
-    })
-}
+pub(crate) use crate::app::session_view::{model_ref, reverted_file, timestamp};
 
 pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> pb::SessionGrant {
     use {ApprovalScope as A, pb::ApprovalScope as P};
@@ -142,126 +133,6 @@ fn tool_call_part(st: &ToolPartState) -> pb::ToolCallPart {
     p
 }
 
-pub(crate) fn session_cost(cost: CostTotal) -> Option<pb::SessionCost> {
-    cost.amount.map(|amount| pb::SessionCost {
-        amount,
-        partial: cost.partial,
-    })
-}
-
-pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) -> pb::SessionInfo {
-    let s = &proj.session;
-    let exts = (!proj.extensions.is_empty()).then(|| {
-        to_struct(J::Object(
-            proj.extensions
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        ))
-    });
-    let usage = (!s.usage.is_empty()).then(|| {
-        let t = s.usage.total();
-        pb::TokenUsage {
-            input: t.input,
-            output: t.output,
-            reasoning: t.reasoning,
-            cache_read: t.cache_read,
-            cache_write: t.cache_write,
-            reasoning_unknown: t.reasoning_unknown_output > 0,
-        }
-    });
-    let forked_from = s.forked_from.map(|src| pb::ForkSource {
-        session: src.to_string(),
-        message_id: opt_str(s.forked_before.as_ref()),
-    });
-    let revert = s.revert.as_ref().map(|r| pb::SessionRevert {
-        message_id: r.message.to_string(),
-        text: r
-            .hidden
-            .first()
-            .map(|m| message_text(&m.parts))
-            .unwrap_or_default(),
-        hidden_messages: u32::try_from(r.hidden.len()).unwrap_or(u32::MAX),
-        files: r.files.iter().map(|f| reverted_file(f, false)).collect(),
-    });
-    pb::SessionInfo {
-        id: opt_str(s.id.as_ref()),
-        parent: opt_str(s.parent.as_ref()),
-        title: s.title.clone().unwrap_or_default(),
-        agent: opt_str(s.agent.as_ref()),
-        model: s.model.as_ref().and_then(|m| model_ref(&m.to_string())),
-        workdir: s.workdir.clone().unwrap_or_default(),
-        time_created: timestamp(started_ms),
-        time_updated: timestamp(updated_ms),
-        last_seq: proj.last_seq,
-        extensions: exts,
-        usage,
-        own_cost: session_cost(s.cost),
-        forked_from,
-        revert,
-        archived: s.is_archived(),
-        archived_at: s.archived_at_millis().and_then(timestamp),
-        ephemeral: s.ephemeral,
-        temp_chat: is_temp_chat(s.metadata.as_ref()),
-        project_id: opt_str(s.project.as_ref()),
-        kind: enum_i32!(s.kind; SessionKind::Project => pb::SessionKind::Project, SessionKind::Temporary => pb::SessionKind::Temporary),
-        effort_source: pb::EffortSource::None as i32,
-        jobs: background_jobs(s),
-        additional_roots: s.additional_roots.clone(),
-        instructions: s.instructions.clone(),
-        ..Default::default()
-    }
-}
-
-pub(crate) fn background_jobs(s: &hya_domain::domain::SessionProjection) -> Vec<pb::BackgroundJob> {
-    let mut jobs: Vec<pb::BackgroundJob> = s
-        .jobs
-        .values()
-        .map(|j| pb::BackgroundJob {
-            id: j.id.clone(),
-            command: j.command.clone(),
-            cwd: j.cwd.clone(),
-            pgid: j.pgid,
-            output_path: j.output_path.clone(),
-            status: j.reason.map_or("running", |r| r.as_str()).into(),
-            exit_code: j.exit_code,
-            started_at: timestamp(j.started_ms),
-            finished_at: j.finished_ms.and_then(timestamp),
-            notified: j.notified,
-            tty: j.tty,
-            service: j.service,
-            notify: j.notify.clone(),
-        })
-        .collect();
-    jobs.sort_by_key(|j| j.started_at.map(|t| (t.seconds, t.nanos)));
-    jobs
-}
-
-use crate::app::sessions::message_text;
-pub(crate) fn reverted_file(f: &FileRestore, redo: bool) -> pb::RevertedFile {
-    let (action, reason) = match (&f.error, &f.restored) {
-        (Some(e), _) => ("failed", e.clone()),
-        // A successful redo with no local blob was completed by the workspace driver.
-        (None, FileState::Omitted { .. }) if redo && f.saved.restorable() => {
-            ("restored", String::new())
-        }
-        (None, FileState::Omitted { reason, .. }) => ("skipped", reason.clone()),
-        (None, r) if *r == f.saved => ("unchanged", String::new()),
-        (None, FileState::Absent) => ("deleted", String::new()),
-        (None, FileState::Stored { .. }) => ("restored", String::new()),
-    };
-    pb::RevertedFile {
-        path: f.path.clone(),
-        action: action.into(),
-        reason,
-    }
-}
-pub(crate) fn timestamp(ms: i64) -> Option<Timestamp> {
-    Some(Timestamp {
-        seconds: ms.div_euclid(1000),
-        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
-    })
-}
 pub(crate) fn token_usage(t: &TokenUsage) -> pb::TokenUsage {
     pb::TokenUsage {
         input: t.input,
@@ -914,6 +785,7 @@ fn bus_event_allowed_sync(
                 | Event::SessionPermissionModeSet { session, .. }
                 | Event::SessionArchived { session, .. }
                 | Event::SessionUnarchived { session, .. } => st
+                    .session_index
                     .parents
                     .fast_parent(st.store(), *session)
                     .map(|p| p.is_none()),
@@ -1301,7 +1173,12 @@ pub(crate) fn frame_stream(
 async fn is_descendant(st: &ServerState, mut session: SessionId, ancestor: SessionId) -> bool {
     let mut seen = std::collections::HashSet::new();
     while seen.insert(session) {
-        let Some(Some(parent)) = st.parents.resolve_parent(st.store(), session).await else {
+        let Some(Some(parent)) = st
+            .session_index
+            .parents
+            .resolve_parent(st.store(), session)
+            .await
+        else {
             break;
         };
         if parent == ancestor {
@@ -1324,7 +1201,7 @@ async fn bus_frame_allowed(
                 session, parent, ..
             } = &env.event
             {
-                st.parents.record_parent(*session, *parent);
+                st.session_index.parents.record_parent(*session, *parent);
             }
             match bus_event_allowed_sync(st, scope, since_seq, env) {
                 Some(ok) => ok,
@@ -1379,7 +1256,11 @@ async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
         | Event::SessionPermissionModeSet { session, .. }
         | Event::SessionArchived { session, .. }
         | Event::SessionUnarchived { session, .. } => {
-            st.parents.resolve_parent(st.store(), *session).await == Some(None)
+            st.session_index
+                .parents
+                .resolve_parent(st.store(), *session)
+                .await
+                == Some(None)
         }
         _ => false,
     }
@@ -1411,7 +1292,12 @@ async fn session_matches(
         return cur == target;
     }
     for _ in 0..32 {
-        let Some(Some(parent)) = st.parents.resolve_parent(st.store(), cur).await else {
+        let Some(Some(parent)) = st
+            .session_index
+            .parents
+            .resolve_parent(st.store(), cur)
+            .await
+        else {
             return false;
         };
         if parent == target {
@@ -1518,7 +1404,7 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_domain::domain::EventSeq;
+    use hya_domain::domain::{EventSeq, FileRestore, FileState};
 
     #[test]
     fn redo_reports_a_file_restored_by_the_workspace_driver() -> anyhow::Result<()> {

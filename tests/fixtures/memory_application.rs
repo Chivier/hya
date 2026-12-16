@@ -14,7 +14,7 @@ fn read_only<T>() -> Result<T, StoreError> {
 #[async_trait]
 impl HostIndex for Journal {
     async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        Ok(vec![])
+        Ok(self.session_rows(None))
     }
     async fn find_sessions_with_extension_event(
         &self,
@@ -168,11 +168,17 @@ impl AgentModelPreferences for Journal {
 
 #[async_trait]
 impl SessionDirectory for Journal {
-    async fn list_sessions_in(&self, _: Option<ProjectId>) -> Result<Vec<SessionInfo>, StoreError> {
-        Ok(vec![])
+    async fn list_sessions_in(
+        &self,
+        project: Option<ProjectId>,
+    ) -> Result<Vec<SessionInfo>, StoreError> {
+        Ok(self.session_rows(project))
     }
-    async fn session_info(&self, _: SessionId) -> Result<Option<SessionInfo>, StoreError> {
-        Ok(None)
+    async fn session_info(&self, session: SessionId) -> Result<Option<SessionInfo>, StoreError> {
+        Ok(self
+            .session_rows(None)
+            .into_iter()
+            .find(|row| row.session == session))
     }
     async fn list_pending_resumes(&self) -> Result<Vec<PendingResume>, StoreError> {
         Ok(vec![])

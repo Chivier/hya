@@ -1,38 +1,33 @@
 //! `/v2` core endpoints: process/bootstrap/hydrate, project/trust/VCS, sessions, and turns.
 
 use hya_session::store::application::with_interactive_reads;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use futures::stream::StreamExt as _;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
-use hya_domain::domain::{ModelRef, ProjectId, Projection, SessionId};
+use hya_domain::domain::{ModelRef, ProjectId, SessionId};
 use serde_json::Value;
 
 use crate::app::commands::CatalogPlace;
-use crate::engine::{CatalogScope, EffortSource, TurnBinding, context_file_entries};
-use crate::provider::ReasoningEffort;
+use crate::app::session_reader::{ScannedRow, SessionOwner, SessionStatus};
+use crate::engine::{CatalogScope, context_file_entries};
 use crate::server::runtime::Wait;
-use crate::server::session_cache::{
-    CachedRootMeta, EffortPrefs, MetadataEpoch, ScannedRow, SessionEntry,
-};
 use crate::server::{AppState, ServerState, SharedState};
 use crate::tool::ProjectTrust;
 use hya_app::app::projects::canonical_workdir;
 use hya_session::store::{Project, normalize_project_path};
 
 use super::{
-    Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, enum_i32,
-    ep, extra, paginate, parse_project, parse_session, query_request, query_request_pairs,
-    request_scope, scope_directory,
+    Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, ep, extra,
+    paginate, parse_project, parse_session, query_request, query_request_pairs, request_scope,
+    scope_directory,
 };
 
 // --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
@@ -259,107 +254,39 @@ fn prepend_session(sessions: &mut Vec<pb::SessionInfo>, info: &pb::SessionInfo) 
         sessions.insert(0, info.clone());
     }
 }
-async fn build_session_infos(
-    st: &ServerState,
-    rows: &[&ScannedRow],
-    ctx: &mut SessionInfoContext,
-) -> Result<Vec<pb::SessionInfo>, V2Error> {
-    let epoch = st.metadata_epoch();
-    let cached = st
-        .cache
-        .get_sessions_batch(epoch, rows, |s| st.session_runs().is_busy(s));
-    let mut missing = Vec::new();
-    for (idx, hit) in cached.iter().enumerate() {
-        if hit.is_none() {
-            let (r, p) = rows[idx];
-            missing.push((r.session, p.as_ref()));
-        }
-    }
-    if missing.is_empty() {
-        return attach_session_costs(st, rows, cached.into_iter().flatten().collect()).await;
-    }
-    ctx.prewarm_bindings(st, missing).await?;
-    let mut out = Vec::with_capacity(rows.len());
-    let mut to_cache = Vec::new();
-    for ((r, p), hit) in rows.iter().zip(cached) {
-        if let Some(info) = hit {
-            out.push(info);
+#[async_trait::async_trait]
+impl SessionOwner for ServerState {
+    async fn reconcile(&self, session: SessionId, info: &mut SessionStatus) {
+        let latest = self.server_generation();
+        info.latest_generation = latest.max(info.latest_generation);
+        if let Some(peer) = self.draining_peers.peer_for_session(session) {
+            // Busy is process-local and must be refreshed even on a metadata cache hit.
+            // Keep the durable session visible if its owner is already shutting down.
+            info.runtime_generation = info.runtime_generation.min(latest.saturating_sub(1));
+            if let Ok(client) = drain::client(&peer.drain_url)
+                && let Ok(Ok(owner)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.get_session(&session.to_string()),
+                )
+                .await
+            {
+                info.busy = owner.busy;
+                info.runtime_generation = owner.runtime_generation;
+            }
+            info.reload_pending = true;
+            info.pinned_server_instance = peer.instance_id.clone();
+            info.server_update_available = true;
+        } else if self.is_draining() {
+            info.reload_pending = true;
+            info.pinned_server_instance = self.instance_id.clone();
+            info.server_update_available = true;
         } else {
-            let times = (r.started_millis, r.updated_millis);
-            let info = proj_info(st, r.session, p, times, Some(ctx)).await?;
-            to_cache.push((r.session, SessionEntry::new(p, times, info.clone())));
-            out.push(info);
+            info.pinned_server_instance = self.instance_id.clone();
+            info.server_update_available = false;
         }
     }
-    st.cache.put_sessions_batch(epoch, to_cache);
-    attach_session_costs(st, rows, out).await
 }
 
-// Descendant usage can change without changing the ancestor projection or its
-// metadata epoch. Do not store the tree total in the session metadata cache.
-async fn attach_session_costs(
-    st: &ServerState,
-    rows: &[&ScannedRow],
-    infos: Vec<pb::SessionInfo>,
-) -> Result<Vec<pb::SessionInfo>, V2Error> {
-    let mut pending = Vec::with_capacity(infos.len());
-    for ((_, proj), info) in rows.iter().zip(infos) {
-        pending.push(attach_session_cost(st, proj, info));
-    }
-    futures::stream::iter(pending)
-        .buffered(12)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect()
-}
-
-async fn enrich_session_generation(
-    st: &ServerState,
-    session: SessionId,
-    info: &mut pb::SessionInfo,
-) {
-    let latest = st.server_generation();
-    let eng = st.engine.session_generation_info(session);
-    info.latest_generation = latest.max(eng.latest_generation);
-    if let Some(peer) = st.draining_peers.peer_for_session(session) {
-        // Busy is process-local and must be refreshed even on a metadata cache hit.
-        // Keep the durable session visible if its owner is already shutting down.
-        info.runtime_generation = eng.runtime_generation.min(latest.saturating_sub(1));
-        if let Ok(client) = drain::client(&peer.drain_url)
-            && let Ok(Ok(owner)) =
-                tokio::time::timeout(Duration::from_secs(2), client.get_session(&info.id)).await
-        {
-            info.busy = owner.busy;
-            info.runtime_generation = owner.runtime_generation;
-        }
-        info.reload_pending = true;
-        info.pinned_server_instance = peer.instance_id.clone();
-        info.server_update_available = true;
-    } else if st.is_draining() {
-        info.runtime_generation = eng.runtime_generation;
-        info.reload_pending = true;
-        info.pinned_server_instance = st.instance_id.clone();
-        info.server_update_available = true;
-    } else {
-        info.runtime_generation = eng.runtime_generation;
-        info.reload_pending = eng.reload_pending || eng.runtime_generation < eng.latest_generation;
-        info.pinned_server_instance = st.instance_id.clone();
-        info.server_update_available = false;
-    }
-}
-
-async fn attach_session_cost(
-    st: &ServerState,
-    proj: &Projection,
-    mut info: pb::SessionInfo,
-) -> Result<pb::SessionInfo, V2Error> {
-    info.total_cost = convert::session_cost(st.engine.session_total_cost(proj).await?);
-    if let Some(sid) = proj.session.id {
-        enrich_session_generation(st, sid, &mut info).await;
-    }
-    Ok(info)
-}
 fn collect_trust(
     st: &ServerState,
     dir: &str,
@@ -480,15 +407,16 @@ pub(super) async fn hydrate_tui(
         catalog::skill_listing(&st, &place),
         location_info(&st, place.workdir()),
     );
+    let reader = st.reader();
     let (agents, cmds, interactions, saved_rules, scanned, tui_ext, bundles, info_ctx) = tokio::join!(
         catalog::agent_rows(&st, &place),
         catalog::command_listing(&st, &place, None),
         extra::all_interactions(&st),
         catalog::saved_rule_rows(&st),
-        scan_projections(&st, None),
+        reader.scan(None),
         catalog::tui_extension_rows(&st, &place, &known),
         catalog::bundle_summaries(&st, place.workdir()),
-        SessionInfoContext::load(&st),
+        reader.batch(),
     );
     let (
         agents,
@@ -518,7 +446,7 @@ pub(super) async fn hydrate_tui(
         .filter(|(_, p)| !p.session.is_archived())
         .take(500)
         .collect();
-    let mut sessions = build_session_infos(&st, &active_rows, &mut info_ctx).await?;
+    let mut sessions = info_ctx.render(&active_rows).await?;
     let (
         mut init_id,
         mut init_info,
@@ -557,15 +485,9 @@ pub(super) async fn hydrate_tui(
                     && p.session.project == Some(pid)
             });
             if let Some((r, p)) = pick_newest(matching) {
-                let info = proj_info(
-                    &st,
-                    r.session,
-                    p,
-                    (r.started_millis, r.updated_millis),
-                    Some(&mut info_ctx),
-                )
-                .await?;
-                let info = attach_session_cost(&st, p, info).await?;
+                let info = info_ctx
+                    .render_one(r.session, p, (r.started_millis, r.updated_millis))
+                    .await?;
                 (init_id, init_info, init_proj) = (Some(r.session), Some(info), Some(p.clone()));
             } else {
                 init_missing = " · no earlier session in this project".into();
@@ -586,15 +508,10 @@ pub(super) async fn hydrate_tui(
             let (info, proj_arc) = if p.session.is_archived() && req.unarchive_initial {
                 st.engine.unarchive_session(r.session).await?;
                 let fresh = st.proj(r.session).await?;
-                let info = proj_info(
-                    &st,
-                    r.session,
-                    &fresh,
-                    (r.started_millis, r.updated_millis),
-                    Some(&mut info_ctx),
-                )
-                .await?;
-                (attach_session_cost(&st, &fresh, info).await?, fresh)
+                let info = info_ctx
+                    .render_one(r.session, &fresh, (r.started_millis, r.updated_millis))
+                    .await?;
+                (info, fresh)
             } else {
                 let i = match sessions
                     .iter()
@@ -603,15 +520,9 @@ pub(super) async fn hydrate_tui(
                 {
                     Some(i) => i,
                     None => {
-                        let info = proj_info(
-                            &st,
-                            r.session,
-                            p,
-                            (r.started_millis, r.updated_millis),
-                            Some(&mut info_ctx),
-                        )
-                        .await?;
-                        attach_session_cost(&st, p, info).await?
+                        info_ctx
+                            .render_one(r.session, p, (r.started_millis, r.updated_millis))
+                            .await?
                     }
                 };
                 (i, p.clone())
@@ -1113,332 +1024,8 @@ pub(super) async fn create_session(
     }))
 }
 
-async fn load_effort_prefs(
-    st: &ServerState,
-    epoch: MetadataEpoch,
-) -> Result<Arc<EffortPrefs>, V2Error> {
-    if let Some(prefs) = st.cache.get_effort_prefs(epoch) {
-        return Ok(prefs);
-    }
-    let (a, m) = tokio::join!(
-        st.storage.preferences().list_agent_effort_preferences(),
-        st.storage.preferences().list_model_effort_preferences()
-    );
-    let prefs = Arc::new(EffortPrefs {
-        agent: a?
-            .into_iter()
-            .filter_map(|r| Some((r.agent_id, ReasoningEffort::parse(&r.effort)?)))
-            .collect(),
-        model: m?
-            .into_iter()
-            .filter_map(|r| {
-                Some((
-                    (r.provider_id, r.model_id),
-                    ReasoningEffort::parse(&r.effort)?,
-                ))
-            })
-            .collect(),
-    });
-    st.cache.put_effort_prefs(epoch, Arc::clone(&prefs));
-    Ok(prefs)
-}
-
-#[derive(Default)]
-struct SessionInfoContext {
-    epoch: MetadataEpoch,
-    bindings: HashMap<(Option<ProjectId>, String), TurnBinding>,
-    root_bindings: HashMap<(SessionId, Option<ProjectId>, String), TurnBinding>,
-    outdated_by_root: HashMap<SessionId, bool>,
-    root_perm_mode: HashMap<SessionId, String>,
-    prefs: Option<Arc<EffortPrefs>>,
-}
-impl SessionInfoContext {
-    async fn load(st: &ServerState) -> Result<Self, V2Error> {
-        let epoch = st.metadata_epoch();
-        let prefs = load_effort_prefs(st, epoch).await?;
-        Ok(Self {
-            epoch,
-            bindings: HashMap::new(),
-            root_bindings: HashMap::new(),
-            outdated_by_root: HashMap::new(),
-            root_perm_mode: HashMap::new(),
-            prefs: Some(prefs),
-        })
-    }
-    fn insert_binding(&mut self, p: Option<ProjectId>, w: String, b: TurnBinding) {
-        self.bindings.insert((p, w), b);
-    }
-    async fn prewarm_bindings<'a>(
-        &mut self,
-        st: &ServerState,
-        sessions: impl IntoIterator<Item = (SessionId, &'a Projection)>,
-    ) -> Result<(), V2Error> {
-        let mut pending_root = Vec::new();
-        let mut seen_root: HashSet<(SessionId, Option<ProjectId>, String)> =
-            self.root_bindings.keys().cloned().collect();
-        let mut pending_idle = Vec::new();
-        let mut seen_idle: HashSet<(Option<ProjectId>, String)> =
-            self.bindings.keys().cloned().collect();
-        for (s, p) in sessions {
-            if p.session.model.is_none() {
-                continue;
-            }
-            let w = p.session.workdir.as_deref().unwrap_or(".").to_owned();
-            if let Some(root) = st.parents.fast_root(st.store(), s) {
-                let rk = (root, p.session.project, w);
-                if let Some(cached) = st.cache.get_root_meta(self.epoch, &rk) {
-                    self.outdated_by_root.insert(rk.0, cached.outdated);
-                    if let Some(mode) = cached.perm_mode {
-                        self.root_perm_mode.insert(rk.0, mode);
-                    }
-                    self.root_bindings.insert(rk, cached.binding);
-                    continue;
-                }
-                if seen_root.insert(rk.clone()) {
-                    pending_root.push((rk, s, p));
-                }
-            } else if !st.session_runs().is_busy(s) {
-                let ik = (p.session.project, w);
-                if seen_idle.insert(ik.clone()) {
-                    pending_idle.push((ik, s, p));
-                }
-            }
-        }
-        if !pending_root.is_empty() {
-            for r in
-                futures::future::join_all(pending_root.into_iter().map(|(rk, s, p)| async move {
-                    let outdated = st.engine.session_bundles_outdated(s, p).await?;
-                    let binding = st
-                        .engine
-                        .bind_session_metadata(s, p, Path::new(&rk.2))
-                        .await?;
-                    Ok::<_, V2Error>((rk, outdated, binding))
-                }))
-                .await
-            {
-                let (rk, outdated, binding) = r?;
-                st.cache.put_root_meta(
-                    rk.clone(),
-                    CachedRootMeta {
-                        epoch: self.epoch,
-                        outdated,
-                        binding: binding.clone(),
-                        perm_mode: self.root_perm_mode.get(&rk.0).cloned(),
-                    },
-                );
-                self.outdated_by_root.insert(rk.0, outdated);
-                self.root_bindings.insert(rk, binding);
-            }
-        }
-        if !pending_idle.is_empty() {
-            for r in
-                futures::future::join_all(pending_idle.into_iter().map(|(k, s, p)| async move {
-                    if st.engine.session_bundles_outdated(s, p).await? {
-                        return Ok::<_, V2Error>(None);
-                    }
-                    Ok(Some((
-                        k.clone(),
-                        st.engine
-                            .bind_session_metadata(s, p, Path::new(&k.1))
-                            .await?,
-                    )))
-                }))
-                .await
-            {
-                if let Some((k, b)) = r? {
-                    self.bindings.insert(k, b);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::SessionInfo, V2Error> {
-    let epoch = st.metadata_epoch();
-    let times = st
-        .store()
-        .session_info(session)
-        .await?
-        .map_or((0, 0), |r| (r.started_millis, r.updated_millis));
-    let proj = st.proj(session).await?;
-    let busy = st.session_runs().is_busy(session);
-    if let Some(info) = st.cache.get_session(epoch, session, &proj, times, busy) {
-        return attach_session_cost(st, &proj, info).await;
-    }
-    let mut ctx = SessionInfoContext::load(st).await?;
-    let info = proj_info(st, session, &proj, times, Some(&mut ctx)).await?;
-    st.cache
-        .put_session(epoch, session, &proj, times, info.clone());
-    attach_session_cost(st, &proj, info).await
-}
-async fn proj_info(
-    st: &ServerState,
-    session: SessionId,
-    proj: &Projection,
-    (started, updated): (i64, i64),
-    mut ctx: Option<&mut SessionInfoContext>,
-) -> Result<pb::SessionInfo, V2Error> {
-    let epoch = ctx
-        .as_deref()
-        .map_or_else(|| st.metadata_epoch(), |c| c.epoch);
-    let root = st.parents.fast_root(st.store(), session);
-    let w = proj.session.workdir.as_deref().unwrap_or(".");
-    let root_key = root.map(|r| (r, proj.session.project, w.to_owned()));
-    let cached_root = root_key
-        .as_ref()
-        .and_then(|rk| st.cache.get_root_meta(epoch, rk));
-    let outdated = if let (Some(r), Some(c)) = (root, ctx.as_deref())
-        && let Some(&cached) = c.outdated_by_root.get(&r)
-    {
-        cached
-    } else if let Some(cached) = &cached_root {
-        if let (Some(r), Some(c)) = (root, ctx.as_deref_mut()) {
-            c.outdated_by_root.insert(r, cached.outdated);
-        }
-        cached.outdated
-    } else {
-        let v = st.engine.session_bundles_outdated(session, proj).await?;
-        if let (Some(r), Some(c)) = (root, ctx.as_deref_mut()) {
-            c.outdated_by_root.insert(r, v);
-        }
-        v
-    };
-    let (mut info, busy) = (
-        convert::session_info(proj, started, updated),
-        st.session_runs().is_busy(session),
-    );
-    let mut perm_binding = None;
-    if let Some(model) = proj.session.model.as_ref() {
-        let agent = proj.session.agent.as_ref().map(|a| a.as_str());
-        let idle_key = (!outdated
-            && !busy
-            && proj.session.parent.is_none()
-            && proj.session.agent_model_overrides.is_empty())
-        .then(|| (proj.session.project, w.to_owned()));
-        let binding = if let (Some(rk), Some(c)) = (root_key.as_ref(), ctx.as_deref())
-            && let Some(b) = c.root_bindings.get(rk)
-        {
-            b.clone()
-        } else if let Some(cached) = &cached_root {
-            if let (Some(rk), Some(c)) = (root_key.as_ref(), ctx.as_deref_mut()) {
-                c.root_bindings.insert(rk.clone(), cached.binding.clone());
-            }
-            cached.binding.clone()
-        } else if let (Some(k), Some(c)) = (idle_key.as_ref(), ctx.as_deref())
-            && let Some(b) = c.bindings.get(k)
-        {
-            b.clone()
-        } else {
-            let b = st
-                .engine
-                .bind_session_metadata(session, proj, Path::new(w))
-                .await?;
-            if let Some(rk) = &root_key {
-                st.cache.put_root_meta(
-                    rk.clone(),
-                    CachedRootMeta {
-                        epoch,
-                        outdated,
-                        binding: b.clone(),
-                        perm_mode: ctx
-                            .as_deref()
-                            .and_then(|c| c.root_perm_mode.get(&rk.0).cloned()),
-                    },
-                );
-            }
-            if let Some(c) = ctx.as_deref_mut() {
-                if let Some(rk) = root_key.clone() {
-                    c.root_bindings.insert(rk, b.clone());
-                }
-                if let Some(k) = idle_key {
-                    c.bindings.insert(k, b.clone());
-                }
-            }
-            b
-        };
-        let res = match ctx.as_deref().and_then(|c| c.prefs.as_deref()) {
-            Some(p) => st.engine.effective_effort_with_preferences(
-                model,
-                agent,
-                None,
-                Some(&binding),
-                &p.agent,
-                &p.model,
-            ),
-            None => {
-                let p = load_effort_prefs(st, epoch).await?;
-                st.engine.effective_effort_with_preferences(
-                    model,
-                    agent,
-                    None,
-                    Some(&binding),
-                    &p.agent,
-                    &p.model,
-                )
-            }
-        };
-        perm_binding = Some(binding);
-        info.effective_effort = res
-            .effort
-            .map(|e| e.as_str().to_owned())
-            .unwrap_or_default();
-        use {EffortSource as E, pb::EffortSource as P};
-        info.effort_source = enum_i32!(res.source; E::Suffix => P::Suffix, E::Agent => P::Agent, E::Preference => P::Preference, E::ModelDefault => P::ModelDefault, E::GlobalDefault => P::GlobalDefault, E::None => P::None);
-    }
-    (info.busy, info.bundles_outdated) = (busy, outdated);
-    info.permission_mode = if proj.session.parent.is_none()
-        && let Some(m) = proj.session.permission_mode.as_deref()
-    {
-        let m = crate::engine::permission_mode::SessionPermissionMode::from_recorded(m).as_wire();
-        if let Some(c) = ctx {
-            c.root_perm_mode.insert(session, m.clone());
-        }
-        if let Some(rk) = &root_key {
-            st.cache.set_root_perm_mode(epoch, rk, m.clone());
-        }
-        m
-    } else if let (Some(r), Some(c)) = (root, ctx.as_deref())
-        && let Some(m) = c.root_perm_mode.get(&r)
-    {
-        m.clone()
-    } else if let Some(m) = cached_root.as_ref().and_then(|c| c.perm_mode.as_ref()) {
-        if let (Some(r), Some(c)) = (root, ctx) {
-            c.root_perm_mode.insert(r, m.clone());
-        }
-        m.clone()
-    } else {
-        let m = st
-            .engine
-            .permission_mode_for_binding(session, perm_binding.as_ref())
-            .await?;
-        if let (Some(r), Some(c)) = (root, ctx) {
-            c.root_perm_mode.insert(r, m.clone());
-        }
-        if let Some(rk) = &root_key {
-            st.cache.set_root_perm_mode(epoch, rk, m.clone());
-        }
-        m
-    };
-    Ok(info)
-}
-
-async fn scan_projections(
-    st: &ServerState,
-    project: Option<ProjectId>,
-) -> Result<Vec<ScannedRow>, V2Error> {
-    let mut rows = st.store().list_sessions_in(project).await?;
-    rows.reverse();
-    let engine = st.engine.clone();
-    futures::stream::iter(rows.into_iter().map(|r| {
-        let (eng, s) = (engine.clone(), r.session);
-        async move { Ok::<_, V2Error>((r, eng.read_projection_shared(s).await?)) }
-    }))
-    .buffered(12)
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .collect()
+    Ok(st.reader().info(session).await?)
 }
 
 pub(crate) async fn get_session_info(
@@ -1446,11 +1033,7 @@ pub(crate) async fn get_session_info(
     id: &str,
 ) -> Result<pb::SessionInfo, V2Error> {
     let s = parse_session(id)?;
-    with_interactive_reads(async {
-        st.require_session(s).await?;
-        projection_info(st, s).await
-    })
-    .await
+    Ok(st.reader().get(s).await?)
 }
 
 pub(super) async fn get_session(
@@ -1475,97 +1058,7 @@ pub(super) async fn list_sessions_filtered(
     req: pb::ListSessionsRequest,
     allowed: Option<&HashSet<String>>,
 ) -> Result<pb::ListSessionsResponse, V2Error> {
-    with_interactive_reads(async {
-        let proj = (!req.project_id.trim().is_empty())
-            .then(|| parse_project(req.project_id.trim()))
-            .transpose()?;
-        let parent_filter = (!req.parent.is_empty())
-            .then(|| parse_session(&req.parent).ok())
-            .flatten();
-        let off =
-            hya_api::cursor::decode_offset(req.page.as_ref().map_or("", |p| p.cursor.as_str()))
-                .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
-        let lim = req.page.as_ref().map_or(50, |p| {
-            if p.limit == 0 {
-                50
-            } else {
-                p.limit.min(500) as usize
-            }
-        });
-        let off = usize::try_from(off).unwrap_or(usize::MAX);
-        let need = off.saturating_add(lim).saturating_add(1);
-
-        let mut store_rows = st.store().list_sessions_in(proj).await?;
-        if let Some(ids) = allowed {
-            store_rows.retain(|row| ids.contains(&row.session.to_string()));
-        }
-        store_rows.reverse();
-        if let Some(pf) = parent_filter {
-            store_rows.retain(|r| match st.parents.fast_parent(st.store(), r.session) {
-                Some(known) => known == Some(pf),
-                None => true,
-            });
-        }
-
-        let mut matched: Vec<ScannedRow> = Vec::with_capacity(need.min(store_rows.len()));
-        let mut cursor = 0usize;
-        let chunk_size = 16usize;
-        let engine = st.engine.clone();
-        while cursor < store_rows.len() && matched.len() < need {
-            let end = (cursor + chunk_size).min(store_rows.len());
-            let batch: Vec<_> =
-                futures::stream::iter(store_rows[cursor..end].iter().cloned().map(|r| {
-                    let (eng, s) = (engine.clone(), r.session);
-                    async move { Ok::<_, V2Error>((r, eng.read_projection_shared(s).await?)) }
-                }))
-                .buffered(chunk_size)
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-            cursor = end;
-            for (r, p) in batch {
-                if let Some(pf) = parent_filter
-                    && p.session.parent != Some(pf)
-                {
-                    continue;
-                }
-                let arch = p.session.is_archived();
-                let keep = if req.archived_only {
-                    arch
-                } else {
-                    req.include_archived || !arch
-                };
-                if keep {
-                    matched.push((r, p));
-                    if matched.len() >= need {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let total = matched.len();
-        let start = off.min(total);
-        let page_end = start.saturating_add(lim).min(total);
-        let has_more = total > page_end;
-        let next_cursor = if has_more {
-            hya_api::cursor::encode_offset(page_end as u64)
-        } else {
-            String::new()
-        };
-        let page = pb::PageInfo {
-            next_cursor,
-            has_more,
-        };
-        let mut ctx = SessionInfoContext::load(st).await?;
-        let refs: Vec<_> = matched[start..page_end].iter().collect();
-        Ok(pb::ListSessionsResponse {
-            sessions: build_session_infos(st, &refs, &mut ctx).await?,
-            page: Some(page),
-        })
-    })
-    .await
+    Ok(st.reader().list(req, allowed).await?)
 }
 
 pub(super) async fn list_sessions(

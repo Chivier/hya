@@ -30,6 +30,27 @@ struct State {
 pub struct Journal(Arc<Mutex<State>>);
 
 impl Journal {
+    pub fn session_rows(&self, project: Option<ProjectId>) -> Vec<SessionInfo> {
+        let state = self.0.lock().unwrap();
+        let mut entries: Vec<_> = state
+            .rows
+            .iter()
+            .filter_map(|(&session, events)| {
+                if project.is_some() && Projection::from_events(events).session.project != project {
+                    return None;
+                }
+                Some(SessionInfo {
+                    session,
+                    started_millis: events.first()?.ts_millis,
+                    updated_millis: events.last()?.ts_millis,
+                    events: events.len() as u64,
+                })
+            })
+            .collect();
+        entries.sort_unstable_by_key(|r| std::cmp::Reverse((r.updated_millis, r.session)));
+        entries
+    }
+
     pub fn reject_next(&self) {
         self.0.lock().unwrap().reject_next = true;
     }

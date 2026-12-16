@@ -17,6 +17,7 @@ default = ["native-v3"]
 native-v3 = ["hya-app/native-v3"]
 
 [dependencies]
+async-trait.workspace = true
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
 axum = { workspace = true }
@@ -59,4 +60,3 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 hya-bundle-package.workspace = true
-async-trait.workspace = true

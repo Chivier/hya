@@ -501,3 +501,126 @@ async fn discovery_and_admission_share_only_the_selected_command_root() -> anyho
     app.built.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_reads_combine_replay_and_only_the_current_owner() -> anyhow::Result<()> {
+    use hya_api::{error::Code, v2 as pb};
+    use hya_app::app::{
+        HostControls,
+        runs::RunRegistry,
+        service_storage::ServiceStorage,
+        session_reader::{SessionIndex, SessionOwner, SessionReader, SessionStatus},
+        sessions::{DefaultAgent, SessionDefaults, Sessions},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Peer(SessionId, AtomicUsize);
+    #[async_trait::async_trait]
+    impl SessionOwner for Peer {
+        async fn reconcile(&self, id: SessionId, status: &mut SessionStatus) {
+            // A filtered-out session must not even reach the peer.
+            assert_eq!(id, self.0);
+            self.1.fetch_add(1, Ordering::Relaxed);
+            status.pinned_server_instance = "retiring".into();
+            status.runtime_generation = 7;
+            status.busy = true;
+        }
+    }
+
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let services = ServiceStorage::from(journal.clone());
+    let runs = RunRegistry::default();
+    let controls = HostControls::new(services.clone());
+    let scratch = tempfile::tempdir()?;
+    let defaults = SessionDefaults {
+        fallback: &app.agent,
+        preferred: &DefaultAgent::default(),
+        models: None,
+        scratch_root: Some(scratch.path()),
+    };
+    let sessions = Sessions {
+        engine: &engine,
+        storage: &services,
+        runs: &runs,
+        controls: &controls,
+    };
+    let create = || pb::CreateSessionRequest {
+        kind: pb::SessionKind::Temporary as i32,
+        ..Default::default()
+    };
+    let first = sessions.create(create(), &defaults, |_| {}).await.unwrap();
+    let other = sessions.create(create(), &defaults, |_| {}).await.unwrap();
+    let index = SessionIndex::default();
+    let local = SessionReader::new(&sessions, &index);
+    let request = |cursor: String| pb::ListSessionsRequest {
+        page: Some(pb::PageRequest { cursor, limit: 1 }),
+        ..Default::default()
+    };
+    let a = local.list(request(String::new()), None).await.unwrap();
+    assert_eq!(a.sessions.len(), 1);
+    let page = a.page.unwrap();
+    assert!(page.has_more);
+    let b = local.list(request(page.next_cursor), None).await.unwrap();
+    assert!(!b.page.unwrap().has_more);
+    assert_eq!(
+        HashSet::from([a.sessions[0].id.clone(), b.sessions[0].id.clone()]),
+        HashSet::from([first.to_string(), other.to_string()])
+    );
+    assert_eq!(
+        local
+            .list(request("!".into()), None)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    let peer = Peer(first, AtomicUsize::new(0));
+    let remote = SessionReader::new(&sessions, &index).with_owner(&peer);
+    let visible = HashSet::from([first.to_string()]);
+    let filtered = remote
+        .list(request(String::new()), Some(&visible))
+        .await
+        .unwrap();
+    assert!(!filtered.page.unwrap().has_more);
+    assert_eq!(filtered.sessions[0].pinned_server_instance, "retiring");
+    assert!(filtered.sessions[0].busy);
+    assert_eq!(remote.get(first).await.unwrap().runtime_generation, 7);
+    assert_eq!(peer.1.load(Ordering::Relaxed), 2);
+    let fresh = local.get(first).await.unwrap();
+    assert!(fresh.pinned_server_instance.is_empty());
+    assert!(!fresh.busy);
+    // Reuse exactly the same Arc and timestamps to force the metadata
+    // cache path. Neither owner data nor an active run belongs in that cache.
+    let snapshot = local.scan(None).await.unwrap();
+    let rows = [snapshot.iter().find(|(s, _)| s.session == first).unwrap()];
+    let mut cached = local.batch().await.unwrap();
+    let mut pinned = remote.batch().await.unwrap();
+    assert!(!cached.render(&rows).await.unwrap()[0].busy);
+    assert!(pinned.render(&rows).await.unwrap()[0].busy);
+    assert!(!cached.render(&rows).await.unwrap()[0].busy);
+    let held = runs.for_engine(&engine).start_run(first).unwrap();
+    assert!(cached.render(&rows).await.unwrap()[0].busy);
+    drop(held);
+    assert!(!cached.render(&rows).await.unwrap()[0].busy);
+    sessions
+        .update(
+            first,
+            pb::UpdateSessionRequest {
+                title: Some("From replay".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let changed = local.get(first).await.unwrap();
+    assert_eq!(changed.title, "From replay");
+    assert!(changed.last_seq > fresh.last_seq);
+    assert_eq!(changed.last_seq, journal.replay(first).await?.len() as u64);
+    assert!(!changed.busy);
+    assert_eq!(peer.1.load(Ordering::Relaxed), 3);
+    app.built.shutdown().await?;
+    Ok(())
+}
