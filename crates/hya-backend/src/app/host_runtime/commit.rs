@@ -1,12 +1,12 @@
 use super::*;
 
 fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
+    if lease.bundle != hya_domain::domain::SESSION_FENCE_CLAIMS {
         return None;
     }
     Some(ActorClaim {
         actor_id: lease.resource_key.parse().ok()?,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+        epoch: hya_domain::domain::ActorEpoch::from_storage(lease.epoch),
         owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
     })
 }
@@ -19,8 +19,7 @@ impl AppHostRuntime {
         if let Event::UsageRecorded {
             model,
             purpose:
-                hya_native_v3_wire::domain::UsagePurpose::Title
-                | hya_native_v3_wire::domain::UsagePurpose::Compaction,
+                hya_domain::domain::UsagePurpose::Title | hya_domain::domain::UsagePurpose::Compaction,
             tokens,
             cost,
             ..

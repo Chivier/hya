@@ -45,6 +45,7 @@ hex = "0.4"
 http-body-util = { workspace = true }
 hya-api = { workspace = true, features = ["client", "server"] }
 hya-daemon = { workspace = true }
+hya-domain.workspace = true
 hya-engine = { workspace = true }
 hya-native-v3-loader.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
@@ -90,7 +91,6 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-hya-domain.workspace = true
 async-trait = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 png = "0.18"

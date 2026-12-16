@@ -140,3 +140,13 @@ impl ports::ExtensionDispatch for AppHostRuntime {
         has_hook(session: Option<SessionId>, point: &'a str) -> bool { Ok(self.declared_hook_chain(session, point).await?.declares(point)) }
     }
 }
+
+#[cfg(unix)]
+impl crate::tool_loader::PreparedApi for AppHostRuntime {
+    fn invoke<'a>(
+        &'a self,
+        call: BundleApiInvocation,
+    ) -> BoxFuture<'a, Result<crate::tool_loader::PreparedApiReply, HostError>> {
+        Box::pin(self.invoke_api_with_offers(call))
+    }
+}

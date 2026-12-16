@@ -18,7 +18,8 @@ use crate::engine::{
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{
-    HookPoint, HostError, HostRuntime, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    ports::{Interactions as _, SessionRead as _},
 };
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
@@ -426,7 +427,7 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
 
 #[tokio::test]
 async fn failed_host_batches_keep_leases_and_history_and_publish_nothing() {
-    use crate::tool::host_runtime::{AppendBatch, BundleClaimRequest};
+    use crate::tool::host_runtime::{AppendBatch, BundleClaimRequest, HostRuntime as _};
     use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, UsagePurpose};
 
     let f = Fixture::build_without_direct_load().await;
@@ -2184,6 +2185,113 @@ async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
     assert!(cancel(None).await.unwrap().message.signalled);
     drop(lease);
     f.loaded().shutdown().await;
+}
+
+#[tokio::test]
+async fn competing_if_idle_calls_start_and_admit_exactly_one_turn() {
+    use crate::tool::host_runtime::{
+        HostRuntime as _, TurnAdmission, TurnStart, TurnStartRequest, TurnStarted, TurnStatus,
+    };
+    use hya_native_v3_wire::domain::{MessageId, TurnId};
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct Skip(Mutex<Vec<Option<TurnId>>>);
+    impl TurnAdmission for Skip {
+        fn admit(
+            &self,
+            id: Option<TurnId>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Option<MessageId>, HostError>> {
+            assert!(!cancel.is_cancelled());
+            self.0.lock().unwrap().push(id);
+            Box::pin(async { Ok(None) })
+        }
+    }
+    let f = Fixture::build_without_direct_load().await;
+    let session = f.root;
+    let request = TurnStartRequest {
+        session,
+        prompt: None,
+        agent: None,
+        model: None,
+        system_override: None,
+        metadata: None,
+        actor_claim: None,
+        guidance: None,
+        route: None,
+        start: TurnStart::IfIdle,
+    };
+    let gate = Arc::new(Skip::default());
+    let host = f.host.ports();
+    let (entered, started) = oneshot::channel();
+    let (resume, ready) = oneshot::channel();
+    let notify: TurnStarted = Box::new(move |s, id| {
+        Box::pin(async move {
+            assert_eq!(s, session);
+            entered.send(id).unwrap();
+            ready.await.unwrap();
+            Ok(())
+        })
+    });
+    // Hold the first lease before admission. A second caller through the
+    // compatibility facade must neither signal started nor consult its gate.
+    let first = host.turns.run_bundle_turn(
+        ID,
+        request.clone(),
+        Some(gate.clone()),
+        Some(notify),
+        CancellationToken::new(),
+    );
+    tokio::pin!(first);
+    let deadline = Duration::from_secs(2);
+    let id = tokio::select! {
+        result = &mut first => panic!("first call finished before started: {result:?}"),
+        received = timeout(deadline, started) => received.unwrap().unwrap(),
+    };
+    assert!(
+        matches!(host.turn_status(session).await,Ok(TurnStatus::Running(current)) if current==id)
+    );
+    let duplicate: TurnStarted = Box::new(|_, _| panic!("busy call emitted started"));
+    let rejected = timeout(
+        deadline,
+        host.run_bundle_turn(
+            ID,
+            request.clone(),
+            Some(gate.clone()),
+            Some(duplicate),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rejected, Err(HostError::Conflict(_))));
+    assert!(gate.0.lock().unwrap().is_empty());
+    resume.send(()).unwrap();
+    let outcome = timeout(deadline, first).await.unwrap().unwrap();
+    assert_eq!(outcome.turn_id, Some(id));
+    assert!(outcome.message_id.is_none());
+    assert_eq!(*gate.0.lock().unwrap(), [Some(id)]);
+    assert!(matches!(
+        host.turns.turn_status(session).await,
+        Ok(TurnStatus::Idle)
+    ));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        host.turns
+            .run_bundle_turn(
+                ID,
+                request,
+                Some(gate.clone()),
+                Some(Box::new(|_, _| panic!("cancelled call emitted started"))),
+                cancel
+            )
+            .await,
+        Err(HostError::Cancelled)
+    ));
+    assert_eq!(*gate.0.lock().unwrap(), [Some(id)]);
 }
 
 #[tokio::test]

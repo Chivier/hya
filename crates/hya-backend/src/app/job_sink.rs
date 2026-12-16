@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Event, SessionId};
+use hya_domain::domain::{Event, SessionId};
 
 use crate::tool::host_runtime::{HostError, TurnStart, TurnStartRequest};
 use crate::tool::jobs::{JobSink, WakeOutcome};

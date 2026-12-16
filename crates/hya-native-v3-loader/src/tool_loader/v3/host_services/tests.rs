@@ -1,6 +1,7 @@
 use super::*;
 
 mod prepared;
+mod turns;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]

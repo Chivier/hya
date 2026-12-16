@@ -22,7 +22,7 @@ use crate::tool::host_runtime::{
 };
 use anyhow::Context as _;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -497,7 +497,7 @@ impl OfflineCatalogRead for ReadOnlyCliHostRuntime {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::bundle::AgentRole;
+    use hya_domain::domain::bundle::AgentRole;
 
     #[tokio::test]
     async fn offline_non_global_and_missing_routes_finish_the_peer() {
