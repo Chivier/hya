@@ -11,15 +11,13 @@ use anyhow::{Context as _, ensure};
 use serde_json::{Map, Value as J};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
+use super::redaction::{REDACTED, redact_settings};
 use super::{
     ConfigSource as CS, PermissionsStore, active_config_path, load_effective_config,
     permissions_file, read_opt,
 };
 use crate::app::RunFlags;
 use crate::app::agent_model_config::lock_for;
-
-/// Shown in place of a secret value.
-pub(crate) const REDACTED: &str = "<redacted>";
 
 /// One of the user configuration files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +113,7 @@ impl SettingsContext {
             let table: toml::Table =
                 toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
             let mut values = serde_json::to_value(table)?;
-            redact(&mut values, false);
+            redact_settings(&mut values);
             Ok(values)
         })();
         match parsed {
@@ -147,7 +145,7 @@ fn overrides(mut report: super::EffectiveConfigReport, flags: &RunFlags) -> Vec<
     let Ok(mut effective) = serde_json::to_value(&report.table) else {
         return Vec::new();
     };
-    redact(&mut effective, false);
+    redact_settings(&mut effective);
     report
         .provenance
         .iter()
@@ -516,50 +514,6 @@ fn number(n: &serde_json::Number) -> anyhow::Result<Value> {
     Ok(f.into())
 }
 
-/// Masks secret values in place. A key is secret when its name looks like a
-/// credential; every value under `env` and `headers` is too. `{env:VAR}` and
-/// `{file:path}` references are kept, as they reveal no secret.
-///
-/// * `v` - value to mask.
-/// * `secret` - whether `v` sits under a secret key.
-pub(crate) fn redact(v: &mut J, secret: bool) {
-    const WORDS: &[&str] = &[
-        "apikey",
-        "token",
-        "secret",
-        "password",
-        "authorization",
-        "credential",
-        "privatekey",
-        "cookie",
-    ];
-    match v {
-        J::Object(m) => {
-            for (k, child) in m.iter_mut() {
-                let n = k.to_ascii_lowercase().replace(['-', '_'], "");
-                // `api_key_file` and the like hold a path, not the secret.
-                let named = WORDS.iter().any(|w| n.contains(w))
-                    && n != "tokenaccounting"
-                    && !n.ends_with("file");
-                redact(
-                    child,
-                    secret || named || matches!(n.as_str(), "env" | "headers"),
-                );
-            }
-        }
-        J::Array(xs) => xs.iter_mut().for_each(|x| redact(x, secret)),
-        J::String(s) if is_reference(s) => {}
-        _ if secret => *v = J::String(REDACTED.into()),
-        _ => {}
-    }
-}
-
-fn is_reference(s: &str) -> bool {
-    ["{env:", "{file:"]
-        .iter()
-        .any(|p| s.starts_with(p) && s.ends_with('}') && s.len() > p.len() + 1)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -683,11 +637,18 @@ mod tests {
             "mcp": {"m": {
                 "command": ["npx", "server"],
                 "url": "https://x.test",
-                "env": {"A": "plain", "B": "{env:TOKEN}"},
+                "env": {"A": "plain", "B": "{env:TOKEN}", "C": "{file:/k}", "D": "{env:A-B}"},
                 "headers": {"Authorization": "Bearer x"}
             }},
         });
-        redact(&mut v, false);
+        let mut report = v.clone();
+        crate::app::config::redact_config_json(&mut report);
+        assert_eq!(report["tools"]["code"]["judge"]["api_key_file"], REDACTED);
+        assert_eq!(
+            report["mcp"]["m"]["env"],
+            json!({"A": REDACTED, "B": "{env:TOKEN}", "C": REDACTED, "D": REDACTED})
+        );
+        redact_settings(&mut v);
         assert_eq!(
             v,
             json!({
@@ -696,7 +657,7 @@ mod tests {
                 "mcp": {"m": {
                     "command": ["npx", "server"],
                     "url": "https://x.test",
-                    "env": {"A": REDACTED, "B": "{env:TOKEN}"},
+                    "env": {"A": REDACTED, "B": "{env:TOKEN}", "C": "{file:/k}", "D": "{env:A-B}"},
                     "headers": {"Authorization": REDACTED}
                 }},
             })

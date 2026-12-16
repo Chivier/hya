@@ -122,7 +122,7 @@ impl ServerReloader {
         let idle = values
             .pointer("/bundles/session_idle_secs")
             .and_then(serde_json::Value::as_u64);
-        crate::admin::redact_config_json(&mut values);
+        crate::app::config::redact_config_json(&mut values);
         if let Some(seconds) = idle {
             values["bundles"]["session_idle_secs"] = seconds.into();
         }

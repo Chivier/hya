@@ -253,7 +253,7 @@ pub(crate) fn cmd_profile(cmd: ProfileCommand) -> Result<()> {
                 println!("# {l}");
             }
             let mut eff = serde_json::to_value(&p.effective)?;
-            redact_config_json(&mut eff);
+            config::redact_config_json(&mut eff);
             print_json(&eff)?;
         }
         ProfileCommand::Create { name } => {
@@ -659,60 +659,6 @@ async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>
         .unwrap_or_default())
 }
 
-pub(crate) fn redact_config_json(eff: &mut Value) {
-    if let Some(bs) = eff.get_mut("bundles").and_then(Value::as_object_mut) {
-        for (id, v) in bs {
-            if id != "builtin" {
-                redact_val(v, true);
-            }
-        }
-    }
-    if let Some(ps) = eff.get_mut("plugins").and_then(Value::as_object_mut) {
-        for p in ps.values_mut() {
-            if let Some(c) = p.get_mut("config") {
-                redact_val(c, true);
-            }
-        }
-    }
-    redact_val(eff, false);
-}
-
-fn redact_val(v: &mut Value, sens: bool) {
-    const KEYS: &[&str] = &[
-        "apikey",
-        "token",
-        "secret",
-        "password",
-        "authorization",
-        "credential",
-        "privatekey",
-        "cookie",
-    ];
-    match v {
-        Value::Object(t) => {
-            for (k, val) in t {
-                let n = k.to_ascii_lowercase().replace(['-', '_'], "");
-                let sec = n != "tokenaccounting"
-                    && (KEYS.iter().any(|w| n.contains(w))
-                        || matches!(
-                            n.as_str(),
-                            "key" | "env" | "headers" | "command" | "url" | "baseurl"
-                        ));
-                redact_val(val, sens || sec);
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| redact_val(x, sens)),
-        Value::String(s)
-            if s.strip_prefix("{env:")
-                .and_then(|n| n.strip_suffix('}'))
-                .is_some_and(|n| {
-                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                }) => {}
-        _ if sens => *v = json!("<redacted>"),
-        _ => {}
-    }
-}
-
 pub(crate) async fn cmd_config(
     cmd: ConfigCommand,
     db: Result<String>,
@@ -786,7 +732,7 @@ pub(crate) async fn cmd_config(
             rep.apply_cli(model, bare, bundles, yolo)
                 .map_err(|_| anyhow::anyhow!("invalid CLI configuration override"))?;
             let mut eff = serde_json::to_value(rep.table)?;
-            redact_config_json(&mut eff);
+            config::redact_config_json(&mut eff);
             let prov: Vec<_> = rep
                 .provenance
                 .into_iter()

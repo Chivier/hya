@@ -30,7 +30,10 @@ use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
 pub(crate) mod permissions_file;
 mod provider;
+mod redaction;
 pub(crate) mod user_settings;
+
+pub(crate) use redaction::redact_config_json;
 
 pub use permissions_file::*;
 pub(crate) use provider::{
