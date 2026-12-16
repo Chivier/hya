@@ -726,8 +726,15 @@ class WorkflowTests(unittest.TestCase):
             changed = commands([f"packages/hya-plugin-protocol/src/{name}.ts"])
             self.assertEqual([d for d, _ in changed if d != "."], [bun, claude])
             self.assertTrue(any("cargo test -p xtask --all-features" in cmd for _, cmd in changed))
-            self.assertEqual([d for d, _ in commands([f"{bun}/src/{name}.ts"])], [bun])
-        self.assertEqual([d for d, _ in commands([f"{bun}/src/index.ts"])], [bun])
+            self.assertIn((".", "bash tests/install_script.sh"), changed)
+            self.assertEqual([d for d, _ in commands([f"{bun}/src/{name}.ts"]) if d != "."], [bun])
+        for path in ("install.sh", "tests/install_script.sh", f"{bun}/src/index.ts", f"{claude}/src/main.ts"):
+            cmds = commands([path])
+            self.assertIn((".", "bash tests/install_script.sh"), cmds)
+            self.assertFalse(any("test -p hya-backend" in cmd for _, cmd in cmds))
+            self.assertNotIn((".", "bash tests/install_script.sh"),
+                             commands([path, "crates/hya-backend/src/main.rs"]))
+        self.assertEqual([d for d, _ in commands([f"{bun}/src/index.ts"]) if d != "."], [bun])
         codec = "crates/hya-native-v3-wire/src/codec.rs"
         self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd
                             for _, cmd in commands([codec])))

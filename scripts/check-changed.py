@@ -94,6 +94,15 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
     for pattern, consumers in CONSUMERS.items():
         if any(fnmatchcase(f, pattern) for f in files):
             crates.update(consumers)
+    # The backend suite already runs the installed-program probes. Exercise
+    # them independently on adapter-only changes without rebuilding the CLI.
+    installer_inputs = {"install.sh", "tests/install_script.sh", "crates/xtask/src/release_staging.rs"}
+    if "hya-backend" not in crates and (
+        installer_inputs.intersection(files)
+        or any(f.startswith(("packages/hya-plugin-protocol/src/", "crates/hya-plugin-bun/adapter/src/",
+                             "crates/hya-plugin-claude/adapter/src/")) for f in files)
+    ):
+        out.append((".", "bash tests/install_script.sh"))
     if "hya-backend" not in crates and any(f.startswith("docs/") and f.endswith(".md") for f in files):
         out.append((".", "cargo test -p hya-backend --test it app::config_schema::documented_samples_parse_and_validate"))
     if "crates/hya-e2e/matrix.toml" in files:

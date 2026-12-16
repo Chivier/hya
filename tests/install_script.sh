@@ -93,7 +93,7 @@ contains "$dry_run" 'hya auth login anthropic --api-key-stdin'
 contains "$dry_run" "hya model list"
 contains "$dry_run" "hya server start"
 
-fixture=$(mktemp -d)
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/hya-install-test.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT
 fake_bin="$fixture/fake-bin"
 target="$fixture/target"
@@ -112,6 +112,13 @@ if [[ " $* " == *" stage-bun-programs "* ]]; then
     touch "$root/$name/"{package.json,bun.lock,src/main.ts}
   done
   [[ "${HYA_FAIL_ADAPTER_INSTALL:-0}" != 1 ]] || exit 1
+  # Match the source staging layout. Both adapters receive the shared wire
+  # sources in place of checkout-only re-exports before they are installed.
+  for plugin in bun claude; do
+    dest="$root/$plugin-adapter/src"
+    cp -R "crates/hya-plugin-$plugin/adapter/src/." "$dest/"
+    cp packages/hya-plugin-protocol/src/*.ts "$dest/"
+  done
   mkdir -p "$root/bun-adapter/node_modules" "$root/tui/node_modules/@opentui/core" \
     "$root/tui-web/web" "$root/tui-web/node_modules/@xterm/xterm"
   touch "$root/tui/"{bunfig.toml,tsconfig.json,frontend-version.ts} \
@@ -253,26 +260,31 @@ contains "$off_path_err" "hya is not first on PATH. Add this to your shell profi
 [[ ! -e "$off_path_root/lib/hya/bun-adapter/marker" ]] || fail "installer rolled back the Bun adapter of an off-PATH prefix"
 no_leftovers "$off_path_root" || fail "installer left temporary or backup paths for an off-PATH prefix"
 
-# Run the installed adapter from outside the checkout when a real Bun exists.
-# This verifies the installed runtime does not depend on HYA_BUN_ADAPTER_DIR.
+# Probe both staged adapters from outside the checkout. Do not patch installed
+# files here. A missing staged module must fail initialization.
 if real_bun=$(command -v bun); then
   probe="$fixture/adapter-probe"
   mkdir -p "$probe"
-  cp -R "$repo/crates/hya-plugin-bun/adapter/src/." "$bun_adapter/src/"
-  result=$(
-    cd "$probe"
-    env -u HYA_BUN_ADAPTER_DIR \
-      "$real_bun" run "$bun_adapter/src/main.ts" <<'ADAPTER_REQUESTS'
+  printf '%s\n' '{"format_version":1,"skills":[],"hookGroups":{}}' >"$probe/runtime.json"
+  check_adapter() {
+    local result
+    result=$(
+      cd "$probe"
+      env -u HYA_BUN_ADAPTER_DIR -u HYA_CLAUDE_ADAPTER_DIR \
+        "$real_bun" run "$@" <<'ADAPTER_REQUESTS'
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"host":{"name":"hya","version":"test"}}}
 {"jsonrpc":"2.0","id":2,"method":"shutdown","params":{}}
 ADAPTER_REQUESTS
-  )
-  contains "$result" '"protocol_version":1'
-  contains "$result" '"hooks":[]'
-  contains "$result" '"tools":[]'
-  contains "$result" '"id":2,"result":{}'
+    )
+    contains "$result" '"protocol_version":1'
+    contains "$result" '"hooks":[]'
+    contains "$result" '"tools":[]'
+    contains "$result" '"id":2,"result":{}'
+  }
+  check_adapter "$bun_adapter/src/main.ts"
+  check_adapter "$install_root/lib/hya/claude-adapter/src/main.ts" --bundle-runtime "$probe/runtime.json"
 else
-  echo "install_script: no bun on PATH; skipped the installed adapter probe"
+  echo "install_script: no bun on PATH; skipped the installed adapter probes"
 fi
 
 echo "install_script: ok"
