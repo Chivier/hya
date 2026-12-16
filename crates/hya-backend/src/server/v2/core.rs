@@ -2014,6 +2014,16 @@ pub(super) async fn fork_session(
         ForkError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
         ForkError::NotUserMessage(_) => V2Error::invalid_argument(e.to_string()),
     })?;
+    // A fork has no writer to finish an open reply. Check the exact snapshot we copy.
+    if proj
+        .session
+        .messages
+        .iter()
+        .take_while(|m| Some(m.id) != before)
+        .any(|m| m.role == Role::Assistant && m.finish.is_none())
+    {
+        return Err(V2Error::session_busy());
+    }
     let prompt_text = match at {
         ForkAt::Message(cut) => proj
             .session
