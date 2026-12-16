@@ -7,6 +7,7 @@ import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, t
 import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
 import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, SecretEntry, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
+import { printable } from "../composer/text"
 import { builtinPresetNames, defaultPreset, initTuiConfig, loadTuiConfig, presetDescriptions, presetNames, resolveTuiConfig, statusSegments, structureEntries, switchableComponents, type LoadedTuiConfig, type ResolvedTuiConfig, type SessionOverrides, type TuiStructure, loadPaneLayout, loadPreferences, savePreferences, type TuiPreferences } from "../config/tuiConfig"
 import { extensionManager, type CommandOrigin } from "../extensions/manager"
 import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type PaneHostCommand, type ResolvedBundleApiRequest } from "../extensions/wire"
@@ -1172,16 +1173,29 @@ export function createController({ client, store, directory, remote: startedRemo
   // Visitor project roots are chosen by the host. Never ask a visitor to
   // change the workstation's trust decisions when opening an allowed session.
   const allowInteractiveProject = async (paths: readonly string[]) => (backend.remote && store.state.remoteVisitor) || (await trust.allow([...new Set(paths.filter(Boolean))], false)) ? true : (backend.remote && !store.state.activeProjectId && void openProjectOverlay(), false)
+  let openRequest = 0, selectedRequest = 0
   async function openSession(sid: string, beforeOpen?: (s: SessionInfo) => Promise<SessionInfo>, o?: { prefetched?: SessionInfo; skipMessages?: boolean }): Promise<boolean> {
     if (trust.exiting || backend.projectOpeningBlocked) return false
+    const ticket = ++openRequest
+    const superseded = () => ticket !== openRequest || subscriptions.closing
     const listed = o?.prefetched ?? store.state.sessions.find((r) => r.id === sid), session = o?.prefetched ?? await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sid)}`).catch((e: unknown) => { if (listed) return listed; throw e })
+    if (superseded()) return false
     const project = session.projectId ? store.state.projects.find((r) => r.id === session.projectId) ?? await client.getProject(session.projectId) : undefined
+    if (superseded()) return false
     if (project && !await allowInteractiveProject([session.workdir, session.parent ? client.directory : projectScope(project, directory, backend.remote), ...project.roots])) return false
+    if (superseded()) return false
     const prevGen = store.state.selected?.runtimeGeneration
     const opened = beforeOpen ? await beforeOpen(session) : session
+    if (superseded()) return false
     let scopeChanged = false
     if (!session.parent) { if (project) { const nextScope = projectScope(project, directory, backend.remote); scopeChanged = store.state.activeProjectId !== project.id || client.directory !== nextScope; activateProject(project, { skipScopeRefresh: true }) } else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) { scopeChanged = client.directory !== session.workdir; client.setDirectory(session.workdir) } }
-    store.openSession(opened); if (!o?.skipMessages) await refreshMessages(); void refreshTodos(); void refreshVcs(); startStream(session.id)
+    selectedRequest = ticket
+    store.openSession(opened)
+    if (!o?.skipMessages) await refreshMessages()
+    // A newer selection may already have a live stream, including /new
+    // which skips the transcript read. Never abort that stream on return.
+    if (ticket !== selectedRequest || subscriptions.closing || store.state.selected?.id !== opened.id) return false
+    void refreshTodos(); void refreshVcs(); startStream(opened.id)
     if (scopeChanged || (opened.runtimeGeneration && opened.runtimeGeneration !== prevGen)) { void onScopeChanged?.(opened.id); void refreshPinnedCatalog(opened.id) }
     return true
   }
@@ -1201,7 +1215,7 @@ export function createController({ client, store, directory, remote: startedRemo
     if (!await openSession(session.id, undefined, { prefetched: session, skipMessages: true })) return
     status(`Created ${session.id}`); await modes.applyPending()
   }
-  async function leaveOpenSession() { subscriptions.stopSessionStream(); store.closeSession() }
+  async function leaveOpenSession() { openRequest++; subscriptions.stopSessionStream(); store.closeSession() }
 
   function openPicker(spec: PickerSpec) { if (!store.state.picker?.description) store.set("picker", { ...createPicker(spec), onSelect: spec.onSelect, ...(spec.onAction ? { onAction: spec.onAction } : {}), ...(spec.onHighlight ? { onHighlight: spec.onHighlight } : {}), ...(spec.onCancel ? { onCancel: spec.onCancel } : {}) }) }
   const closePicker = () => { const o = store.state.picker; store.set("picker", undefined); o?.onCancel?.() }
@@ -1339,7 +1353,7 @@ export function createController({ client, store, directory, remote: startedRemo
     if (!store.state.secretEntry) return
     if (key.name === "escape") { closeSecretEntry(); status("Not connected · /connect-remote cancelled"); return }
     if ((key.name === "return" || key.name === "kpenter") && !key.meta) { const link = secret.take(), flags = secretFlags; closeSecretEntry(); if (!link) status("Not connected · no relay link was entered"); else void reported(() => backend.connectRemote(link, flags)); return }
-    if (key.name === "backspace") secret.backspace(); else if (!key.ctrl && !key.meta && key.sequence.length === 1 && key.sequence >= " " && key.sequence !== "\x7f") secret.append(key.sequence); else return
+    if (key.name === "backspace") secret.backspace(); else if (printable(key)) secret.append(key.sequence); else return
     store.set("secretEntry", { ...store.state.secretEntry, length: secret.length })
   }
   const openRootSession = (sid: string) => { const byId = new Map(store.state.sessions.map((s) => [s.id, s])), seen = new Set<string>(); let s = byId.get(sid); while (s?.parent && !seen.has(s.id)) { seen.add(s.id); s = byId.get(s.parent) }; return openSession((s ?? byId.get(sid))?.id ?? sid) }

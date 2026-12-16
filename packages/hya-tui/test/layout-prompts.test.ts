@@ -113,6 +113,29 @@ describe("Permission modes, prompts, pickers, projects, and revert/fork", () => 
     expect([kind(promptKey(view, { index: 0, draft: "", armed: true }, k("2"))), kind(promptKey(view, { index: 0, draft: "", armed: true }, k("return")))]).toEqual(["allowAlways", "allowOnce"])
   })
 
+  test("picker queries and rename fields edit one grapheme at a time", () => {
+    let picker = createPicker({ title: "Name", rows: [{ id: "1", label: "Alpha👩🏽‍💻" }],
+      actions: [{ id: "rename", key: "f2", label: "Rename", prompt: "value" }] })
+    const press = (key: KeyLike) => {
+      const result = pickerKey(picker, key)
+      if (result.type === "update") picker = result.state
+    }
+    for (const sequence of ["😀", "👩🏽‍💻", "é"]) {
+      press(k(sequence, { sequence }))
+      expect(picker.query).toBe(sequence)
+      press(k("backspace"))
+      expect(picker.query).toBe("")
+    }
+    press(k("escape-sequence", { sequence: "\x1b[A" }))
+    press(k("two", { sequence: "ab" }))
+    expect(picker.query).toBe("")
+    press(k("f2"))
+    press(k("backspace"))
+    expect(picker.editValue).toBe("Alpha")
+    press(k("😀", { sequence: "😀" }))
+    expect(picker.editValue).toBe("Alpha😀")
+  })
+
   test("picker filtering, navigation, rename, and confirm actions", () => {
     const p = createPicker({
       title: "Sessions",

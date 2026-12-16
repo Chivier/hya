@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { historyEntry } from "../cli"
 import type { KeyLike } from "../keys"
+import { graphemeSteps, moveGraphemes } from "./text"
 
 export const maxAttachmentBytes = 10 * 1024 * 1024, maxTurnAttachmentBytes = 20 * 1024 * 1024, maxAttachmentRows = 4, quitWindowMs = 2_000
 export const pastedImageExtensions = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif"]
@@ -287,20 +288,43 @@ export interface VimBuffer { text: string; cursor: number }
 export type VimResult = { type: "pass" } | { type: "handled"; state: VimState; edit?: VimBuffer; cursor?: number; command?: "undo" | "redo" | "submit" }
 export const initialVimState = (): VimState => ({ mode: "insert", count: "", operatorCount: "", pending: "" })
 
-const ls = (t: string, p: number) => p <= 0 ? 0 : t.lastIndexOf("\n", p - 1) + 1, le = (t: string, p: number) => { const e = t.indexOf("\n", p); return e < 0 ? t.length : e }, lc = (t: string, p: number) => Math.max(ls(t, p), le(t, p) - 1)
-const clampN = (t: string, p: number) => Math.min(Math.max(0, Math.min(p, t.length)), lc(t, Math.max(0, Math.min(p, t.length))))
+const ls = (t: string, p: number) => p <= 0 ? 0 : t.lastIndexOf("\n", p - 1) + 1, le = (t: string, p: number) => { const e = t.indexOf("\n", p); return e < 0 ? t.length : e }, lc = (t: string, p: number) => Math.max(ls(t, p), moveGraphemes(t, le(t, p), -1))
+const clampN = (t: string, p: number) => {
+  const at = graphemeSteps(t).start(Math.max(0, p))
+  return Math.min(at, lc(t, at))
+}
 const fnb = (t: string, p: number) => { let i = ls(t, p); const e = le(t, p); while (i < e && (t[i] === " " || t[i] === "\t")) i++; return clampN(t, i) }
 const lIdx = (t: string, p: number) => { let n = 0; for (let i = t.indexOf("\n"); i >= 0 && i < p; i = t.indexOf("\n", i + 1)) n++; return n }, lCnt = (t: string) => lIdx(t, t.length) + 1
 const lOff = (t: string, line: number) => { let p = 0; for (let i = 0; i < line; i++) { const n = t.indexOf("\n", p); if (n < 0) break; p = n + 1 }; return p }
 const cls = (c?: string) => c === undefined || /\s/.test(c) ? 0 : /\w/.test(c) ? 1 : 2
-const wFwd = (t: string, p: number) => { let i = p; const k = cls(t[i]); if (k > 0) while (i < t.length && cls(t[i]) === k) i++; while (i < t.length && cls(t[i]) === 0) i++; return i }
-const wEnd = (t: string, p: number) => { let i = p + 1; while (i < t.length && cls(t[i]) === 0) i++; if (i >= t.length) return Math.max(0, t.length - 1); const k = cls(t[i]); while (i + 1 < t.length && cls(t[i + 1]) === k) i++; return i }
-const wBack = (t: string, p: number) => { let i = p - 1; while (i > 0 && cls(t[i]) === 0) i--; if (i <= 0) return 0; const k = cls(t[i]); while (i > 0 && cls(t[i - 1]) === k) i--; return i }
+function wFwd(t: string, p: number) {
+  const { next } = graphemeSteps(t), k = cls(t[p])
+  if (k > 0) while (p < t.length && cls(t[p]) === k) p = next(p)
+  while (p < t.length && cls(t[p]) === 0) p = next(p)
+  return p
+}
+function wEnd(t: string, p: number) {
+  const { next, previous } = graphemeSteps(t)
+  let i = next(p)
+  while (i < t.length && cls(t[i]) === 0) i = next(i)
+  if (i >= t.length) return previous(t.length)
+  const k = cls(t[i])
+  for (let j = next(i); j < t.length && cls(t[j]) === k; j = next(j)) i = j
+  return i
+}
+function wBack(t: string, p: number) {
+  const { previous } = graphemeSteps(t)
+  let i = previous(p)
+  while (i > 0 && cls(t[i]) === 0) i = previous(i)
+  const k = cls(t[i])
+  while (i > 0 && cls(t[previous(i)]) === k) i = previous(i)
+  return i
+}
 const rep = (n: number, from: number, step: (p: number) => number) => { let p = from; for (let i = 0; i < n; i++) p = step(p); return p }
-const vert = (t: string, p: number, d: number, want: number) => { const s = lOff(t, Math.max(0, Math.min(lCnt(t) - 1, lIdx(t, p) + d))); return Math.min(s + want, lc(t, s)) }
+const vert = (t: string, p: number, d: number, want: number) => { const s = lOff(t, Math.max(0, Math.min(lCnt(t) - 1, lIdx(t, p) + d))); return graphemeSteps(t).start(Math.min(s + want, lc(t, s))) }
 type MotionKey = "h" | "l" | "w" | "b" | "e" | "0" | "^" | "$" | "j" | "k"
 const motions = new Set<string>(["h", "l", "w", "b", "e", "0", "^", "$", "j", "k"])
-const mTarget = (t: string, p: number, k: MotionKey, n: number, op: boolean) => k === "h" ? Math.max(ls(t, p), p - n) : k === "l" ? Math.min(op ? le(t, p) : lc(t, p), p + n) : k === "w" ? rep(n, p, (a) => wFwd(t, a)) : k === "b" ? rep(n, p, (a) => wBack(t, a)) : k === "e" ? rep(n, p, (a) => wEnd(t, a)) : k === "0" ? ls(t, p) : k === "^" ? fnb(t, p) : k === "$" ? lc(t, lOff(t, lIdx(t, p) + n - 1)) : vert(t, p, k === "j" ? n : -n, p - ls(t, p))
+const mTarget = (t: string, p: number, k: MotionKey, n: number, op: boolean) => k === "h" ? Math.max(ls(t, p), moveGraphemes(t, p, -n)) : k === "l" ? Math.min(op ? le(t, p) : lc(t, p), moveGraphemes(t, p, n)) : k === "w" ? rep(n, p, (a) => wFwd(t, a)) : k === "b" ? rep(n, p, (a) => wBack(t, a)) : k === "e" ? rep(n, p, (a) => wEnd(t, a)) : k === "0" ? ls(t, p) : k === "^" ? fnb(t, p) : k === "$" ? lc(t, lOff(t, lIdx(t, p) + n - 1)) : vert(t, p, k === "j" ? n : -n, p - ls(t, p))
 const vDone = (s: VimState, ex: { edit?: VimBuffer; cursor?: number; command?: "undo" | "redo" | "submit"; mode?: VimMode; register?: VimRegister; want?: number } = {}): VimResult => { const { operator: _o, prefix: _p, want: _w, ...rest } = s; return { type: "handled", state: { ...rest, count: "", operatorCount: "", pending: "", ...(ex.mode ? { mode: ex.mode } : {}), ...(ex.register ? { register: ex.register } : {}), ...(ex.want !== undefined ? { want: ex.want } : {}) }, ...(ex.edit ? { edit: ex.edit } : {}), ...(ex.cursor !== undefined ? { cursor: ex.cursor } : {}), ...(ex.command ? { command: ex.command } : {}) } }
 const vWait = (s: VimState): VimResult => ({ type: "handled", state: { ...s, pending: `${s.operatorCount}${s.operator ?? ""}${s.count}${s.prefix ?? ""}` } })
 const vSplice = (t: string, from: number, to: number, ins: string, cursor: number, mode: VimMode): VimBuffer => { const next = t.slice(0, from) + ins + t.slice(to); return { text: next, cursor: mode === "normal" ? clampN(next, cursor) : Math.max(0, Math.min(cursor, next.length)) } }
@@ -315,7 +339,7 @@ function vApplyOp(s: VimState, buf: VimBuffer, op: "d" | "c" | "y", key: MotionK
   const { text, cursor } = buf; if (key === "j" || key === "k") return vLinewise(s, buf, op, count, lIdx(text, mTarget(text, cursor, key, count, true)))
   const motion: MotionKey = op === "c" && key === "w" && cls(text[cursor]) !== 0 ? "e" : key, target = mTarget(text, cursor, motion, count, true)
   let from = Math.min(cursor, target), to = Math.max(cursor, target)
-  if (motion === "e") to = Math.min(to + 1, text.length); if (motion === "$") to = le(text, target)
+  if (motion === "e") to = moveGraphemes(text, to, 1); if (motion === "$") to = le(text, target)
   if (motion === "w") { const lb = text.lastIndexOf("\n", to - 1); if (lb >= cursor && text.slice(lb, to).trim() === "") to = lb }
   if (from === to) return vDone(s); const register: VimRegister = { text: text.slice(from, to), linewise: false }
   return op === "y" ? vDone(s, { register, cursor: clampN(text, from) }) : op === "c" ? vDone(s, { register, mode: "insert", edit: vSplice(text, from, to, "", from, "insert") }) : vDone(s, { register, edit: vSplice(text, Math.max(0, from), to, "", Math.max(0, from), "normal") })
@@ -323,11 +347,11 @@ function vApplyOp(s: VimState, buf: VimBuffer, op: "d" | "c" | "y", key: MotionK
 function vPut(s: VimState, { text, cursor }: VimBuffer, before: boolean, count: number): VimResult {
   const reg = s.register; if (!reg || (!reg.text && !reg.linewise)) return vDone(s)
   if (reg.linewise) { const blk = Array.from({ length: count }, () => reg.text).join("\n"), at = before ? ls(text, cursor) : le(text, cursor), next = before ? text.slice(0, at) + blk + "\n" + text.slice(at) : text.slice(0, at) + "\n" + blk + text.slice(at); return vDone(s, { edit: { text: next, cursor: fnb(next, before ? at : at + 1) } }) }
-  const blk = reg.text.repeat(count), at = before || le(text, cursor) === cursor ? cursor : cursor + 1; return vDone(s, { edit: { text: text.slice(0, at) + blk + text.slice(at), cursor: at + blk.length - 1 } })
+  const blk = reg.text.repeat(count), at = before || le(text, cursor) === cursor ? cursor : moveGraphemes(text, cursor, 1); return vDone(s, { edit: { text: text.slice(0, at) + blk + text.slice(at), cursor: at + moveGraphemes(blk, blk.length, -1) } })
 }
 export function vimKey(state: VimState, buf: VimBuffer, key: KeyLike): VimResult {
   const { text, cursor } = buf, esc = key.name === "escape" && !key.ctrl && !key.meta && !key.shift
-  if (state.mode === "insert") return esc ? vDone(state, { mode: "normal", cursor: clampN(text, cursor > ls(text, cursor) ? cursor - 1 : cursor) }) : { type: "pass" }
+  if (state.mode === "insert") return esc ? vDone(state, { mode: "normal", cursor: clampN(text, cursor > ls(text, cursor) ? moveGraphemes(text, cursor, -1) : cursor) }) : { type: "pass" }
   if (esc) return state.pending || state.operator || state.prefix || state.count ? vDone(state) : { type: "pass" }
   if (key.ctrl && !key.meta && key.name === "r") return vDone(state, { command: "redo" })
   if (key.name === "return" || key.name === "kpenter") return vDone(state, { command: "submit" })
@@ -341,9 +365,9 @@ export function vimKey(state: VimState, buf: VimBuffer, key: KeyLike): VimResult
   if (ch === "g") return vWait({ ...state, prefix: "g" })
   if (ch === "G") return vDone(state, { cursor: fnb(text, lOff(text, Math.min(counted ? count - 1 : lCnt(text) - 1, lCnt(text) - 1))) })
   if (ch === "d" || ch === "c" || ch === "y") return vWait({ ...state, operator: ch, operatorCount: state.count, count: "" })
-  if (ch === "i" || ch === "a" || ch === "I" || ch === "A") return vDone(state, { mode: "insert", cursor: ch === "i" ? cursor : ch === "a" ? (cursor < le(text, cursor) ? cursor + 1 : cursor) : ch === "I" ? fnb(text, cursor) : le(text, cursor) })
+  if (ch === "i" || ch === "a" || ch === "I" || ch === "A") return vDone(state, { mode: "insert", cursor: ch === "i" ? cursor : ch === "a" ? (cursor < le(text, cursor) ? moveGraphemes(text, cursor, 1) : cursor) : ch === "I" ? fnb(text, cursor) : le(text, cursor) })
   if (ch === "o" || ch === "O") { const at = ch === "o" ? le(text, cursor) : ls(text, cursor); return vDone(state, { mode: "insert", edit: vSplice(text, at, at, "\n", ch === "o" ? at + 1 : at, "insert") }) }
-  if (ch === "x") { const end = Math.min(le(text, cursor), cursor + count); return end <= cursor ? vDone(state) : vDone(state, { register: { text: text.slice(cursor, end), linewise: false }, edit: vSplice(text, cursor, end, "", cursor, "normal") }) }
+  if (ch === "x") { const end = Math.min(le(text, cursor), moveGraphemes(text, cursor, count)); return end <= cursor ? vDone(state) : vDone(state, { register: { text: text.slice(cursor, end), linewise: false }, edit: vSplice(text, cursor, end, "", cursor, "normal") }) }
   if (ch === "s") return vApplyOp(state, buf, "c", "l", count); if (ch === "S") return vLinewise(state, buf, "c", count)
   if (ch === "D" || ch === "C") return vApplyOp(state, buf, ch === "D" ? "d" : "c", "$", count)
   if (ch === "p" || ch === "P") return vPut(state, buf, ch === "P", count)

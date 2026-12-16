@@ -156,6 +156,11 @@ describe("Command registry, catalog, completion, and help", () => {
     s.backspace()
     expect(s.length).toBe(15)
     expect(s.take().length).toBe(15)
+    s.append("link👩🏽‍💻")
+    s.backspace()
+    expect(s.take()).toBe("link")
+    s.append("x".repeat(4095) + "😀")
+    expect(s.take()).toBe("x".repeat(4095))
     expect(s.length).toBe(0)
   })
 

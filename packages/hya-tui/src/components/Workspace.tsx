@@ -1,4 +1,4 @@
-import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
+import { EditBuffer, TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
 import { forkPendingStatus, notConnectedStatus, readOnlyStatus, relayLinkRefusedStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
@@ -76,7 +76,29 @@ export function Dock(props: { width: number; promptVisible: () => boolean }) {
 type ComposerProps = Pick<PaneRenderProps, "width" | "height" | "focused">
 type ComposerLayoutProps = ComposerProps & { promptVisible: () => boolean; registerHeight: (measure: () => number) => void }
 
+// OpenTUI offsets count display cells, but all composer edits and saved
+// selections use UTF-16 indices. Let the native buffer measure tabs, newlines
+// and grapheme clusters with the same width policy as the active terminal.
+function cursorIndex(editor: TextareaRenderable) {
+  return editor.getTextRange(0, editor.cursorOffset).length
+}
+function useCursorSetter() {
+  const renderer = useRenderer()
+  let measure: EditBuffer | undefined
+  onCleanup(() => measure?.destroy())
+  return (editor: TextareaRenderable, text: string, index = text.length) => {
+    const prefix = text.slice(0, Math.max(0, index))
+    if (!/[^\x20-\x7e\n]/.test(prefix)) { editor.cursorOffset = prefix.length; return }
+    measure ??= EditBuffer.create(renderer.widthMethod)
+    measure.setTabWidth(editor.editBuffer.getTabWidth())
+    measure.setText(prefix)
+    measure.setCursor(measure.getLineCount() - 1, 0)
+    editor.cursorOffset = measure.getEOL().offset
+  }
+}
+
 function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => number }) {
+  const setCursor = useCursorSetter()
   const { store, controller, ui } = useApp(), band = () => store.state.structure.composer.style === "band"
   const borderInfo = () => { const s = store.state.structure.composer.border_info; return s.length ? borderInfoText(store.state, s, Math.max(0, Math.floor(props.width) - 4)) || undefined : undefined }
   let editor: TextareaRenderable | undefined, pendingPaste: Promise<void> | undefined, replaced: string | undefined, dismissed: string | undefined, vim = initialVimState(), chord: "ctrl+x" | undefined, beforeChord = "", beforeHint = "", lookupTimer: ReturnType<typeof setTimeout> | undefined, lookupTicket = 0, attachTimer: ReturnType<typeof setTimeout> | undefined, attachTicket = 0, hintTimer: ReturnType<typeof setTimeout> | undefined, editorPaneId: string | undefined
@@ -98,11 +120,11 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     if (id !== promptShown?.id || step !== promptShown?.step) promptShown = id ? { id, step, at: Date.now() } : undefined
   }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
-  onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
+  onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: cursorIndex(editor) }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
   const measure = (knownText?: string) => { if (!editor || editor.isDestroyed) return; const text = knownText ?? editor.plainText; const w = Math.max(1, Math.floor(props.width) - 4); const next = text.length < w && !text.includes("\n") ? 1 : Math.max(1, Math.min(composerMaxRows, text.split("\n").reduce((t, l) => t + Math.max(1, Math.ceil((Bun.stringWidth(l) + 1) / w)), 0))); if (next !== rows()) setRows(next) }
   createEffect(() => { props.width; queueMicrotask(() => measure()) })
   const closeMenu = () => { if (lookupTimer) { clearTimeout(lookupTimer); lookupTimer = undefined }; lookupTicket++; if (menu() !== undefined) setMenu(undefined) }
-  const replace = (text: string, cursor = text.length) => { if (!editor) return; replaced = text; editor.setText(text); editor.cursorOffset = cursor; sync() }
+  const replace = (text: string, cursor = text.length) => { if (!editor) return; replaced = text; editor.setText(text); setCursor(editor, text, cursor); sync() }
   // A cleared prompt stays reachable with Up; clearing an unedited recalled entry keeps the draft stashed before browsing instead.
   const clearInput = () => { history.push(historyEntry(history.navigating ? history.leave() : editor?.plainText ?? "")); replace("") }
   const clearChord = () => { if (chord && store.state.status === chordHint) store.set("status", beforeChord); chord = undefined }
@@ -110,7 +132,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     if (!editor || overlayOpen()) return closeMenu()
     const text = knownText ?? editor.plainText
     if (!text.includes("@")) { dismissed = undefined; return closeMenu() }
-    const tok = mentionAt(text, knownCursor ?? editor.cursorOffset); if (!tok) { dismissed = undefined; return closeMenu() }
+    const tok = mentionAt(text, knownCursor ?? cursorIndex(editor)); if (!tok) { dismissed = undefined; return closeMenu() }
     const k = `${tok.start}:${tok.query}`; if (dismissed === k) return closeMenu(); dismissed = undefined
     const open = menu(); if (open && open.token.query === tok.query && open.token.start === tok.start) { setMenu({ ...open, token: tok }); return }
     if (open) setMenu({ ...open, token: tok }); if (lookupTimer) clearTimeout(lookupTimer); const ticket = ++lookupTicket
@@ -118,7 +140,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
   }
   function sync() {
     if (!editor) return
-    const text = editor.plainText, cursor = editor.cursorOffset
+    const text = editor.plainText, cursor = cursorIndex(editor)
     batch(() => {
       if (pasteNotice() && !pendingPaste && text !== value()) setPasteNotice(undefined)
       setValue(text); store.set("draft", text.length > 0); ui.composerInput = { text, cursor }; measure(text)
@@ -140,7 +162,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     if (store.state.vim && vim.mode !== "insert") { vim = initialVimState(); store.setVimMode("insert") }
     void controller.submit(text, "message")
   }
-  function applyVim(r: Extract<VimResult, { type: "handled" }>) { vim = r.state; if (editor) { if (r.edit) { if (r.edit.text !== editor.plainText) editor.replaceText(r.edit.text); editor.cursorOffset = r.edit.cursor } else if (r.cursor !== undefined) editor.cursorOffset = r.cursor; if (r.command === "undo") editor.undo(); else if (r.command === "redo") editor.redo() }; store.setVimMode(vim.mode, vim.pending); if (r.command === "submit") submit() }
+  function applyVim(r: Extract<VimResult, { type: "handled" }>) { vim = r.state; if (editor) { if (r.edit) { if (r.edit.text !== editor.plainText) editor.replaceText(r.edit.text); setCursor(editor, r.edit.text, r.edit.cursor) } else if (r.cursor !== undefined) setCursor(editor, editor.plainText, r.cursor); if (r.command === "undo") editor.undo(); else if (r.command === "redo") editor.redo() }; store.setVimMode(vim.mode, vim.pending); if (r.command === "submit") submit() }
   const showQuitHint = () => { if (store.state.status !== quitHint) beforeHint = store.state.status; store.set("status", quitHint); if (hintTimer) clearTimeout(hintTimer); hintTimer = setTimeout(() => { hintTimer = undefined; if (store.state.status === quitHint) store.set("status", beforeHint) }, quitWindowMs) }
   function toggleProjectsFocus() {
     if (store.state.projectsFocus) { store.setProjectsFocus(false); store.set("status", "Projects sidebar unfocused · Alt+Arrow focuses panes"); return }
@@ -149,7 +171,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     if (!projectsSidebarVisible(store.state.projectsSidebar, store.state.columns)) store.set("projectsSidebar", "open")
     store.setPaneLayout({ ...store.state.paneLayout, active: p.id }); store.setProjectsFocus(true); store.set("status", "Projects sidebar shown, focused")
   }
-  const insertAtCursor = (t: string) => { if (!editor || editor.isDestroyed || !t) return; const after = editor.plainText.slice(editor.cursorOffset, editor.cursorOffset + 1); editor.insertText(/^\s/.test(after) && t.endsWith(" ") ? t.slice(0, -1) : t) }
+  const insertAtCursor = (t: string) => { if (!editor || editor.isDestroyed || !t) return; const after = editor.plainText.charAt(cursorIndex(editor)); editor.insertText(/^\s/.test(after) && t.endsWith(" ") ? t.slice(0, -1) : t) }
   // Check before folding long pastes into chips. Neither the draft nor
   // the prompt history should ever acquire an invitation by accident.
   const refuseRelayPaste = () => { store.addTranscriptNotice(relayLinkRefusedStatus); store.followTranscript() }
@@ -164,7 +186,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     const work = (async () => { const r = await controller.clipboard(); if (r.kind === "none") { setPasteNotice(r.reason); return }; if (r.kind === "image" && !raw) { insertAtCursor(`${(await controller.clipboardImage(r.bytes)).token} `); return }; const text = r.kind === "text" ? r.text : ""; if (raw && containsRelayLink(text)) refuseRelayPaste(); else if (raw) editor?.insertText(text.replace(/\r\n?/g, "\n")); else if (sanitizePaste(text)) pasteText(sanitizePaste(text)) })().finally(() => { if (pendingPaste === work) pendingPaste = undefined })
     pendingPaste = work; await work; return true
   }
-  const expandChip = (id: number) => { const c = controller.chips.get(id); if (!editor || !c || c.kind === "image" || c.text === undefined) return false; const t = editor.plainText, at = t.indexOf(c.token); if (at < 0) return false; editor.replaceText(t.slice(0, at) + c.text + t.slice(at + c.token.length)); editor.cursorOffset = at + c.text.length; return true }
+  const expandChip = (id: number) => { const c = controller.chips.get(id); if (!editor || !c || c.kind === "image" || c.text === undefined) return false; const t = editor.plainText, at = t.indexOf(c.token); if (at < 0) return false; const next = t.slice(0, at) + c.text + t.slice(at + c.token.length); editor.replaceText(next); setCursor(editor, next, at + c.text.length); return true }
 
   const onWorkspaceKey = (key: KeyEvent) => {
     const consume = () => { key.preventDefault(); key.stopPropagation() }, isCtrlC = key.ctrl && !key.meta && key.name === "c"
@@ -194,7 +216,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     clearChord(); const open = menu()
     if (isShiftTab(key) && open) { consume(); setMenu({ ...open, index: (open.index - 1 + open.items.length) % open.items.length }); return }
     if (open && !key.ctrl && !key.meta && !key.shift && (key.name === "tab" || key.name === "return" || key.name === "kpenter")) { consume(); const p = open.items[open.index]; if (editor && p !== undefined) { const n = insertMention(editor.plainText, open.token, p); closeMenu(); replace(n.text, n.cursor) }; return }
-    if (store.state.vim && vim.mode === "insert" && !open && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
+    if (store.state.vim && vim.mode === "insert" && !open && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: cursorIndex(editor) }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     const shown = activePrompt()
     if (shown) {
       const draft = editor?.plainText ?? value()
@@ -211,8 +233,8 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
         return
       }
     }
-    if (store.state.vim && vim.mode === "normal" && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
-    if (editor && !key.ctrl && !key.meta && !key.shift && (key.name === "backspace" || key.name === "delete")) { const t = editor.plainText, sp = key.name === "backspace" ? controller.chips.tokenEndingAt(t, editor.cursorOffset) : controller.chips.tokenStartingAt(t, editor.cursorOffset); if (sp) { consume(); editor.replaceText(t.slice(0, sp.start) + t.slice(sp.end)); editor.cursorOffset = sp.start; return } }
+    if (store.state.vim && vim.mode === "normal" && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: cursorIndex(editor) }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
+    if (editor && !key.ctrl && !key.meta && !key.shift && (key.name === "backspace" || key.name === "delete")) { const t = editor.plainText, cursor = cursorIndex(editor), sp = key.name === "backspace" ? controller.chips.tokenEndingAt(t, cursor) : controller.chips.tokenStartingAt(t, cursor); if (sp) { consume(); const next = t.slice(0, sp.start) + t.slice(sp.end); editor.replaceText(next); setCursor(editor, next, sp.start); return } }
     const vertical = key.meta || key.shift ? undefined : !key.ctrl ? (key.name === "up" || key.name === "down" ? key.name : undefined) : key.name === "p" ? "up" : key.name === "n" ? "down" : undefined
     if (vertical) {
       if (open) { consume(); setMenu({ ...open, index: (open.index + (vertical === "up" ? -1 : 1) + open.items.length) % open.items.length }); return }
@@ -247,7 +269,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
   createEffect(() => { if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId); editorPaneId = paneLeaves(store.state.paneLayout.root).find((p) => p.kind === "composer")?.id; ui.paneInputs ??= new Map(); if (editorPaneId) ui.paneInputs.set(editorPaneId, editorInput) })
   onCleanup(() => { if (ui.pasteClipboard === pasteClipboard) ui.pasteClipboard = undefined; ui.expandChip = undefined; if (ui.workspaceInput === workspaceInput) ui.workspaceInput = undefined; if (ui.composerHeight === composerHeight) ui.composerHeight = undefined; if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId) })
 
-  const input = () => <textarea ref={(el: TextareaRenderable) => { editor = el; const saved = ui.composerInput; if (saved?.text) { replaced = saved.text; el.setText(saved.text); el.cursorOffset = Math.min(saved.cursor, saved.text.length); setValue(saved.text); measure(saved.text) } }} width={band() ? undefined : "100%"} flexGrow={1} height={rows()} placeholder={readOnly() ? "Read-only subagent view · / opens commands · Esc returns" : "Message, !shell, or @file · / commands"} textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={store.state.vim ? { style: store.state.vimMode === "normal" ? "block" : "line", blinking: store.state.vimMode !== "normal" } : { style: "line", blinking: true }} wrapMode="word" keyBindings={[...composerKeyBindings]} focused={props.focused} onSubmit={submit} onContentChange={sync} onCursorChange={() => { if (!editor) return; const text = editor.plainText, cursor = editor.cursorOffset; ui.composerInput = { text, cursor }; updateMention(text, cursor) }} />
+  const input = () => <textarea ref={(el: TextareaRenderable) => { editor = el; const saved = ui.composerInput; if (saved?.text) { replaced = saved.text; el.setText(saved.text); setCursor(el, saved.text, saved.cursor); setValue(saved.text); measure(saved.text) } }} width={band() ? undefined : "100%"} flexGrow={1} height={rows()} placeholder={readOnly() ? "Read-only subagent view · / opens commands · Esc returns" : "Message, !shell, or @file · / commands"} textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={store.state.vim ? { style: store.state.vimMode === "normal" ? "block" : "line", blinking: store.state.vimMode !== "normal" } : { style: "line", blinking: true }} wrapMode="word" keyBindings={[...composerKeyBindings]} focused={props.focused} onSubmit={submit} onContentChange={sync} onCursorChange={() => { if (!editor) return; const text = editor.plainText, cursor = cursorIndex(editor); ui.composerInput = { text, cursor }; updateMention(text, cursor) }} />
   return (
     <box width="100%" flexShrink={0} flexDirection="column">
       <Show when={menu()}>{(open) => <box width="100%" flexShrink={0} border borderColor={colors.border} titleColor={colors.heading} title="Files" backgroundColor={colors.panel} flexDirection="column" paddingX={1}><For each={open().items}>{(p, r) => <text height={1} wrapMode="none" fg={r() === open().index ? colors.focus : colors.fg}>{`${r() === open().index ? "▸" : " "} ${p}`}</text>}</For><text height={1} wrapMode="none" fg={colors.muted}>Up/Down select · Tab/Enter insert · Esc closes</text></box>}</Show>
@@ -283,6 +305,7 @@ export const PaneFrame = (p: { kind: PaneKind; title: string; focused?: boolean;
 export function WorkingIndicator() { const { store } = useApp(), frame = useSpinner(), [now, setNow] = createSignal(Date.now()), timer = setInterval(() => setNow(Date.now()), 1000); onCleanup(() => clearInterval(timer)); return <Show when={workingLineText(store.state, now())}>{(line) => <text height={1} wrapMode="none"><span style={{ fg: colors.activity }}>{frame()}</span><span style={{ fg: colors.muted }}>{` ${line()}`}</span></text>}</Show> }
 
 export function CommandPane() {
+  const setCursor = useCursorSetter()
   const { store, controller, ui } = useApp(), size = useTerminalDimensions()
   const width = () => Math.max(20, Math.min(96, size().width - 4)), left = () => Math.max(0, Math.floor((size().width - width()) / 2))
   let editor: InputRenderable | undefined, originSidebar = ui.commandInput?.originSidebar ?? false, replaced: string | undefined
@@ -291,7 +314,7 @@ export function CommandPane() {
   const updateMenu = () => { if (!active() || !editor) return setMenu(undefined); const text = editor.plainText, items = suggestCommandInput(text, controller.commandEntries, controller.complete), prev = menu(), scope = text.slice(0, text.lastIndexOf(" ") + 1); const kept = prev?.chosen !== undefined && prev.text === text ? items.findIndex((i) => i.replacement === prev.chosen) : -1; setMenu(items.length ? { items, index: kept >= 0 ? kept : prev?.scope === scope ? Math.min(prev.index, items.length - 1) : 0, scope, text, ...(kept >= 0 ? { chosen: prev!.chosen } : {}) } : undefined) }
   // A pick is remembered by its command, so a catalog refresh that reorders the list cannot move it to another command.
   const pickAt = (s: NonNullable<ReturnType<typeof menu>>, i: number) => setMenu({ ...s, index: i, chosen: s.items[i]!.replacement })
-  const replace = (t: string) => { if (!editor) return; replaced = t; editor.setText(t); editor.cursorOffset = t.length; ui.commandInput = { text: editor.plainText, active: active(), originSidebar }; updateMenu() }
+  const replace = (t: string) => { if (!editor) return; replaced = t; editor.setText(t); setCursor(editor, t); ui.commandInput = { text: editor.plainText, active: active(), originSidebar }; updateMenu() }
   const close = () => { if (editor) { const s = historyEntry(editor.plainText); if (s !== editor.plainText) replace(s) }; setActive(false); ui.commandInput = { text: editor?.plainText ?? "", active: false, originSidebar }; setMenu(undefined) }
   const open = (t?: string) => { if (active()) { if (t !== undefined) replace(t); return }; originSidebar = store.state.projectsFocus; ui.commandInput = { text: editor?.plainText ?? "", active: true, originSidebar }; setActive(true); if (t !== undefined) replace(t); else if (!editor?.plainText.startsWith("/")) replace("/"); else updateMenu() }
   const submit = () => { if (!active() || !editor) return; const text = editor.plainText.trim(); if (text.length < 2 || !text.startsWith("/")) return; history.push(historyEntry(text)); close(); replace(""); void controller.submit(text, "command") }
@@ -313,7 +336,7 @@ export function CommandPane() {
   onCleanup(() => { if (editor) ui.commandInput = { text: editor.plainText, active: active(), originSidebar }; if (ui.command === handle) ui.command = undefined })
   return (
     <box position="absolute" top={2} left={left()} width={width()} zIndex={90} flexShrink={0} border borderColor={keyboardOwner(store.state, active()) === "commands" ? colors.focus : colors.border} titleColor={colors.heading} title="Commands" backgroundColor={colors.panel} flexDirection="column" paddingX={1} visible={active()}>
-      <input ref={(el: InputRenderable) => { editor = el; if (ui.commandInput?.text) el.setText(ui.commandInput.text); el.cursorOffset = el.plainText.length; updateMenu() }} width="100%" placeholder="/command [arguments]" textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={{ style: "line", blinking: true }} focused={keyboardOwner(store.state, active()) === "commands"} onSubmit={submit} onContentChange={() => { if (!editor) return; if (editor.plainText !== replaced) history.reset(); replaced = undefined; ui.commandInput = { text: editor.plainText, active: active(), originSidebar }; updateMenu() }} />
+      <input ref={(el: InputRenderable) => { editor = el; if (ui.commandInput?.text) el.setText(ui.commandInput.text); setCursor(el, el.plainText); updateMenu() }} width="100%" placeholder="/command [arguments]" textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={{ style: "line", blinking: true }} focused={keyboardOwner(store.state, active()) === "commands"} onSubmit={submit} onContentChange={() => { if (!editor) return; if (editor.plainText !== replaced) history.reset(); replaced = undefined; ui.commandInput = { text: editor.plainText, active: active(), originSidebar }; updateMenu() }} />
       <Show when={visibleMenu()}>{(s) => <For each={s().items}>{(e, r) => <text height={1} wrapMode="none" fg={r() === s().index ? colors.focus : colors.fg}>{`${r() === s().index ? "▸" : " "} ${e.label}`}</text>}</For>}</Show>
       <text height={1} wrapMode="none" fg={colors.muted}>Up/Down select · Shift+Up/Down history · Tab chooses · Enter chooses/runs · Esc returns</text>
     </box>

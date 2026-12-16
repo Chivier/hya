@@ -30,6 +30,54 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     expect(frame).toContain("model")
   })
 
+  test("wide history, mentions, command text and paste chips use string boundaries", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] } })
+    const input = () => app!.controller.ui.composerInput!
+    await app.paste("你好世界")
+    await app.press("ESCAPE")
+    await app.press("ARROW_UP")
+    await app.type("x")
+    expect(input()).toEqual({ text: "你好世界x", cursor: 5 })
+    await app.press("ESCAPE")
+
+    spyOn(app.client, "findFiles").mockResolvedValue(["src/中文.ts"])
+    await app.paste("你好你好 @sr more")
+    for (let i = 0; i < 5; i++) await app.press("ARROW_LEFT")
+    await app.waitForText("src/中文.ts")
+    await app.press("TAB")
+    await app.type("x")
+    expect(input().text).toBe("你好你好 @src/中文.tsx more")
+    await app.press("ESCAPE")
+
+    await app.paste("中文 ")
+    const large = Array.from({ length: 14 }, (_, i) => `第${i}行`).join("\n")
+    await app.paste(large)
+    await app.waitForText("[paste #1")
+    await app.press("BACKSPACE")
+    await app.press("BACKSPACE")
+    expect(input().text).toBe("中文 ")
+    await app.paste(large)
+    expect(app.controller.ui.expandChip?.()).toBe(true)
+    await app.type("x")
+    expect(input().text).toBe("中文 " + large + "x ")
+
+    app.controller.ui.command?.open("/rename 中文")
+    await app.render()
+    await app.type("x")
+    expect(app.controller.ui.commandInput?.text).toBe("/rename 中文x")
+  })
+
+  test("vim deletes the character under the cursor after a wide prefix", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] } })
+    await runCmd(app, "/vim on")
+    await app.paste("你好abc")
+    await app.press("ESCAPE")
+    await app.press("h")
+    await app.press("h")
+    await app.press("x")
+    expect(app.controller.ui.composerInput).toEqual({ text: "你好bc", cursor: 2 })
+  })
+
   test("large bracketed paste folds into a paste chip and /paste expand restores it", async () => {
     app = await renderApp({
       seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },

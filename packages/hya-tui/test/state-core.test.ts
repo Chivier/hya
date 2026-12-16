@@ -53,6 +53,35 @@ describe("TranscriptOverlay and streaming projection merge", () => {
 })
 
 describe("Tool cards, diffs, skill blocks, and transcript views", () => {
+  test("a full session row clears omitted defaults and ignores older snapshots", () => {
+    const store = createAppStore()
+    const row = { id: "s1", agent: "a", workdir: "/w", model: { providerId: "p", modelId: "m" } }
+    const initial = { ...row, lastSeq: "5", effectiveEffort: "high", effortSource: "EFFORT_SOURCE_PREFERENCE",
+      additionalRoots: ["/extra"], archived: true, archivedAt: "123", title: "old", ephemeral: true, busy: true, instructions: "old" }
+    store.setSessions([initial])
+    store.openSession(initial)
+    store.syncSession({ ...row, lastSeq: "6" })
+    expect(store.state.selected).toEqual({ ...row, lastSeq: "6", busy: false })
+    expect(store.state.sessions[0]).toEqual(store.state.selected!)
+    expect(modelEffortLabel(store.state.selected!)).toBe("p/m:default")
+    store.syncSession(initial)
+    expect(store.state.selected?.lastSeq).toBe("6")
+    expect(store.state.selected?.title).toBeUndefined()
+  })
+
+  test("long tool output clips only lines beyond the budget", () => {
+    for (const tool of ["lsp", "bash"]) {
+      for (const n of [10, 11, 12, 13, 14, 30]) {
+        const lines = Array.from({ length: n }, (_, i) => i === 5 ? "" : "row " + i + "x".repeat(300))
+        const command = tool === "bash" ? "echo" : undefined
+        const card = toolCard({ callId: "c", tool, state: "TOOL_EXECUTION_STATE_OK",
+          inputJson: JSON.stringify({ command }), outputJson: JSON.stringify(lines.join("\n")) })
+        const extra = command ? 1 : 0
+        expect(card.body.slice(extra)).toEqual(clipLines(lines.map((text) => ({ text, tone: "muted" })), 12 - extra))
+      }
+    }
+  })
+
   test("toolCard renders edit diff, duration, clipping, and toggle helpers", () => {
     const tc: ToolCallPart = {
       callId: "c1",
