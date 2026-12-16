@@ -5,7 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-#[path = "../../../../../tests/fixtures/catalogs.rs"]
+#[path = "catalogs.rs"]
 mod fixture_catalogs;
 
 use std::sync::Arc;

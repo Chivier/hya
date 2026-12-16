@@ -130,8 +130,8 @@ CONTRACT_EXACT_FILES = {
     "packages/hya-tui/frontend-version.ts",
     "packages/hya-tui/src/operations.json",
     "crates/xtask/src/gen_api.rs",
-    "crates/hya-native-v3-wire/src/protojson.rs",
-    "crates/hya-native-v3-wire/src/protojson_gen.rs",
+    "crates/hya-protojson/src/lib.rs",
+    "crates/hya-proto-build/src/protojson.rs",
     "crates/xtask/src/gen_plugin.rs",
 }
 
@@ -148,6 +148,8 @@ ABI_V3_PREFIXES = (
     ".cargo/",
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
+    "crates/hya-protojson/",
+    "crates/hya-proto-build/",
     "crates/hya-domain/",
     "crates/hya-native-v3-loader/",
     "crates/hya-abi-v3-conformance/",
@@ -172,7 +174,6 @@ ABI_V3_FILES = {
     "rust-toolchain.toml",
     "versions.toml",
     "crates/xtask/src/package_abi_v3_sdk.rs",
-    "proto/hya/codegen.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep
@@ -275,8 +276,8 @@ def classify_paths(paths: list[str]) -> ScopeResult:
         # 7. Proto definitions generate Rust, TUI (`operations.json` + proto),
         #    and `docs/protocol/*` -> trigger Rust, Frontend, and Docs.
         if path.startswith(("proto/hya/v2/", "proto/hya/v1/")) or path in {
-            "proto/hya/codegen.rs",
-            "proto/hya/v2_contract.rs",
+            "crates/hya-proto-build/src/codegen.rs",
+            "crates/hya-proto-build/src/v2_contract.rs",
         }:
             rust = True
             frontend = True

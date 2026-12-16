@@ -6,6 +6,7 @@ use crate::tool::ToolRegistry;
 use crate::engine::RuntimeRegistry;
 use crate::engine::agent_catalog::AgentCatalog;
 
+#[path = "../../../../tests/fixtures/stand_ins.rs"]
 mod stand_ins;
 pub(crate) use stand_ins::{stand_in_registry, standard_with_stand_ins};
 

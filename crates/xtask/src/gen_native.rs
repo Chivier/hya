@@ -15,10 +15,9 @@ use prost_types::{
 
 use crate::abi_v3::Policy;
 
-#[path = "../../hya-native-v3-wire/src/dispatch_gen.rs"]
-mod dispatch_gen;
 use dispatch_gen::{PACKAGE, assign};
 pub(crate) use dispatch_gen::{Service, dispatch_sources, interfaces};
+use hya_proto_build::dispatch as dispatch_gen;
 
 const SOURCE: &str = "proto/hya/native/v3";
 const GENERATED: &str = "crates/hya-native-v3-wire/src/gen";

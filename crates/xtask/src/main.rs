@@ -5,8 +5,7 @@ mod abi_v3;
 #[cfg(test)]
 mod boundary;
 #[cfg(feature = "codegen")]
-#[path = "../../../proto/hya/codegen.rs"]
-pub mod codegen;
+pub use hya_proto_build::codegen;
 #[cfg(feature = "codegen")]
 mod gen_api;
 #[cfg(feature = "codegen")]

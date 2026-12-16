@@ -22,7 +22,7 @@ use hya_native_v3_wire::domain::{
 };
 use serde_json::{Value, json};
 
-#[path = "../../../../../hya-engine/src/engine/test_support/stand_ins.rs"]
+#[path = "../../../../../../tests/fixtures/stand_ins.rs"]
 mod stand_ins;
 pub use stand_ins::stand_in_registry;
 

@@ -110,8 +110,20 @@ fn domain_is_independent_of_host_and_transport() {
     assert!(wire.contains("hya-domain"));
     assert!(
         wire.iter()
-            .all(|p| !p.starts_with("hya-") || p == "hya-domain")
+            .all(|p| !p.starts_with("hya-") || matches!(p.as_str(), "hya-domain" | "hya-protojson"))
     );
+}
+
+#[test]
+fn protocol_helpers_are_independent() {
+    for package in ["hya-protojson", "hya-api", "hya-proto-build"] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !dep.starts_with("hya-") || (package == "hya-api" && dep == "hya-protojson"),
+                "{package} pulled in {dep}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -140,7 +152,7 @@ fn core_crates_do_not_build_the_native_transport() {
 }
 
 #[test]
-fn native_codec_is_a_crate_api() {
+fn implementations_are_imported_via_cargo() {
     for path in tracked_files()
         .iter()
         .filter(|p| p.starts_with("crates/") && p.ends_with(".rs"))
@@ -148,8 +160,18 @@ fn native_codec_is_a_crate_api() {
         if path.ends_with("/xtask/src/repo_rules.rs") {
             continue;
         }
+        let source = read(path);
+        for line in source.lines().map(str::trim_start) {
+            if line.starts_with("#[path") || line.starts_with("include!(") {
+                let target = line.split('"').nth(1).unwrap_or_default();
+                assert!(
+                    !target.contains("../hya-") && !target.contains("/crates/"),
+                    "{path} compiles a different package's sources: {line}"
+                );
+            }
+        }
         assert!(
-            !read(path).contains("hya-native-v3-wire/src/codec.rs"),
+            !source.contains("hya-native-v3-wire/src/codec.rs"),
             "{path} must use the wire crate, not compile a private copy of its codec"
         );
     }

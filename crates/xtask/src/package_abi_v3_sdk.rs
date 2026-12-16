@@ -10,7 +10,13 @@ use toml::{Table, Value};
 
 const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
 const TARGET: &str = env!("HYA_TARGET_TRIPLE");
-const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire", "hya-domain"];
+const V3_CRATES: &[&str] = &[
+    "hya-bundle-sdk",
+    "hya-native-v3-wire",
+    "hya-domain",
+    "hya-proto-build",
+    "hya-protojson",
+];
 
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let [flag, out] = args.as_slice() else {

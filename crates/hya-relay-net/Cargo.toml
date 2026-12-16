@@ -13,10 +13,8 @@ version-reference = "hya"
 workspace = true
 
 [build-dependencies]
-prost.workspace = true
+hya-proto-build = { workspace = true, features = ["schema"] }
 anyhow.workspace = true
-prost-types.workspace = true
-protoc-bin-vendored.workspace = true
 tonic-build.workspace = true
 
 [dependencies]

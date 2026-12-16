@@ -32,6 +32,7 @@ path = "tests/it/main.rs"
 required-features = ["client"]
 
 [dependencies]
+hya-protojson.workspace = true
 base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 eventsource-stream = { workspace = true, optional = true }
@@ -45,12 +46,8 @@ thiserror = { workspace = true }
 tonic = { workspace = true }
 
 [build-dependencies]
-prost.workspace = true
+hya-proto-build = { workspace = true, features = ["schema", "protojson"] }
 anyhow.workspace = true
-heck = "0.5"
-prost-build.workspace = true
-prost-types.workspace = true
-protoc-bin-vendored.workspace = true
 tonic-build.workspace = true
 
 [dev-dependencies]

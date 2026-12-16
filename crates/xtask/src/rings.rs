@@ -25,6 +25,7 @@ enum Place {
     Client,
     BundleSdk,
     Domain,
+    Protocol,
     NativeWire,
     RepoTooling,
 }
@@ -32,11 +33,11 @@ enum Place {
 impl Place {
     fn may_depend_on(self, dep: Place) -> bool {
         match (self, dep) {
-            (Place::Domain, _) => false,
-            (Place::NativeWire, Place::Domain) => true,
+            (Place::Domain | Place::Protocol, _) => false,
+            (Place::NativeWire, Place::Domain | Place::Protocol) => true,
             (Place::BundleSdk, Place::NativeWire) | (Place::RepoTooling | Place::Entry, _) => true,
             (Place::BundleSdk | Place::NativeWire, _) | (_, Place::BundleSdk) => false,
-            (_, Place::NativeWire) => true,
+            (_, Place::NativeWire | Place::Protocol) => true,
             (Place::Ring(own), Place::Ring(other)) => other <= own,
             (Place::Ring(_), _) => false,
             (Place::Client, Place::Ring(_) | Place::Client) => true,
@@ -63,6 +64,11 @@ impl Rings {
                     d.as_str(),
                     if d == "crates/hya-domain" {
                         Place::Domain
+                    } else if matches!(
+                        d.as_str(),
+                        "crates/hya-proto-build" | "crates/hya-protojson"
+                    ) {
+                        Place::Protocol
                     } else if d == "crates/hya-native-v3-wire" {
                         Place::NativeWire
                     } else {

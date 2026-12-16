@@ -44,6 +44,8 @@ CONSUMERS = {
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/bundle_source.rs": ("hya-backend", "hya-store"),
     "tests/fixtures/counting_allocator.rs": ("hya-engine", "hya-store"),
+    "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
+    "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine"),
     "tests/fixtures/engine.rs": ("hya-backend", "hya-engine", "hya-native-v3-loader"),
     "tests/fixtures/events.rs": ("hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"),
     "tests/fixtures/store.rs": ("hya-backend", "hya-store"),
@@ -84,20 +86,20 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         out.append((".", "cargo test -p hya-backend --test it app::config_schema::documented_samples_parse_and_validate"))
     if "crates/hya-e2e/matrix.toml" in files:
         out.append((".", "cargo run -p xtask -- matrix-check"))
-    # Shared Rust sources used by multiple build scripts are outside Cargo's
-    # normal dependency graph. Check each consumer when those inputs change.
-    shared = "proto/hya/codegen.rs" in files
-    if shared or "proto/hya/v2_contract.rs" in files or any(f.startswith("proto/hya/v2/") for f in files):
+    # Exercise the generators as well as the shared build-time libraries.
+    shared = bool({"crates/hya-proto-build/src/codegen.rs", "crates/hya-proto-build/src/lib.rs",
+                   "crates/hya-proto-build/Cargo.toml"}.intersection(files))
+    if shared or "crates/hya-proto-build/src/v2_contract.rs" in files or any(f.startswith("proto/hya/v2/") for f in files):
         out.append((".", "cargo run -p xtask -- gen-api"))
         crates.update(("xtask", "hya-api"))
     if shared or any(f.startswith("proto/hya/relay/v1/") for f in files):
         out.append((".", "cargo run -p xtask -- gen-relay"))
         crates.update(("xtask", "hya-relay-net"))
-    if any(f.startswith("crates/hya-native-v3-wire/src/protojson") for f in files):
-        crates.add("hya-api")
+    if "crates/hya-proto-build/src/protojson.rs" in files or "hya-protojson" in crates:
+        crates.update(("hya-api", "hya-native-v3-wire"))
     if shared or any(f.startswith("proto/hya/native/v3/") for f in files) or {
         NATIVE_HEADER,
-        "crates/hya-native-v3-wire/src/dispatch_gen.rs",
+        "crates/hya-proto-build/src/dispatch.rs",
         "crates/hya-native-v3-wire/src/gen/descriptor.bin",
     }.intersection(files):
         out.append((".", "cargo run -p xtask -- check-native"))
@@ -110,7 +112,7 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
             out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
         if crate == "hya-backend":
             out.append((".", "cargo build -p hya-backend --example test_v3_host_peer --example test_v3_provider_peer"))
-        features = " --all-features" if crate in {"xtask", "hya-api"} else ""
+        features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")
            for f in files):

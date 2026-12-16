@@ -1,6 +1,6 @@
 //! Canonical ProtoJSON serde helpers shared by generated protobuf types.
 
-#![allow(dead_code, clippy::all)]
+#![allow(clippy::all)]
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display};
@@ -198,9 +198,11 @@ impl<E: ProtoEnum> EnumField<E> {
     }
 }
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! impl_enum {
     ($ty:path, [$($name:literal),* $(,)?]) => {
-        impl $crate::protojson::ProtoEnum for $ty {
+        impl $crate::ProtoEnum for $ty {
             const VARIANTS: &'static [&'static str] = &[$($name),*];
             fn as_str_name(&self) -> &'static str {
                 <$ty>::as_str_name(self)
@@ -219,14 +221,15 @@ macro_rules! impl_enum {
         }
         impl<'de> serde::Deserialize<'de> for $ty {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                let raw = $crate::protojson::EnumVal::<$ty>::deserialize(d)?.0;
+                let raw = $crate::EnumVal::<$ty>::deserialize(d)?.0;
                 <$ty>::try_from(raw).map_err(|_| serde::de::Error::custom("invalid enum"))
             }
         }
     };
 }
-pub(crate) use impl_enum;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __ser_field {
     ($val:expr, $key:literal, string, $map:ident) => {
         if !$val.is_empty() {
@@ -250,22 +253,22 @@ macro_rules! __ser_field {
     };
     ($val:expr, $key:literal, u64, $map:ident) => {
         if *$val != 0 {
-            $map.serialize_entry($key, &$crate::protojson::StrInt(*$val))?;
+            $map.serialize_entry($key, &$crate::StrInt(*$val))?;
         }
     };
     ($val:expr, $key:literal, i64, $map:ident) => {
         if *$val != 0 {
-            $map.serialize_entry($key, &$crate::protojson::StrInt(*$val))?;
+            $map.serialize_entry($key, &$crate::StrInt(*$val))?;
         }
     };
     ($val:expr, $key:literal, bytes, $map:ident) => {
         if !$val.is_empty() {
-            $map.serialize_entry($key, &$crate::protojson::B64($val.clone()))?;
+            $map.serialize_entry($key, &$crate::B64($val.clone()))?;
         }
     };
     ($val:expr, $key:literal, enum($ety:path), $map:ident) => {
         if *$val != 0 {
-            $map.serialize_entry($key, &$crate::protojson::EnumVal::<$ety>::new(*$val))?;
+            $map.serialize_entry($key, &$crate::EnumVal::<$ety>::new(*$val))?;
         }
     };
     ($val:expr, $key:literal, opt_plain, $map:ident) => {
@@ -275,12 +278,12 @@ macro_rules! __ser_field {
     };
     ($val:expr, $key:literal, opt_u64, $map:ident) => {
         if let Some(v) = $val.as_ref() {
-            $map.serialize_entry($key, &$crate::protojson::StrInt(*v))?;
+            $map.serialize_entry($key, &$crate::StrInt(*v))?;
         }
     };
     ($val:expr, $key:literal, opt_i64, $map:ident) => {
         if let Some(v) = $val.as_ref() {
-            $map.serialize_entry($key, &$crate::protojson::StrInt(*v))?;
+            $map.serialize_entry($key, &$crate::StrInt(*v))?;
         }
     };
     ($val:expr, $key:literal, opt_num, $map:ident) => {
@@ -290,17 +293,18 @@ macro_rules! __ser_field {
     };
     ($val:expr, $key:literal, opt_bytes, $map:ident) => {
         if let Some(v) = $val.as_ref() {
-            $map.serialize_entry($key, &$crate::protojson::B64(v.clone()))?;
+            $map.serialize_entry($key, &$crate::B64(v.clone()))?;
         }
     };
     ($val:expr, $key:literal, opt_enum($ety:path), $map:ident) => {
         if let Some(v) = $val.as_ref() {
-            $map.serialize_entry($key, &$crate::protojson::EnumVal::<$ety>::new(*v))?;
+            $map.serialize_entry($key, &$crate::EnumVal::<$ety>::new(*v))?;
         }
     };
 }
-pub(crate) use __ser_field;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __de_field {
     ($map:ident, plain) => {
         Some($map.next_value()?)
@@ -312,29 +316,29 @@ macro_rules! __de_field {
         Some($map.next_value::<bool>()?)
     };
     ($map:ident, num) => {
-        Some($map.next_value::<$crate::protojson::Num<_>>()?.0)
+        Some($map.next_value::<$crate::Num<_>>()?.0)
     };
     ($map:ident, u32) => {
-        Some($map.next_value::<$crate::protojson::Num<u32>>()?.0)
+        Some($map.next_value::<$crate::Num<u32>>()?.0)
     };
     ($map:ident, i32) => {
-        Some($map.next_value::<$crate::protojson::Num<i32>>()?.0)
+        Some($map.next_value::<$crate::Num<i32>>()?.0)
     };
     ($map:ident, u64) => {
-        Some($map.next_value::<$crate::protojson::Num<u64>>()?.0)
+        Some($map.next_value::<$crate::Num<u64>>()?.0)
     };
     ($map:ident, i64) => {
-        Some($map.next_value::<$crate::protojson::Num<i64>>()?.0)
+        Some($map.next_value::<$crate::Num<i64>>()?.0)
     };
     ($map:ident, bytes) => {
-        Some($map.next_value::<$crate::protojson::B64>()?.0)
+        Some($map.next_value::<$crate::B64>()?.0)
     };
     ($map:ident, enum($ety:path)) => {
-        Some($map.next_value::<$crate::protojson::EnumVal<$ety>>()?.0)
+        Some($map.next_value::<$crate::EnumVal<$ety>>()?.0)
     };
     ($map:ident, vec_num) => {
         Some(
-            $map.next_value::<Vec<$crate::protojson::Num<_>>>()?
+            $map.next_value::<Vec<$crate::Num<_>>>()?
                 .into_iter()
                 .map(|n| n.0)
                 .collect(),
@@ -342,7 +346,7 @@ macro_rules! __de_field {
     };
     ($map:ident, vec_bytes) => {
         Some(
-            $map.next_value::<Vec<$crate::protojson::B64>>()?
+            $map.next_value::<Vec<$crate::B64>>()?
                 .into_iter()
                 .map(|b| b.0)
                 .collect(),
@@ -350,7 +354,7 @@ macro_rules! __de_field {
     };
     ($map:ident, vec_enum($ety:path)) => {
         Some(
-            $map.next_value::<Vec<$crate::protojson::EnumVal<$ety>>>()?
+            $map.next_value::<Vec<$crate::EnumVal<$ety>>>()?
                 .into_iter()
                 .map(|e| e.0)
                 .collect(),
@@ -358,7 +362,7 @@ macro_rules! __de_field {
     };
     ($map:ident, map_num) => {
         Some(
-            $map.next_value::<std::collections::BTreeMap<_, $crate::protojson::Num<_>>>()?
+            $map.next_value::<std::collections::BTreeMap<_, $crate::Num<_>>>()?
                 .into_iter()
                 .map(|(k, n)| (k, n.0))
                 .collect(),
@@ -368,28 +372,25 @@ macro_rules! __de_field {
         $map.next_value::<Option<_>>()?
     };
     ($map:ident, opt_u64) => {
-        $map.next_value::<Option<$crate::protojson::Num<u64>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<u64>>>()?.map(|n| n.0)
     };
     ($map:ident, opt_i64) => {
-        $map.next_value::<Option<$crate::protojson::Num<i64>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<i64>>>()?.map(|n| n.0)
     };
     ($map:ident, opt_num) => {
-        $map.next_value::<Option<$crate::protojson::Num<_>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<_>>>()?.map(|n| n.0)
     };
     ($map:ident, opt_bytes) => {
-        $map.next_value::<Option<$crate::protojson::B64>>()?
-            .map(|b| b.0)
+        $map.next_value::<Option<$crate::B64>>()?.map(|b| b.0)
     };
     ($map:ident, opt_enum($ety:path)) => {
-        $map.next_value::<Option<$crate::protojson::EnumVal<$ety>>>()?
+        $map.next_value::<Option<$crate::EnumVal<$ety>>>()?
             .map(|e| e.0)
     };
 }
-pub(crate) use __de_field;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __finish_field {
     ($var:ident, opt_plain) => {
         $var
@@ -413,8 +414,9 @@ macro_rules! __finish_field {
         $var.unwrap_or_default()
     };
 }
-pub(crate) use __finish_field;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __ser_variant {
     ($val:ident, $key:literal, plain, $map:ident) => {
         $map.serialize_entry($key, $val)?;
@@ -426,51 +428,48 @@ macro_rules! __ser_variant {
         $map.serialize_entry($key, $val)?;
     };
     ($val:ident, $key:literal, u64, $map:ident) => {
-        $map.serialize_entry($key, &$crate::protojson::StrInt(*$val))?;
+        $map.serialize_entry($key, &$crate::StrInt(*$val))?;
     };
     ($val:ident, $key:literal, i64, $map:ident) => {
-        $map.serialize_entry($key, &$crate::protojson::StrInt(*$val))?;
+        $map.serialize_entry($key, &$crate::StrInt(*$val))?;
     };
     ($val:ident, $key:literal, bytes, $map:ident) => {
-        $map.serialize_entry($key, &$crate::protojson::B64($val.clone()))?;
+        $map.serialize_entry($key, &$crate::B64($val.clone()))?;
     };
     ($val:ident, $key:literal, enum($ety:path), $map:ident) => {
-        $map.serialize_entry($key, &$crate::protojson::EnumVal::<$ety>::new(*$val))?;
+        $map.serialize_entry($key, &$crate::EnumVal::<$ety>::new(*$val))?;
     };
 }
-pub(crate) use __ser_variant;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __de_variant {
     ($map:ident, plain) => {
         $map.next_value::<Option<_>>()?
     };
     ($map:ident, i32) => {
-        $map.next_value::<Option<$crate::protojson::Num<i32>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<i32>>>()?.map(|n| n.0)
     };
     ($map:ident, u32) => {
-        $map.next_value::<Option<$crate::protojson::Num<u32>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<u32>>>()?.map(|n| n.0)
     };
     ($map:ident, u64) => {
-        $map.next_value::<Option<$crate::protojson::Num<u64>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<u64>>>()?.map(|n| n.0)
     };
     ($map:ident, i64) => {
-        $map.next_value::<Option<$crate::protojson::Num<i64>>>()?
-            .map(|n| n.0)
+        $map.next_value::<Option<$crate::Num<i64>>>()?.map(|n| n.0)
     };
     ($map:ident, bytes) => {
-        $map.next_value::<Option<$crate::protojson::B64>>()?
-            .map(|b| b.0)
+        $map.next_value::<Option<$crate::B64>>()?.map(|b| b.0)
     };
     ($map:ident, enum($ety:path)) => {
-        $map.next_value::<Option<$crate::protojson::EnumVal<$ety>>>()?
+        $map.next_value::<Option<$crate::EnumVal<$ety>>>()?
             .map(|e| e.0)
     };
 }
-pub(crate) use __de_variant;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __handle_unknown {
     (true, $other:ident, $map:ident, $fields:expr) => {
         return Err(serde::de::Error::unknown_field($other, $fields));
@@ -479,8 +478,9 @@ macro_rules! __handle_unknown {
         let _ = $map.next_value::<serde::de::IgnoredAny>()?;
     };
 }
-pub(crate) use __handle_unknown;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! impl_de_msg {
     (
         deny_unknown: $deny:tt,
@@ -504,12 +504,12 @@ macro_rules! impl_de_msg {
                             match __key.as_ref() {
                                 $( $jname $(| $pname)? => {
                                     if $field.is_some() { return Err(serde::de::Error::duplicate_field($jname)); }
-                                    $field = $crate::protojson::__de_field!(__map, $fkind $( ( $fenum ) )?);
+                                    $field = $crate::__de_field!(__map, $fkind $( ( $fenum ) )?);
                                 } )*
-                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map, __FIELDS); }
+                                _other => { $crate::__handle_unknown!($deny, _other, __map, __FIELDS); }
                             }
                         }
-                        Ok($($msg)::+ { $( $field: $crate::protojson::__finish_field!($field, $fkind), )* })
+                        Ok($($msg)::+ { $( $field: $crate::__finish_field!($field, $fkind), )* })
                     }
                 }
                 deserializer.deserialize_map(__Visitor)
@@ -517,8 +517,9 @@ macro_rules! impl_de_msg {
         }
     };
 }
-pub(crate) use impl_de_msg;
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! impl_oneof_msg {
     (
         deny_unknown: $deny:tt,
@@ -534,10 +535,10 @@ macro_rules! impl_oneof_msg {
                 use serde::ser::SerializeMap as _;
                 use $oneof_ty as __Oneof;
                 let mut __map = serializer.serialize_map(None)?;
-                $( $crate::protojson::__ser_field!(&self.$field, $jname, $fkind $( ( $fenum ) )?, __map); )*
+                $( $crate::__ser_field!(&self.$field, $jname, $fkind $( ( $fenum ) )?, __map); )*
                 if let Some(ref oneof) = self.$oneof_field {
                     match oneof {
-                        $( __Oneof::$var(v) => { $crate::protojson::__ser_variant!(v, $vjname, $vkind $( ( $venum ) )?, __map); } )*
+                        $( __Oneof::$var(v) => { $crate::__ser_variant!(v, $vjname, $vkind $( ( $venum ) )?, __map); } )*
                     }
                 }
                 __map.end()
@@ -562,16 +563,16 @@ macro_rules! impl_oneof_msg {
                             match __key.as_ref() {
                                 $( $jname $(| $pname)? => {
                                     if $field.is_some() { return Err(serde::de::Error::duplicate_field($jname)); }
-                                    $field = $crate::protojson::__de_field!(__map, $fkind $( ( $fenum ) )?);
+                                    $field = $crate::__de_field!(__map, $fkind $( ( $fenum ) )?);
                                 } )*
                                 $( $vjname $(| $vpname)? => {
                                     if $oneof_field.is_some() { return Err(serde::de::Error::duplicate_field($vjname)); }
-                                    $oneof_field = $crate::protojson::__de_variant!(__map, $vkind $( ( $venum ) )?).map(__Oneof::$var);
+                                    $oneof_field = $crate::__de_variant!(__map, $vkind $( ( $venum ) )?).map(__Oneof::$var);
                                 } )*
-                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map, __FIELDS); }
+                                _other => { $crate::__handle_unknown!($deny, _other, __map, __FIELDS); }
                             }
                         }
-                        Ok($($msg)::+ { $( $field: $crate::protojson::__finish_field!($field, $fkind), )* $oneof_field })
+                        Ok($($msg)::+ { $( $field: $crate::__finish_field!($field, $fkind), )* $oneof_field })
                     }
                 }
                 deserializer.deserialize_map(__Visitor)
@@ -579,4 +580,3 @@ macro_rules! impl_oneof_msg {
         }
     };
 }
-pub(crate) use impl_oneof_msg;

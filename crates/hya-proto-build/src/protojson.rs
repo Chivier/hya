@@ -8,14 +8,14 @@ use heck::{ToSnakeCase, ToUpperCamelCase};
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet};
 
-pub(crate) struct Contract<'a> {
-    pub(crate) pkg: &'a str,
-    pub(crate) root: &'a str,
-    pub(crate) deny: bool,
-    pub(crate) btree: bool,
+pub struct Contract<'a> {
+    pub pkg: &'a str,
+    pub root: &'a str,
+    pub deny: bool,
+    pub btree: bool,
 }
 
-pub(crate) fn configure(fds: &FileDescriptorSet, ctx: Contract<'_>) -> Result<prost_build::Config> {
+pub fn configure(fds: &FileDescriptorSet, ctx: Contract<'_>) -> Result<prost_build::Config> {
     let dir = std::path::PathBuf::from(
         std::env::var_os("OUT_DIR").ok_or_else(|| anyhow::anyhow!("missing OUT_DIR"))?,
     );
@@ -75,7 +75,7 @@ fn visit(
         }
         writeln!(
             buf,
-            "crate::protojson::impl_de_msg!(\n    deny_unknown: {},\n    {path},\n    fields: [",
+            "hya_protojson::impl_de_msg!(\n    deny_unknown: {},\n    {path},\n    fields: [",
             ctx.deny
         )?;
         for f in &msg.field {
@@ -101,7 +101,7 @@ fn visit(
         omods.push(snake(msg.name()));
         writeln!(
             buf,
-            "crate::protojson::impl_oneof_msg!(\n    deny_unknown: {},\n    {path},\n    fields: [",
+            "hya_protojson::impl_oneof_msg!(\n    deny_unknown: {},\n    {path},\n    fields: [",
             ctx.deny
         )?;
         for f in msg.field.iter().filter(|f| !is_oneof(f)) {
@@ -181,12 +181,12 @@ fn field_ser_attr(
     } else {
         match t {
             Type::String => ("String::is_empty", ""),
-            Type::Bool => ("crate::protojson::is_default", ""),
-            _ if is_64(t) => ("crate::protojson::is_default", "ser_str"),
-            _ if is_32(t) => ("crate::protojson::is_default", ""),
-            Type::Float | Type::Double => ("crate::protojson::is_default", ""),
+            Type::Bool => ("hya_protojson::is_default", ""),
+            _ if is_64(t) => ("hya_protojson::is_default", "ser_str"),
+            _ if is_32(t) => ("hya_protojson::is_default", ""),
+            Type::Float | Type::Double => ("hya_protojson::is_default", ""),
             Type::Bytes => ("Vec::is_empty", "ser_bytes"),
-            Type::Enum => ("crate::protojson::is_default", "E:ser"),
+            Type::Enum => ("hya_protojson::is_default", "E:ser"),
             other => bail!("unsupported scalar {other:?}"),
         }
     };
@@ -195,10 +195,10 @@ fn field_ser_attr(
         let e = enum_ty(ctx, f)?;
         write!(
             s,
-            ", serialize_with = \"crate::protojson::EnumField::<{e}>::{m}\""
+            ", serialize_with = \"hya_protojson::EnumField::<{e}>::{m}\""
         )?;
     } else if !ser.is_empty() {
-        write!(s, ", serialize_with = \"crate::protojson::{ser}\"")?;
+        write!(s, ", serialize_with = \"hya_protojson::{ser}\"")?;
     }
     Ok(format!("#[serde({s})]"))
 }
@@ -315,7 +315,7 @@ fn emit_enum(buf: &mut String, ty: &str, en: &EnumDescriptorProto) -> Result<()>
     let names: Vec<String> = en.value.iter().map(|v| format!("{:?}", v.name())).collect();
     writeln!(
         buf,
-        "crate::protojson::impl_enum!({ty}, [{}]);",
+        "hya_protojson::impl_enum!({ty}, [{}]);",
         names.join(", ")
     )?;
     Ok(())

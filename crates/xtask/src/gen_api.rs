@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
-#[path = "../../../proto/hya/v2_contract.rs"]
-mod contract;
+use hya_proto_build::v2_contract as contract;
 
 use contract::{Contract, Field, expand, grpc_routes, parse_contract};
 

@@ -1603,11 +1603,9 @@ dependencies = [
  "chrono",
  "eventsource-stream",
  "futures",
- "heck",
+ "hya-proto-build",
+ "hya-protojson",
  "prost",
- "prost-build",
- "prost-types",
- "protoc-bin-vendored",
  "reqwest",
  "serde",
  "serde_core",
@@ -1844,15 +1842,14 @@ name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "futures",
- "heck",
  "hya-domain",
+ "hya-proto-build",
+ "hya-protojson",
  "indexmap 2.14.2",
  "libc",
  "memchr",
  "prost",
- "prost-build",
  "prost-types",
  "serde",
  "serde_core",
@@ -1862,6 +1859,26 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "hya-proto-build"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "heck",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protoc-bin-vendored",
+]
+
+[[package]]
+name = "hya-protojson"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
 ]
 
 [[package]]
@@ -1881,13 +1898,12 @@ dependencies = [
  "hashbrown 0.17.1",
  "hmac",
  "http-body-util",
+ "hya-proto-build",
  "hyper",
  "hyper-util",
  "log",
  "mio",
  "prost",
- "prost-types",
- "protoc-bin-vendored",
  "rand_core 0.9.5",
  "rcgen",
  "rustls",
@@ -5763,6 +5779,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "heck",
  "hya-native-v3-wire",
+ "hya-proto-build",
  "indexmap 2.14.2",
  "log",
  "memchr",
@@ -5771,7 +5788,6 @@ dependencies = [
  "proc-macro2",
  "prost",
  "prost-types",
- "protoc-bin-vendored",
  "quote",
  "regex",
  "semver",

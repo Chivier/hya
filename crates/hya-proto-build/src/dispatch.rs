@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use heck::{ToShoutySnakeCase, ToSnakeCase};
 use prost::Message;
 
-pub(crate) const PACKAGE: &str = "hya.native.v3";
+pub const PACKAGE: &str = "hya.native.v3";
 
 macro_rules! prost_msgs {
     ($($(#[$m:meta])* $v:vis struct $n:ident { $($fv:vis $f:ident : $t:ty => [$($p:tt)+]),+ $(,)? })*) => {$(
@@ -17,35 +17,35 @@ macro_rules! prost_msgs {
 prost_msgs! {
     struct Descriptors { files: Vec<File> => [message, repeated, tag = "1"] }
     struct File { package: String => [string, tag = "2"], services: Vec<Service> => [message, repeated, tag = "6"] }
-    pub(crate) struct Service {
-        pub(crate) name: String => [string, tag = "1"],
-        pub(crate) methods: Vec<Method> => [message, repeated, tag = "2"],
-        pub(crate) options: Option<Assignment> => [message, optional, tag = "3"],
+    pub struct Service {
+        pub name: String => [string, tag = "1"],
+        pub methods: Vec<Method> => [message, repeated, tag = "2"],
+        pub options: Option<Assignment> => [message, optional, tag = "3"],
     }
-    #[derive(PartialEq)] pub(crate) struct Method {
-        pub(crate) name: String => [string, tag = "1"],
+    #[derive(PartialEq)] pub struct Method {
+        pub name: String => [string, tag = "1"],
         input: String => [string, tag = "2"],
         output: String => [string, tag = "3"],
-        pub(crate) options: Option<Assignment> => [message, optional, tag = "4"],
+        pub options: Option<Assignment> => [message, optional, tag = "4"],
         client_streaming: bool => [bool, tag = "5"],
         server_streaming: bool => [bool, tag = "6"],
     }
-    #[derive(PartialEq)] pub(crate) struct Assignment {
-        pub(crate) id: u32 => [uint32, tag = "53000"],
+    #[derive(PartialEq)] pub struct Assignment {
+        pub id: u32 => [uint32, tag = "53000"],
         revision: u32 => [uint32, tag = "53001"],
     }
 }
 impl Assignment {
-    pub(crate) fn revision(&self) -> u32 {
+    pub fn revision(&self) -> u32 {
         self.revision.max(1)
     }
 }
 
-pub(crate) fn assign<'a>(opt: &'a Option<Assignment>, what: &str) -> Result<&'a Assignment> {
+pub fn assign<'a>(opt: &'a Option<Assignment>, what: &str) -> Result<&'a Assignment> {
     opt.as_ref().with_context(|| format!("missing {what}"))
 }
 
-pub(crate) fn interfaces(raw: &[u8]) -> Result<BTreeMap<u32, (String, Service)>> {
+pub fn interfaces(raw: &[u8]) -> Result<BTreeMap<u32, (String, Service)>> {
     let mut out = BTreeMap::new();
     for file in Descriptors::decode(raw)?
         .files
@@ -99,9 +99,7 @@ fn wire_type(name: &str) -> Result<String> {
     Ok(path)
 }
 
-pub(crate) fn dispatch_sources(
-    ifaces: &BTreeMap<u32, (String, Service)>,
-) -> Result<(String, String)> {
+pub fn dispatch_sources(ifaces: &BTreeMap<u32, (String, Service)>) -> Result<(String, String)> {
     let (mut rust, mut c, mut modules) = (
         String::new(),
         String::new(),
