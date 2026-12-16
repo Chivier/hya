@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::route::{Attempts, RouteModel, RouteModels};
+use super::route::{Accounts, Attempts, AuthDefaults, RouteModel, RouteModels};
 // Preserve the original public paths for callers of provider::http.
 pub use super::route::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
@@ -190,18 +190,13 @@ pub struct HttpProvider {
     credential: Option<RouteCredential>,
     session_headers: bool,
     bearer_resolver: Option<BearerResolver>,
-    credential_resolver: Option<CredentialResolver>,
-    auth_refresher: Option<AuthRefresher>,
-    account_resolver: Option<AccountResolver>,
-    account_refresher: Option<AccountRefresher>,
-    account_lister: Option<AccountLister>,
+    accounts: Accounts,
     response_header_timeout: Duration,
     retry: RetryConfig,
     proxy: Option<String>,
     clients: [ClientShard; CLIENT_SHARDS],
     route_slots: Arc<Semaphore>,
     assign_shard: Mutex<()>,
-    base_url: String,
     stream_idle_timeout: Duration,
 }
 
@@ -234,18 +229,13 @@ impl HttpProvider {
             credential: credential.filter(|c| !c.token().is_empty()),
             session_headers: true,
             bearer_resolver: None,
-            credential_resolver: None,
-            auth_refresher: None,
-            account_resolver: None,
-            account_refresher: None,
-            account_lister: None,
+            accounts: Accounts::new(base_url),
             response_header_timeout: Duration::from_secs(60),
             retry: RetryConfig::default(),
             proxy: None,
             clients: std::array::from_fn(|_| ClientShard::default()),
             route_slots: Arc::new(Semaphore::new(ROUTE_REQUESTS)),
             assign_shard: Mutex::new(()),
-            base_url: base_url.trim_end_matches('/').to_owned(),
             stream_idle_timeout: Duration::from_secs(300),
         })
     }
@@ -420,11 +410,19 @@ impl HttpProvider {
             .await
     }
 
-    fn effective_base_url<'a>(&'a self, resolved: &'a ResolvedAccount) -> &'a str {
-        resolved
-            .base_url_override
-            .as_deref()
-            .unwrap_or(&self.base_url)
+    fn auth_defaults(&self) -> AuthDefaults<'_> {
+        AuthDefaults {
+            credential: self.credential.as_ref(),
+            bearer_resolver: self.bearer_resolver.as_ref(),
+            session_headers: self.session_headers,
+        }
+    }
+
+    fn resolve_account<'a>(
+        &'a self,
+        selector: Option<&'a str>,
+    ) -> impl Future<Output = Result<ResolvedAccount, ProviderError>> + 'a {
+        self.accounts.resolve(selector, self.auth_defaults())
     }
 
     async fn open_encoded(
@@ -436,8 +434,8 @@ impl HttpProvider {
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
         let resolved = self.resolve_account(account_selector).await?;
-        let base_url = self.effective_base_url(&resolved).to_owned();
-        let endpoint = self.protocol.endpoint_url(&base_url, p.model.as_str());
+        let base_url = self.accounts.base_url(&resolved);
+        let endpoint = self.protocol.endpoint_url(base_url, p.model.as_str());
         let (resp, slot) = self
             .send_request(
                 &endpoint,
@@ -479,7 +477,7 @@ impl HttpProvider {
             .unwrap_or_default();
         compat.headers.clear();
         let resolved = self.resolve_account(account_selector).await?;
-        let base_url = self.effective_base_url(&resolved).to_owned();
+        let base_url = self.accounts.base_url(&resolved);
         let authority = Authority::new(
             Purpose::Completion,
             resolved.credential.as_ref(),
@@ -500,7 +498,7 @@ impl HttpProvider {
                     c.host_encoders.push(HostEncoderCache {
                         route: self.identity.clone(),
                         account_key: resolved.account_key.clone(),
-                        base_url: base_url.clone(),
+                        base_url: base_url.to_owned(),
                         encoder: codec.encoder(),
                         unchanged: 0,
                         prepared: None,
@@ -513,7 +511,7 @@ impl HttpProvider {
             temp = HostEncoderCache {
                 route: self.identity.clone(),
                 account_key: resolved.account_key.clone(),
-                base_url: base_url.clone(),
+                base_url: base_url.to_owned(),
                 encoder: codec.encoder(),
                 unchanged: 0,
                 prepared: None,
@@ -533,7 +531,7 @@ impl HttpProvider {
                 entry
                     .encoder
                     .encode(EncodeInput {
-                        base_url: &base_url,
+                        base_url,
                         model: &served_model,
                         session: Some(s),
                         authority,
@@ -570,7 +568,7 @@ impl HttpProvider {
                 &encoded.url,
                 HttpBody::Host {
                     encoded: &encoded,
-                    base_url: &base_url,
+                    base_url,
                     authority,
                 },
                 &headers,
@@ -586,40 +584,6 @@ impl HttpProvider {
             ReadDecoder::Host(codec.decoder(s, m, reasoning).await?),
             self.stream_idle_timeout,
         ))
-    }
-
-    async fn resolve_account(
-        &self,
-        selector: Option<&str>,
-    ) -> Result<ResolvedAccount, ProviderError> {
-        if let Some(r) = &self.account_resolver {
-            return r(selector.map(str::to_owned)).await;
-        }
-        let (credential, session_headers) = self.active_credential().await?;
-        Ok(ResolvedAccount {
-            account_key: selector.unwrap_or("default").to_owned(),
-            credential,
-            session_headers,
-            base_url_override: None,
-            extra_headers: BTreeMap::new(),
-        })
-    }
-
-    async fn active_credential(&self) -> Result<(Option<RouteCredential>, bool), ProviderError> {
-        if let Some(r) = &self.credential_resolver {
-            return r().await;
-        }
-        let cred = if let Some(r) = &self.bearer_resolver {
-            let token = r().await?;
-            (!token.expose_secret().is_empty()).then(|| RouteCredential {
-                token,
-                account_id: self.credential.as_ref().and_then(|c| c.account_id.clone()),
-                oauth_type: self.credential.as_ref().and_then(|c| c.oauth_type.clone()),
-            })
-        } else {
-            self.credential.clone()
-        };
-        Ok((cred, self.session_headers))
     }
 
     fn build_request_headers(
@@ -710,13 +674,12 @@ impl HttpProvider {
     ) -> Result<(reqwest::Response, RequestSlot), ProviderError> {
         let (shard, slot) = self.request_slot().await?;
         let client = shard.for_endpoint(url, self.proxy.as_deref())?;
-        let pinned_base_url = self.effective_base_url(pinned).to_owned();
-        let mut current = pinned.clone();
+        let mut rotated = None;
         let mut attempts = Attempts::new(max_attempts, skip_transient_retry);
-        let mut auth_recovered = false;
         loop {
+            let current = rotated.as_ref().unwrap_or(pinned);
             let (mut headers, attempted) = match body {
-                HttpBody::Bytes(_) => self.build_request_headers(&current, extra, model)?,
+                HttpBody::Bytes(_) => self.build_request_headers(current, extra, model)?,
                 HttpBody::Host {
                     encoded,
                     base_url,
@@ -762,62 +725,39 @@ impl HttpProvider {
             {
                 Ok(Ok(r)) if r.status().is_success() => return Ok((r, slot)),
                 Ok(Ok(r)) => {
-                    // Never re-resolve an absent selector against a changed active slot;
-                    // refresh only the pinned account slot.
-                    let can_refresh = if self.account_resolver.is_some() {
-                        self.account_refresher.is_some() && pinned.account_key != "default"
-                    } else {
-                        self.account_refresher.is_some() || self.auth_refresher.is_some()
-                    };
-                    // The one allowed token rotation is independent of transient retries.
-                    if !auth_recovered && matches!(r.status().as_u16(), 401 | 403) && can_refresh {
+                    // A single token rotation is independent of transient retries.
+                    if rotated.is_none()
+                        && matches!(r.status().as_u16(), 401 | 403)
+                        && self.accounts.can_refresh(pinned)
+                    {
                         let original = response_error(r).await;
-                        if let Some(stale) = attempted {
-                            let pinned_sel = self
-                                .account_resolver
-                                .is_some()
-                                .then_some(pinned.account_key.as_str());
-                            let refresh_res = if let Some(refresher) = &self.account_refresher {
-                                refresher(pinned_sel.map(str::to_owned), stale.clone()).await
-                            } else if let Some(refresher) = &self.auth_refresher {
-                                refresher(stale.clone()).await
-                            } else {
-                                Ok(())
-                            };
-                            match refresh_res {
-                                Ok(()) => {
-                                    let refreshed = self.resolve_account(pinned_sel).await?;
-                                    if refreshed.account_key != pinned.account_key
-                                        || self.effective_base_url(&refreshed) != pinned_base_url
-                                        || refreshed.extra_headers != pinned.extra_headers
-                                        || refreshed.session_headers != pinned.session_headers
-                                    {
-                                        return Err(ProviderError::Http(
-                                            "pinned account binding changed during auth refresh"
-                                                .into(),
-                                        ));
-                                    }
-                                    if let HttpBody::Host { authority, .. } = body
-                                        && Authority::new(
-                                            authority.purpose,
-                                            refreshed.credential.as_ref(),
-                                            refreshed.session_headers,
-                                        ) != authority
-                                    {
-                                        return Err(ProviderError::Http(
-                                            "route credential scope changed during retry".into(),
-                                        ));
-                                    }
-                                    if refreshed.credential.as_ref().map(RouteCredential::token)
-                                        != Some(stale.expose_secret().as_str())
-                                    {
-                                        current = refreshed;
-                                        auth_recovered = true;
-                                        continue;
-                                    }
-                                }
-                                Err(e @ ProviderError::AuthExpired { .. }) => return Err(e),
-                                Err(_) => {}
+                        if let Some(stale) = attempted
+                            && let Some(refreshed) = self
+                                .accounts
+                                .refresh(
+                                    pinned,
+                                    self.accounts.base_url(pinned),
+                                    &stale,
+                                    self.auth_defaults(),
+                                )
+                                .await?
+                        {
+                            if let HttpBody::Host { authority, .. } = body
+                                && Authority::new(
+                                    authority.purpose,
+                                    refreshed.credential.as_ref(),
+                                    refreshed.session_headers,
+                                ) != authority
+                            {
+                                return Err(ProviderError::Http(
+                                    "route credential scope changed during retry".into(),
+                                ));
+                            }
+                            if refreshed.credential.as_ref().map(RouteCredential::token)
+                                != Some(stale.expose_secret().as_str())
+                            {
+                                rotated = Some(refreshed);
+                                continue;
                             }
                         }
                         return Err(original);
@@ -948,7 +888,7 @@ impl Provider for HttpProvider {
     }
 
     fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
-        self.account_lister.as_ref().map_or_else(Vec::new, |f| f())
+        self.accounts.candidates()
     }
 
     async fn stream(
@@ -977,7 +917,7 @@ impl Provider for HttpProvider {
             .unwrap_or(model.as_str());
         let (resp, slot) = if let Some(codec) = &self.host_codec {
             let (mref, resolved) = (ModelRef::new(model_id), self.resolve_account(None).await?);
-            let base_url = self.effective_base_url(&resolved).to_owned();
+            let base_url = self.accounts.base_url(&resolved);
             let authority = Authority::new(
                 Purpose::Compaction,
                 resolved.credential.as_ref(),
@@ -985,7 +925,7 @@ impl Provider for HttpProvider {
             );
             let Some(encoded) = codec
                 .compact_request(EncodeInput {
-                    base_url: &base_url,
+                    base_url,
                     model: &mref,
                     session: None,
                     authority,
@@ -1010,7 +950,7 @@ impl Provider for HttpProvider {
                 &encoded.url,
                 HttpBody::Host {
                     encoded: &encoded,
-                    base_url: &base_url,
+                    base_url,
                     authority,
                 },
                 &BTreeMap::new(),
@@ -1025,13 +965,13 @@ impl Provider for HttpProvider {
                 return Ok(None);
             };
             let resolved = self.resolve_account(None).await?;
-            let base_url = self.effective_base_url(&resolved).to_owned();
+            let base_url = self.accounts.base_url(&resolved);
             let body = Bytes::from(
                 serde_json::to_vec(&wire.encode(messages, system, model_id, images)?)
                     .map_err(|e| ProviderError::Http(e.to_string()))?,
             );
             self.send_request(
-                &wire.endpoint(&base_url),
+                &wire.endpoint(base_url),
                 HttpBody::Bytes(&body),
                 &BTreeMap::new(),
                 Some(model_id),
