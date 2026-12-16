@@ -70,6 +70,7 @@ use std::time::Duration;
 pub(crate) use session_state::projection_workdir;
 use session_state::session_workdir;
 pub use {
+    host_runtime::BACKGROUND_WORK_KEY,
     host_runtime::StoreHostAdapter,
     permissions::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig, RuntimeCatalogRefresh},
@@ -82,7 +83,7 @@ pub use {
         ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars,
     },
     turn_end::{DRAIN_DEADLINE, TurnDrainReport},
-    turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch},
+    turn_gate::{AdmittedTurn, BundleActivityGuard, TurnLease, TurnOutcome, TurnOutcomeWatch},
 };
 
 async fn authorize_tool_call(
@@ -650,7 +651,8 @@ impl SessionEngine {
         pub fn provider_catalog_snapshot(&self) -> Arc<ProviderCatalogSnapshot> { Arc::clone(&self.provider_snapshot().catalog) }
         pub fn provider_router(&self) -> Arc<ProviderRouter> { Arc::clone(&self.provider_snapshot().router) }
         pub fn get_transient_state(&self, b: &str, s: SessionId, k: &str) -> Option<Value> { host_runtime::get_transient(&self.transient_state, b, s, k) }
-        pub fn set_transient_state(&self, b: &str, s: SessionId, k: &str, v: Option<Value>) { host_runtime::set_transient(&self.transient_state, b, s, k, v); }
+        pub fn set_transient_state(&self, b: &str, s: SessionId, k: &str, v: Option<Value>) { host_runtime::set_transient(&self.transient_state, b, s, k, v); if k == BACKGROUND_WORK_KEY { self.notify_turn_released(); } }
+        pub fn bundle_background_work(&self, s: SessionId) -> Option<bool> { host_runtime::background_work(&self.transient_state, s) }
         pub fn subscribe_transient_state(&self, b: &str, s: SessionId, k: &str) -> tokio::sync::watch::Receiver<Option<Value>> { host_runtime::subscribe_transient(&self.transient_state, b, s, k) }
         pub fn stage_extension_event(&self, d: SessionId, t: SessionId, b: &str, k: &str, p: Value, cb: Option<Box<dyn FnOnce() + Send>>) -> Result<(), crate::tool::host_runtime::HostError> { host_runtime::stage_event(&self.staged_events, d, t, b, k, p, cb) }
         pub(crate) fn has_native_service_work(&self, s: SessionId) -> bool { self.service_leases.contains(s) }

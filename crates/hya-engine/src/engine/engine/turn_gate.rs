@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use hya_domain::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
+use std::time::Duration;
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
@@ -34,7 +36,16 @@ pub(super) struct GateState {
     pub(super) active: HashMap<SessionId, ActiveTurn>,
     outcomes: HashMap<SessionId, (u64, watch::Sender<Option<TurnOutcome>>)>,
     pub(super) draining: Option<FinishCause>,
+    /// When each session's latest turn or bundle activity ended, for recent
+    /// ones (`SessionEngine::turn_released_at`).
+    released_at: HashMap<SessionId, Instant>,
+    /// Bundle calls on each session in flight (`SessionEngine::note_bundle_activity`).
+    bundle_calls: HashMap<SessionId, usize>,
 }
+
+/// How long [`GateState::released_at`] keeps an entry once it holds many.
+const RELEASED_KEEP: Duration = Duration::from_secs(600);
+const RELEASED_PRUNE_AT: usize = 1024;
 
 #[derive(Clone)]
 pub struct TurnOutcome {
@@ -297,9 +308,38 @@ impl TurnGate {
                 return;
             }
             st.active.remove(&s);
+            if st.released_at.len() >= RELEASED_PRUNE_AT {
+                st.released_at.retain(|_, t| t.elapsed() < RELEASED_KEEP);
+            }
+            st.released_at.insert(s, Instant::now());
             self.bus.publish_activity(SessionActivity::Turn(s, false));
         }
         self.released.notify_waiters();
+    }
+}
+
+/// A bundle call on a session that has not returned yet
+/// ([`SessionEngine::note_bundle_activity`]).
+#[must_use = "the call counts only while the guard is held"]
+pub struct BundleActivityGuard {
+    gate: Arc<TurnGate>,
+    session: SessionId,
+}
+impl Drop for BundleActivityGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = lock(&self.gate.state);
+            if let Some(n) = st.bundle_calls.get_mut(&self.session) {
+                *n -= 1;
+                if *n == 0 {
+                    st.bundle_calls.remove(&self.session);
+                }
+            }
+            // A bundle acts on its calls' outcome: mail it sent wakes the
+            // recipient, a turn request that found the session busy is retried.
+            st.released_at.insert(self.session, Instant::now());
+        }
+        self.gate.released.notify_waiters();
     }
 }
 
@@ -433,6 +473,40 @@ impl SessionEngine {
     }
     pub fn turn_active(&self, s: SessionId) -> bool {
         lock(&self.turn_gate.state).active.contains_key(&s)
+    }
+    /// When the latest turn or bundle call on `s` ended, if recently.
+    pub fn turn_released_at(&self, s: SessionId) -> Option<Instant> {
+        lock(&self.turn_gate.state).released_at.get(&s).copied()
+    }
+    /// Count a call a bundle makes on `s` that can start a turn there (a
+    /// turn request, or mail through a bundle API) until the guard drops, so
+    /// observers can tell that a turn may be about to start (`bundle_active`).
+    pub fn note_bundle_activity(&self, s: SessionId) -> BundleActivityGuard {
+        *lock(&self.turn_gate.state)
+            .bundle_calls
+            .entry(s)
+            .or_default() += 1;
+        BundleActivityGuard {
+            gate: Arc::clone(&self.turn_gate),
+            session: s,
+        }
+    }
+    /// Whether a bundle call on `s` is in flight (`note_bundle_activity`).
+    pub fn bundle_active(&self, s: SessionId) -> bool {
+        lock(&self.turn_gate.state).bundle_calls.contains_key(&s)
+    }
+    /// Resolves at the next end of a turn or bundle call on any session, a
+    /// change of a bundle's background work signal
+    /// ([`Self::bundle_background_work`]), or a drain.
+    /// Create it before checking the state it reports on, so a change
+    /// between the check and the wait is not missed.
+    pub fn turn_released(&self) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut released = Box::pin(self.turn_gate.released.notified());
+        released.as_mut().enable();
+        released
+    }
+    pub(super) fn notify_turn_released(&self) {
+        self.turn_gate.released.notify_waiters();
     }
     pub fn active_turn_identity(&self, s: SessionId) -> Option<u64> {
         lock(&self.turn_gate.state).active.get(&s).map(|t| t.id)

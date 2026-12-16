@@ -1599,6 +1599,7 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
                     path: String::new(),
                 }],
             })),
+            await_background_work: false,
         })
         .await
         .unwrap()
@@ -1637,6 +1638,7 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
                             path: String::new()
                         }],
                     })),
+                    await_background_work: false,
                 })
                 .await
         ),

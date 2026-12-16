@@ -28,7 +28,9 @@ use crate::engine::{
     context_file_entries, fork_cut,
 };
 use crate::provider::ReasoningEffort;
-use crate::server::runtime::{CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait};
+use crate::server::runtime::{
+    BackgroundWork, CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait,
+};
 use crate::server::session_cache::{
     CachedRootMeta, EffortPrefs, MetadataEpoch, ScannedRow, SessionEntry,
 };
@@ -2323,6 +2325,7 @@ async fn spawn_turn_run(
     agent: AgentSpec,
     explicit_model: Option<ModelRef>,
     admission: Admission,
+    follow: bool,
 ) -> Result<bool, V2Error> {
     let ((tx, rx), st) = (tokio::sync::oneshot::channel(), st.clone());
     tokio::spawn(async move {
@@ -2368,6 +2371,15 @@ async fn spawn_turn_run(
             st.engine.watch_turn_outcomes(session),
         );
         let _ = tx.send(Ok(true));
+        // The tree before the turn runs: subagents it creates are its own work.
+        let follow = if follow {
+            Some(FollowStart {
+                since: tokio::time::Instant::now(),
+                tree: st.collect_session_tree(session).await.into_iter().collect(),
+            })
+        } else {
+            None
+        };
         let res = st
             .engine
             .run_admitted_turn(
@@ -2382,21 +2394,57 @@ async fn spawn_turn_run(
         if let Err(error) = &res {
             tracing::error!(%session, %error, "server turn failed");
         }
-        complete_prompt_turn(&st, session, prompt, run, completion, outcomes, res).await;
+        let turn = PromptCompletion {
+            session,
+            prompt,
+            completion,
+            outcomes,
+            follow,
+        };
+        complete_prompt_turn(&st, run, turn, res).await;
     });
     rx.await
         .map_err(|_| V2Error::internal("the turn task ended before admitting its prompt"))?
 }
 
-async fn complete_prompt_turn(
-    st: &ServerState,
+struct PromptCompletion {
     session: SessionId,
     prompt: MessageId,
-    run: RunGuard,
     completion: TurnCompletion,
     outcomes: TurnOutcomeWatch,
+    /// Set with `CreateTurnRequest.await_background_work`.
+    follow: Option<FollowStart>,
+}
+
+/// Where a turn that awaits background work started (`ServerState::background_work`).
+pub(crate) struct FollowStart {
+    /// When the turn was admitted.
+    pub(crate) since: tokio::time::Instant,
+    /// The session tree at that point.
+    pub(crate) tree: HashSet<SessionId>,
+}
+
+/// How often a turn that awaits background work re-checks its session tree
+/// when no turn ends in between.
+const FOLLOW_POLL: Duration = Duration::from_millis(250);
+
+/// Publish a prompt turn's result once its session settles: service work
+/// (Workflow drives its turns under a service lease) and the turns it starts
+/// have finished, and with `follow` also the background work the turn left
+/// behind. A cancel ends the wait at once and stops that work.
+async fn complete_prompt_turn(
+    st: &ServerState,
+    run: RunGuard,
+    turn: PromptCompletion,
     result: Result<FinishReason, CoreError>,
 ) {
+    let PromptCompletion {
+        session,
+        prompt,
+        completion,
+        outcomes,
+        follow,
+    } = turn;
     drop(run);
     let settle = async {
         loop {
@@ -2405,16 +2453,59 @@ async fn complete_prompt_turn(
                 tokio::task::consume_budget().await;
             }
             let (epoch, outcome) = outcomes.wait_settled(&result).await;
+            if let Some(f) = &follow {
+                // Registered first: a turn or signal change during the check
+                // ends the wait below.
+                let released = st.engine.turn_released();
+                let wait = match st.background_work(session, f).await {
+                    BackgroundWork::Idle => None,
+                    BackgroundWork::Running => Some(FOLLOW_POLL),
+                    BackgroundWork::Quieting(left) => Some(left.min(FOLLOW_POLL)),
+                };
+                if let Some(wait) = wait {
+                    tokio::select! {
+                        () = crate::tool::jobs::hub().changed(wait) => {}
+                        () = released => {}
+                    }
+                    continue;
+                }
+            }
             if !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch) {
                 return Ok::<_, CoreError>(outcome);
             }
         }
     };
-    let outcome = tokio::select! { biased; () = completion.deleted() => return, r = settle => r };
+    // A turn that awaits background work and was itself cancelled does not
+    // wait for that work: it stops it, like a cancel that comes later.
+    let stopped = follow.is_some()
+        && matches!(
+            result,
+            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
+        );
+    let outcome = if stopped {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            () = completion.deleted() => return,
+            () = completion.cancelled() => None,
+            r = settle => Some(r),
+        }
+    };
     let turn = prompt.to_string();
     let info = match outcome {
-        Ok(o) => finished_turn(session, &turn, o.finish, o.error_code, o.error_message),
-        Err(e) => {
+        None => {
+            st.stop_prompt_work(session, follow.is_some()).await;
+            finished_turn(
+                session,
+                &turn,
+                FinishReason::Cancelled,
+                String::new(),
+                String::new(),
+            )
+        }
+        Some(Ok(o)) => finished_turn(session, &turn, o.finish, o.error_code, o.error_message),
+        Some(Err(e)) => {
             let e = V2Error::from(e);
             finished_turn(
                 session,
@@ -2446,7 +2537,7 @@ impl AppState {
             };
             let Some(run) = st.start_run(s) else { continue };
             if matches!(
-                spawn_turn_run(&st, s, run, agent, None, Admission::Restore).await,
+                spawn_turn_run(&st, s, run, agent, None, Admission::Restore, false).await,
                 Ok(true)
             ) {
                 resumed.push(s);
@@ -2611,6 +2702,7 @@ pub(super) async fn create_turn(
     Json(mut req): Json<pb::CreateTurnRequest>,
 ) -> V2Res<pb::CreateTurnResponse> {
     let session = parse_session(&id)?;
+    let follow = req.await_background_work;
     if let Some(peer) = st.draining_peers.peer_for_session(session) {
         // Keep the path authoritative if the body omits the session or names a different one.
         req.session = id;
@@ -2664,7 +2756,7 @@ pub(super) async fn create_turn(
     };
     let agent = session_agent(&st, session, explicit.as_ref()).await?;
     let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
-    spawn_turn_run(&st, session, run, agent, explicit, admission).await?;
+    spawn_turn_run(&st, session, run, agent, explicit, admission, follow).await?;
     Ok(Json(pb::CreateTurnResponse {
         turn: Some(running_info(session, &message.to_string())),
     }))
@@ -2677,6 +2769,15 @@ pub(super) async fn get_turn(
     let s = parse_session(&id)?;
     if let Some(info) = drain::read_turn(&st, s, &turn, None).await? {
         return Ok(Json(info));
+    }
+    // Still settling (for example awaiting background work), as `WaitTurn` reports.
+    if turn
+        .parse()
+        .ok()
+        .and_then(|t| st.runs.subscribe_completion(s, t))
+        .is_some_and(|rx| rx.borrow().is_none())
+    {
+        return Ok(Json(running_info(s, &turn)));
     }
     st.require_session(s).await?;
     Ok(Json(projected_turn_info(
@@ -2777,17 +2878,26 @@ pub(super) async fn cancel_turn(
             }
         }
         let finish = st.engine.finish_user_stop(s);
+        // A prompt turn whose run has ended can still wait for session work
+        // (service work, or background work it awaits); cancelling the turn
+        // ends that wait too (`complete_prompt_turn`).
         let signalled = if only_cur {
             if st.runs.admitted_turn(s).is_some() {
-                st.runs.cancel_matching(s, &turn, || {
+                let hit = st.runs.cancel_matching(s, &turn, || {
                     st.engine.cancel_user_turn(s);
-                })
+                });
+                if hit {
+                    st.runs.cancel_completion(s, Some(&turn));
+                }
+                hit
             } else {
-                turn.parse()
-                    .is_ok_and(|m| st.engine.cancel_user_turn_matching(s, m))
+                st.runs.cancel_completion(s, Some(&turn))
+                    | turn
+                        .parse()
+                        .is_ok_and(|m| st.engine.cancel_user_turn_matching(s, m))
             }
         } else {
-            st.engine.cancel_user_turn(s) | st.runs.cancel(s)
+            st.engine.cancel_user_turn(s) | st.runs.cancel(s) | st.runs.cancel_completion(s, None)
         };
         if signalled {
             let eng = st.engine.clone();
