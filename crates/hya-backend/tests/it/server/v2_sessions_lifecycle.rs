@@ -1321,6 +1321,12 @@ async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
             .any(|e| e["sessionReverted"]["messageId"] == json!(second_user))
     );
 
+    // Manual compaction must leave the hidden turn and its file edit available for redo.
+    assert_bad(post(&app, &format!("/v2/sessions/{session}/compact"), json!({})).await);
+    assert_eq!(
+        ok_get(&app, &format!("/v2/sessions/{session}")).await["revert"],
+        rev["session"]["revert"]
+    );
     assert!(
         ok_post(&app, &rev_uri, json!({"undo": true})).await["session"]
             .get("revert")

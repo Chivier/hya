@@ -65,7 +65,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/rename <title>` | Rename the current session. |
 | `/undo` / `/redo` | Revert the last prompt and its structured file edits / restore an undone turn before sending a new prompt. |
 | `/fork` | Branch the conversation into a new session at the latest reply or before any chosen prompt. |
-| `/compact` (`/summarize`) | Compact earlier conversation turns immediately to free context window space. The status area shows `Compacting context…` while it runs; the transcript refreshes afterward. |
+| `/compact` (`/summarize`) | Compact earlier conversation turns immediately to free context window space. After `/undo`, run `/redo` or start a new prompt or shell turn before compacting. The status area shows `Compacting context…` while it runs; the transcript refreshes afterward. |
 | `/project` (`/projects`) | Open the Projects manager (`Enter` switch, `n` new, `e` edit roots, `r` rename, `d` delete, `t` temp session). |
 | `/trust [all\|limited\|none]` | Inspect or save checkout trust for the active directory (`/trust none` blocks and exits). |
 | `/exit` (`/quit`) | Quit Hya and archive the current session. |
