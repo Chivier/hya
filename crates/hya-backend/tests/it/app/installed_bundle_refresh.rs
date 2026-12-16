@@ -6,8 +6,6 @@
 use crate::bundle_source::bundle_source;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallOutcome, BundleRegistry, NamespaceInstallPolicy,
@@ -24,16 +22,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Connection;
 
 fn temp_path(suffix: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "hya-installed-bundle-refresh-{nanos}-{}-{id}-{suffix}",
-        std::process::id()
-    ))
+    crate::common::fixture_path!("hya-installed-bundle-refresh-{nanos}-{pid}-{id}-{suffix}")
 }
 
 fn process_tool_ctx(workdir: &std::path::Path) -> ToolCtx {

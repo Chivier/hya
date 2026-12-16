@@ -7,8 +7,7 @@ use crate::fixtures::TestTurn as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use hya_backend::app::{agent_with_model, build_session_engine, offline_router};
 use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
@@ -24,16 +23,7 @@ use hya_backend::tool::{Action, Decision, PermissionPlane, PermissionPolicy, Res
 use hya_native_v3_wire::domain::{ProjectId, SessionId};
 
 fn temp_path(suffix: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "hya-project-plugins-{nanos}-{}-{id}-{suffix}",
-        std::process::id()
-    ));
+    let path = crate::common::fixture_path!("hya-project-plugins-{nanos}-{pid}-{id}-{suffix}");
     std::fs::create_dir_all(&path).unwrap();
     std::fs::canonicalize(&path).unwrap()
 }

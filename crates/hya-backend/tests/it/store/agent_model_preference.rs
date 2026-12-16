@@ -2,9 +2,6 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use hya_backend::store::{AgentModelPreference, SessionStore, StoreError};
 use hya_native_v3_wire::domain::{AgentName, OwnerRunId};
 
@@ -16,39 +13,15 @@ fn preference(agent: &str, provider_id: &str, model_id: &str) -> AgentModelPrefe
     }
 }
 
-struct TempDb(String);
-
-impl TempDb {
-    fn new() -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self(
-            std::env::temp_dir()
-                .join(format!(
-                    "hya-agent-model-preference-{nanos}-{}-{id}.db",
-                    std::process::id()
-                ))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0));
-        }
-    }
+fn temp_db() -> super::TempDb {
+    super::TempDb::at(crate::common::fixture_path!(
+        "hya-agent-model-preference-{nanos}-{pid}-{id}.db"
+    ))
 }
 
 #[tokio::test]
 async fn preferences_require_owner_persist_across_reopen_and_handle_concurrent_writes() {
-    let db = TempDb::new();
+    let db = temp_db();
     let owner = OwnerRunId::new();
     let build = preference("build", "openai", "gpt-5.6-sol");
     let general = preference("general", "anthropic", "claude-opus-4-1");

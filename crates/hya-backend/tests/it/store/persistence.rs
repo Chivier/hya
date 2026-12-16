@@ -4,47 +4,21 @@
 
 use crate::test_store::TestLog as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::store::{SavedPermission, SessionStore};
 use hya_native_v3_wire::domain::{
     Event, ModelRef, Projection, Role, SessionId, TokenUsage, UsagePurpose,
 };
 
-struct TempDb(String);
-
-impl TempDb {
-    fn new() -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self(
-            std::env::temp_dir()
-                .join(format!(
-                    "hya-persist-{nanos}-{}-{id}.db",
-                    std::process::id()
-                ))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0));
-        }
-    }
+fn temp_db() -> super::TempDb {
+    super::TempDb::at(crate::common::fixture_path!(
+        "hya-persist-{nanos}-{pid}-{id}.db"
+    ))
 }
 
 #[tokio::test]
 async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
-    let db = TempDb::new();
+    let db = temp_db();
     let session = SessionId::new();
     let hysec: SessionId = "hysec_ABCDEFGHIJKLMNOPQRST".parse().unwrap();
     let (seq, ts) = {
@@ -115,7 +89,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_do_not_lock() {
-    let db = TempDb::new();
+    let db = temp_db();
     let store = Arc::new(SessionStore::connect(&db.0).await.unwrap());
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -142,7 +116,7 @@ async fn concurrent_appends_do_not_lock() {
 
 #[tokio::test]
 async fn saved_permissions_persist_across_reconnect_and_stamp_missing_time() {
-    let db = TempDb::new();
+    let db = temp_db();
     let stamped = SavedPermission {
         id: "psv_per_1".to_string(),
         project_id: "global".to_string(),
@@ -193,7 +167,7 @@ async fn saved_permissions_persist_across_reconnect_and_stamp_missing_time() {
 
 #[tokio::test]
 async fn read_pool_reads_do_not_block_on_open_write_transaction() {
-    let db = TempDb::new();
+    let db = temp_db();
     let store = SessionStore::connect(&db.0).await.unwrap();
     let session = SessionId::new();
     store
@@ -241,7 +215,7 @@ async fn read_pool_reads_do_not_block_on_open_write_transaction() {
 #[tokio::test]
 async fn degraded_ram_ack_recovers_on_exit_drain() {
     use std::time::Duration;
-    let db = TempDb::new();
+    let db = temp_db();
     let blocker = SessionStore::connect(&db.0).await.unwrap();
     let store = SessionStore::connect_with_write_timeout(&db.0, Duration::from_millis(80))
         .await

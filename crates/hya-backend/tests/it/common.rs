@@ -9,6 +9,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Build an integration fixture path. Each expansion owns its counter, so
+/// different fixtures keep independent sequences even when run in parallel.
+macro_rules! fixture_path {
+    ($name:literal) => {{
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            $name,
+            nanos = nanos,
+            id = id,
+            pid = std::process::id()
+        ))
+    }};
+}
+pub(crate) use fixture_path;
+
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Runs before `main` in this test binary, so no test fetches the remote model

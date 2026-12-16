@@ -4,8 +4,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::test_store::TestLog as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{
@@ -14,25 +12,9 @@ use hya_native_v3_wire::domain::{
 };
 
 fn temp_db() -> String {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join(format!(
-            "hya-interrupted-{nanos}-{}-{id}.db",
-            std::process::id()
-        ))
+    crate::common::fixture_path!("hya-interrupted-{nanos}-{pid}-{id}.db")
         .to_string_lossy()
         .into_owned()
-}
-
-fn remove_db(path: &str) {
-    for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-        let _ = std::fs::remove_file(format!("{path}{suffix}"));
-    }
 }
 
 /// One session whose assistant turn died mid-tool-call,
@@ -150,7 +132,7 @@ async fn recovery_closes_open_turns_once_and_is_idempotent_across_reopen() {
     assert_eq!((later.sessions, later.messages, later.events), (0, 0, 0));
     assert_recovered(&store, open, done).await;
     drop(store);
-    remove_db(&path);
+    super::remove_db(&path);
 }
 
 #[tokio::test]
@@ -308,5 +290,5 @@ async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
         0
     );
     drop(store);
-    remove_db(&path);
+    super::remove_db(&path);
 }

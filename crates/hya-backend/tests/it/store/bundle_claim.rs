@@ -3,40 +3,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::store::{BundleClaim, SessionStore, StoreError};
 use serde_json::json;
 
-struct TempDb(String);
-
-impl TempDb {
-    fn new(tag: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self(
-            std::env::temp_dir()
-                .join(format!(
-                    "hya-bundle-claim-{tag}-{nanos}-{}-{id}.db",
-                    std::process::id()
-                ))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-            let _ = std::fs::remove_file(format!("{}{}", self.0, suffix));
-        }
-    }
+fn temp_db(tag: &str) -> super::TempDb {
+    super::TempDb::at(crate::common::fixture_path!(
+        "hya-bundle-claim-{tag}-{nanos}-{pid}-{id}.db"
+    ))
 }
 
 #[tokio::test]
@@ -239,7 +213,7 @@ async fn bundle_claim_expiry() {
 
 #[tokio::test]
 async fn bundle_claim_concurrent_acquire_allows_exactly_one_winner() {
-    let db = TempDb::new("concurrent");
+    let db = temp_db("concurrent");
     let store = Arc::new(SessionStore::connect(&db.0).await.unwrap());
 
     let mut handles = Vec::new();
@@ -275,7 +249,7 @@ async fn bundle_claim_concurrent_acquire_allows_exactly_one_winner() {
 
 #[tokio::test]
 async fn bundle_claim_takeover_requires_matching_runtime_owner_and_fences_prior_epoch() {
-    let db = TempDb::new("takeover");
+    let db = temp_db("takeover");
     let store = SessionStore::connect(&db.0).await.unwrap();
 
     // Initial active claim from an old crashed owner.

@@ -4,8 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::engine::skill_catalog::{
     discover, discover_skills_from_dirs_with_diagnostics, skill_dirs_for,
@@ -17,14 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::support::{EnvVarGuard, env_lock};
 
 fn tempdir() -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("hya-skill-it-{nanos}-{}-{id}", std::process::id()));
+    let dir = crate::common::fixture_path!("hya-skill-it-{nanos}-{pid}-{id}");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::canonicalize(&dir).unwrap()
 }
