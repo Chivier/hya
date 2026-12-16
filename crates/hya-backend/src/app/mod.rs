@@ -2,7 +2,7 @@
 //!
 //! Assembles the live runtime from config, auth, providers, MCP, plugins, agent
 //! base, and the session store: [`resolve_runtime`], [`build_session_engine`],
-//! and [`ServerEngine`] are the main entry points. Headless CLI commands
+//! and [`PreparedServer`] are the main entry points. Headless CLI commands
 //! and the HTTP server both call into this crate so they share one composition
 //! path without duplicating bootstrap glue in each binary.
 
@@ -64,7 +64,7 @@ pub(crate) mod provider_control;
 pub mod provider_kinds;
 pub(crate) mod provider_loader;
 pub(crate) mod provider_login;
-/// Runtime assembly: store, engine, native bundles, and the server runtime.
+/// Runtime assembly for storage, the engine and native bundles.
 pub mod runtime;
 pub(crate) use options::RunFlags;
 mod runtime_reconcile;
@@ -75,6 +75,7 @@ pub(crate) mod tasks;
 #[cfg(test)]
 mod test_env;
 
+pub use crate::server::assembly::{ServerEngine, ServerRuntime};
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };
@@ -90,9 +91,9 @@ pub use installed_bundle_refresh::InstalledBundleRefresh;
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::{
-    BuiltSessionEngine, EngineBuild, OfflineNotice, RuntimeConfig, RuntimeFlags, ServerEngine,
-    ServerRuntime, agent_base_with_model, agent_with_model, bare_tool_registry,
-    build_session_engine, builtin_agent_catalog, offline_router, open_store, resolve_runtime,
+    BuiltSessionEngine, EngineBuild, OfflineNotice, PreparedServer, RuntimeConfig, RuntimeFlags,
+    agent_base_with_model, agent_with_model, bare_tool_registry, build_session_engine,
+    builtin_agent_catalog, offline_router, open_store, resolve_runtime,
 };
 pub(crate) use runtime::{
     RuntimeStoreOpenError, agent_for_runtime, installed_agent_catalog, offline_runtime,

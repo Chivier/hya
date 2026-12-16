@@ -81,6 +81,19 @@ pub(crate) struct HostControls {
     pub(crate) drain_client: Arc<std::sync::Mutex<Option<Arc<crate::daemon_handoff::DrainClient>>>>,
 }
 
+impl HostControls {
+    pub(crate) fn new(store: SessionStore) -> Self {
+        Self {
+            permissions: PermissionRequests::new(store),
+            questions: QuestionRequests::default(),
+            rules: None,
+            metadata_epoch: Arc::default(),
+            catalog_updates: tokio::sync::broadcast::channel(64).0,
+            drain_client: Arc::default(),
+        }
+    }
+}
+
 struct HostContextFuture<F> {
     handle: tokio::runtime::Handle,
     future: std::mem::ManuallyDrop<F>,

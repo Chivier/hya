@@ -1,13 +1,14 @@
 //! Connect the application engine to HTTP and gRPC and coordinate shutdown.
 use super::{AppState, AppStateBuilder, ShutdownReason};
 use crate::app::{
-    BuiltSessionEngine, PermissionsManager, ProjectScopeRefresh, ProviderManager, ServerEngine,
-    config,
+    BuiltSessionEngine, PermissionsManager, PreparedServer, ProjectScopeRefresh, ProviderManager,
+    RuntimeConfig, config,
 };
 use crate::core_kernel::CoreError;
+use crate::store::SessionStore;
 use anyhow::Context;
 use hya_native_v3_wire::domain::{FinishCause, OwnerRunId, SessionId};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 #[must_use]
 pub struct ServerRuntime {
@@ -16,48 +17,69 @@ pub struct ServerRuntime {
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
 }
 
-config::getters!(ServerRuntime {
-    pub(crate) owner_run_id -> Option<OwnerRunId>: |s| s.built.owner_run_id();
-    pub(crate) catalog_refresh -> Arc<ProjectScopeRefresh>: |s| s.built.catalog_refresh();
-    pub(crate) provider_manager -> Arc<ProviderManager>: |s| s.built.provider_manager();
-});
-
+/// Transport adapter for a fully prepared application.
+#[must_use]
+pub struct ServerEngine(PreparedServer);
 impl ServerEngine {
+    pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
+        PreparedServer::build(store, runtime).await.map(Self)
+    }
+
+    pub(crate) async fn build_with_handoff(
+        store: SessionStore,
+        runtime: RuntimeConfig,
+        exclude_recovery: &HashSet<SessionId>,
+    ) -> anyhow::Result<Self> {
+        PreparedServer::build_with_handoff(store, runtime, exclude_recovery)
+            .await
+            .map(Self)
+    }
+
     pub fn assemble(
-        mut self,
+        self,
         configure: impl FnOnce(AppStateBuilder) -> AppStateBuilder,
     ) -> anyhow::Result<ServerRuntime> {
-        let asks = self.built.take_asks().context("asks receiver missing")?;
-        let questions = self
+        let mut app = self.0;
+        let asks = app.built.take_asks().context("asks receiver missing")?;
+        let questions = app
             .built
             .take_questions()
             .context("questions receiver missing")?;
-        let engine = self.built.engine();
-        let perms = PermissionsManager::new(engine.clone(), self.built.catalog_refresh());
+        let engine = app.built.engine();
+        let perms = PermissionsManager::new(engine.clone(), app.built.catalog_refresh());
         let state = configure(
-            AppState::builder(self.built.store().clone(), engine, self.agent)
+            AppState::builder(app.built.store().clone(), engine, app.agent)
                 .with_permissions_control(Arc::new(perms))
-                .with_provider_control(self.built.provider_manager())
+                .with_provider_control(app.built.provider_manager())
                 .with_question_requests(questions)
-                .with_mcp_control(self.built.mcp_control())
-                .with_agent_model_control(self.built.agent_model_control())
-                .with_default_agent(self.default_agent)
-                .with_pure_guidance(self.pure)
+                .with_mcp_control(app.built.mcp_control())
+                .with_agent_model_control(app.built.agent_model_control())
+                .with_default_agent(app.default_agent)
+                .with_pure_guidance(app.pure)
                 .with_permission_requests(asks),
         )
         .build();
-        self.built
-            .app_host_runtime
+        app.built
             .attach_interactions(&state.controls, &state.handlers);
         Ok(ServerRuntime {
-            built: self.built,
+            built: app.built,
             state,
-            pending_discovery: self.pending_discovery,
+            pending_discovery: app.pending_discovery,
         })
     }
 }
 
 impl ServerRuntime {
+    pub(crate) fn owner_run_id(&self) -> Option<OwnerRunId> {
+        self.built.owner_run_id()
+    }
+    pub(crate) fn catalog_refresh(&self) -> Arc<ProjectScopeRefresh> {
+        self.built.catalog_refresh()
+    }
+    pub(crate) fn provider_manager(&self) -> Arc<ProviderManager> {
+        self.built.provider_manager()
+    }
+
     pub fn app_state(&self) -> &AppState {
         &self.state
     }

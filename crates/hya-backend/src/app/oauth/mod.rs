@@ -619,7 +619,7 @@ base_url = "https://configured.invalid/v1"
             assert_eq!(saved.base_url, None);
         }
 
-        // 4. Summary reports provider config URL and account endpoint separately.
+        // 4. Retain the configured provider URL even if the account overrides the endpoint.
         {
             let dir = tempfile::tempdir().unwrap();
             let provider_url = "https://configured.invalid/v1";
@@ -643,17 +643,8 @@ base_url = "https://configured.invalid/v1"
             opts.account = Some(id);
             let result = login(opts, &kinds).await.unwrap();
             assert_eq!(result.config_path, models_path);
-            let summary = crate::admin::oauth_login_summary(&result);
-            let config_line = summary
-                .lines()
-                .find(|line| line.contains("config:"))
-                .unwrap();
-            assert!(config_line.contains(provider_url), "{summary}");
-            assert!(!config_line.contains(account_url), "{summary}");
-            assert!(
-                summary.contains(&format!("endpoint: {account_url}")),
-                "{summary}"
-            );
+            assert_eq!(result.provider_base_url.as_deref(), Some(provider_url));
+            assert_eq!(result.endpoint, account_url);
             assert_eq!(std::fs::read_to_string(models_path).unwrap(), models);
         }
     }

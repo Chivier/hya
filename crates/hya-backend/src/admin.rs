@@ -1516,6 +1516,36 @@ mod tests {
     use clap::CommandFactory as _;
 
     #[test]
+    fn login_summary_keeps_provider_url_and_account_endpoint_separate() {
+        let provider_url = "https://configured.invalid/v1";
+        let account_url = "https://account.invalid/v1";
+        let result = oauth::OAuthLoginResult {
+            provider: "oauth-test".into(),
+            oauth_type: "test".into(),
+            kind: "test-oauth".into(),
+            account: 1,
+            auth_path: "auth.json".into(),
+            config_path: "models.toml".into(),
+            provider_base_url: Some(provider_url.into()),
+            endpoint: account_url.into(),
+            model: "model".into(),
+            models: Vec::new(),
+            models_from_catalog: false,
+        };
+        let summary = crate::admin::oauth_login_summary(&result);
+        let config_line = summary
+            .lines()
+            .find(|line| line.contains("config:"))
+            .unwrap();
+        assert!(config_line.contains(provider_url), "{summary}");
+        assert!(!config_line.contains(account_url), "{summary}");
+        assert!(
+            summary.contains(&format!("endpoint: {account_url}")),
+            "{summary}"
+        );
+    }
+
+    #[test]
     fn suggested_id_and_completions_work() {
         use providers::suggested_id;
         assert_eq!(suggested_id("https://api.openai.com/v1"), "openai");

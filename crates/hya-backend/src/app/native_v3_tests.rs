@@ -1422,7 +1422,6 @@ base_url = "http://127.0.0.1:{}/v1"
 
 #[tokio::test]
 async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
-    use crate::server::AppState;
     use crate::tool::interaction::{
         QuestionAnswer, QuestionInfo, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest,
     };
@@ -1466,20 +1465,15 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .code,
         STATUS_UNAVAILABLE,
     );
-    let agent = Arc::new(crate::fixtures::agent(
-        "build",
-        "fake",
-        f._dir.path().into(),
-    ));
     let (asks, permissions) = mpsc::unbounded_channel();
     let (questions, question_requests) = mpsc::unbounded_channel();
-    let state = AppState::builder(f.store.clone(), f.engine.clone(), agent)
-        .with_permission_requests(permissions)
-        .with_question_requests(question_requests)
-        .build();
-    f.host.attach_interactions(&state.controls, &state.handlers);
+    let mut controls = crate::app::HostControls::new(f.store.clone());
+    let handlers = crate::app::tasks::TaskGroup::default();
+    controls.permissions.bind(permissions, &f.engine, &handlers);
+    controls.questions.bind(question_requests, &handlers);
+    f.host.attach_interactions(&controls, &handlers);
     let duplicate = crate::app::tasks::TaskGroup::default();
-    f.host.attach_interactions(&state.controls, &duplicate);
+    f.host.attach_interactions(&controls, &duplicate);
     assert!(
         duplicate.tasks.is_empty(),
         "repeated attachment must not subscribe twice"
@@ -1494,7 +1488,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .code,
         STATUS_INVALID_ARGUMENT,
     );
-    let mut question_events = state.controls.questions.subscribe();
+    let mut question_events = controls.questions.subscribe();
 
     let _: w::Empty = hook_probe(&f, 9, f.session()).await;
     f.rpc(
@@ -1711,7 +1705,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         )
         .await
         .unwrap();
-    let mut permission_events = state.controls.permissions.subscribe();
+    let mut permission_events = controls.permissions.subscribe();
     for (decision, expected) in [
         (w::PermissionDecision::AllowOnce, Decision::AllowOnce),
         (w::PermissionDecision::AllowAlways, Decision::AllowOnce),
@@ -1773,12 +1767,12 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
                 .code,
             STATUS_INVALID_ARGUMENT,
         );
-        let epoch = || state.controls.metadata_epoch.load(Ordering::Acquire);
+        let epoch = || controls.metadata_epoch.load(Ordering::Acquire);
         let before = epoch();
         f.rpc(interactions::RESPOND_INTERACTION, request(decision as i32))
             .await;
         let expected_update =
-            decision == w::PermissionDecision::AllowAlways && state.controls.rules.is_some();
+            decision == w::PermissionDecision::AllowAlways && controls.rules.is_some();
         assert_eq!(epoch(), before + u64::from(expected_update));
         if decision == w::PermissionDecision::AllowAlways {
             assert_eq!(

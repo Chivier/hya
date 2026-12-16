@@ -1,4 +1,4 @@
-//! Backend runtime bootstrap: config -> store -> session engine -> optional HTTP router.
+//! Resolve host settings and compose the session engine.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,6 @@ use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, Reas
 use hya_builtins::tools::standard_registry;
 // Preserve the app::runtime path for callers of the server adapter.
 pub use super::host_info;
-pub use crate::server::assembly::ServerRuntime;
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
 use crate::tool::{
@@ -164,6 +163,7 @@ pub struct RuntimeConfig {
 }
 
 pub use super::options::RuntimeFlags;
+pub use crate::server::assembly::{ServerEngine, ServerRuntime};
 
 impl RuntimeFlags {
     pub(crate) fn load_provider_kinds(
@@ -208,14 +208,14 @@ pub struct BuiltSessionEngine {
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn McpControl>,
     host_runtime: Arc<dyn HostRuntime>,
-    pub(crate) app_host_runtime: Arc<AppHostRuntime>,
+    app_host_runtime: Arc<AppHostRuntime>,
     lifecycle: RuntimeTaskOwner,
     #[cfg(unix)]
     deferred_services_ready: Option<tokio::sync::watch::Receiver<bool>>,
     runtime_owner: Option<OwnerRunId>,
 }
 #[must_use]
-pub struct ServerEngine {
+pub struct PreparedServer {
     pub(crate) built: BuiltSessionEngine,
     pub(crate) agent: Arc<AgentSpec>,
     pub(crate) default_agent: Option<String>,
@@ -484,6 +484,15 @@ getters!(BuiltSessionEngine {
 });
 
 impl BuiltSessionEngine {
+    pub(crate) fn attach_interactions(
+        &self,
+        controls: &super::HostControls,
+        handlers: &super::tasks::TaskGroup,
+    ) {
+        self.app_host_runtime
+            .attach_interactions(controls, handlers);
+    }
+
     /// Administrative access belongs to the runtime that opened this store.
     pub fn store(&self) -> &SessionStore {
         &self.storage
@@ -1069,7 +1078,7 @@ pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static
     tokio::spawn(task)
 }
 
-impl ServerEngine {
+impl PreparedServer {
     pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
         Self::build_with_handoff(store, runtime, &HashSet::new()).await
     }

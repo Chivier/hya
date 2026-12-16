@@ -29,7 +29,7 @@ use tokio_util::task::TaskTracker;
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::control::{publish_catalog_updated, publish_catalog_updated_gen};
 use crate::app::tasks::{TaskGroup, cancel_and_join, spawn_cancellable};
-use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager, pending};
+use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager};
 use crate::bundle_tooling::manager::BundleManager;
 use crate::core_kernel::CoreError;
 use crate::engine::{
@@ -1302,14 +1302,7 @@ impl AppState {
                 parents: SessionParents::default(),
                 cache: Arc::default(),
                 runs: RunRegistry::default(),
-                controls: HostControls {
-                    permissions: pending::PermissionRequests::new(store),
-                    questions: pending::QuestionRequests::default(),
-                    rules: None,
-                    metadata_epoch: Arc::new(AtomicU64::new(0)),
-                    catalog_updates: broadcast::channel(64).0,
-                    drain_client: Arc::new(Mutex::new(None)),
-                },
+                controls: HostControls::new(store),
                 interactive: Arc::new(Semaphore::new(128)),
                 config: Arc::new(RwLock::new(json!({}))),
                 user_settings: Arc::default(),
