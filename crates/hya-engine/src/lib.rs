@@ -25,8 +25,5 @@ mod fixtures;
 pub(crate) mod provider_test_support;
 
 #[cfg(test)]
-mod test_alloc;
-
-#[cfg(test)]
 #[path = "../../../tests/fixtures/events.rs"]
 mod events;

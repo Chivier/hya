@@ -1,4 +1,4 @@
-//! The kernel's eight standard tools plus `skill`.
+//! Executable local tools and the default host registry.
 
 mod arguments;
 use arguments::{
@@ -6,7 +6,7 @@ use arguments::{
     resolve,
 };
 mod bash;
-pub mod blocking_mutation;
+use crate::tool::blocking_mutation;
 mod capture;
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -21,24 +21,24 @@ mod read;
 #[cfg(unix)]
 pub mod tool_owner;
 
+pub use crate::tool::execution::with_grep_policy;
+use crate::tool::standard::{BASH, JOB, SKILL, StandardTool};
 pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 pub use bash::with_bash_max_capture;
-pub use grep::with_grep_policy;
-pub use hya_domain::domain::context::TODO_TOOL as TODO;
 
-use crate::core_kernel::output_cap::cap_tool_output_with_policy;
 use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};
 use crate::tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
+use crate::tool::output_cap::cap_tool_output_with_policy;
 use crate::tool::path::display_path;
-use crate::tool::tool::obj_schema;
+
 use crate::tool::tool_host::FileWrite;
 use crate::tool::{
     Action, AliasVisibility, ResolvedTool, Resource, SkillCatalogOrigin, Tool, ToolCtx, ToolError,
     ToolPermission, ToolRegistry, ToolResultPolicy,
 };
 use futures::future::BoxFuture;
+use hya_domain::domain::ToolSchema;
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
-use hya_domain::domain::{TodoItem, TodoStatus, ToolSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -46,31 +46,13 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const REWRITE: &str = "rewrite";
-pub const BASH: &str = "bash";
-pub const JOB: &str = "job";
-pub const SKILL: &str = "skill";
-pub const SKILL_PROMPT: &str = "load a skill's instructions";
-const OP_HINT: &str = r#"use add, edit, status, or remove; for example {"op":"add","content":"report.json exists and validates"}"#;
-
 #[derive(Clone, Copy)]
-enum StdTool {
-    Read,
-    Write,
-    Edit,
-    Bash,
-    Grep,
-    Job,
-    Todo,
-    Rewrite,
-    Skill,
-}
-
-impl Tool for StdTool {
+struct Registered(StandardTool);
+impl Tool for Registered {
     fn write_tracking(&self, effects: &ToolCallEffects) -> WriteTracking {
         use crate::tool::effects::ResourceKey;
-        match self {
-            Self::Write
+        match self.0 {
+            StandardTool::Write
                 if effects
                     .write_set
                     .iter()
@@ -78,117 +60,36 @@ impl Tool for StdTool {
             {
                 WriteTracking::Opened
             }
-            Self::Edit | Self::Write => WriteTracking::Changed,
+            StandardTool::Edit | StandardTool::Write => WriteTracking::Changed,
             _ => WriteTracking::Untracked,
         }
     }
 
     fn name(&self) -> &str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Edit => "edit",
-            Self::Bash => BASH,
-            Self::Grep => "grep",
-            Self::Job => JOB,
-            Self::Todo => TODO,
-            Self::Rewrite => REWRITE,
-            Self::Skill => SKILL,
-        }
-    }
-    fn result_policy(&self) -> ToolResultPolicy {
-        match self {
-            Self::Edit => ToolResultPolicy::CodingWithDiff,
-            Self::Read | Self::Write | Self::Bash | Self::Grep | Self::Job => {
-                ToolResultPolicy::Coding
-            }
-            _ => ToolResultPolicy::Default,
-        }
+        self.0.name()
     }
     fn schema(&self) -> ToolSchema {
-        let closed = |n, d, p, r: &[&str]| {
-            let mut s = obj_schema(n, d, p, r);
-            s.input_schema["additionalProperties"] = json!(false);
-            s
-        };
-        match self {
-            Self::Read => closed(
-                "read",
-                "Read UTF-8 files or directories (1-based offset, limit), images (PNG/JPEG/GIF/WebP, next step only), or URIs. artifact://, skill:// and local:// take one of ?lines=N[-M], ?head=N, ?tail=N, ?grep=regex or ?q=.path. Search artifact://ID?search=words (1-4 comma-separated IDs or recent).",
-                json!({"path": {"type": "string", "description": "File or directory path (relative to the working directory or absolute) or handle URI"}, "offset": {"type": "integer", "minimum": 1, "description": "Optional 1-based starting line number (or entry number for directories)"}, "limit": {"type": "integer", "minimum": 1, "description": "Optional maximum number of lines (or directory entries) to return"}}),
-                &["path"],
-            ),
-            Self::Write => closed(
-                "write",
-                "Create or overwrite a file, creating parent directories.\n\n`path` also accepts `local://<name>` for agent scratch payloads or any registered writable custom URI scheme. `artifact://` and `skill://` are read-only.",
-                json!({"path": {"type": "string", "description": "File path (relative to the working directory or absolute), `local://<name>`, or writable handle URI"}, "content": {"type": "string", "description": "Full new file content"}}),
-                &["path", "content"],
-            ),
-            Self::Edit => closed(
-                "edit",
-                "Replace the one exact occurrence of `old` in a file (or `local://` handle) with `new`.",
-                json!({"path": {"type": "string", "description": "File path (relative to the working directory or absolute) or `local://<name>` handle"}, "old": {"type": "string", "description": "Exact text to replace; must occur exactly once"}, "new": {"type": "string", "description": "Replacement text"}}),
-                &["path", "old", "new"],
-            ),
-            Self::Bash => closed(
-                BASH,
-                "Run `bash -c` in the workdir (`sh -c` fallback). Use documented command forms literally. When allowed, group independent read-only lookups in one response as separate calls. Wait for prerequisites and approvals before dependent actions or writes. Reuse evidence until the relevant state changes. Foreground calls return when the shell exits. On Linux and macOS, leftover children stop when hya exits. A timeout kills the process group and returns captured output. Large results may be excerpted. Use read on the returned handle or path. `background: true` returns a job id and a log under `.hya/jobs/`. Headless waits for finite jobs and delivers completion notices, up to the final window when budgeted. For a server or watcher that must survive headless exit, set `background: true, service: true`. Check readiness in a separate foreground call, for example by curling its port. Manage jobs with `job`.",
-                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Seconds (foreground default {}). The run budget can shorten it. Optional for finite jobs. Omit with service: true.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}, "service": {"type": "boolean", "description": "Survive headless exit. Requires background: true. Omit tty and timeout."}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Finite background jobs only: enable job input in a terminal (default false)"}}),
-                &["command"],
-            ),
-            Self::Job => closed(
-                JOB,
-                "Manage this session's background Bash jobs. `list`: ids, status, service tags, logs. `wait`: return on finish, notify match, or timeout. Without `ids`, watch finite jobs, services with `notify`, and pending notices. Notices arrive automatically. `stop`: kill named jobs. `input`: type `text` into one `tty` job and return new output (\"\\n\" is Enter).",
-                json!({"op": {"type": "string", "enum": ["list", "wait", "stop", "input"], "description": "list, wait, stop, or input"}, "ids": {"type": "array", "items": {"type": "string"}, "description": "Job ids; required for stop, one for input"}, "timeout": {"type": "integer", "minimum": 1, "maximum": job::MAX_WAIT_SECS, "description": format!("Seconds `wait` blocks (default {}) or `input` waits for output (default {})", job::DEFAULT_WAIT_SECS, job::DEFAULT_INPUT_SECS)}, "text": {"type": "string", "description": "Text for `input`"}}),
-                &["op"],
-            ),
-            Self::Grep => closed(
-                "grep",
-                "Search permitted file contents with a regex or literal pattern, respecting .gitignore and .ignore files.",
-                json!({"pattern": {"type": "string", "description": "Literal text when literal: true; otherwise Rust regex (no look-around or backreferences)."}, "path": {"type": "string", "description": "File or directory to search; defaults to the working directory"}, "glob": {"type": "string", "maxLength": 4096, "description": "File path filter (e.g. **/*.rs); prefix with ! to exclude"}, "ignoreCase": {"type": "boolean", "description": "Match without regard to letter case"}, "literal": {"type": "boolean", "description": "Treat the pattern as literal text"}, "context": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines around each match (0-5, default 0)"}, "limit": {"type": "integer", "minimum": 1, "description": "Maximum matched lines to return (1-200, default 50)"}}),
-                &["pattern"],
-            ),
-            Self::Todo => {
-                let id = json!({"type": "string", "description": "Item id from the todo list"});
-                let content = json!({"type": "string", "pattern": r"\S"});
-                let status = json!({"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]});
-                closed(
-                    TODO,
-                    "Record checkable completion criteria (observable end states, e.g. \"report.json exists and validates\") and verified facts needed after earlier context is folded. Survives rewrites verbatim. Update statuses as they change and leave accurate items as written. Add takes content and optional status (pending by default). Edit and status take id and content, status, or both. Remove takes id. Operations apply atomically in order and return the full list with ids; pass empty ops to read it. Examples: {\"ops\":[{\"op\":\"add\",\"content\":\"report.json exists and validates\"}]}, {\"ops\":[{\"op\":\"status\",\"id\":\"#1\",\"status\":\"completed\"}]}, {\"ops\":[{\"op\":\"remove\",\"id\":\"#1\"}]}.",
-                    json!({"ops": {"type": "array", "items": {"type": "object", "oneOf": [{"properties": {"op": {"const": "add"}, "content": content, "status": status}, "required": ["op", "content"], "additionalProperties": false}, {"properties": {"op": {"enum": ["edit", "status"]}, "id": id, "content": content, "status": status}, "required": ["op", "id"], "anyOf": [{"required": ["content"]}, {"required": ["status"]}], "additionalProperties": false}, {"properties": {"op": {"const": "remove"}, "id": id}, "required": ["op", "id"], "additionalProperties": false}]}}}),
-                    &["ops"],
-                )
-            }
-            Self::Rewrite => obj_schema(
-                REWRITE,
-                "Fold earlier steps before this call behind a compaction marker while keeping prior user messages, your todo list, and your summary (as your own text, not an observation).",
-                json!({"summary": {"type": "string", "description": "What a later step needs to resume"}}),
-                &["summary"],
-            ),
-            Self::Skill => obj_schema(
-                SKILL,
-                "Load a specialized skill listed in the system prompt.",
-                json!({"name": {"type": "string", "description": "The name of the skill from available_skills"}}),
-                &["name"],
-            ),
-        }
+        self.0.schema()
+    }
+    fn result_policy(&self) -> ToolResultPolicy {
+        self.0.result_policy()
     }
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
         input: Value,
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
-        let this = *self;
+        let this = self.0;
         Box::pin(async move {
             match this {
-                Self::Read => read::exec(ctx, input).await,
-                Self::Write => exec_write(ctx, input).await,
-                Self::Edit => exec_edit(ctx, input).await,
-                Self::Bash => bash::exec(ctx, input).await,
-                Self::Grep => grep::exec(ctx, input).await,
-                Self::Job => job::exec(ctx, input).await,
-                Self::Skill => exec_skill(ctx, input).await,
-                Self::Todo | Self::Rewrite => Err(ToolError::Other(format!(
+                StandardTool::Read => read::exec(ctx, input).await,
+                StandardTool::Write => exec_write(ctx, input).await,
+                StandardTool::Edit => exec_edit(ctx, input).await,
+                StandardTool::Bash => bash::exec(ctx, input).await,
+                StandardTool::Grep => grep::exec(ctx, input).await,
+                StandardTool::Job => job::exec(ctx, input).await,
+                StandardTool::Skill => exec_skill(ctx, input).await,
+                StandardTool::Todo | StandardTool::Rewrite => Err(ToolError::Other(format!(
                     "{} runs only inside the kernel loop",
                     this.name()
                 ))),
@@ -199,23 +100,23 @@ impl Tool for StdTool {
 
 #[must_use]
 pub fn builtin() -> Vec<Arc<dyn Tool>> {
-    use StdTool::*;
+    use StandardTool::*;
     [Read, Write, Edit, Bash, Grep, Job, Todo, Rewrite]
         .into_iter()
-        .map(|t| Arc::new(t) as Arc<dyn Tool>)
+        .map(|t| Arc::new(Registered(t)) as Arc<dyn Tool>)
         .collect()
 }
 #[must_use]
 pub fn bash_tool() -> Arc<dyn Tool> {
-    Arc::new(StdTool::Bash)
+    Arc::new(Registered(StandardTool::Bash))
 }
 #[must_use]
 pub fn job_tool() -> Arc<dyn Tool> {
-    Arc::new(StdTool::Job)
+    Arc::new(Registered(StandardTool::Job))
 }
 #[must_use]
 pub fn skill_tool() -> Arc<dyn Tool> {
-    Arc::new(StdTool::Skill)
+    Arc::new(Registered(StandardTool::Skill))
 }
 #[must_use]
 pub fn standard_registry() -> ToolRegistry {
@@ -281,82 +182,6 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
         None,
     );
 }
-pub fn rewrite_schema() -> ToolSchema {
-    StdTool::Rewrite.schema()
-}
-pub fn todo_schema() -> ToolSchema {
-    StdTool::Todo.schema()
-}
-
-fn action_fields(name: &str) -> Option<(&'static str, &'static [&'static str])> {
-    match name {
-        BASH => Some((
-            "Run one foreground command. Issue independent reads as separate calls in the same response.",
-            &["command"],
-        )),
-        "write" => Some((
-            "Create or replace a file with the exact text requested.",
-            &["path", "content"],
-        )),
-        _ => None,
-    }
-}
-
-// Intersect the normal visibility decision with the two standard schemas.
-// Never restore a hidden tool or reinterpret a plugin's own parameters.
-pub(crate) fn action_schemas(tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
-    tools
-        .into_iter()
-        .filter_map(|mut schema| {
-            let (description, fields) = action_fields(schema.name.as_str())?;
-            if ![StdTool::Bash, StdTool::Write].iter().any(|t| {
-                t.name() == schema.name.as_str() && t.schema().input_schema == schema.input_schema
-            }) {
-                return None;
-            }
-            let props = schema.input_schema.get_mut("properties")?.as_object_mut()?;
-            props.retain(|k, _| fields.contains(&k.as_str()));
-            for field in props.values_mut() {
-                field.as_object_mut()?.remove("description");
-            }
-            schema.description = description.into();
-            Some(schema)
-        })
-        .collect()
-}
-
-pub(crate) fn check_action(
-    offered: &[ToolSchema],
-    name: &str,
-    input: &Value,
-) -> Result<(), ToolError> {
-    let Some((_, fields)) =
-        action_fields(name).filter(|_| offered.iter().any(|s| s.name.as_str() == name))
-    else {
-        return Err(ToolError::Input(format!("unavailable action: {name}")));
-    };
-    if !input.as_object().is_some_and(|m| {
-        m.len() == fields.len()
-            && fields
-                .iter()
-                .all(|f| m.get(*f).is_some_and(Value::is_string))
-    }) {
-        return Err(ToolError::Input(format!(
-            "{name} requires only these string fields: {}",
-            fields.join(", ")
-        )));
-    }
-    Ok(())
-}
-
-pub(in crate::core_kernel::kernel) fn check_rewrite_input(input: &Value) -> Result<(), ToolError> {
-    ensure!(
-        matches!(input.get("summary"), Some(Value::String(_))),
-        "`summary` is required and must be a string"
-    );
-    Ok(())
-}
-
 async fn resolve_mut_target(ctx: &ToolCtx, path: &str) -> Result<(PathBuf, bool), ToolError> {
     let (file, is_handle) = match path.split_once("://") {
         None => (resolve(&ctx.workdir, path), false),
@@ -636,98 +461,6 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     ))
 }
 
-pub(in crate::core_kernel::kernel) fn apply_todo(
-    input: Value,
-    cur: &[TodoItem],
-    mut last_id: u64,
-) -> Result<Vec<TodoItem>, ToolError> {
-    let Value::Object(mut top) = input else {
-        return Err(ToolError::Input("expected object with `ops`".into()));
-    };
-    if !top.contains_key("ops") {
-        return Err(ToolFailure::new(
-            FailureKind::Input,
-            "MISSING_ARGUMENT",
-            "Required argument `ops` is missing.",
-        )
-        .hint("Provide `ops` as an array of operations.")
-        .retryable(false)
-        .into());
-    }
-    let Some(Value::Array(ops)) = top.remove("ops").filter(|_| top.is_empty()) else {
-        return Err(ToolError::Input(
-            "expected object with only `ops` array".into(),
-        ));
-    };
-    let mut items = cur.to_vec();
-    let find = |xs: &[TodoItem], id: &str| {
-        let bare = id.strip_prefix('#').unwrap_or(id);
-        xs.iter()
-            .position(|i| i.id == bare)
-            .ok_or_else(|| ToolError::Input(format!("unknown todo id `{id}`")))
-    };
-    let nonblank = |c: String| {
-        if c.trim().is_empty() {
-            Err(ToolError::Input("todo content must not be blank".into()))
-        } else {
-            Ok(c)
-        }
-    };
-    for raw in ops {
-        let Value::Object(mut o) = raw else {
-            return Err(ToolError::Input(OP_HINT.into()));
-        };
-        let str_opt = |m: &mut serde_json::Map<String, Value>, k| match m.remove(k) {
-            None => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s)),
-            Some(_) => Err(ToolError::Input(OP_HINT.into())),
-        };
-        let (op, id, content) = (
-            str_opt(&mut o, "op")?,
-            str_opt(&mut o, "id")?,
-            str_opt(&mut o, "content")?,
-        );
-        let status = o
-            .remove("status")
-            .map(|v| {
-                serde_json::from_value::<TodoStatus>(v)
-                    .map_err(|e| ToolError::Input(format!("{e}; {OP_HINT}")))
-            })
-            .transpose()?;
-        ensure!(o.is_empty(), "{OP_HINT}");
-        match (op.as_deref(), id, content, status) {
-            (Some("add"), None, Some(c), s) => {
-                last_id = last_id
-                    .checked_add(1)
-                    .ok_or_else(|| ToolError::Input("no todo ids available".into()))?;
-                items.push(TodoItem {
-                    id: last_id.to_string(),
-                    content: nonblank(c)?,
-                    status: s.unwrap_or(TodoStatus::Pending),
-                });
-            }
-            (Some("edit" | "status"), Some(id), c, s) => {
-                ensure!(
-                    c.is_some() || s.is_some(),
-                    "todo edit or status requires content or status; {OP_HINT}"
-                );
-                let i = find(&items, &id)?;
-                if let Some(c) = c {
-                    items[i].content = nonblank(c)?;
-                }
-                if let Some(s) = s {
-                    items[i].status = s;
-                }
-            }
-            (Some("remove"), Some(id), None, None) => {
-                items.remove(find(&items, &id)?);
-            }
-            _ => return Err(ToolError::Input(OP_HINT.into())),
-        }
-    }
-    Ok(items)
-}
-
 #[derive(Deserialize)]
 struct SkillInput {
     name: String,
@@ -806,87 +539,14 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
-    fn actions_preserve_visibility_and_only_project_standard_tools() {
-        let mut changed = StdTool::Write.schema();
-        changed.input_schema["properties"]["content"]["type"] = json!("number");
-        let mut alias = StdTool::Bash.schema();
-        alias.name = "shell".into();
-        let projected = action_schemas(vec![
-            StdTool::Read.schema(),
-            StdTool::Todo.schema(),
-            changed,
-            alias,
-            StdTool::Bash.schema(),
-        ]);
-        assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0].name.as_str(), "bash");
-        assert_eq!(
-            projected[0].input_schema["properties"],
-            json!({"command":{"type":"string"}})
-        );
-        let cmd = json!({"command":"echo hello"});
-        assert!(check_action(&projected, "bash", &cmd).is_ok());
-        assert!(check_action(&projected, "shell", &cmd).is_err());
-        assert!(check_action(&projected, "write", &json!({"path":"a","content":"b"})).is_err());
-        assert!(check_action(&[], "bash", &cmd).is_err());
-    }
-
-    #[test]
-    fn actions_reject_unadvertised_options_types_and_missing_parameters() {
-        let tools = action_schemas(vec![StdTool::Bash.schema(), StdTool::Write.schema()]);
-        assert_eq!(tools.len(), 2);
-        assert_eq!(
-            tools[1].input_schema["properties"]
-                .as_object()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(check_action(&tools, "write", &json!({"path":"a","content":"b"})).is_ok());
-        for (name, args) in [
-            ("bash", json!({"command":"id","background":true})),
-            ("bash", json!({"command":"id","cwd":"elsewhere"})),
-            ("bash", json!({"command":["id"]})),
-            ("write", json!({"path":"a"})),
-            ("write", json!({"path":"a","content":null})),
-            ("write", json!({"path":"a","content":"b","append":true})),
-            ("edit", json!({})),
-            ("skill", json!({"name":"example"})),
-        ] {
-            assert!(check_action(&tools, name, &args).is_err());
+    fn standard_registry_installs_executors_and_leaves_reserved_calls_to_the_kernel() {
+        let registry = standard_registry().snapshot();
+        for name in ["read", "write", "edit", "grep", "bash", "job", "skill"] {
+            assert!(registry.resolve(name).is_some(), "missing {name}");
         }
-    }
-
-    #[test]
-    fn todo_ops_apply_and_validate() {
-        let items = apply_todo(
-            json!({"ops": [
-                {"op": "add", "content": "tests pass", "status": "in_progress"},
-                {"op": "status", "id": "#1", "status": "completed"},
-                {"op": "edit", "id": "1", "content": "all tests pass"},
-            ]}),
-            &[],
-            0,
-        )
-        .unwrap();
-        assert_eq!(items[0].content, "all tests pass");
-        assert_eq!(items[0].status, TodoStatus::Completed);
-        for bad in [
-            json!({"op":"done","id":"#1"}),
-            json!({"op":"add","id":"1","content":"x"}),
-            json!({"op":"remove","id":"#1","content":"x"}),
-        ] {
-            assert!(
-                apply_todo(json!({"ops":[bad]}), &items, 1)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(OP_HINT)
-            );
+        for name in ["todo", "rewrite"] {
+            assert!(registry.resolve(name).is_none(), "unexpected {name}");
         }
-        assert!(matches!(
-            apply_todo(json!({"ops":[{"op":"edit","id":"1"}]}), &items, 1),
-            Err(ToolError::Input(_))
-        ));
     }
 
     #[test]
@@ -910,7 +570,7 @@ mod tests {
 
     #[tokio::test]
     async fn ranked_bash_boundaries_and_storage_failure_preserve_the_result() {
-        use crate::core_kernel::output_cap::BASH_PREVIEW;
+        use crate::tool::output_cap::BASH_PREVIEW;
         use crate::tool::preview::Preview;
         let dir = tempfile::tempdir().unwrap();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
@@ -925,7 +585,7 @@ mod tests {
             let out = BASH_PREVIEW
                 .scope(
                     Preview::new(1000, String::new()),
-                    StdTool::Bash.execute(&ctx, json!({"command":"cat log"})),
+                    Registered(StandardTool::Bash).execute(&ctx, json!({"command":"cat log"})),
                 )
                 .await
                 .unwrap();
@@ -953,7 +613,7 @@ mod tests {
             PermissionPlane::new(policy).0,
             CancellationToken::new(),
         );
-        let err = StdTool::Read
+        let err = Registered(StandardTool::Read)
             .execute(
                 &ctx,
                 json!({"path":"artifact://absent,secret?search=needle"}),
@@ -971,7 +631,7 @@ mod tests {
             "local://id?search=foo",
         ] {
             assert!(
-                StdTool::Read
+                Registered(StandardTool::Read)
                     .execute(&ctx, json!({"path":path}))
                     .await
                     .is_err(),
@@ -982,7 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn ranked_bash_keeps_raw_bytes_and_supports_explicit_cross_artifact_search() {
-        use crate::core_kernel::output_cap::BASH_PREVIEW;
+        use crate::tool::output_cap::BASH_PREVIEW;
         use crate::tool::preview::Preview;
         let dir = tempfile::tempdir().unwrap();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
@@ -1000,12 +660,15 @@ mod tests {
                 .collect::<String>();
             fs::write(dir.path().join("log"), &body).unwrap();
             let input = json!({"command": "cat log; exit 3"});
-            let plain = StdTool::Bash.execute(&ctx, input.clone()).await.unwrap();
+            let plain = Registered(StandardTool::Bash)
+                .execute(&ctx, input.clone())
+                .await
+                .unwrap();
             assert!(plain["metadata"].get("artifact").is_none());
             let out = BASH_PREVIEW
                 .scope(
                     Preview::new(1024, "payment".into()),
-                    StdTool::Bash.execute(&ctx, input),
+                    Registered(StandardTool::Bash).execute(&ctx, input),
                 )
                 .await
                 .unwrap();
@@ -1020,12 +683,12 @@ mod tests {
             ids.push(uri.strip_prefix("artifact://").unwrap().to_owned());
             let path = out["metadata"]["outputPath"].as_str().unwrap();
             assert_eq!(fs::read_to_string(path).unwrap(), body);
-            let read = StdTool::Read
+            let read = Registered(StandardTool::Read)
                 .execute(&ctx, json!({"path":uri, "offset":n/2+1,"limit":1}))
                 .await
                 .unwrap();
             assert!(read["output"].as_str().unwrap().contains("payment timeout"));
-            let query = StdTool::Read
+            let query = Registered(StandardTool::Read)
                 .execute(&ctx, json!({"path":format!("{uri}?search=timeout")}))
                 .await
                 .unwrap();
@@ -1036,7 +699,7 @@ mod tests {
                     .contains("payment timeout")
             );
         }
-        let query = StdTool::Read
+        let query = Registered(StandardTool::Read)
             .execute(
                 &ctx,
                 json!({"path":format!("artifact://{}?search=timeout",ids.join(","))}),
@@ -1051,12 +714,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_write_edit_bash_and_rewrite_round_trip() {
+    async fn read_write_edit_and_bash_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
-        let w = StdTool::Write
+        let w = Registered(StandardTool::Write)
             .execute(
                 &ctx,
                 json!({"path": "sub/a.txt", "content": "one\ntwo\nthree\n"}),
@@ -1064,7 +727,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(w["created"], true);
-        let e = StdTool::Edit
+        let e = Registered(StandardTool::Edit)
             .execute(
                 &ctx,
                 json!({"path": "sub/a.txt", "old": "two", "new": "TWO"}),
@@ -1073,18 +736,16 @@ mod tests {
             .unwrap();
         assert_eq!(e["replaced"], 1);
         assert!(e["metadata"]["diff"].as_str().unwrap().contains("+TWO"));
-        let r = StdTool::Read
+        let r = Registered(StandardTool::Read)
             .execute(&ctx, json!({"path": "sub/a.txt", "offset": 2, "limit": 1}))
             .await
             .unwrap();
         assert!(r["output"].as_str().unwrap().contains("TWO"));
-        let b = StdTool::Bash
+        let b = Registered(StandardTool::Bash)
             .execute(&ctx, json!({"command": "echo ok"}))
             .await
             .unwrap();
         assert_eq!(b["exit_code"], 0);
         assert!(b["output"].as_str().unwrap().contains("ok"));
-        assert!(check_rewrite_input(&json!({"summary": "done"})).is_ok());
-        assert!(check_rewrite_input(&json!({})).is_err());
     }
 }

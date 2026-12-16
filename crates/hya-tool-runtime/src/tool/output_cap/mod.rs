@@ -6,7 +6,7 @@ use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
 use hya_domain::domain::{Message, Part, ToolPartState, context::current_turn_start};
 use serde_json::{Map, Value, json};
 
-pub(crate) struct ModelResults {
+pub struct ModelResults {
     pub preview: Preview,
     pub recent: Vec<ArtifactId>,
 }
@@ -75,12 +75,12 @@ impl ModelResults {
     }
 }
 
-tokio::task_local! { pub(crate) static RECENT_ARTIFACTS: Vec<ArtifactId>; }
+tokio::task_local! { pub static RECENT_ARTIFACTS: Vec<ArtifactId>; }
 // Scoped to a model's direct Bash dispatch. Programmatic tool callers
 // (including Code Mode) and user-issued commands retain their contract.
-tokio::task_local! { pub(crate) static BASH_PREVIEW: Preview; }
+tokio::task_local! { pub static BASH_PREVIEW: Preview; }
 
-pub(crate) fn mcp_preview(
+pub fn mcp_preview(
     o: &Value,
     store: &ArtifactStore,
     name: &str,
@@ -102,14 +102,14 @@ pub(crate) fn mcp_preview(
     }}))
 }
 
-pub(crate) fn preview_text(selected: &str, artifact: &str, len: usize) -> String {
+pub fn preview_text(selected: &str, artifact: &str, len: usize) -> String {
     format!(
         "[Selected excerpts from {len} bytes. Read {artifact} or append ?search=words.]\n{selected}"
     )
 }
 
-pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
-pub(crate) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
+pub const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 const OUT: usize = MAX_CODING_OUTPUT_BYTES;
 const M_LG: &str = "display groups rows preview output text entries loaded noopLocations matches files jobs running";
 const M_SM: &str = "artifact originalBytes returnedBytes compressionStrategy truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
@@ -117,14 +117,14 @@ const T_DP: &str = "content stdout stderr paths matches files command";
 const T_SM: &str =
     "exit_code exit ok bytes created replaced total status still_running timed_out timeout job_id";
 
-pub(crate) const fn json_char_len(c: char) -> usize {
+pub const fn json_char_len(c: char) -> usize {
     match c {
         '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
         ..' ' => 6,
         _ => c.len_utf8(),
     }
 }
-pub(crate) fn serialized_string_len(s: &str) -> usize {
+pub fn serialized_string_len(s: &str) -> usize {
     // JSON leaves UTF-8 bytes unchanged except for ASCII escapes.
     const EXTRA: [u8; 256] = {
         let mut extra = [0; 256];
@@ -140,7 +140,7 @@ pub(crate) fn serialized_string_len(s: &str) -> usize {
             .map(|b| usize::from(EXTRA[b as usize]))
             .sum::<usize>()
 }
-pub(crate) fn serialized_string_len_within(s: &str, max: usize) -> bool {
+pub fn serialized_string_len_within(s: &str, max: usize) -> bool {
     s.len().saturating_add(2) <= max && serialized_string_len(s) <= max
 }
 fn slen<T: serde::Serialize>(v: &T) -> usize {

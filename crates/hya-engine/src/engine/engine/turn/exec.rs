@@ -31,8 +31,6 @@ use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
-use crate::core_kernel::kernel::tools::blocking_mutation::track;
-use crate::core_kernel::kernel::tools::process_group::with_shell_job_context;
 use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
 use crate::core_kernel::output_cap::{cap_tool_output_spilling, cap_tool_output_with_policy};
 use crate::engine::TurnBinding;
@@ -41,10 +39,12 @@ use crate::engine::hooks::{
 };
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use crate::tool::blocking_mutation::track;
 use crate::tool::effects::{
     Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey,
     ToolCallEffects, WriteTracking,
 };
+use crate::tool::execution::with_shell_job_context;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
     ParkedApproval,

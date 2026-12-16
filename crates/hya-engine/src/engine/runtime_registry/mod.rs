@@ -1019,27 +1019,8 @@ impl RuntimeRegistry {
     pub fn new(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> Self {
         Self::from_snapshot(tools.snapshot(), catalog)
     }
+    /// Preserve the caller's tool selection. Hosts install any defaults before binding.
     pub fn from_snapshot(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
-        use crate::core_kernel::kernel::tools as kt;
-        let missing_job = tools.resolve(kt::JOB).is_none();
-        let tools = if tools.resolve(kt::SKILL).is_none()
-            || tools.resolve(kt::BASH).is_none()
-            || missing_job
-        {
-            let b = ToolRegistry::from_snapshot(&tools);
-            if tools.resolve(kt::SKILL).is_none() {
-                kt::register_standard_tool(&b, kt::skill_tool());
-            }
-            if tools.resolve(kt::BASH).is_none() {
-                kt::register_standard_tool(&b, kt::bash_tool());
-            }
-            if missing_job {
-                kt::register_standard_tool(&b, kt::job_tool());
-            }
-            b.snapshot()
-        } else {
-            tools
-        };
         let snap = RuntimeSnapshot {
             generation: ConfigGeneration::INITIAL,
             catalog,
@@ -3574,6 +3555,18 @@ mod tests {
         let reg = RuntimeRegistry::new(tools, cat);
         reg.set_known_bundle_tools(crate::engine::test_support::first_party_declared_tools());
         reg
+    }
+
+    #[test]
+    fn empty_registry_does_not_enable_executable_tools() {
+        let catalog = Arc::new(
+            AgentCatalog::new(Arc::new(BundleCatalog::from_entries([]).unwrap())).unwrap(),
+        );
+        let registry = RuntimeRegistry::new(ToolRegistry::default(), catalog);
+        let bound = registry.bind_turn(Path::new("/synthetic")).unwrap();
+        for name in ["bash", "job", "skill"] {
+            assert!(bound.tools().resolve(name).is_none(), "implicit {name}");
+        }
     }
 
     #[test]

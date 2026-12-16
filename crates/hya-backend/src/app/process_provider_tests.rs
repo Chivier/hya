@@ -848,7 +848,7 @@ assets:
         .unwrap();
     let router = Arc::new(ProviderRouter::new().with(Arc::new(proc_provider)));
     let runtime = Arc::new(RuntimeRegistry::new(
-        crate::core_kernel::kernel::tools::standard_registry(),
+        hya_builtins::tools::standard_registry(),
         Arc::new(crate::engine::AgentCatalog::new(Arc::default()).unwrap()),
     ));
     let engine = Arc::new(

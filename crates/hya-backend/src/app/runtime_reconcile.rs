@@ -641,7 +641,7 @@ mod tests {
             .unwrap(),
         );
         Arc::new(RuntimeReconciler::new(Arc::new(RuntimeRegistry::new(
-            crate::core_kernel::kernel::tools::standard_registry(),
+            hya_builtins::tools::standard_registry(),
             catalog,
         ))))
     }

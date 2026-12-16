@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 fn builtin(name: &str) -> Arc<dyn Tool> {
-    kernel::tools::builtin()
+    hya_builtins::tools::builtin()
         .into_iter()
         .find(|tool| tool.name() == name)
         .unwrap_or_else(|| panic!("missing kernel tool `{name}`"))
@@ -60,7 +60,7 @@ fn allow_all_rules() -> PermissionPolicy {
 // ---------------------------------------------------------------------------
 
 fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
-    let tools = kernel::tools::builtin();
+    let tools = hya_builtins::tools::builtin();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     assert_eq!(
         names,
@@ -381,7 +381,7 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     let grep = builtin("grep");
     let run_grep = |input| {
         let compiled = compiled.clone();
-        kernel::tools::with_grep_policy(move || compiled().0, grep.execute(&ctx, input))
+        hya_builtins::tools::with_grep_policy(move || compiled().0, grep.execute(&ctx, input))
     };
     let empty = run_grep(json!({"pattern": "secret-only"})).await.unwrap();
     assert_eq!(empty["total"], 0);
@@ -1351,7 +1351,7 @@ async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
 
     let started = std::time::Instant::now();
     let bash = builtin("bash");
-    let result = hya_backend::core_kernel::kernel::tools::with_bash_max_capture(
+    let result = hya_builtins::tools::with_bash_max_capture(
         CAP,
         bash.execute(
             &ctx,
@@ -1379,7 +1379,7 @@ async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
 #[tokio::test]
 async fn bash_reports_capture_stop_with_nul_output_and_when_shell_exits() {
     const CAP: u64 = 128 * 1024;
-    hya_backend::core_kernel::kernel::tools::with_bash_max_capture(CAP, async {
+    hya_builtins::tools::with_bash_max_capture(CAP, async {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
         let result = tool_ok!(

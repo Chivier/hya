@@ -27,7 +27,7 @@ use crate::app::{
     plugins, startup_trace,
 };
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, BundleError, PreparedCatalog};
-use crate::core_kernel::{CoreError, kernel::tools::standard_registry};
+use crate::core_kernel::CoreError;
 use crate::engine::agent_catalog::AgentCatalog;
 use crate::engine::{
     AgentSpec, CategoryRegistry, DRAIN_DEADLINE, EventBus, RuntimeRegistry, SessionEngine,
@@ -35,6 +35,7 @@ use crate::engine::{
 };
 use crate::plugin::{config::PluginSpec, mcp::McpServerConfig};
 use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use hya_builtins::tools::standard_registry;
 // Preserve the app::runtime path for callers of the server adapter.
 pub use super::host_info;
 pub use crate::server::assembly::ServerRuntime;
@@ -455,7 +456,7 @@ async fn open_store_inner(
 ) -> Result<SessionStore, RuntimeStoreOpenError> {
     // This process can run tools: stop those that hya processes which died
     // without cleaning up left behind.
-    crate::core_kernel::kernel::tools::tool_owner::sweep_orphans_in_background();
+    hya_builtins::tools::tool_owner::sweep_orphans_in_background();
     let res = match (db, fallback, handoff) {
         ("", _, _) => SessionStore::connect_memory().await,
         (_, _, true) => SessionStore::connect_runtime_handoff(db).await,

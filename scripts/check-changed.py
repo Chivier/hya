@@ -44,7 +44,7 @@ CONSUMERS = {
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/bundle_source.rs": ("hya-backend", "hya-bundle-package"),
-    "tests/fixtures/counting_allocator.rs": ("hya-engine", "hya-store"),
+    "tests/fixtures/counting_allocator.rs": ("hya-builtins", "hya-store"),
     "tests/fixtures/hook-wire.json": ("hya-backend",),
     "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
     "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine"),

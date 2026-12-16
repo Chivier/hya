@@ -1637,6 +1637,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "hya-api",
+ "hya-builtins",
  "hya-bundle-package",
  "hya-bundle-trust",
  "hya-cli-driver-example",
@@ -1698,6 +1699,30 @@ dependencies = [
  "uuid",
  "x509-cert",
  "zeroize",
+]
+
+[[package]]
+name = "hya-builtins"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "gif",
+ "hya-domain",
+ "hya-tool-runtime",
+ "image-webp",
+ "libc",
+ "memchr",
+ "png",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1873,8 +1898,8 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "gif",
  "hashlink",
+ "hya-builtins",
  "hya-bundle-catalog",
  "hya-bundle-package",
  "hya-domain",
@@ -1883,12 +1908,7 @@ dependencies = [
  "hya-store",
  "hya-tool-runtime",
  "hya-version",
- "image-webp",
  "libc",
- "memchr",
- "png",
- "regex",
- "regex-syntax",
  "rustix",
  "serde",
  "serde_json",
@@ -1900,7 +1920,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "zune-jpeg",
 ]
 
 [[package]]

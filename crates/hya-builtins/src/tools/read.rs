@@ -4,12 +4,10 @@ use super::arguments::{
     MAX_CODING_OUTPUT_BYTES as MAX_OUT, args, assert_external_directory, cap, check_cancel, ensure,
     map_handle_error, relative_title, resolve,
 };
-use crate::core_kernel::output_cap::{
-    json_char_len, serialized_string_len, serialized_string_len_within,
-};
 use crate::tool::handle::{
     ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection,
 };
+use crate::tool::output_cap::{json_char_len, serialized_string_len, serialized_string_len_within};
 use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -61,7 +59,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         if let Projection::Search { query } = handle.projection() {
             let recent = handle.path() == "recent";
             let sources = if recent {
-                crate::core_kernel::output_cap::RECENT_ARTIFACTS
+                crate::tool::output_cap::RECENT_ARTIFACTS
                     .try_with(Clone::clone)
                     .unwrap_or_default()
             } else {

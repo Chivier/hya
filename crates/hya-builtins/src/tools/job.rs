@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub(super) const DEFAULT_WAIT_SECS: u64 = 300;
-pub(super) const MAX_WAIT_SECS: u64 = 3_600;
-pub(super) const DEFAULT_INPUT_SECS: u64 = 2;
+use crate::tool::standard::DEFAULT_INPUT_SECS;
+use crate::tool::standard::DEFAULT_WAIT_SECS;
+use crate::tool::standard::MAX_WAIT_SECS;
 /// Output that `input` returns at most; the rest stays in the output file.
 const MAX_INPUT_OUTPUT: u64 = 16_000;
 /// `input` returns once output was quiet this long after it started.

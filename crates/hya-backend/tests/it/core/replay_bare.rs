@@ -14,7 +14,7 @@ async fn replay_bare_request_views() {
     let db =
         std::env::var("HYA_BARE_REPLAY_DB").expect("set HYA_BARE_REPLAY_DB to the SQLite path");
     let store = SessionStore::connect_read_only(&db).await.unwrap();
-    let tools = kernel::tools::builtin();
+    let tools = hya_builtins::tools::builtin();
     let mut equal = 0;
     let mut unequal = 0;
     for info in store.list_sessions().await.unwrap() {

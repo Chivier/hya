@@ -28,18 +28,22 @@ macro_rules! async_defaults {
     };
 }
 
+pub mod blocking_mutation;
 pub mod deadline;
 pub mod declaration;
 pub mod effects;
+pub mod execution;
 pub mod handle;
 pub mod host_runtime;
 pub mod interaction;
 pub mod jobs;
 pub mod namespace;
 pub mod nested;
+pub mod output_cap;
 pub mod path;
 pub mod permission;
 pub mod preview;
+pub mod standard;
 #[doc(hidden)]
 pub use permission::batch as permission_batch;
 pub mod post_write;

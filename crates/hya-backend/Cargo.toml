@@ -48,6 +48,7 @@ hya-bundle-package.workspace = true
 hya-bundle-trust.workspace = true
 hya-daemon = { workspace = true }
 hya-domain.workspace = true
+hya-builtins.workspace = true
 hya-engine = { workspace = true }
 hya-native-v3-loader.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }

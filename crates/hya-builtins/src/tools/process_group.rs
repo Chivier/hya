@@ -17,15 +17,13 @@ use std::{fs::File, io};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
+#[cfg(test)]
+use tokio_util::task::TaskTracker;
 
 const POLL: Duration = Duration::from_millis(15);
-tokio::task_local! {
-    static SHELL_JOB_CONTEXT: TaskTracker;
-}
-pub async fn with_shell_job_context<T>(jobs: TaskTracker, f: impl Future<Output = T>) -> T {
-    SHELL_JOB_CONTEXT.scope(jobs, f).await
-}
+#[cfg(test)]
+use crate::tool::execution::with_shell_job_context;
 pub enum GroupOutcome {
     Finished(ExitStatus),
     CaptureLimit,
@@ -203,7 +201,7 @@ impl BudgetGroup {
         let gcancel = cancel.child_token();
         let guard = gcancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
-        let host = SHELL_JOB_CONTEXT.try_with(TaskTracker::token).ok();
+        let host = crate::tool::execution::shell_job_context().map(|t| t.token());
         tokio::spawn(async move {
             let tokens = (reg, host);
             let mut buf = vec![0; 64 * 1024];

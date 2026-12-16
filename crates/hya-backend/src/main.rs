@@ -7,7 +7,7 @@ use std::process::{ExitCode, Termination as _};
 mod confine;
 
 fn main() -> ExitCode {
-    use hya_backend::core_kernel::kernel::tools::tool_owner;
+    use hya_builtins::tools::tool_owner;
     tool_owner::maybe_run_watchdog();
     confine::maybe_run();
     tool_owner::enable();

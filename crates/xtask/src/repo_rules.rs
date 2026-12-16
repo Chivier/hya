@@ -57,6 +57,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-store",
         "hya-bundle-catalog",
         "hya-bundle-package",
+        "hya-builtins",
         "hya-model",
         "hya-tool-runtime",
         "hya-bundle-trust",
@@ -144,6 +145,7 @@ fn core_crates_do_not_build_the_native_transport() {
         "hya-store",
         "hya-bundle-catalog",
         "hya-bundle-package",
+        "hya-builtins",
         "hya-model",
         "hya-tool-runtime",
         "hya-code-mode",
@@ -189,6 +191,11 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
                 !matches!(
                     dependency.as_str(),
                     "hya-tools"
+                        | "hya-builtins"
+                        | "png"
+                        | "gif"
+                        | "image-webp"
+                        | "zune-jpeg"
                         | "hya-plugin-host"
                         | "hya-plugin-wire"
                         | "hya-code-mode"
@@ -255,7 +262,12 @@ fn packages_and_catalogs_are_separate_from_the_database() {
 
 #[test]
 fn adapters_build_without_their_siblings() {
-    let implementations = ["hya-plugin-host", "hya-providers", "hya-code-mode"];
+    let implementations = [
+        "hya-builtins",
+        "hya-plugin-host",
+        "hya-providers",
+        "hya-code-mode",
+    ];
     for package in implementations {
         for dependency in normal_dependencies(package) {
             assert!(

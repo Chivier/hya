@@ -1,13 +1,13 @@
 //! Input decoding, path checks and result limits shared by the built-in tools.
-use crate::core_kernel::output_cap::cap_tool_output_with_policy;
 use crate::tool::handle::HandleError;
+pub(super) use crate::tool::output_cap::MAX_CODING_OUTPUT_BYTES;
+use crate::tool::output_cap::cap_tool_output_with_policy;
 use crate::tool::path::{absolutize, display_path, normalize, resolve_file};
 use crate::tool::{ProjectScope, ToolCtx, ToolError, ToolResultPolicy};
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-pub(super) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 macro_rules! ensure {
     ($c:expr, $($t:tt)+) => { if !($c) { return Err(ToolError::Input(format!($($t)+))); } };
 }

@@ -3,8 +3,8 @@
 use super::arguments::{args, cap, check_cancel, ensure, resolve, workdir_normalized};
 use super::process_group::{BudgetGroup, CaptureSummary, GroupOutcome};
 use super::pty::Pty;
-use crate::core_kernel::output_cap::{BASH_PREVIEW, preview_text};
 use crate::tool::jobs;
+use crate::tool::output_cap::{BASH_PREVIEW, preview_text};
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,8 +23,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
-pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 120;
 use super::capture::{MAX_OUT, Output, private_tempdir};
+use crate::tool::standard::DEFAULT_TIMEOUT_SECS;
 const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
 /// Foreground output kept on disk; a command that writes more is stopped.

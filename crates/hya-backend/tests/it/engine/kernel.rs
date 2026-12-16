@@ -99,7 +99,7 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
         model,
         session,
         dir,
-        tools: kernel::tools::builtin()
+        tools: hya_builtins::tools::builtin()
             .into_iter()
             .filter(|tool| !hya_backend::tool::is_reserved_kernel_tool(tool.name()))
             .collect(),
@@ -207,7 +207,7 @@ fn tool_ctx(workdir: &Path, cancel: &CancellationToken) -> ToolCtx {
 }
 
 fn builtin_tool(name: &str) -> Arc<dyn Tool> {
-    kernel::tools::builtin()
+    hya_builtins::tools::builtin()
         .into_iter()
         .find(|tool| tool.name() == name)
         .unwrap()
@@ -2014,7 +2014,7 @@ impl Drop for BashGroupFile {
 #[tokio::test]
 async fn bash_pipe_holder_and_detached_writer_cleanup_suite() {
     const CAP: u64 = 128 * 1024;
-    hya_backend::core_kernel::kernel::tools::with_bash_max_capture(CAP, async {
+    hya_builtins::tools::with_bash_max_capture(CAP, async {
         bash_stops_capture_writers_after_the_shell_exits().await;
         bash_stops_separate_group_writer(true).await;
         bash_stops_separate_group_writer(false).await;
@@ -3651,7 +3651,7 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
 }
 
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
-    use hya_backend::core_kernel::kernel::tools::process_group::BudgetGroup;
+    use hya_builtins::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
 
     // Budgeted case runs in-process on its own ScopedDeadline.
@@ -3704,7 +3704,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
 
 #[tokio::test]
 async fn bash_unbudgeted_shutdown_child() {
-    use hya_backend::core_kernel::kernel::tools::process_group::BudgetGroup;
+    use hya_builtins::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
 
     if std::env::var_os("HYA_BASH_UNBUDGETED_SHUTDOWN").is_none() {
@@ -5561,7 +5561,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             store.clone(),
             Arc::new(router),
             perm,
-            hya_backend::core_kernel::kernel::tools::standard_registry(),
+            hya_builtins::tools::standard_registry(),
         )
         .with_token_accounting(
             hya_native_v3_wire::domain::context_tokens::TokenAccounting::new(mode),
@@ -5676,7 +5676,7 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         store.clone(),
         Arc::new(router),
         perm,
-        hya_backend::core_kernel::kernel::tools::standard_registry(),
+        hya_builtins::tools::standard_registry(),
     )
     .with_compact_max_context(4_000);
     let agent = crate::fixtures::agent(
@@ -5768,7 +5768,7 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         store.clone(),
         Arc::new(router),
         perm,
-        hya_backend::core_kernel::kernel::tools::standard_registry(),
+        hya_builtins::tools::standard_registry(),
     );
     let agent = crate::fixtures::agent(
         hya_backend::engine::BARE_AGENT_ID,

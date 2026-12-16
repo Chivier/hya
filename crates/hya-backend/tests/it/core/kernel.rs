@@ -4,7 +4,6 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use hya_backend::core_kernel::kernel;
 use hya_backend::tool::{PermissionPlane, Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use serde_json::json;
@@ -19,7 +18,7 @@ fn tool_ctx(workdir: &Path, cancel: &CancellationToken) -> ToolCtx {
 }
 
 fn builtin_tool(name: &str) -> Arc<dyn Tool> {
-    kernel::tools::builtin()
+    hya_builtins::tools::builtin()
         .into_iter()
         .find(|tool| tool.name() == name)
         .unwrap()

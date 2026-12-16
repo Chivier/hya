@@ -3,7 +3,7 @@
 use super::arguments::{
     MAX_CODING_OUTPUT_BYTES as MAX_OUT, args, cap, check_cancel, ensure, workdir_normalized,
 };
-use crate::core_kernel::output_cap::serialized_string_len;
+use crate::tool::output_cap::serialized_string_len;
 use crate::tool::path::{display_path, resolve_file};
 use crate::tool::permission_batch::BatchSnapshot;
 use crate::tool::{
@@ -26,7 +26,7 @@ const BIN_EXT: &str = "zip tar gz exe dll so class jar war 7z doc docx xls xlsx 
 const DISP_NOTE: &str =
     " Some matching context was omitted because it exceeded the display budget.";
 
-type PolicySource = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
+use crate::tool::execution::{PolicySource, grep_policy};
 struct IgnRule {
     start: usize,
     matcher: Glob,
@@ -47,15 +47,6 @@ type Hit = (
     bool,
     bool,
 );
-tokio::task_local! { static GREP_POLICY: PolicySource; }
-
-pub async fn with_grep_policy<T>(
-    source: impl Fn() -> Arc<dyn BatchSnapshot> + Send + Sync + 'static,
-    execute: impl Future<Output = T>,
-) -> T {
-    GREP_POLICY.scope(Arc::new(source), execute).await
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrepArgs {
@@ -170,7 +161,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     } else {
         sroot.clone()
     };
-    let mut perm = ScanPerm::new(GREP_POLICY.try_with(Arc::clone).ok(), &plane, &wd, ext).await;
+    let mut perm = ScanPerm::new(grep_policy(), &plane, &wd, ext).await;
     let req = Req {
         perm: perm.clone(),
         scope,

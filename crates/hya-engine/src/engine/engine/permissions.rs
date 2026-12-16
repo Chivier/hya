@@ -155,7 +155,7 @@ impl ToolPermission {
     ) -> Result<serde_json::Value, crate::tool::ToolError> {
         if tool.name() == "grep" {
             let cell = self.approver.policy.clone();
-            crate::core_kernel::kernel::tools::with_grep_policy(
+            crate::tool::execution::with_grep_policy(
                 move || (rlock(&cell).scan)(),
                 tool.execute(ctx, input),
             )

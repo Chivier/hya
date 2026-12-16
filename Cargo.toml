@@ -21,6 +21,7 @@ license = "MIT"
 hya-abi-v3-conformance = { path = "crates/hya-abi-v3-conformance" }
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
+hya-builtins = { path = "crates/hya-builtins" }
 hya-bundle-catalog = { path = "crates/hya-bundle-catalog" }
 hya-bundle-package = { path = "crates/hya-bundle-package" }
 hya-bundle-trust = { path = "crates/hya-bundle-trust" }

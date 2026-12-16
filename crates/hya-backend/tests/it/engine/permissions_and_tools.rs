@@ -696,8 +696,8 @@ async fn capture_request(
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     // 1. The standard registry holds the registry-backed kernel tools as
     //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
-    let registry = hya_backend::core_kernel::kernel::tools::standard_registry();
-    for tool in hya_backend::core_kernel::kernel::tools::builtin() {
+    let registry = hya_builtins::tools::standard_registry();
+    for tool in hya_builtins::tools::builtin() {
         let name = tool.name();
         if [
             hya_backend::core_kernel::kernel::tools::REWRITE,

@@ -49,7 +49,7 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
         "Use short sentences.\n",
     );
     std::fs::write(dir.join("scripts/run.sh"), "#!/bin/sh\n").unwrap();
-    let tool = hya_backend::core_kernel::kernel::tools::skill_tool();
+    let tool = hya_builtins::tools::skill_tool();
     let snapshot = Arc::new(discover_skills_from_dirs_with_diagnostics(&[root]).skills);
 
     let out = tool
@@ -113,7 +113,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
         "Writes concise text",
         "Second root content.\n",
     );
-    let tool = hya_backend::core_kernel::kernel::tools::skill_tool();
+    let tool = hya_builtins::tools::skill_tool();
 
     // Falls back to second root when first root lacks the skill.
     let out = tool

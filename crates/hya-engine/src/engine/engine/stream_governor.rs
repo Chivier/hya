@@ -576,7 +576,7 @@ impl SessionEngine {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::core_kernel::kernel::tools::bash_tool;
+    use hya_builtins::tools::bash_tool;
 
     #[tokio::test]
     async fn defaults_admit_200_depth_one_streams_and_steps() {
