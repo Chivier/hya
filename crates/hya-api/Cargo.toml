@@ -46,7 +46,7 @@ thiserror = { workspace = true }
 tonic = { workspace = true }
 
 [build-dependencies]
-hya-proto-build = { workspace = true, features = ["schema", "protojson"] }
+hya-proto-build = { workspace = true, features = ["v2", "protojson"] }
 anyhow.workspace = true
 tonic-build.workspace = true
 

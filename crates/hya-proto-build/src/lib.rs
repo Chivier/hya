@@ -7,5 +7,5 @@ pub mod codegen;
 pub mod dispatch;
 #[cfg(feature = "protojson")]
 pub mod protojson;
-#[cfg(feature = "schema")]
+#[cfg(feature = "v2")]
 pub mod v2_contract;

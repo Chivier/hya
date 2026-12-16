@@ -15,6 +15,7 @@ workspace = true
 [features]
 # Precompiled descriptors let the standalone native SDK skip protoc.
 schema = ["dep:protoc-bin-vendored"]
+v2 = ["schema", "dep:heck"]
 native = ["dep:heck"]
 protojson = ["dep:heck", "dep:prost-build"]
 
