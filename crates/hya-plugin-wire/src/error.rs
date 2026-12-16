@@ -44,14 +44,3 @@ pub enum PluginError {
     #[error("plugin line exceeded {0} bytes")]
     OversizedLine(usize),
 }
-
-crate::plugin::child_io::impl_rpc_error!(
-    PluginError,
-    FrameError::OversizedLine { limit, .. } => Self::OversizedLine(limit),
-    Self::OversizedLine,
-    |code, message, data| Self::Rpc {
-        code,
-        message,
-        data
-    }
-);

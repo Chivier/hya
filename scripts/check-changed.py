@@ -51,7 +51,8 @@ CONSUMERS = {
     "tests/fixtures/engine.rs": ("hya-backend", "hya-engine", "hya-native-v3-loader"),
     "tests/fixtures/events.rs": ("hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"),
     "tests/fixtures/store.rs": ("hya-backend", "hya-store"),
-    "tests/fixtures/provider_test_support.rs": ("hya-backend", "hya-engine"),
+    "tests/fixtures/provider_test_support.rs": ("hya-backend",),
+    "tests/fixtures/fake_provider.rs": ("hya-backend", "hya-engine"),
     "tests/fixtures/native_library.rs": ("hya-backend", "hya-e2e"),
     "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-store"),
 }

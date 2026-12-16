@@ -5,10 +5,9 @@ pub mod error;
 pub mod host;
 pub mod manifest;
 pub mod mcp;
-pub mod messages;
+pub use hya_plugin_wire::{messages, protocol};
 mod native_capability;
 pub mod permission_bridge;
-pub mod protocol;
 mod sync;
 
 pub use client::{

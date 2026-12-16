@@ -133,6 +133,29 @@ macro_rules! forward_provider_request {
     )*};
 }
 
+macro_rules! provider_connection {
+    ($($name:ident($params:ty) -> $reply:ty = $method:ident, $limit:ident;)*) => {$(
+        fn $name(&self, params:$params, timeout: Duration) -> futures::future::BoxFuture<'_,Result<$reply,PluginError>> {
+            Box::pin(PluginConn::$name(self,params,timeout))
+        }
+    )*};
+}
+
+impl hya_plugin_wire::ProviderConnection for PluginConn {
+    super::client::provider_requests!(provider_connection);
+
+    fn start_provider_stream_ref<'a>(
+        &'a self,
+        params: &'a ProviderStreamStartParams,
+        timeout: Duration,
+    ) -> futures::future::BoxFuture<'a, Result<hya_plugin_wire::ProviderStream, PluginError>> {
+        Box::pin(async move {
+            let handle = PluginConn::start_provider_stream_ref(self, params, timeout).await?;
+            Ok(Box::pin(handle) as hya_plugin_wire::ProviderStream)
+        })
+    }
+}
+
 impl PluginConn {
     fwd! {
         pub fn hook_ids(&self) -> impl Iterator<Item = &HookId> { self.hooks.iter() }

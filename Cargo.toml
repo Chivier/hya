@@ -32,7 +32,10 @@ hya-relay-net = { path = "crates/hya-relay-net" }
 hya-store = { path = "crates/hya-store" }
 hya-model = { path = "crates/hya-model" }
 hya-tool-runtime = { path = "crates/hya-tool-runtime" }
-hya-tools = { path = "crates/hya-tools" }
+hya-code-mode = { path = "crates/hya-code-mode" }
+hya-plugin-wire = { path = "crates/hya-plugin-wire" }
+hya-plugin-host = { path = "crates/hya-plugin-host" }
+hya-providers = { path = "crates/hya-providers" }
 hya-version = { path = "crates/hya-version" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
 # `full` minus `parking_lot`, plus `test-util` so `cargo build-core` and

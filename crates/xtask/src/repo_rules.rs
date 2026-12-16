@@ -55,6 +55,10 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-store",
         "hya-model",
         "hya-tool-runtime",
+        "hya-code-mode",
+        "hya-plugin-host",
+        "hya-plugin-wire",
+        "hya-providers",
         "hya-tools",
         "hya-version",
     ] {
@@ -134,6 +138,10 @@ fn core_crates_do_not_build_the_native_transport() {
         "hya-store",
         "hya-model",
         "hya-tool-runtime",
+        "hya-code-mode",
+        "hya-plugin-host",
+        "hya-plugin-wire",
+        "hya-providers",
         "hya-tools",
         "hya-daemon",
         "hya-engine",
@@ -172,12 +180,40 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
             assert!(
                 !matches!(
                     dependency.as_str(),
-                    "hya-tools" | "reqwest" | "rquickjs" | "oxc_parser"
+                    "hya-tools"
+                        | "hya-plugin-host"
+                        | "hya-plugin-wire"
+                        | "hya-code-mode"
+                        | "hya-providers"
+                        | "reqwest"
+                        | "rquickjs"
+                        | "oxc_parser"
                 ),
                 "{package} pulled in implementation {dependency}"
             );
         }
     }
+}
+
+#[test]
+fn adapters_build_without_their_siblings() {
+    let implementations = ["hya-plugin-host", "hya-providers", "hya-code-mode"];
+    for package in implementations {
+        for dependency in normal_dependencies(package) {
+            assert!(
+                !implementations.contains(&dependency.as_str()) && dependency != "hya-tools",
+                "{package} depends on {dependency}"
+            );
+        }
+    }
+    for dep in normal_dependencies("hya-plugin-wire") {
+        assert!(
+            !matches!(dep.as_str(), "tokio" | "reqwest")
+                && (!dep.starts_with("hya-") || matches!(dep.as_str(), "hya-model" | "hya-domain")),
+            "plugin messages depend on {dep}"
+        );
+    }
+    assert!(!normal_dependencies("hya-backend").contains("hya-tools"));
 }
 
 #[test]

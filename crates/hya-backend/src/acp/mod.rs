@@ -1530,7 +1530,7 @@ fn patch_kind(input: &Value) -> Option<ToolKind> {
         return None;
     }
     let first = lines.next()?;
-    let targets = hya_tools::tool::path::patch_input_paths(input).count();
+    let targets = crate::tool::path::patch_input_paths(input).count();
     match targets {
         1 if first.starts_with("*** Delete File: ") && lines.next().is_none() => {
             Some(ToolKind::Delete)

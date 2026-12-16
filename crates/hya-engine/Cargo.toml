@@ -45,5 +45,4 @@ uuid = { workspace = true }
 zune-jpeg = "0.5"
 
 [dev-dependencies]
-hya-tools.workspace = true
 async-trait = { workspace = true }

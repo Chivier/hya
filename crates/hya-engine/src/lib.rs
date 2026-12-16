@@ -15,7 +15,7 @@ pub(crate) use hya_version as version;
 #[path = "../../../tests/fixtures/engine.rs"]
 mod fixtures;
 #[cfg(test)]
-#[path = "../../../tests/fixtures/provider_test_support.rs"]
+#[path = "../../../tests/fixtures/fake_provider.rs"]
 pub(crate) mod provider_test_support;
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use futures::stream;
+use futures::{StreamExt as _, stream};
 use hya_domain::domain::{Event, MessageId, ModelRef, SessionId};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -16,15 +16,6 @@ use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::route::{Accounts, AuthDefaults, RouteModel, RouteModels};
-use crate::plugin::messages::{
-    ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
-    ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
-    ProviderModelsResult, ProviderOAuthErrorKindWire, ProviderOAuthErrorWire,
-    ProviderOAuthExchangeParams, ProviderOAuthInfo, ProviderOAuthRefreshParams,
-    ProviderOAuthResult, ProviderOAuthRevokeParams, ProviderOAuthStartParams,
-    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
-};
-use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::login::{LoginPrompt, LoginWait};
 use crate::provider::route::{
     AccountLister, AccountRefresher, AccountResolver, Attempts, AuthRefresher, CredentialResolver,
@@ -38,6 +29,15 @@ use crate::provider::{
     ProviderAuthFlow, ProviderDiscoveryOutcome, ProviderError, ProviderModel, ReasoningEffort,
     ReasoningReplayPolicy, RouteCredential,
 };
+use hya_plugin_wire::messages::{
+    ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
+    ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
+    ProviderModelsResult, ProviderOAuthErrorKindWire, ProviderOAuthErrorWire,
+    ProviderOAuthExchangeParams, ProviderOAuthInfo, ProviderOAuthRefreshParams,
+    ProviderOAuthResult, ProviderOAuthRevokeParams, ProviderOAuthStartParams,
+    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
+};
+use hya_plugin_wire::{PluginError, ProviderConnection, ProviderStream, ProviderStreamFrame};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const OAUTH_RPC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -56,7 +56,7 @@ pub fn replay_policy_from_wire(wire: ReasoningReplayWire) -> ReasoningReplayPoli
 }
 
 pub struct ProcessProviderKind {
-    conn: Arc<PluginConn>,
+    conn: Arc<dyn ProviderConnection>,
     _owner: Option<Arc<dyn Any + Send + Sync>>,
     info: ProviderKindInfo,
     replay: ReasoningReplayPolicy,
@@ -64,7 +64,7 @@ pub struct ProcessProviderKind {
 
 impl ProcessProviderKind {
     #[must_use]
-    pub fn new(conn: Arc<PluginConn>, info: ProviderKindInfo) -> Self {
+    pub fn new(conn: Arc<dyn ProviderConnection>, info: ProviderKindInfo) -> Self {
         let replay = replay_policy_from_wire(info.reasoning_replay);
         Self {
             conn,
@@ -182,7 +182,7 @@ impl ProcessProviderKind {
 }
 
 struct ProcessProviderAuthFlow {
-    conn: Arc<PluginConn>,
+    conn: Arc<dyn ProviderConnection>,
     _owner: Option<Arc<dyn Any + Send + Sync>>,
     info: ProviderOAuthInfo,
 }
@@ -847,7 +847,7 @@ impl ProcessProvider {
 
             let error = match start_result {
                 Ok(mut handle) => {
-                    match timeout(self.stream_idle_timeout, handle.recv()).await {
+                    match timeout(self.stream_idle_timeout, handle.next()).await {
                         Ok(Some(ProviderStreamFrame::Events(first))) => {
                             return Ok(stream_from_handle(
                                 handle,
@@ -967,7 +967,7 @@ impl Provider for ProcessProvider {
 }
 
 struct StreamState {
-    handle: Option<ProviderStreamHandle>,
+    handle: Option<ProviderStream>,
     first: Option<Vec<Event>>,
     idle_timeout: Duration,
     provider_id: String,
@@ -975,7 +975,7 @@ struct StreamState {
 }
 
 fn stream_from_handle(
-    handle: ProviderStreamHandle,
+    handle: ProviderStream,
     first: Vec<Event>,
     idle_timeout: Duration,
     provider_id: String,
@@ -996,7 +996,7 @@ fn stream_from_handle(
         }
         loop {
             let handle = st.handle.as_mut()?;
-            match timeout(st.idle_timeout, handle.recv()).await {
+            match timeout(st.idle_timeout, handle.next()).await {
                 Ok(Some(ProviderStreamFrame::Events(evs))) => {
                     if evs.is_empty() {
                         continue;

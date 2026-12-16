@@ -1,10 +1,6 @@
-//! Tool runtime, providers, plugins, and code-mode sandbox for `hya`.
-#![recursion_limit = "256"]
-
-pub mod code_mode;
-pub mod plugin;
-pub mod provider;
-pub(crate) use hya_model::provider as reasoning;
+//! Backward-compatible imports for hosts using the original tool API.
+//! New consumers can select only the implementations they use.
+pub use hya_code_mode::code_mode;
+pub use hya_plugin_host::plugin;
+pub use hya_providers::provider;
 pub use hya_tool_runtime::tool;
-
-pub(crate) use hya_version as version;

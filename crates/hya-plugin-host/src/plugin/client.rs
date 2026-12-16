@@ -116,12 +116,7 @@ impl ActiveStream {
 
 type ProviderStreams = Arc<StdMutex<Option<HashMap<String, ActiveStream>>>>;
 
-#[derive(Debug, Clone)]
-pub enum ProviderStreamFrame {
-    Events(Vec<Event>),
-    End(Option<ProviderWireError>),
-    Closed(String),
-}
+pub use hya_plugin_wire::ProviderStreamFrame;
 
 pub struct ProviderStreamHandle {
     stream_id: String,
@@ -137,6 +132,19 @@ impl ProviderStreamHandle {
 
     pub async fn recv(&mut self) -> Option<ProviderStreamFrame> {
         self.rx.recv().await.map(|(frame, _)| frame)
+    }
+}
+
+impl futures::Stream for ProviderStreamHandle {
+    type Item = ProviderStreamFrame;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx
+            .poll_recv(cx)
+            .map(|frame| frame.map(|(event, _permit)| event))
     }
 }
 

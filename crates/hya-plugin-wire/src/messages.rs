@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::tool::Action;
+use hya_domain::domain::tool_error::{Action, Resource};
 use hya_domain::domain::{
     AgentName, Envelope, Event, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId,
     ToolSchema,
@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
-use crate::plugin::error::PluginError;
+pub const METHOD_INITIALIZE: &str = "initialize";
+pub const METHOD_SHUTDOWN: &str = "shutdown";
+use crate::PluginError;
 pub use hya_domain::domain::hook_matcher::HookMode;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -112,7 +113,7 @@ wire_items! {
     #[serde(deny_unknown_fields)] struct PluginInfo { id: String, version: String, kind: PluginKindWire }
     #[serde(deny_unknown_fields, rename_all = "camelCase")] struct ToolInfo {
         name: String, #[serde(default)] description: String, input_schema: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")] effects: Option<crate::tool::effects::EffectSelector>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] effects: Option<hya_domain::domain::effects::EffectSelector>,
     }
     #[serde(deny_unknown_fields)] struct ApiInfo { name: String, #[serde(default, skip_serializing_if = "String::is_empty")] description: String }
     #[serde(deny_unknown_fields)] struct ApiRequestParams {
@@ -283,7 +284,7 @@ impl PluginContributionSet {
                 }
             }
             for label in &p.reasoning_variant_labels {
-                if crate::reasoning::ReasoningEffort::parse(label).is_none() {
+                if hya_model::provider::ReasoningEffort::parse(label).is_none() {
                     return Err(invalid(format!(
                         "invalid reasoning variant label `{label}`"
                     )));
@@ -304,7 +305,7 @@ impl PluginContributionSet {
                     .split_once("://")
                     .and_then(|(_, rest)| rest.split(['/', '\\', '?', '#']).next());
                 if !authority.is_some_and(|a| !a.is_empty() && !a.contains('@'))
-                    || !reqwest::Url::parse(&oauth.default_base_url).is_ok_and(|url| {
+                    || !url::Url::parse(&oauth.default_base_url).is_ok_and(|url| {
                         matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                     })
                 {
@@ -327,7 +328,7 @@ impl PluginContributionSet {
                     return Err(invalid("oauth.authorize_origins must not be empty".into()));
                 }
                 for origin in &oauth.authorize_origins {
-                    let parsed = reqwest::Url::parse(origin).map_err(|_| {
+                    let parsed = url::Url::parse(origin).map_err(|_| {
                         invalid(format!("invalid oauth.authorize_origins entry `{origin}`"))
                     })?;
                     if parsed.scheme() != "https"
@@ -1470,6 +1471,22 @@ mod tests {
             ] {
                 assert!(!output.contains(secret));
             }
+        }
+    }
+}
+
+impl From<&Resource> for WireResource {
+    fn from(r: &Resource) -> Self {
+        match r {
+            Resource::Tool(s) => Self::Tool { value: s.clone() },
+            Resource::Path(s) => Self::Path { value: s.clone() },
+            Resource::Glob(s) => Self::Glob { value: s.clone() },
+            Resource::Command(s) => Self::Command { value: s.clone() },
+            Resource::Agent(s) => Self::Agent { value: s.clone() },
+            Resource::Url(s) => Self::Url { value: s.clone() },
+            Resource::WebSearch(s) => Self::WebSearch { value: s.clone() },
+            Resource::Skill(s) => Self::Skill { value: s.clone() },
+            Resource::Any => Self::Any,
         }
     }
 }

@@ -292,8 +292,7 @@ pub mod rpc {
     use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError, oneshot};
 
     pub const REQUEST_CAPACITY: usize = 64;
-    pub const METHOD_INITIALIZE: &str = "initialize";
-    pub const METHOD_SHUTDOWN: &str = "shutdown";
+    pub use crate::plugin::messages::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
     tokio::task_local! { static IN_REVERSE_RPC: (); }
 
     pub async fn scope_reverse_rpc<T>(op: impl Future<Output = T>) -> T {

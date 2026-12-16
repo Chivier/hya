@@ -51,7 +51,10 @@ hya-native-v3-loader.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 hya-relay-net = { workspace = true }
 hya-store = { workspace = true }
-hya-tools = { workspace = true }
+hya-code-mode.workspace = true
+hya-plugin-host.workspace = true
+hya-providers.workspace = true
+hya-tool-runtime.workspace = true
 hya-version = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
@@ -91,6 +94,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+hya-model.workspace = true
 async-trait = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 png = "0.18"

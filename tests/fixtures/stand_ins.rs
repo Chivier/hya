@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use hya_domain::domain::{ToolName, ToolSchema};
-use hya_tools::tool::{
+use hya_tool_runtime::tool::{
     AliasVisibility, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolViewFlags,
 };
 use serde::Deserialize;

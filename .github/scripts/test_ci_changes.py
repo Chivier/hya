@@ -87,9 +87,9 @@ class ClassifyPathsTests(unittest.TestCase):
             (["crates/hya-e2e/src/lib.rs", "crates/xtask/src/main.rs"], ScopeResult(rust=True)),
             (["crates/hya-store/src/store/mod.rs"], ScopeResult(rust=True)),
             (["crates/hya-engine/src/engine/mod.rs"], ScopeResult(rust=True)),
-            (["crates/hya-tools/src/provider/anthropic.rs"], ScopeResult(rust=True)),
+            (["crates/hya-providers/src/provider/anthropic.rs"], ScopeResult(rust=True)),
             (["crates/hya-backend/src/main.rs"], ScopeResult(rust=True)),
-            (["crates/hya-tools/src/code_mode/mod.rs"], ScopeResult(rust=True)),
+            (["crates/hya-code-mode/src/code_mode/mod.rs"], ScopeResult(rust=True)),
             (["CHANGELOG.md"], ScopeResult(rust=True)),
             (["proto/hya/v2/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
             (["crates/hya-proto-build/src/codegen.rs"], ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)),
@@ -115,7 +115,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-proto-build/src/protojson.rs",
             "crates/hya-domain/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
-            "crates/hya-tools/src/plugin/messages.rs",
+            "crates/hya-plugin-wire/src/messages.rs",
             "crates/hya-tool-runtime/src/tool/permission/mod.rs",
             "tests/fixtures/hook-wire.json",
             "packages/hya-plugin-protocol/src/stdio.ts",
@@ -674,8 +674,8 @@ class WorkflowTests(unittest.TestCase):
         cases = {
             "crates/hya-store/migrations/0008_perf_event_log_indexes.sql": {"hya-store"},
             "crates/hya-backend/bundle_migrations/0005_listing_cache.sql": {"hya-backend"},
-            "crates/hya-tools/src/provider/registry.json": {"hya-tools"},
-            "crates/hya-tools/src/code_mode/bridge.js": {"hya-tools"},
+            "crates/hya-providers/src/provider/registry.json": {"hya-providers"},
+            "crates/hya-code-mode/src/code_mode/bridge.js": {"hya-code-mode"},
             "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs": {
                 "hya-tool-runtime", "hya-engine", "hya-native-v3-loader", "hya-backend",
             },
@@ -700,7 +700,8 @@ class WorkflowTests(unittest.TestCase):
             "tests/fixtures/engine.rs": {"hya-backend", "hya-engine", "hya-native-v3-loader"},
             "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
             "tests/fixtures/store.rs": {"hya-backend", "hya-store"},
-            "tests/fixtures/provider_test_support.rs": {"hya-backend", "hya-engine"},
+            "tests/fixtures/provider_test_support.rs": {"hya-backend"},
+            "tests/fixtures/fake_provider.rs": {"hya-backend", "hya-engine"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
