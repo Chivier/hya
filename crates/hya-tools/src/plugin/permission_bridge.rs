@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::tool::{Action, Decision, PermissionInterceptor, PermissionToolCall, Resource};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 

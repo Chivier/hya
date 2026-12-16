@@ -7,7 +7,7 @@ use crate::provider::{
         wire_tool_call_id,
     },
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     Event, FinishReason, Message, MessageId, Part, PartId, Role, SessionId, TokenUsage, ToolName,
     context::REASONING_CONTENT_TYPE,
 };
@@ -217,7 +217,7 @@ fn chat_body<'a>(
                 &mut messages,
                 parts,
                 r_field,
-                hya_native_v3_wire::domain::context::same_model_id(model, &req.model),
+                hya_domain::domain::context::same_model_id(model, &req.model),
                 &images,
                 replays,
             )?,
@@ -517,13 +517,13 @@ impl OpenAiChatDecoder {
 // through Option. Keep unescaped JSON strings borrowed for this frame.
 #[derive(serde::Deserialize)]
 #[serde(transparent)]
-struct StreamString<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+struct StreamString<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Default)]
 enum PresentOptStr<'a> {
     #[default]
     Absent,
-    Present(Option<std::borrow::Cow<'a, str>>),
+    Present(Option<Cow<'a, str>>),
 }
 
 impl<'de: 'a, 'a> serde::Deserialize<'de> for PresentOptStr<'a> {
@@ -554,24 +554,33 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for MapOnly<T> {
     }
 }
 
+// Provider metadata still has to match the fast path's wire shape.
+// Discard the checked value immediately instead of carrying it in every frame.
+struct Checked<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Checked<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(|_| Self(std::marker::PhantomData))
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatStreamFrame<'a> {
-    #[serde(default, rename = "id", borrow)]
-    _id: Option<StreamString<'a>>,
-    #[serde(default, rename = "object", borrow)]
-    _object: Option<StreamString<'a>>,
-    #[serde(default, rename = "created")]
-    _created: Option<u64>,
-    #[serde(default, rename = "model", borrow)]
-    _model: Option<StreamString<'a>>,
-    #[serde(default, rename = "system_fingerprint", borrow)]
-    _system_fingerprint: Option<StreamString<'a>>,
-    #[serde(default, rename = "service_tier", borrow)]
-    _service_tier: Option<StreamString<'a>>,
-    #[serde(default, rename = "obfuscation", borrow)]
-    _obfuscation: Option<StreamString<'a>>,
-    #[serde(default)]
+    #[serde(rename = "id", borrow)]
+    _id: Option<Checked<StreamString<'a>>>,
+    #[serde(rename = "object", borrow)]
+    _object: Option<Checked<StreamString<'a>>>,
+    #[serde(rename = "created")]
+    _created: Option<Checked<u64>>,
+    #[serde(rename = "model", borrow)]
+    _model: Option<Checked<StreamString<'a>>>,
+    #[serde(rename = "system_fingerprint", borrow)]
+    _system_fingerprint: Option<Checked<StreamString<'a>>>,
+    #[serde(rename = "service_tier", borrow)]
+    _service_tier: Option<Checked<StreamString<'a>>>,
+    #[serde(rename = "obfuscation", borrow)]
+    _obfuscation: Option<Checked<StreamString<'a>>>,
     usage: Option<MapOnly<ChatUsage>>,
     #[serde(default, borrow)]
     choices: FirstChoice<'a>,
@@ -612,108 +621,100 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for FirstChoice<'a> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatUsage {
-    #[serde(default)]
     prompt_tokens: Option<u64>,
-    #[serde(default)]
     completion_tokens: Option<u64>,
-    #[serde(default, rename = "total_tokens")]
-    _total_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(rename = "total_tokens")]
+    _total_tokens: Option<Checked<u64>>,
     prompt_tokens_details: Option<MapOnly<ChatPromptTokensDetails>>,
-    #[serde(default)]
     completion_tokens_details: Option<MapOnly<ChatCompletionTokensDetails>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatPromptTokensDetails {
-    #[serde(default)]
     cached_tokens: Option<u64>,
-    #[serde(default)]
     cache_creation_tokens: Option<u64>,
-    #[serde(default, rename = "audio_tokens")]
-    _audio_tokens: Option<u64>,
+    #[serde(rename = "audio_tokens")]
+    _audio_tokens: Option<Checked<u64>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatCompletionTokensDetails {
-    #[serde(default)]
     reasoning_tokens: Option<u64>,
-    #[serde(default, rename = "audio_tokens")]
-    _audio_tokens: Option<u64>,
-    #[serde(default, rename = "accepted_prediction_tokens")]
-    _accepted_prediction_tokens: Option<u64>,
-    #[serde(default, rename = "rejected_prediction_tokens")]
-    _rejected_prediction_tokens: Option<u64>,
+    #[serde(rename = "audio_tokens")]
+    _audio_tokens: Option<Checked<u64>>,
+    #[serde(rename = "accepted_prediction_tokens")]
+    _accepted_prediction_tokens: Option<Checked<u64>>,
+    #[serde(rename = "rejected_prediction_tokens")]
+    _rejected_prediction_tokens: Option<Checked<u64>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatChoice<'a> {
-    #[serde(default, rename = "index")]
-    _index: Option<u64>,
-    #[serde(default, rename = "logprobs")]
+    #[serde(rename = "index")]
+    _index: Option<Checked<u64>>,
+    #[serde(rename = "logprobs")]
     _logprobs: Option<()>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     delta: Option<MapOnly<ChatDelta<'a>>>,
-    #[serde(default, borrow)]
-    finish_reason: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    finish_reason: Option<Cow<'a, str>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatDelta<'a> {
-    #[serde(default, rename = "role", borrow)]
-    _role: Option<StreamString<'a>>,
-    #[serde(default, borrow)]
+    #[serde(rename = "role", borrow)]
+    _role: Option<Checked<StreamString<'a>>>,
+    #[serde(borrow)]
     refusal: Option<StreamString<'a>>,
     #[serde(default, borrow)]
     reasoning_content: PresentOptStr<'a>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     reasoning: Option<StreamString<'a>>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     content: Option<StreamString<'a>>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     tool_calls: Option<Vec<MapOnly<ChatToolCall<'a>>>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatToolCall<'a> {
-    #[serde(default)]
     index: Option<u64>,
-    #[serde(default, rename = "type", borrow)]
-    _kind: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default, borrow)]
-    id: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(rename = "type", borrow)]
+    _kind: Option<Checked<Cow<'a, str>>>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
     extra_content: Option<MapOnly<ChatToolExtra<'a>>>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     function: Option<MapOnly<ChatToolFunction<'a>>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatToolExtra<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     google: Option<MapOnly<ChatToolGoogle<'a>>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatToolGoogle<'a> {
-    #[serde(default, borrow)]
-    thought_signature: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    thought_signature: Option<Cow<'a, str>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatToolFunction<'a> {
-    #[serde(default, borrow)]
-    name: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default, borrow)]
-    arguments: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    arguments: Option<Cow<'a, str>>,
 }
 
 impl OpenAiChatDecoder {
@@ -742,133 +743,124 @@ impl OpenAiChatDecoder {
             .saturating_sub(self.usage.cache_write);
     }
 
-    fn push_value(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
-        let v: Value = serde_json::from_slice(data.as_bytes())?;
-        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            let u64_at =
-                |o: Option<&Value>, k: &str| o.and_then(|o| o.get(k)).and_then(Value::as_u64);
-            let pd = u.get("prompt_tokens_details");
-            let cr = u64_at(pd, "cached_tokens").unwrap_or(0);
-            let cw = u64_at(pd, "cache_creation_tokens").unwrap_or(0);
-            let r = u64_at(u.get("completion_tokens_details"), "reasoning_tokens");
-            self.record_usage(
-                u64_at(Some(u), "prompt_tokens"),
-                u64_at(Some(u), "completion_tokens"),
-                cr,
-                cw,
-                r,
-            );
-        }
-        let Some(choice) = v
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-        else {
-            return Ok(Vec::new());
-        };
-        let (session, message, mut out) = (self.session, self.message, Vec::new());
-        if let Some(delta) = choice.get("delta") {
-            if let Some(r) = delta
-                .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                self.end_t(&mut out);
-                let part = *self.reasoning_part.get_or_insert_with(|| {
-                    let p = PartId::new();
-                    out.push(Event::ReasoningStart {
-                        session,
-                        message,
-                        part: p,
-                        reason: None,
-                    });
-                    p
+    fn fragments(
+        &mut self,
+        reasoning: Option<Cow<'_, str>>,
+        text: [Option<StreamString<'_>>; 2],
+        mut tail: Option<&mut Event>,
+        out: &mut Vec<Event>,
+    ) {
+        let (session, message) = (self.session, self.message);
+        if let Some(r) = reasoning.filter(|s| !s.is_empty()) {
+            self.end_t(out);
+            let part = *self.reasoning_part.get_or_insert_with(|| {
+                let p = PartId::new();
+                out.push(Event::ReasoningStart {
+                    session,
+                    message,
+                    part: p,
+                    reason: None,
                 });
+                p
+            });
+            if out.is_empty()
+                && let Some(Event::ReasoningDelta {
+                    part: previous,
+                    delta,
+                    ..
+                }) = tail.as_deref_mut()
+                && *previous == part
+            {
+                delta.push_str(&r);
+            } else {
                 out.push(Event::ReasoningDelta {
                     session,
                     message,
                     part,
-                    delta: r.into(),
+                    delta: r.into_owned(),
                 });
             }
-            for c in ["content", "refusal"]
-                .into_iter()
-                .filter_map(|key| delta.get(key).and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-            {
-                self.end_r(&mut out);
-                let part = *self.text_part.get_or_insert_with(|| {
-                    let p = PartId::new();
-                    out.push(Event::TextStart {
-                        session,
-                        message,
-                        part: p,
-                    });
-                    p
+        }
+        for c in text
+            .into_iter()
+            .flatten()
+            .map(|s| s.0)
+            .filter(|s| !s.is_empty())
+        {
+            self.end_r(out);
+            let part = *self.text_part.get_or_insert_with(|| {
+                let p = PartId::new();
+                out.push(Event::TextStart {
+                    session,
+                    message,
+                    part: p,
                 });
+                p
+            });
+            if out.is_empty()
+                && let Some(Event::TextDelta {
+                    part: previous,
+                    delta,
+                    ..
+                }) = tail.as_deref_mut()
+                && *previous == part
+            {
+                delta.push_str(&c);
+            } else {
                 out.push(Event::TextDelta {
                     session,
                     message,
                     part,
-                    delta: c.into(),
+                    delta: c.into_owned(),
                 });
             }
-            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                for t in calls {
-                    let idx = t
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|i| usize::try_from(i).ok())
-                        .unwrap_or(0);
-                    let id = t
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
-                    let entry = self.slot(idx, id);
-                    if let Some(sig) = t
-                        .pointer("/extra_content/google/thought_signature")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.set_provider_field(
-                            "google_thought_signature",
-                            Value::String(sig.into()),
-                        );
-                    }
-                    let func = t.get("function");
-                    let start = func
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                        .filter(|_| !entry.started)
-                        .map(|n| {
-                            entry.started = true;
-                            entry.name = n.into();
-                            Event::ToolInputStart {
-                                session,
-                                message,
-                                part: entry.part,
-                                call: entry.call,
-                                name: ToolName::new(n),
-                            }
-                        });
-                    let arg_delta = func
-                        .and_then(|f| f.get("arguments"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(|a| entry.delta(session, message, a));
-                    if let Some(ev) = start {
-                        self.end_r(&mut out);
-                        self.end_t(&mut out);
-                        out.push(ev);
-                    }
-                    if let Some(ev) = arg_delta {
-                        out.push(ev);
-                    }
-                }
-            }
         }
-        if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
+    }
+
+    fn tool_fragment(
+        &mut self,
+        out: &mut Vec<Event>,
+        index: Option<u64>,
+        id: Option<&str>,
+        signature: Option<Cow<'_, str>>,
+        function: Option<ChatToolFunction<'_>>,
+    ) {
+        let (session, message) = (self.session, self.message);
+        let idx = index.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
+        let entry = self.slot(idx, id.filter(|s| !s.is_empty()));
+        if let Some(sig) = signature.filter(|s| !s.is_empty()) {
+            entry.set_provider_field("google_thought_signature", Value::String(sig.into_owned()));
+        }
+        let Some(ChatToolFunction { name, arguments }) = function else {
+            return;
+        };
+        let start = name.filter(|_| !entry.started).map(|n| {
+            entry.started = true;
+            let n = n.into_owned();
+            entry.name.clone_from(&n);
+            Event::ToolInputStart {
+                session,
+                message,
+                part: entry.part,
+                call: entry.call,
+                name: ToolName::new(n),
+            }
+        });
+        let arg_delta = arguments
+            .filter(|s| !s.is_empty())
+            .map(|a| entry.delta(session, message, &a));
+        if let Some(ev) = start {
+            self.end_r(out);
+            self.end_t(out);
+            out.push(ev);
+        }
+        if let Some(ev) = arg_delta {
+            out.push(ev);
+        }
+    }
+
+    fn record_finish(&mut self, reason: Option<&str>) {
+        if let Some(f) = reason {
             self.finish = Some(match f {
                 "tool_calls" => FinishReason::ToolCalls,
                 "length" => FinishReason::Length,
@@ -877,6 +869,52 @@ impl OpenAiChatDecoder {
                 _ => FinishReason::Stop,
             });
         }
+    }
+
+    // Extra fields and nonstandard shapes use the permissive JSON reader.
+    // This path always emits separate deltas, even when the caller supplied a tail.
+    fn push_value(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
+        fn borrowed(value: &Value) -> Option<Cow<'_, str>> {
+            value.as_str().map(Cow::Borrowed)
+        }
+
+        let v: Value = serde_json::from_slice(data.as_bytes())?;
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            let prompt = &u["prompt_tokens_details"];
+            self.record_usage(
+                u["prompt_tokens"].as_u64(),
+                u["completion_tokens"].as_u64(),
+                prompt["cached_tokens"].as_u64().unwrap_or(0),
+                prompt["cache_creation_tokens"].as_u64().unwrap_or(0),
+                u["completion_tokens_details"]["reasoning_tokens"].as_u64(),
+            );
+        }
+        let Some(choice) = v["choices"].get(0) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        if let Some(delta) = choice.get("delta") {
+            let reasoning = delta
+                .get("reasoning_content")
+                .unwrap_or_else(|| &delta["reasoning"]);
+            let text = ["content", "refusal"].map(|key| borrowed(&delta[key]).map(StreamString));
+            self.fragments(borrowed(reasoning), text, None, &mut out);
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for t in calls {
+                    self.tool_fragment(
+                        &mut out,
+                        t["index"].as_u64(),
+                        t["id"].as_str(),
+                        borrowed(&t["extra_content"]["google"]["thought_signature"]),
+                        t.get("function").map(|f| ChatToolFunction {
+                            name: borrowed(&f["name"]),
+                            arguments: borrowed(&f["arguments"]),
+                        }),
+                    );
+                }
+            }
+        }
+        self.record_finish(choice["finish_reason"].as_str());
         Ok(out)
     }
 }
@@ -898,7 +936,7 @@ impl Decoder for OpenAiChatDecoder {
     fn push_with_tail(
         &mut self,
         data: &str,
-        mut tail: Option<&mut Event>,
+        tail: Option<&mut Event>,
     ) -> Result<Vec<Event>, ProviderError> {
         let data = data.trim();
         if data.is_empty() {
@@ -911,153 +949,46 @@ impl Decoder for OpenAiChatDecoder {
             return self.push_value(data);
         };
         if let Some(MapOnly(u)) = frame.usage {
-            let cr = u
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|d| d.0.cached_tokens)
-                .unwrap_or(0);
-            let cw = u
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|d| d.0.cache_creation_tokens)
-                .unwrap_or(0);
-            let r = u
-                .completion_tokens_details
-                .as_ref()
-                .and_then(|d| d.0.reasoning_tokens);
-            self.record_usage(u.prompt_tokens, u.completion_tokens, cr, cw, r);
+            let prompt = u.prompt_tokens_details.as_ref();
+            self.record_usage(
+                u.prompt_tokens,
+                u.completion_tokens,
+                prompt.and_then(|p| p.0.cached_tokens).unwrap_or(0),
+                prompt.and_then(|p| p.0.cache_creation_tokens).unwrap_or(0),
+                u.completion_tokens_details
+                    .and_then(|d| d.0.reasoning_tokens),
+            );
         }
         let Some(choice) = frame.choices.0 else {
             return Ok(Vec::new());
         };
-        let (session, message, mut out) = (self.session, self.message, Vec::new());
+        let mut out = Vec::new();
         if let Some(MapOnly(delta)) = choice.delta {
             let reasoning = match delta.reasoning_content {
                 PresentOptStr::Present(r) => r,
                 PresentOptStr::Absent => delta.reasoning.map(|s| s.0),
             };
-            if let Some(r) = reasoning.filter(|s| !s.is_empty()) {
-                self.end_t(&mut out);
-                let part = *self.reasoning_part.get_or_insert_with(|| {
-                    let p = PartId::new();
-                    out.push(Event::ReasoningStart {
-                        session,
-                        message,
-                        part: p,
-                        reason: None,
-                    });
-                    p
-                });
-                if out.is_empty()
-                    && let Some(Event::ReasoningDelta {
-                        part: previous,
-                        delta,
-                        ..
-                    }) = tail.as_deref_mut()
-                    && *previous == part
-                {
-                    delta.push_str(&r);
-                } else {
-                    out.push(Event::ReasoningDelta {
-                        session,
-                        message,
-                        part,
-                        delta: r.into_owned(),
-                    });
-                }
-            }
-            for c in [delta.content, delta.refusal]
-                .into_iter()
-                .flatten()
-                .map(|s| s.0)
-                .filter(|s| !s.is_empty())
-            {
-                self.end_r(&mut out);
-                let part = *self.text_part.get_or_insert_with(|| {
-                    let p = PartId::new();
-                    out.push(Event::TextStart {
-                        session,
-                        message,
-                        part: p,
-                    });
-                    p
-                });
-                if out.is_empty()
-                    && let Some(Event::TextDelta {
-                        part: previous,
-                        delta,
-                        ..
-                    }) = tail.as_deref_mut()
-                    && *previous == part
-                {
-                    delta.push_str(&c);
-                } else {
-                    out.push(Event::TextDelta {
-                        session,
-                        message,
-                        part,
-                        delta: c.into_owned(),
-                    });
-                }
-            }
+            let text = [delta.content, delta.refusal];
+            self.fragments(reasoning, text, tail, &mut out);
             if let Some(calls) = delta.tool_calls {
                 for MapOnly(t) in calls {
-                    let idx = t.index.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
-                    let id = t.id.filter(|s| !s.is_empty());
-                    let entry = self.slot(idx, id.as_deref());
-                    if let Some(sig) = t
-                        .extra_content
-                        .and_then(|e| e.0.google)
-                        .and_then(|g| g.0.thought_signature)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.set_provider_field(
-                            "google_thought_signature",
-                            Value::String(sig.into_owned()),
-                        );
-                    }
-                    let (name, arguments) = match t.function {
-                        Some(MapOnly(f)) => (f.name, f.arguments),
-                        None => (None, None),
-                    };
-                    let start = name.filter(|_| !entry.started).map(|n| {
-                        entry.started = true;
-                        let n = n.into_owned();
-                        entry.name.clone_from(&n);
-                        Event::ToolInputStart {
-                            session,
-                            message,
-                            part: entry.part,
-                            call: entry.call,
-                            name: ToolName::new(n),
-                        }
-                    });
-                    let arg_delta = arguments
-                        .filter(|s| !s.is_empty())
-                        .map(|a| entry.delta(session, message, &a));
-                    if let Some(ev) = start {
-                        self.end_r(&mut out);
-                        self.end_t(&mut out);
-                        out.push(ev);
-                    }
-                    if let Some(ev) = arg_delta {
-                        out.push(ev);
-                    }
+                    self.tool_fragment(
+                        &mut out,
+                        t.index,
+                        t.id.as_deref(),
+                        t.extra_content
+                            .and_then(|e| e.0.google)
+                            .and_then(|g| g.0.thought_signature),
+                        t.function.map(|f| f.0),
+                    );
                 }
             }
         }
-        if let Some(f) = choice.finish_reason.as_deref() {
-            self.finish = Some(match f {
-                "tool_calls" => FinishReason::ToolCalls,
-                "length" => FinishReason::Length,
-                "content_filter" => FinishReason::Refusal,
-                "error" => FinishReason::Error,
-                _ => FinishReason::Stop,
-            });
-        }
+        self.record_finish(choice.finish_reason.as_deref());
         Ok(out)
     }
 }
+
 #[test]
 #[allow(clippy::unwrap_used)]
 fn chat_stream_borrows_and_coalesces_only_adjacent_deltas() {
@@ -1106,4 +1037,21 @@ fn chat_stream_borrows_and_coalesces_only_adjacent_deltas() {
     assert!(
         matches!(decoder.push(text).unwrap().as_slice(), [Event::TextDelta {delta,..}] if delta == "error")
     );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn chat_fallback_deltas_stay_separate_from_the_previous_frame() {
+    let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
+    let mut events = decoder
+        .push(r#"{"choices":[{"delta":{"content":"a"}}]}"#)
+        .unwrap();
+    for frame in [
+        r#"{"id":false,"choices":[{"delta":{"content":"b"}}]}"#,
+        r#"{"extra":1,"choices":[{"delta":{"reasoning_content":null,"reasoning":"ignored","content":"b"}}]}"#,
+    ] {
+        let next = decoder.push_with_tail(frame, events.last_mut()).unwrap();
+        assert!(matches!(next.as_slice(), [Event::TextDelta { delta, .. }] if delta == "b"));
+    }
+    assert!(matches!(events.last(), Some(Event::TextDelta { delta, .. }) if delta == "a"));
 }

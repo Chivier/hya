@@ -1,4 +1,4 @@
-//! Headless execution: signals, runtime composition, JSONL streaming, routed SDK, and drivers.
+//! Headless execution, runtime composition, JSONL streaming, routed SDK and drivers.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Read as _, Write};
@@ -7,118 +7,21 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Projection, SessionId};
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use hya_native_v3_wire::domain::{
+    Envelope, Event, FinishCause, FinishReason, Projection, SessionId,
+};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{BuiltSessionEngine, open_store, prepare_driver, run_headless_lead};
+use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
 use crate::cli_args::Cli;
 use crate::engine::{AgentSpec, CreateSession, render_transcript};
-use crate::plugin::child_io::exit_with_child_cleanup;
+use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
+use crate::tool::deadline::shutdown_background_jobs;
 use crate::{bundle_cli, daemon, jobj};
 
 const POLL: Duration = Duration::from_millis(250);
-const SIGQUIT_EXIT_CODE: i32 = 128 + libc::SIGQUIT;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RunFlags {
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) runtime: crate::app::RuntimeFlags,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StopSignal {
-    Interrupt,
-    Terminate,
-}
-impl StopSignal {
-    fn cause(self) -> FinishCause {
-        if self == Self::Interrupt {
-            FinishCause::UserCancel
-        } else {
-            FinishCause::Shutdown
-        }
-    }
-    fn code(self) -> i32 {
-        if self == Self::Interrupt { 130 } else { 143 }
-    }
-}
-pub(crate) fn exit_stopped(s: StopSignal) -> ! {
-    let _ = std::io::stdout().flush();
-    exit_with_child_cleanup(s.code());
-}
-pub(crate) fn exit_if_stopped(s: Option<StopSignal>) {
-    if let Some(s) = s {
-        exit_stopped(s);
-    }
-}
-
-pub(crate) struct Signals {
-    int: Signal,
-    term: Signal,
-    quit: Signal,
-    hup: Option<Signal>,
-}
-pub(crate) type StopSignals = Signals;
-pub(crate) type HangupSignals = Signals;
-
-impl Signals {
-    pub(crate) fn install() -> Result<Self> {
-        Ok(Self {
-            int: signal(SignalKind::interrupt())?,
-            term: signal(SignalKind::terminate())?,
-            quit: signal(SignalKind::quit())?,
-            hup: signal(SignalKind::hangup()).ok(),
-        })
-    }
-    pub(crate) async fn recv(&mut self) -> StopSignal {
-        if self.recv_sig().await == libc::SIGINT {
-            StopSignal::Interrupt
-        } else {
-            StopSignal::Terminate
-        }
-    }
-    pub(crate) async fn recv_sig(&mut self) -> i32 {
-        tokio::select! {
-            _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = self.int.recv() => libc::SIGINT,
-            _ = self.term.recv() => libc::SIGTERM,
-            _ = async { if let Some(h) = &mut self.hup { h.recv().await; } else { std::future::pending::<()>().await; } } => libc::SIGHUP,
-        }
-    }
-    pub(crate) async fn guard_drain<T>(
-        &mut self,
-        st: &SessionStore,
-        already: bool,
-        fut: impl Future<Output = T>,
-    ) -> T {
-        tokio::select! {
-            biased;
-            sig = self.recv() => {
-                if already && sig == StopSignal::Interrupt {
-                    eprintln!("hya: interrupted again; exiting without finishing the drain");
-                }
-                let _ = std::io::stdout().flush();
-                crate::tool::deadline::shutdown_background_jobs().await;
-                st.drain_and_report_exit(Duration::ZERO).await;
-                exit_stopped(sig);
-            }
-            out = fut => out,
-        }
-    }
-    pub(crate) async fn drain_store_on_exit(&mut self, st: &SessionStore, already: bool) {
-        self.guard_drain(
-            st,
-            already,
-            st.drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT),
-        )
-        .await;
-    }
-}
-
 struct HeadlessRt {
     built: BuiltSessionEngine,
     agent: AgentSpec,
@@ -156,7 +59,7 @@ impl HeadlessRt {
                 rt.settings.set_builtin_bundles(sel);
                 (rt, false, false)
             } else {
-                crate::app::config::first_run_config_bootstrap(false)?;
+                crate::app::config::first_run_config_bootstrap()?;
                 let rt = crate::app::resolve_runtime(flags.model, flags.runtime).await?;
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 (rt, flags.yolo, true)
@@ -267,29 +170,28 @@ impl HeadlessRt {
         Ok(s)
     }
 
-    async fn run_work<T>(
+    // Build work in its pinned slot, then borrow it for the race and drain.
+    async fn run_work<T, F: Future<Output = T>>(
         &self,
         sigs: &mut Signals,
         cancel: &CancellationToken,
-        work: impl Future<Output = T>,
+        work: impl FnOnce() -> F,
     ) -> (T, Option<StopSignal>) {
-        tokio::pin!(work);
+        let mut work = std::pin::pin!(work());
         let stop = tokio::select! { out = &mut work => return (out, None), s = sigs.recv() => s };
         eprintln!("hya: stopping — draining in-flight turns (Ctrl-C again to exit now)");
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
         let st = self.built.engine().store().clone();
-        let out = tokio::select! {
-            (out, _, ()) = async { tokio::join!(&mut work, self.built.drain_turns(stop.cause()), crate::tool::deadline::shutdown_background_jobs()) } => out,
-            _ = sigs.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = sigs.int.recv() => {
-                eprintln!("hya: interrupted again; exiting without finishing the drain");
-                let _ = std::io::stdout().flush();
-                crate::tool::deadline::shutdown_background_jobs().await;
-                st.drain_and_report_exit(Duration::ZERO).await;
-                exit_stopped(StopSignal::Interrupt);
-            }
-        };
+        let (out, _, ()) = sigs
+            .guard_turns(&st, || async {
+                tokio::join!(
+                    &mut work,
+                    self.built.drain_turns(stop.cause()),
+                    shutdown_background_jobs()
+                )
+            })
+            .await;
         (out, Some(stop))
     }
 
@@ -317,7 +219,7 @@ pub(crate) fn apply_trust_override(cli: &Cli) -> crate::app::config::ProjectTrus
     t
 }
 pub(crate) fn preflight_project_trust(cli: &Cli) -> Result<()> {
-    crate::admin::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
+    crate::app::config::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
 }
 
 struct JsonStream<W: Write> {
@@ -599,17 +501,28 @@ async fn routed_exec(
     let id = if let Some(ex) = session {
         ex
     } else if cont {
-        sdk.list_sessions(None)
-            .await
-            .map_err(sdk_err)?
-            .sessions
-            .into_iter()
-            .filter(|s| s.parent.is_empty() && s.workdir == wd)
-            .max_by_key(|s| {
+        let mut page = None;
+        let mut latest = None;
+        loop {
+            let resp = sdk.list_sessions(page).await.map_err(sdk_err)?;
+            let roots = resp
+                .sessions
+                .into_iter()
+                .filter(|s| s.parent.is_empty() && s.workdir == wd);
+            latest = latest.into_iter().chain(roots).max_by_key(|s| {
                 s.time_created
                     .as_ref()
                     .map_or((0, 0), |t| (t.seconds, t.nanos))
-            })
+            });
+            let Some(info) = resp.page.filter(|p| p.has_more) else {
+                break;
+            };
+            page = Some(pb::PageRequest {
+                cursor: info.next_cursor,
+                ..Default::default()
+            });
+        }
+        latest
             .map(|s| s.id)
             .with_context(|| format!("no active session found for {wd} to --continue"))?
     } else {
@@ -728,17 +641,19 @@ pub(crate) fn read_prompt_arg(mut prompt: String) -> Result<String> {
     Ok(prompt)
 }
 
-async fn race_start<T>(
+// Construct the future in select! so it has a single slot and is dropped
+// before the signal arm begins shutdown.
+async fn race_start<T, F: Future<Output = Result<T>>>(
     sigs: &mut Signals,
     st: &SessionStore,
-    fut: impl Future<Output = Result<T>>,
+    start: impl FnOnce() -> F,
 ) -> Result<T> {
     tokio::select! {
-        r = fut => r,
+        r = start() => r,
         stop = sigs.recv() => {
             eprintln!("hya: stopping — draining store before exit");
             sigs.drain_store_on_exit(st, true).await;
-            crate::tool::deadline::shutdown_background_jobs().await;
+            shutdown_background_jobs().await;
             exit_stopped(stop);
         }
     }
@@ -799,19 +714,18 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
                 let mut list = store.list_sessions().await?;
                 list.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-                let mut fb = None;
+                let mut matched = None;
                 for row in list {
                     let p = store.read_projection_shared(row.session).await?;
                     if p.session.parent.is_some() || p.session.archived_at_millis().is_some() {
                         continue;
                     }
                     if p.session.workdir.as_deref() == Some(cwd.as_str()) {
-                        fb = Some(row.session);
+                        matched = Some(row.session);
                         break;
                     }
-                    fb.get_or_insert(row.session);
                 }
-                Some(fb.context("no active session found to --continue")?)
+                Some(matched.context("no active session found to --continue")?)
             } else {
                 None
             };
@@ -848,19 +762,15 @@ async fn cmd_exec(
     } else {
         Launch::FreshRun
     };
-    let mut rt = match race_start(&mut sigs, &es, HeadlessRt::start(store, flags, launch)).await {
+    let mut rt = match race_start(&mut sigs, &es, || HeadlessRt::start(store, flags, launch)).await
+    {
         Ok(r) => r,
         Err(e) => {
-            sigs.guard_drain(
-                &es,
-                false,
-                crate::tool::deadline::shutdown_background_jobs(),
-            )
-            .await;
+            sigs.guard_drain(&es, false, shutdown_background_jobs).await;
             return Err(e);
         }
     };
-    let session = match race_start(&mut sigs, &es, rt.open_session(existing, "headless")).await {
+    let session = match race_start(&mut sigs, &es, || rt.open_session(existing, "headless")).await {
         Ok(s) => s,
         Err(e) => {
             let _ = rt.shutdown().await;
@@ -883,31 +793,25 @@ async fn cmd_exec(
         });
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
-            .run_work(
-                &mut sigs,
-                &cancel,
-                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt),
-            )
+            .run_work(&mut sigs, &cancel, || {
+                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt)
+            })
             .await;
         let stopped = stop.is_some();
-        sigs.guard_drain(
-            &es,
-            stopped,
-            crate::tool::deadline::shutdown_background_jobs(),
-        )
-        .await;
+        sigs.guard_drain(&es, stopped, shutdown_background_jobs)
+            .await;
         if !stopped {
             let cause = if turn.is_err() {
                 FinishCause::LeaderFailed
             } else {
                 FinishCause::Shutdown
             };
-            sigs.guard_drain(&es, false, rt.built.drain_turns(cause))
+            sigs.guard_drain(&es, false, || rt.built.drain_turns(cause))
                 .await;
         }
         if let Some((task, tx)) = jp.take() {
             let st = eng.store().clone();
-            sigs.guard_drain(&es, stopped, async move {
+            sigs.guard_drain(&es, stopped, || async move {
                 let _ = tx.send(());
                 task.await
                     .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
@@ -917,7 +821,7 @@ async fn cmd_exec(
             .await?;
         } else if turn.is_ok() {
             let proj = sigs
-                .guard_drain(&es, stopped, eng.read_projection_shared(session))
+                .guard_drain(&es, stopped, || eng.read_projection_shared(session))
                 .await?;
             print!("{}", render_transcript(&proj));
             let _ = std::io::stdout().flush();
@@ -926,17 +830,16 @@ async fn cmd_exec(
     }
     .await;
     let stopped = body.as_ref().ok().is_some_and(|(_, s)| s.is_some());
-    let shut = sigs.guard_drain(&es, stopped, rt.shutdown()).await;
-    sigs.guard_drain(
-        &es,
-        stopped,
-        crate::tool::deadline::shutdown_background_jobs(),
-    )
-    .await;
+    let shut = sigs.guard_drain(&es, stopped, || rt.shutdown()).await;
+    sigs.guard_drain(&es, stopped, shutdown_background_jobs)
+        .await;
     let (turn, stop) = body?;
     shut?;
     exit_if_stopped(stop);
-    turn?;
+    ensure!(
+        turn? != FinishReason::Error,
+        "run turn: provider returned an error"
+    );
     Ok(())
 }
 
@@ -947,11 +850,9 @@ pub(crate) async fn cmd_driver(
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
-    let mut rt = race_start(
-        &mut sigs,
-        &st,
-        HeadlessRt::start(st.clone(), flags, Launch::FreshRun),
-    )
+    let mut rt = race_start(&mut sigs, &st, || {
+        HeadlessRt::start(st.clone(), flags, Launch::FreshRun)
+    })
     .await?;
     let session = match rt.open_session(None, "headless").await {
         Ok(s) => s,
@@ -969,7 +870,7 @@ pub(crate) async fn cmd_driver(
         args,
     };
     let res = match prepare_driver(&rt.built, driver, req, cancel.clone()) {
-        Ok(w) => Ok(rt.run_work(&mut sigs, &cancel, w).await),
+        Ok(w) => Ok(rt.run_work(&mut sigs, &cancel, || w).await),
         Err(e) => Err(e),
     };
     let shut = rt.shutdown().await;
@@ -988,14 +889,14 @@ pub(crate) async fn cmd_database_api(
     args: serde_json::Value,
     flags: RunFlags,
 ) -> Result<()> {
-    let db_path = crate::resolve_default_db(cli.db.as_deref())?;
+    let db_path = crate::app::config::state::resolve_default_db(cli.db.as_deref())?;
     crate::store::validate_database_arg(&db_path)?;
     let cmd = db_cfg.command.as_str();
     if db_cfg.read {
         let cwd = std::env::current_dir()?;
         let proj = if !db_path.is_empty() && std::path::Path::new(&db_path).try_exists()? {
             crate::engine::catalog_scope::resolve_project(
-                &crate::admin::open_ro_store(&db_path).await?,
+                &crate::app::open_ro_store(&db_path).await?,
                 &cwd,
             )
             .await?
@@ -1112,7 +1013,7 @@ pub(crate) async fn cmd_bundle_api(
 ) -> Result<()> {
     let body = jobj! { "args": args, "cwd": std::env::current_dir()?.to_string_lossy() };
     let (es, mut sigs) = (store.clone(), Signals::install()?);
-    let (mut rt, call, created) = race_start(&mut sigs, &es, async {
+    let (mut rt, call, created) = race_start(&mut sigs, &es, || async {
         let launch = if offline {
             Launch::Offline
         } else {
@@ -1166,7 +1067,7 @@ pub(crate) async fn cmd_bundle_api(
     let eng = rt.built.engine();
     let cancel = CancellationToken::new();
     let (reply, stop) = rt
-        .run_work(&mut sigs, &cancel, eng.invoke_bundle_api(call))
+        .run_work(&mut sigs, &cancel, || eng.invoke_bundle_api(call))
         .await;
     let unused = match created {
         Some((s, seq))
@@ -1181,7 +1082,8 @@ pub(crate) async fn cmd_bundle_api(
         }
         _ => Ok(None),
     };
-    sigs.guard_drain(&es, stop.is_some(), rt.shutdown()).await?;
+    sigs.guard_drain(&es, stop.is_some(), || rt.shutdown())
+        .await?;
     exit_if_stopped(stop);
     if let Some(s) = unused? {
         es.delete_session(s).await?;
@@ -1258,7 +1160,7 @@ mod tests {
             }
             assert_eq!(sigs.recv().await, StopSignal::Interrupt);
             eprintln!("draining");
-            sigs.guard_drain(&store, true, std::future::pending::<()>())
+            sigs.guard_drain(&store, true, std::future::pending::<()>)
                 .await;
             unreachable!();
         }

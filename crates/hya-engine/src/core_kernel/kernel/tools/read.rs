@@ -13,7 +13,7 @@ use crate::tool::handle::{
 use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};

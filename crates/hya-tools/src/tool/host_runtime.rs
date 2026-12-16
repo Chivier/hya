@@ -5,8 +5,8 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-pub use hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS;
-use hya_native_v3_wire::domain::{
+pub use hya_domain::domain::SESSION_FENCE_CLAIMS;
+use hya_domain::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, PartId, ProjectChanges, ProjectId, Projection, SessionId,
     TokenUsage, ToolCallId, ToolName, ToolSchema, TurnId, UsagePurpose,
@@ -176,7 +176,7 @@ impl From<ToolError> for HostError {
             ToolError::Io(e) => Self::Storage(e.to_string()),
             ToolError::Json(e) => Self::InvalidInput(e.to_string()),
             ToolError::Diagnostic(failure) => {
-                use hya_native_v3_wire::domain::tool_error::FailureKind as K;
+                use hya_domain::domain::tool_error::FailureKind as K;
                 match failure.kind() {
                     K::Input => Self::InvalidInput(failure.to_string()),
                     K::Io => Self::Storage(failure.to_string()),
@@ -357,6 +357,54 @@ define_hook_points! {
     ProviderSelectAccount => "provider.select_account", ProviderAttempt => "provider.attempt",
 }
 
+/// An actionable request in the host queue. Visibility is checked per caller.
+#[derive(Debug, PartialEq)]
+pub struct PendingInteraction {
+    pub id: String,
+    pub session: SessionId,
+    pub kind: InteractionKind,
+}
+#[derive(Debug, PartialEq)]
+pub enum InteractionKind {
+    Permission {
+        action: String,
+        resource: String,
+        always: Vec<String>,
+        tool: Option<(String, Value)>,
+        follower_count: u32,
+        group: Option<Value>,
+    },
+    Question(Value),
+}
+/// Preserve absent or unknown responses until the host has checked scope.
+#[derive(Debug, PartialEq)]
+pub struct InteractionResponse {
+    pub id: String,
+    pub reply: Option<InteractionReply>,
+}
+#[derive(Debug, PartialEq)]
+pub enum InteractionReply {
+    Permission {
+        choice: PermissionChoice,
+        feedback: Option<String>,
+    },
+    Question {
+        answers: Vec<Vec<String>>,
+        rejected: bool,
+    },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum PermissionChoice {
+    Once,
+    Always,
+    Reject,
+    Invalid,
+}
+
+pub mod ports;
+
+/// Backwards-compatible facade for embedders and partial hosts. New services
+/// should depend on the capabilities in [`ports`] individually.
 pub trait HostRuntime: Send + Sync {
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         None
@@ -435,8 +483,8 @@ pub trait HostRuntime: Send + Sync {
         fn invoke_bundle_api(_c: BundleApiInvocation) -> BundleApiResult => unavailable("extension registry unavailable");
         fn has_hook(_s: Option<SessionId>, _p: &'a str) -> bool => Ok(false);
         fn invoke_hook(_s: Option<SessionId>, _p: &'a str, _i: Value) -> Option<Value> => Ok(None);
-        fn list_interactions(_bundle: &'a str, _session: Option<SessionId>) -> Vec<hya_native_v3_wire::wire::host::PendingInteraction> => Ok(Vec::new());
-        fn respond_interaction(_bundle: &'a str, _request: hya_native_v3_wire::wire::host::RespondInteractionRequest) -> () => unavailable("pending interactions unavailable");
+        fn list_interactions(_bundle: &'a str, _session: Option<SessionId>) -> Vec<PendingInteraction> => Ok(Vec::new());
+        fn respond_interaction(_bundle: &'a str, _request: InteractionResponse) -> () => unavailable("pending interactions unavailable");
         fn list_provider_accounts(_p: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> => unavailable("provider accounts unavailable");
         fn set_active_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountCandidate => unavailable("provider accounts unavailable");
         fn probe_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountProbeResult => unavailable("provider accounts unavailable");
@@ -550,7 +598,7 @@ pub trait NativeHook: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::tool_error::{FailureKind as K, ToolFailure};
+    use hya_domain::domain::tool_error::{FailureKind as K, ToolFailure};
 
     #[test]
     fn diagnostic_categories_survive_host_conversion() {

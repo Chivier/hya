@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{AgentName, Message, ToolSchema};
+use hya_domain::domain::{AgentName, Message, ToolSchema};
 use serde::{Deserialize, Serialize};
 use sevenz_rust2::{
     ArchiveReader, ArchiveReaderOptions, EncoderMethod, Error as ArchiveError, Password,
@@ -17,7 +17,7 @@ use thiserror::Error;
 mod native_archive;
 mod native_payload;
 pub mod prepare;
-pub use hya_native_v3_wire::domain::bundle::*;
+pub use hya_domain::domain::bundle::*;
 
 macro_rules! bail_manifest {
     ($src:expr, $($arg:tt)*) => { return Err(crate::bundle::invalid_manifest($src, format!($($arg)*))) };
@@ -593,8 +593,13 @@ impl PreparedCatalog {
     pub fn set_verified_trust(&mut self, tier: TrustTier) {
         self.trust_tier = tier
     }
+    /// A prepared package contains exactly one bundle. Only a `BundleCatalog`
+    /// combines multiple packages.
+    pub fn bundle(&self) -> &Bundle {
+        &self.bundle
+    }
     pub fn bundles(&self) -> &[Bundle] {
-        std::slice::from_ref(self.bundle.as_ref())
+        std::slice::from_ref(self.bundle())
     }
     slice_accessors! {
         index -> PreparedBundleIndex => index;
@@ -1155,14 +1160,13 @@ pub fn detect_package_format(bytes: &[u8]) -> Res<PackageFormat> {
 #[must_use]
 pub fn closure_paths(p: &PreparedCatalog, manifest: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([manifest.to_string()]);
-    for b in p.bundles() {
-        paths.extend(b.agents().iter().filter_map(|a| a.prompt_source.clone()));
-        paths.extend(
-            all_resources(b)
-                .filter(|r| !is_native_v3_metadata(r))
-                .map(|r| r.source_path.clone()),
-        );
-    }
+    let b = p.bundle();
+    paths.extend(b.agents().iter().filter_map(|a| a.prompt_source.clone()));
+    paths.extend(
+        all_resources(b)
+            .filter(|r| !is_native_v3_metadata(r))
+            .map(|r| r.source_path.clone()),
+    );
     paths
 }
 pub fn inspect_public_package(b: &[u8]) -> Res<PreparedCatalog> {
@@ -2585,7 +2589,8 @@ fn read_public_package_inner(
         if reprepare {
             let mut reprepared =
                 prepare::prepare_package(BundleSource::new("public-package", files.clone()))?;
-            let expected = if let Some(artifact) = prepared.bundles()[0]
+            let expected = if let Some(artifact) = prepared
+                .bundle()
                 .runtime()
                 .and_then(|r| r.native_artifact.clone())
             {
@@ -2731,41 +2736,40 @@ fn verify_archive_against_prepared(
         return Err(BundleError::UnsafePackage);
     }
     let by_path: BTreeMap<&str, &[u8]> = files.iter().map(|f| (f.path(), f.bytes())).collect();
-    for b in prep.bundles() {
-        for r in all_resources(b) {
-            if is_native_v3_metadata(r) && b.extensions().contains(r) {
-                continue;
-            }
-            let actual = match streamed_library {
-                Some((path, digest)) if r.source_path == path => Cow::Borrowed(digest),
-                _ => Cow::Owned(digest_bytes(
-                    by_path
-                        .get(r.source_path.as_str())
-                        .ok_or(BundleError::UnsafePackage)?,
-                )),
-            };
-            if actual != r.digest {
-                return Err(BundleError::content(&b.identity().id, &r.source_path));
-            }
+    let b = prep.bundle();
+    for r in all_resources(b) {
+        if is_native_v3_metadata(r) && b.extensions().contains(r) {
+            continue;
         }
-        for a in b.agents() {
-            let Some(src) = a.prompt_source.as_deref() else {
-                continue;
-            };
-            let (&raw, exp) = (
-                by_path.get(src).ok_or(BundleError::UnsafePackage)?,
-                a.prompt_digest
-                    .as_deref()
-                    .ok_or(BundleError::NonCanonicalPreparedCatalog)?,
-            );
-            if !str::from_utf8(raw).is_ok_and(|t| {
-                digest_bytes(t.trim_end().as_bytes()) == exp
-                    || digest_bytes(raw) == exp
-                    || prepare::split_markdown(t)
-                        .is_some_and(|(_, body)| digest_bytes(body.trim().as_bytes()) == exp)
-            }) {
-                return Err(BundleError::content(&b.identity().id, src));
-            }
+        let actual = match streamed_library {
+            Some((path, digest)) if r.source_path == path => Cow::Borrowed(digest),
+            _ => Cow::Owned(digest_bytes(
+                by_path
+                    .get(r.source_path.as_str())
+                    .ok_or(BundleError::UnsafePackage)?,
+            )),
+        };
+        if actual != r.digest {
+            return Err(BundleError::content(&b.identity().id, &r.source_path));
+        }
+    }
+    for a in b.agents() {
+        let Some(src) = a.prompt_source.as_deref() else {
+            continue;
+        };
+        let (&raw, exp) = (
+            by_path.get(src).ok_or(BundleError::UnsafePackage)?,
+            a.prompt_digest
+                .as_deref()
+                .ok_or(BundleError::NonCanonicalPreparedCatalog)?,
+        );
+        if !str::from_utf8(raw).is_ok_and(|t| {
+            digest_bytes(t.trim_end().as_bytes()) == exp
+                || digest_bytes(raw) == exp
+                || prepare::split_markdown(t)
+                    .is_some_and(|(_, body)| digest_bytes(body.trim().as_bytes()) == exp)
+        }) {
+            return Err(BundleError::content(&b.identity().id, src));
         }
     }
     Ok(())

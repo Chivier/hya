@@ -6,6 +6,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
+#[cfg(target_os = "linux")]
+use crate::test_store::TestLog as _;
 use support::{
     MarkerTool, TestDir, ZERO_RETRY_WAITS, agent_spec, builtin_only_catalog, builtin_test_runtime,
     builtin_test_runtime_with_catalog, create_root_session, discover_local_skills,
@@ -27,9 +30,8 @@ use futures::future::BoxFuture;
 use futures::stream;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
-    HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
-    SourceFile,
+    AgentRole, Bundle, BundleCatalog, BundleError, BundleSource, ExportKind, ModelPolicy,
+    PreparedAgent, PreparedCatalog, PreparedResource, ResourceView, SourceFile,
 };
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::hooks::{
@@ -62,7 +64,7 @@ use hya_backend::tool::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
-    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -74,55 +76,20 @@ use tokio_util::sync::CancellationToken;
 
 fn prep_agent(id: &str) -> PreparedAgent {
     PreparedAgent {
-        private: false,
-        id: AgentName::new(id),
         description: Some(format!("{id} description")),
-        role: AgentRole::Main,
-        color: None,
-        prompt: None,
-        prompt_source: None,
-        prompt_digest: None,
-        model_policy: ModelPolicy::default(),
-        workdir: None,
-        resource_view: ResourceView::default(),
-        can_spawn: Vec::new(),
-        hook_refs: Vec::new(),
-        advertise: Vec::new(),
-        handoff: HandoffPolicy::Model,
+        ..crate::fixtures::prepared_agent(id, AgentRole::Main)
     }
 }
 
 fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResource>) -> Bundle {
     Bundle {
-        profile: None,
-        services: None,
-        check: None,
-        format_version: 5,
-        identity: BundleIdentity {
-            id: bundle_id.to_string(),
-            version: "1.0.0".to_string(),
-            publisher: "hya-tests".to_string(),
-        },
-        namespace: None,
-        digest: format!("digest-{bundle_id}"),
-        agents: vec![agent],
-        tools: Vec::new(),
         skills,
-        mcp: Vec::new(),
-        hooks: Vec::new(),
-        extensions: Vec::new(),
-        tui: None,
-        schemas: vec![],
-        process: None,
-        apis: vec![],
-        commands: Vec::new(),
-        runtime: None,
-        permission_modes: vec![],
-        cli: Vec::new(),
-        requires: Vec::new(),
-        default_agent: None,
-        overrides: None,
-        tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
+        ..crate::fixtures::agent_bundle(
+            bundle_id.to_string(),
+            "1.0.0",
+            format!("digest-{bundle_id}"),
+            agent,
+        )
     }
 }
 
@@ -354,14 +321,12 @@ impl Provider for RecordingProvider {
             let (release, finish) = (release.clone(), self.finish);
             return Ok(Box::pin(stream::once(async move {
                 release.notified().await;
-                Ok(Event::MessageFinished {
+                Ok(crate::events::finished(
                     session,
                     message,
-                    role: Role::Assistant,
+                    Role::Assistant,
                     finish,
-                    tokens: None,
-                    cause: None,
-                })
+                ))
             })));
         }
         let emit_tools = !self.first_round_tools.is_empty()
@@ -374,10 +339,7 @@ impl Provider for RecordingProvider {
             let mut steps: Vec<FakeStep> = self
                 .first_round_tools
                 .iter()
-                .map(|(name, input)| FakeStep::ToolCall {
-                    name: name.clone(),
-                    input: input.clone(),
-                })
+                .map(|(name, input)| FakeStep::tool(name.clone(), input.clone()))
                 .collect();
             steps.push(FakeStep::Finish(FinishReason::ToolCalls));
             return Ok(Box::pin(stream::iter(
@@ -387,20 +349,18 @@ impl Provider for RecordingProvider {
             )));
         }
         Ok(Box::pin(stream::iter([
-            Ok(Event::TextDelta {
+            Ok(crate::events::text_delta(
                 session,
                 message,
-                part: PartId::new(),
-                delta: "Captured output".into(),
-            }),
-            Ok(Event::MessageFinished {
+                PartId::new(),
+                "Captured output".into(),
+            )),
+            Ok(crate::events::finished(
                 session,
                 message,
-                role: Role::Assistant,
-                finish: self.finish,
-                tokens: None,
-                cause: None,
-            }),
+                Role::Assistant,
+                self.finish,
+            )),
         ])))
     }
 }
@@ -412,12 +372,7 @@ impl Tool for CountingTool {
         self.0
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: format!("{} tool", self.0),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, format!("{} tool", self.0))
     }
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
@@ -967,10 +922,7 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
     .await;
 
     let src = create_root_session(&engine, HISTORICAL, "session-model", dir.path()).await;
-    engine
-        .admit_user_prompt(src, "historical msg".into())
-        .await
-        .unwrap();
+    engine.admit_ok(src, "historical msg".into()).await;
 
     let created = engine
         .replay(src)
@@ -1015,16 +967,10 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
         .agent_catalog()
         .default_agent_id()
         .to_string();
-    engine
-        .admit_user_prompt(forked, "fork continue".into())
-        .await
-        .unwrap();
+    engine.admit_ok(forked, "fork continue".into()).await;
     let base = agent_spec("base", "base-model", dir.path());
     for (idx, sess) in [src, forked].into_iter().enumerate() {
-        engine
-            .run_turn(sess, &base, CancellationToken::new())
-            .await
-            .unwrap();
+        engine.run_turn_ok(sess, &base).await;
         assert_eq!(provider.requests().len(), idx + 1);
         assert_eq!(
             engine
@@ -1256,12 +1202,7 @@ impl Tool for BetweenRoundsTool {
         self.0
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: "between-round hook".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, "between-round hook")
     }
     fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
@@ -1537,22 +1478,11 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     let work_a = dir_a.path().join("work");
     std::fs::create_dir_all(&work_a).unwrap();
     let sess_a = create_root_session(&eng_a, "hya-main", "fake/model", &work_a).await;
-    eng_a
-        .admit_user_prompt(sess_a, "stall".into())
-        .await
-        .unwrap();
+    eng_a.admit_ok(sess_a, "stall".into()).await;
     store_a.read_projection(sess_a).await.unwrap();
-    assert_eq!(
-        eng_a
-            .run_turn(
-                sess_a,
-                &agent_spec("hya-main", "fake/model", &work_a),
-                CancellationToken::new()
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    eng_a
+        .expect_stop(sess_a, &agent_spec("hya-main", "fake/model", &work_a))
+        .await;
     assert_eq!(
         prov_a
             .requests()
@@ -1580,22 +1510,12 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     let work_b = dir_b.path().join("work");
     std::fs::create_dir_all(&work_b).unwrap();
     let sess_b = create_root_session(&eng_b, "hya-main", "fake", &work_b).await;
-    eng_b
-        .admit_user_prompt(sess_b, "first fail".into())
-        .await
-        .unwrap();
+    eng_b.admit_ok(sess_b, "first fail".into()).await;
     store_b.read_projection(sess_b).await.unwrap();
     let _stall = ShmWriteHold::acquire(&db_b);
     store_b
-        .append_event(
-            sess_b,
-            &Event::SessionTitled {
-                session: sess_b,
-                title: "degrade".into(),
-            },
-        )
-        .await
-        .unwrap();
+        .append_ok(sess_b, &crate::events::title(sess_b, "degrade".into()))
+        .await;
     assert!(matches!(store_b.health(), StoreHealth::Degraded { .. }));
     let err = eng_b
         .run_turn(
@@ -1643,15 +1563,12 @@ async fn agent_model_configuration_session_override_and_model_selection() {
         });
     let root = create_root_session(&engine, "hya-task", "fake/base", dir.path()).await;
     let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: AgentName::new("hya-task"),
-            model: m("base"),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            Some(root),
+            "hya-task",
+            m("base"),
+            dir.path().to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     let other_root = create_root_session(&engine, "hya-task", "fake/base", dir.path()).await;
@@ -1717,10 +1634,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
 
     let agent = agent_spec("hya-task", "fake/base", dir.path());
     prompt_turn(&engine, root, "omitted", &agent).await.unwrap();
-    engine
-        .admit_user_prompt(root, "explicit".into())
-        .await
-        .unwrap();
+    engine.admit_ok(root, "explicit".into()).await;
     engine
         .run_turn_with_external_dirs_and_guidance(
             root,
@@ -3324,17 +3238,9 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         c_turn.clone(),
         test_catalog(&[("installed-agent", AgentRole::Main, &[])]),
     ));
-    assert_eq!(
-        eng_t
-            .run_turn(
-                s_t,
-                &agent_spec("hya-task", "fake", dir.path()),
-                CancellationToken::new()
-            )
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
+    eng_t
+        .expect_stop(s_t, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     assert_eq!(c_turn.load(Ordering::SeqCst), 1);
 
     let c_shell = Arc::new(AtomicUsize::new(0));
@@ -3392,15 +3298,12 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         .unwrap();
     for directive in ["iter 1", "iter 2"] {
         let child = eng_l
-            .create(CreateSession {
-                parent: Some(lead),
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: agent.workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-                additional_roots: Vec::new(),
-            })
+            .create(crate::fixtures::project(
+                Some(lead),
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.to_string_lossy().into_owned(),
+            ))
             .await
             .unwrap();
         eng_l
@@ -3459,16 +3362,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             .map_err(CoreError::runtime_refresh)?;
         Ok(true)
     }));
-    assert_eq!(
-        ea.run_turn(
-            sa,
-            &agent_spec("hya-task", "fake", dir.path()),
-            CancellationToken::new()
-        )
-        .await
-        .unwrap(),
-        FinishReason::Stop
-    );
+    ea.expect_stop(sa, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     assert_eq!(ca.load(Ordering::SeqCst), 1);
     let ra = pa.requests();
     assert!(
@@ -3498,16 +3393,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             Err(CoreError::Invalid("simulated refresh failure".into()))
         }
     }));
-    assert_eq!(
-        eb.run_turn(
-            sb,
-            &agent_spec("hya-task", "fake", dir.path()),
-            CancellationToken::new()
-        )
-        .await
-        .unwrap(),
-        FinishReason::Stop
-    );
+    eb.expect_stop(sb, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     let rb = pb.requests();
     assert_eq!(
         (cb.load(Ordering::SeqCst), rb.len(), req_tools(&rb[1])),
@@ -3541,16 +3428,8 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
             .map_err(CoreError::runtime_refresh)?;
         Ok(true)
     }));
-    assert_eq!(
-        ec.run_turn(
-            sc,
-            &agent_spec("hya-task", "fake", dir.path()),
-            CancellationToken::new()
-        )
-        .await
-        .unwrap(),
-        FinishReason::Stop
-    );
+    ec.expect_stop(sc, &agent_spec("hya-task", "fake", dir.path()))
+        .await;
     let rc = pc.requests();
     assert_eq!((cc.load(Ordering::SeqCst), rc.len()), (1, 2));
     assert!(
@@ -3572,15 +3451,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     }
     #[async_trait]
     impl Provider for GatedTurnProvider {
-        fn id(&self) -> &str {
-            "gated"
-        }
-        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-            Some(Capabilities {
-                streaming_tool_calls: true,
-                ..Capabilities::default()
-            })
-        }
+        crate::doubles::provider!("gated", streaming_tool_calls: true);
         async fn stream(
             &self,
             req: CompletionRequest,
@@ -3592,14 +3463,8 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
             let script = if call == 0 {
                 self.release_first.notified().await;
                 vec![
-                    FakeStep::ToolCall {
-                        name: "generation_n".into(),
-                        input: json!({}),
-                    },
-                    FakeStep::ToolCall {
-                        name: "skill".into(),
-                        input: json!({ "name": "skill_n" }),
-                    },
+                    FakeStep::tool("generation_n", json!({})),
+                    FakeStep::tool("skill", json!({ "name": "skill_n" })),
                     FakeStep::Finish(FinishReason::ToolCalls),
                 ]
             } else {
@@ -3640,10 +3505,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     );
     let sess = create_root_session(&engine, "build", "gated/model", dir.path()).await;
     let spec = agent_spec("build", "gated/model", dir.path());
-    engine
-        .admit_user_prompt(sess, "first".into())
-        .await
-        .unwrap();
+    engine.admit_ok(sess, "first".into()).await;
 
     let (ec, sc) = (engine.clone(), spec.clone());
     let turn1 = tokio::spawn(async move { ec.run_turn(sess, &sc, CancellationToken::new()).await });
@@ -3795,13 +3657,8 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         .map_err(CoreError::runtime_refresh)?;
         Ok(true)
     }));
-    eh.run_turn(
-        sh,
-        &agent_spec("general", "fake", dir.path()),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    eh.run_turn_ok(sh, &agent_spec("general", "fake", dir.path()))
+        .await;
     assert_eq!(
         ph.requests()
             .iter()
@@ -3877,17 +3734,13 @@ impl HookProbe {
 }
 
 impl NativeHook for HookProbe {
-    fn id(&self) -> &str {
-        "HookProbe"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::EventObserve,
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-        ]
-    }
+    crate::doubles::hook!(
+        "HookProbe",
+        EventObserve,
+        ChatParams,
+        ToolExecuteBefore,
+        ToolExecuteAfter
+    );
 
     fn on_event(&self, env: &Envelope) {
         self.events.lock().unwrap().push(env.clone());
@@ -4438,10 +4291,7 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let prov_b = RecordingProvider::new().with_gate(me.clone(), mr.clone());
     let eng_b = sidecar_engine(prov_b.clone(), spy_b.clone()).await;
     let s_b = create_root_session(&eng_b, "hya-main", "session-model", dir.path()).await;
-    eng_b
-        .admit_user_prompt(s_b, "in-flight loss".into())
-        .await
-        .unwrap();
+    eng_b.admit_ok(s_b, "in-flight loss".into()).await;
     let (eb, sb) = (eng_b.clone(), spec.clone());
     let tb = tokio::spawn(async move { eb.run_turn(s_b, &sb, CancellationToken::new()).await });
     me.notified().await;
@@ -4500,10 +4350,7 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let prov_c = RecordingProvider::new();
     let eng_c = sidecar_engine(prov_c.clone(), spy_c.clone()).await;
     let s_c = create_root_session(&eng_c, "hya-main", "session-model", dir.path()).await;
-    eng_c
-        .admit_user_prompt(s_c, "cancel start".into())
-        .await
-        .unwrap();
+    eng_c.admit_ok(s_c, "cancel start".into()).await;
     let cancel_c = CancellationToken::new();
     let (ec, sc, cc) = (eng_c.clone(), spec.clone(), cancel_c.clone());
     let mut tc = tokio::spawn(async move { ec.run_turn(s_c, &sc, cc).await });
@@ -4605,13 +4452,7 @@ async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss()
             ..SidecarSpy::default()
         });
         let prov = Arc::new(FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "echo".into(),
-                    input: json!({}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
+            FakeStep::tool_round("echo", json!({})),
             vec![FakeStep::Finish(FinishReason::Stop)],
         ]));
         let eng = sidecar_engine(prov, spy.clone()).await;

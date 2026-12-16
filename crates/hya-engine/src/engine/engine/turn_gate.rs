@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
+use hya_domain::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -119,7 +119,7 @@ impl Drop for TurnOutcomeWatch {
 pub(crate) struct TurnGate {
     pub(super) bundle_sessions: Arc<super::bundle_sessions::BundleSessions>,
     pub(super) state: Mutex<GateState>,
-    store: SessionStore,
+    store: Arc<SessionStore>,
     grants: Arc<ScopedGrants>,
     bus: EventBus,
     next_id: AtomicU64,
@@ -127,7 +127,7 @@ pub(crate) struct TurnGate {
 }
 
 impl TurnGate {
-    pub(crate) fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
+    pub(crate) fn new(store: Arc<SessionStore>, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
         Self {
             bundle_sessions: Arc::default(),
             state: Mutex::default(),

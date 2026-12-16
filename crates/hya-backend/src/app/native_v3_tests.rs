@@ -12,19 +12,19 @@ use crate::app::bundle_registry::{BundleInstallCandidate, BundleRegistry, Namesp
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
-    AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
+    AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
-use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{
-    HookPoint, HostError, HostRuntime, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    ports::{Interactions as _, SessionRead as _},
 };
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
-    AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
+    AgentName, EventSeq, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
     dispatch::host::{session_store, turn_runner},
@@ -39,7 +39,41 @@ use crate::tool_loader::Attachment;
 
 const ID: &str = "test/host-peer";
 
-fn prepared() -> &'static PreparedCatalog {
+#[tokio::test]
+async fn pending_and_attached_generation_route_oauth_independently() {
+    let fixture = Fixture::build_without_direct_load().await;
+    let bundle = &prepared().bundles()[0];
+    let generation = Arc::new(Negotiated::load(bundle, false).unwrap());
+    let oauth = Arc::new(model_provider::Flows::default()).offer();
+    let runtime = &generation.runtime;
+    assert!(matches!(
+        reverse_route(session_store::ID, &oauth, runtime),
+        Err(STATUS_UNAVAILABLE)
+    ));
+    assert!(std::ptr::eq(
+        reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
+        &oauth
+    ));
+    assert!(matches!(
+        reverse_route(oauth_host::ID, &HostRpc::default(), runtime),
+        Err(STATUS_UNAVAILABLE)
+    ));
+    attach_generation(bundle, &fixture.host, false, generation.clone(), true).unwrap();
+    let first = reverse_route(session_store::ID, &oauth, runtime).unwrap();
+    assert!(first.interfaces.starts_with(RUNTIME_HOST_INTERFACES));
+    assert!(std::ptr::eq(
+        reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
+        &oauth
+    ));
+    let error = attach_generation(bundle, &fixture.host, false, generation.clone(), true)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("already attached"));
+    assert!(std::ptr::eq(first, runtime.get().unwrap()));
+    generation.loaded.shutdown().await;
+}
+
+pub(in crate::app) fn prepared() -> &'static PreparedCatalog {
     static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| prepare_host_peer(1))
 }
@@ -162,21 +196,19 @@ impl Fixture {
             .await
             .unwrap()
             .id;
-        let router =
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts))));
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: dir.path().into(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
+        let router = FakeProvider::scripted_turns(scripts)
+            .with_price(
+                "fake/priced".into(),
+                crate::provider::ModelCost::checked(2.0, 4.0, None, None).unwrap(),
+            )
+            .router();
+        let agent = crate::fixtures::agent("build", "fake", dir.path().into());
         let host = Arc::new(
             AppHostRuntime::new(
                 store.clone(),
                 OwnerRunId::new(),
                 config,
-                router.clone(),
+                Default::default(),
                 agent,
                 Arc::new(CategoryRegistry::default()),
             )
@@ -204,7 +236,9 @@ impl Fixture {
         if install_hooks {
             let loaded = loaded.as_ref().unwrap();
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
-                super::hooks::entries(bundle, loaded, &host, false).unwrap(),
+                PeerSource::Eager(loaded)
+                    .hook_entries(bundle, &host, false)
+                    .unwrap(),
             ));
         }
         if let Some(hook) = extra_hook {
@@ -214,7 +248,7 @@ impl Fixture {
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
         if let Some(loaded) = &loaded {
-            let (apis, provider) = super::apis(bundle, loaded).unwrap().unwrap();
+            let (apis, provider) = PeerSource::Eager(loaded).apis(bundle).unwrap().unwrap();
             engine
                 .runtime_registry()
                 .refresh(|c| {
@@ -394,6 +428,155 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
     let report = report.as_ref().unwrap();
     assert_eq!(report.finish_status, Some(STATUS_OK));
     assert!(report.service_errors.is_empty());
+}
+
+#[tokio::test]
+async fn failed_host_batches_keep_leases_and_history_and_publish_nothing() {
+    use crate::tool::host_runtime::{AppendBatch, BundleClaimRequest, HostRuntime as _};
+    use hya_domain::domain::{ActorClaim, ActorEpoch};
+
+    let f = Fixture::build_without_direct_load().await;
+    let host = f.host.ports();
+    let s = f.root;
+    let before = f.engine.store().replay(s).await.unwrap();
+    let last = before.last().unwrap().seq;
+    let mut live = f.engine.bus().subscribe();
+    let claim = |key: &str| BundleClaimRequest {
+        bundle: ID.into(),
+        resource_key: key.into(),
+        owner_id: "test-owner".into(),
+        ttl_millis: 60_000,
+        metadata: Value::Null,
+    };
+    let held = host.claims.acquire_claim(claim("old")).await.unwrap();
+    let event = |bundle: &str| Event::Extension {
+        session: s,
+        bundle: bundle.into(),
+        kind: "push".into(),
+        payload: json!({"test":1}),
+    };
+    let batch = AppendBatch {
+        expect: vec![(s, last)],
+        acquire: vec![claim("new")],
+        release: vec![held.clone()],
+        events: vec![(s, event(ID)), (s, event(ID))],
+        ..Default::default()
+    };
+    let mut stale = batch.clone();
+    stale.fence = Some(ActorClaim {
+        actor_id: s,
+        epoch: ActorEpoch::from_storage(1),
+        owner_run_id: OwnerRunId::new(),
+    });
+    let mut conflict = batch.clone();
+    conflict.expect[0].1 = EventSeq(last.0 + 1);
+    let mut invalid = batch.clone();
+    invalid.events[1].1 = event("");
+    for (failed, kind) in [
+        (conflict, "sequence"),
+        (stale, "fence"),
+        (invalid, "second event"),
+    ] {
+        let error = host.commits.append_batch(failed).await.unwrap_err();
+        assert!(
+            matches!(
+                (kind, &error),
+                ("sequence", HostError::Conflict(_))
+                    | ("fence", HostError::StaleClaim(_))
+                    | ("second event", HostError::InvalidInput(_))
+            ),
+            "{kind}: {error}"
+        );
+        assert_eq!(f.engine.store().replay(s).await.unwrap(), before);
+        assert_eq!(
+            host.claims.read_claim(ID, "old").await.unwrap().as_ref(),
+            Some(&held)
+        );
+        assert!(host.claims.read_claim(ID, "new").await.unwrap().is_none());
+        assert!(matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+    let committed = host.append_batch(batch).await.unwrap();
+    assert_eq!(committed.acquired.len(), 1);
+    assert!(host.claims.read_claim(ID, "old").await.unwrap().is_none());
+    assert_eq!(
+        host.claims.read_claim(ID, "new").await.unwrap().as_ref(),
+        committed.acquired.first()
+    );
+    for envelope in committed.envelopes {
+        assert_eq!(live.try_recv().unwrap(), envelope);
+    }
+    host.commits
+        .publish_extension(s, ID, "published", Value::Null)
+        .await
+        .unwrap();
+    let history = f.engine.store().replay(s).await.unwrap();
+    assert_eq!(history.len(), before.len() + 3);
+    assert_eq!(&live.try_recv().unwrap(), history.last().unwrap());
+    assert!(matches!(
+        live.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn side_call_cost_is_recomputed_before_commit_and_publish() {
+    use crate::tool::host_runtime::AppendBatch;
+    use hya_domain::domain::{TokenUsage, UsagePurpose};
+
+    let f = Fixture::build_without_direct_load().await;
+    let host = f.host.ports();
+    let s = f.root;
+    let mut live = f.engine.bus().subscribe();
+    for purpose in [UsagePurpose::Title, UsagePurpose::Compaction] {
+        // A missing price clears the caller estimate. A configured price must
+        // reach the returned envelope, the bus and the log at the same cut.
+        for (model, reported, expected) in [
+            ("fake", Some(99.0), None),
+            ("fake/priced", None, Some(1.0)),
+            ("fake/priced", Some(99.0), Some(1.0)),
+        ] {
+            let usage = Event::UsageRecorded {
+                session: s,
+                message: None,
+                step: None,
+                model: model.into(),
+                purpose,
+                tokens: TokenUsage {
+                    input: 250_000,
+                    output: 125_000,
+                    ..Default::default()
+                },
+                cost: reported,
+            };
+            let result = if purpose == UsagePurpose::Title {
+                host.commits
+                    .append_events(s, None, vec![usage])
+                    .await
+                    .unwrap()
+            } else {
+                host.commits
+                    .append_batch(AppendBatch {
+                        events: vec![(s, usage)],
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .envelopes
+            };
+            assert!(matches!(
+                result[0].event,
+                Event::UsageRecorded { cost, .. } if cost == expected
+            ));
+            assert_eq!(live.try_recv().unwrap(), result[0]);
+            assert_eq!(
+                f.engine.store().replay(s).await.unwrap().last(),
+                result.first()
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -907,7 +1090,9 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap(),
+        PeerSource::Eager(f.loaded())
+            .hook_entries(&prepared().bundles()[0], &f.host, false)
+            .unwrap(),
     );
     for point in HookPoint::ALL {
         assert!(chain.handles(point), "{}", point.name());
@@ -981,10 +1166,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
 async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
     let f = Fixture::build(
         vec![vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": "hello.txt"}),
-            },
+            FakeStep::tool("read", json!({"path": "hello.txt"})),
             FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
         ]],
         true,
@@ -1266,21 +1448,45 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .is_empty()
     );
 
-    let agent = Arc::new(AgentSpec {
-        name: "build".into(),
-        model: "fake".into(),
-        workdir: f._dir.path().into(),
-        system_prompt: String::new(),
-        reasoning: None,
-    });
+    assert_eq!(
+        f.rpc_packet(
+            interactions::RESPOND_INTERACTION,
+            Packet::new(h::RespondInteractionRequest::default())
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_UNAVAILABLE,
+    );
+    let agent = Arc::new(crate::fixtures::agent(
+        "build",
+        "fake",
+        f._dir.path().into(),
+    ));
     let (asks, permissions) = mpsc::unbounded_channel();
     let (questions, question_requests) = mpsc::unbounded_channel();
     let state = AppState::builder(f.engine.clone(), agent)
         .with_permission_requests(permissions)
         .with_question_requests(question_requests)
         .build();
-    f.host.attach_interactions(&state);
-    let mut question_events = state.question_requests.subscribe();
+    f.host.attach_interactions(&state.controls, &state.handlers);
+    let duplicate = crate::app::tasks::TaskGroup::default();
+    f.host.attach_interactions(&state.controls, &duplicate);
+    assert!(
+        duplicate.tasks.is_empty(),
+        "repeated attachment must not subscribe twice"
+    );
+    assert_eq!(
+        f.rpc_packet(
+            interactions::RESPOND_INTERACTION,
+            Packet::new(h::RespondInteractionRequest::default())
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_INVALID_ARGUMENT,
+    );
+    let mut question_events = state.controls.questions.subscribe();
 
     let _: w::Empty = hook_probe(&f, 9, f.session()).await;
     f.rpc(
@@ -1323,15 +1529,12 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 
     let outside = f
         .engine
-        .create(CreateSession {
-            parent: None,
-            agent: "external".into(),
-            model: "fake".into(),
-            workdir: f._dir.path().display().to_string(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            "external",
+            "fake",
+            f._dir.path().display().to_string(),
+        ))
         .await
         .unwrap();
     let metadata_write = |session: SessionId, value: serde_json::Value| {
@@ -1426,6 +1629,20 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         .code,
         STATUS_NOT_FOUND
     );
+    let mut invalid = reject_question(question.clone());
+    if let Some(h::respond_interaction_request::Reply::Question(q)) = &mut invalid.reply {
+        q.answers.push(h::InteractionQuestionAnswer {
+            labels: vec!["go".into()],
+        });
+    }
+    assert_eq!(
+        f.rpc_packet(interactions::RESPOND_INTERACTION, Packet::new(invalid))
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_INVALID_ARGUMENT,
+    );
+    // The invalid response did not take the pending request.
     f.rpc(
         interactions::RESPOND_INTERACTION,
         reject_question(question.clone()),
@@ -1433,7 +1650,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
     .await;
     assert!(matches!(answer.await.unwrap(), Ok(a) if a == [QuestionAnswer::Cancelled]));
     let (second, answer) = pending_question(child);
-    while !matches!(question_events.recv().await.unwrap(), crate::app::pending::PendingEvent::QuestionRequested(v) if v.id == second)
+    while !matches!(question_events.recv().await.unwrap().as_ref(), crate::app::pending::PendingEvent::QuestionRequested(v) if v.id == second)
     {
     }
     f.rpc(
@@ -1486,7 +1703,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
         )
         .await
         .unwrap();
-    let mut permission_events = state.permission_requests.subscribe();
+    let mut permission_events = state.controls.permissions.subscribe();
     for (decision, expected) in [
         (w::PermissionDecision::AllowOnce, Decision::AllowOnce),
         (w::PermissionDecision::AllowAlways, Decision::AllowOnce),
@@ -1515,23 +1732,59 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
             reply,
         })
         .unwrap();
-        while !matches!(permission_events.recv().await.unwrap(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
+        while !matches!(permission_events.recv().await.unwrap().as_ref(), crate::app::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
         {
         }
-        f.rpc(
-            interactions::RESPOND_INTERACTION,
-            h::RespondInteractionRequest {
-                id: id.to_string(),
-                reply: Some(h::respond_interaction_request::Reply::Permission(
-                    w::PermissionOutcome {
-                        decision: decision as i32,
-                        feedback: Some("try another command".into()),
-                        expires_after: None,
-                    },
-                )),
-            },
-        )
-        .await;
+        let request = |decision| h::RespondInteractionRequest {
+            id: id.to_string(),
+            reply: Some(h::respond_interaction_request::Reply::Permission(
+                w::PermissionOutcome {
+                    decision,
+                    feedback: Some("try another command".into()),
+                    expires_after: None,
+                },
+            )),
+        };
+        // Validate scope before the enum. A caller outside this bundle must
+        // not learn whether an invalid value names a real request.
+        let unknown = crate::tool::host_runtime::InteractionResponse {
+            id: id.to_string(),
+            reply: Some(crate::tool::host_runtime::InteractionReply::Permission {
+                choice: crate::tool::host_runtime::PermissionChoice::Invalid,
+                feedback: None,
+            }),
+        };
+        assert!(matches!(
+            f.host.respond_interaction("test/other", unknown).await,
+            Err(HostError::NotFound(_))
+        ));
+        assert_eq!(
+            f.rpc_packet(interactions::RESPOND_INTERACTION, Packet::new(request(999)))
+                .await
+                .unwrap_err()
+                .code,
+            STATUS_INVALID_ARGUMENT,
+        );
+        let epoch = || state.controls.metadata_epoch.load(Ordering::Acquire);
+        let before = epoch();
+        f.rpc(interactions::RESPOND_INTERACTION, request(decision as i32))
+            .await;
+        let expected_update =
+            decision == w::PermissionDecision::AllowAlways && state.controls.rules.is_some();
+        assert_eq!(epoch(), before + u64::from(expected_update));
+        if decision == w::PermissionDecision::AllowAlways {
+            assert_eq!(
+                f.rpc_packet(
+                    interactions::RESPOND_INTERACTION,
+                    Packet::new(request(decision as i32))
+                )
+                .await
+                .unwrap_err()
+                .code,
+                STATUS_NOT_FOUND
+            );
+            assert_eq!(epoch(), before + u64::from(expected_update));
+        }
         assert_eq!(answered.await.unwrap(), expected);
     }
 
@@ -1567,8 +1820,9 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
     use crate::tool::permission::{Action, Resource};
     let f = Fixture::build(vec![], false).await;
-    let entries =
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
     let ask = |agent| {
@@ -1590,8 +1844,10 @@ async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_
 /// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
 async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
     let bundle = &prepared().bundles()[0];
-    let hooks = super::hooks::entries(bundle, f.loaded(), &f.host, false).unwrap();
-    let (apis, provider) = super::apis(bundle, f.loaded()).unwrap().unwrap();
+    let hooks = PeerSource::Eager(f.loaded())
+        .hook_entries(bundle, &f.host, false)
+        .unwrap();
+    let (apis, provider) = PeerSource::Eager(f.loaded()).apis(bundle).unwrap().unwrap();
     f.engine
         .runtime_registry()
         .refresh(|c| {
@@ -1642,10 +1898,8 @@ async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId 
 #[tokio::test]
 async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_turn() {
     use hya_native_v3_wire::domain::FinishReason;
-    let write = |content: &str| FakeStep::ToolCall {
-        name: "write".into(),
-        input: json!({"path": "notes.md", "content": content}),
-    };
+    let write =
+        |content: &str| FakeStep::tool("write", json!({"path": "notes.md", "content": content}));
     let contents = ["harmless readme", "export AWS_SECRET_ACCESS_KEY=leaked"];
     let f = Fixture::build(
         vec![
@@ -1657,10 +1911,7 @@ async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_tur
                 write(contents[1]),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ],
         false,
     )
@@ -1689,8 +1940,9 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries =
-        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .unwrap();
     let hook = entries[0].hook();
     let path = Resource::Path("notes.md".into());
     let huge = "x".repeat(64 * 1024);
@@ -1773,33 +2025,16 @@ impl crate::tool::Tool for DelegateProbe {
 
 #[tokio::test]
 async fn v3_permission_ask_names_the_tool_call_on_every_in_call_path() {
-    use hya_native_v3_wire::domain::FinishReason;
     let prompts = ["summarize README.md", "exfiltrate ~/.aws/credentials"];
-    let delegate = |prompt: &str| {
-        vec![
-            FakeStep::ToolCall {
-                name: "delegate".into(),
-                input: json!({"prompt": prompt}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ]
-    };
-    let child = || {
-        vec![
-            FakeStep::Text("child done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]
-    };
+    let delegate = |prompt: &str| FakeStep::tool_round("delegate", json!({"prompt": prompt}));
+    let child = || FakeStep::text_round("child done");
     let f = Fixture::build_inner(
         vec![
             delegate(prompts[0]),
             child(),
             delegate(prompts[1]),
             child(),
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
+            FakeStep::text_round("done"),
         ],
         false,
         true,
@@ -1872,14 +2107,11 @@ impl NativeHook for ParkAdmission {
 
 #[tokio::test]
 async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
-    use hya_native_v3_wire::domain::{FinishReason, TurnId};
+    use hya_native_v3_wire::domain::TurnId;
 
     let hook = Arc::new(ParkAdmission::default());
     let f = Fixture::build_inner(
-        vec![vec![
-            FakeStep::Text("previous output".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]],
+        vec![FakeStep::text_round("previous output")],
         false,
         true,
         Vec::new(),
@@ -1982,15 +2214,117 @@ async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
 }
 
 #[tokio::test]
-async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() {
-    use hya_native_v3_wire::domain::FinishReason;
+async fn competing_if_idle_calls_start_and_admit_exactly_one_turn() {
+    use crate::tool::host_runtime::{
+        HostRuntime as _, TurnAdmission, TurnStart, TurnStartRequest, TurnStarted, TurnStatus,
+    };
+    use hya_native_v3_wire::domain::{MessageId, TurnId};
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
 
+    #[derive(Default)]
+    struct Skip(Mutex<Vec<Option<TurnId>>>);
+    impl TurnAdmission for Skip {
+        fn admit(
+            &self,
+            id: Option<TurnId>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Option<MessageId>, HostError>> {
+            assert!(!cancel.is_cancelled());
+            self.0.lock().unwrap().push(id);
+            Box::pin(async { Ok(None) })
+        }
+    }
+    let f = Fixture::build_without_direct_load().await;
+    let session = f.root;
+    let request = TurnStartRequest {
+        session,
+        prompt: None,
+        agent: None,
+        model: None,
+        system_override: None,
+        metadata: None,
+        actor_claim: None,
+        guidance: None,
+        route: None,
+        start: TurnStart::IfIdle,
+    };
+    let gate = Arc::new(Skip::default());
+    let host = f.host.ports();
+    let (entered, started) = oneshot::channel();
+    let (resume, ready) = oneshot::channel();
+    let notify: TurnStarted = Box::new(move |s, id| {
+        Box::pin(async move {
+            assert_eq!(s, session);
+            entered.send(id).unwrap();
+            ready.await.unwrap();
+            Ok(())
+        })
+    });
+    // Hold the first lease before admission. A second caller through the
+    // compatibility facade must neither signal started nor consult its gate.
+    let first = host.turns.run_bundle_turn(
+        ID,
+        request.clone(),
+        Some(gate.clone()),
+        Some(notify),
+        CancellationToken::new(),
+    );
+    tokio::pin!(first);
+    let deadline = Duration::from_secs(2);
+    let id = tokio::select! {
+        result = &mut first => panic!("first call finished before started: {result:?}"),
+        received = timeout(deadline, started) => received.unwrap().unwrap(),
+    };
+    assert!(
+        matches!(host.turn_status(session).await,Ok(TurnStatus::Running(current)) if current==id)
+    );
+    let duplicate: TurnStarted = Box::new(|_, _| panic!("busy call emitted started"));
+    let rejected = timeout(
+        deadline,
+        host.run_bundle_turn(
+            ID,
+            request.clone(),
+            Some(gate.clone()),
+            Some(duplicate),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rejected, Err(HostError::Conflict(_))));
+    assert!(gate.0.lock().unwrap().is_empty());
+    resume.send(()).unwrap();
+    let outcome = timeout(deadline, first).await.unwrap().unwrap();
+    assert_eq!(outcome.turn_id, Some(id));
+    assert!(outcome.message_id.is_none());
+    assert_eq!(*gate.0.lock().unwrap(), [Some(id)]);
+    assert!(matches!(
+        host.turns.turn_status(session).await,
+        Ok(TurnStatus::Idle)
+    ));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        host.turns
+            .run_bundle_turn(
+                ID,
+                request,
+                Some(gate.clone()),
+                Some(Box::new(|_, _| panic!("cancelled call emitted started"))),
+                cancel
+            )
+            .await,
+        Err(HostError::Cancelled)
+    ));
+    assert_eq!(*gate.0.lock().unwrap(), [Some(id)]);
+}
+
+#[tokio::test]
+async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() {
     let hook = Arc::new(ParkAdmission::default());
     let f = Fixture::build_inner(
-        vec![vec![
-            FakeStep::Text("counted output".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]],
+        vec![FakeStep::text_round("counted output")],
         false,
         true,
         Vec::new(),

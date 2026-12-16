@@ -1,12 +1,12 @@
 use crate::core_kernel::CoreError;
 use crate::store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
-use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId};
+use hya_domain::domain::{ActorClaim, Envelope, Event, SessionId};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 pub(crate) fn claim_to_bundle(c: &ActorClaim) -> BundleClaim {
     BundleClaim {
-        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+        bundle: hya_domain::domain::SESSION_FENCE_CLAIMS.into(),
         claim_key: c.actor_id.to_string(),
         owner: c.owner_run_id.as_uuid().to_string(),
         epoch: c.epoch.get(),
@@ -173,7 +173,7 @@ fn tool_result_events(
 ) -> Result<(Vec<FileBlob>, SessionEvents), CoreError> {
     let (mut blobs, mut events, mut seen, mut obs) =
         (Vec::new(), Vec::new(), HashSet::new(), BTreeMap::new());
-    let flush = |obs: &mut BTreeMap<String, hya_native_v3_wire::domain::event::FileStamp>,
+    let flush = |obs: &mut BTreeMap<String, hya_domain::domain::event::FileStamp>,
                  events: &mut SessionEvents| {
         if let Some(ev) = crate::core_kernel::kernel::file_snapshot::observation(
             s,
@@ -327,7 +327,7 @@ async fn append_durably(
 mod tests {
     use super::*;
     use crate::store::{ExitDrainReport, StoreHealth, WriteQueueConfig};
-    use hya_native_v3_wire::domain::{
+    use hya_domain::domain::{
         FileChange, FileState, MessageId, OwnerRunId, ToolCallId, event::FileStamp,
     };
     use std::num::{NonZeroU16, NonZeroU32};
@@ -365,10 +365,7 @@ mod tests {
                 },
             ],
             staged: if stage {
-                vec![Event::SessionTitled {
-                    session,
-                    title: "barrier".into(),
-                }]
+                vec![crate::events::title(session, "barrier".into())]
             } else {
                 vec![]
             },
@@ -397,37 +394,25 @@ mod tests {
         let store = SessionStore::connect(dir.path().join("test.db").to_str().unwrap())
             .await
             .unwrap();
-        let seed = Event::SessionTitled {
-            session,
-            title: "seed".into(),
-        };
+        let seed = crate::events::title(session, "seed".into());
         assert_eq!(store.append_event(session, &seed).await.unwrap().0.0, 1);
         let first = || ToolResultBatch {
             blobs: vec![("snapshot".into(), b"before".to_vec())],
-            events: vec![Event::SessionTitled {
-                session,
-                title: "first".into(),
-            }],
-            staged: vec![Event::SessionTitled {
-                session: other,
-                title: "staged".into(),
-            }],
+            events: vec![crate::events::title(session, "first".into())],
+            staged: vec![crate::events::title(other, "staged".into())],
         };
         let second = || ToolResultBatch {
             blobs: Vec::new(),
-            events: vec![Event::SessionTitled {
-                session,
-                title: "second".into(),
-            }],
+            events: vec![crate::events::title(session, "second".into())],
             staged: Vec::new(),
         };
         let mut invalid = second();
-        invalid.staged.push(Event::Extension {
-            session: other,
-            bundle: "".into(),
-            kind: "invalid".into(),
-            payload: Value::Null,
-        });
+        invalid.staged.push(crate::events::extension(
+            other,
+            "".into(),
+            "invalid".into(),
+            Value::Null,
+        ));
         assert!(matches!(
             store
                 .commit_tool_results(None, session, vec![first(), invalid])
@@ -462,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn permission_commits_use_guarded_writes_and_publish_only_after_success() {
-        use hya_native_v3_wire::domain::permission::{
+        use hya_domain::domain::permission::{
             PermissionGrant, PermissionGrantScope, PermissionSource,
         };
 
@@ -474,7 +459,7 @@ mod tests {
         let owner = OwnerRunId::new();
         let lease = store
             .acquire_bundle_claim(
-                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                hya_domain::domain::SESSION_FENCE_CLAIMS,
                 &session.to_string(),
                 &owner.as_uuid().to_string(),
                 None,
@@ -485,7 +470,7 @@ mod tests {
         let claim = ActorClaim {
             actor_id: session,
             owner_run_id: owner,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_domain::domain::ActorEpoch::from_storage(lease.epoch),
         };
         let event = Event::PermissionGrantIssued {
             session: parent,
@@ -540,7 +525,7 @@ mod tests {
         let owner = OwnerRunId::new();
         let lease = store
             .acquire_bundle_claim(
-                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                hya_domain::domain::SESSION_FENCE_CLAIMS,
                 &session.to_string(),
                 &owner.as_uuid().to_string(),
                 None,
@@ -551,7 +536,7 @@ mod tests {
         let claim = ActorClaim {
             actor_id: session,
             owner_run_id: owner,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_domain::domain::ActorEpoch::from_storage(lease.epoch),
         };
         const ROUNDS: usize = 12;
         let title = || Event::SessionTitled {

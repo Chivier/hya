@@ -12,7 +12,7 @@ use std::{
     task::Poll,
 };
 
-use hya_native_v3_wire::domain::{PermissionRequestId, ToolCallId};
+use hya_domain::domain::{PermissionRequestId, ToolCallId};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 

@@ -3,9 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::test_store::TestLog as _;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use hya_backend::store::{SessionStore, StoreError};
 use hya_native_v3_wire::domain::{
@@ -14,25 +14,9 @@ use hya_native_v3_wire::domain::{
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 fn temp_db() -> String {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join(format!(
-            "hya-project-{nanos}-{}-{id}.db",
-            std::process::id()
-        ))
+    crate::common::fixture_path!("hya-project-{nanos}-{pid}-{id}.db")
         .to_string_lossy()
         .into_owned()
-}
-
-fn remove_db(path: &str) {
-    for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
-        let _ = std::fs::remove_file(format!("{path}{suffix}"));
-    }
 }
 
 fn roots(paths: &[&str]) -> Vec<String> {
@@ -51,7 +35,7 @@ async fn create_session(
 ) -> SessionId {
     let session = SessionId::new();
     store
-        .append_event(
+        .append_ok(
             session,
             &Event::SessionCreated {
                 session,
@@ -63,8 +47,7 @@ async fn create_session(
                 kind,
             },
         )
-        .await
-        .unwrap();
+        .await;
     session
 }
 
@@ -291,15 +274,14 @@ async fn delete_project_enforces_live_session_guard_and_sqlite_root_cascade() {
 
     // Archived or deleted sessions do not block project deletion.
     store
-        .append_event(
+        .append_ok(
             s1,
             &Event::SessionArchived {
                 session: s1,
                 archived: serde_json::Number::from(1_700_000_000_000_i64),
             },
         )
-        .await
-        .unwrap();
+        .await;
     assert!(store.delete_project(p_archived.id).await.unwrap());
     assert_eq!(store.get_project(p_archived.id).await.unwrap(), None);
     assert!(!store.delete_project(p_archived.id).await.unwrap());
@@ -316,7 +298,7 @@ async fn delete_project_enforces_live_session_guard_and_sqlite_root_cascade() {
         .unwrap();
     assert_eq!(left, 0, "ON DELETE CASCADE removes the roots");
     pool.close().await;
-    remove_db(&path);
+    super::remove_db(&path);
 }
 
 #[tokio::test]
@@ -412,7 +394,7 @@ async fn ensure_project_for_path_concurrent_calls_produce_one_project() {
         1
     );
     drop(store);
-    remove_db(&db);
+    super::remove_db(&db);
 }
 
 fn files_changed(session: SessionId, path: &str, before: FileState) -> Event {
@@ -466,9 +448,8 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
     let cutoff = hya_native_v3_wire::domain::now_millis();
     tick().await;
     store
-        .append_event(b, &files_changed(b, "/first/shared", stored()))
-        .await
-        .unwrap();
+        .append_ok(b, &files_changed(b, "/first/shared", stored()))
+        .await;
 
     // Scoping, newest-first order, and last-writer ownership.
     let rows = store

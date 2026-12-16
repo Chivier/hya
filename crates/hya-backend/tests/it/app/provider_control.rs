@@ -7,20 +7,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use http_body_util::BodyExt;
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use crate::app::support::{self, EnvVarGuard, env_lock};
+use crate::server::support::http;
 
 #[derive(Default)]
 struct Seen {
@@ -199,31 +197,17 @@ async fn app_with_kinds(
 }
 
 async fn send(app: &axum::Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
-    let body = if body.is_null() {
-        Body::empty()
-    } else {
-        Body::from(body.to_string())
-    };
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let (status, bytes) = http::request_bytes(app, method, uri, &[], body).await;
     let json = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap()
     };
     (status, json)
+}
+
+async fn ok(app: &axum::Router, method: Method, uri: &str, body: Value) -> Value {
+    http::expect_ok(send(app, method, uri, body).await)
 }
 
 fn model<'a>(provider: &'a Value, id: &str) -> Option<&'a Value> {
@@ -270,15 +254,10 @@ impl hya_backend::provider::ProviderAuthFlow for NoLoginFlow {
 
 #[tokio::test]
 async fn provider_list_carries_registered_kinds_without_aliases() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_list_kinds",
-        "app::provider_control::provider_list_carries_registered_kinds_without_aliases",
-        provider_list_carries_registered_kinds_without_aliases_inner,
-    )
-    .await;
-}
-
-async fn provider_list_carries_registered_kinds_without_aliases_inner() {
+    crate::common::isolate!(
+        provider_list_carries_registered_kinds_without_aliases,
+        Some("app_provider_control_list_kinds")
+    );
     let _lock = env_lock().await;
     let _env = env("protocols", None);
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
@@ -302,8 +281,7 @@ async fn provider_list_carries_registered_kinds_without_aliases_inner() {
     let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
 
-    let (status, body) = send(&app, Method::GET, "/v2/providers", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::GET, "/v2/providers", Value::Null).await;
     let stub = "stub protocol (OpenAI Chat wire)";
     assert_eq!(
         body["protocols"],
@@ -317,15 +295,10 @@ async fn provider_list_carries_registered_kinds_without_aliases_inner() {
 
 #[tokio::test]
 async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_upsert_live",
-        "app::provider_control::upsert_fetches_models_saves_keys_and_edits_models_live",
-        upsert_fetches_models_saves_keys_and_edits_models_live_inner,
-    )
-    .await;
-}
-
-async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
+    crate::common::isolate!(
+        upsert_fetches_models_saves_keys_and_edits_models_live,
+        Some("app_provider_control_upsert_live")
+    );
     let _lock = env_lock().await;
     let env = env("upsert", None);
     let (base_url, fake) = fake_provider().await;
@@ -334,14 +307,13 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     let (app, state) = app(offline).await;
     let mut updates = state.subscribe_catalog_updates();
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": " openai ", "baseUrl": base_url, "apiKey": " sk-first "}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["discovery"]["ok"], true);
     assert_eq!(body["discovery"]["modelCount"], 2);
     let provider = &body["provider"];
@@ -382,14 +354,13 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     }
 
     // Model probe runs through the live route with the saved key.
-    let (status, probe) = send(
+    let probe = ok(
         &app,
         Method::POST,
         "/v2/providers/gw/test",
         json!({"modelId": "alpha"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{probe}");
     assert_eq!(probe["ok"], true);
     assert_eq!(probe["text"], "h");
     assert_eq!(probe["finishReason"], "length");
@@ -406,14 +377,13 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     }
 
     // Endpoint change without apiKey preserves the saved credential.
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": "openai", "baseUrl": new_url}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["provider"]["summary"]["keySource"], "saved");
     assert_eq!(
         new_endpoint.seen.lock().unwrap().model_list_auth,
@@ -421,14 +391,13 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     );
 
     // Replacing and removing keys applies live without restart.
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/auth/gw",
         json!({"apiKey": "sk-second"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["discovery"]["modelCount"], 2);
     assert_eq!(
         new_endpoint
@@ -470,8 +439,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
         r#"{"gw":{"2":{"oauth_type":"chatgpt-plan","client_id":"saved-client"}}}"#,
     )
     .unwrap();
-    let (status, body) = send(&app, Method::DELETE, "/v2/auth/gw", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::DELETE, "/v2/auth/gw", Value::Null).await;
     assert_eq!(body["provider"]["summary"]["keySource"], "none");
     assert_eq!(
         body["provider"]["summary"]["auth"],
@@ -491,8 +459,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
         json!({})
     );
     assert!(model(&body["provider"], "alpha").is_none());
-    let (status, body) = send(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null).await;
     assert_eq!(body["discovery"]["modelCount"], 2);
     assert_eq!(
         send(
@@ -511,66 +478,61 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     );
 
     // Model override, patch, clear, bare entry, delete, and refresh.
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw/models",
         json!({"modelId": "alpha", "displayName": "Alpha (mine)", "outputLimit": 1024}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     let alpha = model(&body["provider"], "alpha").unwrap();
     assert_eq!(alpha["source"], "override");
     assert_eq!(alpha["contextLimit"], "64000");
     assert_eq!(alpha["outputLimit"], "1024");
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw/models",
         json!({"modelId": "alpha", "contextLimit": 32000}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     let alpha = model(&body["provider"], "alpha").unwrap();
     assert_eq!(alpha["displayName"], "Alpha (mine)");
     assert_eq!(alpha["contextLimit"], "32000");
     assert_eq!(alpha["outputLimit"], "1024");
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw/models",
         json!({"modelId": "alpha", "displayName": "", "outputLimit": 0}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         model(&body["provider"], "alpha").unwrap()["displayName"],
         "Alpha"
     );
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw/models",
         json!({"modelId": "bare/m"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         model(&body["provider"], "bare/m").unwrap()["source"],
         "config"
     );
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::DELETE,
         "/v2/providers/gw/models?modelId=alpha",
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         model(&body["provider"], "alpha").unwrap()["source"],
         "remote"
@@ -587,8 +549,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
         StatusCode::NOT_FOUND
     );
 
-    let (status, body) = send(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null).await;
     assert_eq!(body["discovery"]["modelCount"], 2);
     let (status, list) = send(&app, Method::GET, "/v2/providers", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
@@ -610,15 +571,10 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
 
 #[tokio::test]
 async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_failed_fetches",
-        "app::provider_control::failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected",
-        failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner,
-    )
-    .await;
-}
-
-async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
+    crate::common::isolate!(
+        failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected,
+        Some("app_provider_control_failed_fetches")
+    );
     let _lock = env_lock().await;
     let env = env(
         "failures",
@@ -628,14 +584,13 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
     let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _state) = app(offline).await;
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": "anthropic", "baseUrl": "http://127.0.0.1:9/v1"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["discovery"].get("ok").is_none());
     assert!(
         body["discovery"]["errorMessage"]
@@ -643,14 +598,13 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
             .is_some_and(|m| !m.is_empty())
     );
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/rejected",
         json!({"kind": "openai", "baseUrl": base_url, "apiKey": "bad-key"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["discovery"]["result"], "auth_rejected");
     assert_eq!(
         body["provider"]["summary"]["auth"],
@@ -699,15 +653,10 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
 
 #[tokio::test]
 async fn deferred_discovery_publishes_one_global_catalog_notice() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_deferred_discovery",
-        "app::provider_control::deferred_discovery_publishes_one_global_catalog_notice",
-        deferred_discovery_publishes_one_global_catalog_notice_inner,
-    )
-    .await;
-}
-
-async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
+    crate::common::isolate!(
+        deferred_discovery_publishes_one_global_catalog_notice,
+        Some("app_provider_control_deferred_discovery")
+    );
     let _lock = env_lock().await;
     let (base_url, endpoint) = fake_provider().await;
     let files = env(
@@ -727,14 +676,13 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
         .unwrap();
     let router = hya_backend::server::router(runtime.app_state().clone());
     // Both entries are pending. A startup job must not revive a deleted provider.
-    let (status, body) = send(
+    let body = ok(
         &router,
         Method::DELETE,
         "/v2/providers/retired",
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["removed"], true);
     let mut notices = runtime.app_state().subscribe_catalog_updates();
     assert!(endpoint.seen.lock().unwrap().model_list_auth.is_empty());
@@ -750,8 +698,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     assert!(notice["properties"].get("projectId").is_none());
     assert!(notice["properties"]["generation"].as_u64().is_some());
     assert_eq!(notice["properties"]["bundlesChanged"], json!(false));
-    let (status, body) = send(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
     assert!(model(&body, "alpha").is_some(), "{body}");
     let (status, body) = send(&router, Method::GET, "/v2/providers/retired", Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -785,15 +732,10 @@ fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
 
 #[tokio::test]
 async fn offline_account_switch_uses_the_active_accounts_catalog() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_offline_account_switch",
-        "app::provider_control::offline_account_switch_uses_the_active_accounts_catalog",
-        offline_account_switch_uses_the_active_accounts_catalog_inner,
-    )
-    .await;
-}
-
-async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
+    crate::common::isolate!(
+        offline_account_switch_uses_the_active_accounts_catalog,
+        Some("app_provider_control_offline_account_switch")
+    );
     use hya_backend::app::{auth, config};
 
     let _lock = env_lock().await;
@@ -838,14 +780,13 @@ async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
         let kinds = Arc::clone(&kinds);
         async move {
             let (app, _) = app_with_kinds(router, kinds).await;
-            let (status, body) = send(
+            let body = ok(
                 &app,
                 Method::POST,
                 "/v2/providers/gateway/refresh",
                 Value::Null,
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
             assert!(model(&body["provider"], id).is_some(), "{body}");
         }
     };
@@ -896,15 +837,10 @@ async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
 
 #[tokio::test]
 async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_model_cache",
-        "app::provider_control::model_cache_restores_metadata_merges_pinned_and_queues_miss",
-        model_cache_restores_metadata_merges_pinned_and_queues_miss_inner,
-    )
-    .await;
-}
-
-async fn model_cache_restores_metadata_merges_pinned_and_queues_miss_inner() {
+    crate::common::isolate!(
+        model_cache_restores_metadata_merges_pinned_and_queues_miss,
+        Some("app_provider_control_model_cache")
+    );
     use hya_backend::provider::ModelCatalogSource as S;
 
     let _lock = env_lock().await;
@@ -1037,15 +973,10 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss_inner() {
 
 #[tokio::test]
 async fn listing_models_reloads_standalone_declarations_and_removals() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_listing_models",
-        "app::provider_control::listing_models_reloads_standalone_declarations_and_removals",
-        listing_models_reloads_standalone_declarations_and_removals_inner,
-    )
-    .await;
-}
-
-async fn listing_models_reloads_standalone_declarations_and_removals_inner() {
+    crate::common::isolate!(
+        listing_models_reloads_standalone_declarations_and_removals,
+        Some("app_provider_control_listing_models")
+    );
     let _lock = env_lock().await;
     let env = env("live-reload", None);
     let (offline, _) = hya_backend::app::offline_router(None);
@@ -1061,8 +992,7 @@ api_key = "test"
     )
     .unwrap();
 
-    let (status, body) = send(&app, Method::GET, "/v2/models", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::GET, "/v2/models", Value::Null).await;
     let row = body["models"]
         .as_array()
         .unwrap()
@@ -1078,8 +1008,7 @@ api_key = "test"
     assert!(snapshot.router().resolve(&model).is_some());
 
     std::fs::remove_file(path).unwrap();
-    let (status, body) = send(&app, Method::GET, "/v2/models", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::GET, "/v2/models", Value::Null).await;
     assert_eq!(body["models"][0]["id"], "hya/offline");
     assert!(
         state
@@ -1093,15 +1022,10 @@ api_key = "test"
 
 #[tokio::test]
 async fn provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_types_and_remove",
-        "app::provider_control::provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed",
-        provider_types_and_remove_inner,
-    )
-    .await;
-}
-
-async fn provider_types_and_remove_inner() {
+    crate::common::isolate!(
+        provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed,
+        Some("app_provider_control_types_and_remove")
+    );
     let _lock = env_lock().await;
     let env = env("types", None);
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
@@ -1117,8 +1041,7 @@ async fn provider_types_and_remove_inner() {
     let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
 
-    let (status, body) = send(&app, Method::GET, "/v2/auth/provider-types", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::GET, "/v2/auth/provider-types", Value::Null).await;
     let types = body["types"].as_array().unwrap();
     let ids: Vec<&str> = types.iter().filter_map(|t| t["id"].as_str()).collect();
     // Presets whose protocol is registered (`openai` is core), not those
@@ -1186,16 +1109,14 @@ async fn provider_types_and_remove_inner() {
 
     for id in ["logins", "provider-types"] {
         let path = format!("/v2/auth/{id}");
-        let (status, body) = send(&app, Method::PUT, &path, json!({"apiKey":"fixture"})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let _body = ok(&app, Method::PUT, &path, json!({"apiKey":"fixture"})).await;
         assert_eq!(
             hya_backend::app::auth::load_token_in(&env.auth, id)
                 .unwrap()
                 .as_deref(),
             Some("fixture")
         );
-        let (status, body) = send(&app, Method::DELETE, &path, Value::Null).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let _body = ok(&app, Method::DELETE, &path, Value::Null).await;
         assert!(
             hya_backend::app::auth::load_token_in(&env.auth, id)
                 .unwrap()
@@ -1204,21 +1125,19 @@ async fn provider_types_and_remove_inner() {
     }
 
     // Add a provider with a key, then remove it with the key.
-    let (status, body) = send(
+    let _body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": "openai", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "sk-test"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         std::fs::read_to_string(env.config.with_file_name("models.toml"))
             .unwrap()
             .contains("[providers.gw]")
     );
-    let (status, body) = send(&app, Method::DELETE, "/v2/providers/gw", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = ok(&app, Method::DELETE, "/v2/providers/gw", Value::Null).await;
     assert_eq!(body["removed"], true);
     assert!(
         !std::fs::read_to_string(env.config.with_file_name("models.toml"))
@@ -1242,15 +1161,10 @@ async fn provider_types_and_remove_inner() {
 
 #[tokio::test]
 async fn upsert_proxy_routes_discovery_shows_redacted_and_is_removable() {
-    crate::common::run_isolated_subproc(
-        "app_provider_control_proxy",
-        "app::provider_control::upsert_proxy_routes_discovery_shows_redacted_and_is_removable",
-        upsert_proxy_inner,
-    )
-    .await;
-}
-
-async fn upsert_proxy_inner() {
+    crate::common::isolate!(
+        upsert_proxy_routes_discovery_shows_redacted_and_is_removable,
+        Some("app_provider_control_proxy")
+    );
     let _lock = env_lock().await;
     let env = env("proxy", None);
     // The fake provider stands in for the proxy: it answers `GET /v1/models`
@@ -1266,14 +1180,13 @@ async fn upsert_proxy_inner() {
     let (app, _) = app(offline).await;
     let url = "http://upstream.invalid:9/v1";
 
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": "openai", "baseUrl": url, "proxy": proxy}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["discovery"]["ok"], true, "{body}");
     assert_eq!(body["discovery"]["modelCount"], 2);
     assert_eq!(fake.seen.lock().unwrap().model_list_auth.len(), 1);
@@ -1289,14 +1202,13 @@ async fn upsert_proxy_inner() {
     );
 
     // Absent keeps it.
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": "openai", "baseUrl": url}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["discovery"]["ok"], true, "{body}");
     assert!(
         std::fs::read_to_string(&models_toml)
@@ -1321,14 +1233,13 @@ async fn upsert_proxy_inner() {
     );
 
     // Empty removes it, and the unreachable host is then unreachable.
-    let (status, body) = send(
+    let body = ok(
         &app,
         Method::PUT,
         "/v2/providers/gw",
         json!({"kind": "openai", "baseUrl": url, "proxy": ""}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["discovery"]["result"], "unavailable", "{body}");
     assert_eq!(body["provider"]["summary"]["proxy"], Value::Null);
     assert!(

@@ -124,7 +124,7 @@ async fn bundle_api_state() -> AppState {
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(Vec::new())))),
+        FakeProvider::scripted_turns(Vec::new()).router(),
         runtime,
         perm,
         EventBus::default(),

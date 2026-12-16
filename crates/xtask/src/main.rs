@@ -13,6 +13,13 @@ mod gen_api;
 mod gen_native;
 #[cfg(feature = "codegen")]
 mod gen_plugin;
+// Both adapters ship as independent packages. Only the wire and JSON-RPC
+// transport are shared in the checkout.
+mod adapters {
+    pub const BUN: &str = "crates/hya-plugin-bun/adapter";
+    pub const CLAUDE: &str = "crates/hya-plugin-claude/adapter";
+    pub const SHARED: [&str; 3] = ["wire.gen", "protocol", "stdio"];
+}
 mod matrix_check;
 mod package_abi_v3_sdk;
 mod package_bundle;

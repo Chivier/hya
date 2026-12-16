@@ -9,11 +9,11 @@ use crate::app::config::user_settings::{self as us, Edit, FileSnapshot, UserFile
 use crate::server::ServerState;
 use crate::server::v2::{V2Error, ep};
 
-ep!(get get_settings(st) -> pb::SettingsState {
+ep!(get_settings(st) -> pb::SettingsState {
     state(&st).await?
 });
 
-ep!(json update_settings(st, req: pb::UpdateSettingsRequest) -> pb::SettingsState {
+ep!(update_settings(st, json req: pb::UpdateSettingsRequest) -> pb::SettingsState {
     let file = match pb::SettingsFile::try_from(req.file) {
         Ok(pb::SettingsFile::Config) => UserFile::Config,
         Ok(pb::SettingsFile::Permissions) => UserFile::Permissions,

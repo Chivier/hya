@@ -9,11 +9,11 @@
 //! turn runs. `open_assistant_message` and the temporary-grant partial
 //! indexes identify candidates without scanning historical event rows.
 
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::HashSet;
 
-use hya_native_v3_wire::domain::permission::{PermissionGrantScope, PermissionRevocation};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::permission::{PermissionGrantScope, PermissionRevocation};
+use hya_domain::domain::{
     Envelope, Event, FinishCause, FinishReason, OwnerRunId, PartProjection, Projection, Role,
     SessionId, ToolPartState,
 };
@@ -300,22 +300,12 @@ mod tests {
                 .append_events(
                     session,
                     vec![
-                        Event::SessionCreated {
+                        crate::events::project_session(session, None, "build", "fake", "/tmp"),
+                        crate::events::started(
                             session,
-                            parent: None,
-                            project: None,
-                            kind: hya_native_v3_wire::domain::SessionKind::Project,
-                            agent: "build".into(),
-                            model: "fake".into(),
-                            workdir: "/tmp".into(),
-                        },
-                        Event::MessageStarted {
-                            session,
-                            message: hya_native_v3_wire::domain::MessageId::new(),
-                            role: Role::Assistant,
-                            agent: None,
-                            model: None,
-                        },
+                            hya_domain::domain::MessageId::new(),
+                            Role::Assistant,
+                        ),
                     ],
                 )
                 .await

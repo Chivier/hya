@@ -2,12 +2,13 @@
 
 use super::{CreateSession, SessionEngine};
 use crate::core_kernel::CoreError;
-use crate::engine::{AgentSpec, EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
+use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
+use crate::fixtures::TestTurn as _;
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Event, FinishReason, ModelRef, ProjectId, Projection, SessionId, SessionKind,
 };
 use serde_json::json;
@@ -165,18 +166,12 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
     }
     let file = more.join("file");
     std::fs::write(&file, "before").unwrap();
-    let read = || FakeStep::ToolCall {
-        name: "read".into(),
-        input: json!({"path": file}),
-    };
+    let read = || FakeStep::tool("read", json!({"path": file}));
     let done = || FakeStep::Finish(FinishReason::ToolCalls);
     let provider = FakeProvider::scripted_turns(vec![
         vec![read(), done()],
         vec![
-            FakeStep::ToolCall {
-                name: "write".into(),
-                input: json!({"path": file, "content": "after"}),
-            },
+            FakeStep::tool("write", json!({"path": file, "content": "after"})),
             done(),
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
@@ -207,13 +202,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
         .create(spec(&cwd, Some(project), vec![]))
         .await
         .unwrap();
-    let agent = AgentSpec {
-        name: AgentName::new("hya-main"),
-        model: ModelRef::new("fake"),
-        system_prompt: String::new(),
-        workdir: cwd,
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent("hya-main", "fake", cwd);
     engine
         .set_permission_mode(root, "acceptEdits")
         .await
@@ -224,9 +213,8 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
             engine.set_additional_roots(root, vec![]).await.unwrap();
         }
         engine
-            .admit_user_prompt(turn, "read or update the file".into())
-            .await
-            .unwrap();
+            .admit_ok(turn, "read or update the file".into())
+            .await;
         let result = engine.run_turn(turn, &agent, CancellationToken::new());
         tokio::pin!(result);
         let count = tokio::time::timeout(Duration::from_secs(5), async {
@@ -255,7 +243,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
 async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
     use crate::tool::{GrantScope, Invocation, Mode, Resource, ToolPermission};
-    use hya_native_v3_wire::domain::ToolCallId;
+    use hya_domain::domain::ToolCallId;
 
     let engine = super::read_in_code_tests::engine().await;
     let dir = tempfile::tempdir().unwrap();
@@ -411,15 +399,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
     }
     let secret = private.join("secret");
     std::fs::write(&secret, "SECRET").unwrap();
-    let read = || {
-        vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": secret}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ]
-    };
+    let read = || FakeStep::tool_round("read", json!({"path": secret}));
     let stop = || vec![FakeStep::Finish(FinishReason::Stop)];
     let provider = FakeProvider::scripted_turns(vec![read(), stop(), read(), stop()]);
     let (engine, mut asks) = engine_on(
@@ -459,18 +439,9 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
         std::fs::remove_dir(root).unwrap();
         std::os::unix::fs::symlink(&private, root).unwrap();
     }
-    let agent = AgentSpec {
-        name: AgentName::new("hya-main"),
-        model: ModelRef::new("fake"),
-        system_prompt: String::new(),
-        workdir: cwd.clone(),
-        reasoning: None,
-    };
+    let agent = crate::fixtures::agent("hya-main", "fake", cwd.clone());
     for session in [nested, single] {
-        engine
-            .admit_user_prompt(session, "read the file".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "read the file".into()).await;
         let result = engine.run_turn(session, &agent, CancellationToken::new());
         tokio::pin!(result);
         let mut seen = Vec::new();
@@ -502,7 +473,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
 async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
     use crate::tool::{Invocation, Mode, Resource, ToolPermission};
-    use hya_native_v3_wire::domain::ToolCallId;
+    use hya_domain::domain::ToolCallId;
 
     let engine = super::read_in_code_tests::engine().await;
     let dir = tempfile::tempdir().unwrap();

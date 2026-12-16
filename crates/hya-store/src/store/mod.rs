@@ -1,5 +1,5 @@
 //! `hya-store` — SQLite event log + replay; projection folded on read via the
-//! shared `hya_native_v3_wire::domain::Projection` reducer (one reducer, no SQL/reducer
+//! shared `hya_domain::domain::Projection` reducer (one reducer, no SQL/reducer
 //! divergence). Folds are cached in-process and as durable snapshots
 //! (`projection_cache`), a pure cache of that reducer: a read folds only the
 //! events after the cached projection and always equals a full replay.
@@ -36,9 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis,
-};
+use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis};
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
@@ -60,7 +58,7 @@ pub use durable_write::{ClaimRequest, GuardedAppend};
 pub use error::StoreError;
 pub use file_blob::FileBlob;
 pub use handoff::PendingResume;
-pub use hya_native_v3_wire::domain::OwnerRunId;
+pub use hya_domain::domain::OwnerRunId;
 pub use migration_compat::{EVENT_CODEC_VERSION, MigrationCompat};
 pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
@@ -81,7 +79,7 @@ pub use writer_handoff::{DelegatedWriteTransport, HandoffQuiesceGuard};
 /// SQLite-backed session event log, bundle storage/claims, and related tables.
 ///
 /// Construct with [`SessionStore::connect`] (file) or [`SessionStore::connect_memory`].
-/// Projection is folded on read via `hya_native_v3_wire::domain::Projection` — there is no separate
+/// Projection is folded on read via `hya_domain::domain::Projection` — there is no separate
 /// materialized read model; folds are cached (in-process and as durable
 /// snapshots) as a pure cache of that reducer, shared by every clone.
 #[derive(Clone)]
@@ -961,10 +959,10 @@ impl SessionStore {
         session: SessionId,
     ) -> Result<projection_cache::Base, StoreError> {
         loop {
-            let reg_id = self.projections.registry_for(session).id();
+            let reg_id = self.projections.registry_id(session);
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
-            if self.projections.registry_for(session).id() == reg_id {
+            if self.projections.registry_id(session) == reg_id {
                 return result;
             }
         }
@@ -1133,31 +1131,22 @@ impl SessionStore {
         sessions
     }
 
-    /// Sessions present in the event log, newest-updated first.
-    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) = self.session_index.list_sessions(None) {
-                return Ok(sessions);
+    async fn session_listing_index(&self) -> Result<Option<&SessionSummaryIndex>, StoreError> {
+        if self.handoff.is_delegated() {
+            return Ok(None);
+        }
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
             }
         }
-        let rows = self
-            .run_read_bounded("list_sessions", async |conn| {
-                Ok(sqlx::query(
-                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
-             FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
-                )
-                .fetch_all(conn)
-                .await?)
-            })
-            .await?;
-        session_infos(rows)
+        Ok(Some(&self.session_index))
+    }
+
+    /// Sessions present in the event log, newest-updated first.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
+        self.list_sessions_in(None).await
     }
 
     /// [`SessionStore::list_sessions`], optionally narrowed to the sessions
@@ -1167,34 +1156,31 @@ impl SessionStore {
         &self,
         project: Option<ProjectId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        let Some(project) = project else {
-            return self.list_sessions().await;
-        };
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
-                return Ok(sessions);
-            }
+        if let Some(index) = self.session_listing_index().await?
+            && let Some(sessions) = index.list_sessions(project)
+        {
+            return Ok(sessions);
         }
-        let rows = self
-            .run_read_bounded("list_sessions_in", async |conn| {
-                Ok(sqlx::query(
-            "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-             FROM event_log e JOIN session s ON s.id = e.session_id \
-             WHERE s.project_id = ? \
-             GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
-        )
-        .bind(project.to_string())
-        .fetch_all(conn)
-        .await?)
-            })
-            .await?;
+        let operation = if project.is_some() {
+            "list_sessions_in"
+        } else {
+            "list_sessions"
+        };
+        let rows = self.run_read_bounded(operation, async |conn| {
+            let query = match project {
+                None => sqlx::query(
+                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+                     FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
+                ),
+                Some(id) => sqlx::query(
+                    "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
+                     FROM event_log e JOIN session s ON s.id = e.session_id \
+                     WHERE s.project_id = ? \
+                     GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
+                ).bind(id.to_string()),
+            };
+            Ok(query.fetch_all(conn).await?)
+        }).await?;
         session_infos(rows)
     }
 
@@ -1208,20 +1194,11 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) =
-                self.session_index
-                    .list_sessions_in_since(project, since_millis, limit, exclude)
-            {
-                return Ok(sessions);
-            }
+        if let Some(index) = self.session_listing_index().await?
+            && let Some(sessions) =
+                index.list_sessions_in_since(project, since_millis, limit, exclude)
+        {
+            return Ok(sessions);
         }
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self
@@ -1252,13 +1229,13 @@ impl SessionStore {
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<hya_native_v3_wire::domain::ProjectSessionChange>, StoreError> {
+    ) -> Result<Vec<hya_domain::domain::ProjectSessionChange>, StoreError> {
         if !self.project_changes_indexed {
             return Ok(self
                 .list_sessions_in_since(project, since_millis, limit, exclude)
                 .await?
                 .into_iter()
-                .map(|row| hya_native_v3_wire::domain::ProjectSessionChange {
+                .map(|row| hya_domain::domain::ProjectSessionChange {
                     session: row.session,
                     updated_ms: row.updated_millis,
                 })
@@ -1279,7 +1256,7 @@ impl SessionStore {
             .await?;
             rows.into_iter()
                 .map(|(key, updated_ms)| {
-                    Ok(hya_native_v3_wire::domain::ProjectSessionChange {
+                    Ok(hya_domain::domain::ProjectSessionChange {
                         session: decode_session_key(&key)?,
                         updated_ms,
                     })
@@ -1304,7 +1281,7 @@ impl SessionStore {
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<hya_native_v3_wire::domain::ProjectFileChange>, StoreError> {
+    ) -> Result<Vec<hya_domain::domain::ProjectFileChange>, StoreError> {
         let query = if self.project_changes_indexed {
             "SELECT session_id, ts, path, created FROM ( \
                SELECT f.session_id, f.ts, f.path, f.created, \
@@ -1337,7 +1314,7 @@ impl SessionStore {
                 .await?;
             rows.into_iter()
                 .map(|(key, changed_ms, path, created)| {
-                    Ok(hya_native_v3_wire::domain::ProjectFileChange {
+                    Ok(hya_domain::domain::ProjectFileChange {
                         path,
                         session: decode_session_key(&key)?,
                         changed_ms,
@@ -1448,7 +1425,7 @@ pub(crate) async fn insert_event_in_tx_opts(
     }
     match event {
         Event::MessageStarted {
-            role: hya_native_v3_wire::domain::Role::Assistant,
+            role: hya_domain::domain::Role::Assistant,
             ..
         } => {
             if pending_resume_nonempty.is_none_or(|flag| flag.load(Ordering::Acquire)) {
@@ -1460,9 +1437,9 @@ pub(crate) async fn insert_event_in_tx_opts(
         }
         Event::MessageFinished {
             message,
-            role: hya_native_v3_wire::domain::Role::Assistant,
-            finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
-            cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
+            role: hya_domain::domain::Role::Assistant,
+            finish: hya_domain::domain::FinishReason::Cancelled,
+            cause: Some(hya_domain::domain::FinishCause::Shutdown),
             ..
         } if session_placement::is_unarchived_root(tx, session).await? => {
             sqlx::query(

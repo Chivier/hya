@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{Event, MessageId, PartId, SessionId};
+use hya_domain::domain::{Event, MessageId, PartId, SessionId};
 
 use super::ProjectionCache;
 
@@ -129,7 +129,7 @@ impl Drop for TranscriptChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::Role;
+    use hya_domain::domain::Role;
 
     #[tokio::test]
     async fn changes_cover_in_memory_projection_cuts_and_leave_newer_parts_pending()
@@ -141,37 +141,19 @@ mod tests {
         store
             .append_event(
                 session,
-                &Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
+                &crate::events::started(session, message, Role::Assistant),
             )
             .await?;
         let initial = store.read_projection_shared(session).await?.last_seq;
         let mut cursor = store.track_transcript(session);
         store
-            .append_event(
-                session,
-                &Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
-            )
+            .append_event(session, &crate::events::text_start(session, message, part))
             .await?;
         let started = store.read_projection_shared(session).await?.last_seq;
         store
             .append_event(
                 session,
-                &Event::TextReplace {
-                    session,
-                    message,
-                    part,
-                    text: "first".into(),
-                },
+                &crate::events::text_replace(session, message, part, "first".into()),
             )
             .await?;
         let replaced = store.read_projection_shared(session).await?.last_seq;

@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,9 +18,9 @@ use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{
-    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, DrivenTurnEnd, EventBus,
-    FencedSidecars, RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment,
-    SidecarHandle, SidecarStart, TurnBinding,
+    AgentSpec, BoundSidecarFactory, DrivenTurn, DrivenTurnEnd, EventBus, FencedSidecars,
+    RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
+    SidecarStart, TurnBinding,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
@@ -31,9 +32,8 @@ use hya_backend::tool::{
     PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
-    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
-    ToolSchema,
+    ActorClaim, ActorEpoch, Envelope, Event, FinishCause, FinishReason, MessageId, ModelRef,
+    PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState, ToolSchema,
 };
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
@@ -109,10 +109,7 @@ impl Provider for ScriptProvider {
             Some(Script::Write) => Ok(Box::pin(stream::iter(
                 FakeProvider::materialize(
                     &[
-                        FakeStep::ToolCall {
-                            name: "write".into(),
-                            input: json!({"path": "partial.txt", "content": "saved"}),
-                        },
+                        FakeStep::tool("write", json!({"path": "partial.txt", "content": "saved"})),
                         FakeStep::Finish(FinishReason::ToolCalls),
                     ],
                     session,
@@ -123,10 +120,7 @@ impl Provider for ScriptProvider {
             ))),
             Some(Script::WriteThree) => {
                 let mut steps: Vec<_> = ["a.txt", "b.txt", "c.txt"]
-                    .map(|path| FakeStep::ToolCall {
-                        name: "write".into(),
-                        input: json!({"path": path, "content": "new"}),
-                    })
+                    .map(|path| FakeStep::tool("write", json!({"path": path, "content": "new"})))
                     .into();
                 steps.push(FakeStep::Finish(FinishReason::ToolCalls));
                 let events = FakeProvider::materialize(&steps, session, message);
@@ -148,17 +142,13 @@ impl Provider for ScriptProvider {
                             part: reasoning,
                             delta: "thinking".into(),
                         }),
-                        Ok(Event::TextStart {
+                        Ok(crate::events::text_start(session, message, part)),
+                        Ok(crate::events::text_delta(
                             session,
                             message,
                             part,
-                        }),
-                        Ok(Event::TextDelta {
-                            session,
-                            message,
-                            part,
-                            delta: "partial answer".into(),
-                        }),
+                            "partial answer".into(),
+                        )),
                     ])
                     .chain(stream::pending()),
                 ))
@@ -179,10 +169,7 @@ impl Provider for ScriptProvider {
             Some(Script::Tool) => {
                 let events = FakeProvider::materialize(
                     &[
-                        FakeStep::ToolCall {
-                            name: "gate_tool".into(),
-                            input: json!({}),
-                        },
+                        FakeStep::tool("gate_tool", json!({})),
                         FakeStep::Finish(FinishReason::ToolCalls),
                     ],
                     session,
@@ -200,17 +187,7 @@ struct GatedTool {
 }
 
 impl Tool for GatedTool {
-    fn name(&self) -> &str {
-        "gate_tool"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("gate_tool"),
-            description: "gated marker".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("gate_tool", "gated marker");
     fn execute<'a>(
         &'a self,
         _: &'a ToolCtx,
@@ -228,17 +205,7 @@ struct ShutdownErrorShell {
 }
 
 impl Tool for ShutdownErrorShell {
-    fn name(&self) -> &str {
-        "bash"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("bash"),
-            description: "shutdown shell".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("bash", "shutdown shell");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -261,12 +228,7 @@ impl Tool for WriteAndCancel {
         self.0
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.0),
-            description: "complete at cancellation".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.0, "complete at cancellation")
     }
     fn execute<'a>(
         &'a self,
@@ -286,17 +248,7 @@ impl Tool for WriteAndCancel {
 struct BatchedWrite(tokio::sync::Barrier);
 
 impl Tool for BatchedWrite {
-    fn name(&self) -> &str {
-        "write"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("write"),
-            description: "write in a batch".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("write", "write in a batch");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -316,17 +268,7 @@ struct WriteThenWait {
 }
 
 impl Tool for WriteThenWait {
-    fn name(&self) -> &str {
-        "write"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("write"),
-            description: "write and wait".into(),
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("write", "write and wait");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -430,15 +372,7 @@ struct BoundaryHooks {
 }
 
 impl hya_backend::engine::NativeHook for BoundaryHooks {
-    fn id(&self) -> &str {
-        "BoundaryHooks"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-        ]
-    }
+    crate::doubles::hook!("BoundaryHooks", SessionStart, ToolExecuteAfter);
 
     fn session_start<'a>(
         &'a self,
@@ -525,15 +459,12 @@ fn next_engine(engine: &SessionEngine, provider: Arc<ScriptProvider>) -> Session
 
 async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: &str) -> SessionId {
     engine
-        .create(CreateSession {
+        .create(crate::fixtures::project(
             parent,
-            agent: AgentName::new(agent),
-            model: ModelRef::new("hya/offline"),
-            workdir: "/tmp".into(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
+            agent,
+            "hya/offline",
+            "/tmp",
+        ))
         .await
         .unwrap()
 }
@@ -625,6 +556,10 @@ async fn restore_prompt_count(engine: &SessionEngine, session: SessionId) -> usi
         .iter()
         .filter(|e| matches!(&e.event, Event::TextDelta { delta, .. } if delta.contains("Your previous turn was interrupted by a restart.")))
         .count()
+}
+
+async fn pending_resumes(engine: &SessionEngine) -> Vec<hya_backend::store::PendingResume> {
+    engine.store().list_pending_resumes().await.unwrap()
 }
 
 async fn pending_prompt(engine: &SessionEngine, session: SessionId) -> String {
@@ -732,27 +667,15 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     let empty = make_session(&engine, None, "hya-main").await;
     let answered = make_session(&engine, None, "hya-main").await;
     let unowned = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(unowned, "someone else's".into())
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(answered, "done".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(answered, &agent, CancellationToken::new())
-        .await
-        .unwrap();
+    engine.admit_ok(unowned, "someone else's".into()).await;
+    engine.admit_ok(answered, "done".into()).await;
+    engine.run_turn_ok(answered, &agent).await;
     let before = engine.replay(answered).await.unwrap();
     let unowned_before = engine.replay(unowned).await.unwrap();
     engine.begin_drain(FinishCause::Shutdown);
     for session in [empty, answered, unowned] {
         assert_eq!(
-            engine
-                .run_turn(session, &agent, CancellationToken::new())
-                .await
-                .unwrap(),
+            engine.run_turn_ok(session, &agent).await,
             FinishReason::Cancelled
         );
     }
@@ -767,14 +690,7 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     );
     assert_eq!(engine.replay(answered).await.unwrap(), before);
     assert_eq!(engine.replay(unowned).await.unwrap(), unowned_before);
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 
     // Finished turn still holding its lease does not enqueue a restore on stop.
     let (engine, _, _) = engine_with_script().await;
@@ -782,48 +698,25 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     let lease = engine.try_begin_turn(session).unwrap();
     let msg = MessageId::new();
     for event in [
-        Event::MessageStarted {
-            session,
-            message: msg,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
-        Event::MessageFinished {
-            session,
-            message: msg,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::started(session, msg, Role::Assistant),
+        crate::events::finished(session, msg, Role::Assistant, FinishReason::Stop),
     ] {
         engine.store().append_event(session, &event).await.unwrap();
     }
     engine.stop_for_restart(Duration::ZERO).await.unwrap();
     drop(lease);
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 }
 
 async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 1. Stop during pre-start binding restores turn once.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    let prompt = engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    let prompt = engine.admit_ok(session, "work".into()).await;
     let gate = Arc::new(BindGate::default());
     let gated = Arc::new(next_engine(&engine, provider.clone()).with_catalog_refresh(gate.clone()));
     stop_during_bind(gated.clone(), agent.clone(), session, prompt, gate).await;
-    assert_eq!(gated.store().list_pending_resumes().await.unwrap().len(), 1);
+    assert_eq!(pending_resumes(&gated).await.len(), 1);
     let next = next_engine(&gated, provider.clone());
     let restore = next.inject_restart_prompt(session).await.unwrap().unwrap();
     assert_eq!(
@@ -841,10 +734,7 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 2. Second stop before restored assistant start is a new interruption.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let gate = Arc::new(BindGate::default());
     let second =
@@ -862,22 +752,12 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
         FinishReason::Stop
     );
     assert_eq!(restore_prompt_count(&third, session).await, 2);
-    assert!(
-        third
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&third).await.is_empty());
 
     // 3. Crash after injection reuses the injected prompt without injecting a second.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let second = next_engine(&engine, provider.clone());
     let injected = second
@@ -896,40 +776,17 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
         run_prompt(&third, session, &agent, injected).await.unwrap(),
         FinishReason::Stop
     );
-    assert!(
-        third
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&third).await.is_empty());
 
     // 4. Ordinary turn discards an uninjected restore.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "work".into()).await;
     stop_mid_turn(engine.clone(), agent.clone(), session, &provider).await;
     let ordinary = next_engine(&engine, provider.clone());
-    ordinary
-        .admit_user_prompt(session, "continue directly".into())
-        .await
-        .unwrap();
-    ordinary
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(
-        ordinary
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    ordinary.admit_ok(session, "continue directly".into()).await;
+    ordinary.run_turn_ok(session, &agent).await;
+    assert!(pending_resumes(&ordinary).await.is_empty());
     let next = next_engine(&ordinary, provider);
     assert!(next.inject_restart_prompt(session).await.unwrap().is_none());
 }
@@ -939,10 +796,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     for zero_deadline in [false, true] {
         let (engine, agent, provider) = engine_with_script().await;
         let session = make_session(&engine, None, "hya-main").await;
-        let prompt = engine
-            .admit_user_prompt(session, "work".into())
-            .await
-            .unwrap();
+        let prompt = engine.admit_ok(session, "work".into()).await;
         let sidecar = Arc::new(StartingSidecar::default());
         if !zero_deadline {
             sidecar.release_cleanup.notify_one();
@@ -970,7 +824,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             sidecar.release_cleanup.notify_one();
         }
         assert_eq!(turn.await.unwrap().unwrap(), FinishReason::Cancelled);
-        let pending = engine.store().list_pending_resumes().await.unwrap();
+        let pending = pending_resumes(&engine).await;
         assert_eq!(pending.len(), 1);
         assert_eq!(
             assistant_finishes(&engine.replay(session).await.unwrap(), session),
@@ -1012,18 +866,12 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .is_empty()
     );
     assert_eq!(turn.await.unwrap().unwrap().1, FinishReason::Cancelled);
-    assert_eq!(
-        engine.store().list_pending_resumes().await.unwrap().len(),
-        1
-    );
+    assert_eq!(pending_resumes(&engine).await.len(), 1);
 
     // 3. User cancel during binding keeps UserCancel finish without queueing restore.
     let (engine, agent, provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    let prompt = engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
+    let prompt = engine.admit_ok(session, "work".into()).await;
     let gate = Arc::new(BindGate::default());
     let engine = Arc::new(next_engine(&engine, provider).with_catalog_refresh(gate.clone()));
     let turn = {
@@ -1040,14 +888,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
         assistant_finishes(&engine.replay(session).await.unwrap(), session)[0].1,
         vec![(FinishReason::Cancelled, Some(FinishCause::UserCancel))]
     );
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 
     // 4. A prompt whose claim is drained while queued behind an active lease
     // is never admitted, so nothing is interrupted.
@@ -1075,14 +916,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .messages
             .is_empty()
     );
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 }
 
 /// A caller cancel before the prompt's claim (a server run cancelled before
@@ -1119,14 +953,7 @@ async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_a
             Some(FinishCause::UserCancel)
         )
     );
-    assert!(
-        engine
-            .store()
-            .list_pending_resumes()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending_resumes(&engine).await.is_empty());
 }
 
 async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
@@ -1142,10 +969,7 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     let (engine, agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
     let session = make_session(&engine, None, "hya-main").await;
     provider.script(session, Script::Tool);
-    engine
-        .admit_user_prompt(session, "run tool".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run tool".into()).await;
     let task = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move { e.run_turn(session, &a, CancellationToken::new()).await })
@@ -1219,10 +1043,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     ] {
         let (engine, agent, provider) = engine_with_script().await;
         let session = make_session(&engine, None, "hya-main").await;
-        engine
-            .admit_user_prompt(session, "answer".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "answer".into()).await;
         provider.script(session, Script::PartialText);
         let mut live = engine.bus().subscribe_stream();
         let turn = {
@@ -1270,10 +1091,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
         )
         .await;
         provider.script(session, Script::Write);
-        engine
-            .admit_user_prompt(session, "write".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "write".into()).await;
         let finish = if shell {
             support::user_bash(
                 &engine,
@@ -1286,10 +1104,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
             .unwrap()
             .1
         } else {
-            engine
-                .run_turn(session, &agent, CancellationToken::new())
-                .await
-                .unwrap()
+            engine.run_turn_ok(session, &agent).await
         };
         assert_eq!(finish, FinishReason::Cancelled);
         let events = engine.replay(session).await.unwrap();
@@ -1321,10 +1136,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     agent.workdir = dir.path().to_path_buf();
     let session =
         support::create_root_session(&engine, "hya-main", "hya/offline", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write".into()).await;
     provider.script(session, Script::Write);
     let turn = {
         let (e, a) = (engine.clone(), agent.clone());
@@ -1398,10 +1210,7 @@ async fn a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch() {
     agent.system_prompt = "x".into();
     let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
     provider.script(session, Script::WriteThree);
-    engine
-        .admit_user_prompt(session, "write three".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write three".into()).await;
     // Keeping the prior content of the overwritten `c.txt` now fails.
     use sqlx::Connection as _;
     let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
@@ -1465,10 +1274,7 @@ async fn a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn(
     let agent = support::agent_spec("hya-task", "hya/offline", &work);
     let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
     provider.script(session, Script::Write);
-    engine
-        .admit_user_prompt(session, "write".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "write".into()).await;
 
     // Saving the overwritten file's prior contents fails after the write runs.
     let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
@@ -1556,10 +1362,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
         )
         .await;
         provider.script(session, Script::Write);
-        engine
-            .admit_user_prompt(session, "write".into())
-            .await
-            .unwrap();
+        engine.admit_ok(session, "write".into()).await;
         let turn = {
             let (e, a) = (engine.clone(), agent.clone());
             tokio::spawn(async move { e.run_turn(session, &a, CancellationToken::new()).await })
@@ -1810,12 +1613,7 @@ async fn stale_claim_fences_tool_and_child_mutations() {
             time_ms: 1,
             authorization: None,
         },
-        Event::Extension {
-            session: root,
-            bundle: "t/bundle".into(),
-            kind: "late".into(),
-            payload: json!({}),
-        },
+        crate::events::extension(root, "t/bundle".into(), "late".into(), json!({})),
     ] {
         assert!(matches!(
             engine.emit_for_actor(Some(&old_claim), root, stale_event).await,
@@ -1880,17 +1678,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
     }
     struct CountedTool(Arc<AtomicUsize>);
     impl Tool for CountedTool {
-        fn name(&self) -> &str {
-            "bash"
-        }
-        fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: "bash".into(),
-                description: "count".into(),
-                input_schema: json!({"type":"object"}),
-                output_schema: None,
-            }
-        }
+        crate::doubles::object_tool!("bash", "count");
         fn execute<'a>(
             &'a self,
             _: &'a ToolCtx,
@@ -2003,44 +1791,21 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         let part = PartId::new();
         let reasoning = matches!(boundary, Boundary::Reasoning);
         tx.send(Ok(if reasoning {
-            Event::ReasoningStart {
-                session: child,
-                message,
-                part,
-                reason: None,
-            }
+            crate::events::reasoning_start(child, message, part, None)
         } else {
-            Event::TextStart {
-                session: child,
-                message,
-                part,
-            }
+            crate::events::text_start(child, message, part)
         }))
         .unwrap();
         tx.send(Ok(if reasoning {
-            Event::ReasoningDelta {
-                session: child,
-                message,
-                part,
-                delta: "buffered".into(),
-            }
+            crate::events::reasoning_delta(child, message, part, "buffered".into())
         } else {
-            Event::TextDelta {
-                session: child,
-                message,
-                part,
-                delta: "buffered".into(),
-            }
+            crate::events::text_delta(child, message, part, "buffered".into())
         }))
         .unwrap();
         let complete_before = matches!(boundary, Boundary::Usage | Boundary::Tool);
         if complete_before {
-            tx.send(Ok(Event::TextEnd {
-                session: child,
-                message,
-                part,
-            }))
-            .unwrap();
+            tx.send(Ok(crate::events::text_end(child, message, part)))
+                .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2115,12 +1880,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
 struct HoldingStop;
 
 impl hya_backend::tool::host_runtime::NativeHook for HoldingStop {
-    fn id(&self) -> &str {
-        "holding-stop"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[hya_backend::tool::host_runtime::HookPoint::TurnStop]
-    }
+    crate::doubles::hook!("holding-stop", TurnStop);
     fn turn_stop<'a>(
         &'a self,
         _input: hya_backend::tool::host_runtime::NativeTurnStopInput,

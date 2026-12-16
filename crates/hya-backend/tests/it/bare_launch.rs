@@ -5,6 +5,17 @@ use std::time::{Duration, Instant};
 use crate::common::{Scratch, TestResult};
 
 #[test]
+fn standalone_version_flags_match_the_full_parser() -> TestResult {
+    let home = Scratch::new("version-flags")?;
+    let full = home.hya().args(["--bare", "--version"]).output()?;
+    assert!(full.status.success() && !full.stdout.is_empty());
+    for flag in ["-V", "--version"] {
+        assert_eq!(home.hya().arg(flag).output()?, full, "{flag}");
+    }
+    Ok(())
+}
+
+#[test]
 fn bare_hya_without_a_terminal_prints_the_banner_with_default_or_custom_port() -> TestResult {
     let scratch = Scratch::new("hya-bare-banner")?;
     let empty = scratch.0.join("empty");

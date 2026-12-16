@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{future::ready, stream};
-use hya_native_v3_wire::domain::*;
+use hya_domain::domain::*;
 use hya_tools::provider::*;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -25,12 +25,35 @@ pub mod fake {
         Finish(FinishReason),
     }
 
+    impl FakeStep {
+        pub fn tool(name: impl Into<String>, input: Value) -> Self {
+            Self::ToolCall {
+                name: name.into(),
+                input,
+            }
+        }
+
+        /// One tool call followed by an explicit tool-calls finish.
+        pub fn tool_round(name: impl Into<String>, input: Value) -> Vec<Self> {
+            vec![
+                Self::tool(name, input),
+                Self::Finish(FinishReason::ToolCalls),
+            ]
+        }
+
+        /// A complete text reply. Use separate steps for interrupted streams.
+        pub fn text_round(text: impl Into<String>) -> Vec<Self> {
+            vec![Self::Text(text.into()), Self::Finish(FinishReason::Stop)]
+        }
+    }
+
     #[derive(Default)]
     pub struct FakeProvider {
         scripts: Vec<Vec<FakeStep>>,
         turn: AtomicUsize,
         max_context: u32,
         tool_images: bool,
+        priced_model: Option<(ModelRef, ModelCost)>,
         reasoning_default: Option<ReasoningEffort>,
         requests: Mutex<Vec<CompletionRequest>>,
     }
@@ -42,6 +65,10 @@ pub mod fake {
     }
 
     impl FakeProvider {
+        pub fn router(self) -> Arc<ProviderRouter> {
+            Arc::new(ProviderRouter::new().with(Arc::new(self)))
+        }
+
         pub fn scripted(script: Vec<FakeStep>) -> Self {
             Self::scripted_turns(vec![script])
         }
@@ -51,6 +78,10 @@ pub mod fake {
                 max_context: 200_000,
                 ..Self::default()
             }
+        }
+        pub fn with_price(mut self, model: ModelRef, cost: ModelCost) -> Self {
+            self.priced_model = Some((model, cost));
+            self
         }
         pub fn with_max_context(mut self, n: u32) -> Self {
             self.max_context = n;
@@ -107,8 +138,13 @@ pub mod fake {
         fn sends_tool_images(&self, c: &Capabilities) -> bool {
             c.image_input == Some(true)
         }
-        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
+        fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
             let mut c = Capabilities {
+                cost: self
+                    .priced_model
+                    .as_ref()
+                    .filter(|(id, _)| id == model)
+                    .map(|(_, cost)| *cost),
                 streaming_tool_calls: true,
                 usage_reporting: true,
                 max_context: self.max_context,

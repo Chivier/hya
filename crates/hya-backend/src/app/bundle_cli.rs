@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use crate::app::bundle_registry::{BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry};
+use crate::app::bundle_registry::{
+    BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry, bundle_registry_path,
+};
 use crate::app::installed_bundle_refresh::{
-    ActiveBundles, PrerequisiteFailures, UnmetPrerequisites, bundle_registry_path,
-    bundle_requirements, partition_prerequisites, resolve_active_bundles, retain_satisfied,
+    ActiveBundles, PrerequisiteFailures, UnmetPrerequisites, bundle_requirements,
+    partition_prerequisites, resolve_active_bundles, retain_satisfied,
 };
 use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, prepare_project_bundle_dir,
@@ -17,11 +18,11 @@ use crate::bundle::{
 };
 use crate::engine::BundleApiReply;
 use crate::tool::host_runtime::{
-    HostError, HostProcessKind, HostRuntime, HostRuntimeContext, ScopeCatalogSnapshot,
+    HostError, HostProcessKind, HostRuntimeContext, ScopeCatalogSnapshot, ports::OfflineCatalogRead,
 };
 use anyhow::Context as _;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -117,7 +118,7 @@ pub(crate) async fn cli_resolution_for(
     if bare && bundles.is_some() {
         return Ok(CliResolution::default());
     }
-    let selection_override = crate::app::runtime::selection_override(bare, bundles)?;
+    let selection_override = super::config::selection_override(bare, bundles)?;
     let path = bundle_registry_path();
     let configured;
     let selection = match &selection_override {
@@ -224,7 +225,7 @@ async fn invoke_offline(
     pure: bool,
     read_only: bool,
 ) -> anyhow::Result<Option<BundleApiReply>> {
-    let sel = crate::app::runtime::builtin_selection_for(bare, bundles)?;
+    let sel = super::config::builtin_selection_for(bare, bundles)?;
     let active = resolve_active_bundles(&sel, pure)
         .await
         .context("resolve active bundles")?;
@@ -251,17 +252,15 @@ async fn invoke_offline(
             HostProcessKind::Cli,
         )?)
     };
-    let host: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
+    let host = ReadOnlyCliHostRuntime {
         config_file,
         runtime_context,
         snapshot: build_read_only_scope_snapshot(&active, &cwd, &roots, pure || sel.is_bare())?,
-    });
+    };
     #[cfg(unix)]
     {
         let loaded = crate::app::native_v3::load_read_only(target, host)?;
-        let res = invoke_v3_global(target, &loaded, aid, body, !read_only).await;
-        loaded.shutdown().await;
-        res
+        invoke_and_shutdown(target, loaded, aid, body, !read_only).await
     }
     #[cfg(not(unix))]
     {
@@ -269,6 +268,19 @@ async fn invoke_offline(
         unreachable!("the loader requires Unix")
     }
 }
+#[cfg(unix)]
+async fn invoke_and_shutdown(
+    target: &Bundle,
+    loaded: crate::tool_loader::LoadedV3,
+    aid: &str,
+    body: Value,
+    stateless: bool,
+) -> anyhow::Result<Option<BundleApiReply>> {
+    let reply = invoke_v3_global(target, &loaded, aid, body, stateless).await;
+    loaded.shutdown().await;
+    reply
+}
+
 #[cfg(unix)]
 async fn invoke_v3_global(
     b: &Bundle,
@@ -283,7 +295,9 @@ async fn invoke_v3_global(
             b.identity().id
         )
     });
-    let (apis, prov) = crate::app::native_v3::apis(b, loaded)?.with_context(missing)?;
+    let (apis, prov) = crate::app::native_v3::PeerSource::Eager(loaded)
+        .apis(b)?
+        .with_context(missing)?;
     let src = crate::engine::SourceApis::from_provider(apis, prov);
     let ep = src
         .apis()
@@ -384,14 +398,11 @@ fn build_read_only_scope_snapshot(
                 match prepare_project_bundle_dir(&d) {
                     Ok(c) => {
                         let (id, ns) = (
-                            c.bundles()[0].identity().id.clone(),
-                            c.bundles()[0].namespace().to_string(),
+                            c.bundle().identity().id.clone(),
+                            c.bundle().namespace().to_string(),
                         );
-                        if !active
-                            .profile_overrides
-                            .allows_bundle(&profile, &c.bundles()[0])
-                        {
-                            blocked.add_disabled([&c], |c| bundle_requirements(&c.bundles()[0]));
+                        if !active.profile_overrides.allows_bundle(&profile, c.bundle()) {
+                            blocked.add_disabled([&c], |c| bundle_requirements(c.bundle()));
                         } else if !sids.contains(&id) && !sns.contains(&ns) {
                             sids.insert(id);
                             sns.insert(ns);
@@ -406,13 +417,13 @@ fn build_read_only_scope_snapshot(
             }
         }
     }
-    let pb: Vec<_> = pcats.iter().map(|c| &c.bundles()[0]).collect();
+    let pb: Vec<_> = pcats.iter().map(|c| c.bundle()).collect();
     let (refs, unsat) = retain_satisfied(
         active
             .installed
             .iter()
             .filter(|c| {
-                let b = &c.bundles()[0];
+                let b = c.bundle();
                 !pb.iter()
                     .any(|p| p.identity().id == b.identity().id || p.namespace() == b.namespace())
             })
@@ -449,7 +460,7 @@ fn build_read_only_scope_snapshot(
     })
 }
 
-impl HostRuntime for ReadOnlyCliHostRuntime {
+impl OfflineCatalogRead for ReadOnlyCliHostRuntime {
     fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
         Box::pin(async move {
             Ok(self
@@ -479,5 +490,88 @@ impl HostRuntime for ReadOnlyCliHostRuntime {
         _: Option<&'a Path>,
     ) -> BoxFuture<'a, Result<ScopeCatalogSnapshot, HostError>> {
         Box::pin(async move { Ok(self.snapshot.clone()) })
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use hya_domain::domain::bundle::AgentRole;
+
+    #[tokio::test]
+    async fn offline_non_global_and_missing_routes_finish_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = &crate::app::native_v3::test_host_catalog().bundles()[0];
+        for (endpoint, stateless, expected_error) in [
+            ("offer", true, None),
+            ("offer", false, Some("must be Global-scoped")),
+            ("missing", true, Some("serves no API endpoint")),
+        ] {
+            let host = ReadOnlyCliHostRuntime {
+                config_file: dir.path().join("config.toml"),
+                runtime_context: None,
+                snapshot: ScopeCatalogSnapshot {
+                    workdir: dir.path().into(),
+                    project_roots: vec![],
+                    bundles: vec![bundle.clone()],
+                    runtime_fingerprint: "offline".into(),
+                    diagnostics: vec![],
+                },
+            };
+            let loaded = crate::app::native_v3::load_read_only(bundle, host).unwrap();
+            let report = loaded.shutdown_result();
+            let result =
+                invoke_and_shutdown(bundle, loaded, endpoint, Value::Null, stateless).await;
+            if let Some(error) = expected_error {
+                let message = result.err().unwrap().to_string();
+                assert!(message.contains(error), "{message}");
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            let report = report.borrow().clone().unwrap();
+            assert!(report.service_errors.is_empty());
+            assert_eq!((report.leaked_handles, report.leaked_slabs), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_snapshot_does_not_grant_extension_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "test/cli";
+        let bundle = crate::fixtures::agent_bundle(
+            id.into(),
+            "1.0.0",
+            "digest".into(),
+            crate::fixtures::prepared_agent("main", AgentRole::Main),
+        );
+        let snapshot = ScopeCatalogSnapshot {
+            workdir: dir.path().into(),
+            project_roots: Vec::new(),
+            bundles: vec![bundle.clone()],
+            runtime_fingerprint: "snapshot".into(),
+            diagnostics: Vec::new(),
+        };
+        let host = ReadOnlyCliHostRuntime {
+            config_file: dir.path().join("config.toml"),
+            runtime_context: None,
+            snapshot: snapshot.clone(),
+        };
+        assert_eq!(host.get_bundle(id).await.unwrap(), Some(bundle));
+        assert_eq!(host.get_bundle("missing").await.unwrap(), None);
+        assert!(host.runtime_context().await.unwrap().is_none());
+        assert_eq!(
+            host.resolve_scope_catalog(Some(SessionId::new()), Some(Path::new("/other")))
+                .await
+                .unwrap(),
+            snapshot
+        );
+        let host = crate::app::native_v3::offline_ports(host);
+        assert!(host.catalog.get_bundle(id).await.unwrap().is_some());
+        assert!(!host.extensions.has_bundle(id).await.unwrap());
+        assert!(matches!(
+            host.sessions.read_projection(SessionId::new()).await,
+            Err(HostError::Unavailable(_))
+        ));
     }
 }

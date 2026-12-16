@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use tokio::sync::Notify;
 use tokio::time::Instant as Deadline;
 use tokio_util::sync::CancellationToken;

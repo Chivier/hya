@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::{QuestionRequestId, SessionId};
+use hya_domain::domain::{QuestionRequestId, SessionId};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 

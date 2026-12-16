@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream;
-use hya_native_v3_wire::domain::{Event, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{Event, MessageId, ModelRef, SessionId};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
-use super::route::{RouteModel, RouteModels};
+use super::route::{Accounts, AuthDefaults, RouteModel, RouteModels};
 use crate::plugin::messages::{
     ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
     ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
@@ -27,9 +27,8 @@ use crate::plugin::messages::{
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::login::{LoginPrompt, LoginWait};
 use crate::provider::route::{
-    AccountLister, AccountRefresher, AccountResolver, AuthRefresher, CredentialResolver,
-    ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, merge_account_headers,
-    retry_delay,
+    AccountLister, AccountRefresher, AccountResolver, Attempts, AuthRefresher, CredentialResolver,
+    ModelLimitOverride, ModelMetadata, RetryConfig, merge_account_headers,
 };
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
@@ -606,17 +605,13 @@ fn classify_discovery_result(res: ProviderModelsResult) -> ProviderDiscoveryOutc
         let is_auth_http_status = err.kind == ProviderCatalogErrorKindWire::HttpStatus
             && matches!(err.status, Some(401 | 403));
         if !is_auth_http_status {
-            return ProviderDiscoveryOutcome::Failed {
-                error: map_catalog_error(err),
-            };
+            return ProviderDiscoveryOutcome::Failed { error: err.into() };
         }
         return match res.auth {
             ProviderAuthWire::AuthRequired => ProviderDiscoveryOutcome::AuthRequired,
             ProviderAuthWire::AuthRejected => ProviderDiscoveryOutcome::AuthRejected,
             ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
-                ProviderDiscoveryOutcome::Failed {
-                    error: map_catalog_error(err),
-                }
+                ProviderDiscoveryOutcome::Failed { error: err.into() }
             }
         };
     }
@@ -694,13 +689,8 @@ pub struct ProcessProvider {
     route: RouteModels,
     kind: Arc<ProcessProviderKind>,
     route_kind: String,
-    base_url: String,
     credential: Option<RouteCredential>,
-    credential_resolver: Option<CredentialResolver>,
-    auth_refresher: Option<AuthRefresher>,
-    account_resolver: Option<AccountResolver>,
-    account_refresher: Option<AccountRefresher>,
-    account_lister: Option<AccountLister>,
+    accounts: Accounts,
     response_header_timeout: Duration,
     stream_idle_timeout: Duration,
     retry: RetryConfig,
@@ -722,13 +712,8 @@ impl ProcessProvider {
             route: RouteModels::new(id.into(), models, prompt_caching),
             route_kind: route_kind.unwrap_or(kind.kind()).to_owned(),
             kind,
-            base_url: base_url.trim_end_matches('/').to_owned(),
             credential: credential.filter(|c| !c.token().is_empty()),
-            credential_resolver: None,
-            auth_refresher: None,
-            account_resolver: None,
-            account_refresher: None,
-            account_lister: None,
+            accounts: Accounts::new(base_url),
             response_header_timeout: DEFAULT_STREAM_START_TIMEOUT,
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             retry: RetryConfig::default(),
@@ -771,32 +756,11 @@ impl ProcessProvider {
         compat
     }
 
-    fn effective_base_url<'a>(&'a self, resolved: &'a ResolvedAccount) -> &'a str {
-        resolved
-            .base_url_override
-            .as_deref()
-            .unwrap_or(&self.base_url)
-    }
-
-    async fn resolve_account(
-        &self,
-        selector: Option<&str>,
-    ) -> Result<ResolvedAccount, ProviderError> {
-        if let Some(resolver) = &self.account_resolver {
-            return resolver(selector.map(str::to_owned)).await;
+    fn auth_defaults(&self) -> AuthDefaults<'_> {
+        AuthDefaults {
+            credential: self.credential.as_ref(),
+            ..Default::default()
         }
-        let (credential, session_headers) = if let Some(resolver) = &self.credential_resolver {
-            resolver().await?
-        } else {
-            (self.credential.clone(), false)
-        };
-        Ok(ResolvedAccount {
-            account_key: selector.unwrap_or("default").to_owned(),
-            credential,
-            session_headers,
-            base_url_override: None,
-            extra_headers: BTreeMap::new(),
-        })
     }
 
     pub async fn stream_batches(
@@ -820,21 +784,13 @@ impl ProcessProvider {
         let reasoning_effort = req.reasoning.map(|e| e.as_str().to_owned());
 
         // Pin resolved account, effective base_url, and bound headers ONCE for this attempt.
-        let pinned = self
-            .resolve_account(req.account_selector.as_deref())
+        let mut current = self
+            .accounts
+            .resolve(req.account_selector.as_deref(), self.auth_defaults())
             .await?;
-        let pinned_base_url = self.effective_base_url(&pinned).to_owned();
-        let mut current = pinned.clone();
 
-        let max_attempts = self.retry.max_attempts.max(1);
-        let max_transient = if req.skip_transient_retry {
-            1
-        } else {
-            max_attempts
-        };
-        let started = Instant::now();
+        let mut attempts = Attempts::new(self.retry.max_attempts, req.skip_transient_retry);
         let mut auth_recovered = false;
-        let mut attempt = 0usize;
 
         // Keep one copy of the (possibly multimodal) history across retries.
         // Only the stream id and account material depend on the attempt.
@@ -842,7 +798,7 @@ impl ProcessProvider {
             stream_id: String::new(),
             kind: self.route_kind.clone(),
             provider_id: self.route.id.clone(),
-            base_url: pinned_base_url,
+            base_url: self.accounts.base_url(&current).to_owned(),
             credential: None,
             session,
             message,
@@ -925,11 +881,6 @@ impl ProcessProvider {
                 Err(err) => err,
             };
 
-            let can_refresh = if self.account_resolver.is_some() {
-                self.account_refresher.is_some() && pinned.account_key != "default"
-            } else {
-                self.account_refresher.is_some() || self.auth_refresher.is_some()
-            };
             // The one allowed token rotation is independent of transient retries.
             if !auth_recovered
                 && matches!(
@@ -939,72 +890,21 @@ impl ProcessProvider {
                         ..
                     }
                 )
-                && can_refresh
+                && self.accounts.can_refresh(&current)
                 && let Some(stale) = attempted
+                && let Some(refreshed) = self
+                    .accounts
+                    .refresh(&current, &params.base_url, &stale, self.auth_defaults())
+                    .await?
+                && refreshed.credential.as_ref().map(RouteCredential::token)
+                    != Some(stale.expose_secret().as_str())
             {
-                let pinned_sel = self
-                    .account_resolver
-                    .is_some()
-                    .then_some(pinned.account_key.as_str());
-                let refresh_res = if let Some(refresher) = &self.account_refresher {
-                    refresher(pinned_sel.map(str::to_owned), stale.clone()).await
-                } else if let Some(refresher) = &self.auth_refresher {
-                    refresher(stale.clone()).await
-                } else {
-                    Ok(())
-                };
-                match refresh_res {
-                    Ok(()) => {
-                        let refreshed = self.resolve_account(pinned_sel).await?;
-                        if refreshed.account_key != pinned.account_key
-                            || self.effective_base_url(&refreshed) != params.base_url
-                            || refreshed.extra_headers != pinned.extra_headers
-                            || refreshed.session_headers != pinned.session_headers
-                        {
-                            return Err(ProviderError::Http(
-                                "pinned account binding changed during auth refresh".into(),
-                            ));
-                        }
-                        if refreshed.credential.as_ref().map(RouteCredential::token)
-                            != Some(stale.expose_secret().as_str())
-                        {
-                            current = refreshed;
-                            auth_recovered = true;
-                            continue;
-                        }
-                    }
-                    Err(e @ ProviderError::AuthExpired { .. }) => return Err(e),
-                    Err(_) => {}
-                }
+                current = refreshed;
+                auth_recovered = true;
+                continue;
             }
 
-            if attempt + 1 >= max_transient || !error.is_retryable_before_stream() {
-                if attempt > 0 && error.is_retryable_before_stream() {
-                    let detail = format!(
-                        "after {} attempts over {:.1}s",
-                        attempt + 1,
-                        started.elapsed().as_secs_f64()
-                    );
-                    return Err(match error {
-                        ProviderError::HttpStatus {
-                            status,
-                            message,
-                            retry_after,
-                        } => ProviderError::HttpStatus {
-                            status,
-                            message: format!("{detail}: {message}"),
-                            retry_after,
-                        },
-                        ProviderError::Transport(m) => {
-                            ProviderError::Transport(format!("{detail}: {m}"))
-                        }
-                        other => other,
-                    });
-                }
-                return Err(error);
-            }
-            sleep(retry_delay(&error, attempt, &self.retry)).await;
-            attempt += 1;
+            sleep(attempts.delay(error, &self.retry)?).await;
         }
     }
 }
@@ -1042,9 +942,7 @@ impl Provider for ProcessProvider {
     }
 
     fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
-        self.account_lister
-            .as_ref()
-            .map_or_else(Vec::new, |lister| lister())
+        self.accounts.candidates()
     }
 
     async fn stream(
@@ -1180,16 +1078,18 @@ fn map_plugin_error(provider_id: &str, err: PluginError) -> ProviderError {
     }
 }
 
-fn map_catalog_error(err: ProviderModelsErrorWire) -> CatalogFailure {
-    match err.kind {
-        ProviderCatalogErrorKindWire::Transport => CatalogFailure::Transport,
-        ProviderCatalogErrorKindWire::Timeout => CatalogFailure::Timeout,
-        ProviderCatalogErrorKindWire::HttpStatus => CatalogFailure::HttpStatus {
-            status: err.status.unwrap_or(500),
-        },
-        ProviderCatalogErrorKindWire::Decode => CatalogFailure::Decode,
-        ProviderCatalogErrorKindWire::Schema => CatalogFailure::Schema,
-        ProviderCatalogErrorKindWire::InvalidUrl => CatalogFailure::InvalidUrl,
+impl From<ProviderModelsErrorWire> for CatalogFailure {
+    fn from(err: ProviderModelsErrorWire) -> Self {
+        match err.kind {
+            ProviderCatalogErrorKindWire::Transport => Self::Transport,
+            ProviderCatalogErrorKindWire::Timeout => Self::Timeout,
+            ProviderCatalogErrorKindWire::HttpStatus => Self::HttpStatus {
+                status: err.status.unwrap_or(500),
+            },
+            ProviderCatalogErrorKindWire::Decode => Self::Decode,
+            ProviderCatalogErrorKindWire::Schema => Self::Schema,
+            ProviderCatalogErrorKindWire::InvalidUrl => Self::InvalidUrl,
+        }
     }
 }
 

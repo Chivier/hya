@@ -20,7 +20,7 @@ use crate::app::project_bundles::{
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
-use crate::app::runtime_reconcile::{ReconcileError, RuntimeReconciler};
+use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
@@ -286,10 +286,7 @@ impl ProjectScopeRefresh {
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
             (cfg.with_file_name("profiles"), WatchPath::Tree),
-            (
-                crate::app::bundle_config::user_bundle_config_root(cfg),
-                WatchPath::Tree,
-            ),
+            (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
             (reg.to_owned(), WatchPath::File),
             (PathBuf::from(wal), WatchPath::File),
         ];
@@ -628,13 +625,13 @@ impl ProjectScopeRefresh {
                 crate::bundle::prepare::read_bundle_identity(dir).ok()
             } else {
                 rec.published.as_ref().map(|p| {
-                    let b = &p.catalog.bundles()[0];
+                    let b = p.catalog.bundle();
                     (b.identity().id.clone(), b.namespace().to_string())
                 })
             };
             let declared = identity.as_ref().map(|(i, n)| (i.as_str(), n.as_str()));
             let retained = rec.published.as_ref().map(|p| {
-                let b = &p.catalog.bundles()[0];
+                let b = p.catalog.bundle();
                 (b.identity().id.as_str(), b.namespace())
             });
             let source_id = declared
@@ -649,7 +646,7 @@ impl ProjectScopeRefresh {
             }
             let enabled = rec.published.as_ref().map(|p| {
                 base.profile_overrides
-                    .allows_bundle(self.installed.profile(), &p.catalog.bundles()[0])
+                    .allows_bundle(self.installed.profile(), p.catalog.bundle())
             });
             let enabled_changed = rec.enabled != enabled;
             rec.enabled = enabled;
@@ -696,7 +693,7 @@ impl ProjectScopeRefresh {
             if let Some(p) = &rec.published
                 && p.enabled
             {
-                let b = &p.catalog.bundles()[0];
+                let b = p.catalog.bundle();
                 ids.insert(b.identity().id.clone());
                 namespaces.insert(b.namespace().to_string());
             }
@@ -764,7 +761,7 @@ impl ProjectScopeRefresh {
                 if !proj_cats.iter().any(|c| std::ptr::eq(*c, &p.catalog)) {
                     continue;
                 }
-                pb_dirs.insert(p.catalog.bundles()[0].identity().id.clone(), dir.clone());
+                pb_dirs.insert(p.catalog.bundle().identity().id.clone(), dir.clone());
                 srcs.extend(p.sources.clone());
             }
             let mut b_srcs: Vec<_> = srcs.values().map(|c| c.source.clone()).collect();
@@ -842,8 +839,8 @@ impl ProjectScopeRefresh {
     ) -> Result<PublishedBundle, CoreError> {
         let catalog =
             prepare_project_bundle_dir(dir).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let id = catalog.bundles()[0].identity().id.clone();
-        let enabled = overrides.allows_bundle(self.installed.profile(), &catalog.bundles()[0]);
+        let id = catalog.bundle().identity().id.clone();
+        let enabled = overrides.allows_bundle(self.installed.profile(), catalog.bundle());
         let mut published = PublishedBundle {
             enabled,
             catalog,
@@ -856,7 +853,7 @@ impl ProjectScopeRefresh {
             self.installed.config_file().to_path_buf(),
             BTreeMap::from([(id, dir.to_path_buf())]),
         )
-        .with_inline(inline.clone());
+        .with_inline(inline);
         published.sources = crate::plugin::child_io::io_tasks::scope(
             self.installed.io_tasks(),
             compose(
@@ -971,7 +968,7 @@ fn compose_scope_catalog<'a>(
 ) -> Result<(BundleCatalog, Vec<&'a PreparedCatalog>, Unsatisfied), CoreError> {
     let (installed, off) = partition_catalog_selection(installed, selection, profile, overrides);
     let mut blocked = PrerequisiteFailures::default();
-    let req = |c: &'a PreparedCatalog| bundle_requirements(&c.bundles()[0]);
+    let req = |c: &'a PreparedCatalog| bundle_requirements(c.bundle());
     blocked.add_disabled(off, req);
     let (installed, _) = retain_satisfied(installed, &mut blocked);
     let (project, off): (Vec<_>, Vec<_>) = project
@@ -980,7 +977,7 @@ fn compose_scope_catalog<'a>(
     blocked.add_disabled(off.into_iter().map(|(c, _)| c), req);
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());
     let mut claim = |c: &&PreparedCatalog| {
-        let b = &c.bundles()[0];
+        let b = c.bundle();
         let id = &b.identity().id;
         claim_bundle(id, b.namespace(), &overrides.disabled, &mut ids, &mut nss)
     };
@@ -1147,7 +1144,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         ProjectScopeRefresh::validate_scope_trust(self, workdir, roots)
     }
     fn validate_additional_root_trust(&self, root: &Path) -> Result<(), CoreError> {
-        crate::admin::preflight_trust_at(self.installed.config_file(), root, None)
+        crate::app::config::preflight_trust_at(self.installed.config_file(), root, None)
             .map_err(|e| CoreError::ProjectUntrusted(e.to_string()))
     }
     fn refresh_if_changed<'a>(

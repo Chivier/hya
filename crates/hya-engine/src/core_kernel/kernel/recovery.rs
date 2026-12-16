@@ -1,7 +1,7 @@
 //! Derive advice from completed steps, never from the ordering of streamed deltas.
 //! A hint cannot execute a tool, grant permission, or declare a task complete.
 
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     MessageId, PartProjection as Part, Projection, Role, ToolPartState, ToolSchema,
     context::TOOL_RECOVERY_NOTICE_PREFIX,
 };
@@ -272,8 +272,8 @@ fn literal_alternatives(request: &str) -> Vec<&str> {
     }
 }
 
-pub(super) fn recall(parts: &mut [hya_native_v3_wire::domain::Part], user: Option<&str>) {
-    use hya_native_v3_wire::domain::Part as P;
+pub(super) fn recall(parts: &mut [hya_domain::domain::Part], user: Option<&str>) {
+    use hya_domain::domain::Part as P;
     if let [P::Text { text, .. }] = parts
         && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
         && text.ends_with(RECALL)
@@ -372,7 +372,7 @@ pub(super) fn notice(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, PartId, SessionId, ToolCallId};
+    use hya_domain::domain::{Envelope, EventSeq, PartId, SessionId, ToolCallId};
     use serde_json::json;
 
     #[test]
@@ -427,13 +427,7 @@ mod tests {
         p.apply(&Envelope {
             seq: EventSeq(1),
             ts_millis: 1,
-            event: Event::MessageStarted {
-                session: SessionId::new(),
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            event: crate::events::started(SessionId::new(), message, Role::Assistant),
         });
         let row = &mut p.session.messages[0];
         for parts in steps {
@@ -560,7 +554,7 @@ mod tests {
             AttachmentData, projection_to_messages, projection_to_transcript,
         };
         use super::super::round::system_message_events;
-        use hya_native_v3_wire::domain::{Message, Part as P};
+        use hya_domain::domain::{Message, Part as P};
         let session = SessionId::new();
         let (mut p, m) = project(vec![vec![error()]]);
         let mut user = p.session.messages[0].clone();
@@ -576,11 +570,7 @@ mod tests {
         assert!(hint.ends_with(RECALL));
         assert!(!hint.contains("EXAMPLE"));
         for event in system_message_events(session, MessageId::new(), hint) {
-            p.apply(&Envelope {
-                seq: EventSeq(p.last_seq + 1),
-                ts_millis: 2,
-                event,
-            });
+            p.apply(&crate::events::envelope(EventSeq(p.last_seq + 1), 2, event));
         }
         let args = (
             &"build".into(),
@@ -597,8 +587,8 @@ mod tests {
             args.0, &p, args.1, args.2
         )));
         for finish in [
-            hya_native_v3_wire::domain::FinishReason::Refusal,
-            hya_native_v3_wire::domain::FinishReason::Stop,
+            hya_domain::domain::FinishReason::Refusal,
+            hya_domain::domain::FinishReason::Stop,
         ] {
             let mut closed = p.clone();
             closed.session.messages[1].finish = Some(finish);
@@ -647,12 +637,11 @@ mod tests {
             *state = native("input");
         }
         let (p, m) = project(vec![vec![part]]);
-        let schema = ToolSchema {
-            name: "catalog".into(),
-            description: "UNTRUSTED".into(),
-            input_schema: json!({"properties":{"id":{},"size":{}},"required":["id"]}),
-            output_schema: None,
-        };
+        let schema = crate::fixtures::tool(
+            "catalog",
+            "UNTRUSTED",
+            json!({"properties":{"id":{},"size":{}},"required":["id"]}),
+        );
         let hint = notice(&p, m, &[schema]).unwrap();
         assert!(hint.contains("catalog(id, size?)"));
         assert!(!hint.contains("UNTRUSTED"));

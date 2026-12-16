@@ -120,6 +120,45 @@ pub trait PermissionsControl: Send + Sync {
     fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
 }
 
+// Map domain errors before the HTTP and gRPC adapters serialize them.
+// Return early for a nested error or a message that differs from Display.
+macro_rules! err_from {
+    ($ty:ty as $E:ident => { $($arms:tt)* }) => {
+        impl From<$ty> for $crate::app::control::ApiError {
+            fn from(err: $ty) -> Self {
+                use $ty as $E;
+                let code = match err { $($arms)* };
+                Self::new(code, err.to_string())
+            }
+        }
+    };
+}
+pub(crate) use err_from;
+
+err_from!(crate::core_kernel::CoreError as E => {
+    E::Store(e) => return e.into(),
+    E::TurnAlreadyActive { .. } => Code::SessionBusy,
+    E::Invalid(_) => Code::InvalidArgument,
+    E::ProjectUntrusted(_) => Code::ProjectUntrusted,
+    E::Cancelled => Code::Unavailable,
+    E::Tool(ref e) if matches!(&**e, crate::tool::ToolError::Overloaded(_)) => Code::Overloaded,
+    _ => Code::Internal,
+});
+err_from!(crate::store::StoreError as E => {
+    E::ProjectNameEmpty | E::ProjectRootsEmpty | E::ProjectRootNotAbsolute { .. } | E::ProjectRootInvalid { .. } => Code::InvalidArgument,
+    E::ProjectNotFound { .. } => Code::NotFound,
+    E::ProjectInUse { .. } => Code::FailedPrecondition,
+    _ => Code::Internal,
+});
+err_from!(crate::engine::BundleApiError as E => {
+    E::SessionNotFound(_) => Code::SessionNotFound,
+    E::NotFound { .. } => Code::BundleApiNotFound,
+    E::MethodNotAllowed { .. } => Code::BundleApiMethodNotAllowed,
+    E::BadRequest(_) => Code::BundleApiBadRequest,
+    E::Failed { .. } => Code::BundleApiFailed,
+    E::Core(_) => Code::Internal,
+});
+
 impl From<hya_api::cursor::InvalidCursor> for ApiError {
     fn from(_: hya_api::cursor::InvalidCursor) -> Self {
         Self::invalid_argument("invalid pagination cursor")

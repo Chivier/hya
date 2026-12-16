@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use secrecy::ExposeSecret as _;
 
 use super::{
     Capabilities, ModelCatalogSource, ModelCompat, ModelCost, ModelRef, ProviderAccountCandidate,
@@ -45,6 +47,125 @@ pub struct ResolvedAccount {
 pub type AccountResolver = Arc<dyn Fn(Option<String>) -> BoxRes<ResolvedAccount> + Send + Sync>;
 pub type AccountRefresher = Arc<dyn Fn(Option<String>, SecretString) -> BoxRes<()> + Send + Sync>;
 pub type AccountLister = Arc<dyn Fn() -> Vec<ProviderAccountCandidate> + Send + Sync>;
+
+/// The HTTP transport can also supply a bearer token and default headers.
+/// Process transports leave these defaults absent.
+#[derive(Default)]
+pub(super) struct AuthDefaults<'a> {
+    pub(super) credential: Option<&'a RouteCredential>,
+    pub(super) bearer_resolver: Option<&'a BearerResolver>,
+    pub(super) session_headers: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Accounts {
+    base_url: String,
+    pub(super) credential_resolver: Option<CredentialResolver>,
+    pub(super) auth_refresher: Option<AuthRefresher>,
+    pub(super) account_resolver: Option<AccountResolver>,
+    pub(super) account_refresher: Option<AccountRefresher>,
+    pub(super) account_lister: Option<AccountLister>,
+}
+
+impl Accounts {
+    pub(super) fn new(base_url: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn candidates(&self) -> Vec<ProviderAccountCandidate> {
+        self.account_lister
+            .as_ref()
+            .map_or_else(Vec::new, |list| list())
+    }
+
+    pub(super) fn base_url<'a>(&'a self, account: &'a ResolvedAccount) -> &'a str {
+        account
+            .base_url_override
+            .as_deref()
+            .unwrap_or(&self.base_url)
+    }
+
+    pub(super) async fn resolve(
+        &self,
+        selector: Option<&str>,
+        defaults: AuthDefaults<'_>,
+    ) -> Result<ResolvedAccount, ProviderError> {
+        if let Some(resolve) = &self.account_resolver {
+            return resolve(selector.map(str::to_owned)).await;
+        }
+        let (credential, session_headers) = if let Some(resolve) = &self.credential_resolver {
+            resolve().await?
+        } else {
+            let credential = if let Some(resolve) = defaults.bearer_resolver {
+                let token = resolve().await?;
+                (!token.expose_secret().is_empty()).then(|| RouteCredential {
+                    token,
+                    account_id: defaults.credential.and_then(|c| c.account_id.clone()),
+                    oauth_type: defaults.credential.and_then(|c| c.oauth_type.clone()),
+                })
+            } else {
+                defaults.credential.cloned()
+            };
+            (credential, defaults.session_headers)
+        };
+        Ok(ResolvedAccount {
+            account_key: selector.unwrap_or("default").to_owned(),
+            credential,
+            session_headers,
+            base_url_override: None,
+            extra_headers: BTreeMap::new(),
+        })
+    }
+
+    pub(super) fn can_refresh(&self, pinned: &ResolvedAccount) -> bool {
+        if self.account_resolver.is_some() {
+            self.account_refresher.is_some() && pinned.account_key != "default"
+        } else {
+            self.account_refresher.is_some() || self.auth_refresher.is_some()
+        }
+    }
+
+    // Never resolve a missing selector against a newly active slot.
+    // A retry may acquire a new token but cannot change the bound route.
+    pub(super) async fn refresh(
+        &self,
+        pinned: &ResolvedAccount,
+        base: &str,
+        stale: &SecretString,
+        defaults: AuthDefaults<'_>,
+    ) -> Result<Option<ResolvedAccount>, ProviderError> {
+        let selector = self
+            .account_resolver
+            .is_some()
+            .then_some(pinned.account_key.as_str());
+        let result = if let Some(refresh) = &self.account_refresher {
+            refresh(selector.map(str::to_owned), stale.clone()).await
+        } else if let Some(refresh) = &self.auth_refresher {
+            refresh(stale.clone()).await
+        } else {
+            return Ok(None);
+        };
+        match result {
+            Err(e @ ProviderError::AuthExpired { .. }) => return Err(e),
+            Err(_) => return Ok(None),
+            Ok(()) => {}
+        }
+        let next = self.resolve(selector, defaults).await?;
+        if next.account_key != pinned.account_key
+            || self.base_url(&next) != base
+            || next.extra_headers != pinned.extra_headers
+            || next.session_headers != pinned.session_headers
+        {
+            return Err(ProviderError::Http(
+                "pinned account binding changed during auth refresh".into(),
+            ));
+        }
+        Ok(Some(next))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryConfig {
@@ -88,7 +209,51 @@ impl RetryConfig {
     }
 }
 
-pub(crate) fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
+/// Counts only transient failures before the stream starts. A successful
+/// credential refresh does not consume a retry or reset the elapsed time.
+pub(super) struct Attempts {
+    started: Instant,
+    limit: usize,
+    retries: usize,
+}
+
+impl Attempts {
+    pub(super) fn new(limit: usize, skip_retry: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            limit: if skip_retry { 1 } else { limit.max(1) },
+            retries: 0,
+        }
+    }
+
+    pub(super) fn delay(
+        &mut self,
+        mut error: ProviderError,
+        config: &RetryConfig,
+    ) -> Result<Duration, ProviderError> {
+        if !error.is_retryable_before_stream() {
+            return Err(error);
+        }
+        let count = self.retries + 1;
+        if count < self.limit {
+            let delay = retry_delay(&error, self.retries, config);
+            self.retries = count;
+            return Ok(delay);
+        }
+        if self.retries > 0
+            && let ProviderError::HttpStatus { message, .. } | ProviderError::Transport(message) =
+                &mut error
+        {
+            *message = format!(
+                "after {count} attempts over {:.1}s: {message}",
+                self.started.elapsed().as_secs_f64()
+            );
+        }
+        Err(error)
+    }
+}
+
+fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
     if let Some(d) = error.retry_after() {
         return d.min(MAX_RETRY_AFTER).min(retry.backoff_max);
     }
@@ -323,10 +488,10 @@ impl RouteModels {
 
 // Keep both public builder APIs inherent, so callers need no extension trait.
 macro_rules! route_builders {
-    (opt { $($name:ident -> $field:ident : $ty:ty;)* }
+    (opt { $($name:ident -> $($field:ident).+ : $ty:ty;)* }
      val { $($set:ident -> $value:ident : $vty:ty;)* }
      map { $($map:ident -> $column:ident : $item:ty;)* }) => {
-        $(#[must_use] pub fn $name(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
+        $(#[must_use] pub fn $name(mut self, v: $ty) -> Self { self.$($field).+ = Some(v); self })*
         $(#[must_use] pub fn $set(mut self, v: $vty) -> Self { self.$value = v; self })*
         $(
             #[must_use]
@@ -336,15 +501,15 @@ macro_rules! route_builders {
             }
         )*
     };
-    ( $($extra:ident -> $field:ident : $ty:ty;)* ) => {
+    ( $($extra:ident -> $($field:ident).+ : $ty:ty;)* ) => {
         super::route::route_builders! {
             opt {
-                $($extra -> $field: $ty;)*
-                with_credential_resolver -> credential_resolver: CredentialResolver;
-                with_auth_refresher -> auth_refresher: AuthRefresher;
-                with_account_resolver -> account_resolver: AccountResolver;
-                with_account_refresher -> account_refresher: AccountRefresher;
-                with_account_lister -> account_lister: AccountLister;
+                $($extra -> $($field).+: $ty;)*
+                with_credential_resolver -> accounts.credential_resolver: CredentialResolver;
+                with_auth_refresher -> accounts.auth_refresher: AuthRefresher;
+                with_account_resolver -> accounts.account_resolver: AccountResolver;
+                with_account_refresher -> accounts.account_refresher: AccountRefresher;
+                with_account_lister -> accounts.account_lister: AccountLister;
             }
             val {
                 with_response_header_timeout -> response_header_timeout: Duration;

@@ -1,12 +1,13 @@
+use crate::test_store::TestLog as _;
 use async_trait::async_trait;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
 use futures::stream;
-use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
@@ -27,16 +28,7 @@ pub(super) struct WaitingProvider {
 }
 #[async_trait]
 impl Provider for WaitingProvider {
-    fn id(&self) -> &str {
-        "hya"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            max_context: 200_000,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("hya", streaming_tool_calls: true, max_context: 200_000);
     async fn stream(
         &self,
         request: CompletionRequest,
@@ -85,15 +77,12 @@ pub(super) async fn fixture() -> (
         reasoning: None,
     });
     let session = engine
-        .create(CreateSession {
-            parent: None,
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            additional_roots: Vec::new(),
-        })
+        .create(crate::fixtures::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
         .await
         .unwrap();
     (store, provider, engine, agent, session)
@@ -140,18 +129,11 @@ pub(super) async fn wait_idle(app: axum::Router, session: SessionId) {
 pub(super) async fn seed_interruption(store: &SessionStore, session: SessionId) -> MessageId {
     let message = MessageId::new();
     store
-        .append_event(
+        .append_ok(
             session,
-            &Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            &crate::events::started(session, message, Role::Assistant),
         )
-        .await
-        .unwrap();
+        .await;
     store
         .close_open_turns(session, FinishCause::Shutdown, "stopping")
         .await

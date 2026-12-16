@@ -375,14 +375,7 @@ fn event_decode_contracts_and_round_trips() {
     let v = serde_json::to_value(&finished).unwrap();
     assert_eq!(v["cause"], "user_cancel");
     assert_eq!(serde_json::from_value::<Event>(v).unwrap(), finished);
-    let plain_fin = Event::MessageFinished {
-        session,
-        message: msg,
-        role: Role::Assistant,
-        finish: FinishReason::Stop,
-        tokens: None,
-        cause: None,
-    };
+    let plain_fin = crate::events::finished(session, msg, Role::Assistant, FinishReason::Stop);
     assert!(
         serde_json::to_value(&plain_fin)
             .unwrap()
@@ -408,12 +401,7 @@ fn event_decode_contracts_and_round_trips() {
         .is_err()
     );
 
-    let ext = Event::Extension {
-        session,
-        bundle: "acme/b".into(),
-        kind: "k".into(),
-        payload: json!({"x": 1}),
-    };
+    let ext = crate::events::extension(session, "acme/b".into(), "k".into(), json!({"x": 1}));
     let ext_val = serde_json::to_value(&ext).unwrap();
     assert_eq!(ext_val["type"], "extension");
     assert_eq!(ext.session(), Some(session));
@@ -610,7 +598,7 @@ fn codec_event_and_message_round_trips() {
     use hya_native_v3_wire::conversion::{
         decode_envelope, decode_message, encode_envelope, encode_message,
     };
-    use hya_native_v3_wire::domain::{Envelope, EventSeq, FileChange, FileState};
+    use hya_native_v3_wire::domain::{EventSeq, FileChange, FileState};
     use hya_native_v3_wire::rpc::Packet;
 
     let (session, msg, part, call) = (
@@ -629,10 +617,7 @@ fn codec_event_and_message_round_trips() {
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Temporary,
         },
-        Event::SessionArchived {
-            session,
-            archived: serde_json::Number::from(12345_i64),
-        },
+        crate::events::archive(session, serde_json::Number::from(12345_i64)),
         Event::ToolCallRequested {
             session,
             message: msg,
@@ -662,11 +647,7 @@ fn codec_event_and_message_round_trips() {
             budget: 2,
         },
     ] {
-        let env = Envelope {
-            seq: EventSeq(7),
-            ts_millis: 99,
-            event,
-        };
+        let env = crate::events::envelope(EventSeq(7), 99, event);
         let mut pkt: Packet<(), AttachmentData> = Packet::new(());
         let wire = encode_envelope(&mut pkt, &env).unwrap();
         let back = decode_envelope(&pkt, wire).unwrap();
@@ -822,4 +803,21 @@ fn codec_packet_inline_budget_spills_short_parts_and_round_trips() {
         decode_message(&single_pkt, &wire_single).unwrap(),
         multi_part
     );
+}
+
+#[test]
+fn legacy_paths_keep_domain_type_identity_through_replay() {
+    use hya_domain::domain::{Envelope, EventSeq, Projection};
+    let session = SessionId::new();
+    let event: hya_domain::domain::Event = Event::SessionTitled {
+        session,
+        title: "shared".into(),
+    };
+    let entry: hya_native_v3_wire::domain::Envelope = Envelope {
+        event,
+        seq: EventSeq(1),
+        ts_millis: 42,
+    };
+    let replayed: hya_native_v3_wire::domain::Projection = Projection::from_events(&[entry]);
+    assert_eq!(replayed.last_seq, 1);
 }

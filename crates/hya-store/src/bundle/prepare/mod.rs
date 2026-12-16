@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_native_v3_wire::domain::AgentName;
+use hya_domain::domain::AgentName;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
@@ -142,7 +142,7 @@ manifest_dto! {
     struct SourceToolDescriptor {
         #[serde(default)] schema_version: Option<u32>, name: String, description: String,
         #[allow(dead_code)] #[serde(default)] permission: Option<SourceToolPermission>,
-        #[allow(dead_code)] #[serde(default)] effects: Option<hya_native_v3_wire::domain::effects::EffectSelector>,
+        #[allow(dead_code)] #[serde(default)] effects: Option<hya_domain::domain::effects::EffectSelector>,
         #[serde(default)] aliases: Vec<SourceToolAlias>,
         #[allow(dead_code)] #[serde(default)] prompt_hint: Option<String>,
         #[allow(dead_code)] #[serde(default)] protected: bool,
@@ -155,7 +155,7 @@ manifest_dto! {
     struct SourceToolCollection { #[serde(default)] schema_version: Option<u32>, tools: Vec<SourceToolDescriptor> }
     struct SourceHookEntry {
         event: String, #[serde(default)] matcher: Option<String>,
-        #[serde(default)] mode: Option<hya_native_v3_wire::domain::hook_matcher::HookMode>,
+        #[serde(default)] mode: Option<hya_domain::domain::hook_matcher::HookMode>,
         handler: SourceHookHandler, #[serde(default)] failure_mode: Option<SourceHookFailureMode>,
         #[serde(default)] timeout_ms: Option<u64>,
     }
@@ -1321,7 +1321,7 @@ fn prepare_hook_resources(
                 matches!(e.handler, SourceHookHandler::Native { .. }),
             );
             if tp && nat {
-                hya_native_v3_wire::domain::hook_matcher::HookMatcher::parse(
+                hya_domain::domain::hook_matcher::HookMatcher::parse(
                     e.matcher.as_deref().unwrap_or("*"),
                     e.event == "tool.execute.after",
                 )

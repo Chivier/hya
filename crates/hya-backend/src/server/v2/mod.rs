@@ -1,5 +1,6 @@
 //! `hya.v2` HTTP/SSE/WS and gRPC bindings.
 
+mod access;
 pub(crate) mod catalog;
 pub(crate) mod convert;
 pub(crate) mod core;
@@ -7,20 +8,23 @@ mod drain;
 pub(crate) mod extra;
 mod grpc;
 mod logins;
+mod mcp;
 pub(crate) mod remote;
+mod routes;
 mod settings;
+mod updates;
+mod visitor_sandbox;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::app::control::ApiError;
-use axum::Router;
+use crate::core_kernel::CoreError;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, OptionalFromRequest, Request};
+use axum::extract::{FromRequest, OptionalFromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 pub(crate) use hya_api::cursor::paginate;
 use hya_api::error::Code;
 use hya_native_v3_wire::domain::{MessageId, ProjectId, SessionId};
@@ -32,260 +36,39 @@ use crate::server::ServerState;
 use crate::server::support::CatalogPlace;
 
 pub use grpc::V2Grpc;
+pub use routes::router;
 
 pub(crate) type V2Res<T> = Result<Json<T>, V2Error>;
 pub(crate) type QMap = BTreeMap<String, String>;
 
-pub(crate) const REMOVED_DIRECTORY_HEADER: &str = "x-hya-directory";
-pub(crate) const REMOVED_DIRECTORY_HEADER_MESSAGE: &str =
-    "the x-hya-directory header is no longer supported; set the request's directory field";
-
-// Preserve registration order while letting rustc reuse type checking and
-// code generation for unchanged groups of Axum handlers.
-macro_rules! routes {
-    ($($group:ident { $($p:literal => $h:expr;)+ })+) => {{
-        $(
-            fn $group(mut r: Router<ServerState>) -> Router<ServerState> {
-                $(r = r.route($p, $h);)+
-                r
-            }
-        )+
-        let mut r = Router::new();
-        $(r = $group(r);)+
-        r
-    }};
-}
 macro_rules! enum_i32 {
     ($v:expr; $($pat:pat => $out:expr),* $(,)?) => { (match $v { $($pat => $out,)* }) as i32 };
 }
-macro_rules! err_from {
-    ($ty:ty as $E:ident => { $($pat:pat => $code:expr),* $(,)? }) => {
-        impl From<$ty> for V2Error {
-            fn from(err: $ty) -> Self {
-                use $ty as $E;
-                let code = match &err { $($pat => $code,)* };
-                Self::new(code, err.to_string())
-            }
-        }
-    };
-}
+// The route table determines the method. Endpoint arguments declare their
+// extractors in order. For queries a path can supply a named request field.
 macro_rules! ep {
-    (get $fn:ident($st:ident) -> $R:ty $body:block) => {
+    ($fn:ident($st:ident $(, extensions $ext:ident)? $(, path $id:ident)? $(, json $req:ident: $Req:ty)?) -> $R:ty $body:block) => {
         pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
+            axum::extract::State($st): axum::extract::State<crate::server::SharedState>,
+            $($ext: axum::http::Extensions,)?
+            $(axum::extract::Path($id): axum::extract::Path<String>,)?
+            $(crate::server::v2::Json($req): crate::server::v2::Json<$Req>,)?
         ) -> crate::server::v2::V2Res<$R> {
             Ok(crate::server::v2::Json($body))
         }
     };
-    (get_q $fn:ident($st:ident, $req:ident: $Req:ty) -> $R:ty $body:block) => {
+    ($fn:ident($st:ident $(, path $id:ident as $key:literal)?, query $req:ident: $Req:ty) -> $R:ty $body:block) => {
         pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
+            axum::extract::State($st): axum::extract::State<crate::server::SharedState>,
+            $(axum::extract::Path($id): axum::extract::Path<String>,)?
             axum::extract::Query(q): axum::extract::Query<crate::server::v2::QMap>,
         ) -> crate::server::v2::V2Res<$R> {
-            let $req: $Req = crate::server::v2::query_request(&[], &q)?;
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (path $fn:ident($st:ident, $id:ident) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            axum::extract::Path($id): axum::extract::Path<String>,
-        ) -> crate::server::v2::V2Res<$R> {
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (path_q $fn:ident($st:ident, $id:ident, $k:literal => $req:ident: $Req:ty) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            axum::extract::Path($id): axum::extract::Path<String>,
-            axum::extract::Query(q): axum::extract::Query<crate::server::v2::QMap>,
-        ) -> crate::server::v2::V2Res<$R> {
-            let $req: $Req = crate::server::v2::query_request(&[($k, &$id)], &q)?;
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (json $fn:ident($st:ident, $req:ident: $Req:ty) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            crate::server::v2::Json($req): crate::server::v2::Json<$Req>,
-        ) -> crate::server::v2::V2Res<$R> {
-            Ok(crate::server::v2::Json($body))
-        }
-    };
-    (path_json $fn:ident($st:ident, $id:ident, $req:ident: $Req:ty) -> $R:ty $body:block) => {
-        pub(super) async fn $fn(
-            axum::extract::State($st): axum::extract::State<crate::server::ServerState>,
-            axum::extract::Path($id): axum::extract::Path<String>,
-            crate::server::v2::Json($req): crate::server::v2::Json<$Req>,
-        ) -> crate::server::v2::V2Res<$R> {
+            let $req: $Req = crate::server::v2::query_request(&[$(($key, &$id))?], &q)?;
             Ok(crate::server::v2::Json($body))
         }
     };
 }
 pub(crate) use {enum_i32, ep};
-
-pub(crate) async fn directory_header_guard(req: Request, next: axum::middleware::Next) -> Response {
-    if let Err(err) = removed_directory_header(req.headers()) {
-        return err.into_response();
-    }
-    next.run(req).await
-}
-
-pub(crate) fn removed_directory_header(headers: &HeaderMap) -> Result<(), V2Error> {
-    if headers.contains_key(REMOVED_DIRECTORY_HEADER) {
-        return Err(V2Error::invalid_argument(REMOVED_DIRECTORY_HEADER_MESSAGE));
-    }
-    Ok(())
-}
-
-pub(crate) fn router() -> Router<ServerState> {
-    fn any_b<H: axum::handler::Handler<T, ServerState> + Clone, T: 'static>(
-        h: H,
-    ) -> axum::routing::MethodRouter<ServerState> {
-        get(h.clone())
-            .post(h.clone())
-            .put(h.clone())
-            .patch(h.clone())
-            .delete(h)
-    }
-    use {catalog as cat, convert as ev, extra as ex};
-    // Axum selects a static path before dispatching the method. Both names
-    // remain valid provider IDs for PUT and DELETE.
-    fn auth_methods(id: &'static str) -> axum::routing::MethodRouter<ServerState> {
-        put(move |st, body| cat::set_provider_auth(st, axum::extract::Path(id.to_owned()), body))
-            .delete(move |st| cat::remove_provider_auth(st, axum::extract::Path(id.to_owned())))
-    }
-    routes! {
-        system {
-            "/v2/health" => get(core::health);
-            "/v2/location" => get(core::location);
-            "/v2/server:reload" => post(core::reload_server);
-            "/v2/system/update/check" => get(core::check_update);
-            "/v2/system/update:apply" => post(core::apply_update);
-            "/v2/system/update:rollback" => post(core::rollback_update);
-            "/v2/config" => get(core::get_config).patch(core::update_config);
-            "/v2/settings" => get(settings::get_settings).patch(settings::update_settings);
-            "/v2/bootstrap" => get(core::bootstrap);
-            "/v2/tui-hydrate" => post(core::hydrate_tui);
-            "/v2/logs" => post(core::ingest_log);
-        }
-        projects {
-            "/v2/projects" => get(core::list_projects).post(core::create_project);
-            "/v2/projects/trust" => get(core::get_project_trust).put(core::set_project_trust);
-            "/v2/projects/current" => get(core::current_project);
-            "/v2/projects/resolve" => get(core::resolve_project);
-            "/v2/projects/ensure" => post(core::ensure_project);
-            "/v2/projects/{project}" => get(core::get_project).patch(core::update_project).delete(core::delete_project);
-            "/v2/projects/{project}/directories" => get(core::list_project_directories);
-            "/v2/projects/{project}/init-git" => post(core::init_project_git);
-            "/v2/vcs" => get(core::get_vcs_status);
-            "/v2/vcs/diff" => get(core::get_vcs_diff);
-            "/v2/vcs/apply" => post(core::apply_patch);
-        }
-        sessions {
-            "/v2/sessions" => get(core::list_sessions).post(core::create_session);
-            "/v2/sessions/{id}" => get(core::get_session).patch(core::update_session).delete(core::delete_session);
-            "/v2/sessions/{id}/fork" => post(core::fork_session);
-            "/v2/sessions/{id}/compact" => post(core::compact_session);
-            "/v2/sessions/{id}/reload" => post(core::reload_session);
-            "/v2/sessions/{id}/refresh-context" => post(core::refresh_session_context);
-            "/v2/sessions/{id}/revert" => post(core::revert_session);
-            "/v2/sessions/{id}/turns" => post(core::create_turn).layer(DefaultBodyLimit::max(crate::server::MAX_TURN_REQUEST_BYTES));
-            "/v2/sessions/{id}/turns/{turn}" => get(core::get_turn);
-            "/v2/sessions/{id}/turns/{turn}/wait" => post(core::wait_turn);
-            "/v2/sessions/{id}/turns/{turn}/cancel" => post(core::cancel_turn);
-            "/v2/sessions/{id}/events" => get(ev::list_events);
-            "/v2/sessions/{id}/events/stream" => get(ev::stream_session);
-            "/v2/events/stream" => get(ev::stream_global);
-        }
-        catalog {
-            "/v2/agents" => get(cat::list_agents);
-            "/v2/models" => get(cat::list_models);
-            "/v2/bundles" => get(cat::list_bundles);
-            "/v2/bundles:{verb}" => post(cat::bundle_verb);
-            "/v2/bundle-registries" => get(cat::list_bundle_registries);
-            "/v2/bundle-registries/{name}" => put(cat::add_bundle_registry).delete(cat::remove_bundle_registry);
-            "/v2/registry-bundles" => get(cat::search_registry_bundles);
-            "/v2/providers" => get(cat::list_providers);
-            "/v2/providers/{provider_id}" => get(cat::get_provider).put(cat::upsert_provider).delete(cat::remove_provider);
-            "/v2/providers/{provider_id}/refresh" => post(cat::refresh_provider);
-            "/v2/providers/{provider_id}/models" => put(cat::set_provider_model).delete(cat::remove_provider_model);
-            "/v2/providers/{provider_id}/test" => post(cat::test_provider_model);
-            "/v2/commands" => get(cat::list_commands);
-            "/v2/skills" => get(cat::list_skills);
-            "/v2/tools" => get(cat::list_tools);
-            "/v2/permission-modes" => get(cat::list_permission_modes);
-            "/v2/tui-extensions" => get(cat::list_tui_extensions);
-            "/v2/runtime/schemas" => get(cat::list_runtime_schemas);
-            "/v2/permissions/rules" => get(cat::list_saved_rules);
-            "/v2/permissions/rules/{rule}" => delete(cat::delete_saved_rule);
-        }
-        accounts {
-            "/v2/auth" => get(cat::list_provider_auth);
-            "/v2/auth/provider-types" => get(logins::list_provider_types).merge(auth_methods("provider-types"));
-            "/v2/auth/logins" => post(logins::start_provider_login).merge(auth_methods("logins"));
-            "/v2/auth/logins/{login_id}" => get(logins::get_provider_login);
-            "/v2/auth/logins/{login_id}/answer" => post(logins::answer_provider_login);
-            "/v2/auth/logins/{login_id}/cancel" => post(logins::cancel_provider_login);
-            "/v2/auth/{provider_id}" => put(cat::set_provider_auth).delete(cat::remove_provider_auth);
-            "/v2/agent-models" => get(cat::list_agent_models);
-            "/v2/agent-models/{agent_id}" => put(cat::set_agent_model);
-            "/v2/agent-models/{agent_id}/configuration" => put(cat::save_agent_model_configuration);
-            "/v2/model-effort-preferences" => get(cat::list_model_effort_preferences);
-            "/v2/model-effort-preferences/{provider_id}/{model_id}" => put(cat::set_model_effort_preference);
-            "/v2/agent-efforts/{agent_id}" => put(cat::set_agent_effort);
-        }
-        interactions {
-            "/v2/interactions" => get(ex::list_interactions);
-            "/v2/interactions/{id}/respond" => post(ex::respond_interaction);
-            "/v2/interactions/{id}/members" => get(ex::list_interaction_members);
-            "/v2/permissions/grants" => get(ex::list_session_grants);
-            "/v2/permissions/grants/{id}" => delete(ex::revoke_session_grant);
-            "/v2/sessions/{id}/messages" => get(ex::list_messages);
-            "/v2/sessions/{id}/messages/{message}" => get(ex::get_message);
-            "/v2/sessions/{id}/messages/{message}/parts/{part}" => delete(ex::delete_message_part);
-            "/v2/sessions/{id}/todo" => get(ex::get_session_todo);
-        }
-        extensions {
-            "/v2/mcp" => get(ex::mcp_status).post(ex::mcp_add);
-            "/v2/mcp/{name}/connect" => post(ex::mcp_connect);
-            "/v2/mcp/{name}/disconnect" => post(ex::mcp_disconnect);
-            "/v2/mcp/{name}/auth" => post(ex::mcp_start_auth).delete(ex::mcp_remove_auth);
-            "/v2/mcp/{name}/auth/complete" => post(ex::mcp_complete_auth);
-            "/v2/mcp/session" => post(ex::http_open_mcp_session);
-            "/v2/bundle-apis" => get(ex::list_bundle_apis);
-            "/v2/sessions/{id}/bundles/{bundle}/{*path}" => any_b(ex::invoke_session_bundle);
-            "/v2/bundles/{bundle}/api/{*path}" => any_b(ex::invoke_global_bundle);
-            "/v2/pty/shells" => get(ex::list_shells);
-            "/v2/pty" => post(ex::create_pty);
-            "/v2/pty/{id}" => get(ex::get_pty).put(ex::update_pty).delete(ex::delete_pty);
-            "/v2/pty/{id}/connect-token" => post(ex::pty_connect_token);
-            "/v2/pty/{id}/connect" => get(ex::pty_connect_ws);
-        }
-        remote_access {
-            "/v2/remote/me" => get(remote::me);
-            "/v2/remote/status" => get(remote::status);
-            "/v2/remote/diagnose" => post(remote::diagnose);
-            "/v2/remote/settings" => put(remote::configure);
-            "/v2/remote/unlock/challenge" => post(remote::challenge);
-            "/v2/remote/unlock" => post(remote::unlock);
-            "/v2/remote/lock" => post(remote::lock);
-            "/v2/remote/pairings" => post(remote::pair);
-            "/v2/remote/pairings/{id}" => get(remote::pairing).delete(remote::cancel);
-            "/v2/remote/pairings/{id}/approve" => post(remote::approve);
-            "/v2/remote/devices" => get(remote::devices);
-            "/v2/remote/grants/{id}" => axum::routing::patch(remote::update).delete(remote::revoke);
-            "/v2/remote/devices/{id}" => delete(remote::revoke_device);
-            "/v2/remote/revoke-all" => post(remote::revoke_all);
-            "/v2/relay/connect" => post(ex::relay_connect);
-            "/v2/relay/disconnect" => post(ex::relay_disconnect);
-            "/v2/relay/status" => get(ex::relay_status);
-            "/v2/relay/link" => get(ex::relay_link);
-            "/v2/relay/rotate" => post(ex::relay_rotate);
-        }
-    }
-    .route(core::ACP_SESSION_DEFAULTS_PATH, post(core::acp_session_defaults))
-}
 
 pub(crate) struct Json<T>(pub(crate) T);
 
@@ -398,44 +181,7 @@ pub(crate) fn json_bytes_etag<T: Serialize>(
 
 pub(crate) type V2Error = ApiError;
 
-impl ApiError {
-    pub(crate) fn grpc_status(&self) -> tonic::Status {
-        self.code.grpc_status(self.message.clone())
-    }
-}
-
-impl From<crate::core_kernel::CoreError> for V2Error {
-    fn from(error: crate::core_kernel::CoreError) -> Self {
-        use crate::core_kernel::CoreError as E;
-        if let E::Store(e) = error {
-            return e.into();
-        }
-        let code = match &error {
-            E::TurnAlreadyActive { .. } => Code::SessionBusy,
-            E::Invalid(_) => Code::InvalidArgument,
-            E::ProjectUntrusted(_) => Code::ProjectUntrusted,
-            E::Cancelled => Code::Unavailable,
-            E::Tool(e) if matches!(&**e, crate::tool::ToolError::Overloaded(_)) => Code::Overloaded,
-            _ => Code::Internal,
-        };
-        Self::new(code, error.to_string())
-    }
-}
-err_from!(crate::store::StoreError as E => {
-    E::ProjectNameEmpty | E::ProjectRootsEmpty | E::ProjectRootNotAbsolute { .. } | E::ProjectRootInvalid { .. } => Code::InvalidArgument,
-    E::ProjectNotFound { .. } => Code::NotFound,
-    E::ProjectInUse { .. } => Code::FailedPrecondition,
-    _ => Code::Internal,
-});
-err_from!(crate::engine::BundleApiError as E => {
-    E::SessionNotFound(_) => Code::SessionNotFound,
-    E::NotFound { .. } => Code::BundleApiNotFound,
-    E::MethodNotAllowed { .. } => Code::BundleApiMethodNotAllowed,
-    E::BadRequest(_) => Code::BundleApiBadRequest,
-    E::Failed { .. } => Code::BundleApiFailed,
-    E::Core(_) => Code::Internal,
-});
-err_from!(crate::server::relay_host::RelayHostError as E => {
+crate::app::control::err_from!(crate::server::relay_host::RelayHostError as E => {
     E::InvalidArgument(_) => Code::InvalidArgument,
     E::FailedPrecondition(_) => Code::FailedPrecondition,
     E::Identity(_) => Code::Internal,
@@ -483,6 +229,20 @@ pub(crate) fn request_scope(requested: &str) -> Result<Option<PathBuf>, V2Error>
 pub(crate) async fn catalog_scope(st: &ServerState, req: &str) -> Result<CatalogPlace, V2Error> {
     Ok(CatalogPlace::for_directory(st, request_scope(req)?).await?)
 }
+pub(crate) async fn session_workdir(
+    st: &ServerState,
+    session: SessionId,
+) -> Result<PathBuf, CoreError> {
+    st.store()
+        .read_projection_core(session)
+        .await?
+        .session
+        .workdir
+        .as_ref()
+        .map(PathBuf::from)
+        .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))
+}
+
 pub(crate) async fn scope_session(
     st: &ServerState,
     session: &str,
@@ -501,6 +261,15 @@ pub(crate) fn scope_directory(requested: &str) -> Result<PathBuf, V2Error> {
             "this rpc needs a directory scope: set the request's `directory` field (hya server has no working directory)",
         )
     })
+}
+
+// Reload and update accept missing bodies and JSON without a content type.
+fn body_or_default<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, V2Error> {
+    if body.is_empty() {
+        Ok(T::default())
+    } else {
+        serde_json::from_slice(body).map_err(|e| V2Error::invalid_argument(e.to_string()))
+    }
 }
 
 pub(crate) fn query_request<T: DeserializeOwned>(

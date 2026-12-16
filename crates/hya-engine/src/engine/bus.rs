@@ -1,6 +1,6 @@
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
+use hya_domain::domain::{Envelope, Event, SessionId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
@@ -309,7 +309,7 @@ type SessionStreams = HashMap<(SessionId, bool), broadcast::Sender<Arc<BusEvent>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{EventSeq, MessageId, PartId};
+    use hya_domain::domain::{EventSeq, MessageId, PartId};
 
     #[test]
     fn bus_capacity_clamping_and_post_subscribe_delivery() {
@@ -361,12 +361,7 @@ mod tests {
         bus.publish(Envelope {
             seq: EventSeq(0),
             ts_millis: 1,
-            event: Event::TextDelta {
-                session: s2,
-                message: MessageId::new(),
-                part: PartId::new(),
-                delta: "tok".into(),
-            },
+            event: crate::events::text_delta(s2, MessageId::new(), PartId::new(), "tok".into()),
         });
         assert!(matches!(
             rx_s1.try_recv(),
@@ -379,14 +374,11 @@ mod tests {
         assert!(rx_all.try_recv().is_ok());
 
         // Durable title on s1 reaches s1, root_list, and global stream.
-        bus.publish(Envelope {
-            seq: EventSeq(1),
-            ts_millis: 2,
-            event: Event::SessionTitled {
-                session: s1,
-                title: "hi".into(),
-            },
-        });
+        bus.publish(crate::events::envelope(
+            EventSeq(1),
+            2,
+            crate::events::title(s1, "hi".into()),
+        ));
         assert!(rx_s1.try_recv().is_ok());
         assert!(rx_root.try_recv().is_ok());
         assert!(rx_all.try_recv().is_ok());

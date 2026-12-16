@@ -15,7 +15,11 @@ use crate::app::bundle_config::{
 use crate::app::plugin_adapter::{
     PluginHostAdapter, parse_skill_contribution, session_usage_reader,
 };
-use crate::app::runtime_reconcile::ReconcileError;
+use crate::app::runtime_source::ReconcileError;
+use crate::app::{
+    files::DirGuard,
+    provider_kinds::{BundleKinds, ProcessProviderHost},
+};
 use crate::bundle::{
     Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
     PreparedResource, PreparedSchema,
@@ -27,7 +31,6 @@ use crate::plugin::PluginHost;
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpServerConfig, PreparedMcpServer};
 use crate::plugin::messages::{PluginContributionSet, SkillContribution};
-use crate::provider::process::ProcessProviderKind;
 use crate::tool::{NamedTool, SkillCatalogEntry, Tool, ToolPermission};
 use sha2::{Digest, Sha256};
 
@@ -61,7 +64,7 @@ macro_rules! ensure_inv {
 #[derive(Clone)]
 pub(crate) struct CachedBundleSource {
     pub(crate) source: RuntimeSource,
-    pub(crate) providers: Option<Arc<crate::app::provider_kinds::BundleKinds>>,
+    pub(crate) providers: Option<Arc<BundleKinds>>,
     #[cfg(unix)]
     pub(crate) native: Option<Arc<NativeGeneration>>,
 }
@@ -80,32 +83,12 @@ impl CachedBundleSource {
     }
 }
 
-pub(crate) struct ProcessProviderHost {
-    pub(crate) host: Arc<PluginHost>,
-    pub(crate) official: bool,
-    pub(crate) config_digest: Option<[u8; 32]>,
-    _root: DirGuard,
-}
-
-impl ProcessProviderHost {
-    pub(crate) fn kinds(self: &Arc<Self>) -> Vec<Arc<ProcessProviderKind>> {
-        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(self) as _;
-        self.host
-            .providers()
-            .into_iter()
-            .map(|(conn, info)| {
-                Arc::new(ProcessProviderKind::new(conn, info).with_owner(Arc::clone(&owner)))
-            })
-            .collect()
-    }
-}
-
 #[cfg(unix)]
 pub(crate) struct NativeGeneration {
     pub(crate) loaded: Arc<crate::app::native_v3::LazyLoaded>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
-    pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
+    pub(crate) governor: Option<Arc<super::governor::Instance>>,
     retired: AtomicBool,
     failed: AtomicBool,
     drivers: Vec<Arc<dyn crate::tool::host_runtime::NativeDriver>>,
@@ -117,15 +100,6 @@ pub(crate) struct BundleRuntimeConfig {
     location: BundleConfigLocation,
     digest: Option<[u8; 32]>,
     watched: bool,
-}
-
-pub(crate) struct DirGuard(pub(crate) Option<PathBuf>);
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_dir_all(p);
-        }
-    }
 }
 
 struct BundleOwner {
@@ -680,6 +654,7 @@ pub(crate) async fn prepare_source(
     #[cfg(unix)]
     let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
+            use crate::app::native_v3::PeerSource;
             let host = parts.host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
@@ -694,13 +669,8 @@ pub(crate) async fn prepare_source(
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
             let loaded = Arc::clone(&generation.loaded);
-            let providers = declares_providers.then(|| {
-                Arc::new(crate::app::provider_kinds::BundleKinds::negotiated(
-                    bundle,
-                    parts.official,
-                    generation,
-                ))
-            });
+            let providers = declares_providers
+                .then(|| Arc::new(BundleKinds::negotiated(bundle, parts.official, generation)));
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
             let has_modes = !parts.permission_modes.is_empty();
             let bundle_digest = Some(bundle.digest().to_owned());
@@ -708,7 +678,7 @@ pub(crate) async fn prepare_source(
                 (
                     crate::tool_loader::prepare_v3_tools(bundle, raw)
                         .map_err(CoreError::Invalid)?,
-                    crate::app::native_v3::hooks::entries(bundle, raw, host, has_modes)?,
+                    PeerSource::Eager(raw).hook_entries(bundle, host, has_modes)?,
                     raw.stateful_reducer_with_digest(bundle_digest)?,
                 )
             } else {
@@ -720,7 +690,7 @@ pub(crate) async fn prepare_source(
                         lazy.clone(),
                     )
                     .map_err(CoreError::Invalid)?,
-                    crate::app::native_v3::hooks::entries_lazy(bundle, &loaded, host, has_modes)?,
+                    PeerSource::Lazy(&loaded).hook_entries(bundle, host, has_modes)?,
                     crate::tool_loader::stateful_reducer_lazy_with_digest(
                         &loaded.description,
                         lazy,
@@ -728,7 +698,7 @@ pub(crate) async fn prepare_source(
                     )?,
                 )
             };
-            let native_apis = crate::app::native_v3::apis(bundle, &loaded)?;
+            let native_apis = PeerSource::Lazy(&loaded).apis(bundle)?;
             let governor = regs.governor.take();
             let drivers = std::mem::take(&mut regs.drivers);
             let native_gen = Arc::new(NativeGeneration {
@@ -806,11 +776,10 @@ pub(crate) async fn prepare_source(
             let host = if let Some(preloaded) = parts.preload_process.filter(|_| declares_providers)
             {
                 let h = Arc::clone(&preloaded.host);
-                bundle_providers =
-                    Some(Arc::new(crate::app::provider_kinds::BundleKinds::process(
-                        bundle,
-                        Arc::clone(&preloaded),
-                    )));
+                bundle_providers = Some(Arc::new(BundleKinds::process(
+                    bundle,
+                    Arc::clone(&preloaded),
+                )));
                 owner._process_host = Some(preloaded);
                 h
             } else {
@@ -1027,7 +996,7 @@ pub(crate) async fn prepare_source(
                 config_digest: config.digest(),
                 _root: root_guard,
             });
-            bundle_providers = Some(Arc::new(crate::app::provider_kinds::BundleKinds::process(
+            bundle_providers = Some(Arc::new(BundleKinds::process(
                 bundle,
                 Arc::clone(&proc_host),
             )));
@@ -1096,8 +1065,8 @@ pub(crate) mod sidecar {
     use std::sync::Arc;
 
     use super::{DirGuard, adapt_prepared_bundle_skills, invalid, validate_rel_path};
+    use crate::app::host_info;
     use crate::app::plugin_adapter::PluginHostAdapter;
-    use crate::app::runtime::host_info;
     use crate::app::{bundle_registry_path, plugins};
     use crate::bundle::{ExportKind, PreparedResource};
     use crate::core_kernel::CoreError;

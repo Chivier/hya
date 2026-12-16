@@ -51,6 +51,17 @@ mkdir -p sdk && tar -xzf dist-sdk/hya-abi-v3-sdk-*.tar.gz -C sdk
 cp sdk/Cargo.lock.abi sdk/Cargo.lock
 ```
 
+Keep the unpacked workspace together. In `abi-manifest.json`, an absent `sdk_layout`
+or a value of `1` denotes the two original crates. Layout `2` includes `hya-domain`
+as a sibling of `hya-native-v3-wire`. The host checks the target, ABI major,
+workspace members, lock entries and resolved crate paths before building a bundle.
+Bundle source can continue to import `hya_bundle_sdk` and its existing domain paths.
+Both paths refer to the same Rust types. The host and SDK use
+`hya_native_v3_wire::codec` with their respective `CodecAttachment` implementations.
+When encoding a list of messages, share one inline text budget across the packet.
+The loader checks the response size before a write, including possible host
+pricing of title and compaction usage.
+
 *(When iterating locally beside a Hya checkout, you can also point Cargo straight at `crates/hya-bundle-sdk`.)*
 
 ### 2. Write a minimal native tool crate

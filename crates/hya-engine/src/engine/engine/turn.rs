@@ -6,9 +6,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
-use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::context::ReasoningReplayPolicy;
+use hya_domain::domain::context_tokens::TokenAccounting;
+use hya_domain::domain::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishCause, FinishReason, MessageId, ModelRef,
     PartId, PartProjection, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName,
     ToolSchema,
@@ -262,7 +262,7 @@ pub(super) mod messages {
     use std::fmt::Write as _;
     use std::path::Path;
 
-    use hya_native_v3_wire::domain::{ModelRef, Projection, Role, ToolSchema};
+    use hya_domain::domain::{ModelRef, Projection, Role, ToolSchema};
 
     pub(super) use crate::core_kernel::kernel::request::AttachmentData;
     use crate::core_kernel::kernel::request::compacted_messages;
@@ -484,7 +484,7 @@ pub(super) mod rewrite_host {
 
     use futures::StreamExt as _;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::domain::{
         ActorClaim, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Projection,
         SessionId,
     };
@@ -1098,62 +1098,6 @@ impl TurnRoutes {
         let r = self.router.route(model);
         self.resolved.insert(model.clone(), r.clone());
         r
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn stream_candidate(
-        &mut self,
-        req: &mut CompletionRequest,
-        body_cache: &mut RequestBodyCache,
-        tokens: &mut RequestTokenEstimate,
-        s: SessionId,
-        m: MessageId,
-        model: &ModelRef,
-        reasoning: Option<ReasoningEffort>,
-    ) -> Result<BatchEventStream, ProviderError> {
-        self.stream_candidate_with_account(
-            req, body_cache, tokens, s, m, model, reasoning, None, false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn stream_candidate_with_account(
-        &mut self,
-        req: &mut CompletionRequest,
-        body_cache: &mut RequestBodyCache,
-        tokens: &mut RequestTokenEstimate,
-        s: SessionId,
-        m: MessageId,
-        model: &ModelRef,
-        reasoning: Option<ReasoningEffort>,
-        account_selector: Option<String>,
-        skip_transient_retry: bool,
-    ) -> Result<BatchEventStream, ProviderError> {
-        let mut view =
-            CompletionRequestView::new(req, model, reasoning).with_body_cache(body_cache);
-        if account_selector.is_some() {
-            view = view.with_account_selector(account_selector);
-        }
-        if skip_transient_retry {
-            view = view.with_skip_transient_retry(true);
-        }
-        let route = self
-            .resolve(model)
-            .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
-        let caps = route.capabilities();
-        let est = tokens.estimate(view.request(), rewrite_host::resolved_window(&route, 0));
-        let req_toks = est.saturating_add(view.request().max_output_tokens.unwrap_or(0) as usize);
-        if caps.max_context > 0 && req_toks > caps.max_context as usize {
-            return Err(ProviderError::Incompatible(format!(
-                "final request for {} exceeds context window: estimated {} input tokens + {} output tokens > {} tokens after context reduction",
-                view.model(),
-                est,
-                view.request().max_output_tokens.unwrap_or(0),
-                caps.max_context
-            )));
-        }
-        route.stream_view(view, s, m).await
     }
 }
 
@@ -1886,7 +1830,7 @@ impl SessionEngine {
                 session,
                 id: j.id.clone(),
                 exit_code: None,
-                reason: hya_native_v3_wire::domain::JobEndReason::Lost,
+                reason: hya_domain::domain::JobEndReason::Lost,
             })
             .collect();
         if !lost.is_empty() {
@@ -2752,124 +2696,103 @@ impl EngineHarness<'_> {
             .await;
     }
 
-    async fn stream_cand(
+    async fn open_account_stream(
+        &mut self,
+        req: &mut CompletionRequest,
+        model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        account_selector: Option<String>,
+        skip_transient_retry: bool,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let mut view = CompletionRequestView::new(req, model, reasoning)
+            .with_body_cache(&mut self.s.request_bodies);
+        if account_selector.is_some() {
+            view = view.with_account_selector(account_selector);
+        }
+        if skip_transient_retry {
+            view = view.with_skip_transient_retry(true);
+        }
+        let route = self
+            .routes
+            .resolve(model)
+            .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
+        let caps = route.capabilities();
+        let est = self
+            .s
+            .request_tokens
+            .estimate(view.request(), rewrite_host::resolved_window(&route, 0));
+        let req_toks = est.saturating_add(view.request().max_output_tokens.unwrap_or(0) as usize);
+        if caps.max_context > 0 && req_toks > caps.max_context as usize {
+            return Err(ProviderError::Incompatible(format!(
+                "final request for {} exceeds context window: estimated {} input tokens + {} output tokens > {} tokens after context reduction",
+                view.model(),
+                est,
+                view.request().max_output_tokens.unwrap_or(0),
+                caps.max_context
+            )));
+        }
+        route
+            .stream_view(view, self.tc.session, self.tc.message)
+            .await
+    }
+
+    async fn stream_model(
         &mut self,
         req: &mut CompletionRequest,
         model: &ModelRef,
         reasoning: Option<ReasoningEffort>,
     ) -> Result<BatchEventStream, ProviderError> {
         self.s.active_account_attempt = None;
-        let Some(hooks) = self.engine.active_hook_dispatcher(self.session) else {
+        let hooks = self.engine.active_hook_dispatcher(self.session);
+        let Some((hooks, has_select)) = hooks.as_ref().and_then(|hooks| {
+            let select = hooks.handles(HookPoint::ProviderSelectAccount);
+            let observe = hooks.handles(HookPoint::ProviderAttempt);
+            (select || observe).then_some((hooks, select))
+        }) else {
             return self
-                .routes
-                .stream_candidate(
-                    req,
-                    &mut self.s.request_bodies,
-                    &mut self.s.request_tokens,
-                    self.tc.session,
-                    self.tc.message,
-                    model,
-                    reasoning,
-                )
+                .open_account_stream(req, model, reasoning, None, false)
                 .await;
         };
-        let has_select = hooks.handles(HookPoint::ProviderSelectAccount);
-        let has_observe = hooks.handles(HookPoint::ProviderAttempt);
-        if !has_select && !has_observe {
-            return self
-                .routes
-                .stream_candidate(
-                    req,
-                    &mut self.s.request_bodies,
-                    &mut self.s.request_tokens,
-                    self.tc.session,
-                    self.tc.message,
-                    model,
-                    reasoning,
-                )
-                .await;
-        }
         let route = self
             .routes
             .resolve(model)
             .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
-        let provider_id = route.provider_id().to_owned();
+        let provider_id = route.provider_id();
         let candidates = route.account_candidates();
         let default_account_id = candidates
             .iter()
             .find(|c| c.active)
-            .map_or_else(|| "default".to_owned(), |c| c.account_id.clone());
-
-        if !has_select {
-            let attempt_id = uuid::Uuid::new_v4().to_string();
-            let started = std::time::Instant::now();
-            return match self
-                .routes
-                .stream_candidate(
-                    req,
-                    &mut self.s.request_bodies,
-                    &mut self.s.request_tokens,
-                    self.tc.session,
-                    self.tc.message,
-                    model,
-                    reasoning,
-                )
-                .await
-            {
-                Ok(st) => {
-                    self.s.active_account_attempt = Some(ActiveAccountAttempt {
-                        provider: provider_id,
-                        model: model.to_string(),
-                        account_id: default_account_id,
-                        attempt_id,
-                        started,
-                    });
-                    Ok(st)
-                }
-                Err(e) => {
-                    let info = classify_attempt_error(&e, attempt_id.clone());
-                    self.emit_provider_attempt(
-                        &hooks,
-                        ProviderAttemptReport {
-                            provider: provider_id,
-                            model: model.to_string(),
-                            account_id: default_account_id,
-                            attempt_id,
-                            outcome: "error",
-                            http_status: info.http_status,
-                            retry_after_secs: info.retry_after_secs,
-                            latency_ms: started.elapsed().as_millis() as u64,
-                            input_tokens: None,
-                            output_tokens: None,
-                            error_class: Some(info.error_class),
-                        },
-                    )
-                    .await;
-                    Err(e)
-                }
-            };
-        }
+            .map_or("default", |c| c.account_id.as_str());
 
         let max_attempts = candidates.len().clamp(1, ACCOUNT_FAILOVER_MAX_ATTEMPTS);
         let mut tried_accounts: Vec<String> = Vec::new();
         let mut last_error: Option<NativeProviderAttemptError> = None;
         let mut last_provider_err: Option<ProviderError> = None;
-        let root_session = self.root_session().await;
+        // Observation alone must not resolve lineage until it has a result to emit.
+        let root_session = if has_select {
+            Some(self.root_session().await)
+        } else {
+            None
+        };
 
         for attempt in 0..max_attempts {
-            let decision = hooks
-                .provider_select_account(NativeProviderAccountSelectInput {
-                    session: self.session,
-                    root_session,
-                    agent: Some(AgentName::new(self.stable_id.as_str())),
-                    provider: provider_id.clone(),
-                    model: model.to_string(),
-                    attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
-                    candidates: candidates.clone(),
-                    tried_accounts: tried_accounts.clone(),
-                    last_error: last_error.clone(),
-                })
-                .await;
+            let decision = if let Some(root_session) = root_session {
+                hooks
+                    .provider_select_account(NativeProviderAccountSelectInput {
+                        session: self.session,
+                        root_session,
+                        agent: Some(AgentName::new(self.stable_id.as_str())),
+                        provider: provider_id.to_owned(),
+                        model: model.to_string(),
+                        attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
+                        candidates: candidates.clone(),
+                        tried_accounts: tried_accounts.clone(),
+                        last_error: last_error.take(),
+                    })
+                    .await
+            } else {
+                None
+            };
 
             let (selected_account, skip_retry) = match decision {
                 Some(outcome) if outcome.pool_exhausted => {
@@ -2890,7 +2813,7 @@ impl EngineHarness<'_> {
                         });
                         if let Some(cand) = matched {
                             (
-                                Some(cand.account_id.clone()),
+                                Some(cand.account_id.as_str()),
                                 outcome.skip_same_account_retry,
                             )
                         } else {
@@ -2920,10 +2843,8 @@ impl EngineHarness<'_> {
                 }
             };
 
-            let account_id = selected_account
-                .clone()
-                .unwrap_or_else(|| default_account_id.clone());
-            if tried_accounts.contains(&account_id) {
+            let account_id = selected_account.unwrap_or(default_account_id);
+            if tried_accounts.iter().any(|id| id == account_id) {
                 tracing::warn!(
                     provider = %provider_id,
                     account_id = %account_id,
@@ -2932,60 +2853,52 @@ impl EngineHarness<'_> {
                 break;
             }
 
+            let selector = selected_account.map(str::to_owned);
             let attempt_id = uuid::Uuid::new_v4().to_string();
             let started = std::time::Instant::now();
             match self
-                .routes
-                .stream_candidate_with_account(
-                    req,
-                    &mut self.s.request_bodies,
-                    &mut self.s.request_tokens,
-                    self.tc.session,
-                    self.tc.message,
-                    model,
-                    reasoning,
-                    selected_account.clone(),
-                    skip_retry,
-                )
+                .open_account_stream(req, model, reasoning, selector, skip_retry)
                 .await
             {
                 Ok(st) => {
                     self.s.active_account_attempt = Some(ActiveAccountAttempt {
-                        provider: provider_id,
+                        provider: provider_id.to_owned(),
                         model: model.to_string(),
-                        account_id,
+                        account_id: account_id.to_owned(),
                         attempt_id,
                         started,
                     });
                     return Ok(st);
                 }
                 Err(e) => {
-                    let latency_ms = started.elapsed().as_millis() as u64;
+                    // Selection measures only the open call. Observers without a selector
+                    // also include classification, as in the direct request path.
+                    let latency_ms = has_select.then(|| started.elapsed().as_millis() as u64);
                     let info = classify_attempt_error(&e, attempt_id.clone());
                     self.emit_provider_attempt(
-                        &hooks,
+                        hooks,
                         ProviderAttemptReport {
-                            provider: provider_id.clone(),
+                            provider: provider_id.to_owned(),
                             model: model.to_string(),
-                            account_id: account_id.clone(),
+                            account_id: account_id.to_owned(),
                             attempt_id,
                             outcome: "error",
                             http_status: info.http_status,
                             retry_after_secs: info.retry_after_secs,
-                            latency_ms,
+                            latency_ms: latency_ms
+                                .unwrap_or_else(|| started.elapsed().as_millis() as u64),
                             input_tokens: None,
                             output_tokens: None,
                             error_class: Some(info.error_class.clone()),
                         },
                     )
                     .await;
-                    let failover = selected_account.is_some() && can_failover_account(&e);
-                    tried_accounts.push(account_id);
+                    if selected_account.is_none() || !can_failover_account(&e) {
+                        return Err(e);
+                    }
+                    tried_accounts.push(account_id.to_owned());
                     last_error = Some(info);
                     last_provider_err = Some(e);
-                    if !failover {
-                        break;
-                    }
                 }
             }
         }
@@ -3178,7 +3091,7 @@ impl EngineHarness<'_> {
             let cand = &cands[idx];
             route.begin_attempt(idx);
             match self
-                .stream_cand(req, &cand.model, Some(cand.reasoning))
+                .stream_model(req, &cand.model, Some(cand.reasoning))
                 .await
             {
                 Ok(st) => {
@@ -3218,7 +3131,7 @@ impl EngineHarness<'_> {
     ) -> Result<(BatchEventStream, ModelRef), CoreError> {
         if let Some(cm) = self.s.serving_model.clone() {
             let r = messages::reasoning_for_model(&cm, req.reasoning);
-            return Ok((self.stream_cand(req, &cm, r).await?, cm));
+            return Ok((self.stream_model(req, &cm, r).await?, cm));
         }
         let pref = req.model.clone();
         let gen_ = self.tc.engine.generation_for_session(Some(self.session));
@@ -3232,7 +3145,7 @@ impl EngineHarness<'_> {
         for (i, cand) in cands.iter().enumerate() {
             tried.push(cand.clone());
             let r = messages::reasoning_for_model(cand, req.reasoning);
-            match self.stream_cand(req, cand, r).await {
+            match self.stream_model(req, cand, r).await {
                 Ok(st) => return Ok((st, cand.clone())),
                 Err(e) => {
                     let Some(next) = cands.get(i + 1).filter(|_| can_advance(&e)) else {
@@ -3274,7 +3187,7 @@ impl EngineHarness<'_> {
             tracing::warn!(from = %failed, to = %next, %error, "pre-stream provider failure; model.fallback hook chose the next model");
             tried.push(next.clone());
             let r = messages::reasoning_for_model(&next, req.reasoning);
-            match self.stream_cand(req, &next, r).await {
+            match self.stream_model(req, &next, r).await {
                 Ok(st) => return Ok((st, next)),
                 Err(e) => (failed, error) = (next, e),
             }

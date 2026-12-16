@@ -9,7 +9,7 @@ use crate::tool::host_runtime::{
     AppendBatch, AppendedBatch, BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError,
     SessionSummaryMeta,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, Envelope, Event, EventSeq, OwnerRunId, ProjectChanges, ProjectId, Projection,
     SessionId, ToolCallId, now_millis,
 };

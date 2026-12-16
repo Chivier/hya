@@ -4,6 +4,7 @@
 #[allow(clippy::duplicate_mod)]
 #[path = "../../../../../../tests/fixtures/catalogs.rs"]
 pub(crate) mod fixture_catalogs;
+pub(crate) mod http;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,8 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, PreparedResource,
-    PreparedTuiExtension, ResourceView,
+    AgentRole, Bundle, BundleCatalog, PreparedAgent, PreparedResource, PreparedTuiExtension,
 };
 use hya_backend::engine::runtime_registry::RuntimeSourceSkill;
 use hya_backend::engine::{
@@ -193,19 +193,8 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
     let mut out: Vec<Bundle> = agents
         .iter()
         .filter(|agent| !is_core_agent(agent.stable_id))
-        .map(|agent| Bundle {
-            profile: None,
-            services: None,
-            check: None,
-            format_version: 5,
-            identity: BundleIdentity {
-                id: format!("hya/server-tests-{}", agent.stable_id),
-                version: "0.0.0".to_string(),
-                publisher: "hya-tests".to_string(),
-            },
-            namespace: None,
-            digest: format!("test-only-{}", agent.stable_id),
-            skills: agent
+        .map(|agent| {
+            let skills = agent
                 .bundle_skill
                 .map(|name| {
                     vec![hya_backend::bundle::PreparedResource {
@@ -224,45 +213,22 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
                         overrides: None,
                     }]
                 })
-                .unwrap_or_default(),
-            agents: vec![PreparedAgent {
-            private: false,
-            id: AgentName::new(agent.stable_id),
-            description: agent.description.map(str::to_string),
-            role: agent.role,
-            color: None,
-            prompt: agent.prompt.map(str::to_string),
-            prompt_source: None,
-            prompt_digest: None,
-            model_policy: ModelPolicy::default(),
-            workdir: None,
-            resource_view: ResourceView::default(),
-            can_spawn: agent
-                .can_spawn
-                .iter()
-                .map(|id| AgentName::new(*id))
-                .collect(),
-                hook_refs: Vec::new(),
-                advertise: Vec::new(),
-                handoff: hya_backend::bundle::HandoffPolicy::Model,
-            }],
-            tools: Vec::new(),
-            mcp: Vec::new(),
-            hooks: Vec::new(),
-            extensions: Vec::new(),
-            tui: None,
-
-            schemas: vec![],
-            process: None,
-            apis: vec![],
-            commands: Vec::new(),
-            runtime: None,
-            permission_modes: vec![],
-            cli: Vec::new(),
-            requires: Vec::new(),
-            default_agent: None,
-            overrides: None,
-            tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
+                .unwrap_or_default();
+            let prepared = PreparedAgent {
+                description: agent.description.map(str::to_string),
+                prompt: agent.prompt.map(str::to_string),
+                can_spawn: agent.can_spawn.iter().map(|id| AgentName::new(*id)).collect(),
+                ..crate::fixtures::prepared_agent(agent.stable_id, agent.role)
+            };
+            Bundle {
+                skills,
+                ..crate::fixtures::agent_bundle(
+                    format!("hya/server-tests-{}", agent.stable_id),
+                    "0.0.0",
+                    format!("test-only-{}", agent.stable_id),
+                    prepared,
+                )
+            }
         })
         .collect();
     let fixture_ids: std::collections::BTreeSet<&str> =

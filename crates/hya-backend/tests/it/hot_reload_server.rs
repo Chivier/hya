@@ -86,18 +86,23 @@ fn http_json(
     Ok((status, val))
 }
 
-fn open_sse(url: &str) -> Result<TcpStream, Box<dyn std::error::Error>> {
+fn open_sse(url: &str, session: Option<&str>) -> Result<TcpStream, Box<dyn std::error::Error>> {
     let mut s = TcpStream::connect(authority(url)?)?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let path = session.map_or_else(
+        || "/v2/events/stream".to_owned(),
+        |id| format!("/v2/sessions/{id}/events/stream"),
+    );
     write!(
         s,
-        "GET /v2/events/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
     )?;
     let mut head = [0u8; 64];
     let n = s.read(&mut head)?;
     assert!(
         String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
-        "SSE did not return 200"
+        "{}SSE did not return 200",
+        if session.is_some() { "session " } else { "" }
     );
     Ok(s)
 }
@@ -138,26 +143,13 @@ fn parse_u64_field(v: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-struct GatedMockLlm {
-    url: String,
-    hit_rx: std::sync::mpsc::Receiver<()>,
-    release: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
-}
-
-/// Start a minimal local OpenAI-compatible mock server that blocks the first chat/responses
-/// request on a barrier so tests can trigger a Tier 2 upgrade deterministically mid-turn.
-fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
-    let lis = TcpListener::bind("127.0.0.1:0")?;
-    let addr = lis.local_addr()?;
-    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_holder = Arc::new(Mutex::new(Some(release_tx)));
-    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-
+fn serve_mock_llm(
+    lis: TcpListener,
+    reply: impl Fn(String) -> &'static str + Clone + Send + 'static,
+) {
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = lis.accept() {
-            let hit_tx = hit_tx.clone();
-            let release_rx = Arc::clone(&release_rx);
+            let reply = reply.clone();
             std::thread::spawn(move || {
                 let Ok(cloned) = stream.try_clone() else {
                     return;
@@ -186,24 +178,7 @@ fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
                     body_text = String::from_utf8_lossy(&body).into_owned();
                 }
 
-                // Gate only the actual user turn request (not background title-generation side calls).
-                if body_text.contains("hello mid-turn")
-                    || body_text.contains("hold open for cancel")
-                {
-                    let gate = release_rx.lock().ok().and_then(|mut g| g.take());
-                    if let Some(rx) = gate {
-                        let _ = hit_tx.send(());
-                        // Failsafe only: tests release (or cancel) explicitly. Sized to keep a
-                        // turn pinned across a chained multi-generation upgrade on a slow host.
-                        let _ = rx.recv_timeout(Duration::from_secs(60));
-                    }
-                }
-
-                let sse = concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello from gated mock\"},\"finish_reason\":null}]}\n\n",
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}\n\n",
-                    "data: [DONE]\n\n"
-                );
+                let sse = reply(body_text);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     sse.len(),
@@ -213,11 +188,62 @@ fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
             });
         }
     });
+}
+
+const MOCK_CONFIG: &str = "schema_version = 3\ndefault_model = \"mock/test-model\"\n";
+
+fn configure_mock(scratch: &Scratch, mock_url: &str) -> std::io::Result<PathBuf> {
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(cfg_dir.join("config.toml"), MOCK_CONFIG)?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    Ok(cfg_dir)
+}
+
+struct GatedMockLlm {
+    url: String,
+    hit_rx: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+/// Start a minimal local OpenAI-compatible mock server that blocks the first chat/responses
+/// request on a barrier so tests can trigger a Tier 2 upgrade deterministically mid-turn.
+fn start_gated_mock_llm() -> Result<GatedMockLlm, Box<dyn std::error::Error>> {
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+    serve_mock_llm(lis, move |body_text| {
+        // Gate only the actual user turn request (not background title-generation side calls).
+        if body_text.contains("hello mid-turn") || body_text.contains("hold open for cancel") {
+            let gate = release_rx.lock().ok().and_then(|mut g| g.take());
+            if let Some(rx) = gate {
+                let _ = hit_tx.send(());
+                // Failsafe only: tests release (or cancel) explicitly. Sized to keep a
+                // turn pinned across a chained multi-generation upgrade on a slow host.
+                let _ = rx.recv_timeout(Duration::from_secs(60));
+            }
+        }
+
+        concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello from gated mock\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}\n\n",
+            "data: [DONE]\n\n"
+        )
+    });
 
     Ok(GatedMockLlm {
         url: format!("http://{addr}/v1"),
         hit_rx,
-        release: release_holder,
+        release: release_tx,
     })
 }
 
@@ -239,7 +265,7 @@ fn tier1_validates_all_files_and_watches_live_settings() -> TestResult {
             "generation",
         ))
     };
-    let mut sse = open_sse(url)?;
+    let mut sse = open_sse(url, None)?;
     for (name, content) in [
         (
             "config.toml",
@@ -312,7 +338,7 @@ fn tier1_live_reload_bumps_generation_preserves_listener_and_validates_config() 
     assert!(!loc["tuiBuildId"].as_str().unwrap_or_default().is_empty());
 
     // 2. Open SSE stream, trigger `hya server reload --json`, verify generation bumps with same PID.
-    let mut sse = open_sse(&url)?;
+    let mut sse = open_sse(&url, None)?;
     let reloaded = run(&scratch, &db, &["reload", "--json"])?;
     assert_success("server reload", &reloaded);
     let rinfo = json_out(&reloaded)?;
@@ -389,7 +415,7 @@ fn tier2_online_binary_upgrade_transfers_fd_keeps_same_url_and_exits_idle_predec
         .to_owned();
 
     // Open SSE stream before upgrade to verify ServerGenerationAvailable notice.
-    let mut sse = open_sse(&url1)?;
+    let mut sse = open_sse(&url1, None)?;
 
     // Run Tier 2 online upgrade (`hya server upgrade --json`).
     let upgraded = run(&scratch, &db, &["upgrade", "--json"])?;
@@ -503,22 +529,9 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
     let db = scratch.db();
 
     let mock = start_gated_mock_llm()?;
-    let (mock_url, hit_rx, release_holder) = (mock.url, mock.hit_rx, mock.release);
 
     // Configure provider pointing at our gated mock OpenAI server.
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    std::fs::write(
-        cfg_dir.join("config.toml"),
-        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
-    )?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    configure_mock(&scratch, &mock.url)?;
 
     let started = run(&scratch, &db, &["start", "--json"])?;
     assert_success("server start", &started);
@@ -552,7 +565,7 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
     assert_eq!(st, 200, "start turn R: {turn_resp}");
 
     // Wait until the mock LLM receives R's request (guaranteed mid-turn!).
-    hit_rx
+    mock.hit_rx
         .recv_timeout(Duration::from_secs(15))
         .map_err(|_| "mock LLM never received turn R request")?;
 
@@ -633,13 +646,7 @@ fn tier2_upgrade_pins_mid_turn_session_delegates_writes_and_exits_after_reload()
     );
 
     // Release mock LLM barrier so R's turn finishes inside G1 and commits via DelegatedWriteTransport!
-    if let Some(tx) = release_holder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
-        let _ = tx.send(());
-    }
+    let _ = mock.release.send(());
 
     let (status, finished) = http_json(&url2, "POST", &format!("{turn}/wait"), None)?;
     assert_eq!(status, 200, "{finished}");
@@ -734,18 +741,7 @@ fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestRes
     let db = scratch.db();
 
     let mock = start_gated_mock_llm()?;
-    let (mock_url, hit_rx, _release_holder) = (mock.url, mock.hit_rx, mock.release);
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    let valid_cfg = "schema_version = 3\ndefault_model = \"mock/test-model\"\n";
-    std::fs::write(cfg_dir.join("config.toml"), valid_cfg)?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    let cfg_dir = configure_mock(&scratch, &mock.url)?;
 
     let started = run(&scratch, &db, &["start", "--json"])?;
     assert_success("server start", &started);
@@ -770,7 +766,7 @@ fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestRes
     assert_eq!(h_after_abort["instanceId"].as_str(), Some(inst1.as_str()));
 
     // Restore valid config.toml.
-    std::fs::write(cfg_dir.join("config.toml"), valid_cfg)?;
+    std::fs::write(cfg_dir.join("config.toml"), MOCK_CONFIG)?;
 
     // 2. Start mid-turn session R, upgrade to G2, then cancel R's turn via G2 ->
     //    G2 forwards CancelSession to G1, cancels & unpins R, and G1 exits cleanly!
@@ -795,7 +791,7 @@ fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestRes
         .ok_or("no turn id")?
         .to_owned();
 
-    hit_rx
+    mock.hit_rx
         .recv_timeout(Duration::from_secs(15))
         .map_err(|_| "mock LLM never received turn R request")?;
 
@@ -849,22 +845,6 @@ fn tier2_upgrade_interrupt_unpins_and_corrupt_config_aborts_cleanly() -> TestRes
     Ok(())
 }
 
-fn open_session_sse(url: &str, session_id: &str) -> Result<TcpStream, Box<dyn std::error::Error>> {
-    let mut s = TcpStream::connect(authority(url)?)?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    write!(
-        s,
-        "GET /v2/sessions/{session_id}/events/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
-    )?;
-    let mut head = [0u8; 64];
-    let n = s.read(&mut head)?;
-    assert!(
-        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
-        "session SSE did not return 200"
-    );
-    Ok(s)
-}
-
 #[test]
 fn tier1_reload_session_refreshes_initial_context_when_requested() -> TestResult {
     let scratch = Scratch::new("hya-hr-t1-ctx")?;
@@ -872,72 +852,23 @@ fn tier1_reload_session_refreshes_initial_context_when_requested() -> TestResult
     let db = scratch.db();
 
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-    let cap_srv = Arc::clone(&captured);
+    let cap = Arc::clone(&captured);
     let lis = TcpListener::bind("127.0.0.1:0")?;
     let addr = lis.local_addr()?;
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = lis.accept() {
-            let cap = Arc::clone(&cap_srv);
-            std::thread::spawn(move || {
-                let Ok(cloned) = stream.try_clone() else {
-                    return;
-                };
-                let mut reader = BufReader::new(cloned);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_err() {
-                    return;
-                }
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body_text = String::new();
-                if content_len > 0 {
-                    let mut body = vec![0u8; content_len];
-                    let _ = reader.read_exact(&mut body);
-                    body_text = String::from_utf8_lossy(&body).into_owned();
-                }
-                if body_text.contains("turn-one") || body_text.contains("turn-two") {
-                    cap.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(body_text);
-                }
-                let sse = concat!(
-                    "data: {\"id\":\"chatcmpl-ctx\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ack\"},\"finish_reason\":null}]}\n\n",
-                    "data: {\"id\":\"chatcmpl-ctx\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                    "data: [DONE]\n\n"
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    sse.len(),
-                    sse
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            });
+    serve_mock_llm(lis, move |body_text| {
+        if body_text.contains("turn-one") || body_text.contains("turn-two") {
+            cap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(body_text);
         }
+        concat!(
+            "data: {\"id\":\"chatcmpl-ctx\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ack\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-ctx\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
     });
 
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    std::fs::write(
-        cfg_dir.join("config.toml"),
-        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
-    )?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    configure_mock(&scratch, &format!("http://{addr}/v1"))?;
     std::fs::write(scratch.0.join("AGENTS.md"), "CONTEXT_MARKER_V1\n")?;
 
     let started = run(&scratch, &db, &["start", "--json"])?;
@@ -1039,89 +970,37 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
     let (s3_hit_tx, s3_hit_rx) = std::sync::mpsc::channel::<()>();
     let (s3_rel_tx, s3_rel_rx) = std::sync::mpsc::channel::<()>();
     let s3_rel_rx = Arc::new(Mutex::new(Some(s3_rel_rx)));
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = lis.accept() {
-            let s1_hit_tx = s1_hit_tx.clone();
-            let s3_hit_tx = s3_hit_tx.clone();
-            let s3_rel_rx = Arc::clone(&s3_rel_rx);
-            std::thread::spawn(move || {
-                let Ok(cloned) = stream.try_clone() else {
-                    return;
-                };
-                let mut reader = BufReader::new(cloned);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_err() {
-                    return;
+    serve_mock_llm(lis, move |body_text| {
+        // An earlier turn may already have a tool result in its history.
+        if body_text.rfind("ask-perm") > body_text.rfind("\"role\":\"tool\"") {
+            concat!(
+                "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_perm_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo perm_ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+        } else {
+            if body_text.contains("pin-s1") {
+                let _ = s1_hit_tx.send(());
+                std::thread::sleep(Duration::from_secs(15));
+            } else if body_text.contains("pin-s3") {
+                let _ = s3_hit_tx.send(());
+                if let Some(rx) = s3_rel_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = rx.recv_timeout(Duration::from_secs(20));
                 }
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body_text = String::new();
-                if content_len > 0 {
-                    let mut body = vec![0u8; content_len];
-                    let _ = reader.read_exact(&mut body);
-                    body_text = String::from_utf8_lossy(&body).into_owned();
-                }
-
-                // An earlier turn may already have a tool result in its history.
-                let sse = if body_text.rfind("ask-perm") > body_text.rfind("\"role\":\"tool\"") {
-                    concat!(
-                        "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_perm_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo perm_ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
-                        "data: {\"id\":\"chatcmpl-p1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-                        "data: [DONE]\n\n"
-                    )
-                } else {
-                    if body_text.contains("pin-s1") {
-                        let _ = s1_hit_tx.send(());
-                        std::thread::sleep(Duration::from_secs(15));
-                    } else if body_text.contains("pin-s3") {
-                        let _ = s3_hit_tx.send(());
-                        if let Some(rx) = s3_rel_rx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take()
-                        {
-                            let _ = rx.recv_timeout(Duration::from_secs(20));
-                        }
-                    }
-                    concat!(
-                        "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done_after_perm\"},\"finish_reason\":null}]}\n\n",
-                        "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: [DONE]\n\n"
-                    )
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    sse.len(),
-                    sse
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            });
+            }
+            concat!(
+                "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done_after_perm\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
         }
     });
 
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    std::fs::write(
-        cfg_dir.join("config.toml"),
-        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
-    )?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    configure_mock(&scratch, &format!("http://{addr}/v1"))?;
 
     // Trust scratch dir at Limited so bash tool asks for permission.
     assert_success(
@@ -1157,7 +1036,7 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
     let s3 = create_s()?;
     let sp = create_s()?;
 
-    let mut s1_sse = open_session_sse(&url, &s1)?;
+    let mut s1_sse = open_sse(&url, Some(&s1))?;
 
     let (st, t1) = http_json(
         &url,
@@ -1236,7 +1115,7 @@ async fn tier2_multi_pinned_handoff_notice_and_forwarded_interaction_response() 
 
     // A reconnect needs both the pending snapshot and subsequent live-only
     // events. Neither permission payload is part of the delegated event log.
-    let mut reconnected = open_session_sse(&url, &sp)?;
+    let mut reconnected = open_sse(&url, Some(&sp))?;
     let mut grpc = pb::events_client::EventsClient::connect(url.clone())
         .await?
         .stream_session_events(pb::StreamSessionEventsRequest {
@@ -1426,21 +1305,8 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     let db = scratch.db();
 
     let mock = start_gated_mock_llm()?;
-    let (mock_url, hit_rx, release_holder) = (mock.url, mock.hit_rx, mock.release);
 
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    std::fs::write(
-        cfg_dir.join("config.toml"),
-        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
-    )?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    configure_mock(&scratch, &mock.url)?;
 
     // Start G0.
     let started = run(&scratch, &db, &["start", "--json"])?;
@@ -1462,7 +1328,7 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
     )?;
     assert_eq!(st, 200, "create session R: {s_r}");
     let r_id = s_r["session"]["id"].as_str().ok_or("no R id")?.to_owned();
-    let mut r_sse = open_session_sse(&url, &r_id)?;
+    let mut r_sse = open_sse(&url, Some(&r_id))?;
 
     // Keep one real ACP prompt in flight through both listener handoffs.
     let mut acp = crate::acp_cli::Acp::start(&scratch, &db)?;
@@ -1484,7 +1350,7 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
             .map_err(|e| e.to_string())?;
         Ok::<_, String>((result, reply))
     });
-    hit_rx
+    mock.hit_rx
         .recv_timeout(Duration::from_secs(15))
         .map_err(|_| "mock LLM never received turn R request")?;
 
@@ -1592,13 +1458,7 @@ fn tier2_chained_three_generation_upgrade_delegates_g0_writes_to_g2_and_drains_c
 
     // Release the gate: R's turn completes inside G0, which commits via writes
     // delegated directly to G2 (the live SQLite writer) now that G1 is gone.
-    if let Some(tx) = release_holder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
-        let _ = tx.send(());
-    }
+    let _ = mock.release.send(());
     let (result, reply) = pending.join().map_err(|_| "ACP reader panicked")??;
     assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
     assert_eq!(reply, "hello from gated mock");
@@ -1815,20 +1675,7 @@ fn handoff_prepare_gates_breaking_migration_and_codec_downgrade_and_tolerates_le
     let db = scratch.db();
 
     let mock = start_gated_mock_llm()?;
-    let (mock_url, hit_rx, release_holder) = (mock.url, mock.hit_rx, mock.release);
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    std::fs::write(
-        cfg_dir.join("config.toml"),
-        "schema_version = 3\ndefault_model = \"mock/test-model\"\n",
-    )?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    configure_mock(&scratch, &mock.url)?;
 
     let started = run(&scratch, &db, &["start", "--json"])?;
     assert_success("server start", &started);
@@ -1854,7 +1701,7 @@ fn handoff_prepare_gates_breaking_migration_and_codec_downgrade_and_tolerates_le
         Some(&json!({ "prompt": { "text": "hello mid-turn" } })),
     )?;
     assert_eq!(st, 200);
-    hit_rx
+    mock.hit_rx
         .recv_timeout(Duration::from_secs(15))
         .map_err(|_| "mock LLM never received turn request")?;
 
@@ -1915,13 +1762,7 @@ fn handoff_prepare_gates_breaking_migration_and_codec_downgrade_and_tolerates_le
     );
 
     // Release the turn and wait until the server has zero active/pinned sessions.
-    if let Some(tx) = release_holder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
-        let _ = tx.send(());
-    }
+    let _ = mock.release.send(());
     wait_until("turn finishes", Duration::from_secs(15), || {
         http_json(&url, "GET", &format!("/v2/sessions/{r_id}/messages"), None)
             .ok()
@@ -2171,7 +2012,7 @@ fn system_update_check_and_release_manifest_build_ids() -> TestResult {
     assert_eq!(st, 400, "invalid bundlesMode should return 400: {bad}");
 
     // 5. HTTP/SSE `/v2/events/stream` delivers `updateProgress` frames when ApplyUpdate starts.
-    let mut sse = open_sse(&url)?;
+    let mut sse = open_sse(&url, None)?;
     let (st, apply) = http_json(
         &url,
         "POST",

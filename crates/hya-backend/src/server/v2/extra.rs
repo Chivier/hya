@@ -1,51 +1,41 @@
-//! `/v2` interactions, messages, MCP, MCP session leases, bundle APIs, PTY runtime+WS, and relay control.
+//! `/v2` interactions, messages, bundle APIs, PTY runtime+WS, and relay control.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::convert::Infallible;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
-use std::net::SocketAddr;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
-use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures::{SinkExt, Stream, StreamExt, stream};
-use hashlink::LinkedHashMap;
+use futures::{SinkExt, StreamExt};
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
-use hya_native_v3_wire::domain::{
-    MessageId, MessageProjection, PartId, Projection, Role, SessionId, TodoItem, TodoStatus,
-};
+use hya_native_v3_wire::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{RwLock, broadcast, oneshot};
 
 use crate::app::pending::{PermissionReply, PermissionRequestView, QuestionRequestView};
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
-    RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, SessionEngine,
-};
-use crate::plugin::mcp::{
-    McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager,
 };
 use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
-use crate::server::{Origin, ServerState, lock};
-use crate::tool::ToolPermission;
-use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
+use crate::server::session_cache::MessagesQueryKey;
+use crate::server::{ServerState, SharedState};
+use crate::tool::permission_batch::GrantId;
 
-use super::convert::{message as msg_info, to_pb_value, to_struct};
+use super::access::require_local_owner;
+use super::convert::{message as msg_info, session_grant, to_pb_value, to_struct, todo_list};
+use super::visitor_sandbox::Sandbox;
 use super::{
     Json, QMap, V2Error, V2Res, drain, enum_i32, ep, paginate, parse_session, scope_directory,
 };
@@ -54,8 +44,8 @@ use super::{
 
 pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
     let (p, q) = (
-        st.permission_requests.list().await,
-        st.question_requests.list().await,
+        st.controls.permissions.list().await,
+        st.controls.questions.list().await,
     );
     let mut items: Vec<_> = p
         .into_iter()
@@ -65,11 +55,7 @@ pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
     items.extend(drain::pending_interactions(st, None).await);
     items
 }
-pub(super) async fn list_interactions(
-    State(st): State<ServerState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::ListInteractionsResponse> {
-    let req: pb::ListInteractionsRequest = super::query_request(&[], &q)?;
+ep!(list_interactions(st, query req: pb::ListInteractionsRequest) -> pb::ListInteractionsResponse {
     let want_s = (!req.session.is_empty())
         .then(|| parse_session(&req.session))
         .transpose()?;
@@ -86,7 +72,8 @@ pub(super) async fn list_interactions(
     let mut items = Vec::new();
     if want_t.is_none_or(|k| k == pb::InteractionType::Permission) {
         items.extend(
-            st.permission_requests
+            st.controls
+                .permissions
                 .list()
                 .await
                 .into_iter()
@@ -96,7 +83,8 @@ pub(super) async fn list_interactions(
     }
     if want_t.is_none_or(|k| k == pb::InteractionType::Question) {
         items.extend(
-            st.question_requests
+            st.controls
+                .questions
                 .list()
                 .await
                 .into_iter()
@@ -108,13 +96,13 @@ pub(super) async fn list_interactions(
         items.extend(drain::pending_interactions(&st, want_t).await);
     }
     let (interactions, page) = paginate(items, &req.page)?;
-    Ok(Json(pb::ListInteractionsResponse {
+    pb::ListInteractionsResponse {
         interactions,
         page: Some(page),
-    }))
-}
+    }
+});
 pub(super) async fn respond_interaction(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pb::RespondInteractionRequest>,
 ) -> V2Res<pb::RespondInteractionResponse> {
@@ -146,15 +134,12 @@ pub(super) async fn respond_local_interaction(
     req: &pb::RespondInteractionRequest,
 ) -> V2Res<pb::RespondInteractionResponse> {
     use pb::respond_interaction_request::Response as R;
+    let controls = &st.controls;
     st.interactive(async {
         let nf = || V2Error::not_found(format!("interaction not found: {id}"));
         let (applied, notify) = match req.response.clone() {
             Some(R::Permission(p)) => {
-                let s = st
-                    .permission_requests
-                    .session_for(&id)
-                    .await
-                    .ok_or_else(nf)?;
+                let s = controls.permissions.session_for(&id).await.ok_or_else(nf)?;
                 let r = match (p.allowed, p.persist) {
                     (true, true) => PermissionReply::Always,
                     (true, false) => PermissionReply::Once,
@@ -162,8 +147,9 @@ pub(super) async fn respond_local_interaction(
                     (false, false) => PermissionReply::Reject,
                 };
                 (
-                    st.permission_requests
-                        .reply(s, &id, r, None, st.permissions_control.as_deref())
+                    controls
+                        .permissions
+                        .reply(s, &id, r, None, controls.rules.as_deref())
                         .await?,
                     p.allowed && p.persist,
                 )
@@ -171,14 +157,15 @@ pub(super) async fn respond_local_interaction(
             Some(R::PermissionGroup(g)) => {
                 let persists = g.scope == pb::ApprovalScope::Always as i32;
                 (
-                    st.permission_requests
-                        .reply_group(&st.engine, &id, g, st.permissions_control.as_deref())
+                    controls
+                        .permissions
+                        .reply_group(&st.engine, &id, g, controls.rules.as_deref())
                         .await?,
                     persists,
                 )
             }
             Some(R::Question(q)) => {
-                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls.questions.session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
                     if !q.answer.is_empty() {
                         return Err(V2Error::invalid_argument(
@@ -186,9 +173,10 @@ pub(super) async fn respond_local_interaction(
                         ));
                     }
                     if q.unsupported_reason.is_empty() {
-                        st.question_requests.reject(s, &id).await?
+                        controls.questions.reject(s, &id).await?
                     } else {
-                        st.question_requests
+                        controls
+                            .questions
                             .fail_unsupported(s, &id, q.unsupported_reason)
                             .await?
                     }
@@ -198,20 +186,21 @@ pub(super) async fn respond_local_interaction(
                             "`unsupportedReason` requires `rejected`",
                         ));
                     }
-                    st.question_requests
+                    controls
+                        .questions
                         .reply(s, &id, vec![vec![q.answer]])
                         .await?
                 };
                 (ok, false)
             }
             Some(R::QuestionBatch(batch)) => {
-                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let s = controls.questions.session_for(&id).await.ok_or_else(nf)?;
                 let answers = batch.answers.into_iter().map(|a| a.labels).collect();
-                (st.question_requests.reply(s, &id, answers).await?, false)
+                (controls.questions.reply(s, &id, answers).await?, false)
             }
             None => return Err(V2Error::invalid_argument("missing interaction response")),
         };
-        if applied && notify && st.permissions_control.is_some() {
+        if applied && notify && controls.rules.is_some() {
             st.notify_catalog_updated();
         }
         Ok(Json(pb::RespondInteractionResponse { applied }))
@@ -276,8 +265,8 @@ impl From<QuestionRequestView> for pb::Interaction {
     }
 }
 
-ep!(path_q list_interaction_members(st, id, "request" => req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
-    match st.permission_requests.list_members(&id, &req.page).await {
+ep!(list_interaction_members(st, path id as "request", query req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
+    match st.controls.permissions.list_members(&id, &req.page).await {
         Err(e) if e.code == Code::NotFound => {
             let Some((client, _)) = drain::interaction_owner(&st, &id).await? else {
                 return Err(e);
@@ -287,18 +276,7 @@ ep!(path_q list_interaction_members(st, id, "request" => req: pb::ListInteractio
         other => other?,
     }
 });
-pub(crate) fn session_grant(session: SessionId, id: GrantId, g: ScopedGrant) -> pb::SessionGrant {
-    use {ApprovalScope as A, pb::ApprovalScope as P};
-    pb::SessionGrant {
-        id: id.0.to_string(),
-        session: session.to_string(),
-        tool_or_effect: g.tool_or_effect,
-        pattern: g.pattern,
-        remaining_budget: g.remaining_budget,
-        scope: enum_i32!(g.scope; A::Call => P::Call, A::Step => P::Step, A::Turn => P::Turn, A::Session => P::Session),
-    }
-}
-ep!(get_q list_session_grants(st, req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
+ep!(list_session_grants(st, query req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
     let s = parse_session(&req.session)?;
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
         return drain::client(&peer.drain_url)?
@@ -307,7 +285,7 @@ ep!(get_q list_session_grants(st, req: pb::ListSessionGrantsRequest) -> pb::List
     let (grants, page) = paginate(st.engine.list_session_grants(s).await?, &req.page)?;
     pb::ListSessionGrantsResponse { grants: grants.into_iter().map(|(id, g)| session_grant(s, id, g)).collect(), page: Some(page) }
 });
-ep!(path_q revoke_session_grant(st, id, "grant" => req: pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse {
+ep!(revoke_session_grant(st, path id as "grant", query req: pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse {
     let s = parse_session(&req.session)?;
     // Revocation must update the ledger that authorizes the next tool call.
     if let Some(peer) = st.draining_peers.peer_for_session(s) {
@@ -320,120 +298,7 @@ ep!(path_q revoke_session_grant(st, id, "grant" => req: pb::RevokeSessionGrantRe
 
 // --- Messages & Todos ---
 
-const MAX_CACHED_MESSAGE_RESPONSES: usize = 64;
-const MAX_CACHED_MESSAGE_JSONS: usize = 1024;
 const MAX_CACHED_SINGLE_MESSAGE_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct MessagesQueryKey {
-    session: SessionId,
-    tail: u32,
-    before: String,
-    cursor: String,
-    limit: u32,
-}
-
-struct CachedResponse {
-    proj: Weak<Projection>,
-    last_seq: u64,
-    etag: String,
-    body: Bytes,
-}
-
-struct CachedMessage {
-    /// Exact projected message snapshot used to produce `json`. Comparing the
-    /// full `MessageProjection` prevents stale HTTP cache hits on same-ms
-    /// equal-length `TextReplace` or any other in-place part/metadata mutation.
-    message: MessageProjection,
-    json: Bytes,
-}
-
-#[derive(Default)]
-struct MessageCacheInner {
-    responses: LinkedHashMap<MessagesQueryKey, CachedResponse>,
-    messages: LinkedHashMap<(SessionId, MessageId), CachedMessage>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct MessageResponseCache {
-    inner: Arc<std::sync::Mutex<MessageCacheInner>>,
-}
-
-impl MessageResponseCache {
-    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
-        if sessions.is_empty() {
-            return;
-        }
-        let mut g = lock(&self.inner);
-        g.responses.retain(|k, _| !sessions.contains(&k.session));
-        g.messages.retain(|(s, _), _| !sessions.contains(s));
-    }
-
-    fn get_response(
-        &self,
-        key: &MessagesQueryKey,
-        proj: &Arc<Projection>,
-    ) -> Option<(Bytes, String)> {
-        let mut g = lock(&self.inner);
-        let entry = g.responses.to_back(key)?;
-        if entry.last_seq == proj.last_seq && Weak::ptr_eq(&entry.proj, &Arc::downgrade(proj)) {
-            Some((entry.body.clone(), entry.etag.clone()))
-        } else {
-            None
-        }
-    }
-
-    fn get_messages_batch(
-        &self,
-        session: SessionId,
-        slice: &[MessageProjection],
-        cacheable: &[bool],
-    ) -> Vec<Option<Bytes>> {
-        let mut g = lock(&self.inner);
-        slice
-            .iter()
-            .zip(cacheable)
-            .map(|(m, &can_cache)| {
-                if !can_cache {
-                    return None;
-                }
-                let entry = g.messages.to_back(&(session, m.id))?;
-                (entry.message == *m).then(|| entry.json.clone())
-            })
-            .collect()
-    }
-
-    fn put_response_and_messages(
-        &self,
-        session: SessionId,
-        new_messages: Vec<(MessageId, MessageProjection, Bytes)>,
-        key: MessagesQueryKey,
-        proj: &Arc<Projection>,
-        etag: String,
-        body: Bytes,
-    ) {
-        let mut g = lock(&self.inner);
-        for (id, message, json) in new_messages {
-            g.messages
-                .insert((session, id), CachedMessage { message, json });
-        }
-        while g.messages.len() > MAX_CACHED_MESSAGE_JSONS {
-            g.messages.pop_front();
-        }
-        g.responses.insert(
-            key,
-            CachedResponse {
-                proj: Arc::downgrade(proj),
-                last_seq: proj.last_seq,
-                etag,
-                body,
-            },
-        );
-        while g.responses.len() > MAX_CACHED_MESSAGE_RESPONSES {
-            g.responses.pop_front();
-        }
-    }
-}
 
 fn with_sid(sid: &str, m: &MessageProjection) -> pb::MessageInfo {
     let mut i = msg_info(m);
@@ -541,7 +406,7 @@ pub(crate) async fn list_messages_resp(
 }
 
 pub(super) async fn list_messages(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<QMap>,
     headers: HeaderMap,
@@ -562,7 +427,7 @@ pub(super) async fn list_messages(
             .map_or_else(String::new, |pg| pg.cursor.clone()),
         limit: req.page.as_ref().map_or(0, |pg| pg.limit),
     };
-    if let Some((body, etag)) = st.msg_cache.get_response(&key, &p) {
+    if let Some((body, etag)) = st.cache.get_response(&key, &p) {
         return Ok(super::json_etag_response(&headers, &etag, body));
     }
     let (slice, page) = message_slice(&p.session.messages, &req)?;
@@ -580,7 +445,7 @@ pub(super) async fn list_messages(
             .iter()
             .map(|m| m.finish.is_some() || m.role != Role::Assistant)
             .collect();
-        let cached = st.msg_cache.get_messages_batch(s, slice, &cacheable);
+        let cached = st.cache.get_messages_batch(s, slice, &cacheable);
         let mut cap = 64usize;
         for hit in &cached {
             cap = cap.saturating_add(match hit {
@@ -624,12 +489,12 @@ pub(super) async fn list_messages(
     out.hash(&mut etag_hasher);
     let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
     let body = Bytes::from(out);
-    st.msg_cache
+    st.cache
         .put_response_and_messages(s, new_messages, key, &p, etag.clone(), body.clone());
     Ok(super::json_etag_response(&headers, &etag, body))
 }
 pub(super) async fn get_message(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, msg)): AxumPath<(String, String)>,
 ) -> V2Res<pb::MessageInfo> {
     let s = parse_session(&id)?;
@@ -643,7 +508,7 @@ pub(super) async fn get_message(
     Ok(Json(with_sid(&s.to_string(), row)))
 }
 pub(super) async fn delete_message_part(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, msg, part)): AxumPath<(String, String, String)>,
 ) -> V2Res<pb::DeleteMessagePartResponse> {
     let s = parse_session(&id)?;
@@ -656,306 +521,10 @@ pub(super) async fn delete_message_part(
     st.engine.delete_part(s, m, p).await?;
     Ok(Json(pb::DeleteMessagePartResponse {}))
 }
-ep!(path get_session_todo(st, id) -> pb::TodoList {
+ep!(get_session_todo(st, path id) -> pb::TodoList {
     let p = st.require_proj_core(parse_session(&id)?).await?;
     todo_list(p.session.todos.as_deref().unwrap_or_default())
 });
-pub(crate) fn todo_list(items: &[TodoItem]) -> pb::TodoList {
-    use {TodoStatus as S, pb::TodoStatus as P};
-    pb::TodoList {
-        items: items
-            .iter()
-            .map(|i| pb::TodoItem {
-                id: i.id.clone(),
-                content: i.content.clone(),
-                status: enum_i32!(i.status; S::Pending => P::Pending, S::InProgress => P::InProgress, S::Blocked => P::Blocked, S::Completed => P::Completed),
-            })
-            .collect(),
-    }
-}
-
-// --- MCP & MCP Session Leases ---
-
-fn mcp_server_pb(
-    name: &str,
-    status: &McpStatus,
-    tools: Option<&Vec<String>>,
-) -> pb::McpServerStatus {
-    use pb::McpServerState as S;
-    let (state, error, auth_required) = match status {
-        McpStatus::Connecting => (S::Desired, String::new(), false),
-        McpStatus::Connected => (S::Connected, String::new(), false),
-        McpStatus::Disabled => (S::Disconnected, String::new(), false),
-        McpStatus::Failed { error } => (S::Failed, error.clone(), false),
-        McpStatus::NeedsAuth => (S::Desired, String::new(), true),
-        McpStatus::NeedsClientRegistration { error } => (S::Failed, error.clone(), true),
-    };
-    let tools = if matches!(status, McpStatus::Connected) {
-        tools.cloned().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    pb::McpServerStatus {
-        name: name.into(),
-        state: state as i32,
-        error,
-        auth_required,
-        tools,
-    }
-}
-async fn mcp_one(st: &ServerState, name: &str) -> pb::McpServerStatus {
-    let (s, t) = (st.mcp_control.status().await, st.mcp_control.tools().await);
-    mcp_server_pb(
-        name,
-        s.get(name).unwrap_or(&McpStatus::Disabled),
-        t.get(name),
-    )
-}
-ep!(get mcp_status(st) -> pb::GetMcpStatusResponse {
-    let (s, t) = (st.mcp_control.status().await, st.mcp_control.tools().await);
-    pb::GetMcpStatusResponse { servers: s.iter().map(|(n, st)| mcp_server_pb(n, st, t.get(n))).collect() }
-});
-ep!(json mcp_add(st, req: pb::AddMcpServerRequest) -> pb::McpServerStatus {
-    let cfg = match req.transport {
-        Some(pb::add_mcp_server_request::Transport::Command(c)) => McpServerConfig {
-            command: std::iter::once(c.command).chain(c.args).collect(),
-            env: (!c.env.is_empty()).then(|| c.env.into_iter().collect()),
-            enabled: req.enabled,
-            ..McpServerConfig::default()
-        },
-        Some(pb::add_mcp_server_request::Transport::Url(u)) => McpServerConfig { url: Some(u.url), enabled: req.enabled, ..McpServerConfig::default() },
-        None => return Err(V2Error::invalid_argument("missing mcp transport")),
-    };
-    st.mcp_control
-        .upsert(req.name.clone(), cfg)
-        .await
-        .map_err(|e| if e.starts_with("duplicate tool name") { V2Error::unavailable(e) } else { V2Error::internal(e) })?;
-    mcp_one(&st, &req.name).await
-});
-async fn mcp_toggle(st: &ServerState, name: String, enable: bool) -> V2Res<pb::McpServerStatus> {
-    if !st
-        .mcp_control
-        .set_enabled(name.clone(), enable)
-        .await
-        .map_err(V2Error::unavailable)?
-    {
-        return Err(V2Error::not_found(format!("unknown mcp server: {name}")));
-    }
-    Ok(Json(mcp_one(st, &name).await))
-}
-macro_rules! mcp_eps {
-    (toggle: { $($f:ident = $en:expr;)* } stub: { $($sf:ident -> pb::$R:ident = $msg:expr;)* }) => {
-        $(pub(super) async fn $f(State(st): State<ServerState>, AxumPath(n): AxumPath<String>) -> V2Res<pb::McpServerStatus> { mcp_toggle(&st, n, $en).await })*
-        $(pub(super) async fn $sf(AxumPath(n): AxumPath<String>) -> V2Res<pb::$R> { let _ = &n; Err(V2Error::unavailable($msg(&n))) })*
-    };
-}
-mcp_eps! {
-    toggle: { mcp_connect = true; mcp_disconnect = false; }
-    stub: {
-        mcp_start_auth -> pb::StartMcpAuthResponse = |n: &str| format!("mcp oauth start is not wired for {n}");
-        mcp_complete_auth -> pb::McpServerStatus = |n: &str| format!("mcp oauth completion is not wired for {n}");
-        mcp_remove_auth -> pb::RemoveMcpAuthResponse = |_: &str| "mcp credential removal is not wired".to_owned();
-    }
-}
-
-static MCP_LEASES: LazyLock<Mutex<HashMap<SessionId, u64>>> = LazyLock::new(Default::default);
-static NEXT_MCP_LEASE: AtomicU64 = AtomicU64::new(0);
-struct McpLease {
-    engine: Arc<SessionEngine>,
-    id: SessionId,
-    seq: u64,
-    _peers: Vec<PreparedMcpServer>,
-}
-impl Drop for McpLease {
-    fn drop(&mut self) {
-        let mut l = lock(&MCP_LEASES);
-        if l.get(&self.id) == Some(&self.seq) {
-            l.remove(&self.id);
-            self.engine.set_session_mcp_sources(self.id, Vec::new());
-        }
-    }
-}
-pub(super) async fn http_open_mcp_session(
-    State(st): State<ServerState>,
-    ext: Extensions,
-    headers: HeaderMap,
-    Json(req): Json<pb::OpenMcpSessionRequest>,
-) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, V2Error> {
-    require_local_owner(&ext, &headers)?;
-    let s = open_mcp_session(st, req)
-        .await?
-        .map(|f| Ok(SseEvent::default().data(json!({"session": f.session}).to_string())));
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
-}
-async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, V2Error> {
-    if peer.url.is_empty() {
-        let bad = || {
-            V2Error::invalid_argument("expected a private hya ACP socket owned by the daemon user")
-        };
-        let p = Path::new(&peer.socket);
-        let dir = p.parent().ok_or_else(bad)?;
-        let starts = |path: &Path, pfx| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(pfx))
-        };
-        if dir.parent() != Some(Path::new("/tmp"))
-            || !starts(dir, "hya-acp-")
-            || !starts(p, "peer-")
-        {
-            return Err(bad());
-        }
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        let (dm, sm) = (
-            tokio::fs::symlink_metadata(dir).await.map_err(|_| bad())?,
-            tokio::fs::symlink_metadata(p).await.map_err(|_| bad())?,
-        );
-        if !dm.is_dir()
-            || dm.mode() & 0o077 != 0
-            || dm.uid() != uid
-            || !sm.file_type().is_socket()
-            || sm.uid() != uid
-        {
-            return Err(bad());
-        }
-        let stream = UnixStream::connect(p).await.map_err(|_| bad())?;
-        if stream.peer_cred().map_err(|_| bad())?.uid() != uid {
-            return Err(bad());
-        }
-        let (r, w) = stream.into_split();
-        return Ok(McpClient::new(r, w));
-    }
-    if !peer.socket.is_empty()
-        || !(peer.url.starts_with("http://") || peer.url.starts_with("https://"))
-    {
-        return Err(V2Error::invalid_argument(format!(
-            "MCP server `{}` needs either a socket or an http(s) url",
-            peer.name
-        )));
-    }
-    let hdrs: Vec<_> = peer
-        .headers
-        .iter()
-        .map(|h| (h.name.clone(), h.value.clone()))
-        .collect();
-    let invalid = |e| V2Error::invalid_argument(format!("MCP server `{}`: {e}", peer.name));
-    match peer.transport.as_str() {
-        "" | "http" => McpClient::connect_streamable_http(peer.url.clone(), &hdrs).map_err(invalid),
-        "sse" => {
-            // A streamable client checks the url and headers without connecting,
-            // so a failed SSE connect below is a startup failure, not bad input.
-            McpClient::connect_streamable_http(peer.url.clone(), &hdrs).map_err(invalid)?;
-            McpClient::connect_classic_sse(&peer.url, &hdrs)
-                .await
-                .map_err(|e| mcp_startup_failed(&peer.name, "connect", &e))
-        }
-        other => Err(V2Error::invalid_argument(format!(
-            "unknown MCP transport `{other}`"
-        ))),
-    }
-}
-
-/// A valid MCP peer that could not start. Clients may show only this message,
-/// so it names the server and the failing phase. It never includes the url or
-/// header values, which can carry credentials.
-fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> V2Error {
-    V2Error::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
-}
-pub(super) async fn open_mcp_session(
-    st: ServerState,
-    req: pb::OpenMcpSessionRequest,
-) -> Result<impl Stream<Item = pb::OpenMcpSessionResponse> + Send + use<>, V2Error> {
-    if req.session.is_empty() && req.peers.is_empty() {
-        return Err(V2Error::invalid_argument("MCP peers required"));
-    }
-    if req.session.is_empty()
-        && (!Path::new(&req.workdir).is_absolute()
-            || !tokio::fs::metadata(&req.workdir)
-                .await
-                .is_ok_and(|m| m.is_dir()))
-    {
-        return Err(V2Error::invalid_argument(
-            "absolute workdir or an existing session required",
-        ));
-    }
-    let (mut names, mut peers, mut sources) = (HashSet::new(), Vec::new(), Vec::new());
-    for peer in req.peers {
-        if !bridge::valid_server_name(&peer.name) || !names.insert(peer.name.clone()) {
-            return Err(V2Error::invalid_argument(
-                "MCP names must be distinct namespace segments",
-            ));
-        }
-        let client = connect_mcp_peer(&peer).await?;
-        let prep = manager::prepare_peer(peer.name.clone(), client)
-            .await
-            .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
-        let exports = prep
-            .tools_with_effects()
-            .iter()
-            .map(|(tool, effects)| {
-                let name = tool.name();
-                RuntimeSourceExport::tool(name, name, Vec::new(), tool.clone(), ToolPermission::Mcp)
-                    .with_effect_selector(effects.clone())
-            })
-            .collect();
-        sources.push(
-            RuntimeSource::new(
-                RuntimeSourceId::new(RuntimeSourceKind::Mcp, peer.name),
-                [0; 32],
-                Arc::new(()),
-                exports,
-            )
-            .with_resources(prep.resources()),
-        );
-        peers.push(prep);
-    }
-    let session = if req.session.is_empty() {
-        let creq = pb::CreateSessionRequest {
-            workdir: Some(req.workdir),
-            model: req.model,
-            ephemeral: req.ephemeral,
-            temp_chat: req.temp_chat,
-            ..Default::default()
-        };
-        let Json(c) = super::core::create_session(State(st.clone()), Json(creq)).await?;
-        c.session
-            .ok_or_else(|| V2Error::invalid_argument("missing created session"))?
-            .id
-    } else {
-        st.require_proj(parse_session(&req.session)?).await?;
-        req.session
-    };
-    let (id, seq) = (
-        parse_session(&session)?,
-        NEXT_MCP_LEASE.fetch_add(1, Ordering::Relaxed),
-    );
-    {
-        let mut l = lock(&MCP_LEASES);
-        st.engine.set_session_mcp_sources(id, sources);
-        l.insert(id, seq);
-    }
-    let (lease, closed) = (
-        McpLease {
-            engine: st.engine.clone(),
-            id,
-            seq,
-            _peers: peers,
-        },
-        st.streams.closed(),
-    );
-    Ok(
-        stream::once(async move { pb::OpenMcpSessionResponse { session } }).chain(
-            stream::once(async move {
-                closed.await;
-                drop(lease);
-                None
-            })
-            .filter_map(futures::future::ready),
-        ),
-    )
-}
-
 // --- Bundle API ---
 
 pub(super) fn decode_bundle_body(bytes: &[u8]) -> Result<Value, BundleApiError> {
@@ -987,11 +556,7 @@ fn bundle_err_resp(e: BundleApiError) -> Response {
     }
     r
 }
-pub(super) async fn list_bundle_apis(
-    State(st): State<ServerState>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::ListBundleApisResponse> {
-    let req: pb::ListBundleApisRequest = super::query_request(&[], &q)?;
+ep!(list_bundle_apis(st, query req: pb::ListBundleApisRequest) -> pb::ListBundleApisResponse {
     let pub_apis = match super::scope_session(&st, &req.session).await? {
         Some(s) => st.engine.session_bundle_apis(s).await?,
         None => {
@@ -1019,10 +584,10 @@ pub(super) async fn list_bundle_apis(
         })
         .collect();
     apis.sort_unstable_by(|a, b| a.bundle.cmp(&b.bundle).then_with(|| a.api.cmp(&b.api)));
-    Ok(Json(pb::ListBundleApisResponse { apis }))
-}
+    pb::ListBundleApisResponse { apis }
+});
 pub(super) async fn invoke_session_bundle(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((id, b, _)): AxumPath<(String, String, String)>,
     m: Method,
     u: Uri,
@@ -1034,7 +599,7 @@ pub(super) async fn invoke_session_bundle(
     }
 }
 pub(super) async fn invoke_global_bundle(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath((b, _)): AxumPath<(String, String)>,
     m: Method,
     u: Uri,
@@ -1143,7 +708,7 @@ struct VisitorPty {
     revision: u64,
     session: String,
     revoked: tokio_util::sync::CancellationToken,
-    sandbox: super::remote::visitor::sandbox::Sandbox,
+    sandbox: Sandbox,
 }
 struct PtySession {
     owner: Option<(String, u64, String)>,
@@ -1301,7 +866,7 @@ pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
     Ok(Json(pb::ListShellsResponse { shells }))
 }
 pub(super) async fn create_pty(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     Json(req): Json<pb::CreatePtyRequest>,
 ) -> V2Res<pb::PtySession> {
     let cwd = if req.cwd.trim().is_empty() {
@@ -1325,12 +890,12 @@ pub(super) async fn create_pty(
     start_pty(st, command, cwd, None).await
 }
 pub(super) async fn visitor_pty(
-    st: ServerState,
+    st: SharedState,
     session: String,
     cwd: std::path::PathBuf,
     p: &super::remote::Principal,
 ) -> V2Res<pb::PtySession> {
-    let sandbox = super::remote::visitor::sandbox::Sandbox::prepare(cwd.clone())
+    let sandbox = Sandbox::prepare(cwd.clone())
         .await
         .map_err(|_| V2Error::failed_precondition("visitor sandbox unavailable"))?;
     if !p.valid() || !p.grant.allow_shell {
@@ -1352,7 +917,7 @@ pub(super) async fn visitor_pty(
     .await
 }
 async fn start_pty(
-    st: ServerState,
+    st: SharedState,
     command: String,
     cwd: String,
     mut visitor: Option<VisitorPty>,
@@ -1465,17 +1030,17 @@ async fn start_pty(
 fn pty_nf(id: &str) -> V2Error {
     V2Error::not_found(format!("pty session not found: {id}"))
 }
-ep!(path get_pty(st, id) -> pb::PtySession {
+ep!(get_pty(st, path id) -> pb::PtySession {
     st.pty.0.read().await.sessions.get(&id).map(PtySession::pb).ok_or_else(|| pty_nf(&id))?
 });
 pub(super) async fn update_pty(
-    st: State<ServerState>,
+    st: State<SharedState>,
     id: AxumPath<String>,
     _: Json<pb::UpdatePtyRequest>,
 ) -> V2Res<pb::PtySession> {
     get_pty(st, id).await
 }
-ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
+ep!(delete_pty(st, path id) -> pb::DeletePtyResponse {
     let mut rt = st.pty.0.write().await;
     rt.tickets.retain(|_, (p, _)| p != &id);
     rt.exited.retain(|e| e != &id);
@@ -1484,7 +1049,7 @@ ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
     let _ = s.delete.send(());
     pb::DeletePtyResponse {}
 });
-ep!(path pty_connect_token(st, id) -> pb::CreateConnectTokenResponse {
+ep!(pty_connect_token(st, path id) -> pb::CreateConnectTokenResponse {
     let mut rt = st.pty.0.write().await;
     if !rt.sessions.get(&id).is_some_and(|s| s.running) { return Err(pty_nf(&id)); }
     let now = Instant::now();
@@ -1507,7 +1072,7 @@ pub(super) async fn pty_handle_frame(st: &ServerState, id: &str, frame: CF) -> O
     }
 }
 pub(super) async fn pty_connect_ws(
-    State(st): State<ServerState>,
+    State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<QMap>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -1534,7 +1099,7 @@ pub(super) async fn pty_connect_ws(
     let cursor = q.get("cursor").and_then(|v| v.parse::<i64>().ok());
     ws.on_upgrade(move |sock| pty_ws_loop(st, id, cursor, sock))
 }
-async fn pty_ws_loop(st: ServerState, id: String, cursor: Option<i64>, sock: WebSocket) {
+async fn pty_ws_loop(st: SharedState, id: String, cursor: Option<i64>, sock: WebSocket) {
     let Some((replay, mut evs)) = st.pty.attach(&id, cursor).await else {
         return;
     };
@@ -1579,34 +1144,6 @@ async fn pty_ws_loop(st: ServerState, id: String, cursor: Option<i64>, sock: Web
 
 // --- Relay Control ---
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct GrpcPeer(pub(crate) SocketAddr);
-pub(super) fn check_loopback(
-    relay: bool,
-    peer: Option<SocketAddr>,
-    headers: Option<&HeaderMap>,
-) -> Result<(), &'static str> {
-    if relay {
-        Err("relay control is loopback-only: refused for relay request")
-    } else if peer.is_none() {
-        Err("relay control is loopback-only: unknown client address")
-    } else if !peer.is_some_and(|p| p.ip().is_loopback()) {
-        Err("relay control is loopback-only: non-loopback client")
-    } else if headers.is_some_and(|h| h.contains_key("origin") || h.contains_key("sec-fetch-site"))
-    {
-        Err("relay control is refused for browser requests")
-    } else {
-        Ok(())
-    }
-}
-pub(super) fn require_local_owner(ext: &Extensions, h: &HeaderMap) -> Result<(), V2Error> {
-    let peer = ext
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0)
-        .or_else(|| ext.get::<GrpcPeer>().map(|p| p.0));
-    check_loopback(Origin::of(ext) == Origin::Relay, peer, Some(h))
-        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
-}
 fn relay_status_pb(s: RelayStatus) -> pb::RelayStatus {
     use {RelayState as R, pb::RelayState as P};
     let since = s.connected_since.and_then(|t| {
@@ -1638,23 +1175,13 @@ fn relay_status_pb(s: RelayStatus) -> pb::RelayStatus {
     }
 }
 macro_rules! relay_ep {
-    ($fn:ident($st:ident) -> pb::$Resp:ident $body:block) => {
+    ($fn:ident($st:ident $(, $req:ident: $Req:ty)?) -> $Resp:ty $body:block) => {
         pub(super) async fn $fn(
-            State($st): State<ServerState>,
+            State($st): State<SharedState>,
             ext: Extensions,
             h: HeaderMap,
-        ) -> V2Res<pb::$Resp> {
-            require_local_owner(&ext, &h)?;
-            Ok(Json($body))
-        }
-    };
-    ($fn:ident($st:ident, $req:ident: pb::$Req:ident) -> pb::$Resp:ident $body:block) => {
-        pub(super) async fn $fn(
-            State($st): State<ServerState>,
-            ext: Extensions,
-            h: HeaderMap,
-            Json($req): Json<pb::$Req>,
-        ) -> V2Res<pb::$Resp> {
+            $(Json($req): Json<$Req>,)?
+        ) -> V2Res<$Resp> {
             require_local_owner(&ext, &h)?;
             Ok(Json($body))
         }

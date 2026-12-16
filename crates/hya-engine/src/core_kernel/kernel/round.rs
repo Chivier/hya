@@ -5,8 +5,8 @@ use crate::{
     tool::deadline::{RunDeadline, Stage},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture};
-use hya_native_v3_wire::domain::tool_error::ToolFailure;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::tool_error::ToolFailure;
+use hya_domain::domain::{
     Event as E, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     UsagePurpose,
 };
@@ -644,14 +644,7 @@ mod tests {
             part,
             delta: s.into(),
         };
-        state.first_output(
-            session,
-            &Event::TextStart {
-                session,
-                message,
-                part,
-            },
-        );
+        state.first_output(session, &crate::events::text_start(session, message, part));
         state.first_output(session, &text(""));
         assert!(state.waiting.is_some());
         state.first_output(session, &text("abc"));
@@ -715,35 +708,11 @@ mod tests {
             ToolCallId::new(),
         );
         let events = vec![Ok(vec![
-            Event::TextStart {
-                session: s,
-                message: m,
-                part: p,
-            },
-            Event::TextDelta {
-                session: s,
-                message: m,
-                part: p,
-                delta: "he".into(),
-            },
-            Event::TextDelta {
-                session: s,
-                message: m,
-                part: p,
-                delta: "llo".into(),
-            },
-            Event::TextEnd {
-                session: s,
-                message: m,
-                part: p,
-            },
-            Event::ToolInputStart {
-                session: s,
-                message: m,
-                part: tp,
-                call: c,
-                name: "read".into(),
-            },
+            crate::events::text_start(s, m, p),
+            crate::events::text_delta(s, m, p, "he".into()),
+            crate::events::text_delta(s, m, p, "llo".into()),
+            crate::events::text_end(s, m, p),
+            crate::events::tool_input_start(s, m, tp, c, "read".into()),
             Event::ToolInputDelta {
                 session: s,
                 message: m,

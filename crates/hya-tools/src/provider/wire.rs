@@ -1,7 +1,7 @@
 use crate::provider::ProviderError;
 pub use crate::provider::media::image_url;
-pub use hya_native_v3_wire::domain::context::ToolImageReplay as ToolImages;
-use hya_native_v3_wire::domain::{
+pub use hya_domain::domain::context::ToolImageReplay as ToolImages;
+use hya_domain::domain::{
     Event, MessageId, Part, PartId, SessionId, ToolCallId, ToolName, ToolPartState,
     context::{tool_attachment_limit_notice, tool_result_text},
 };

@@ -4,9 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use clap::{
-    Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches, Parser as _,
-};
+use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches};
 use serde_json::{Map, Value};
 
 use crate::app::CliContribution;
@@ -94,7 +92,7 @@ pub(crate) enum Parsed {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FlagScan {
+struct FlagScan {
     config: Option<std::path::PathBuf>,
     profile: Option<String>,
     /// A subcommand's own `--profile` (`hya bundle install|mirror`): a registry distribution.
@@ -289,18 +287,18 @@ pub(crate) async fn build_full_command(
 /// clap gives the global `--profile` (and `HYA_PROFILE`) and the own `--profile` of
 /// `hya bundle install|mirror` (a registry distribution) one id, so each value lands in
 /// both fields; keep only the one the scan found after the subcommand.
-fn own_profile(cli: &mut Cli, scan: FlagScan) {
+fn own_profile(cli: &mut Cli, local: Option<String>) {
     use crate::bundle_tooling::cli::BundleCommand as B;
     use crate::cli_args::Command;
     match &mut cli.command {
         Some(Command::Bundle {
             command: B::Install { profile, .. },
-        }) => *profile = scan.local_profile,
+        }) => *profile = local,
         // clap requires mirror's own `--profile`, so the scan always finds it.
         Some(Command::Bundle {
             command: B::Mirror { profile, .. },
         }) => {
-            if let Some(p) = scan.local_profile {
+            if let Some(p) = local {
                 *profile = p;
             }
         }
@@ -308,85 +306,105 @@ fn own_profile(cli: &mut Cli, scan: FlagScan) {
     }
 }
 
-pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
-    match Cli::try_parse_from(argv) {
+pub(crate) struct Pending(FlagScan, clap::Error);
+
+pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, Pending>> {
+    // Scan the same unmodified command that clap will parse. Parsing builds
+    // and propagates global arguments into the subcommands.
+    // A sole version flag never needs subcommands or bundle metadata.
+    let command = if matches!(argv, [_, flag] if flag == "--version" || flag == "-V") {
+        ClapCommand::new("hya").version(env!("CARGO_PKG_VERSION"))
+    } else {
+        crate::cli_args::core_command(argv)
+    };
+    let scan = scan_global_flags(argv, &command, &MountedMap::new());
+    match command
+        .try_get_matches_from(argv)
+        .and_then(|mut m| Cli::from_arg_matches_mut(&mut m))
+    {
         Ok(mut cli) => {
             if let Some(p) = &cli.config {
                 crate::app::config::set_cli_config_path(std::path::absolute(p)?);
             }
-            let scan = scan_global_flags(argv, &Cli::command(), &MountedMap::new());
-            if let Some(p) = &scan.profile {
-                crate::app::config::set_cli_profile(p.clone());
+            if let Some(p) = scan.profile {
+                crate::app::config::set_cli_profile(p);
             }
-            own_profile(&mut cli, scan);
+            own_profile(&mut cli, scan.local_profile);
             Ok(Ok(cli))
         }
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => e.exit(),
-        Err(_) => {
-            let init = scan_global_flags(argv, &Cli::command(), &MountedMap::new());
-            Ok(Err(init))
-        }
+        Err(error) => Ok(Err(Pending(scan, error))),
     }
 }
 
-pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result<Parsed> {
+pub(crate) async fn parse_bundled(
+    argv: Vec<OsString>,
+    Pending(init, core): Pending,
+) -> Result<Parsed> {
     if let Some(path) = &init.config {
         crate::app::config::set_cli_config_path(std::path::absolute(path)?);
     }
     if let Some(profile) = &init.profile {
         crate::app::config::set_cli_profile(profile.clone());
     }
-    let loaded = async {
-        let candidate =
-            crate::app::cli_resolution_for(init.bare, init.bundles.as_deref(), init.pure)
+    let load = async |choice: &FlagScan| {
+        let result =
+            crate::app::cli_resolution_for(choice.bare, choice.bundles.as_deref(), choice.pure)
                 .await
-                .context("load bundle CLI contributions")?;
-        if let Ok((command, mounted)) = build_command(&candidate.active)
-            && let scan = scan_global_flags(&argv, &command, &mounted)
-            && scan.late_config_selector.is_none()
-            && (scan.bare != init.bare || scan.bundles != init.bundles || scan.pure != init.pure)
-        {
-            let resolution =
-                crate::app::cli_resolution_for(scan.bare, scan.bundles.as_deref(), scan.pure)
-                    .await
-                    .context("load bundle CLI contributions")?;
-            Ok((resolution, (scan.bare, scan.bundles, scan.pure)))
-        } else {
-            Ok((candidate, (init.bare, init.bundles, init.pure)))
-        }
-    }
-    .await;
-    let is_help = |e: &anyhow::Error| {
-        e.downcast_ref::<clap::Error>()
-            .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp)
-    };
-    let (resolution, (bare, bundles, pure)) = match loaded {
-        Ok(v) => v,
+                .context("load bundle CLI contributions");
         // A bad selection flag must not hide the core help the user asked for.
-        Err(e) => match Cli::try_parse_from(&argv) {
-            Err(h) if h.kind() == clap::error::ErrorKind::DisplayHelp => {
-                eprintln!("hya: {e:#}");
-                h.exit()
-            }
-            _ => return Err(e),
-        },
+        if let Err(e) = &result
+            && core.kind() == clap::error::ErrorKind::DisplayHelp
+        {
+            eprintln!("hya: {e:#}");
+            core.exit()
+        }
+        result
     };
-    let contribs = &resolution.active;
-    let mut res = parse_with(argv.clone(), contribs, None);
+
+    let mut choice = init;
+    let mut resolution = load(&choice).await?;
+    // With nothing mounted the core parse is final. Still resolve login help
+    // and inactive-command hints below using the same selection.
+    let (scan, mut res) = if resolution.active.is_empty() {
+        (choice.clone(), Err(core.into()))
+    } else {
+        let mut tree = build_command(&resolution.active)?;
+        let mut scan = scan_global_flags(&argv, &tree.0, &tree.1);
+        // A mounted command may consume what looked like a top-level selector.
+        // Rebuild once only if the resulting bundle selection changes.
+        if scan.late_config_selector.is_none()
+            && (scan.bare != choice.bare
+                || scan.bundles != choice.bundles
+                || scan.pure != choice.pure)
+        {
+            choice = scan;
+            drop(tree);
+            resolution = load(&choice).await?;
+            tree = build_command(&resolution.active)?;
+            scan = scan_global_flags(&argv, &tree.0, &tree.1);
+        }
+        let res = parse_tree(&argv, tree, &scan);
+        (scan, res)
+    };
     // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
     // The full command tree decides the help target: bundle options can look like `auth login`.
-    let scan = if res.is_err() {
-        let (command, mounted) = build_command(contribs)?;
-        scan_global_flags(&argv, &command, &mounted)
-    } else {
-        FlagScan::default()
-    };
-    if matches!(&res, Err(e) if is_help(e)) && scan.login_help() {
+    if scan.login_help()
+        && let Err(e) = &res
+        && e.downcast_ref::<clap::Error>()
+            .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp)
+    {
         // A bundle that fails to load must not hide the help itself.
-        match crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await {
+        match crate::app::provider_loader::load_for_selection(
+            choice.bare,
+            choice.bundles.as_deref(),
+            choice.pure,
+        )
+        .await
+        {
             Ok(kinds) => {
                 let types: Vec<_> = kinds.oauth_types().collect();
-                res = parse_with(argv.clone(), contribs, Some(&types));
+                res = parse_with(argv, &resolution.active, Some(&types));
             }
             Err(e) => eprintln!("hya: cannot list OAuth types: {e:#}"),
         }
@@ -571,6 +589,14 @@ fn parse_with(
         });
     }
     let scan = scan_global_flags(&argv, &cmd, &mounted);
+    parse_tree(&argv, (cmd, mounted), &scan)
+}
+
+fn parse_tree(
+    argv: &[OsString],
+    (mut cmd, mounted): (ClapCommand, MountedMap<'_>),
+    scan: &FlagScan,
+) -> Result<Parsed> {
     if let Some(flag) = scan.late_config_selector {
         return Err(cmd
             .error(
@@ -584,24 +610,16 @@ fn parse_with(
     while let Some((n, sub)) = cur.subcommand() {
         path.push(n.to_owned());
         if let Some(&c) = mounted.get(&path) {
-            deepest = Some((path.clone(), c));
+            deepest = Some((path.len(), c, sub));
         }
         cur = sub;
     }
-    let Some((mp, c)) = deepest else {
+    let Some((depth, c, leaf)) = deepest else {
         let mut cli = Cli::from_arg_matches(&matches)?;
-        own_profile(&mut cli, scan);
+        own_profile(&mut cli, scan.local_profile.clone());
         return Ok(Parsed::Core(cli));
     };
-    let mut leaf = &matches;
-    for seg in &mp {
-        let (n, sub) = leaf
-            .subcommand()
-            .context("resolve matched bundle subcommand")?;
-        ensure!(n == seg, "resolve matched bundle subcommand");
-        leaf = sub;
-    }
-    let prefix = mp.join(" ");
+    let prefix = path[..depth].join(" ");
     let (route, args, suffix) = resolve(&c.bundle, &prefix, &c.command, leaf)?;
     let label = if suffix.is_empty() {
         format!("hya {prefix}")

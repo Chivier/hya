@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use tokio::{sync::oneshot, time::Instant};
 use tokio_util::sync::CancellationToken;
 

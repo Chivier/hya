@@ -1641,7 +1641,9 @@ dependencies = [
  "hya-api",
  "hya-cli-driver-example",
  "hya-daemon",
+ "hya-domain",
  "hya-engine",
+ "hya-native-v3-loader",
  "hya-native-v3-wire",
  "hya-relay-net",
  "hya-store",
@@ -1718,7 +1720,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "futures",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-store",
  "libc",
  "serde",
@@ -1726,6 +1728,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hya-domain"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -1766,21 +1780,16 @@ dependencies = [
  "futures",
  "gif",
  "hashlink",
- "hex",
- "hya-abi-v3-conformance",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-store",
  "hya-tools",
  "hya-version",
  "image-webp",
  "libc",
- "log",
  "memchr",
  "png",
- "prost",
  "regex",
  "regex-syntax",
- "ring",
  "rustix",
  "serde",
  "serde_json",
@@ -1791,7 +1800,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "zune-jpeg",
 ]
@@ -1804,6 +1812,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-native-v3-loader"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hex",
+ "hya-abi-v3-conformance",
+ "hya-domain",
+ "hya-engine",
+ "hya-native-v3-wire",
+ "hya-store",
+ "hya-tools",
+ "hya-version",
+ "libc",
+ "prost",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
@@ -1811,13 +1847,13 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "heck",
+ "hya-domain",
  "indexmap 2.14.2",
  "libc",
  "memchr",
  "prost",
  "prost-build",
  "prost-types",
- "rand_core 0.9.5",
  "serde",
  "serde_core",
  "serde_json",
@@ -1891,7 +1927,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "hashlink",
  "hex",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-version",
  "libc",
  "libsqlite3-sys",
@@ -1936,7 +1972,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "http-body-util",
  "httpdate",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-version",
  "hyper",
  "hyper-util",

@@ -11,7 +11,7 @@ mod fixture_catalogs;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::domain::{ToolName, ToolSchema};
 use hya_tools::tool::{
     AliasVisibility, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolViewFlags,
 };

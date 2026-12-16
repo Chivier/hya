@@ -14,3 +14,23 @@ mod saved_permission_scope;
 mod schema;
 #[allow(clippy::module_inception)]
 mod store;
+
+struct TempDb(String);
+
+impl TempDb {
+    fn at(path: std::path::PathBuf) -> Self {
+        Self(path.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        remove_db(&self.0);
+    }
+}
+
+fn remove_db(path: &str) {
+    for suffix in ["", "-wal", "-shm", ".runtime-owner.lock"] {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+}

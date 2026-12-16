@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::tool::Action;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Envelope, Event, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId,
     ToolSchema,
 };
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 pub use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
 use crate::plugin::error::PluginError;
-pub use hya_native_v3_wire::domain::hook_matcher::HookMode;
+pub use hya_domain::domain::hook_matcher::HookMode;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const METHOD_EVENT: &str = "event";
@@ -219,10 +219,7 @@ impl PluginContributionSet {
                     "digest must be 64 lowercase SHA-256 hex characters".into(),
                 ));
             }
-            let exp: String = Sha256::digest(s.content.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let exp = format!("{:x}", Sha256::digest(s.content.as_bytes()));
             if s.digest != exp {
                 return Err(inv(
                     "skill",
@@ -258,70 +255,50 @@ impl PluginContributionSet {
                 return Err(dup("api", &a.name));
             }
         }
-        let mut providers = BTreeSet::new();
-        for p in &self.providers {
-            txt("provider", &p.kind, "kind", &p.kind, MAX_SKILL_ID_BYTES)?;
-            if p.kind.trim() != p.kind {
+        let provider_name = |field: &str, id: &str| {
+            txt("provider", id, field, id, MAX_SKILL_ID_BYTES)?;
+            if id.trim() != id {
                 return Err(inv(
                     "provider",
-                    &p.kind,
-                    "kind must not have leading or trailing whitespace".into(),
+                    id,
+                    format!("{field} must not have leading or trailing whitespace"),
                 ));
             }
+            Ok(())
+        };
+        let mut providers = BTreeSet::new();
+        for p in &self.providers {
+            let invalid = |detail| inv("provider", &p.kind, detail);
+            provider_name("kind", &p.kind)?;
             if p.description.as_bytes().contains(&0) {
-                return Err(inv(
-                    "provider",
-                    &p.kind,
-                    "description must not contain NUL bytes".into(),
-                ));
+                return Err(invalid("description must not contain NUL bytes".into()));
             }
             if !providers.insert(p.kind.as_str()) {
                 return Err(dup("provider", &p.kind));
             }
             for alias in &p.aliases {
-                txt("provider", alias, "alias", alias, MAX_SKILL_ID_BYTES)?;
-                if alias.trim() != alias {
-                    return Err(inv(
-                        "provider",
-                        alias,
-                        "alias must not have leading or trailing whitespace".into(),
-                    ));
-                }
+                provider_name("alias", alias)?;
                 if !providers.insert(alias.as_str()) {
                     return Err(dup("provider", alias));
                 }
             }
             for label in &p.reasoning_variant_labels {
                 if crate::provider::ReasoningEffort::parse(label).is_none() {
-                    return Err(inv(
-                        "provider",
-                        &p.kind,
-                        format!("invalid reasoning variant label `{label}`"),
-                    ));
+                    return Err(invalid(format!(
+                        "invalid reasoning variant label `{label}`"
+                    )));
                 }
             }
             if let Some(oauth) = &p.oauth {
-                txt(
-                    "provider",
-                    &p.kind,
-                    "oauth.oauth_type",
-                    &oauth.oauth_type,
-                    MAX_SKILL_ID_BYTES,
-                )?;
+                let field =
+                    |name: &str, value: &str, max| txt("provider", &p.kind, name, value, max);
+                field("oauth.oauth_type", &oauth.oauth_type, MAX_SKILL_ID_BYTES)?;
                 if oauth.oauth_type.trim() != oauth.oauth_type {
-                    return Err(inv(
-                        "provider",
-                        &p.kind,
+                    return Err(invalid(
                         "oauth.oauth_type must not have leading or trailing whitespace".into(),
                     ));
                 }
-                txt(
-                    "provider",
-                    &p.kind,
-                    "oauth.default_base_url",
-                    &oauth.default_base_url,
-                    2048,
-                )?;
+                field("oauth.default_base_url", &oauth.default_base_url, 2048)?;
                 let authority = oauth
                     .default_base_url
                     .split_once("://")
@@ -331,60 +308,40 @@ impl PluginContributionSet {
                         matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                     })
                 {
-                    return Err(inv(
-                        "provider",
-                        &p.kind,
+                    return Err(invalid(
                         "oauth.default_base_url must be an HTTP(S) URL with a host and no userinfo"
                             .into(),
                     ));
                 }
-                txt(
-                    "provider",
-                    &p.kind,
+                field(
                     "oauth.default_model",
                     &oauth.default_model,
                     MAX_SKILL_ID_BYTES,
                 )?;
                 if !oauth.supports_loopback && !oauth.supports_manual_code {
-                    return Err(inv(
-                        "provider",
-                        &p.kind,
+                    return Err(invalid(
                         "oauth must support loopback or manual code login".into(),
                     ));
                 }
                 if oauth.authorize_origins.is_empty() {
-                    return Err(inv(
-                        "provider",
-                        &p.kind,
-                        "oauth.authorize_origins must not be empty".into(),
-                    ));
+                    return Err(invalid("oauth.authorize_origins must not be empty".into()));
                 }
                 for origin in &oauth.authorize_origins {
                     let parsed = reqwest::Url::parse(origin).map_err(|_| {
-                        inv(
-                            "provider",
-                            &p.kind,
-                            format!("invalid oauth.authorize_origins entry `{origin}`"),
-                        )
+                        invalid(format!("invalid oauth.authorize_origins entry `{origin}`"))
                     })?;
                     if parsed.scheme() != "https"
                         || parsed.origin().ascii_serialization() != *origin
                     {
-                        return Err(inv(
-                            "provider",
-                            &p.kind,
-                            format!(
-                                "oauth.authorize_origins entry `{origin}` must be an https origin"
-                            ),
-                        ));
+                        return Err(invalid(format!(
+                            "oauth.authorize_origins entry `{origin}` must be an https origin"
+                        )));
                     }
                 }
                 if let Some(path) = &oauth.loopback_path
                     && (!path.starts_with('/') || path.contains('?') || path.contains('#'))
                 {
-                    return Err(inv(
-                        "provider",
-                        &p.kind,
+                    return Err(invalid(
                         "oauth.loopback_path must be a URL path starting with `/`".into(),
                     ));
                 }
@@ -427,7 +384,7 @@ pub struct HookRegistration {
 impl HookRegistration {
     pub fn tool_matcher(
         &self,
-    ) -> Result<Option<hya_native_v3_wire::domain::hook_matcher::HookMatcher>, &'static str> {
+    ) -> Result<Option<hya_domain::domain::hook_matcher::HookMatcher>, &'static str> {
         let (b, a) = (
             self.name == HookName::ToolExecuteBefore.into(),
             self.name == HookName::ToolExecuteAfter.into(),
@@ -451,7 +408,7 @@ impl HookRegistration {
                 Ok(None)
             };
         }
-        hya_native_v3_wire::domain::hook_matcher::HookMatcher::parse(
+        hya_domain::domain::hook_matcher::HookMatcher::parse(
             self.matcher.as_deref().unwrap_or("*"),
             a,
         )
@@ -937,6 +894,24 @@ impl ProviderKindInfo {
     }
 }
 
+// Listing every field makes new wire fields a compile error until their
+// debug policy is chosen. Wire serialization is independent of this list.
+macro_rules! wire_debug {
+    ($name:ident { $($field:ident $(: $policy:ident)?),+ $(,)? }) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let Self { $($field: _,)+ } = self;
+                f.debug_struct(stringify!($name))
+                    $(.field(stringify!($field), &wire_debug!(@value self.$field $(, $policy)?)))+
+                    .finish()
+            }
+        }
+    };
+    (@value $v:expr) => { $v };
+    (@value $v:expr, redact) => { "[REDACTED]" };
+    (@value $v:expr, redact_some) => { $v.as_ref().map(|_| "[REDACTED]") };
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCredentialWire {
     pub token: String,
@@ -946,15 +921,11 @@ pub struct ProviderCredentialWire {
     pub oauth_type: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderCredentialWire {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderCredentialWire")
-            .field("token", &"[REDACTED]")
-            .field("account_id", &self.account_id)
-            .field("oauth_type", &self.oauth_type)
-            .finish()
-    }
-}
+wire_debug!(ProviderCredentialWire {
+    token: redact,
+    account_id,
+    oauth_type,
+});
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModelsParams {
@@ -970,18 +941,14 @@ pub struct ProviderModelsParams {
     pub proxy: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderModelsParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderModelsParams")
-            .field("kind", &self.kind)
-            .field("provider_id", &self.provider_id)
-            .field("base_url", &self.base_url)
-            .field("credential", &self.credential)
-            .field("headers", &self.headers)
-            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderModelsParams {
+    kind,
+    provider_id,
+    base_url,
+    credential,
+    headers,
+    proxy: redact_some,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1086,32 +1053,28 @@ pub struct ProviderStreamStartParams {
     pub proxy: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderStreamStartParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderStreamStartParams")
-            .field("stream_id", &self.stream_id)
-            .field("kind", &self.kind)
-            .field("provider_id", &self.provider_id)
-            .field("base_url", &self.base_url)
-            .field("credential", &self.credential)
-            .field("session", &self.session)
-            .field("message", &self.message)
-            .field("model", &self.model)
-            .field("system", &self.system)
-            .field("messages", &self.messages)
-            .field("tools", &self.tools)
-            .field("temperature", &self.temperature)
-            .field("max_output_tokens", &self.max_output_tokens)
-            .field("output_limit", &self.output_limit)
-            .field("reasoning_effort", &self.reasoning_effort)
-            .field("images", &self.images)
-            .field("prompt_cache", &self.prompt_cache)
-            .field("headers", &self.headers)
-            .field("compat", &self.compat)
-            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderStreamStartParams {
+    stream_id,
+    kind,
+    provider_id,
+    base_url,
+    credential,
+    session,
+    message,
+    model,
+    system,
+    messages,
+    tools,
+    temperature,
+    max_output_tokens,
+    output_limit,
+    reasoning_effort,
+    images,
+    prompt_cache,
+    headers,
+    compat,
+    proxy: redact_some,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStreamStartResult {
@@ -1176,18 +1139,14 @@ pub struct ProviderOAuthStartParams {
     pub proxy: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderOAuthStartParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderOAuthStartParams")
-            .field("oauth_type", &self.oauth_type)
-            .field("loopback", &self.loopback)
-            .field("redirect_uri", &self.redirect_uri)
-            .field("client_id", &self.client_id)
-            .field("login_hint", &self.login_hint)
-            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderOAuthStartParams {
+    oauth_type,
+    loopback,
+    redirect_uri,
+    client_id,
+    login_hint,
+    proxy: redact_some,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderOAuthStartResult {
@@ -1213,17 +1172,13 @@ pub struct ProviderOAuthExchangeParams {
     pub proxy: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderOAuthExchangeParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderOAuthExchangeParams")
-            .field("oauth_type", &self.oauth_type)
-            .field("flow_id", &self.flow_id)
-            .field("code", &"[REDACTED]")
-            .field("state", &self.state.as_ref().map(|_| "[REDACTED]"))
-            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderOAuthExchangeParams {
+    oauth_type,
+    flow_id,
+    code: redact,
+    state: redact_some,
+    proxy: redact_some,
+});
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderOAuthRefreshParams {
@@ -1237,16 +1192,12 @@ pub struct ProviderOAuthRefreshParams {
     pub proxy: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderOAuthRefreshParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderOAuthRefreshParams")
-            .field("oauth_type", &self.oauth_type)
-            .field("refresh_token", &"[REDACTED]")
-            .field("client_id", &self.client_id)
-            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderOAuthRefreshParams {
+    oauth_type,
+    refresh_token: redact,
+    client_id,
+    proxy: redact_some,
+});
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderOAuthRevokeParams {
@@ -1260,16 +1211,12 @@ pub struct ProviderOAuthRevokeParams {
     pub proxy: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderOAuthRevokeParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderOAuthRevokeParams")
-            .field("oauth_type", &self.oauth_type)
-            .field("refresh_token", &"[REDACTED]")
-            .field("client_id", &self.client_id)
-            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderOAuthRevokeParams {
+    oauth_type,
+    refresh_token: redact,
+    client_id,
+    proxy: redact_some,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1302,19 +1249,15 @@ pub struct ProviderOAuthCredentialWire {
     pub id_token: Option<String>,
 }
 
-impl std::fmt::Debug for ProviderOAuthCredentialWire {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderOAuthCredentialWire")
-            .field("oauth_type", &self.oauth_type)
-            .field("client_id", &self.client_id)
-            .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &"[REDACTED]")
-            .field("expires_at", &self.expires_at)
-            .field("account_id", &self.account_id)
-            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+wire_debug!(ProviderOAuthCredentialWire {
+    oauth_type,
+    client_id,
+    access_token: redact,
+    refresh_token: redact,
+    expires_at,
+    account_id,
+    id_token: redact_some,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderOAuthResult {

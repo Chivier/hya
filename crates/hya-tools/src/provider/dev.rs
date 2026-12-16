@@ -1,6 +1,6 @@
 use super::*;
 use futures::stream;
-use hya_native_v3_wire::domain::{FinishReason, Part, PartId, Role};
+use hya_domain::domain::{FinishReason, Part, PartId, Role};
 
 #[derive(Default)]
 pub struct DevProvider;

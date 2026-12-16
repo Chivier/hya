@@ -4,7 +4,7 @@ use super::bash::Output;
 use super::tool_owner;
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
-use hya_native_v3_wire::domain::JobEndReason;
+use hya_domain::domain::JobEndReason;
 use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -128,7 +128,7 @@ impl Drop for BudgetGroup {
 }
 
 fn process_start_failed(error: io::Error) -> ToolError {
-    use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+    use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
     ToolFailure::new(
         FailureKind::Execution,
         "PROCESS_START_FAILED",

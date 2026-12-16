@@ -16,8 +16,8 @@ use crate::{
     tool::{ToolError, rewrite::SessionLog},
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::{
     Event as E, EventSeq, FinishReason as FR, Message, MessageId, ModelRef, PartProjection,
     Projection, SessionId, TokenUsage, ToolCallId,
     context::{
@@ -172,7 +172,7 @@ pub trait ToolGate: Send {
     ) -> Res<'a>;
 }
 pub trait Harness: ToolGate {
-    fn offered_tools(&self) -> &[hya_native_v3_wire::domain::ToolSchema] {
+    fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema] {
         &[]
     }
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
@@ -481,7 +481,7 @@ pub async fn drive(
         let had_calls = !round.tool_calls.is_empty();
         let finish_step = step_finished(session, message, step, round.finish, None);
         let notify = dropped.is_some() && !notice_sent && had_calls;
-        let terminal = matches!(round.finish, FR::Cancelled | FR::Refusal);
+        let terminal = matches!(round.finish, FR::Cancelled | FR::Refusal | FR::Error);
         if !had_calls || terminal || round.deadline_cut.is_some() {
             emit.emit(session, vec![finish_step.clone()]).await?;
         }
@@ -594,7 +594,7 @@ mod tests {
         };
         assert!(
             deadline_cut_notice(&cut, None)
-                .starts_with(hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX)
+                .starts_with(hya_domain::domain::context::REASONING_DEADLINE_NOTICE_PREFIX)
         );
     }
 }

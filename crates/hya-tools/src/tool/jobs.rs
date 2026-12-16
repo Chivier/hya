@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Event, JobEndReason, SessionId, ToolCallId, now_millis};
+use hya_domain::domain::{Event, JobEndReason, SessionId, ToolCallId, now_millis};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -102,6 +102,8 @@ struct Job {
     stop: CancellationToken,
     stop_reason: Option<JobEndReason>,
     end: Option<JobEnd>,
+    // The process can exit before the sink finishes appending JobFinished.
+    finish_recorded: bool,
     notified: bool,
     input: Option<Arc<std::fs::File>>,
     tty: bool,
@@ -296,6 +298,7 @@ impl JobHub {
                 stop,
                 stop_reason: None,
                 end: None,
+                finish_recorded: false,
                 notified: false,
                 input: input.map(Arc::new),
                 tty,
@@ -371,6 +374,13 @@ impl JobHub {
                 },
             )
             .await;
+        }
+        if let Some(j) = self
+            .lock()
+            .get_mut(&session)
+            .and_then(|s| s.jobs.get_mut(id))
+        {
+            j.finish_recorded = true;
         }
         self.changed.send_modify(|g| *g += 1);
         if wake {
@@ -502,6 +512,7 @@ impl JobHub {
         if let Some(s) = self.lock().get_mut(&session) {
             s.waking = false;
         }
+        self.changed.send_modify(|g| *g += 1);
     }
 
     fn has_pending(&self, session: SessionId) -> bool {
@@ -720,6 +731,33 @@ impl JobHub {
             .collect()
     }
 
+    /// Once turns are idle, stop jobs and drain both JobFinished and
+    /// JobNotified writes before deleting the session's event log.
+    pub async fn drain_for_delete(&self, session: SessionId) {
+        self.stop(session, None, JobEndReason::Shutdown).await;
+        let _ = self
+            .changed
+            .subscribe()
+            .wait_for(|_| {
+                let mut map = self.lock();
+                let Some(s) = map.get_mut(&session) else {
+                    return true;
+                };
+                if s.jobs.values().any(|j| !j.finish_recorded) {
+                    return false;
+                }
+                if s.waking {
+                    // Discard pending notices so a busy wake cannot retry
+                    // forever. An in-flight JobNotified must still return.
+                    s.jobs.clear();
+                    return false;
+                }
+                map.remove(&session);
+                true
+            })
+            .await;
+    }
+
     /// A non-root session's turn ended: stop the finite jobs it started.
     pub async fn turn_ended(&self, session: SessionId) {
         let child = self.lock().get(&session).is_some_and(|s| !s.root);
@@ -934,4 +972,78 @@ pub fn output_tail(path: &Path) -> Option<String> {
     let skip = lines.len().saturating_sub(NOTICE_TAIL_LINES)
         + usize::from(start > 0 && lines.len() <= NOTICE_TAIL_LINES);
     Some(lines[skip.min(lines.len())..].join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct GatedSink {
+        finishing: tokio::sync::Notify,
+        notifying: tokio::sync::Notify,
+        finish: CancellationToken,
+        notify: CancellationToken,
+    }
+
+    impl JobSink for GatedSink {
+        fn record(&self, _: SessionId, event: Event) -> BoxFuture<'static, ()> {
+            let gate = match event {
+                Event::JobFinished { .. } => {
+                    self.finishing.notify_one();
+                    self.finish.clone()
+                }
+                Event::JobNotified { .. } => {
+                    self.notifying.notify_one();
+                    self.notify.clone()
+                }
+                _ => return Box::pin(async {}),
+            };
+            Box::pin(gate.cancelled_owned())
+        }
+
+        fn busy(&self, _: SessionId) -> BoxFuture<'static, bool> {
+            Box::pin(async { false })
+        }
+
+        fn wake(&self, _: SessionId, _: String) -> BoxFuture<'static, WakeOutcome> {
+            Box::pin(async { WakeOutcome::Ran })
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_waits_for_both_job_writes() {
+        let session = SessionId::new();
+        let sink = Arc::new(GatedSink::default());
+        let (finish, done) = oneshot::channel();
+        hub()
+            .register(NewJob {
+                session,
+                root: true,
+                service: false,
+                id: "job".into(),
+                call: None,
+                command: "test".into(),
+                cwd: String::new(),
+                pgid: 0,
+                output_path: PathBuf::new(),
+                stop: CancellationToken::new(),
+                done,
+                sink: Some(sink.clone()),
+                input: None,
+                notify: None,
+            })
+            .await;
+        assert!(finish.send((Some(0), JobEndReason::Exited)).is_ok());
+        sink.finishing.notified().await;
+        assert_eq!(hub().running(session), 0);
+        let mut drain = std::pin::pin!(hub().drain_for_delete(session));
+        assert!(futures::poll!(&mut drain).is_pending());
+        sink.finish.cancel();
+        sink.notifying.notified().await;
+        assert!(futures::poll!(&mut drain).is_pending());
+        sink.notify.cancel();
+        drain.await;
+        assert!(!hub().lock().contains_key(&session));
+    }
 }

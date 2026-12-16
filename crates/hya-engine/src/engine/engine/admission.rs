@@ -12,7 +12,7 @@ use crate::engine::hooks::{
 };
 use crate::engine::{HookChain, TurnBinding};
 use crate::tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Projection, Role, SessionId,
 };
 use tokio_util::sync::CancellationToken;

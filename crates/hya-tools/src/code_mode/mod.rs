@@ -16,7 +16,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::domain::{ToolName, ToolSchema};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -372,7 +372,7 @@ impl CodeModeTool {
         } else if fail.is_some() && ov {
             Err(ToolError::Overloaded(out))
         } else if fail.is_some() {
-            use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+            use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
             Err(ToolFailure::new(FailureKind::Execution, "SCRIPT_FAILED", out).into())
         } else {
             Ok(Value::String(out))

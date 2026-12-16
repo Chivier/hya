@@ -22,7 +22,7 @@ SIGNER = """
 #[allow(dead_code)]
 mod sigstore_fixture;
 use std::{env, fs, io, path::PathBuf};
-use sigstore_fixture::FixtureSigner;
+use sigstore_fixture::{ADVISORY_CLAIMS, BUNDLE_CLAIMS, FixtureSigner};
 
 fn main() -> io::Result<()> {
     let paths: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
@@ -30,12 +30,12 @@ fn main() -> io::Result<()> {
     fs::write(&paths[0], signer.root())?;
     for pair in paths[2..].chunks_exact(2) {
         let bytes = fs::read(&pair[0])?;
-        let proof = if pair[0] == paths[1] {
-            signer.sign_advisories(&bytes)
+        let claims = if pair[0] == paths[1] {
+            ADVISORY_CLAIMS
         } else {
-            signer.sign_bundle(&bytes)
+            BUNDLE_CLAIMS
         };
-        fs::write(&pair[1], proof)?;
+        fs::write(&pair[1], signer.sign_fixture(&bytes, claims, false))?;
     }
     Ok(())
 }
@@ -122,7 +122,7 @@ def sign_registry(registry, archives, scratch, root):
     signer = scratch / "signer"
     (signer / "src").mkdir(parents=True)
     shutil.copyfile(
-        ROOT / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
+        ROOT / "crates/hya-backend/tests/fixtures/sigstore.rs",
         signer / "src/sigstore_fixture.rs",
     )
     (signer / "src/main.rs").write_text(SIGNER)

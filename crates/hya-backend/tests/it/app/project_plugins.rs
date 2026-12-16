@@ -3,36 +3,23 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use super::support::{project, project_harness};
+use crate::fixtures::TestTurn as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use hya_backend::app::{agent_with_model, build_session_engine, offline_router};
 use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
 use hya_backend::engine::{
-    CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, HookChain, RuntimeRegistry,
-    SessionEngine, TurnBinding,
+    CatalogScope, CatalogScopeCacheConfig, CreateSession, HookChain, TurnBinding,
 };
-use hya_backend::plugin::config::PluginSpec;
-use hya_backend::plugin::messages::PluginKindWire;
-use hya_backend::provider::ProviderRouter;
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Decision, PermissionPlane, PermissionPolicy, Resource};
-use hya_native_v3_wire::domain::{ProjectId, SessionId};
+use hya_backend::tool::{Action, Decision, Resource};
+use hya_native_v3_wire::domain::SessionId;
 
 fn temp_path(suffix: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "hya-project-plugins-{nanos}-{}-{id}-{suffix}",
-        std::process::id()
-    ));
+    let path = crate::common::fixture_path!("hya-project-plugins-{nanos}-{pid}-{id}-{suffix}");
     std::fs::create_dir_all(&path).unwrap();
     std::fs::canonicalize(&path).unwrap()
 }
@@ -131,65 +118,6 @@ async fn wait_until_exited(pid: u32) -> bool {
     false
 }
 
-struct Harness {
-    engine: Arc<SessionEngine>,
-    runtime: Arc<RuntimeRegistry>,
-}
-
-impl Harness {
-    async fn new(state: &Path, roots: &[&Path]) -> Self {
-        let runtime = Arc::new(RuntimeRegistry::new(
-            hya_backend::tool::ToolRegistry::default(),
-            hya_backend::app::builtin_agent_catalog().unwrap(),
-        ));
-        let config = state.join("config.toml");
-        for root in roots {
-            hya_backend::app::config::set_project_trust(
-                &config,
-                root,
-                hya_backend::app::config::ProjectTrust::All,
-            )
-            .unwrap();
-        }
-        let installed = Arc::new(
-            hya_backend::app::InstalledBundleRefresh::new(state.join("registry.db"))
-                .with_config_file(config),
-        );
-        let refresh = Arc::new(hya_backend::app::ProjectScopeRefresh::new(installed));
-        let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
-        let engine = Arc::new(
-            SessionEngine::new(
-                SessionStore::connect_memory().await.unwrap(),
-                Arc::new(ProviderRouter::new()),
-                Arc::clone(&runtime),
-                permission,
-                EventBus::default(),
-            )
-            .with_catalog_refresh(refresh),
-        );
-        Self { engine, runtime }
-    }
-
-    async fn bind(&self, scope: &CatalogScope) -> TurnBinding {
-        let workdir = scope
-            .roots()
-            .first()
-            .cloned()
-            .unwrap_or_else(std::env::temp_dir);
-        self.engine
-            .bind_scope_runtime(scope, &workdir)
-            .await
-            .unwrap()
-    }
-}
-
-fn project(roots: &[&Path]) -> CatalogScope {
-    CatalogScope::Project {
-        id: ProjectId::new(),
-        roots: roots.iter().map(|r| r.to_path_buf()).collect(),
-    }
-}
-
 async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> String {
     HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
         .message_user_before(NativeMessageUserBeforeInput {
@@ -207,15 +135,10 @@ async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decisio
 
 #[tokio::test]
 async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
-    crate::common::run_isolated_subproc(
-        "app_project_plugins_isolation",
-        "app::project_plugins::project_plugins_isolation_hooks_first_root_and_config_precedence",
-        project_plugins_isolation_hooks_first_root_and_config_precedence_inner,
-    )
-    .await;
-}
-
-async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner() {
+    crate::common::isolate!(
+        project_plugins_isolation_hooks_first_root_and_config_precedence,
+        Some("app_project_plugins_isolation")
+    );
     let _lock = crate::app::support::env_lock().await;
     let mut env = crate::app::support::EnvVarGuard::new();
     let state = temp_path("iso-state");
@@ -236,7 +159,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner(
     .unwrap();
 
     // 1. Lazy start, scope isolation, hooks, and first-root wins by plugin ID.
-    let h = Harness::new(&state, &[&first, &second]).await;
+    let (h, _) = project_harness(&state, &[&first, &second]).await;
     let dir = h.bind(&CatalogScope::Directory(first.clone())).await;
     let global = h.engine.bind_global_runtime().await.unwrap();
     assert!(dir.resolve_tool("shared__echo").is_none());
@@ -297,20 +220,15 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner(
         router,
         &agent,
         BTreeMap::new(),
-        vec![PluginSpec {
-            id: "configured".into(),
-            kind: PluginKindWire::Rust,
-            command: vec![
+        vec![crate::plugin::spec(
+            "configured",
+            vec![
                 "python3".into(),
                 "-c".into(),
                 plugin_script("configured", "config", false),
             ],
-            timeout_ms: Some(5_000),
-            env: BTreeMap::new(),
-            config: Default::default(),
-            plugin_dir: None,
-            launch: Default::default(),
-        }],
+            5_000,
+        )],
         (
             hya_backend::tool::PermissionModel::Default,
             hya_backend::app::config::EngineSettings::default(),
@@ -434,7 +352,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
     write_manifest(&root, "watcher", "watcher", "");
     write_plugin(&root_evict, "beta", "beta", "b");
 
-    let h = Harness::new(&state, &[&root, &root_evict]).await;
+    let (h, _) = project_harness(&state, &[&root, &root_evict]).await;
     let project_id = h
         .engine
         .store()
@@ -481,18 +399,12 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .pid,
         before
     );
-    h.engine
-        .admit_user_prompt(session, "marker-before".into())
-        .await
-        .unwrap();
+    h.engine.admit_ok(session, "marker-before".into()).await;
     assert_eq!(event_pids(&root, "marker-before").await[0], before);
 
     // Editing plugin.toml respawns on next session bind and routes new events only to the new process.
     write_manifest(&root, "watcher", "watcher", "timeout_ms = 4000\n");
-    h.engine
-        .admit_user_prompt(session, "marker-after".into())
-        .await
-        .unwrap();
+    h.engine.admit_ok(session, "marker-after".into()).await;
     let after = echo(&h.bind(&scope).await, "watcher__echo").pid;
     assert_ne!(after, before);
     assert!(wait_until_exited(before).await);
@@ -526,7 +438,7 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
     let root = temp_path("failed-plugin");
     write_plugin(&root, "alpha", "alpha", "original");
     write_plugin(&root, "beta", "beta", "original");
-    let h = Harness::new(&state, &[&root]).await;
+    let (h, _) = project_harness(&state, &[&root]).await;
     let scope = project(&[&root]);
     let first = h.bind(&scope).await;
     let original = echo(&first, "alpha__echo").pid;
@@ -560,15 +472,10 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
 
 #[tokio::test]
 async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement() {
-    crate::common::run_isolated_subproc(
-        "app_project_plugins_config_override",
-        "app::project_plugins::project_plugin_config_override_keeps_manifest_command_and_applies_enablement",
-        project_plugin_config_override_keeps_manifest_command_and_applies_enablement_inner,
-    )
-    .await;
-}
-
-async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement_inner() {
+    crate::common::isolate!(
+        project_plugin_config_override_keeps_manifest_command_and_applies_enablement,
+        Some("app_project_plugins_config_override")
+    );
     let _lock = crate::app::support::env_lock().await;
     let mut env = crate::app::support::EnvVarGuard::new();
     let state = temp_path("config-override-state");
@@ -582,7 +489,7 @@ async fn project_plugin_config_override_keeps_manifest_command_and_applies_enabl
     env.set("XDG_CACHE_HOME", state.join("cache"));
     env.set("HYA_CONFIG", &config);
     write_plugin(&workdir, "analyzer", "analyzer", "manifest");
-    let h = Harness::new(&state, &[&workdir]).await;
+    let (h, _) = project_harness(&state, &[&workdir]).await;
     let project = project(&[&workdir]);
     assert_eq!(
         echo(&h.bind(&project).await, "analyzer__echo").origin,

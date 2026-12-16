@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import importlib.util
 import io
 import json
 import os
 import pathlib
 import re
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -113,7 +113,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-api/src/lib.rs",
             "crates/hya-native-v3-wire/src/protojson.rs",
             "crates/hya-native-v3-wire/src/protojson_gen.rs",
-            "crates/hya-native-v3-wire/src/domain/event.rs",
+            "crates/hya-domain/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
             "crates/hya-tools/src/plugin/messages.rs",
             "crates/hya-tools/src/tool/permission/mod.rs",
@@ -131,12 +131,21 @@ class ClassifyPathsTests(unittest.TestCase):
         for abi_path in [
             "crates/hya-abi-v3-conformance/src/bin/hya-abi-v3-conformance.rs",
             "crates/hya-abi-v3-conformance/tests/it/main.rs",
-            "crates/hya-engine/src/tool_loader/v3/conduit/abi.rs",
+            "crates/hya-domain/src/domain/event.rs",
+            "crates/hya-native-v3-loader/src/tool_loader/v3/host_services.rs",
+            "crates/hya-native-v3-loader/tests/fixtures/v3_rpc.c",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-backend/src/app/native_v3.rs",
+            "crates/hya-backend/src/app/host_runtime.rs",
+            "crates/hya-backend/src/app/host_runtime/turns.rs",
+            "crates/hya-tools/src/tool/host_runtime.rs",
+            "crates/hya-tools/src/tool/host_runtime/ports.rs",
             "crates/hya-store/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
+            ".github/scripts/abi-v3-source.py",
+            "crates/hya-backend/src/bundle_tooling/registry/source_build/sdk.rs",
+            "crates/hya-backend/tests/fixtures/cli-driver-example/native/src/lib.rs",
             ".github/scripts/abi-v3-release-matrix.py",
             ".github/scripts/release_ci.py",
             ".github/workflows/release.yml",
@@ -655,42 +664,57 @@ class WorkflowTests(unittest.TestCase):
     def test_frontend_only_changes_run_the_xtask_guards_that_scan_packages(self) -> None:
         guards = "cargo test --locked -p xtask --bin xtask -- repo_rules boundary"
         self.assertIn(guards, job_block(repo_text(".github/workflows/ci.yml"), "frontend"))
-        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
-        check_changed = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(check_changed)
-        cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
+        commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
+        cmds = [cmd for _, cmd in commands(["packages/hya-tui/src/app.tsx"])]
         self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
 
     def test_local_checks_cover_embedded_build_and_test_inputs(self) -> None:
-        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
-        checker = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(checker)
+        commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
         cases = {
             "crates/hya-store/migrations/0008_perf_event_log_indexes.sql": {"hya-store"},
             "crates/hya-backend/bundle_migrations/0005_listing_cache.sql": {"hya-backend"},
             "crates/hya-tools/src/provider/registry.json": {"hya-tools"},
             "crates/hya-tools/src/code_mode/bridge.js": {"hya-tools"},
-            "crates/hya-engine/tests/fixtures/v3_rpc.c": {"hya-engine"},
+            "crates/hya-tools/src/tool/host_runtime/ports.rs": {
+                "hya-tools", "hya-engine", "hya-native-v3-loader", "hya-backend",
+            },
+            "crates/hya-native-v3-loader/tests/fixtures/v3_rpc.c": {"hya-native-v3-loader"},
+            "crates/hya-domain/src/domain/event.rs": {"hya-domain", "hya-native-v3-wire", "xtask"},
+            "crates/hya-native-v3-wire/src/codec.rs": {
+                "hya-native-v3-wire", "hya-native-v3-loader", "hya-abi-v3-conformance",
+            },
             "public/schema/v3/config.json": {"hya-backend"},
             "scripts/hya-install.sh": {"hya-backend", "xtask"},
             "versions.toml": {"hya-version", "xtask"},
             "crates/hya-native-v3-wire/include/hya_bundle.h": {
-                "hya-native-v3-wire", "hya-engine", "hya-abi-v3-conformance", "xtask",
+                "hya-native-v3-wire", "hya-native-v3-loader", "hya-abi-v3-conformance", "xtask",
             },
+            "tests/fixtures/bundle_source.rs": {"hya-backend", "hya-store"},
+            "tests/fixtures/counting_allocator.rs": {"hya-engine", "hya-store"},
+            "tests/fixtures/engine.rs": {"hya-backend", "hya-engine", "hya-native-v3-loader"},
+            "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
+            "tests/fixtures/store.rs": {"hya-backend", "hya-store"},
             "tests/fixtures/provider_test_support.rs": {"hya-backend", "hya-engine"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
-                cmds = [cmd for _, cmd in checker.commands([path]) if cmd.startswith("cargo fmt")]
+                cmds = [cmd for _, cmd in commands([path]) if cmd.startswith("cargo fmt")]
                 self.assertCountEqual([cmd.split()[3] for cmd in cmds], expected)
+        bun, claude = "crates/hya-plugin-bun/adapter", "crates/hya-plugin-claude/adapter"
+        for name in ("wire.gen", "protocol", "stdio"):
+            self.assertEqual([d for d, _ in commands([f"{bun}/src/{name}.ts"])], [bun, claude])
+        self.assertEqual([d for d, _ in commands([f"{bun}/src/index.ts"])], [bun])
+        codec = "crates/hya-native-v3-wire/src/codec.rs"
+        self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd
+                            for _, cmd in commands([codec])))
         header = "crates/hya-native-v3-wire/include/hya_bundle.h"
-        self.assertTrue(any("check-native" in cmd for _, cmd in checker.commands([header])))
+        self.assertTrue(any("check-native" in cmd for _, cmd in commands([header])))
         page = "docs/reference/config.md"
-        self.assertTrue(any("documented_samples_parse_and_validate" in cmd for _, cmd in checker.commands([page])))
+        self.assertTrue(any("documented_samples_parse_and_validate" in cmd for _, cmd in commands([page])))
         self.assertFalse(any("documented_samples_parse_and_validate" in cmd
-                             for _, cmd in checker.commands([page, "public/schema/v3/config.json"])))
-        self.assertEqual(checker.commands(["public/index.html", "docs/site/astro.config.mjs"]), [])
-        self.assertEqual(checker.commands(["versions.toml", "versions.toml"]), checker.commands(["versions.toml"]))
+                             for _, cmd in commands([page, "public/schema/v3/config.json"])))
+        self.assertEqual(commands(["public/index.html", "docs/site/astro.config.mjs"]), [])
+        self.assertEqual(commands(["versions.toml", "versions.toml"]), commands(["versions.toml"]))
 
     def test_generated_code_drift_check_covers_relay(self) -> None:
         build = job_block(repo_text(".github/workflows/ci.yml"), "build-bin")

@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::fixtures::TestTurn as _;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use hya_native_v3_wire::domain::{
 use serde_json::json;
 
 use crate::app::installed_bundle_refresh::ActiveBundles;
-use crate::app::provider_kinds::load_from_active;
+use crate::app::provider_loader::load_from_active;
 use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
 use crate::provider::{
     AuthPresence, CompletionRequest, ProviderDiscoveryOutcome, ReasoningEffort,
@@ -273,12 +274,8 @@ assets:
             .replace("== \"fixture-token\"", "is None"),
     );
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![prepared.clone(), other],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = load_from_active(&active).await.unwrap();
     assert!(kinds.protocol("mock-proc").is_some());
@@ -604,7 +601,7 @@ assets:
 
 #[tokio::test]
 async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoints() {
-    use crate::engine::{AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
+    use crate::engine::{EventBus, RuntimeRegistry, SessionEngine};
     use crate::provider::http::{ResolvedAccount, RetryConfig};
     use crate::provider::{
         ProcessProvider, Provider as _, ProviderAccountCandidate, ProviderError, ProviderRouter,
@@ -619,7 +616,6 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
     use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionKind};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    use tokio_util::sync::CancellationToken;
 
     const POOL_MOCK_PY: &str = r#"import json, sys
 
@@ -713,12 +709,8 @@ assets:
     ))
     .unwrap();
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![prepared],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = load_from_active(&active).await.unwrap();
     let pk = kinds.process_provider("mock-pool-anthropic").unwrap();
@@ -881,22 +873,11 @@ assets:
         })
         .await
         .unwrap();
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
-    let agent = AgentSpec {
-        name: AgentName::new("build"),
-        model: ModelRef::new("anthropic/claude-sonnet"),
-        workdir: dir.path().to_path_buf(),
-        system_prompt: String::new(),
-        reasoning: None,
-    };
+    engine.admit_ok(session, "hello".into()).await;
+    let agent =
+        crate::fixtures::agent("build", "anthropic/claude-sonnet", dir.path().to_path_buf());
     assert_eq!(
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
+        engine.run_turn_ok(session, &agent).await,
         FinishReason::Stop
     );
 
@@ -1059,12 +1040,8 @@ assets:
     ))
     .unwrap();
     let active = ActiveBundles {
-        unsatisfied: Vec::new(),
-        prerequisite_failures: Default::default(),
         installed: vec![prepared],
-        profile_overrides: Default::default(),
-        unreadable: Vec::new(),
-        preloaded: None,
+        ..Default::default()
     };
     let kinds = load_from_active(&active).await.unwrap();
     let pk = kinds.process_provider("mock-err-proc").unwrap();

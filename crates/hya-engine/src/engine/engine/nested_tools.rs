@@ -5,8 +5,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::event::FileStamp;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::event::FileStamp;
+use hya_domain::domain::{
     AgentName, FinishReason, ModelRef, PartProjection, Role, SessionKind, ToolCallId, ToolSchema,
 };
 use serde_json::Value;

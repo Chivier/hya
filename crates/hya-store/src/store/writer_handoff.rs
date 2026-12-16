@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, OwnerRunId, SessionId};
+use hya_domain::domain::{Envelope, Event, FinishCause, OwnerRunId, SessionId};
 use tokio::sync::Notify;
 
 use crate::store::write_queue::RawTxGuard;
@@ -340,8 +340,8 @@ mod tests {
     use std::sync::Arc;
 
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{
-        Envelope, Event, FinishCause, MessageId, OwnerRunId, Role, SessionId, SessionKind,
+    use hya_domain::domain::{
+        Envelope, Event, FinishCause, MessageId, OwnerRunId, Role, SessionId,
     };
 
     use super::*;
@@ -480,25 +480,11 @@ mod tests {
     }
 
     fn session_created(session: SessionId) -> Event {
-        Event::SessionCreated {
-            session,
-            parent: None,
-            project: None,
-            kind: SessionKind::Project,
-            agent: "build".into(),
-            model: "test/model".into(),
-            workdir: "/tmp".into(),
-        }
+        crate::events::project_session(session, None, "build", "test/model", "/tmp")
     }
 
     fn assistant_started(session: SessionId) -> Event {
-        Event::MessageStarted {
-            session,
-            message: MessageId::new(),
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        }
+        crate::events::started(session, MessageId::new(), Role::Assistant)
     }
 
     #[tokio::test]
@@ -765,10 +751,7 @@ mod tests {
         let (delegated_seq, _) = old_store
             .append_event(
                 pinned,
-                &Event::SessionTitled {
-                    session: pinned,
-                    title: "from draining old".into(),
-                },
+                &crate::events::title(pinned, "from draining old".into()),
             )
             .await
             .unwrap();

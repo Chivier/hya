@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use hya_domain::domain::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -3241,7 +3241,6 @@ async fn write_fast_fenced_ops(
 ) -> Result<MixedResults, StoreError> {
     let mut results = Vec::with_capacity(ops.len());
     let mut next_seq = high_water.unwrap_or_default();
-    let mut flat: Vec<(SessionId, u64, i64, &str)> = Vec::new();
     let mut slice = ops;
     while let Some((first, rest)) = slice.split_first() {
         let ready = slice.iter().take_while(|op| is_append_only_op(op)).count();
@@ -3258,15 +3257,7 @@ async fn write_fast_fenced_ops(
                 if let Some(last) = envelopes.last() {
                     next_seq = last.seq.0;
                 }
-                WriteResult {
-                    envelopes,
-                    value: if first.durable.is_some() {
-                        Some(Box::new(Vec::<BundleClaim>::new()))
-                    } else {
-                        None
-                    },
-                    ..WriteResult::default()
-                }
+                fenced_result(first, envelopes)
             } else {
                 for (session, envelope, payload) in &first.events {
                     crate::store::insert_event_in_tx_opts(
@@ -3288,56 +3279,25 @@ async fn write_fast_fenced_ops(
         }
         let (run_ops, rest) = slice.split_at(ready);
         slice = rest;
-        flat.clear();
-        for op in run_ops {
-            let need_envelopes = op.durable.is_some() || high_water.is_some();
-            let mut envelopes = if need_envelopes {
-                Vec::with_capacity(op.events.len())
-            } else {
-                Vec::new()
-            };
-            for (session, env, payload) in &op.events {
-                let (assigned, ts) = if env.seq.0 != 0 {
-                    next_seq = next_seq.max(env.seq.0);
-                    (env.seq.0, env.ts_millis)
-                } else {
-                    next_seq += 1;
-                    (next_seq, now)
-                };
-                flat.push((*session, assigned, ts, payload.as_str()));
-                if need_envelopes {
-                    envelopes.push(Envelope {
-                        seq: EventSeq(assigned),
-                        ts_millis: ts,
-                        event: env.event.clone(),
-                    });
+        let mut envelopes = Vec::new();
+        append_run(tx, run_ops, |op, i, env| {
+            let (assigned, ts) = event_number(&mut next_seq, env, || now);
+            if op.durable.is_some() || high_water.is_some() {
+                if i == 0 {
+                    envelopes = Vec::with_capacity(op.events.len());
                 }
+                envelopes.push(Envelope {
+                    seq: EventSeq(assigned),
+                    ts_millis: ts,
+                    event: env.event.clone(),
+                });
             }
-            results.push(Ok(WriteResult {
-                envelopes,
-                value: if op.durable.is_some() {
-                    Some(Box::new(Vec::<BundleClaim>::new()))
-                } else {
-                    None
-                },
-                ..WriteResult::default()
-            }));
-        }
-        let mut run = flat.as_slice();
-        while !run.is_empty() {
-            let cap = run.len().min(MAX_GROUP_OPS);
-            let power = cap.ilog2();
-            let (chunk, rest) = run.split_at(1 << power);
-            run = rest;
-            let rows = chunk.len();
-            let mut query = sqlx::query(&APPEND_SQL[power as usize]);
-            for &(session, seq, ts, payload) in chunk {
-                query = crate::store::bind_event_insert(query, session, Some(seq), ts, payload)?;
+            if i + 1 == op.events.len() {
+                results.push(Ok(fenced_result(op, std::mem::take(&mut envelopes))));
             }
-            if query.execute(&mut **tx).await?.rows_affected() != rows as u64 {
-                return Err(sqlx::Error::RowNotFound.into());
-            }
-        }
+            (assigned, ts)
+        })
+        .await?;
     }
     Ok(results)
 }
@@ -3396,6 +3356,16 @@ async fn write_durable_submission(
     }
 }
 
+fn event_number(seq: &mut u64, env: &Envelope, now: impl FnOnce() -> i64) -> (u64, i64) {
+    if env.seq.0 == 0 {
+        *seq += 1;
+        (*seq, now())
+    } else {
+        *seq = (*seq).max(env.seq.0);
+        (env.seq.0, env.ts_millis)
+    }
+}
+
 async fn write_numbered_events(
     tx: &mut Transaction<'_, Sqlite>,
     op: &QueuedOp,
@@ -3404,13 +3374,7 @@ async fn write_numbered_events(
 ) -> Result<Vec<Envelope>, StoreError> {
     let mut envelopes = Vec::with_capacity(op.events.len());
     for (session, env, payload) in &op.events {
-        let (assigned, ts) = if env.seq.0 != 0 {
-            seq = seq.max(env.seq.0);
-            (env.seq.0, env.ts_millis)
-        } else {
-            seq += 1;
-            (seq, now_millis())
-        };
+        let (assigned, ts) = event_number(&mut seq, env, now_millis);
         let (seq, ts_millis) = crate::store::insert_event_in_tx_opts(
             tx,
             *session,
@@ -3676,6 +3640,52 @@ async fn write_batch(
     Ok(BatchAttempt::Written(results))
 }
 
+fn fenced_result(op: &QueuedOp, envelopes: Vec<Envelope>) -> WriteResult {
+    WriteResult {
+        envelopes,
+        value: if op.durable.is_some() {
+            Some(Box::new(Vec::<BundleClaim>::new()))
+        } else {
+            None
+        },
+        ..WriteResult::default()
+    }
+}
+
+/// Only nonempty, append-only submissions can share a statement. Split
+/// the run into powers of two without flattening the payloads into a Vec.
+async fn append_run(
+    tx: &mut Transaction<'_, Sqlite>,
+    ops: &[Arc<QueuedOp>],
+    mut number: impl FnMut(&QueuedOp, usize, &Envelope) -> (u64, i64),
+) -> SubmissionResult {
+    let mut remaining: usize = ops.iter().map(|op| op.events.len()).sum();
+    let (mut pending, mut i) = (ops, 0);
+    while remaining > 0 {
+        let power = remaining.min(MAX_GROUP_OPS).ilog2();
+        let count = 1 << power;
+        let mut args = sqlx::sqlite::SqliteArguments::default();
+        sqlx::Arguments::reserve(&mut args, count * 4, 0);
+        let mut query = sqlx::query_with(&APPEND_SQL[power as usize], args);
+        for _ in 0..count {
+            let op = &pending[0];
+            let (session, env, payload) = &op.events[i];
+            let (seq, ts) = number(op, i, env);
+            query = crate::store::bind_event_insert(query, *session, Some(seq), ts, payload)?;
+            i += 1;
+            if i == op.events.len() {
+                pending = &pending[1..];
+                i = 0;
+            }
+        }
+        if query.execute(&mut **tx).await?.rows_affected() != count as u64 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        remaining -= count;
+    }
+    Ok(())
+}
+
 fn is_append_only_op(op: &QueuedOp) -> bool {
     op.blobs.is_empty()
         && !op.events.is_empty()
@@ -3692,7 +3702,6 @@ async fn write_optimistic_batch(
     mut ops: &[Arc<QueuedOp>],
     pending_resume_nonempty: &AtomicBool,
 ) -> SubmissionResult {
-    let mut flat: Vec<&(SessionId, Envelope, String)> = Vec::new();
     while let Some((first, rest)) = ops.split_first() {
         let ready = ops.iter().take_while(|op| is_append_only_op(op)).count();
         if ready == 0 {
@@ -3702,31 +3711,7 @@ async fn write_optimistic_batch(
         }
         let (run_ops, rest) = ops.split_at(ready);
         ops = rest;
-        flat.clear();
-        for op in run_ops {
-            flat.extend(op.events.iter());
-        }
-        let mut run = flat.as_slice();
-        while !run.is_empty() {
-            let cap = run.len().min(MAX_GROUP_OPS);
-            let power = cap.ilog2();
-            let (chunk, rest) = run.split_at(1 << power);
-            run = rest;
-            let rows = chunk.len();
-            let mut query = sqlx::query(&APPEND_SQL[power as usize]);
-            for (session, env, payload) in chunk {
-                query = crate::store::bind_event_insert(
-                    query,
-                    *session,
-                    Some(env.seq.0),
-                    env.ts_millis,
-                    payload,
-                )?;
-            }
-            if query.execute(&mut **tx).await?.rows_affected() != rows as u64 {
-                return Err(sqlx::Error::RowNotFound.into());
-            }
-        }
+        append_run(tx, run_ops, |_, _, env| (env.seq.0, env.ts_millis)).await?;
     }
     Ok(())
 }

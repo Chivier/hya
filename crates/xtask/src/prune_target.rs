@@ -2169,23 +2169,86 @@ mod tests {
         Ok(())
     }
 
+    enum Fingerprint<'a> {
+        SourcePath(u64),
+        // Unit hash, dependency hashes, enabled features, profile hash.
+        Linked(u64, &'a [u64], &'a str, u64),
+    }
+    use Fingerprint::{Linked, SourcePath};
+
+    // Package, target name in the fingerprint, and output file.
+    struct Artifact(&'static str, &'static str, &'static str);
+    const HYA: Artifact = Artifact("hya-backend", "bin-hya", "hya");
+    const BACKEND: Artifact = Artifact("hya-backend", "lib-hya_backend", "libhya_backend.rlib");
+    const XTASK: Artifact = Artifact("xtask", "bin-xtask", "xtask");
+    const BUILD_SCRIPT: Artifact = Artifact(
+        "hya-backend",
+        "run-build-script-build-script-build",
+        "out.rs",
+    );
+    const SYN: Artifact = Artifact("syn", "lib-syn", "libsyn.rlib");
+    const SERDE: Artifact = Artifact("serde_json", "lib-serde_json", "libserde_json.rlib");
+    const API: Artifact = Artifact("hya-api", "lib-hya_api", "libhya_api.rlib");
+    const ORPHAN: Artifact = Artifact("hya-old-crate", "lib-hya_old_crate", "lib.rlib");
+    const BACKEND_IT: Artifact = Artifact("hya-backend", "test-integration-test-it", "it");
+
+    struct Unit<'a>(Artifact, Fingerprint<'a>);
+    impl Artifact {
+        fn source(self, path_hash: u64) -> Unit<'static> {
+            Unit(self, SourcePath(path_hash))
+        }
+
+        fn linked<'a>(self, id: u64, deps: &'a [u64], features: &'a str, profile: u64) -> Unit<'a> {
+            Unit(self, Linked(id, deps, features, profile))
+        }
+    }
+
+    impl Unit<'_> {
+        fn write(self, dir: &Path, hash: &str, bytes: usize, age_secs: u64) -> Result<PathBuf> {
+            let Unit(Artifact(pkg, target, output), fingerprint) = self;
+            write_unit(
+                dir,
+                pkg,
+                hash,
+                target,
+                fingerprint,
+                &[(output, bytes)],
+                age_secs,
+            )
+        }
+    }
+
     fn write_unit(
         profile: &Path,
         pkg: &str,
         hash: &str,
         unit_name: &str,
-        path_hash: u64,
+        fingerprint: Fingerprint<'_>,
         out_files: &[(&str, usize)],
         age_secs: u64,
     ) -> Result<PathBuf> {
         let unit_dir = profile.join("build").join(pkg).join(hash);
-        let fp_json = unit_dir
-            .join("fingerprint")
-            .join(format!("{unit_name}.json"));
-        if let Some(p) = fp_json.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(&fp_json, format!(r#"{{"path":{path_hash},"deps":[]}}"#))?;
+        let fp_dir = unit_dir.join("fingerprint");
+        fs::create_dir_all(&fp_dir)?;
+        let json = match fingerprint {
+            SourcePath(path_hash) => format!(r#"{{"path":{path_hash},"deps":[]}}"#),
+            Linked(id, deps, features, profile_hash) => {
+                let fp_hash_file = fp_dir.join(unit_name);
+                fs::write(&fp_hash_file, encode_u64_le_hex(id))?;
+                set_age(&fp_hash_file, age_secs)?;
+                let deps_json: Vec<_> = deps
+                    .iter()
+                    .map(|fp| format!(r#"[1,"dep",false,{fp}]"#))
+                    .collect();
+                let feat_escaped = serde_json::to_string(features)?;
+                format!(
+                    r#"{{"rustc":42,"profile":{profile_hash},"features":{feat_escaped},"path":1,"deps":[{}]}}"#,
+                    deps_json.join(",")
+                )
+            }
+        };
+        let fp_json = fp_dir.join(format!("{unit_name}.json"));
+        fs::write(&fp_json, json)?;
         set_age(&fp_json, age_secs)?;
 
         let out_dir = unit_dir.join("out");
@@ -2288,76 +2351,40 @@ mod tests {
         let meta = sample_metadata(&target);
 
         // Orphaned crate deleted in PR #143 + legacy build/<pkg>-<hash>/ dir.
-        let orphan_pkg = write_unit(
-            &debug,
-            "hya-engine",
-            "aaaa1111bbbb2222",
-            "lib-hya_engine",
-            10,
-            &[("libhya_engine.rlib", 4096)],
-            100,
-        )?;
+        let orphan_pkg = Artifact("hya-engine", "lib-hya_engine", "libhya_engine.rlib")
+            .source(10)
+            .write(&debug, "aaaa1111bbbb2222", 4096, 100)?;
         let legacy_build_script = debug.join("build/rquickjs-sys-61eb813b6260fb00/out/gen.rs");
         write_sized(&legacy_build_script, 1024, 200)?;
 
         // Orphaned integration test inside active workspace crate (`counters`).
-        let orphan_test = write_unit(
-            &debug,
-            "hya-backend",
-            "cccc1111dddd2222",
-            "test-integration-test-counters",
-            100,
-            &[("counters", 2048)],
-            50,
-        )?;
+        let orphan_test = Artifact("hya-backend", "test-integration-test-counters", "counters")
+            .source(100)
+            .write(&debug, "cccc1111dddd2222", 2048, 50)?;
 
         // Active `hya-backend` with 3 `bin-hya` hashes (newest, mid, oldest) + 1 `lib-hya_backend`
         // + 1 `run-build-script` + 1 aborted dir.
-        let hya_old = write_unit(
-            &debug,
-            "hya-backend",
-            "1111111111111111",
-            "bin-hya",
-            100,
-            &[("hya", 5000)],
-            300,
-        )?;
-        let hya_mid = write_unit(
-            &debug,
-            "hya-backend",
-            "2222222222222222",
-            "bin-hya",
-            100,
-            &[("hya", 5000)],
-            200,
-        )?;
-        let hya_new = write_unit(
-            &debug,
-            "hya-backend",
-            "3333333333333333",
-            "bin-hya",
-            100,
-            &[("hya", 5000)],
-            10,
-        )?;
+        let hya_old = HYA
+            .source(100)
+            .write(&debug, "1111111111111111", 5000, 300)?;
+        let hya_mid = HYA
+            .source(100)
+            .write(&debug, "2222222222222222", 5000, 200)?;
+        let hya_new = HYA
+            .source(100)
+            .write(&debug, "3333333333333333", 5000, 10)?;
         let lib_active = write_unit(
             &debug,
             "hya-backend",
             "4444444444444444",
             "lib-hya_backend",
-            100,
+            SourcePath(100),
             &[("libhya_backend.rlib", 3000), ("libhya_backend.rmeta", 500)],
             120,
         )?;
-        let bs_active = write_unit(
-            &debug,
-            "hya-backend",
-            "5555555555555555",
-            "run-build-script-build-script-build",
-            0,
-            &[("out.rs", 100)],
-            120,
-        )?;
+        let bs_active = BUILD_SCRIPT
+            .source(0)
+            .write(&debug, "5555555555555555", 100, 120)?;
         let aborted = debug.join("build/hya-backend/6666666666666666");
         fs::create_dir_all(aborted.join("fingerprint"))?;
         write_sized(&aborted.join("out/partial.o"), 512, 150)?;
@@ -2368,7 +2395,7 @@ mod tests {
             "serde_json",
             "aaaa000000000001",
             "lib-serde_json",
-            200,
+            SourcePath(200),
             &[
                 ("libserde_json-aaaa000000000001.rlib", 4000),
                 ("libserde_json-aaaa000000000001.rmeta", 1000),
@@ -2380,7 +2407,7 @@ mod tests {
             "serde_json",
             "aaaa000000000002",
             "lib-serde_json",
-            200,
+            SourcePath(200),
             &[
                 ("libserde_json-aaaa000000000002.rmeta", 1000),
                 ("serde_json-aaaa000000000002.d", 100),
@@ -2389,33 +2416,15 @@ mod tests {
         )?;
 
         // Multi-version crate `syn` (2 active versions + 1 dead older version).
-        let syn_dead_v1 = write_unit(
-            &debug,
-            "syn",
-            "0000000000000001",
-            "lib-syn",
-            111,
-            &[("libsyn.rlib", 1500)],
-            500,
-        )?;
-        let syn_v2 = write_unit(
-            &debug,
-            "syn",
-            "0000000000000002",
-            "lib-syn",
-            222,
-            &[("libsyn.rlib", 1500)],
-            40,
-        )?;
-        let syn_v3 = write_unit(
-            &debug,
-            "syn",
-            "0000000000000003",
-            "lib-syn",
-            333,
-            &[("libsyn.rlib", 1500)],
-            20,
-        )?;
+        let syn_dead_v1 = SYN
+            .source(111)
+            .write(&debug, "0000000000000001", 1500, 500)?;
+        let syn_v2 = SYN
+            .source(222)
+            .write(&debug, "0000000000000002", 1500, 40)?;
+        let syn_v3 = SYN
+            .source(333)
+            .write(&debug, "0000000000000003", 1500, 20)?;
 
         // Dry run first: nothing deleted, exact bytes reported.
         let dry_opts = Options {
@@ -2475,15 +2484,9 @@ mod tests {
         let meta = sample_metadata(&target);
 
         // Make `build/` look like Cargo 1.100 with fresh mtime (age 10s).
-        write_unit(
-            &debug,
-            "xtask",
-            "eeeeeeeeeeeeeeee",
-            "bin-xtask",
-            1,
-            &[("xtask", 1000)],
-            10,
-        )?;
+        XTASK
+            .source(1)
+            .write(&debug, "eeeeeeeeeeeeeeee", 1000, 10)?;
 
         // Legacy `deps/` older than `build/` (age 500s) + `.fingerprint/` older than `build/`.
         let legacy_dep = debug.join("deps/libfoo-1234567890abcdef.rlib");
@@ -2587,22 +2590,14 @@ mod tests {
         let target = temp.path().join("target");
         let meta = sample_metadata(&target);
 
-        let release_orphan = write_unit(
-            &target.join("release"),
-            "hya-old-crate",
-            "1111222233334444",
-            "lib-hya_old_crate",
-            1,
-            &[("lib.rlib", 1024)],
-            50,
-        )?;
-        let triple_orphan = write_unit(
+        let release_orphan =
+            ORPHAN
+                .source(1)
+                .write(&target.join("release"), "1111222233334444", 1024, 50)?;
+        let triple_orphan = ORPHAN.source(1).write(
             &target.join("x86_64-unknown-linux-gnu/debug"),
-            "hya-old-crate",
             "5555666677778888",
-            "lib-hya_old_crate",
-            1,
-            &[("lib.rlib", 2048)],
+            2048,
             50,
         )?;
         let flycheck_file = target.join("flycheck0/stdout");
@@ -2669,15 +2664,9 @@ mod tests {
 
         // Case 2: Cargo 1.100 layout present (age 100s), deps/ has one stale file (age 500s)
         // and one fresh file (age 5s) -> auto deletes only stale file and keeps fresh file.
-        write_unit(
-            &debug,
-            "xtask",
-            "1111222233334444",
-            "bin-xtask",
-            1,
-            &[("xtask", 1000)],
-            100,
-        )?;
+        XTASK
+            .source(1)
+            .write(&debug, "1111222233334444", 1000, 100)?;
         let fresh_dep = debug.join("deps/libfresh-fedcba9876543210.rlib");
         write_sized(&fresh_dep, 1024, 5)?;
 
@@ -2721,15 +2710,9 @@ mod tests {
         let debug = target.join("debug");
         let meta = sample_metadata(&target);
 
-        let unit = write_unit(
-            &debug,
-            "hya-removed",
-            "abcdef0123456789",
-            "lib-hya_removed",
-            1,
-            &[("libhya_removed.so", 4096)],
-            100,
-        )?;
+        let unit = Artifact("hya-removed", "lib-hya_removed", "libhya_removed.so")
+            .source(1)
+            .write(&debug, "abcdef0123456789", 4096, 100)?;
         let out_so = unit.join("out/libhya_removed.so");
         let top_so = debug.join("libhya_removed.so");
         fs::hard_link(&out_so, &top_so)?;
@@ -2757,50 +2740,6 @@ mod tests {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn write_linked_unit(
-        profile: &Path,
-        pkg: &str,
-        hash: &str,
-        unit_name: &str,
-        self_fp_u64: u64,
-        dep_fp_u64s: &[u64],
-        features: &str,
-        profile_hash: u64,
-        out_files: &[(&str, usize)],
-        age_secs: u64,
-    ) -> Result<PathBuf> {
-        let unit_dir = profile.join("build").join(pkg).join(hash);
-        let fp_dir = unit_dir.join("fingerprint");
-        fs::create_dir_all(&fp_dir)?;
-        let self_hex = encode_u64_le_hex(self_fp_u64);
-        let fp_hash_file = fp_dir.join(unit_name);
-        fs::write(&fp_hash_file, &self_hex)?;
-        set_age(&fp_hash_file, age_secs)?;
-
-        let deps_json: Vec<String> = dep_fp_u64s
-            .iter()
-            .map(|fp| format!(r#"[1,"dep",false,{fp}]"#))
-            .collect();
-        let fp_json = fp_dir.join(format!("{unit_name}.json"));
-        let feat_escaped = serde_json::to_string(features)?;
-        fs::write(
-            &fp_json,
-            format!(
-                r#"{{"rustc":42,"profile":{profile_hash},"features":{feat_escaped},"path":1,"deps":[{}]}}"#,
-                deps_json.join(",")
-            ),
-        )?;
-        set_age(&fp_json, age_secs)?;
-
-        let out_dir = unit_dir.join("out");
-        fs::create_dir_all(&out_dir)?;
-        for (name, len) in out_files {
-            write_sized(&out_dir.join(name), *len, age_secs)?;
-        }
-        Ok(unit_dir)
-    }
-
     #[test]
     fn stale_root_detection_sweeps_superseded_graph_and_preserves_current_and_multifeature()
     -> Result<()> {
@@ -2811,131 +2750,51 @@ mod tests {
 
         // Old `debug=0` dep graph (`profile = 111`):
         // stale `hya-api:test-integration-test-it` -> old `lib-hya_backend` -> old `serde_json`
-        let old_serde = write_linked_unit(
-            &debug,
-            "serde_json",
-            "0000000000000001",
-            "lib-serde_json",
-            10,
-            &[],
-            "[]",
-            111,
-            &[("libserde_json.rlib", 4096)],
-            500,
-        )?;
-        let old_backend_lib = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "0000000000000002",
-            "lib-hya_backend",
-            11,
-            &[10],
-            "[]",
-            111,
-            &[("libhya_backend.rlib", 8192)],
-            500,
-        )?;
-        let stale_api_it = write_linked_unit(
-            &debug,
-            "hya-api",
-            "0000000000000003",
-            "test-integration-test-it",
-            12,
-            &[11],
-            r#"["client"]"#,
-            112,
-            &[("it", 2048)],
-            490,
-        )?;
+        let old_serde =
+            SERDE
+                .linked(10, &[], "[]", 111)
+                .write(&debug, "0000000000000001", 4096, 500)?;
+        let old_backend_lib =
+            BACKEND
+                .linked(11, &[10], "[]", 111)
+                .write(&debug, "0000000000000002", 8192, 500)?;
+        let stale_api_it = Artifact("hya-api", "test-integration-test-it", "it")
+            .linked(12, &[11], r#"["client"]"#, 112)
+            .write(&debug, "0000000000000003", 2048, 490)?;
 
         // Current `line-tables-only` dep graph (`profile = 222`):
         // - `bin-hya` -> current `lib-hya_backend` -> current `lib-hya_api` (`["client"]`) + current `serde_json`
         // - `hya-backend:test-integration-test-it` -> current `lib-hya_backend`
         // - Coexisting feature build of `lib-hya_api` (`[]`) for `hya-api:test-lib-hya_api`
-        let new_serde = write_linked_unit(
+        let new_serde =
+            SERDE
+                .linked(20, &[], "[]", 222)
+                .write(&debug, "1111111111111111", 4096, 20)?;
+        let new_api_client = API.linked(21, &[20], r#"["client"]"#, 222).write(
             &debug,
-            "serde_json",
-            "1111111111111111",
-            "lib-serde_json",
-            20,
-            &[],
-            "[]",
-            222,
-            &[("libserde_json.rlib", 4096)],
-            20,
-        )?;
-        let new_api_client = write_linked_unit(
-            &debug,
-            "hya-api",
             "1111111111111112",
-            "lib-hya_api",
-            21,
-            &[20],
-            r#"["client"]"#,
-            222,
-            &[("libhya_api.rlib", 2048)],
+            2048,
             25,
         )?;
-        let new_api_default = write_linked_unit(
+        let new_api_default =
+            API.linked(22, &[20], "[]", 222)
+                .write(&debug, "1111111111111113", 2048, 15)?;
+        let new_backend_lib =
+            BACKEND
+                .linked(23, &[20, 21], "[]", 222)
+                .write(&debug, "1111111111111114", 8192, 20)?;
+        let new_bin_hya =
+            HYA.linked(24, &[21, 23], "[]", 222)
+                .write(&debug, "1111111111111115", 4096, 15)?;
+        let new_backend_it = BACKEND_IT.linked(25, &[21, 23], "[]", 223).write(
             &debug,
-            "hya-api",
-            "1111111111111113",
-            "lib-hya_api",
-            22,
-            &[20],
-            "[]",
-            222,
-            &[("libhya_api.rlib", 2048)],
-            15,
-        )?;
-        let new_backend_lib = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "1111111111111114",
-            "lib-hya_backend",
-            23,
-            &[20, 21],
-            "[]",
-            222,
-            &[("libhya_backend.rlib", 8192)],
-            20,
-        )?;
-        let new_bin_hya = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "1111111111111115",
-            "bin-hya",
-            24,
-            &[21, 23],
-            "[]",
-            222,
-            &[("hya", 4096)],
-            15,
-        )?;
-        let new_backend_it = write_linked_unit(
-            &debug,
-            "hya-backend",
             "1111111111111116",
-            "test-integration-test-it",
-            25,
-            &[21, 23],
-            "[]",
-            223,
-            &[("it", 2048)],
+            2048,
             10,
         )?;
-        let new_api_unit_test = write_linked_unit(
-            &debug,
-            "hya-api",
-            "1111111111111117",
-            "test-lib-hya_api",
-            26,
-            &[22],
-            "[]",
-            223,
-            &[("hya_api", 1024)],
-            10,
-        )?;
+        let new_api_unit_test = Artifact("hya-api", "test-lib-hya_api", "hya_api")
+            .linked(26, &[22], "[]", 223)
+            .write(&debug, "1111111111111117", 1024, 10)?;
 
         let report = prune_target(
             &meta,
@@ -2971,104 +2830,47 @@ mod tests {
         let meta = sample_metadata(&target);
 
         // Prod build graph: bin-hya + lib-hya_backend + run-build-script + serde_json
-        let serde_build = write_linked_unit(
+        let serde_build =
+            SERDE
+                .linked(100, &[], "[]", 200)
+                .write(&debug, "aaaa000000000001", 4096, 30)?;
+        let bs_build =
+            BUILD_SCRIPT
+                .linked(101, &[], "", 0)
+                .write(&debug, "aaaa000000000002", 128, 30)?;
+        let backend_lib = BACKEND.linked(102, &[100, 101], "[]", 200).write(
             &debug,
-            "serde_json",
-            "aaaa000000000001",
-            "lib-serde_json",
-            100,
-            &[],
-            "[]",
-            200,
-            &[("libserde_json.rlib", 4096)],
-            30,
-        )?;
-        let bs_build = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "aaaa000000000002",
-            "run-build-script-build-script-build",
-            101,
-            &[],
-            "",
-            0,
-            &[("out.rs", 128)],
-            30,
-        )?;
-        let backend_lib = write_linked_unit(
-            &debug,
-            "hya-backend",
             "aaaa000000000003",
-            "lib-hya_backend",
-            102,
-            &[100, 101],
-            "[]",
-            200,
-            &[("libhya_backend.rlib", 8192)],
+            8192,
             25,
         )?;
-        let bin_hya = write_linked_unit(
+        let bin_hya =
+            HYA.linked(103, &[101, 102], "[]", 200)
+                .write(&debug, "aaaa000000000004", 4096, 20)?;
+        let test_it = BACKEND_IT.linked(104, &[101, 102], "[]", 201).write(
             &debug,
-            "hya-backend",
-            "aaaa000000000004",
-            "bin-hya",
-            103,
-            &[101, 102],
-            "[]",
-            200,
-            &[("hya", 4096)],
-            20,
-        )?;
-        let test_it = write_linked_unit(
-            &debug,
-            "hya-backend",
             "aaaa000000000005",
-            "test-integration-test-it",
-            104,
-            &[101, 102],
-            "[]",
-            201,
-            &[("it", 4096)],
+            4096,
             15,
         )?;
 
         // Check/clippy graph (newer mtime!): separate `.rmeta`-only units + clippy-only build-script.
-        let serde_check = write_linked_unit(
+        let serde_check = write_unit(
             &debug,
             "serde_json",
             "bbbb000000000001",
             "lib-serde_json",
-            200,
-            &[],
-            "[]",
-            300,
+            Linked(200, &[], "[]", 300),
             &[("libserde_json.rmeta", 1024), ("serde_json.d", 64)],
             5,
         )?;
-        let bs_check = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "bbbb000000000002",
-            "run-build-script-build-script-build",
-            201,
-            &[],
-            "",
-            0,
-            &[("out.rs", 128)],
-            5,
-        )?;
-        let backend_lib_check = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "bbbb000000000003",
-            "lib-hya_backend",
-            202,
-            &[200, 201],
-            "[]",
-            300,
-            &[("libhya_backend.rmeta", 1024)],
-            5,
-        )?;
+        let bs_check =
+            BUILD_SCRIPT
+                .linked(201, &[], "", 0)
+                .write(&debug, "bbbb000000000002", 128, 5)?;
+        let backend_lib_check = Artifact("hya-backend", "lib-hya_backend", "libhya_backend.rmeta")
+            .linked(202, &[200, 201], "[]", 300)
+            .write(&debug, "bbbb000000000003", 1024, 5)?;
 
         // Incremental dirs for `hya_backend`: older codegen lib session (with `.o` + `metadata.rmeta`)
         // vs newer clippy session (no `.o`).
@@ -3148,31 +2950,14 @@ mod tests {
         let meta = sample_metadata(&target);
 
         // Non-dev profiles + flycheck + protected `target/xtask/`.
-        write_unit(
-            &target.join("release"),
-            "hya-backend",
-            "1111111111111111",
-            "bin-hya",
-            1,
-            &[("hya", 4096)],
-            50,
-        )?;
-        write_unit(
-            &target.join("dev-full"),
-            "hya-backend",
-            "2222222222222222",
-            "bin-hya",
-            1,
-            &[("hya", 4096)],
-            50,
-        )?;
-        write_unit(
+        HYA.source(1)
+            .write(&target.join("release"), "1111111111111111", 4096, 50)?;
+        HYA.source(1)
+            .write(&target.join("dev-full"), "2222222222222222", 4096, 50)?;
+        HYA.source(1).write(
             &target.join("x86_64-unknown-linux-gnu/release"),
-            "hya-backend",
             "3333333333333333",
-            "bin-hya",
-            1,
-            &[("hya", 4096)],
+            4096,
             50,
         )?;
         write_sized(&target.join("flycheck0/stdout"), 512, 50)?;
@@ -3182,90 +2967,44 @@ mod tests {
         // Dev build units: primary `bin-hya` + `lib-hya_backend` + `lib-hya_api` + `bin-xtask`,
         // plus secondary `bin-hya-abi-v3-conformance`, `example-conformance_v3`, `test-integration-test-it`,
         // and fixture `hya-cli-driver-example`.
-        let api_lib = write_linked_unit(
+        let api_lib = API.linked(10, &[], r#"["client"]"#, 200).write(
             &debug,
-            "hya-api",
             "aaaa000000000001",
-            "lib-hya_api",
-            10,
-            &[],
-            r#"["client"]"#,
-            200,
-            &[("libhya_api.rlib", 2048)],
+            2048,
             20,
         )?;
-        let backend_lib = write_linked_unit(
-            &debug,
+        let backend_lib =
+            BACKEND
+                .linked(11, &[10], "[]", 200)
+                .write(&debug, "aaaa000000000002", 8192, 20)?;
+        let bin_hya =
+            HYA.linked(12, &[10, 11], "[]", 200)
+                .write(&debug, "aaaa000000000003", 4096, 15)?;
+        let bin_conformance = Artifact(
             "hya-backend",
-            "aaaa000000000002",
-            "lib-hya_backend",
-            11,
-            &[10],
-            "[]",
-            200,
-            &[("libhya_backend.rlib", 8192)],
-            20,
-        )?;
-        let bin_hya = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "aaaa000000000003",
-            "bin-hya",
-            12,
-            &[10, 11],
-            "[]",
-            200,
-            &[("hya", 4096)],
-            15,
-        )?;
-        let bin_conformance = write_linked_unit(
-            &debug,
-            "hya-backend",
-            "aaaa000000000004",
             "bin-hya-abi-v3-conformance",
-            13,
-            &[10, 11],
-            "[]",
-            200,
-            &[("hya-abi-v3-conformance", 2048)],
-            15,
-        )?;
-        let example_v3 = write_linked_unit(
-            &debug,
+            "hya-abi-v3-conformance",
+        )
+        .linked(13, &[10, 11], "[]", 200)
+        .write(&debug, "aaaa000000000004", 2048, 15)?;
+        let example_v3 = Artifact(
             "hya-backend",
-            "aaaa000000000005",
             "example-conformance_v3",
-            14,
-            &[11],
-            "[]",
-            200,
-            &[("libconformance_v3.so", 2048)],
-            15,
-        )?;
-        let fixture_lib = write_linked_unit(
-            &debug,
+            "libconformance_v3.so",
+        )
+        .linked(14, &[11], "[]", 200)
+        .write(&debug, "aaaa000000000005", 2048, 15)?;
+        let fixture_lib = Artifact(
             "hya-cli-driver-example",
-            "aaaa000000000006",
             "lib-hya_cli_driver_example",
-            15,
-            &[],
-            "[]",
-            200,
-            &[("libhya_cli_driver_example.so", 2048)],
-            15,
-        )?;
-        let bin_xtask = write_linked_unit(
-            &debug,
-            "xtask",
-            "aaaa000000000007",
-            "bin-xtask",
-            16,
-            &[],
-            "[]",
-            200,
-            &[("xtask", 2048)],
-            15,
-        )?;
+            "libhya_cli_driver_example.so",
+        )
+        .linked(15, &[], "[]", 200)
+        .write(&debug, "aaaa000000000006", 2048, 15)?;
+        let bin_xtask =
+            XTASK
+                .linked(16, &[], "[]", 200)
+                .write(&debug, "aaaa000000000007", 2048, 15)?;
 
         // Incremental caches for `hya_backend`, `hya`, `xtask`, and `hya_api`.
         let inc_hb = debug.join("incremental/hya_backend-1111/s-1/cgu.o");
@@ -3317,33 +3056,17 @@ mod tests {
         let debug = target.join("debug");
         let meta = sample_metadata(&target);
 
-        let backend_lib = write_unit(
-            &debug,
+        let backend_lib = Artifact(
             "hya-backend",
-            "1111111111111111",
             "lib-hya_backend",
-            1,
-            &[("libhya_backend-1111111111111111.rlib", 4096)],
-            10,
-        )?;
-        let bin_hya_unit = write_unit(
-            &debug,
-            "hya-backend",
-            "2222222222222222",
-            "bin-hya",
-            1,
-            &[("hya", 4096)],
-            10,
-        )?;
-        let bin_xtask_unit = write_unit(
-            &debug,
-            "xtask",
-            "3333333333333333",
-            "bin-xtask",
-            1,
-            &[("xtask", 2048)],
-            10,
-        )?;
+            "libhya_backend-1111111111111111.rlib",
+        )
+        .source(1)
+        .write(&debug, "1111111111111111", 4096, 10)?;
+        let bin_hya_unit = HYA.source(1).write(&debug, "2222222222222222", 4096, 10)?;
+        let bin_xtask_unit = XTASK
+            .source(1)
+            .write(&debug, "3333333333333333", 2048, 10)?;
 
         // Active `hya` hardlinked on Unix, `xtask` non-hardlinked copy (older mtime!) — BOTH must survive!
         let top_hya = debug.join("hya");
@@ -3405,15 +3128,9 @@ mod tests {
         let meta = sample_metadata(&target);
 
         // Active build unit + an empty aborted build dir (`out/` with zero files, no `fingerprint/`).
-        let active_lib = write_unit(
-            &debug,
-            "hya-backend",
-            "628a78485805259a",
-            "lib-hya_backend",
-            1,
-            &[("libhya_backend.rlib", 4096)],
-            20,
-        )?;
+        let active_lib = BACKEND
+            .source(1)
+            .write(&debug, "628a78485805259a", 4096, 20)?;
         let empty_build_dir = debug.join("build/hya-backend/c378b8d5ceed56fd");
         fs::create_dir_all(empty_build_dir.join("out"))?;
 

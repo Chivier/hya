@@ -3,7 +3,7 @@
 //! Migration 0005 adds SQLite insert triggers for Project activity so bulk
 //! inserts derive the same indexes as appends through this module.
 
-use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId};
+use hya_domain::domain::{Event, MessageId, Role, SessionId};
 use sqlx::Sqlite;
 
 use crate::store::StoreError;
@@ -157,7 +157,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::store::SessionStore;
-    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
+    use hya_domain::domain::{AgentName, Event, ModelRef};
     use sqlx::Row;
 
     #[tokio::test]
@@ -177,21 +177,13 @@ mod tests {
             .append_events(
                 session,
                 vec![
-                    Event::MessageStarted {
+                    crate::events::started(session, message, Role::Assistant),
+                    crate::events::finished(
                         session,
                         message,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        finish: hya_native_v3_wire::domain::FinishReason::Stop,
-                        tokens: None,
-                        cause: None,
-                    },
+                        Role::Assistant,
+                        hya_domain::domain::FinishReason::Stop,
+                    ),
                 ],
             )
             .await;
@@ -205,23 +197,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn second_event_sql_failure_rolls_back_blob_and_both_claim_changes() {
+        use crate::store::{ClaimRequest, GuardedAppend};
+        let store = SessionStore::connect_memory().await.unwrap();
+        let (session, other) = (SessionId::new(), SessionId::new());
+        let held = store
+            .acquire_bundle_claim("test", "old", "owner", None, None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON event_log \
+             WHEN json_extract(NEW.payload, '$.title') = 'second' \
+             BEGIN SELECT RAISE(ABORT, 'second event failed'); END",
+        )
+        .execute(&store.writer_pool)
+        .await
+        .unwrap();
+        let batch = GuardedAppend {
+            fence: Some(held.clone()),
+            events: vec![
+                (session, crate::events::title(session, "first".into())),
+                (other, crate::events::title(other, "second".into())),
+            ],
+            acquire: vec![ClaimRequest {
+                bundle: "test".into(),
+                claim_key: "new".into(),
+                owner: "owner".into(),
+                ttl_ms: None,
+                metadata: serde_json::Value::Null,
+            }],
+            release: vec![held.clone()],
+            blobs: vec![(session, "snapshot".into(), vec![1])],
+            ..Default::default()
+        };
+        let error = store.append_guarded(batch.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("second event failed"), "{error}");
+        for s in [session, other] {
+            assert!(store.replay(s).await.unwrap().is_empty());
+        }
+        assert!(
+            store
+                .file_blob(session, "snapshot")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_bundle_claim_at("test", "new", 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.validate_bundle_claim(&held).await.unwrap();
+
+        sqlx::query("DROP TRIGGER reject_second")
+            .execute(&store.writer_pool)
+            .await
+            .unwrap();
+        let (events, claims) = store.append_guarded(batch).await.unwrap();
+        assert_eq!(events.len(), 2);
+        // Sequence numbers are global across the two sessions.
+        assert_eq!([events[0].seq.0, events[1].seq.0], [1, 2]);
+        for (session, event) in [(session, &events[0]), (other, &events[1])] {
+            assert_eq!(
+                store.replay(session).await.unwrap().as_slice(),
+                std::slice::from_ref(event)
+            );
+        }
+        assert_eq!(claims.len(), 1);
+        store.validate_bundle_claim(&claims[0]).await.unwrap();
+        assert!(store.validate_bundle_claim(&held).await.is_err());
+        assert_eq!(
+            store.file_blob(session, "snapshot").await.unwrap(),
+            Some(vec![1])
+        );
+    }
+
+    #[tokio::test]
     async fn session_created_materializes_project_and_kind() {
         let store = SessionStore::connect_memory().await.unwrap();
         let root = SessionId::new();
         let child = SessionId::new();
-        let project = hya_native_v3_wire::domain::ProjectId::new();
+        let project = hya_domain::domain::ProjectId::new();
         store
             .append_event(
                 root,
-                &Event::Extension {
-                    session: root,
-                    bundle: "hya/multi-agent".into(),
-                    kind: "agent_registered".into(),
-                    payload: serde_json::json!({
+                &crate::events::extension(
+                    root,
+                    "hya/multi-agent".into(),
+                    "agent_registered".into(),
+                    serde_json::json!({
                         "agent_session": child,
                         "handle": "general-1",
                     }),
-                },
+                ),
             )
             .await
             .unwrap();
@@ -234,12 +304,8 @@ mod tests {
             "extension events must not create placeholder sessions"
         );
         for (session, parent, kind) in [
-            (root, None, hya_native_v3_wire::domain::SessionKind::Project),
-            (
-                child,
-                Some(root),
-                hya_native_v3_wire::domain::SessionKind::Project,
-            ),
+            (root, None, hya_domain::domain::SessionKind::Project),
+            (child, Some(root), hya_domain::domain::SessionKind::Project),
         ] {
             store
                 .append_event(
@@ -268,7 +334,7 @@ mod tests {
                     model: ModelRef::new("fake"),
                     workdir: "/scratch".into(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+                    kind: hya_domain::domain::SessionKind::Temporary,
                 },
             )
             .await
@@ -299,8 +365,8 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let (root, child) = (SessionId::new(), SessionId::new());
         let (p1, p2) = (
-            hya_native_v3_wire::domain::ProjectId::new(),
-            hya_native_v3_wire::domain::ProjectId::new(),
+            hya_domain::domain::ProjectId::new(),
+            hya_domain::domain::ProjectId::new(),
         );
         let created = |session, parent, workdir: &str, project| Event::SessionCreated {
             session,
@@ -309,7 +375,7 @@ mod tests {
             model: ModelRef::new("fake"),
             workdir: workdir.into(),
             project: Some(project),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::domain::SessionKind::Project,
         };
         store
             .append_event(root, &created(root, None, "/repo", p1))

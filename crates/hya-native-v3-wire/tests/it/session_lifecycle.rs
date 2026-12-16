@@ -3,28 +3,16 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, OperationId, ProjectId, Projection,
-    Role, SessionArchiveError, SessionId, SessionKind, ToolCallId, session_archive_event,
+    Envelope, Event, EventSeq, MessageId, OperationId, ProjectId, Projection, Role,
+    SessionArchiveError, SessionId, SessionKind, ToolCallId, session_archive_event,
 };
 use uuid::Uuid;
 
 fn env(seq: u64, event: Event) -> Envelope {
-    Envelope {
-        seq: EventSeq(seq),
-        ts_millis: 0,
-        event,
-    }
+    crate::events::envelope(EventSeq(seq), 0, event)
 }
 fn created(session: SessionId, parent: Option<SessionId>) -> Event {
-    Event::SessionCreated {
-        session,
-        parent,
-        agent: AgentName::new("build"),
-        model: ModelRef::new("fake"),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: SessionKind::Project,
-    }
+    crate::events::project_session(session, parent, "build", "fake", "/tmp")
 }
 
 #[test]
@@ -88,21 +76,9 @@ fn session_ephemeral_mark_clearing_and_snapshot() {
     );
 
     for used in [
-        Event::MessageStarted {
-            session,
-            message: MessageId::new(),
-            role: Role::User,
-            agent: None,
-            model: None,
-        },
-        Event::SessionTitled {
-            session,
-            title: "Named".into(),
-        },
-        Event::SessionArchived {
-            session,
-            archived: serde_json::Number::from(1_700_000_000_000_i64),
-        },
+        crate::events::started(session, MessageId::new(), Role::User),
+        crate::events::title(session, "Named".into()),
+        crate::events::archive(session, serde_json::Number::from(1_700_000_000_000_i64)),
         Event::SessionEphemeralSet {
             session,
             ephemeral: false,

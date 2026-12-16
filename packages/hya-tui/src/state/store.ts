@@ -516,7 +516,18 @@ export class TranscriptOverlay {
     return base
   }
   markLiveLost() { for (const m of this.byId.values()) for (const p of m.parts.values()) if (!p.durable) p.liveLost = true }
-  turnEnd(userMessage: string): FinishedInfo | undefined { let after = false; for (const m of this.byId.values()) { if (m.id === userMessage) { after = true; continue }; if (after && m.role === assistantRole && m.finish && m.finish !== toolCallsFinish) return { message: m.id, role: m.role, finish: m.finish, ...(m.cause ? { cause: m.cause } : {}) } } }
+  turnEnd(userMessage: string, projection?: MessageInfo[]): FinishedInfo | undefined {
+    let after = false
+    for (const m of projection ? this.messages(projection) : this.byId.values()) {
+      if (m.id === userMessage) { after = true; continue }
+      if (!after) continue
+      if (m.role === "ROLE_USER") return
+      if (m.role === assistantRole && m.finish && m.finish !== toolCallsFinish) {
+        const cause = this.byId.get(m.id)?.cause
+        return { message: m.id, role: m.role, finish: m.finish, ...(cause ? { cause } : {}) }
+      }
+    }
+  }
   prune(projection: MessageInfo[]) { for (const m of projection) if (m.finish) this.byId.delete(m.id) }
   messages(projection = emptyProjection): MessageInfo[] { if (!this.byId.size) return projection; const out = projection.map((r) => { const live = this.byId.get(r.id); return live && !r.finish ? publishMessage(live, r) : r }), ids = new Set(projection.map((r) => r.id)); for (const [id, live] of this.byId) if (!ids.has(id)) out.push(publishMessage(live, undefined)); return out }
   lastMessageId(projection: MessageInfo[]) { const ids = new Set(projection.map((m) => m.id)); let last = projection.at(-1)?.id ?? ""; for (const id of this.byId.keys()) if (!ids.has(id)) last = id; return last }

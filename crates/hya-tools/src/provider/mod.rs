@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_domain::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use thiserror::Error;
 
 pub use {
@@ -40,7 +40,7 @@ pub use {
     compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField},
     dev::DevProvider,
     http::HttpProvider,
-    hya_native_v3_wire::domain::context::{ReasoningReplayPolicy, current_turn_start},
+    hya_domain::domain::context::{ReasoningReplayPolicy, current_turn_start},
     kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds},
     oauth::{
         OAuthCredential, OAuthError, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest,

@@ -31,7 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, fake_requests_from, text_step, tool_step,
+    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, fake_requests_from,
+    text_step, tool_step,
 };
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
@@ -736,7 +737,7 @@ async fn golden_path(binding: &str) {
     assert!(asks.as_array().is_none_or(Vec::is_empty), "{asks}");
 
     // Both tool results reached the model and the transcript.
-    let requests = env.fake_requests().expect("fake requests");
+    let requests = env.fake.requests();
     let later = fake_requests_from(&requests, 1);
     assert!(later.contains(ROOT_B_MARKER), "root #2 read result");
     assert!(later.contains(OUTSIDE_MARKER), "outside read result");

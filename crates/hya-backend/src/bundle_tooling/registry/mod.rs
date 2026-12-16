@@ -216,7 +216,7 @@ impl RegistryConfig {
     pub(crate) fn upsert(e: RegistryEntry) -> anyhow::Result<()> {
         e.validate()?;
         let path = cfg_path();
-        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let _lock = crate::app::files::lock_for(&path)?;
         let mut cfg = Self::load()?;
         match cfg.registries.iter_mut().find(|r| r.name == e.name) {
             Some(s) => *s = e,
@@ -226,7 +226,7 @@ impl RegistryConfig {
     }
     pub(crate) fn remove(name: &str) -> anyhow::Result<Option<Vec<RegistryEntry>>> {
         let path = cfg_path();
-        let _lock = crate::app::agent_model_config::lock_for(&path)?;
+        let _lock = crate::app::files::lock_for(&path)?;
         let mut cfg = Self::load()?;
         if !cfg.entries().iter().any(|r| r.name == name) {
             return Ok(None);
@@ -820,9 +820,7 @@ impl SelectedBundle {
     }
     pub(crate) fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let (cat, files) = crate::bundle::read_public_package(bytes)?;
-        let [b] = cat.bundles() else {
-            bail!("package must contain one bundle");
-        };
+        let b = cat.bundle();
         crate::bundle_tooling::package::validate_packaged_native(b, &files)?;
         self.check_bundle_identity(b)
     }
@@ -899,9 +897,7 @@ impl SelectedBundle {
         );
         let bytes = source_build::build(rec, std::slice::from_ref(&self.registry), opts).await?;
         let cat = crate::bundle::inspect_public_package(&bytes)?;
-        let [b] = cat.bundles() else {
-            bail!("expected one native bundle");
-        };
+        let b = cat.bundle();
         let id = b.identity();
         ensure!(
             id.id == self.manifest.id
@@ -1148,7 +1144,7 @@ pub(crate) fn validate_url(url: &Url) -> anyhow::Result<()> {
     Ok(())
 }
 fn cfg_path() -> PathBuf {
-    crate::app::config::expected_config_path().with_file_name("bundle-registries.json")
+    crate::app::config::active_config_path().with_file_name("bundle-registries.json")
 }
 pub(crate) fn segment(v: &str) -> anyhow::Result<()> {
     ensure!(
@@ -1525,7 +1521,7 @@ fn check_prereqs(
             &crate::bundle::validation::digest_bytes(inst_b),
         )
         .ok()
-        .and_then(|c| c.bundles().first().map(|b| b.requires().to_vec()))
+        .map(|c| c.bundle().requires().to_vec())
         .unwrap_or_default()
         .into_iter()
         .collect()
@@ -1870,7 +1866,7 @@ pub(crate) async fn stage_native_replacement(
     let (bytes, prov) = b.acquire(opts, req_off).await?;
     let public = crate::bundle_tooling::admin::stage_and_inspect(&bytes)?;
     let prov = prov.map(|p| p.with_verified_prepared_digest(public.prepared.digest().into()));
-    let repl = &public.prepared.bundles()[0];
+    let repl = public.prepared.bundle();
     if b.artifact.is_some() {
         b.check_bundle_identity(repl)?;
     }
@@ -1912,7 +1908,9 @@ pub(crate) mod source_build {
     use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, hya_cache_dir};
 
     const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
-    const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
+    mod sdk;
+    use sdk::SdkLayout;
+
     pub(crate) struct BuildOptions<'a> {
         pub target: &'a ArtifactTarget,
         pub rustc: &'a str,
@@ -2064,15 +2062,6 @@ pub(crate) mod source_build {
         }
         bail!("no ABI SDK available; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE")
     }
-    fn validate_sdk(path: &Path, opts: &BuildOptions<'_>) -> anyhow::Result<()> {
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join("abi-manifest.json"))?)?;
-        ensure!(
-            info["target"] == opts.target.target && info["abi_major"] == V3,
-            "SDK manifest mismatch"
-        );
-        Ok(())
-    }
     fn sdk_cache_dir(cache: &Path, reg: &RegistryClient, url: &Url) -> PathBuf {
         cache.join("abi-sdk/v3").join(
             &hex::encode(Sha256::digest(format!(
@@ -2212,7 +2201,7 @@ pub(crate) mod source_build {
                 std::io::stdin().is_terminal(),
                 "{sum}source builds require -y"
             );
-            crate::bundle_tooling::cli::confirm(&sum, "build", false)?;
+            crate::bundle_tooling::prompt::confirm(&sum, "build", false)?;
         }
         let (cache, tc) = (
             hya_cache_dir()?,
@@ -2242,7 +2231,7 @@ pub(crate) mod source_build {
             "expected {}",
             opts.rustc
         );
-        let sdk = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
+        let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
         let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
         let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
             sdk
@@ -2289,7 +2278,9 @@ pub(crate) mod source_build {
         )
         .join("bin/rustc");
         let mut patches = Vec::new();
-        for n in V3_CRATES {
+        // The domain crate is reached via wire's relative path. Only the
+        // public entry points replace dependencies from crates.io.
+        for n in sdk::PATCH_CRATES {
             let v = toml::Value::String(
                 sdk.join("crates")
                     .join(n)
@@ -2364,19 +2355,7 @@ pub(crate) mod source_build {
                 .arg(&manifest),
             "cargo tree",
         )?;
-        let tree_txt = std::str::from_utf8(&tree.stdout)?;
-        for n in V3_CRATES {
-            let (pfx, needle) = (
-                format!("{n} v"),
-                format!(" ({})|", sdk.join("crates").join(n).display()),
-            );
-            ensure!(
-                tree_txt
-                    .lines()
-                    .any(|l| l.starts_with(&pfx) && l.contains(&needle)),
-                "must use SDK crate {n}"
-            );
-        }
+        layout.check_tree(&sdk, std::str::from_utf8(&tree.stdout)?)?;
         let mut child = cargo()
             .args([
                 "build",
@@ -2436,22 +2415,22 @@ pub(crate) mod source_build {
         opts: &BuildOptions<'_>,
         cache: &Path,
         checkout: &Path,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<(PathBuf, SdkLayout)> {
         let (sdk, de, ex, en) = (
             checkout.join("sdk"),
             512 * 1024 * 1024,
             256 * 1024 * 1024,
             10_000,
         );
-        match src {
+        let layout = match src {
             SdkSrc::Dir(p) => {
-                validate_sdk(&p, opts)?;
-                return Ok(p);
+                let layout = SdkLayout::read(&p, &opts.target.target)?;
+                return Ok((p, layout));
             }
             SdkSrc::Archive(p) => {
                 fs::create_dir(&sdk)?;
                 extract_sdk(&fs::read(p)?, &sdk, de, ex, en)?;
-                validate_sdk(&sdk, opts)?;
+                SdkLayout::read(&sdk, &opts.target.target)?
             }
             SdkSrc::Registry(reg, url) => {
                 let par = sdk_cache_dir(cache, reg, &url);
@@ -2473,16 +2452,17 @@ pub(crate) mod source_build {
                 .await?;
                 fs::create_dir(&sdk)?;
                 extract_sdk(&bytes, &sdk, de, ex, en)?;
-                validate_sdk(&sdk, opts)?;
+                let layout = SdkLayout::read(&sdk, &opts.target.target)?;
                 if dl {
                     let mut f = tempfile::NamedTempFile::new_in(&par)?;
                     f.write_all(&bytes)?;
                     f.persist(&cached)?;
                 }
+                layout
             }
-        }
+        };
         fs::copy(sdk.join("Cargo.lock.abi"), sdk.join("Cargo.lock"))?;
-        Ok(sdk.canonicalize()?)
+        Ok((sdk.canonicalize()?, layout))
     }
     async fn verify_registry_sdk<F, Fut>(
         reg: &RegistryClient,

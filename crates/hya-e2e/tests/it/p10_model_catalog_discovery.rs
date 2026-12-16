@@ -251,11 +251,7 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
         "hya/offline"
     );
     let exec = run_exec(&binary, &root1.0, "offline process proof");
-    assert!(
-        exec.status.success(),
-        "{}",
-        String::from_utf8_lossy(&exec.stderr)
-    );
+    crate::common::assert_success(&exec);
     let exec_out = String::from_utf8_lossy(&exec.stdout);
     assert!(
         exec_out.contains("offline process proof")

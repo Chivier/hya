@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::provider_test_support::{FakeProvider, FakeStep, request as req};
 use async_trait::async_trait;
 use futures::StreamExt;
 use hya_backend::provider::{
@@ -17,24 +17,9 @@ use hya_backend::provider::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
-    TokenUsage, ToolCallId, ToolName, ToolPartState, ToolSchema,
+    TokenUsage, ToolCallId, ToolName, ToolPartState,
 };
 use serde_json::{Value, json};
-
-fn req(model: &str) -> CompletionRequest {
-    CompletionRequest {
-        model: ModelRef::new(model),
-        system: None,
-        messages: Vec::new(),
-        tools: Vec::new(),
-        temperature: None,
-        max_output_tokens: None,
-        reasoning: None,
-        headers: Default::default(),
-        account_selector: None,
-        skip_transient_retry: false,
-    }
-}
 
 fn summarize(events: &[Event]) -> Vec<String> {
     events
@@ -171,14 +156,7 @@ impl Provider for RecordingProvider {
     ) -> Result<EventStream, ProviderError> {
         *self.recorded.lock().unwrap() = Some(req);
         Ok(Box::pin(futures::stream::iter(vec![Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }
@@ -191,13 +169,7 @@ struct FailingProvider {
 
 #[async_trait]
 impl Provider for FailingProvider {
-    fn id(&self) -> &str {
-        "failing"
-    }
-
-    fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities::default())
-    }
+    crate::doubles::provider!("failing", Capabilities::default());
 
     async fn stream(
         &self,
@@ -226,10 +198,9 @@ impl Provider for FailingProvider {
 #[tokio::test]
 async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover() {
     // 1. FakeProvider round-trips canonical events and materializes reasoning/tool/usage.
-    let fake_router = ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![
-        FakeStep::Text("Hello world".to_string()),
-        FakeStep::Finish(FinishReason::Stop),
-    ])));
+    let fake_router = ProviderRouter::new().with(Arc::new(FakeProvider::scripted(
+        FakeStep::text_round("Hello world"),
+    )));
     let events: Vec<Event> = fake_router
         .stream(req("fake"), SessionId::new(), MessageId::new())
         .await
@@ -250,10 +221,7 @@ async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover
     let materialized = FakeProvider::materialize(
         &[
             FakeStep::Reasoning("think".to_string()),
-            FakeStep::ToolCall {
-                name: "read".to_string(),
-                input: json!({ "path": "a" }),
-            },
+            FakeStep::tool("read", json!({ "path": "a" })),
             FakeStep::Usage(TokenUsage {
                 input: 1,
                 output: 2,
@@ -350,12 +318,9 @@ async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover
 
     // 5. Preflight rejects tools on incapable routes only when tools are present.
     let mut with_tools = req("m");
-    with_tools.tools.push(ToolSchema {
-        name: ToolName::new("read"),
-        description: "read".to_string(),
-        input_schema: json!({"type": "object"}),
-        output_schema: None,
-    });
+    with_tools
+        .tools
+        .push(crate::fixtures::object_tool("read", "read"));
     let incapable = Capabilities::default();
     let capable = Capabilities {
         streaming_tool_calls: true,

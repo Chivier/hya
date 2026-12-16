@@ -6,7 +6,7 @@ use crate::plugin::client::HostCapabilityHandler;
 use crate::plugin::protocol::{JsonRpcError, codes};
 use crate::tool::{Action, Resource, ToolCtx, ToolError};
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::{SessionId, ToolCallId};
+use hya_domain::domain::{SessionId, ToolCallId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -231,7 +231,7 @@ impl HostCapabilityHandler for BundleCapability {
                     .call(&req.name, Value::Object(req.input))
                     .await
                     .map_err(|e| {
-                        use hya_native_v3_wire::domain::tool_error::FailureKind;
+                        use hya_domain::domain::tool_error::FailureKind;
                         let failure = e.failure();
                         let code = if failure.kind() == FailureKind::Permission {
                             codes::PERMISSION_DENIED

@@ -3,7 +3,7 @@ use super::{SessionEngine, projection_workdir};
 use crate::core_kernel::CoreError;
 use crate::provider::COMPACT_CONTEXT_MARKER;
 use crate::tool::rewrite::RewriteCtx;
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, Message, MessageId, MessageProjection, ModelRef, PartProjection, Projection, Role,
     SessionId, context::TOOL_RECOVERY_NOTICE_PREFIX,
 };
@@ -17,6 +17,13 @@ impl SessionEngine {
         let proj = self.store.read_projection_shared(session).await?;
         if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".into()));
+        }
+        // The compaction marker would commit the revert like a new turn.
+        if proj.session.revert.is_some() {
+            return Err(CoreError::Invalid(
+                "cannot compact while a revert is pending. Use /redo or start a new turn first"
+                    .into(),
+            ));
         }
         let workdir = projection_workdir(&proj).ok_or_else(|| {
             CoreError::Invalid("session workdir required for summarize_session".into())

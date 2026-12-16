@@ -16,7 +16,7 @@ pub mod tool_owner;
 pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 pub use bash::with_bash_max_capture;
 pub use grep::with_grep_policy;
-pub use hya_native_v3_wire::domain::context::TODO_TOOL as TODO;
+pub use hya_domain::domain::context::TODO_TOOL as TODO;
 
 use crate::core_kernel::output_cap::cap_tool_output_with_policy;
 use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};
@@ -29,8 +29,8 @@ use crate::tool::{
     ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
-use hya_native_v3_wire::domain::{TodoItem, TodoStatus, ToolSchema};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::{TodoItem, TodoStatus, ToolSchema};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
+use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
 use sqlx::{Row, SqliteConnection};
 
 use crate::store::{SessionStore, StoreError, decode_session_key};
@@ -212,7 +212,7 @@ impl SessionStore {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{MessageId, PartId, SessionKind};
+    use hya_domain::domain::{MessageId, PartId, SessionKind};
 
     #[tokio::test]
     async fn memory_guarded_append_notifies_placement_observer() {
@@ -224,19 +224,8 @@ mod tests {
         });
         store.observe_session_placements(&observer);
         let events = vec![
-            Event::SessionCreated {
-                session,
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: SessionKind::Project,
-            },
-            Event::SessionArchived {
-                session,
-                archived: 1.into(),
-            },
+            crate::events::project_session(session, None, "build", "fake", "/tmp"),
+            crate::events::archive(session, 1.into()),
         ];
         let (envelopes, _) = store
             .append_guarded(crate::store::GuardedAppend {
@@ -397,22 +386,8 @@ mod tests {
             .append_events(
                 session,
                 vec![
-                    Event::SessionCreated {
-                        session,
-                        parent: None,
-                        agent: "build".into(),
-                        model: "fake".into(),
-                        workdir: "/tmp".into(),
-                        project: None,
-                        kind: SessionKind::Project,
-                    },
-                    Event::MessageStarted {
-                        session,
-                        message,
-                        role: hya_native_v3_wire::domain::Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
+                    crate::events::project_session(session, None, "build", "fake", "/tmp"),
+                    crate::events::started(session, message, hya_domain::domain::Role::Assistant),
                 ],
             )
             .await
@@ -432,10 +407,10 @@ mod tests {
                 &Event::MessageFinished {
                     session,
                     message,
-                    role: hya_native_v3_wire::domain::Role::Assistant,
-                    finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
+                    role: hya_domain::domain::Role::Assistant,
+                    finish: hya_domain::domain::FinishReason::Cancelled,
                     tokens: None,
-                    cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
+                    cause: Some(hya_domain::domain::FinishCause::Shutdown),
                 },
             )
             .await

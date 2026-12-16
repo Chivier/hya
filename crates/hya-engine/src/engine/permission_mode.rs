@@ -4,7 +4,7 @@ use crate::tool::{
     Resource,
 };
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{AgentName, SessionId};
+use hya_domain::domain::{AgentName, SessionId};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 

@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::tool_error::{FailureKind, ToolFailure};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -22,7 +22,7 @@ use crate::plugin::messages::{
 use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
 use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId, ToolName, ToolSchema};
+use hya_domain::domain::{Envelope, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
@@ -118,6 +118,19 @@ async fn reap(live: Option<LiveClient>, force: bool, ctx: &str) -> Result<(), Pl
         tracing::warn!(%e, "{ctx}");
     }
     res.map(drop)
+}
+
+macro_rules! forward_provider_request {
+    ($($name:ident($params:ty) -> $reply:ty = $method:ident, $limit:ident;)*) => {$(
+        pub async fn $name(
+            &self,
+            params: $params,
+            timeout: Duration,
+        ) -> Result<$reply, PluginError> {
+            self.with_client(|c| async move { c.$name(params, timeout).await })
+                .await
+        }
+    )*};
 }
 
 impl PluginConn {
@@ -275,50 +288,7 @@ impl PluginConn {
         .await
     }
 
-    pub async fn call_provider_models(
-        &self,
-        params: ProviderModelsParams,
-        timeout: Duration,
-    ) -> Result<ProviderModelsResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_models(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_start(
-        &self,
-        params: ProviderOAuthStartParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthStartResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_start(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_exchange(
-        &self,
-        params: ProviderOAuthExchangeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_exchange(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_refresh(
-        &self,
-        params: ProviderOAuthRefreshParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_refresh(params, timeout).await })
-            .await
-    }
-
-    pub async fn call_provider_oauth_revoke(
-        &self,
-        params: ProviderOAuthRevokeParams,
-        timeout: Duration,
-    ) -> Result<ProviderOAuthRevokeResult, PluginError> {
-        self.with_client(|c| async move { c.call_provider_oauth_revoke(params, timeout).await })
-            .await
-    }
+    super::client::provider_requests!(forward_provider_request);
 
     pub async fn start_provider_stream(
         &self,
@@ -925,11 +895,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
-        let envelope = hya_native_v3_wire::domain::Envelope {
-            seq: hya_native_v3_wire::domain::EventSeq(0),
+        let envelope = hya_domain::domain::Envelope {
+            seq: hya_domain::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_native_v3_wire::domain::Event::SessionTitled {
-                session: hya_native_v3_wire::domain::SessionId::new(),
+            event: hya_domain::domain::Event::SessionTitled {
+                session: hya_domain::domain::SessionId::new(),
                 title: "queued".into(),
             },
         };
@@ -1005,11 +975,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
-        let envelope = |title: &str| hya_native_v3_wire::domain::Envelope {
-            seq: hya_native_v3_wire::domain::EventSeq(0),
+        let envelope = |title: &str| hya_domain::domain::Envelope {
+            seq: hya_domain::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_native_v3_wire::domain::Event::SessionTitled {
-                session: hya_native_v3_wire::domain::SessionId::new(),
+            event: hya_domain::domain::Event::SessionTitled {
+                session: hya_domain::domain::SessionId::new(),
                 title: title.into(),
             },
         };

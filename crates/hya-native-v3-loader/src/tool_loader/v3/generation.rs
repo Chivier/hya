@@ -288,13 +288,19 @@ impl<O: WireMessage> CountedCall<O> {
     }
 }
 
+// The generation negotiates its encodings and service handles once.
+// Cloning a caller must not allocate or retain the lifecycle itself.
+struct ClientBindings {
+    generation: u64,
+    encodings: Box<[u32]>,
+    services: Box<[u64]>,
+    managed_services: Mutex<Option<HashSet<u64>>>,
+}
+
 /// A cloneable caller bound to a negotiated generation.
 #[derive(Clone)]
 pub struct V3Client {
-    generation: u64,
-    encodings: Vec<u32>,
-    services: Arc<[u64]>,
-    managed_services: Arc<Mutex<Option<HashSet<u64>>>>,
+    bindings: Arc<ClientBindings>,
     pub(super) outbound: Arc<Outbound>,
 }
 
@@ -308,7 +314,8 @@ impl V3Client {
         self.outbound.conduits.take(id)
     }
     fn check_encoding(&self, encoding: u32) -> Result<(), ffi::StatusCode> {
-        self.encodings
+        self.bindings
+            .encodings
             .contains(&encoding)
             .then_some(())
             .ok_or(ffi::STATUS_INVALID_ARGUMENT)
@@ -384,7 +391,7 @@ impl V3Client {
     }
     /// Record whether an application-managed service needs Stop during loader teardown.
     pub fn record_service_running(&self, handle: u64, running: bool) {
-        let mut managed = lock(&self.managed_services);
+        let mut managed = lock(&self.bindings.managed_services);
         let Some(services) = managed.as_mut() else {
             unreachable!("application must opt into managing service lifecycle")
         };
@@ -422,7 +429,7 @@ impl V3Client {
     }
     pub(crate) fn identity(&self, handle_id: ffi::Handle) -> HandleIdentity {
         HandleIdentity {
-            bundle_generation: self.generation,
+            bundle_generation: self.bindings.generation,
             handle_id,
         }
     }
@@ -430,13 +437,13 @@ impl V3Client {
     pub(crate) fn release_handles(&self, handles: &[HandleIdentity]) -> ffi::StatusCode {
         if handles
             .iter()
-            .any(|k| k.bundle_generation != self.generation)
+            .any(|k| k.bundle_generation != self.bindings.generation)
         {
             return ffi::STATUS_INVALID_ARGUMENT;
         }
         if handles
             .iter()
-            .any(|k| self.services.binary_search(&k.handle_id).is_ok())
+            .any(|k| self.bindings.services.binary_search(&k.handle_id).is_ok())
         {
             return ffi::STATUS_FAILED_PRECONDITION;
         }
@@ -495,10 +502,12 @@ impl Lifecycle {
         services.dedup();
         Arc::new(Self {
             client: V3Client {
-                generation,
-                services: services.into(),
-                managed_services: Arc::default(),
-                encodings: neg.encodings.iter().map(|&e| e as u32).collect(),
+                bindings: Arc::new(ClientBindings {
+                    generation,
+                    services: services.into_boxed_slice(),
+                    managed_services: Mutex::default(),
+                    encodings: neg.encodings.iter().map(|&e| e as u32).collect(),
+                }),
                 outbound: Arc::new(Outbound::new(table, call, &inbound)),
             },
             runtime: inbound.runtime.clone(),
@@ -590,8 +599,8 @@ impl Lifecycle {
         self.client.outbound.drained().await;
         self.inbound.drained().await;
         conduits.drained().await;
-        let managed = lock(&self.client.managed_services).clone();
-        for &handle in self.client.services.iter() {
+        let managed = lock(&self.client.bindings.managed_services).clone();
+        for &handle in self.client.bindings.services.iter() {
             if managed.as_ref().is_some_and(|s| !s.contains(&handle)) {
                 continue;
             }
@@ -635,7 +644,7 @@ impl LoadedV3 {
     }
     /// Delegate service lifecycle to the application.
     pub fn manage_services_externally(&self) {
-        *lock(&self.lifecycle.client.managed_services) = Some(HashSet::new());
+        *lock(&self.lifecycle.client.bindings.managed_services) = Some(HashSet::new());
     }
     /// Stop admission, cancel and drain both directions, stop exported services, and release resources.
     pub async fn shutdown(&self) -> ShutdownReport {

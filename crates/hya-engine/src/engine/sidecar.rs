@@ -2,7 +2,7 @@ use crate::core_kernel::CoreError;
 use crate::engine::hooks::HookEntry;
 use crate::tool::ResolvedTool;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::MemberId;
+use hya_domain::domain::MemberId;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 

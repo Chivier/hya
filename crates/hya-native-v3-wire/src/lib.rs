@@ -1,11 +1,6 @@
-//! Native ABI v3 wire types and C layouts, the domain model, and the codec
-//! between them, shared by the host and the bundle SDK.
+//! Native ABI v3 wire types, C layouts and conversions for the host and the bundle SDK.
 
 #![deny(missing_docs)]
-
-extern crate self as hya_native_v3_wire;
-#[cfg(feature = "bundle-runtime")]
-use bundle_runtime::AttachmentData as Attachment;
 
 macro_rules! pub_struct {
     ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? };)*) => {$(
@@ -15,27 +10,15 @@ macro_rules! pub_struct {
     )*};
 }
 
-macro_rules! str_enum {
-    ($($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $var:ident => $str:literal),* $(,)? };)*) => {$(
-        #[doc = concat!("Enum `", stringify!($name), "`.")]
-        $(#[$meta])*
-        pub enum $name { $(#[doc = concat!("Variant `", stringify!($var), "`.")] $(#[$vmeta])* $var,)* }
-        impl $name {
-            /// Canonical wire spelling.
-            #[must_use]
-            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str,)* } }
-        }
-    )*};
-}
-
 /// Rust shim for bundle-owned workers and C entry points.
 #[cfg(feature = "bundle-runtime")]
 pub mod bundle_runtime;
+pub mod codec;
 /// Typed conversions between domain values and v3 messages for bundles.
 #[cfg(feature = "bundle-runtime")]
-#[path = "codec.rs"]
 pub mod conversion;
-pub mod domain;
+/// Compatibility path for the shared domain types.
+pub use hya_domain::domain;
 pub mod ffi;
 pub mod handles;
 pub mod lifecycle;

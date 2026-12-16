@@ -1,5 +1,6 @@
 //! Stage the release package and the source installer's Bun programs.
 
+use crate::adapters::{BUN, CLAUDE, SHARED};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,14 +19,14 @@ const TUI_FILES: &[&str] = &[
 ];
 const RUNTIMES: &[Runtime] = &[
     Runtime {
-        src_rel: "crates/hya-plugin-bun/adapter",
+        src_rel: BUN,
         dst_rel: "lib/hya/bun-adapter",
         files: PKG_LOCK,
         dirs: &["src"],
         post_stage: PostStage::Adapter,
     },
     Runtime {
-        src_rel: "crates/hya-plugin-claude/adapter",
+        src_rel: CLAUDE,
         dst_rel: "lib/hya/claude-adapter",
         files: PKG_LOCK,
         dirs: &["src"],
@@ -267,6 +268,13 @@ fn stage_runtime(root: &Path, package: &Path, bun: &Path, runtime: &Runtime) -> 
     }
     for d in runtime.dirs {
         crate::copy_tree(&src.join(d), &dst.join(d), true)?;
+    }
+    // Replace checkout re-exports before either bundling or installing sources.
+    if runtime.src_rel == CLAUDE {
+        for module in SHARED {
+            let file = format!("src/{module}.ts");
+            crate::copy_file(&root.join(BUN).join(&file), &dst.join(file))?;
+        }
     }
     if matches!(runtime.post_stage, PostStage::Tui) {
         crate::copy_tree(&root.join("proto/hya/v2"), &dst.join("proto/hya/v2"), true)?;
@@ -1179,16 +1187,18 @@ mod tests {
         let no_dep_pkg = r#"{"name":"adapter","devDependencies":{"typescript":"5.9.3"}}"#;
         let with_dep_pkg = r#"{"name":"pkg","dependencies":{"dep":"1.0.0"}}"#;
 
-        for rel in [
-            "crates/hya-plugin-bun/adapter",
-            "crates/hya-plugin-claude/adapter",
-        ] {
+        for rel in [BUN, CLAUDE] {
             crate::write_file(&fake_root.join(rel).join("package.json"), no_dep_pkg).unwrap();
             crate::write_file(&fake_root.join(rel).join("bun.lock"), "{}").unwrap();
             crate::write_file(&fake_root.join(rel).join("src/main.ts"), "export {}").unwrap();
             crate::write_file(&fake_root.join(rel).join("src/helper.ts"), "export {}").unwrap();
         }
 
+        for module in SHARED {
+            let file = format!("src/{module}.ts");
+            crate::write_file(&fake_root.join(BUN).join(&file), module).unwrap();
+            crate::write_file(&fake_root.join(CLAUDE).join(file), "re-export").unwrap();
+        }
         let sdk = fake_root.join("packages/hya-tui-sdk");
         crate::write_file(&sdk.join("package.json"), with_dep_pkg).unwrap();
         crate::write_file(&sdk.join("bun.lock"), "{}").unwrap();
@@ -1360,6 +1370,10 @@ esac
         }
         let programs = dir.path().join("programs-pkg");
         stage_bun_programs(&fake_root, &programs, &fake_bun).unwrap();
+        for module in SHARED {
+            let file = programs.join(format!("lib/hya/claude-adapter/src/{module}.ts"));
+            assert_eq!(fs::read_to_string(file).unwrap(), module);
+        }
         let prog_invocations: BTreeSet<String> = crate::sorted_entries(&log_dir)
             .unwrap()
             .into_iter()

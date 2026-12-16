@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::LazyLock;
 
-use hya_native_v3_wire::domain::context_tokens::{CalibratedTokenizer, Tokenizer};
+use hya_domain::domain::context_tokens::{CalibratedTokenizer, Tokenizer};
 use regex::Regex;
 use serde_json::Value;
 

@@ -59,12 +59,7 @@ fn pio<T>(p: &Path, r: std::io::Result<T>) -> Result<T, ProjectBundleError> {
 }
 fn prepare_one(dir: PathBuf, src: BundleSource) -> Result<ProjectBundle, ProjectBundleError> {
     let prepared = prepare_package(src)?;
-    let [b] = prepared.bundles() else {
-        return Err(BundleRegistryError::BundleRegistryData(
-            "project bundle must have 1 bundle".into(),
-        )
-        .into());
-    };
+    let b = prepared.bundle();
     Ok(ProjectBundle {
         dir,
         bundle: b.clone(),

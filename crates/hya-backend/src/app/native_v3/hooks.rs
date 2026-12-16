@@ -7,7 +7,7 @@ use crate::engine::hooks::*;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource, glob_match};
 use crate::tool_loader::{
-    Attachment, EventStager, LoadedV3, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
+    Attachment, EventStager, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{Envelope, Event, FinishReason, ModelRef, SessionId};
@@ -20,7 +20,7 @@ use hya_native_v3_wire::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{AppHostRuntime, LazyLoaded, Peer, attach_json_val, box_async, decode_json_as, lock};
+use super::{AppHostRuntime, Peer, PeerSource, attach_json_val, box_async, decode_json_as, lock};
 
 type Input = b::intercept_request::Input;
 type Outcome = b::intercept_response::Outcome;
@@ -207,25 +207,7 @@ pub(super) mod observe {
 
 use observe::ObservationSink;
 
-#[derive(Clone, Copy)]
-enum HookSource<'a> {
-    Eager(&'a LoadedV3),
-    Lazy(&'a Arc<LazyLoaded>),
-}
-
-impl<'a> HookSource<'a> {
-    fn desc(self) -> &'a w::handshake::DescribeResponse {
-        match self {
-            Self::Eager(l) => &l.description,
-            Self::Lazy(l) => &l.description,
-        }
-    }
-    fn peer(self) -> Peer {
-        match self {
-            Self::Eager(l) => Peer::new(l),
-            Self::Lazy(l) => Peer::new(l),
-        }
-    }
+impl PeerSource<'_> {
     fn sink(self, name: &str) -> Result<Arc<ObservationSink>> {
         match self {
             Self::Eager(l) => {
@@ -254,96 +236,79 @@ impl<'a> HookSource<'a> {
             }
         }
     }
-}
-
-pub(crate) fn entries(
-    bundle: &crate::bundle::Bundle,
-    loaded: &LoadedV3,
-    host: &Arc<AppHostRuntime>,
-    req_appr: bool,
-) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-    entries_from(bundle, HookSource::Eager(loaded), host, req_appr)
-}
-pub(crate) fn entries_lazy(
-    bundle: &crate::bundle::Bundle,
-    loaded: &Arc<LazyLoaded>,
-    host: &Arc<AppHostRuntime>,
-    req_appr: bool,
-) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-    entries_from(bundle, HookSource::Lazy(loaded), host, req_appr)
-}
-
-fn entries_from(
-    bundle: &crate::bundle::Bundle,
-    src: HookSource<'_>,
-    host: &Arc<AppHostRuntime>,
-    req_appr: bool,
-) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-    let id = &bundle.identity().id;
-    let inv = |e: HostError| {
-        crate::core_kernel::CoreError::Invalid(format!("bundle `{id}` native hooks: {e}"))
-    };
-    let (mut out, mut has_appr, mut sinks) = (Vec::new(), false, HashMap::new());
-    for reg in &src.desc().registrations {
-        let Some(w::handshake::registration::Descriptor::Hook(desc)) = &reg.descriptor else {
-            continue;
+    pub(crate) fn hook_entries(
+        self,
+        bundle: &crate::bundle::Bundle,
+        host: &Arc<AppHostRuntime>,
+        req_appr: bool,
+    ) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
+        let id = &bundle.identity().id;
+        let inv = |e: HostError| {
+            crate::core_kernel::CoreError::Invalid(format!("bundle `{id}` native hooks: {e}"))
         };
-        if !bundle.runtime().is_some_and(|r| {
-            r.capabilities
-                .contains(&crate::bundle::PreparedNativeCapability::Hooks)
-        }) {
-            return Err(inv(bad("registration requires the hooks capability")));
-        }
-        let hook = Arc::new(Hook::new(id, src, reg.handle, desc, host, &mut sinks).map_err(inv)?);
-        has_appr |= hook
-            .rows("permission.approve")
-            .iter()
-            .any(|r| r.sink.is_none());
-        let mut tool_hooks = Vec::new();
-        for (pt, rows) in &hook.interests {
-            let Some(pt @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
-                HookPoint::from_name(pt)
-            else {
+        let (mut out, mut has_appr, mut sinks) = (Vec::new(), false, HashMap::new());
+        for reg in &self.desc().registrations {
+            let Some(w::handshake::registration::Descriptor::Hook(desc)) = &reg.descriptor else {
                 continue;
             };
-            for i in rows {
-                let mode = if i.sink.is_some() {
-                    HookMode::Observe
-                } else {
-                    HookMode::Intercept
-                };
-                let mut row = HostToolHook::new(
-                    pt,
-                    i.tool_matcher.clone(),
-                    mode,
-                    Arc::new(ToolHook {
-                        hook: hook.clone(),
-                        interest: i.clone(),
-                    }),
-                );
-                if i.sink.is_none() {
-                    row = if pt == HookPoint::ToolExecuteBefore {
-                        row.caching_grants()
-                    } else {
-                        row.ordered_completion()
-                    };
-                }
-                tool_hooks.push(row);
+            if !bundle.runtime().is_some_and(|r| {
+                r.capabilities
+                    .contains(&crate::bundle::PreparedNativeCapability::Hooks)
+            }) {
+                return Err(inv(bad("registration requires the hooks capability")));
             }
+            let hook =
+                Arc::new(Hook::new(id, self, reg.handle, desc, host, &mut sinks).map_err(inv)?);
+            has_appr |= hook
+                .rows("permission.approve")
+                .iter()
+                .any(|r| r.sink.is_none());
+            let mut tool_hooks = Vec::new();
+            for (pt, rows) in &hook.interests {
+                let Some(pt @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
+                    HookPoint::from_name(pt)
+                else {
+                    continue;
+                };
+                for i in rows {
+                    let mode = if i.sink.is_some() {
+                        HookMode::Observe
+                    } else {
+                        HookMode::Intercept
+                    };
+                    let mut row = HostToolHook::new(
+                        pt,
+                        i.tool_matcher.clone(),
+                        mode,
+                        Arc::new(ToolHook {
+                            hook: hook.clone(),
+                            interest: i.clone(),
+                        }),
+                    );
+                    if i.sink.is_none() {
+                        row = if pt == HookPoint::ToolExecuteBefore {
+                            row.caching_grants()
+                        } else {
+                            row.ordered_completion()
+                        };
+                    }
+                    tool_hooks.push(row);
+                }
+            }
+            out.push(
+                HookEntry::new(hook.clone())
+                    .with_tool_hooks(tool_hooks.into())
+                    .with_chat_params_hook(hook.clone())
+                    .with_scoped_hook(hook),
+            );
         }
-        out.push(
-            HookEntry::new(hook.clone())
-                .with_tool_hooks(tool_hooks.into())
-                .with_chat_params_hook(hook.clone())
-                .with_scoped_hook(hook),
-        );
+        if req_appr && !has_appr {
+            return Err(inv(bad(
+                "permission modes require a permission.approve interceptor",
+            )));
+        }
+        Ok(out)
     }
-    if req_appr && !has_appr {
-        return Err(inv(bad(
-            "permission modes require a permission.approve interceptor",
-        )));
-    }
-    Ok(out)
 }
 
 #[derive(Clone)]
@@ -406,7 +371,7 @@ const CHAT_FIELDS: &[&str] = &[
 impl Hook {
     fn new(
         bundle: &str,
-        src: HookSource<'_>,
+        src: PeerSource<'_>,
         handle: u64,
         desc: &b::HookRegistration,
         host: &Arc<AppHostRuntime>,

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{Projection, SessionId};
+use hya_domain::domain::{Projection, SessionId};
 
 use super::projection_cache;
 use super::{ReducerRegistry, SessionStore, StoreError};
@@ -96,7 +96,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
+    use hya_domain::domain::{Envelope, Event, SessionId};
     use serde_json::value::RawValue as RawJson;
 
     use crate::store::{

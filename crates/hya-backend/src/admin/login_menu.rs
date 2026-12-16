@@ -4,10 +4,11 @@ use std::io::{self, IsTerminal as _, Write as _};
 
 use anyhow::{Context as _, Result, bail};
 
-use super::{ask, suggested_id, sync_running_backend};
+use super::providers::{normalize_base_url, suggested_id, sync_running_backend};
 use crate::app::config;
 use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
 use crate::app::provider_kinds::{ProviderKinds, suggested_provider_id};
+use crate::cli_io::ask;
 use crate::provider::OAuthKind;
 
 fn answer(prompt: &str) -> Result<String> {
@@ -168,18 +169,15 @@ pub(super) async fn external(kinds: &ProviderKinds, db: &str, kind: &str) -> Res
 
 fn custom_endpoint(kinds: &ProviderKinds) -> Result<(&str, String)> {
     let protocols: Vec<_> = kinds
-        .labels()
-        .filter_map(|label| {
-            let protocol = kinds.protocol(label)?;
-            (protocol.kind() == label && !kinds.endpoint_optional(label))
-                .then(|| (label, protocol.description(), label))
-        })
+        .protocols()
+        .filter(|(label, _)| !kinds.endpoint_optional(label))
+        .map(|(label, p)| (label, p.description(), label))
         .collect();
     let protocol = choose("Protocol", &protocols)?;
     let url = loop {
         let url = answer("Base URL (e.g. https://api.example.com/v1): ")?;
-        match config::validate_base_url(&url) {
-            Ok(()) => break url.trim_end_matches('/').to_owned(),
+        match normalize_base_url(url) {
+            Ok(url) => break url,
             Err(e) => eprintln!("{e}"),
         }
     };
@@ -243,7 +241,7 @@ fn masked_key(prompt: &str) -> Result<String> {
     #[cfg(unix)]
     {
         let mut input = io::stdin().lock();
-        let _guard = super::hidden_terminal::EchoOff::new(true).context("disable terminal echo")?;
+        let _guard = crate::cli_io::EchoOff::new(true).context("disable terminal echo")?;
         let mut output = io::stderr().lock();
         write!(output, "{prompt}")?;
         output.flush()?;
