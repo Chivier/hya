@@ -15,7 +15,9 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::cli_args::{BridgeArgs, ProxyArgs, RelayCommand, RelayDoctorArgs, RelayFlags};
+use crate::cli_args::{
+    BridgeArgs, LinkSource, ProxyArgs, RelayCommand, RelayDoctorArgs, RelayFlags, parse_transport,
+};
 use crate::daemon::{self, DiscoveredRelay};
 use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
@@ -39,25 +41,6 @@ const IDLE_SCOPE: &str = "Doctor sends no application traffic between health pro
 pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) fn stderr_log() -> Log {
     Arc::new(|l| eprintln!("hya bridge: {}", crate::server::display_text(l)))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LinkSource {
-    Arg(String),
-    Stdin,
-    Env,
-}
-impl LinkSource {
-    pub(crate) fn from_arg(arg: Option<&str>) -> Self {
-        match arg.map(str::trim) {
-            Some("-") => Self::Stdin,
-            None | Some("") => Self::Env,
-            Some(l) => Self::Arg(l.to_owned()),
-        }
-    }
-}
-pub(crate) fn exposed_in_argv(s: &LinkSource) -> bool {
-    matches!(s, LinkSource::Arg(_))
 }
 
 pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
@@ -87,15 +70,6 @@ pub(crate) fn read_target_line(prompt: &str) -> Result<String> {
         stdin.lock().read_line(&mut line)?;
     }
     Ok(line)
-}
-
-pub(crate) fn parse_transport(t: &str) -> Result<Transport> {
-    match t {
-        "auto" => Ok(Transport::Auto),
-        "grpc" => Ok(Transport::Grpc),
-        "ws" => Ok(Transport::Ws),
-        o => bail!("--transport {o:?}: expected auto, grpc, or ws"),
-    }
 }
 
 pub(crate) fn with_transport(l: RelayLink, t: Option<Transport>) -> RelayLink {
@@ -527,7 +501,7 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
     let listen = parse_listen(&args.listen)?;
     let transport = args.transport.as_deref().map(parse_transport).transpose()?;
     let (log, src) = (stderr_log(), LinkSource::from_arg(args.link.as_deref()));
-    if exposed_in_argv(&src) {
+    if src.exposed_in_argv() {
         log(ARGV_WARNING);
     }
     let link = with_transport(read_link(&src, "hya bridge")?, transport);

@@ -484,7 +484,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                     ca,
                     transport,
                 } => {
-                    if relay::exposed_in_argv(&source) {
+                    if source.exposed_in_argv() {
                         eprintln!("hya: {}", relay::ARGV_WARNING);
                     }
                     let link =

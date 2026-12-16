@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::bundle_tooling::cli::BundleCommand;
+use crate::relay_net::link::Transport;
 use crate::relay_net::proxy::{
     DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_ROOMS, DEFAULT_MAX_STREAMS_PER_ROOM,
     DEFAULT_STREAM_RATE_BYTES_PER_SEC,
@@ -10,11 +11,7 @@ use crate::relay_net::server::{DEFAULT_DRAIN_TIMEOUT, ForwardedHeader};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hya_native_v3_wire::domain::SessionId;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ActionOutput {
-    Json,
-    Tables,
-}
+pub(crate) mod remote;
 
 pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
 pub(crate) const DEFAULT_PROXY_BIND: &str = "0.0.0.0:8766";
@@ -214,6 +211,9 @@ cli_structs! {
 }
 
 cli_enums! {
+    ActionOutput [Clone, Copy, Debug, PartialEq, Eq, ValueEnum] { Json, Tables }
+    LinkSource [Clone, Debug, PartialEq, Eq] { Arg(String), Stdin, Env }
+    Resume [Clone, Debug, PartialEq, Eq] { Continue, Pick, Session(String) }
     ServerCommand [Subcommand, Clone, Debug, PartialEq, Eq] {
         Run { #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")] bind: String, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[arg(long)] ephemeral: bool, #[arg(long = "upgrade-from", hide = true, value_name = "SOCK")] upgrade_from: Option<PathBuf>, #[command(flatten)] relay: RelayFlags },
         Start { #[arg(long)] json: bool, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
@@ -274,7 +274,7 @@ cli_enums! {
     MigrateSource [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Pi, Codex, Claude }
     MigrateScope [ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq] { #[default] All, User, Project }
     CompletionShell [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Bash, Zsh, Fish, Powershell }
-    AttachTarget [Clone, Debug, PartialEq, Eq] { Http(String), Relay { source: crate::relay::LinkSource, ca: Option<PathBuf>, transport: Option<crate::relay_net::link::Transport> } }
+    AttachTarget [Clone, Debug, PartialEq, Eq] { Http(String), Relay { source: LinkSource, ca: Option<PathBuf>, transport: Option<Transport> } }
 }
 
 pub(crate) type Cli = Root<Command>;
@@ -322,7 +322,7 @@ root_commands! {
         Config { command: ConfigCommand }, Trust { command: TrustCommand },
         Permissions { command: PermissionsCommand }, Profile { command: ProfileCommand },
         #[command(about="Pair devices and share remote sessions or projects")]
-        Remote(crate::remote::Args),
+        Remote(remote::Args),
         Server { action: ServerCommand }, Relay { command: RelayCommand },
         Auth { command: AuthCommand }, Provider { command: ProviderCommand },
         Model { command: ModelCommand }, Session { command: SessionCommand },
@@ -469,8 +469,7 @@ pub(crate) fn serve_host_policy(
     crate::server::HostPolicy::with_hosts(&names).map_err(anyhow::Error::msg)
 }
 
-pub(crate) fn resolve_resume(cont: bool, resume: Option<&str>) -> Option<crate::frontend::Resume> {
-    use crate::frontend::Resume;
+pub(crate) fn resolve_resume(cont: bool, resume: Option<&str>) -> Option<Resume> {
     if cont {
         return Some(Resume::Continue);
     }
@@ -480,6 +479,25 @@ pub(crate) fn resolve_resume(cont: bool, resume: Option<&str>) -> Option<crate::
     } else {
         Resume::Session(id.to_owned())
     })
+}
+
+impl LinkSource {
+    pub(crate) fn from_arg(arg: Option<&str>) -> Self {
+        match arg.map(str::trim) {
+            Some("-") => Self::Stdin,
+            None | Some("") => Self::Env,
+            Some(l) => Self::Arg(l.to_owned()),
+        }
+    }
+
+    pub(crate) fn exposed_in_argv(&self) -> bool {
+        matches!(self, Self::Arg(_))
+    }
+}
+
+pub(crate) fn parse_transport(t: &str) -> anyhow::Result<Transport> {
+    t.parse()
+        .map_err(|_| anyhow::anyhow!("--transport {t:?}: expected auto, grpc, or ws"))
 }
 
 pub(crate) fn resolve_attach_target(a: &AttachArgs) -> anyhow::Result<AttachTarget> {
@@ -502,13 +520,9 @@ pub(crate) fn resolve_attach_target(a: &AttachArgs) -> anyhow::Result<AttachTarg
         return Ok(AttachTarget::Http(u.trim_end_matches('/').to_owned()));
     }
     Ok(AttachTarget::Relay {
-        source: crate::relay::LinkSource::from_arg(t),
+        source: LinkSource::from_arg(t),
         ca: a.ca.clone(),
-        transport: a
-            .transport
-            .as_deref()
-            .map(crate::relay::parse_transport)
-            .transpose()?,
+        transport: a.transport.as_deref().map(parse_transport).transpose()?,
     })
 }
 
@@ -667,17 +681,11 @@ mod tests {
             Some("p/m#high")
         );
         assert!(merge_model_effort(None, Some("high".into())).is_err());
-        assert_eq!(
-            resolve_resume(true, None),
-            Some(crate::frontend::Resume::Continue)
-        );
-        assert_eq!(
-            resolve_resume(false, Some("")),
-            Some(crate::frontend::Resume::Pick)
-        );
+        assert_eq!(resolve_resume(true, None), Some(Resume::Continue));
+        assert_eq!(resolve_resume(false, Some("")), Some(Resume::Pick));
         assert_eq!(
             resolve_resume(false, Some("s1")),
-            Some(crate::frontend::Resume::Session("s1".into()))
+            Some(Resume::Session("s1".into()))
         );
         let Command::Attach(a) = p("hya attach http://127.0.0.1:8080/").command.unwrap() else {
             panic!()

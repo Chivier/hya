@@ -14,7 +14,10 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::{daemon, relay};
+use crate::{
+    cli_args::{AttachArgs, AttachTarget, Cli, LinkSource, Resume},
+    daemon, relay,
+};
 
 const WEB_READY: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(8);
@@ -102,13 +105,6 @@ struct BackendLink {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Resume {
-    Continue,
-    Pick,
-    Session(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttachResumeTarget {
     Http(String),
     Stdin,
@@ -137,7 +133,7 @@ pub(crate) struct ResumeLaunchSpec {
 }
 
 impl ResumeLaunchSpec {
-    pub(crate) fn from_bare_cli(cli: &crate::cli_args::Cli) -> Self {
+    pub(crate) fn from_bare_cli(cli: &Cli) -> Self {
         let non_empty = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -162,11 +158,7 @@ impl ResumeLaunchSpec {
         }
     }
 
-    pub(crate) fn from_attach_cli(
-        cli: &crate::cli_args::Cli,
-        args: &crate::cli_args::AttachArgs,
-        target: &crate::cli_args::AttachTarget,
-    ) -> Self {
+    pub(crate) fn from_attach_cli(cli: &Cli, args: &AttachArgs, target: &AttachTarget) -> Self {
         let non_empty = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -174,15 +166,15 @@ impl ResumeLaunchSpec {
                 .map(str::to_owned)
         };
         let (resume_target, is_relay) = match target {
-            crate::cli_args::AttachTarget::Http(u) if is_safe_attach_url(u) => {
+            AttachTarget::Http(u) if is_safe_attach_url(u) => {
                 (AttachResumeTarget::Http(u.clone()), false)
             }
-            crate::cli_args::AttachTarget::Http(_) => (AttachResumeTarget::Omitted, false),
-            crate::cli_args::AttachTarget::Relay {
-                source: relay::LinkSource::Stdin,
+            AttachTarget::Http(_) => (AttachResumeTarget::Omitted, false),
+            AttachTarget::Relay {
+                source: LinkSource::Stdin,
                 ..
             } => (AttachResumeTarget::Stdin, true),
-            crate::cli_args::AttachTarget::Relay { .. } => (AttachResumeTarget::Omitted, true),
+            AttachTarget::Relay { .. } => (AttachResumeTarget::Omitted, true),
         };
         Self {
             config: cli
