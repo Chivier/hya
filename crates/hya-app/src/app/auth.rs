@@ -1640,8 +1640,8 @@ impl CachedAuth {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_watched(&self) -> bool {
-        self.changes.native_generation().is_some()
+    pub(crate) fn watch_generation(&self) -> Option<u64> {
+        self.changes.native_generation()
     }
 
     #[cfg(test)]

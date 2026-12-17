@@ -1152,15 +1152,7 @@ base_url = "https://configured.invalid/v1"
         let flow = DummyFlow;
         let cache = cached_auth(dir.path());
         save(dir.path(), "first");
-        assert_eq!(
-            ensure_token(&cache, "api", &flow, None)
-                .await
-                .unwrap()
-                .expose_secret(),
-            "first"
-        );
-        let before = cache.slow_paths();
-        for _ in 0..32 {
+        let read_first = async || {
             assert_eq!(
                 ensure_token(&cache, "api", &flow, None)
                     .await
@@ -1168,14 +1160,32 @@ base_url = "https://configured.invalid/v1"
                     .expose_secret(),
                 "first"
             );
+        };
+        // Native file events for the initial save can arrive after the first read.
+        // A reload across a notification is expected. Measure 32 reads within one
+        // generation and fail if the watcher never settles.
+        let mut steady = false;
+        for _ in 0..8 {
+            let generation = cache.watch_generation();
+            read_first().await;
+            let before = cache.slow_paths();
+            for _ in 0..32 {
+                read_first().await;
+            }
+            if cache.watch_generation() != generation {
+                continue;
+            }
+            if generation.is_some() {
+                assert_eq!(
+                    cache.slow_paths(),
+                    before,
+                    "steady state skips the reload mutex, stat and read"
+                );
+            }
+            steady = true;
+            break;
         }
-        if cache.is_watched() {
-            assert_eq!(
-                cache.slow_paths(),
-                before,
-                "steady state skips the reload mutex, stat and read"
-            );
-        }
+        assert!(steady, "file watcher never settled after the initial save");
 
         save(replacement.path(), "second");
         std::fs::rename(auth_file_in(replacement.path()), auth_file_in(dir.path())).unwrap();
