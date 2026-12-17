@@ -20,7 +20,7 @@ pub(crate) fn workspace_root() -> Result<PathBuf> {
 fn descriptor(root: &Path, source: &str, name: &str) -> Result<Vec<PathBuf>> {
     let out = root.join("target/xtask");
     fs::create_dir_all(&out)?;
-    crate::codegen::compile(root, source, &out.join(name), false)
+    crate::codegen::compile(root, source, &out.join(name), true)
 }
 
 pub fn run(_args: Vec<String>) -> Result<()> {

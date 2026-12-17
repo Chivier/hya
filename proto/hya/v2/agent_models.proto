@@ -9,8 +9,6 @@ syntax = "proto3";
 
 package hya.v2;
 
-import "hya/v2/common.proto";
-
 // Durable per-agent model preference surface, backed by the app-owned
 // control handle.
 service AgentModels {
