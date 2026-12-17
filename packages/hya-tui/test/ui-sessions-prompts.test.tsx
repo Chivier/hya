@@ -135,6 +135,23 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     expect(app.backend.calls.filter((c) => c.path.endsWith("/turns"))).toHaveLength(2)
   })
 
+  test("a long turn's refresh stops paging back once it reaches the loaded turn start", async () => {
+    app = await renderApp({ startup: { session: "s1", continue: false }, seed: { sessions: [{ ...promptSession }] } })
+    const s = app.store.state, backend = app.backend
+    await app.controller.submit("go")
+    const user = s.turnId
+    const tools = (n: number, from: number) => Array.from({ length: n }, (_, i) => ({ id: `t${from + i}`, role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS" }))
+    backend.messages.set("s1", [{ id: user, role: "ROLE_USER", finish: "FINISH_REASON_STOP" }, ...tools(300, 0)])
+    const pages = () => backend.calls.filter((c) => c.path.includes("/messages") && c.path.includes("before=")).length
+    backend.emitSession("s1", { messageStarted: { message: "t299", role: "ROLE_ASSISTANT" } })
+    await app.waitFor(() => s.messages.length === 301, "turn start paged in")
+    const walked = pages()
+    backend.messages.get("s1")!.push(...tools(5, 300))
+    backend.emitSession("s1", { messageStarted: { message: "t304", role: "ROLE_ASSISTANT" } })
+    await app.waitFor(() => s.messages.length === 306, "tail refreshed")
+    expect({ walked: walked > 0, again: pages() - walked, first: s.messages[0]?.id, running: s.running }).toEqual({ walked: true, again: 0, first: user, running: true })
+  })
+
   test("a late transcript cannot replace the stream opened by /new", async () => {
     app = await renderApp({ seed: { sessions: [promptSession, { ...promptSession, id: "older" }] } })
     const { controller, client, store, backend } = app
