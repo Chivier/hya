@@ -2451,6 +2451,52 @@ mod projection_contention {
         assert_eq!(projection.session.title.as_deref(), Some("after tail"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn pinned_reducer_batch_leaves_other_sessions_publishing() {
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let (entered, running) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let gate = Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        });
+        store
+            .set_stateful_reducers(vec![Gated::new("pinned", 1, Some(gate))])
+            .unwrap();
+        let [pinned, other] = [SessionId::new(), SessionId::new()];
+        store
+            .projections
+            .pin_session_reducers(pinned, store.projections.stateful());
+        store.set_stateful_reducers(Vec::new()).unwrap();
+        store
+            .append_batch_ok(pinned, title(pinned, "base".into()))
+            .await;
+        drop(store.read_projection_shared(pinned).await.unwrap());
+        let tick = crate::events::extension(
+            pinned,
+            "pinned".into(),
+            "gate".into(),
+            serde_json::Value::Null,
+        );
+        let append = tokio::spawn({
+            let store = store.clone();
+            async move { store.append_event(pinned, &tick).await }
+        });
+        running.await.unwrap();
+        let unrelated = tokio::time::timeout(
+            Duration::from_secs(1),
+            store.append_events(other, title(other, "other".into())),
+        )
+        .await;
+        resume.send(()).unwrap();
+        unrelated
+            .expect("an unrelated append published while a pinned reducer ran")
+            .unwrap();
+        append.await.unwrap().unwrap();
+        let projection = store.read_projection_shared(pinned).await.unwrap();
+        assert_eq!(projection.extensions["pinned"], serde_json::json!(1));
+    }
+
     #[tokio::test]
     async fn periodic_snapshot_contention_and_pending_checkpoint_draining() {
         // 1. Periodic snapshot encodes once after raw writer contention.

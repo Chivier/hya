@@ -2553,8 +2553,13 @@ async fn publish_batch(
             st.next_seq = st.next_seq.max(seq);
             inner.fence_session(session);
             st.publishing_sessions.insert(session);
+            // Route with the session's pinned registry so its reducers run in
+            // a job, not synchronously under the publication lock.
+            let session_registry = inner.projections.registry_for(session);
             if st.reducer_tails.contains_key(&session)
-                || events.iter().any(|event| registry.route(event).is_some())
+                || events
+                    .iter()
+                    .any(|event| session_registry.route(event).is_some())
             {
                 let (done, published) = oneshot::channel();
                 let published = published.shared();
