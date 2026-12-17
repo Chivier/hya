@@ -46,3 +46,24 @@ pub(crate) fn projection_workdir(p: &Projection) -> Option<PathBuf> {
 pub(crate) fn session_workdir(agent: &AgentSpec, p: &Projection) -> PathBuf {
     projection_workdir(p).unwrap_or_else(|| agent.workdir.clone())
 }
+
+impl SessionEngine {
+    /// Combine the supplied session fold with the folds of all of its descendants.
+    pub async fn session_total_cost(
+        &self,
+        projection: &hya_domain::domain::Projection,
+    ) -> Result<hya_domain::domain::CostTotal, CoreError> {
+        let mut cost = projection.session.cost;
+        if let Some(root) = projection.session.id {
+            let mut visited = std::collections::HashSet::from([root]);
+            let mut children = self.store.list_child_sessions(root).await?;
+            while let Some(child) = children.pop() {
+                if visited.insert(child) {
+                    cost.merge(self.store.read_projection_shared(child).await?.session.cost);
+                    children.extend(self.store.list_child_sessions(child).await?);
+                }
+            }
+        }
+        Ok(cost)
+    }
+}

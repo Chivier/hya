@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use super::fixture::{engine, engine_with_store};
+use crate::engine::engine::fixture::{engine, engine_with_store};
 
 #[tokio::test]
 async fn undo_preserves_editor_saves_after_preflight() {

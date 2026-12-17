@@ -22,8 +22,13 @@ use super::stream_round::TurnEmit;
 use super::turn_end::unstarted_answer;
 use super::turn_gate::{TurnLease, scope_held_turn};
 use super::{
-    AgentSpec, SessionEngine, TurnEffortFallback, agent_roster, agent_with_bound_skills,
-    agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools, session_workdir,
+    AgentSpec, SessionEngine,
+    agents::{
+        agent_roster, agent_with_bound_skills, agent_with_guidance_layer,
+        effective_agent_for_binding_with_sidecar_tools,
+    },
+    effort::TurnEffortFallback,
+    lineage::session_workdir,
 };
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
