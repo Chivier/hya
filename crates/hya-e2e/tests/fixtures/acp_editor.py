@@ -849,6 +849,34 @@ async def stale_decision(binary, db, session):
             assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
 
 
+async def delete_during_approval(editor, cwd):
+    session = (await editor.new(cwd, []))["result"]["sessionId"]
+    prompt = editor.prompt(session, "delete while waiting for approval")
+    pending = set()
+    while len(pending) < 2:
+        frame = await editor.read()
+        if frame.get("method") == "session/update":
+            continue
+        assert frame.get("method") == "session/request_permission", frame
+        assert frame["params"]["sessionId"] == session, frame
+        pending.add(frame["id"])
+
+    delete = editor.request("session/delete", sessionId=session)
+    replies = {}
+    while len(replies) < 2:
+        frame = await editor.read()
+        if frame.get("method") == "$/cancel_request":
+            pending.remove(frame["params"]["requestId"])
+        elif frame.get("method") != "session/update":
+            assert frame.get("id") in (prompt, delete), frame
+            replies[frame["id"]] = frame
+    assert replies[delete].get("result") == {}, replies
+    assert replies[prompt].get("result", {}).get("stopReason") == "cancelled", replies
+    assert not pending, pending
+    with urlopen(os.environ["HYA_ACP_FIXTURE_BACKEND"] + "/v2/interactions", timeout=5) as response:
+        assert not json.load(response).get("interactions")
+
+
 async def editor_main(binary, db, base_url):
     await auth_status(binary, base_url)
     a = await launch(binary, db)
@@ -897,6 +925,7 @@ async def editor_main(binary, db, base_url):
         assert await asyncio.wait_for(a.proc.wait(), 6) == 0
         await b.turn(survivor, "survive", "SURVIVED")
         await b.turn(survivor, "refuse", "I can’t answer that.")
+        await delete_during_approval(b, cwd)
         req = b.prompt(survivor, "credential error")
         while True:
             frame = await b.read()
