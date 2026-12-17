@@ -391,7 +391,7 @@ struct SessionSourceCache {
 struct ScopeEntry {
     overlay: Arc<ScopeOverlay>,
     inherits_base_catalog: bool,
-    project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
+    bundles: Arc<ScopedBundles>,
     base_generation: ConfigGeneration,
     snapshot: Option<Arc<RuntimeSnapshot>>,
 }
@@ -428,8 +428,14 @@ pub struct TurnBinding {
     snapshot: Arc<RuntimeSnapshot>,
     agent_model_preferences: Arc<BTreeMap<String, ModelRef>>,
     agent_model_configuration: ModelCfg,
-    session_agent_models: Arc<BTreeMap<String, ModelRef>>,
+    session_agent_models: Option<Arc<BTreeMap<String, ModelRef>>>,
     place: Arc<Place>,
+}
+/// Copied once when an overlay is published. Bindings can keep its bundle
+/// settings without retaining the overlay's sources and runtime owners.
+struct ScopedBundles {
+    dirs: BTreeMap<String, PathBuf>,
+    efforts: BTreeMap<String, BTreeMap<String, ReasoningEffort>>,
 }
 struct Place {
     binding_revision: u64,
@@ -437,8 +443,7 @@ struct Place {
     permission: Option<PermissionPlane>,
     trusted_skill_roots: Option<Vec<PathBuf>>,
     scope: CatalogScope,
-    project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
-    bundle_efforts: Arc<BTreeMap<String, BTreeMap<String, ReasoningEffort>>>,
+    bundles: Option<Arc<ScopedBundles>>,
     known_bundle_tools: Arc<BTreeSet<String>>,
     selections: Mutex<BTreeMap<String, SelectedEntry>>,
     scope_pin: Option<ScopePin>,
@@ -1229,10 +1234,21 @@ impl RuntimeRegistry {
         (self.discover_skills)(w, rs)
     }
     pub fn bind_turn(&self, w: &Path) -> RefRes<TurnBinding> {
-        self.bind_scoped(&CatalogScope::Directory(w.to_path_buf()), w)
+        self.bind_unmanaged(CatalogScope::Directory(w.to_path_buf()), w)
     }
     pub fn bind_scoped(&self, s: &CatalogScope, w: &Path) -> RefRes<TurnBinding> {
-        self.bind_for_engine(s, w, false, self.pin_catalog_scope(s.key()), true)
+        self.bind_unmanaged(s.clone(), w)
+    }
+    fn bind_unmanaged(&self, scope: CatalogScope, w: &Path) -> RefRes<TurnBinding> {
+        let pin = self.pin_catalog_scope(scope.key());
+        self.bind_inner(
+            scope,
+            w,
+            false,
+            true,
+            None::<fn() -> Vec<SkillCatalogEntry>>,
+            pin,
+        )
     }
     pub fn bind_scoped_with_skills(
         &self,
@@ -1240,7 +1256,14 @@ impl RuntimeRegistry {
         w: &Path,
         d: impl FnOnce() -> Vec<SkillCatalogEntry>,
     ) -> RefRes<TurnBinding> {
-        self.bind_inner(s, w, false, true, Some(d), self.pin_catalog_scope(s.key()))
+        self.bind_inner(
+            s.clone(),
+            w,
+            false,
+            true,
+            Some(d),
+            self.pin_catalog_scope(s.key()),
+        )
     }
     pub fn bind_for_engine(
         &self,
@@ -1251,7 +1274,7 @@ impl RuntimeRegistry {
         skills: bool,
     ) -> RefRes<TurnBinding> {
         self.bind_inner(
-            s,
+            s.clone(),
             w,
             managed,
             skills,
@@ -1566,7 +1589,7 @@ impl RuntimeRegistry {
     }
     fn bind_inner(
         &self,
-        scope: &CatalogScope,
+        scope: CatalogScope,
         w: &Path,
         managed: bool,
         skills: bool,
@@ -1578,9 +1601,16 @@ impl RuntimeRegistry {
         } else {
             discover.map(|f| f())
         };
-        let key = scope.key();
+        let fallback;
+        let key = match pin.as_ref() {
+            Some(pin) if scope.matches_key(pin.key()) => pin.key(),
+            _ => {
+                fallback = scope.key();
+                &fallback
+            }
+        };
         let (mut last_gen, overlay, discovered) = loop {
-            let before = self.scope_overlay(&key);
+            let before = self.scope_overlay(key);
             let br = before
                 .as_ref()
                 .and_then(|o| o.trusted_skill_roots.as_deref());
@@ -1602,7 +1632,7 @@ impl RuntimeRegistry {
                 };
                 self.discover_skills(dir, rs).skills
             });
-            let (g, cur) = (lock(&self.publication), self.scope_overlay(&key));
+            let (g, cur) = (lock(&self.publication), self.scope_overlay(key));
             let cr = cur.as_ref().and_then(|o| o.trusted_skill_roots.as_deref());
             if br.is_some() && cr.is_none() {
                 return Err(inv(format!(
@@ -1626,8 +1656,8 @@ impl RuntimeRegistry {
             base = self.publish_candidate(&mut last_gen, &base, cand, &mut retired, || Ok(()))?;
         }
         let (mut scopes, mut replaced) = (lock(&self.scopes), None);
-        let (snap, pdirs, efforts) = match scopes.get_mut(&key) {
-            None => (base, Arc::default(), Arc::default()),
+        let (snap, bundles) = match scopes.get_mut(key) {
+            None => (base, None),
             Some(e) => {
                 let s = match &e.snapshot {
                     Some(s) if e.base_generation == base.generation => Arc::clone(s),
@@ -1637,7 +1667,7 @@ impl RuntimeRegistry {
                             &base,
                             &e.overlay,
                             e.inherits_base_catalog,
-                            &key,
+                            key,
                         )?;
                         replaced = e.snapshot.replace(Arc::clone(&c));
                         e.base_generation = base.generation;
@@ -1645,11 +1675,7 @@ impl RuntimeRegistry {
                     }
                 };
                 cfg = overlay_model_cfg(cfg, &e.overlay);
-                (
-                    s,
-                    Arc::clone(&e.project_bundle_dirs),
-                    Arc::new(e.overlay.bundle_efforts.clone()),
-                )
+                (s, Some(Arc::clone(&e.bundles)))
             }
         };
         let rev = self.binding_revision();
@@ -1658,7 +1684,7 @@ impl RuntimeRegistry {
             snapshot: snap,
             agent_model_preferences: prefs,
             agent_model_configuration: cfg,
-            session_agent_models: Arc::default(),
+            session_agent_models: None,
             place: Arc::new(Place {
                 binding_revision: rev,
                 workdir: w.to_path_buf(),
@@ -1666,9 +1692,8 @@ impl RuntimeRegistry {
                 trusted_skill_roots: overlay
                     .and_then(|o| o.trusted_skill_roots.clone())
                     .or_else(|| managed.then(Vec::new)),
-                scope: scope.clone(),
-                project_bundle_dirs: pdirs,
-                bundle_efforts: efforts,
+                scope,
+                bundles,
                 known_bundle_tools: self.known_bundle_tools.load_full(),
                 selections: Mutex::default(),
                 scope_pin: pin,
@@ -1687,7 +1712,10 @@ impl RuntimeRegistry {
         self.remember_owners(snap.sources.values());
         let out = snap.generation;
         let entry = ScopeEntry {
-            project_bundle_dirs: Arc::new(overlay.project_bundle_dirs.clone()),
+            bundles: Arc::new(ScopedBundles {
+                dirs: overlay.project_bundle_dirs.clone(),
+                efforts: overlay.bundle_efforts.clone(),
+            }),
             overlay: Arc::new(overlay),
             inherits_base_catalog: inherits,
             base_generation: base.generation,
@@ -1984,7 +2012,6 @@ impl TurnBinding {
         pub uri_plane -> &UriSchemaPlane : snapshot.uri_plane;
         pub workdir -> &Path : place.workdir;
         pub scope -> &CatalogScope : place.scope;
-        pub project_bundle_dirs -> &BTreeMap<String, PathBuf> : place.project_bundle_dirs;
         pub agent_catalog -> &AgentCatalog : snapshot.catalog;
         pub masks -> &SMap : snapshot.masks;
         pub schemes -> &BTreeMap<String, SchemeBinding> : snapshot.schemes;
@@ -1999,6 +2026,10 @@ impl TurnBinding {
     pub(crate) fn snapshot_arc(&self) -> Arc<RuntimeSnapshot> {
         Arc::clone(&self.snapshot)
     }
+    pub fn project_bundle_dirs(&self) -> &BTreeMap<String, PathBuf> {
+        static EMPTY: BTreeMap<String, PathBuf> = BTreeMap::new();
+        self.place.bundles.as_ref().map_or(&EMPTY, |b| &b.dirs)
+    }
     pub fn with_workdir(&self, workdir: PathBuf) -> Self {
         if self.place.workdir == workdir {
             return self.clone();
@@ -2007,15 +2038,14 @@ impl TurnBinding {
             snapshot: Arc::clone(&self.snapshot),
             agent_model_preferences: Arc::clone(&self.agent_model_preferences),
             agent_model_configuration: Arc::clone(&self.agent_model_configuration),
-            session_agent_models: Arc::clone(&self.session_agent_models),
+            session_agent_models: self.session_agent_models.clone(),
             place: Arc::new(Place {
                 binding_revision: self.place.binding_revision,
                 workdir,
                 permission: self.place.permission.clone(),
                 trusted_skill_roots: self.place.trusted_skill_roots.clone(),
                 scope: self.place.scope.clone(),
-                project_bundle_dirs: Arc::clone(&self.place.project_bundle_dirs),
-                bundle_efforts: Arc::clone(&self.place.bundle_efforts),
+                bundles: self.place.bundles.clone(),
                 known_bundle_tools: Arc::clone(&self.place.known_bundle_tools),
                 selections: Mutex::default(),
                 scope_pin: self.place.scope_pin.clone(),
@@ -2033,7 +2063,7 @@ impl TurnBinding {
         self.agent_model_preferences.get(id)
     }
     pub fn session_agent_model(&self, id: &str) -> Option<&ModelRef> {
-        self.session_agent_models.get(id)
+        self.session_agent_models.as_ref()?.get(id)
     }
     pub fn bundle_catalog(&self) -> &BundleCatalog {
         self.snapshot.catalog.bundles()
@@ -2060,7 +2090,7 @@ impl TurnBinding {
         self.bundle_hook_entries(bid).first().cloned()
     }
     pub fn with_session_agent_models(mut self, m: BTreeMap<String, ModelRef>) -> Self {
-        self.session_agent_models = Arc::new(m);
+        self.session_agent_models = (!m.is_empty()).then(|| Arc::new(m));
         self
     }
     pub fn with_agent_model_configuration(mut self, c: AgentModelConfiguration) -> Self {
@@ -2167,13 +2197,11 @@ impl TurnBinding {
     pub fn project_agent_effort(&self, id: &str) -> Option<Option<ReasoningEffort>> {
         let def = self.agent_catalog().resolve(id)?;
         let bid = def.origin.bundle_id()?;
-        self.project_bundle_dirs().contains_key(bid).then(|| {
-            self.place
-                .bundle_efforts
-                .get(bid)
-                .and_then(|m| m.get(id))
-                .copied()
-        })
+        let bundles = self.place.bundles.as_ref()?;
+        bundles
+            .dirs
+            .contains_key(bid)
+            .then(|| bundles.efforts.get(bid).and_then(|m| m.get(id)).copied())
     }
     fn is_native_bundle(&self, bid: &str) -> bool {
         self.bundle_catalog().bundles().iter().any(|b| {
@@ -2963,8 +2991,8 @@ impl TurnBinding {
                 e.map(ms, Enc::model);
             }
         }
-        if !self.session_agent_models.is_empty() {
-            enc!(e; 9 => map(&self.session_agent_models, Enc::model));
+        if let Some(models) = &self.session_agent_models {
+            enc!(e; 9 => map(models, Enc::model));
         }
         Some(Sha256::digest(e.0).into())
     }
@@ -3763,6 +3791,81 @@ mod tests {
         for name in ["bash", "job", "skill"] {
             assert!(bound.tools().resolve(name).is_none(), "implicit {name}");
         }
+    }
+
+    #[test]
+    fn a_pin_for_another_scope_never_selects_its_settings_or_authority() {
+        let registry = registry();
+        let other = CatalogScope::Directory("/other".into());
+        let requested = CatalogScope::Directory("/requested".into());
+        let mut overlay = ScopeOverlay::new(registry.base_catalog());
+        overlay.trusted_skill_roots = Some(vec![]);
+        overlay
+            .project_bundle_dirs
+            .insert("test/demo".into(), "/other/demo".into());
+        registry.publish_scope(other.key(), overlay).unwrap();
+        let pin = registry.pin_catalog_scope(other.key());
+        let work = Path::new("/requested/sub");
+        assert!(
+            registry
+                .bind_for_engine(&requested, work, true, pin.clone(), false)
+                .is_err()
+        );
+        let b = registry
+            .bind_for_engine(&requested, work, false, pin, false)
+            .unwrap();
+        assert_eq!(b.scope(), &requested);
+        assert_eq!(b.workdir(), work);
+        assert!(b.project_bundle_dirs().is_empty());
+        assert!(b.trusted_skill_roots().is_none());
+        assert_eq!(b.scope_pin().unwrap().key(), &other.key());
+    }
+
+    #[test]
+    fn scope_settings_are_shared_per_publication_and_stable_after_replacement() {
+        let r = registry();
+        let w = Path::new("/area");
+        let scope = CatalogScope::Directory(w.into());
+        let publish = |dir: &str| {
+            let mut overlay = ScopeOverlay::new(r.base_catalog());
+            overlay
+                .project_bundle_dirs
+                .insert("test/demo".into(), dir.into());
+            r.publish_scope(scope.key(), overlay).unwrap();
+        };
+        publish("/v1");
+        let first = r.bind_turn(w).unwrap();
+        let second = r.bind_scoped(&scope, w).unwrap();
+        assert!(std::ptr::eq(
+            first.project_bundle_dirs(),
+            second.project_bundle_dirs()
+        ));
+        let moved = first.with_workdir("/area/sub".into());
+        assert_eq!(moved.scope(), &scope);
+        assert_eq!(moved.scope_pin().unwrap().key(), &scope.key());
+        assert_eq!(moved.workdir(), Path::new("/area/sub"));
+        publish("/v2");
+        assert_eq!(
+            r.bind_turn(w).unwrap().project_bundle_dirs()["test/demo"],
+            Path::new("/v2")
+        );
+        assert_eq!(moved.project_bundle_dirs()["test/demo"], Path::new("/v1"));
+    }
+
+    #[test]
+    fn clearing_session_models_restores_the_unmodified_fingerprint() {
+        let bound = registry().bind_turn(Path::new("/work")).unwrap();
+        let permission = PermissionPlane::new(crate::tool::PermissionPolicy::default()).0;
+        let before = bound.semantic_fingerprint_v1(&permission).unwrap();
+        let overlaid = bound.clone().with_session_agent_models(BTreeMap::from([(
+            crate::BARE_AGENT_ID.into(),
+            ModelRef::new("test/model"),
+        )]));
+        assert_ne!(Some(before), overlaid.semantic_fingerprint_v1(&permission));
+        assert!(bound.session_agent_model(crate::BARE_AGENT_ID).is_none());
+        let cleared = overlaid.with_session_agent_models(BTreeMap::new());
+        assert!(cleared.session_agent_model(crate::BARE_AGENT_ID).is_none());
+        assert_eq!(Some(before), cleared.semantic_fingerprint_v1(&permission));
     }
 
     #[test]
