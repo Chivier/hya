@@ -97,7 +97,8 @@ fn peers(e: &anyhow::Error) -> Error {
         Some(s) if s.code() == tonic::Code::Unavailable => {
             Error::new(-32012, s.message()).data(json!({"code": "mcp_startup_failed"}))
         }
-        _ => inv(e.to_string()),
+        Some(status) => inv(status.message()),
+        None => inv(e.to_string()),
     }
 }
 fn unk(id: &str) -> Error {

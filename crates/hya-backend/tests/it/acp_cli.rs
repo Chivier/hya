@@ -160,10 +160,15 @@ fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
     assert_eq!(relative["error"]["code"], -32602, "{relative}");
 
     let (port, _fixture) = spawn_fixture(STREAMABLE_FIXTURE, &[]);
-    let healthy = acp.new_session(
-        cwd,
-        json!([{"type": "http", "name": "healthy", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": []}]),
-    )?;
+    let peer = json!({"type": "http", "name": "healthy", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": []});
+    let duplicate = acp.new_session(cwd, json!([peer, peer]))?;
+    assert_eq!(duplicate["error"]["code"], -32602, "{duplicate}");
+    assert_eq!(
+        duplicate["error"]["data"],
+        "MCP names must be distinct namespace segments"
+    );
+
+    let healthy = acp.new_session(cwd, json!([peer]))?;
     assert!(healthy["result"]["sessionId"].is_string(), "{healthy}");
     Ok(())
 }
