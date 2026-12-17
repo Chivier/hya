@@ -29,8 +29,8 @@ use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
 use crate::app::pending::{InteractionClient, PendingEvent, PendingReceiver};
 use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
-use crate::server::runtime::{SessionListNotice, WatchGuard};
 use crate::server::{ServerState, SharedState};
+use crate::server::{busy::SessionListNotice, watchers::WatchGuard};
 
 use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
 

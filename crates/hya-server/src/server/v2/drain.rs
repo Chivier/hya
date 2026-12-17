@@ -15,7 +15,7 @@ use hya_domain::domain::SessionId;
 
 use super::V2Error;
 use crate::server::ServerState;
-use crate::server::runtime::WatchGuard;
+use crate::server::watchers::WatchGuard;
 
 // Use the existing v2 binding so a newer server can serve an older ACP
 // process without requiring a new handoff protocol on the predecessor.

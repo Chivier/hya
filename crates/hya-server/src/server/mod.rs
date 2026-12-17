@@ -1,6 +1,12 @@
-//! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
+//! HTTP, SSE, WebSocket and gRPC adapters over a prepared application.
 
+mod admission;
 mod assembly;
+mod authority;
+mod busy;
+mod frontend;
+mod lifecycle;
+mod watchers;
 pub use assembly::ServerRuntime;
 mod error;
 pub use error::ApiError;
@@ -20,18 +26,19 @@ pub use crate::app::bundle_control::{BundleControlError, BundleListing};
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
+pub use admission::Origin;
+pub use authority::HostPolicy;
+pub use frontend::compute_tui_build_id;
+pub use lifecycle::{ServerReloadControl, ShutdownReason, StreamShutdown};
 #[cfg(feature = "relay")]
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
-pub use runtime::{
-    AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, ServerReloadControl,
-    ShutdownReason, StreamShutdown,
-};
-pub use runtime::{ServerState, compute_tui_build_id};
+pub use runtime::{AppState, AppStateBuilder, ServerState};
 pub use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
 pub use v2::{grpc::V2Grpc, routes::router};
+pub use watchers::EphemeralGrace;
 
 mod limits;
 pub use limits::MAX_TURN_GRPC_MESSAGE_BYTES;

@@ -28,10 +28,11 @@ use super::V2Error;
 use super::convert::{StreamScope, frame_stream, to_pb_value};
 use super::extra;
 use crate::engine::{ApiMethod, BundleApiCall, BundleApiError};
-use crate::server::pty::PtyEvent;
-use crate::server::runtime::{
-    GrpcAuthority, REMOVED_DIRECTORY_HEADER, WatchGuard, admit, removed_directory_header,
+use crate::server::admission::{
+    GrpcAuthority, REMOVED_DIRECTORY_HEADER, admit, removed_directory_header,
 };
+use crate::server::pty::PtyEvent;
+use crate::server::watchers::WatchGuard;
 use crate::server::{HostPolicy, Origin, SharedState};
 
 /// `hya.v2` gRPC service over shared application state.

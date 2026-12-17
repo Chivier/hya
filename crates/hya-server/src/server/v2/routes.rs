@@ -8,7 +8,7 @@ use axum::routing::{MethodRouter, delete, get, patch, post, put};
 #[cfg(feature = "relay")]
 use super::remote;
 use super::{catalog, convert, core, extra, logins, mcp, settings, updates};
-use crate::server::{AppState, SharedState, runtime};
+use crate::server::{AppState, SharedState, admission};
 
 // Erase the function type before Axum builds its service stack. Each endpoint
 // still uses its original extractors, rejection handling and boxed response.
@@ -62,8 +62,8 @@ macro_rules! routes {
 }
 
 async fn admit_http(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
-    if let Err(err) = runtime::admit(&app.hosts, req.headers(), req.uri(), req.extensions())
-        .and_then(|()| runtime::removed_directory_header(req.headers()))
+    if let Err(err) = admission::admit(&app.hosts, req.headers(), req.uri(), req.extensions())
+        .and_then(|()| admission::removed_directory_header(req.headers()))
     {
         return err.into_response();
     }

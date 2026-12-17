@@ -13,7 +13,7 @@ use tonic::Status;
 use tower::ServiceExt as _;
 
 use super::grpc::{Call, Fields, V2Grpc};
-use crate::server::{AppState, runtime::percent_encode};
+use crate::server::{AppState, admission::percent_encode};
 
 pub(in crate::server) fn endpoints(app: AppState) -> (Router, V2Grpc) {
     let hosts = (*app.hosts).clone();

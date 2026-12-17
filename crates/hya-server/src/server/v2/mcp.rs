@@ -1,7 +1,7 @@
 //! HTTP and gRPC adapters keep an admitted session lease until stream closure.
 use super::{Json, V2Error, V2Res, access::require_local_owner, ep};
 use crate::app::mcp::{self, McpServers};
-use crate::server::{SharedState, runtime::Wait};
+use crate::server::{SharedState, watchers::Wait};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{Extensions, HeaderMap};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};

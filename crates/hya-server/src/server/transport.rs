@@ -1,5 +1,5 @@
 //! Route ownership and connection handling for TCP, handoff and relay streams.
-use super::{AppState, V2Grpc, runtime::GrpcHostGuard};
+use super::{AppState, V2Grpc, admission::GrpcHostGuard};
 #[cfg(feature = "relay")]
 use super::{
     Origin,

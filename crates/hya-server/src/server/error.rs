@@ -9,6 +9,10 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn grpc_status(&self) -> tonic::Status {
+        self.code.grpc_status(self.message.clone())
+    }
+
     pub fn new(code: Code, message: impl Into<String>) -> Self {
         Self {
             code,
