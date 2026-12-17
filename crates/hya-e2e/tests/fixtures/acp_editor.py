@@ -877,6 +877,56 @@ async def delete_during_approval(editor, cwd):
         assert not json.load(response).get("interactions")
 
 
+async def shared_turn(binary, db):
+    """One editor observes from the start, another joins during approval."""
+    a, b, c = await asyncio.gather(*(launch(binary, db) for _ in range(3)))
+    try:
+        session = (await a.new(Path.cwd(), []))["result"]["sessionId"]
+        params = dict(sessionId=session, cwd=str(Path.cwd()), mcpServers=[])
+        await b.result("session/load", **params)
+        await b.commands(session)
+        prompt = a.prompt(session, "from A")
+        while True:
+            frame = await a.read()
+            if frame.get("method") != "session/update":
+                break
+        assert frame["method"] == "session/request_permission", frame
+        call = frame["params"]["toolCall"]["toolCallId"]
+        replay = []
+        loaded = await c.response(c.request("session/load", **params), replay)
+        assert "result" in loaded, loaded
+        await c.commands(session)
+        assert any(u["sessionUpdate"] == "tool_call" and u["toolCallId"] == call
+                   and u["status"] == "in_progress" for u in replay), replay
+        choice = next(o["optionId"] for o in frame["params"]["options"] if o["kind"] == "allow_once")
+        a.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": choice}})
+        assert (await a.response(prompt))["result"]["stopReason"] == "end_turn"
+
+        # C must see the completion even if it never submits another prompt.
+        while True:
+            frame = await c.read()
+            assert frame.get("method") == "session/update", frame
+            update = frame["params"]["update"]
+            replay.append(update)
+            if update.get("toolCallId") == call and update.get("status") == "completed":
+                break
+
+        for editor, updates, expected in ((b, [], "A_TURN1_TEXTB_TEXT"), (c, replay, "A_TURN1_TEXTB_TEXTC_TEXT")):
+            result = await editor.response(editor.prompt(session, "continue"), updates)
+            assert result["result"]["stopReason"] == "end_turn", result
+            tools = [u for u in updates if u.get("toolCallId") == call]
+            assert [u["sessionUpdate"] for u in tools].count("tool_call") == 1, tools
+            assert tools[-1]["sessionUpdate"] == "tool_call_update" and tools[-1]["status"] == "completed", tools
+            replies = "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk")
+            assert replies == expected, replies
+            prompts = [u["content"]["text"] for u in updates if u["sessionUpdate"] == "user_message_chunk"]
+            assert sum("from A" in text for text in prompts) == 1, prompts
+    finally:
+        for editor in (a, b, c):
+            editor.proc.stdin.close()
+            await asyncio.wait_for(editor.proc.wait(), 6)
+
+
 async def editor_main(binary, db, base_url):
     await auth_status(binary, base_url)
     a = await launch(binary, db)
@@ -1067,6 +1117,8 @@ async def system_prompts(binary, db, daemon):
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--shared-turn":
+        asyncio.run(shared_turn(*sys.argv[2:]))
     elif sys.argv[1] == "--usage":
         asyncio.run(usage_cost(*sys.argv[2:]))
     elif sys.argv[1] == "--compaction":

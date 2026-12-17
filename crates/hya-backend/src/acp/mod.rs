@@ -616,6 +616,7 @@ struct Session {
     sdk: Mutex<(String, Arc<Sdk>)>,
     id: String,
     workdir: PathBuf,
+    observed: Mutex<(SessionMirror, Updates)>,
     active: Mutex<Option<CancellationToken>>,
     idle: Arc<Notify>,
     seen: AtomicU64,
@@ -679,6 +680,38 @@ impl Session {
         if let Some(t) = lock(&self.active).as_ref() {
             t.cancel();
         }
+    }
+    // Idle streaming and pre-prompt catch-up continue the same load replay.
+    fn observe(&self, c: &Editor, ev: pb::StreamEvent) -> Result<()> {
+        if ev.seq != 0 && ev.seq <= self.wm() {
+            return Ok(());
+        }
+        if ev.session.is_empty() || ev.session == self.id {
+            let (mirror, updates) = &mut *lock(&self.observed);
+            // A new turn no longer needs the preceding turn's message bodies or offsets.
+            if let Some(P::MessageStarted(m)) = &ev.payload
+                && m.role == Role::User as i32
+                && mirror.message(&m.message).is_none()
+            {
+                *mirror = SessionMirror::default();
+                updates.1.clear();
+                updates.2.clear();
+            }
+            let frame = pb::StreamFrame {
+                frame: Some(pb::stream_frame::Frame::Event(ev)),
+            };
+            mirror.apply(&frame);
+            let Some(pb::stream_frame::Frame::Event(ev)) = &frame.frame else {
+                return Ok(());
+            };
+            if let Some(msg) = updated_message(mirror, ev) {
+                for update in updates.message(msg) {
+                    self.send(c, update)?;
+                }
+            }
+            return self.publish(c, ev);
+        }
+        self.publish(c, &ev)
     }
     fn publish(&self, c: &Editor, ev: &pb::StreamEvent) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.wm() {
@@ -1142,8 +1175,11 @@ impl Agent {
             }
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
+            let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
+            let mut mirror = SessionMirror::default();
+            // Later setup writes may advance info.last_seq past events missing from the replay.
+            let since = info.last_seq;
             if do_replay {
-                let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
                 let msgs = paginate(
                     |p| async move { sr.list_messages_page(ir, &p).await },
                     |r| (r.messages, r.page),
@@ -1169,6 +1205,13 @@ impl Agent {
                         replay.extend(u.message(m));
                     }
                 }
+                // Only the latest turn can still receive deltas.
+                let start = msgs
+                    .iter()
+                    .rposition(|m| m.role == Role::User as i32)
+                    .unwrap_or(0);
+                mirror =
+                    SessionMirror::from_messages(msgs.into_iter().skip(start).collect(), since);
                 let todo = ok(sdk.todo(&id).await)?;
                 if !todo.items.is_empty() {
                     replay.push(plan(&todo.items, &id, plan_operations));
@@ -1231,12 +1274,13 @@ impl Agent {
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,
+                observed: Mutex::new((mirror, u)),
                 backend: self.backend.clone(),
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
                 idle: Arc::default(),
-                seen: AtomicU64::new(info.last_seq),
+                seen: AtomicU64::new(if do_replay { since } else { info.last_seq }),
                 plan_operations,
                 stopping: AtomicBool::default(),
                 peers,
@@ -1439,7 +1483,7 @@ async fn watch_run(
                     Err(_) => break false,
                     Ok(Some((next, evs))) => {
                         for ev in evs {
-                            if when_idle(&session, |t| t.publish(&c, &ev))
+                            if when_idle(&session, |t| t.observe(&c, ev))
                                 .await
                                 .transpose()
                                 .is_err()
@@ -1467,7 +1511,7 @@ async fn watch_run(
                         Some(P::ServerStopping(st)) => session
                             .upgrade()
                             .map_or(Ok(()), |t| t.stop_notice(&c, w, st)),
-                        _ => when_idle(&session, |t| t.publish(&c, &ev))
+                        _ => when_idle(&session, |t| t.observe(&c, ev))
                             .await
                             .unwrap_or(Ok(())),
                     };
@@ -1507,7 +1551,8 @@ async fn when_idle<T>(s: &Weak<Session>, f: impl FnOnce(&Session) -> T) -> Optio
             let t = s.upgrade()?;
             // Register before checking active so prompt completion cannot be missed.
             let notified = t.idle.clone().notified_owned();
-            if lock(&t.active).is_none() {
+            let active = lock(&t.active);
+            if active.is_none() {
                 return Some(f(&t));
             }
             notified
@@ -2111,10 +2156,14 @@ impl<'a> Output<'a> {
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
-        self.0.publish(&self.1, &ev)?;
-        if !self.3 && !manual {
+        if manual {
+            // Compaction needs its own summary mirror, but does not own the running turn.
+            self.0.observe(&self.1, ev.clone())?;
+        } else if !self.3 {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return Ok(());
+            return self.0.observe(&self.1, ev);
+        } else {
+            self.0.publish(&self.1, &ev)?;
         }
         if let Some(P::TokensRecorded(t)) = &ev.payload
             && own
@@ -2158,15 +2207,7 @@ impl<'a> Output<'a> {
         if manual {
             return Ok(());
         }
-        let mid = match &ev.payload {
-            Some(P::PartStarted(p)) => &p.message,
-            Some(P::PartAppended(p)) => &p.message,
-            Some(P::PartReplaced(p)) => &p.message,
-            Some(P::PartsAdded(p)) => &p.message,
-            Some(P::ToolStateChanged(p)) => &p.message,
-            _ => return Ok(()),
-        };
-        if let Some(msg) = self.4.message(mid)
+        if let Some(msg) = updated_message(&self.4, ev)
             && msg.role == Role::Assistant as i32
         {
             for u in self.5.message(msg) {
@@ -2501,6 +2542,21 @@ async fn choose_answers(
     Some(answers)
 }
 
+fn updated_message<'a>(
+    mirror: &'a SessionMirror,
+    ev: &pb::StreamEvent,
+) -> Option<&'a pb::MessageInfo> {
+    let mid = match &ev.payload {
+        Some(P::PartStarted(p)) => &p.message,
+        Some(P::PartAppended(p)) => &p.message,
+        Some(P::PartReplaced(p)) => &p.message,
+        Some(P::PartsAdded(p)) => &p.message,
+        Some(P::ToolStateChanged(p)) => &p.message,
+        _ => return None,
+    };
+    mirror.message(mid)
+}
+
 struct Updates(PathBuf, HashMap<String, usize>, HashMap<String, i32>);
 impl Updates {
     fn message(&mut self, msg: &pb::MessageInfo) -> Vec<SessionUpdate> {
@@ -2557,10 +2613,16 @@ impl Updates {
         })
     }
     fn tool(&mut self, t: &pb::ToolCallPart) -> Option<SessionUpdate> {
-        let prev = self.2.insert(t.call_id.clone(), t.state);
-        if prev == Some(t.state) {
+        // Load can already include a later state than the first event in catch-up.
+        let prev = self.2.get(&t.call_id).copied();
+        if prev.is_some_and(|state| {
+            state == t.state
+                || state == TES::Running as i32 && t.state == TES::Pending as i32
+                || matches!(TES::try_from(state), Ok(TES::Ok | TES::Error | TES::Denied))
+        }) {
             return None;
         }
+        self.2.insert(t.call_id.clone(), t.state);
         let st = TES::try_from(t.state).unwrap_or_default();
         let status = match st {
             TES::Running => ToolCallStatus::InProgress,
@@ -3469,6 +3531,10 @@ mod tests {
                 )),
                 id: id.0.to_string(),
                 workdir: "/w".into(),
+                observed: Mutex::new((
+                    SessionMirror::default(),
+                    Updates("/w".into(), HashMap::new(), HashMap::new()),
+                )),
                 active: Mutex::new(Some(cancel.clone())),
                 idle: Arc::default(),
                 seen: AtomicU64::default(),
