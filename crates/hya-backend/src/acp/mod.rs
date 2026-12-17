@@ -1874,7 +1874,10 @@ fn completed_compaction(id: CompactionId, message: Option<&pb::MessageInfo>) -> 
 
 /// A provider error is being retried: tell the editor why the turn waits.
 fn retry_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
-    use hya_engine::core_kernel::kernel::round_retry::RoundRetry;
+    use hya_engine::core_kernel::kernel::round_retry::{BUNDLE, KIND, RoundRetry};
+    if x.bundle != BUNDLE || x.kind != KIND {
+        return None;
+    }
     let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
     let r = RoundRetry::parse(&x.bundle, &x.kind, &payload)?;
     let n = Notice::new(NoticeSeverity::Warning, r.summary());
