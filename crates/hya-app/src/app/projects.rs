@@ -1,10 +1,11 @@
 //! Project operations shared by the service adapters. Publish changes only
 //! after the store commits, and invalidate bindings only for changed roots.
+use super::vcs::Status;
 use hya_api::error::Code;
 use hya_domain::domain::ProjectId;
 use hya_session::store::application::ProjectAdministration;
 use hya_session::store::{Project, ProjectSummary};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use super::{HostControls, control::ApiError, service_storage::ServiceStorage};
 use crate::engine::{
@@ -102,6 +103,61 @@ impl<'a> Projects<'a> {
             self.controls.notify_projects_updated();
         }
         Ok((p, created))
+    }
+
+    pub async fn init_git(&self, id: ProjectId) -> Result<bool, ApiError> {
+        let project = self.require(id).await?;
+        let root = project
+            .roots
+            .first()
+            .map(PathBuf::from)
+            .ok_or_else(|| ApiError::internal("project has no roots"))?;
+        let vcs = self.controls.vcs.clone();
+        tokio::task::spawn_blocking(move || vcs.init_git(&root))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    }
+
+    pub async fn vcs_status(&self, workdir: PathBuf) -> Result<Status, ApiError> {
+        self.check_trust(&workdir.to_string_lossy())?;
+        let vcs = self.controls.vcs.clone();
+        tokio::task::spawn_blocking(move || vcs.status(&workdir))
+            .await
+            .map_err(|e| ApiError::internal(format!("read VCS status: {e}")))?
+    }
+
+    pub async fn vcs_diff(
+        &self,
+        workdir: PathBuf,
+        requested: &[String],
+    ) -> Result<String, ApiError> {
+        self.check_trust(&workdir.to_string_lossy())?;
+        let mut paths = Vec::new();
+        for p in requested.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if Path::new(p).components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(ApiError::invalid_argument(format!(
+                    "diff path must be relative to the repository: {p}"
+                )));
+            }
+            paths.push(p.to_owned());
+        }
+        let vcs = self.controls.vcs.clone();
+        tokio::task::spawn_blocking(move || vcs.diff(&workdir, &paths))
+            .await
+            .map_err(|e| ApiError::internal(format!("read VCS diff: {e}")))?
+    }
+
+    pub async fn apply_patch(&self, workdir: PathBuf, patch: String) -> Result<(), ApiError> {
+        self.check_trust(&workdir.to_string_lossy())?;
+        let vcs = self.controls.vcs.clone();
+        tokio::task::spawn_blocking(move || vcs.apply_patch(&workdir, &patch))
+            .await
+            .map_err(|e| ApiError::internal(format!("apply patch: {e}")))?
     }
 
     pub fn check_placement(&self, workdir: &str, roots: &[String]) -> Result<(), ApiError> {

@@ -79,6 +79,7 @@ pub struct HostControls {
     pub(crate) rules: Option<Arc<dyn super::control::PermissionsControl>>,
     catalog: super::control::CatalogUpdates,
     projects: tokio::sync::broadcast::Sender<()>,
+    pub(crate) vcs: Arc<dyn super::vcs::VersionControl>,
     child_session_pin: Option<ChildSessionPin>,
 }
 
@@ -90,6 +91,7 @@ impl HostControls {
             rules: None,
             catalog: super::control::CatalogUpdates::default(),
             projects: tokio::sync::broadcast::channel(64).0,
+            vcs: Arc::new(super::vcs::Git),
             child_session_pin: None,
         }
     }
@@ -104,6 +106,9 @@ impl HostControls {
     }
     pub fn rules(&self) -> Option<&dyn super::control::PermissionsControl> {
         self.rules.as_deref()
+    }
+    pub fn set_version_control(&mut self, vcs: Arc<dyn super::vcs::VersionControl>) {
+        self.vcs = vcs;
     }
     pub fn set_rules(&mut self, rules: Arc<dyn super::control::PermissionsControl>) {
         self.rules = Some(rules);

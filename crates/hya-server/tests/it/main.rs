@@ -266,3 +266,92 @@ async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
     service.finish_shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_version_control_is_shared_by_http_and_grpc() -> anyhow::Result<()> {
+    use hya_app::app::{
+        control::ApiError,
+        vcs::{Change, FileChange, Status, VersionControl},
+    };
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct ReadOnly(AtomicUsize);
+    impl VersionControl for ReadOnly {
+        fn status(&self, _: &Path) -> Result<Status, ApiError> {
+            Ok(Status {
+                branch: "external".into(),
+                head: String::new(),
+                files: vec![FileChange {
+                    path: "file".into(),
+                    status: Change::Added,
+                }],
+            })
+        }
+        fn diff(&self, _: &Path, paths: &[String]) -> Result<String, ApiError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(paths.join(" + "))
+        }
+    }
+
+    let vcs = Arc::new(ReadOnly::default());
+    let runtime = offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default())
+        .with_flags(RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        });
+    let app = PreparedServer::build(Journal::default(), runtime).await?;
+    let mut service = ServerRuntime::assemble(app, |b| b.with_version_control(vcs.clone()))?;
+    {
+        let state = service.app_state();
+        let (status, json) = get(state, "/v2/vcs?directory=/virtual").await?;
+        assert_eq!(status, StatusCode::OK);
+        let mut grpc = pb::project_client::ProjectClient::new(V2Grpc::new(state.clone()));
+        let worktree = grpc
+            .get_vcs_status(pb::GetVcsStatusRequest {
+                directory: "/virtual".into(),
+            })
+            .await?
+            .into_inner();
+        assert_eq!(worktree.branch, "external");
+        assert_eq!(worktree.dirty, 1);
+        assert_eq!(worktree.files[0].status, pb::VcsFileStatus::Added as i32);
+        assert_eq!(serde_json::to_value(worktree)?, json);
+
+        let (status, json) = get(state, "/v2/vcs/diff?directory=/virtual&paths=a&paths=b").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["diff"], "a + b");
+        let diff = grpc
+            .get_vcs_diff(pb::GetVcsDiffRequest {
+                directory: "/virtual".into(),
+                paths: vec![" a ".into(), "".into(), "b".into()],
+                raw: false,
+            })
+            .await?
+            .into_inner();
+        assert_eq!(serde_json::to_value(diff)?, json);
+        assert_eq!(
+            get(state, "/v2/vcs/diff?directory=/virtual&paths=../x")
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(vcs.0.load(Ordering::Relaxed), 2);
+        let error = grpc
+            .apply_patch(pb::ApplyPatchRequest {
+                directory: "/virtual".into(),
+                patch: "refuse".into(),
+            })
+            .await
+            .err()
+            .ok_or_else(|| {
+                anyhow::anyhow!("an omitted write must not use the local git adapter")
+            })?;
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    Ok(())
+}

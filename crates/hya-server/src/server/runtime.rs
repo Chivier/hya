@@ -1178,6 +1178,10 @@ impl AppStateBuilder {
         Arc::make_mut(&mut self.state.controls).bind_questions(rx, &self.handlers);
         self
     }
+    pub fn with_version_control(mut self, vcs: Arc<dyn crate::app::vcs::VersionControl>) -> Self {
+        Arc::make_mut(&mut self.state.controls).set_version_control(vcs);
+        self
+    }
     pub fn with_permissions_control(mut self, control: Arc<dyn PermissionsControl>) -> Self {
         Arc::make_mut(&mut self.state.controls).set_rules(control);
         self

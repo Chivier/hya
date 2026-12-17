@@ -103,6 +103,7 @@ pub mod tasks;
 #[cfg(test)]
 mod test_env;
 pub mod turns;
+pub mod vcs;
 
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
