@@ -13,6 +13,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
 async-trait.workspace = true
 # The read-priority scope only needs the runtime already used by tokio-util.
 tokio = { version = "1", features = ["rt"] }

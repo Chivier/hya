@@ -304,7 +304,7 @@ impl RelayHost {
     /// Snapshot current relay settings (and ephemeral key material if applicable)
     /// for seamless Tier 2 binary handoff over the owner-only control socket.
     #[must_use]
-    pub fn export_handoff_state(&self) -> Option<hya_handoff::RelayHandoffState> {
+    pub fn export_handoff_state(&self) -> Option<hya_session::handoff::RelayHandoffState> {
         let s = lock(&self.inner.shared);
         let settings = s.settings.as_ref()?;
         let ephemeral_identity_json = if settings.ephemeral || !s.persisted {
@@ -312,7 +312,7 @@ impl RelayHost {
         } else {
             None
         };
-        Some(hya_handoff::RelayHandoffState {
+        Some(hya_session::handoff::RelayHandoffState {
             proxy_url: settings.proxy_url.clone(),
             transport: match settings.transport {
                 Transport::Auto => "auto".into(),
@@ -328,7 +328,7 @@ impl RelayHost {
     /// Restore relay connection on the successor process using exported handoff state.
     pub async fn restore_handoff_state(
         &self,
-        state: hya_handoff::RelayHandoffState,
+        state: hya_session::handoff::RelayHandoffState,
     ) -> Result<RelayLink, RelayHostError> {
         let transport = match state.transport.as_str() {
             "grpc" => Transport::Grpc,

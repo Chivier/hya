@@ -1,4 +1,4 @@
-use hya_relay_profiles::Vault;
+use hya_relay_host::profiles::Vault;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{fs, io};
 

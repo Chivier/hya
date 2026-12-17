@@ -1701,7 +1701,6 @@ dependencies = [
  "hya-providers",
  "hya-relay-host",
  "hya-relay-net",
- "hya-relay-profiles",
  "hya-server",
  "hya-session",
  "hya-store",
@@ -1907,9 +1906,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "futures",
- "hya-database-paths",
  "hya-domain",
- "hya-handoff",
  "hya-install-layout",
  "hya-session",
  "hya-store",
@@ -1919,15 +1916,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "hya-database-paths"
-version = "0.0.0"
-dependencies = [
- "hex",
- "libc",
- "sha2",
 ]
 
 [[package]]
@@ -2004,23 +1992,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-handoff"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "hya-domain",
- "serde",
-]
-
-[[package]]
 name = "hya-install-layout"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "hex",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -2072,14 +2052,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "hya-native-v3-loader"
-version = "0.0.0"
-dependencies = [
- "hya-abi-v3-conformance",
- "hya-native-v3-host",
 ]
 
 [[package]]
@@ -2211,16 +2183,17 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chacha20poly1305",
  "ed25519-dalek",
  "futures",
  "hya-api",
- "hya-handoff",
  "hya-relay-net",
- "hya-relay-profiles",
+ "hya-session",
  "libc",
  "rand_core 0.9.5",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2274,19 +2247,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-relay-profiles"
-version = "0.0.0"
-dependencies = [
- "chacha20poly1305",
- "libc",
- "rand_core 0.9.5",
- "serde",
- "serde_json",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
 name = "hya-runtime-catalog"
 version = "0.0.0"
 dependencies = [
@@ -2325,7 +2285,6 @@ dependencies = [
  "hya-app",
  "hya-domain",
  "hya-engine",
- "hya-handoff",
  "hya-install-layout",
  "hya-relay-host",
  "hya-session",
@@ -2354,6 +2313,7 @@ dependencies = [
 name = "hya-session"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "futures",
  "hya-domain",
@@ -2386,8 +2346,8 @@ dependencies = [
  "futures-io",
  "hashbrown 0.17.1",
  "hashlink",
- "hya-database-paths",
  "hya-domain",
+ "hya-install-layout",
  "hya-session",
  "hya-sqlite-migrations",
  "hya-version",
@@ -2423,16 +2383,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
-]
-
-[[package]]
-name = "hya-tools"
-version = "0.0.0"
-dependencies = [
- "hya-code-mode",
- "hya-plugin-host",
- "hya-providers",
- "hya-tool-runtime",
 ]
 
 [[package]]

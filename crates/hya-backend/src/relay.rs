@@ -293,7 +293,7 @@ impl Bridge {
         );
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let sh = Arc::new(Shared {
-            session: hya_relay_profiles::random()?,
+            session: hya_relay_host::profiles::random()?,
             device,
             client,
             link,

@@ -1,4 +1,6 @@
 //! A relay room can serve an application protocol without Hya's HTTP or gRPC server.
+mod profiles;
+
 use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;

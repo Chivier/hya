@@ -32,7 +32,6 @@ hya-api = { workspace = true, features = ["client", "server"] }
 hya-app.workspace = true
 hya-domain.workspace = true
 hya-engine = { workspace = true }
-hya-handoff.workspace = true
 hya-install-layout.workspace = true
 hya-relay-host = { workspace = true, optional = true }
 hya-session.workspace = true

@@ -10,7 +10,7 @@ use std::time::Duration;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::store::{OwnerRunId, StoreError};
-use hya_database_paths::DatabasePaths;
+use hya_install_layout::database::DatabasePaths;
 
 pub(super) struct RuntimeOwnerState {
     paths: Option<DatabasePaths>,

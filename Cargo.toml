@@ -28,7 +28,6 @@ hya-bundle-package = { path = "crates/hya-bundle-package" }
 hya-bundle-registry = { path = "crates/hya-bundle-registry" }
 hya-bundle-trust = { path = "crates/hya-bundle-trust" }
 hya-daemon = { path = "crates/hya-daemon" }
-hya-database-paths = { path = "crates/hya-database-paths" }
 hya-domain = { path = "crates/hya-domain" }
 hya-engine = { path = "crates/hya-engine" }
 hya-native-v3-host = { path = "crates/hya-native-v3-host" }
@@ -38,13 +37,11 @@ hya-proto-build = { path = "crates/hya-proto-build" }
 hya-protojson = { path = "crates/hya-protojson" }
 hya-relay-host = { path = "crates/hya-relay-host" }
 hya-relay-net = { path = "crates/hya-relay-net" }
-hya-relay-profiles = { path = "crates/hya-relay-profiles" }
 hya-runtime-catalog = { path = "crates/hya-runtime-catalog" }
 hya-session = { path = "crates/hya-session" }
 hya-sqlite-migrations = { path = "crates/hya-sqlite-migrations" }
 hya-server = { path = "crates/hya-server" }
 hya-store = { path = "crates/hya-store" }
-hya-handoff = { path = "crates/hya-handoff" }
 hya-install-layout = { path = "crates/hya-install-layout" }
 hya-model = { path = "crates/hya-model" }
 hya-tool-runtime = { path = "crates/hya-tool-runtime" }

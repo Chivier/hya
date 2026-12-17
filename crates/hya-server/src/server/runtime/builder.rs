@@ -102,7 +102,7 @@ impl AppState {
                 replacement_url: Arc::new(Mutex::new(None)),
                 tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
                 tui_web_build_id: Arc::new(Mutex::new(compute_tui_web_build_id())),
-                draining_peers: Arc::new(hya_handoff::LocalOnly),
+                draining_peers: Arc::new(hya_session::handoff::LocalOnly),
                 server_gen_updates: broadcast::channel(16).0,
                 session_gen_updates: broadcast::channel(256).0,
                 session_handoffs: broadcast::channel(256).0,
@@ -155,7 +155,7 @@ impl AppStateBuilder {
         pub fn with_registry_control(c: Arc<dyn RegistryControl>) => registry_control = Some(c);
         pub fn with_instance_id(id: String) => instance_id = id;
         pub fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
-        pub fn with_draining_peers(p: Arc<dyn hya_handoff::PeerDirectory>) => draining_peers = p;
+        pub fn with_draining_peers(p: Arc<dyn hya_session::handoff::PeerDirectory>) => draining_peers = p;
     }
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
         let s = &mut self.state;

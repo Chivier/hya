@@ -130,7 +130,7 @@ async fn independent_transports_share_only_the_supplied_application() -> anyhow:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
     use hya_domain::domain::SessionId;
-    use hya_handoff::{DrainPins, DrainingPeer, PeerDirectory, ReloadUnpinResult};
+    use hya_session::handoff::{DrainPins, DrainingPeer, PeerDirectory, ReloadUnpinResult};
     use std::sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},

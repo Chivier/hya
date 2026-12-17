@@ -35,7 +35,6 @@ enum Host {
     Relay,
     Transport,
     Application,
-    Compatibility,
 }
 
 impl Host {
@@ -54,7 +53,6 @@ impl Host {
             ),
             Services => matches!(dependency, Base | Support | Package),
             Application => matches!(dependency, Base | Contracts | Package | Engine | Adapters),
-            Compatibility => matches!(dependency, Contracts | Adapters),
         }
     }
 }
@@ -79,7 +77,6 @@ impl Place {
             (Place::Domain | Place::Protocol, _) => false,
             (Place::NativeWire, Place::Domain | Place::Protocol) => true,
             (Place::BundleSdk, Place::NativeWire) | (Place::RepoTooling, _) => true,
-            (Place::Entry, Place::Host(Host::Compatibility)) => false,
             (
                 Place::Entry,
                 Place::Host(_)
@@ -94,7 +91,6 @@ impl Place {
             (Place::Host(_), Place::Domain) => true,
             (Place::Host(Host::Support), Place::Protocol) => true,
             (Place::Host(Host::Adapters), Place::NativeWire | Place::Ring(1)) => true,
-            (Place::Host(Host::Compatibility), Place::Conformance) => true,
             (Place::Conformance, Place::NativeWire | Place::Ring(1)) => true,
             (Place::Conformance, _) | (_, Place::Conformance) => false,
             (Place::Host(Host::Relay | Host::Transport), Place::Ring(2)) => true,

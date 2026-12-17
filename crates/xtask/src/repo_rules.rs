@@ -47,18 +47,14 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
         "hya-backend",
-        "hya-database-paths",
         "hya-daemon",
         "hya-domain",
         "hya-engine",
-        "hya-handoff",
         "hya-install-layout",
         "hya-native-v3-host",
-        "hya-native-v3-loader",
         "hya-native-v3-transport",
         "hya-relay-host",
         "hya-relay-net",
-        "hya-relay-profiles",
         "hya-session",
         "hya-sqlite-migrations",
         "hya-store",
@@ -72,7 +68,6 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-plugin-host",
         "hya-plugin-wire",
         "hya-providers",
-        "hya-tools",
         "hya-version",
     ] {
         let m = toml_file(&format!("crates/{crate_name}/Cargo.toml"));
@@ -192,7 +187,6 @@ fn core_crates_do_not_build_the_native_transport() {
         "hya-plugin-host",
         "hya-plugin-wire",
         "hya-providers",
-        "hya-tools",
         "hya-daemon",
         "hya-engine",
         "hya-runtime-catalog",
@@ -210,7 +204,6 @@ fn core_crates_do_not_build_the_native_transport() {
                         "hya-native-v3-wire"
                             | "hya-native-v3-host"
                             | "hya-native-v3-transport"
-                            | "hya-native-v3-loader"
                             | "hya-abi-v3-conformance"
                             | "hya-bundle-sdk"
                             | "hya-backend"
@@ -229,15 +222,13 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
         "hya-engine",
         "hya-runtime-catalog",
         "hya-native-v3-host",
-        "hya-native-v3-loader",
         "hya-native-v3-transport",
     ] {
         for dependency in normal_dependencies(package) {
             assert!(
                 !matches!(
                     dependency.as_str(),
-                    "hya-tools"
-                        | "hya-builtins"
+                    "hya-builtins"
                         | "png"
                         | "gif"
                         | "image-webp"
@@ -272,12 +263,11 @@ fn catalog_binding_has_no_turn_or_session_dependencies() {
 #[test]
 fn session_contracts_and_runtime_build_without_sqlite() {
     for package in [
-        "hya-database-paths",
+        "hya-install-layout",
         "hya-engine",
         "hya-runtime-catalog",
         "hya-session",
         "hya-native-v3-host",
-        "hya-native-v3-loader",
         "hya-native-v3-transport",
         "hya-daemon",
     ] {
@@ -309,7 +299,6 @@ fn packages_and_catalogs_are_separate_from_the_database() {
         "hya-engine",
         "hya-runtime-catalog",
         "hya-native-v3-host",
-        "hya-native-v3-loader",
         "hya-native-v3-transport",
         "hya-bundle-catalog",
     ] {
@@ -337,7 +326,7 @@ fn adapters_build_without_their_siblings() {
     for package in implementations {
         for dependency in normal_dependencies(package) {
             assert!(
-                !implementations.contains(&dependency.as_str()) && dependency != "hya-tools",
+                !implementations.contains(&dependency.as_str()),
                 "{package} depends on {dependency}"
             );
         }
@@ -349,7 +338,6 @@ fn adapters_build_without_their_siblings() {
             "plugin messages depend on {dep}"
         );
     }
-    assert!(!normal_dependencies("hya-backend").contains("hya-tools"));
 }
 
 #[test]
@@ -391,7 +379,6 @@ fn package_registry_does_not_load_packages_or_open_a_session_store() {
                     | "hya-runtime-catalog"
                     | "hya-native-v3-host"
                     | "hya-native-v3-transport"
-                    | "hya-native-v3-loader"
                     | "hya-session"
                     | "hya-store"
                     | "hya-tool-runtime"
@@ -493,7 +480,6 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
                 ("native-v3", "hya-native-v3-transport"),
                 ("native-v3", "hya-native-v3-wire"),
                 ("relay", "hya-relay-host"),
-                ("relay", "hya-relay-profiles"),
                 ("relay", "hya-relay-net"),
             ] {
                 let included = selected
@@ -516,15 +502,13 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
             assert!(
                 !matches!(
                     name,
-                    "hya-native-v3-loader"
-                        | "hya-native-v3-host"
+                    "hya-native-v3-host"
                         | "hya-native-v3-transport"
                         | "hya-native-v3-wire"
                         | "hya-abi-v3-conformance"
                         | "hya-code-mode"
                         | "hya-builtins"
                         | "hya-relay-host"
-                        | "hya-relay-profiles"
                         | "hya-relay-net"
                         | "rquickjs"
                         | "rquickjs-sys"
@@ -536,11 +520,11 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
 }
 
 #[test]
-fn handoff_contracts_need_only_domain_values() {
-    for name in normal_dependencies("hya-handoff") {
+fn session_and_handoff_contracts_need_only_domain_values() {
+    for name in normal_dependencies("hya-session") {
         assert!(
             !name.starts_with("hya-") || name == "hya-domain",
-            "unexpected handoff dependency {name}"
+            "unexpected session dependency {name}"
         );
     }
 }
@@ -563,11 +547,10 @@ fn relay_host_accepts_streams_without_application_or_server() {
                     name,
                     "hya-api"
                         | "hya-domain"
-                        | "hya-handoff"
+                        | "hya-session"
                         | "hya-protojson"
                         | "hya-relay-host"
                         | "hya-relay-net"
-                        | "hya-relay-profiles"
                 ),
                 "relay host pulled in {name}"
             );
@@ -575,10 +558,7 @@ fn relay_host_accepts_streams_without_application_or_server() {
     }
     let packages = &crate::metadata::workspace().packages;
     let server = packages.iter().find(|p| p.name == "hya-server").unwrap();
-    for pkg in packages
-        .iter()
-        .filter(|p| matches!(p.name.as_str(), "hya-relay-net" | "hya-relay-profiles"))
-    {
+    for pkg in packages.iter().filter(|p| p.name == "hya-relay-net") {
         assert!(
             !server
                 .dependencies
@@ -600,7 +580,6 @@ fn server_is_independent_of_the_executable_daemon_and_sqlite() {
                 name,
                 "hya-backend"
                     | "hya-daemon"
-                    | "hya-database-paths"
                     | "hya-store"
                     | "hya-bundle-registry"
                     | "hya-sqlite-migrations"
@@ -623,13 +602,11 @@ fn application_bootstrap_is_independent_of_transport_daemon_and_databases() {
                 "hya-backend"
                     | "hya-relay-host"
                     | "hya-relay-net"
-                    | "hya-relay-profiles"
                     | "axum"
                     | "hya-store"
                     | "hya-daemon"
                     | "hya-bundle-registry"
                     | "hya-sqlite-migrations"
-                    | "hya-database-paths"
                     | "libsqlite3-sys"
                     | "rusqlite"
             ) && !name.starts_with("sqlx"),
@@ -646,10 +623,9 @@ fn application_bootstrap_is_independent_of_transport_daemon_and_databases() {
 }
 
 #[test]
-fn native_loader_is_assembled_outside_the_engine() {
+fn native_host_and_conformance_are_assembled_outside_the_engine() {
     for package in [
         "hya-native-v3-host",
-        "hya-native-v3-loader",
         "hya-native-v3-transport",
         "hya-abi-v3-conformance",
     ] {
@@ -663,10 +639,6 @@ fn native_loader_is_assembled_outside_the_engine() {
                 "hya-native-v3-transport",
                 "hya-tool-runtime",
             ][..],
-        ),
-        (
-            "hya-native-v3-loader",
-            &["hya-native-v3-host", "hya-abi-v3-conformance"][..],
         ),
         (
             "hya-backend",
@@ -701,9 +673,7 @@ fn native_transport_is_shared_without_building_the_other_consumer() {
         } else {
             "hya-abi-v3-conformance"
         };
-        for dependency in [forbidden, "hya-native-v3-loader"] {
-            assert!(!deps.contains(dependency), "{root} pulled in {dependency}");
-        }
+        assert!(!deps.contains(forbidden), "{root} pulled in {forbidden}");
     }
     for dep in normal_dependencies("hya-native-v3-transport") {
         assert!(

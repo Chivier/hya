@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_database_paths::{DatabasePaths, database_paths};
+use hya_install_layout::database::{DatabasePaths, database_paths};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

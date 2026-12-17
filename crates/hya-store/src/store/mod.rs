@@ -79,8 +79,8 @@ use session_index::SessionSummaryIndex;
 use sqlx::{Connection as _, Row, SqliteConnection};
 
 pub use handle::SessionStore;
-pub use hya_database_paths::{DatabasePaths, database_paths, validate_database_arg};
 pub use hya_domain::domain::OwnerRunId;
+pub use hya_install_layout::database::{DatabasePaths, database_paths, validate_database_arg};
 pub use hya_session::store::{
     AgentEffortPreference, AgentModelPreference, BundleClaim, BundleStateEntry, ClaimRequest,
     FileBlob, GuardedAppend, INTERRUPTED_REASON, InterruptedTurnRecovery, ModelEffortPreference,

@@ -3,7 +3,7 @@ use super::{DrainClient, DrainingPeerHandle, DrainingPeers};
 use anyhow::Result;
 use async_trait::async_trait;
 use hya_domain::domain::SessionId;
-use hya_handoff::{DrainPins, DrainingPeer, PeerDirectory, ReloadUnpinResult};
+use hya_session::handoff::{DrainPins, DrainingPeer, PeerDirectory, ReloadUnpinResult};
 use std::sync::Arc;
 
 #[async_trait]

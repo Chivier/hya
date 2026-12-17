@@ -23,6 +23,7 @@
 //!             └── lib/hya/...
 //! ```
 
+pub mod database;
 mod gc;
 mod leases;
 mod manifest;

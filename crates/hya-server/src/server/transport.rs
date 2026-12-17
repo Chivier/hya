@@ -70,7 +70,7 @@ pub struct Server(Arc<Routes>);
 struct Routes {
     router: Router,
     grpc: GrpcHostGuard<V2Grpc>,
-    draining_peers: Arc<dyn hya_handoff::PeerDirectory>,
+    draining_peers: Arc<dyn hya_session::handoff::PeerDirectory>,
 }
 
 impl Server {

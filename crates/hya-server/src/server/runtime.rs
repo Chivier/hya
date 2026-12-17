@@ -45,10 +45,10 @@ pub(super) type SharedState = Arc<ServerState>;
 /// Resolve the current client when a child starts or a terminal exits.
 /// Keeping only this slot alive does not retain the server or engine.
 #[derive(Clone, Default)]
-pub(super) struct DrainSlot(Arc<Mutex<Option<Arc<dyn hya_handoff::DrainPins>>>>);
+pub(super) struct DrainSlot(Arc<Mutex<Option<Arc<dyn hya_session::handoff::DrainPins>>>>);
 
 impl DrainSlot {
-    pub(super) fn client(&self) -> Option<Arc<dyn hya_handoff::DrainPins>> {
+    pub(super) fn client(&self) -> Option<Arc<dyn hya_session::handoff::DrainPins>> {
         lock(&self.0).clone()
     }
 }
@@ -103,7 +103,7 @@ pub struct ServerState {
     pub(crate) replacement_url: Arc<Mutex<Option<String>>>,
     pub tui_build_id: Arc<Mutex<String>>,
     pub tui_web_build_id: Arc<Mutex<String>>,
-    pub(crate) draining_peers: Arc<dyn hya_handoff::PeerDirectory>,
+    pub(crate) draining_peers: Arc<dyn hya_session::handoff::PeerDirectory>,
     pub(crate) server_gen_updates: broadcast::Sender<hya_api::v2::ServerGenerationAvailable>,
     pub(crate) session_gen_updates:
         broadcast::Sender<(SessionId, hya_api::v2::SessionGenerationChanged)>,
@@ -237,7 +237,7 @@ impl ServerState {
         &self,
         drain_url: String,
         replacement_url: String,
-        client: Arc<dyn hya_handoff::DrainPins>,
+        client: Arc<dyn hya_session::handoff::DrainPins>,
     ) {
         *lock(&self.drain_url) = Some(drain_url);
         *lock(&self.replacement_url) = Some(replacement_url);
@@ -260,7 +260,7 @@ impl ServerState {
         });
     }
     #[must_use]
-    pub(crate) fn drain_client(&self) -> Option<Arc<dyn hya_handoff::DrainPins>> {
+    pub(crate) fn drain_client(&self) -> Option<Arc<dyn hya_session::handoff::DrainPins>> {
         self.drain.client()
     }
     #[must_use]
@@ -342,7 +342,7 @@ impl ServerState {
     }
     /// The handoff route may outlive this application. Deliver committed
     /// envelopes only while the application is alive.
-    pub fn delegated_publisher(&self) -> hya_handoff::EnvelopePublisher {
+    pub fn delegated_publisher(&self) -> hya_session::handoff::EnvelopePublisher {
         let engine = Arc::downgrade(&self.engine);
         Arc::new(move |envelopes| {
             if let Some(engine) = engine.upgrade() {

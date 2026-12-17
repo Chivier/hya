@@ -34,7 +34,7 @@ const LOG_TARGET: &str = "hya_backend::daemon_handoff";
 
 // --- DrainingPeers Registry (on $G_{new}$) ---
 
-pub use hya_handoff::EnvelopePublisher;
+pub use hya_session::handoff::EnvelopePublisher;
 
 /// Handle to one live draining predecessor server process ($G_{old}$) connected to $G_{new}$.
 pub struct DrainingPeerHandle {

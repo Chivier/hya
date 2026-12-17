@@ -42,7 +42,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-api` | Contract (`r2`) | Generated `proto/hya/v2` types, error table, `tonic` gRPC stubs, and the `hya_api::sdk` Rust HTTP/SSE client + `SessionMirror`. |
 | `crates/hya-version` | Host (`base`) | Build metadata, session handoff versions, release constants and per-user paths. |
 | `crates/hya-model` | Host (`base`) | Model requests, provider interfaces, routing and shared catalog values. |
-| `crates/hya-session` | Host (`base`) | Session log, projection, replay, host and application storage contracts. |
+| `crates/hya-session` | Host (`base`) | Session log, projection, replay, storage contracts, predecessor lookup and handoff pins. |
 | `crates/hya-bundle-catalog` | Host (`contracts`) | Prepared manifests, runtime decoding, bundle selection and verified profile snapshots. |
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
 | `crates/hya-tool-runtime` | Host (`contracts`) | Tool registry, permissions, project scopes, jobs, deadlines and host capabilities. |
@@ -55,19 +55,14 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-plugin-host` | Host (`adapters`) | MCP, plugin processes and JSON-RPC. |
 | `crates/hya-providers` | Host (`adapters`) | HTTP and process provider implementations, codecs and transport retries. |
 | `crates/hya-bundle-trust` | Host (`support`) | Package signatures, Sigstore verification and official package policy. |
-| `crates/hya-database-paths` | Host (`support`) | Database and associated control paths shared by the daemon and store. |
-| `crates/hya-install-layout` | Host (`support`) | Release directories, installation leases and cleanup. |
+| `crates/hya-install-layout` | Host (`support`) | Release directories, installation leases, cleanup and shared database paths. |
 | `crates/hya-relay-net` | Host (`support`) | Relay tunnel, proxy and bridge transport. |
-| `crates/hya-relay-profiles` | Host (`support`) | Local profile storage shared by the CLI and relay host. No network or generated protocol dependency. |
-| `crates/hya-relay-host` | Host (`relay`) | Registration, identity, device rooms, stream admission and handoff, independent of the application and HTTP server. |
+| `crates/hya-relay-host` | Host (`relay`) | Registration, local profile storage, identity, device rooms, stream admission and handoff, independent of the application and HTTP server. |
 | `crates/hya-sqlite-migrations` | Host (`support`) | SQLite migration mechanics shared by independent schemas. |
 | `crates/hya-bundle-registry` | Host (`services`) | Installed package database, profile overrides, verification and installation plans. |
-| `crates/hya-handoff` | Host (`base`) | Live predecessor lookup, session and PTY pins, delegated events and Relay handoff values. |
 | `crates/hya-daemon` | Host (`handoff`) | Discovery and cross-version handoff protocol. |
 | `crates/hya-store` | Host (`services`) | Single-writer SQLite session log and its storage capability implementations. |
 | `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and native generations. |
-| `crates/hya-native-v3-loader` | Host (`compatibility`) | Combined native loading and conformance exports for existing callers. |
-| `crates/hya-tools` | Host (`compatibility`) | Compatibility re-exports for callers using the former tool and provider paths. |
 | `crates/hya-server` | Host (`transport`) | HTTP, gRPC, PTY and Relay over a prepared application, with optional host controls. |
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
@@ -84,8 +79,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 checks direct dependencies, including target-specific and build dependencies.
 Peers in the same host role compile independently. `hya-backend` assembles the
 application with both databases, the handoff client and the server. Keep new
-callers on the specific implementation crates. `hya-tools` remains a compatibility
-facade for external callers.
+callers on the specific implementation crates.
 
 Run `cargo test -p xtask --bin xtask -- repo_rules boundary` when changing
 these seams. The workspace cycle check combines renamed, optional, target,
@@ -106,7 +100,7 @@ glob imports, expanded macros, method calls or type aliases.
 - To edit providers without running a session engine, implement `hya_app::app::provider_control::ProviderCatalogHost`. Pass the host, provider kinds and a config file path to `ProviderManager::with_host`. Return the router and catalog from one generation in `snapshot`. Replace both together in `publish` and mark cached bindings stale in `invalidate_catalog_inputs`. Initialize the host from the same configuration before constructing the manager. An unchanged file does not trigger a reload. See `provider_edits_publish_to_an_independent_host` in `crates/hya-app/tests/it/main.rs`. Existing engines can use `ProviderManager::new`.
 - Configuration reads resolve relative model and permission files against the layer that set each path. Provider startup retains negotiated bundle hosts for the first refresh. A catalog reader keeps its generation alive during replacement.
 - To serve an existing relay tunnel with a different service, implement `hya_relay_host::relay_host::StreamService`. Keep a strong `Arc<dyn StreamService>` and call `host.set_service(Arc::downgrade(&service))`. Device rooms inherit a weak reference. Treat every stream as remote, including legacy streams without a principal. For a paired stream enforce the grant and cancellation for the lifetime of the request. The standard HTTP server performs this binding with `host.set_service(&server)`.
-- A standalone server uses `hya_handoff::LocalOnly`. To support rolling upgrades, pass a `PeerDirectory` to `AppStateBuilder::with_draining_peers` and supply `DrainPins` when calling `mark_draining` on the predecessor. The CLI uses the daemon adapters. The server does not start a daemon or read its discovery database.
+- A standalone server uses `hya_session::handoff::LocalOnly`. To support rolling upgrades, pass a `PeerDirectory` to `AppStateBuilder::with_draining_peers` and supply `DrainPins` when calling `mark_draining` on the predecessor. The CLI uses the daemon adapters. The server does not start a daemon or read its discovery database.
 - The host can override local Git operations with `AppStateBuilder::with_version_control`. Implement the synchronous `hya_app::app::vcs::VersionControl` methods that the host supports. The project service runs them on blocking workers and checks checkout trust for status, diff and patch requests. It validates diff paths before dispatch. Omitted operations return `unavailable` and never run a local Git command.
 - For session queries, keep one `session_reader::SessionIndex` per host. Use `SessionReader::new(&sessions, &index)` to get or list sessions. Call `index.forget_sessions` on removal or handoff. Only callers that need cross-process ownership supply a `SessionOwner` via `with_owner`. The owner receives live status after projection lookup. The application refreshes activity, generation and descendant costs on every read.
 - Pass an `InstalledSource` to `resolve_runtime` or `offline_runtime`. The default supplies no installed bundles. `InstalledSource::reader` accepts a verified catalog reader. `InstalledSource::file` takes a primary path, extra watched files and an opener. Return the profile decisions, package records and generation in one consistent snapshot. The backend supplies the SQLite reader and watches its WAL.
@@ -179,8 +173,7 @@ compile independently. Use `hya_native_v3_host::tool_loader` for native
 integration. The application binds bundle identity, host services and lifetime
 to each loaded generation. Use `hya_abi_v3_conformance::conformance` for
 supervised library checks. Both depend on `hya-native-v3-transport` and
-can be built separately. Existing callers can still use the combined
-`hya_native_v3_loader::tool_loader` and `hya_backend::tool_loader` paths.
+can be built separately. The CLI combines the two in `hya_backend::tool_loader`.
 
 For host operations, define the narrow capability in
 `crates/hya-tool-runtime/src/tool/host_runtime/ports.rs`. Implement it under

@@ -12,7 +12,7 @@ use super::session_placement::{PlacementFeed, SessionPlacementObserver};
 use super::write_queue::WriteQueue;
 use super::write_routing::WriterHandoffState;
 use super::{OwnerRunId, StoreError};
-use hya_database_paths::DatabasePaths;
+use hya_install_layout::database::DatabasePaths;
 
 #[derive(Clone, Debug)]
 pub(super) struct MemoryFallbackInfo {

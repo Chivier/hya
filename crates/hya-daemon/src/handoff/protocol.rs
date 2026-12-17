@@ -83,7 +83,7 @@ pub fn advertised_capabilities() -> Vec<String> {
         .map(|cap| (*cap).to_owned())
         .collect()
 }
-pub use hya_handoff::{RelayHandoffState, ReloadUnpinResult};
+pub use hya_session::handoff::{RelayHandoffState, ReloadUnpinResult};
 
 /// Kind of file descriptor sent alongside [`ControlResponse::HandoffAccepted`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

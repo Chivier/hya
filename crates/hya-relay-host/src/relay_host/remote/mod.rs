@@ -1,6 +1,7 @@
 //! One independently revocable room per device grant. Invitation connectors
 //! terminate here, never in the HTTP router. Only activated grants survive restart.
 use super::{address::parse_proxy_url, identity::RelayIdentity};
+use crate::profiles::Vault;
 use crate::relay_net::{
     device::{self, IdentityProvider, Ready, Ticket, Verified, now},
     link::RelayLink,
@@ -9,7 +10,6 @@ use crate::relay_net::{
 use anyhow::{Context as _, Result, anyhow, ensure};
 use futures::future::BoxFuture;
 use hya_api::v2 as pb;
-use hya_relay_profiles::Vault;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Weak};
 use std::{
