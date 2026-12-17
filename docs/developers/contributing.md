@@ -158,6 +158,10 @@ restrict a listener to the loopback interface.
 Exercise the smallest builds in isolation with
 `cargo test -p hya-app --no-default-features` and
 `cargo test -p hya-server --no-default-features` in separate invocations.
+Run `cargo test -p hya-app --no-default-features --features native-v3` to
+exercise native hooks without the standard tools. This build uses test-only
+read and write tools. The default build exercises the same hooks with the
+actual filesystem tools.
 
 ### Where should my change go?
 

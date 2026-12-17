@@ -761,6 +761,9 @@ class WorkflowTests(unittest.TestCase):
         for package in ("hya-app", "hya-server"):
             cmds = [cmd for _, cmd in commands([f"crates/{package}/src/lib.rs"])]
             self.assertTrue(any(f"cargo test -p {package} --no-default-features" in cmd for cmd in cmds))
+        app = [cmd for _, cmd in commands(["crates/hya-app/src/app/native_v3_tests.rs"])]
+        self.assertTrue(any("cargo test -p hya-app --no-default-features --features native-v3" in cmd
+                            for cmd in app))
         self.assertTrue(any("cargo test -p hya-bundle-catalog --all-features" in cmd
                             for _, cmd in commands(["crates/hya-bundle-catalog/src/bundle/tool_descriptor.rs"])))
         codec = "crates/hya-native-v3-wire/src/codec.rs"

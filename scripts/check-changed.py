@@ -145,6 +145,10 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
         if crate in {"hya-app", "hya-server"}:
             out.append((".", f"cargo test -p {crate} --no-default-features && cargo clippy -p {crate} --no-default-features --all-targets -- -D warnings"))
+        if crate == "hya-app":
+            # Native hook tests must work without the standard tool executors.
+            flags = "--no-default-features --features native-v3"
+            out.append((".", f"cargo test -p {crate} {flags} && cargo clippy -p {crate} {flags} --all-targets -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f or f.startswith("packages/")
            for f in files):
         out.append((".", "cargo test -p xtask --bin xtask -- repo_rules boundary"))
