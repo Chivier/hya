@@ -7,6 +7,7 @@ use hya_bus::wire::{
     handshake::{DescribeResponse, Registration, registration},
 };
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+#[path = "../../../../../tests/fixtures/bus_contract.rs"]
 mod contract;
 
 struct Basic;
@@ -61,9 +62,9 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
         let text = std::str::from_utf8(&msg.payload).map_err(|_| STATUS_INVALID_ARGUMENT)?;
         if let Some(marker) = text.strip_prefix("slow:") {
             let path = std::path::Path::new(marker);
-            std::fs::write(path, "running").unwrap();
+            std::fs::write(path, "running").map_err(|_| STATUS_INTERNAL)?;
             std::thread::sleep(std::time::Duration::from_millis(350));
-            std::fs::write(path, "drained").unwrap();
+            std::fs::write(path, "drained").map_err(|_| STATUS_INTERNAL)?;
         }
         Ok(Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,

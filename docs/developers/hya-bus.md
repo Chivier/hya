@@ -139,7 +139,7 @@ let output = report.payload;
 
 The session, deadline and cancellation come from the host. A zero deadline inherits the current run budget. The consumer's first step supplies an exact invocation and its payload. The host checks the schema digest and uses the same authenticated directory, session binding, provider selection and Execute operation as ordinary Invoke. Only a successful response reaches the consumer's second step. The host returns the actual provider and revision alongside the output bytes. The consumer cannot substitute its own identity for either participant.
 
-Existing CLI commands continue to use Run. A peer without the optional binary slot or registered handle rejects an explicit binary request. Never retry through Run on an arbitrary error. Use Run for workflows that need discovery, chained calls, I/O or access to a CallContext. A provider can keep its existing Execute implementation. See the [consumer fixture](../../crates/hya-app/tests/fixtures/bus/client.rs) and [host integration test](../../crates/hya-app/tests/fixtures/bus/roundtrip.rs).
+Existing CLI commands continue to use Run. A peer without the optional binary slot or registered handle rejects an explicit binary request. Never retry through Run on an arbitrary error. Use Run for workflows that need discovery, chained calls, I/O or access to a CallContext. A provider can keep its existing Execute implementation. See the [consumer fixture](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs) and [host integration test](../../crates/hya-app/tests/fixtures/bus/roundtrip.rs).
 
 ### Costs of a JSON driver call
 
@@ -162,9 +162,9 @@ Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_cha
 
 A cached service linked by a Hook registration's `health_service_handle` to an Observe interest loads during preparation. Its normal START runs before publication so that its conduit can receive the first event. Unbound observers and unrelated services keep their existing lazy loading behavior.
 
-The repository contains working examples in `crates/hya-app/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
+The repository contains working examples in `crates/hya-abi-v3-conformance/tests/fixtures/bus` and the integration harness in `crates/hya-app/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
 
 ```sh
-cargo build --locked -p hya-app --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
+cargo build --locked -p hya-app -p hya-abi-v3-conformance --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
 cargo test --locked -p hya-app --lib hya_bus_driver_discovers_then_invokes_across_refresh
 ```

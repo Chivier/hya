@@ -3,8 +3,8 @@
 //! every policy, binding, retirement and provider decision.
 use std::sync::Arc;
 
-use super::super::{Peer, rpc_error};
 use super::{BusContext, Directory};
+use crate::app::native_rpc::{Peer, rpc_error};
 use crate::engine::hya_bus::MAX_PAYLOAD;
 use crate::tool::host_runtime::{BinaryDriverReport, BinaryDriverRequest, HostError};
 use hya_native_v3_wire::ffi::{STATUS_DEADLINE_EXCEEDED, STATUS_UNIMPLEMENTED};

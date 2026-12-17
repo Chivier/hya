@@ -1,32 +1,19 @@
 //! hya-bus transport boundary. No directory or business codec lives here.
 mod binary;
 mod provider;
-pub(crate) use provider::offers;
+pub(crate) use provider::{Generation, offers};
 
 use std::sync::{Arc, Weak};
 
-use crate::engine::hya_bus::{self as bus, Error, Spec};
+use crate::engine::hya_bus::{self as bus, Error};
 use crate::tool_loader::{BusContext, BusHost};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::{
-    ffi::*,
-    rpc::CallError,
-    wire::{self as w, host as h},
-};
+use hya_native_v3_wire::{ffi::*, rpc::CallError, wire::host as h};
 
-use super::{AppHostRuntime, LazyLoaded};
+use crate::app::host_runtime::AppHostRuntime;
+use crate::app::native_rpc::LazyLoaded;
 
-use crate::app::native_generation::bus::read_spec;
-
-fn write_spec(s: Spec) -> w::CapabilitySpec {
-    w::CapabilitySpec {
-        namespace: s.namespace,
-        operation: s.operation,
-        major: s.major,
-        revision: s.revision,
-        schema_sha256: s.schema_sha256.to_vec(),
-    }
-}
+use crate::app::native_generation::bus::{read_spec, write_spec};
 
 fn public(row: bus::Match) -> h::CapabilityMatch {
     h::CapabilityMatch {

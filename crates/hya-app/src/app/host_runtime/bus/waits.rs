@@ -12,6 +12,11 @@ pub(in crate::app) struct Waits(Mutex<HashMap<u64, HashMap<u64, usize>>>);
 pub(in crate::app) struct Edge<'a>(&'a Waits, u64, u64);
 
 impl Waits {
+    #[cfg(test)]
+    pub(in crate::app) fn is_empty(&self) -> bool {
+        lock(&self.0).is_empty()
+    }
+
     pub(in crate::app) fn enter(&self, caller: u64, provider: u64) -> Result<Edge<'_>, Error> {
         let mut graph = lock(&self.0);
         if caller == provider {

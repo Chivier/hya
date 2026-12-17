@@ -80,11 +80,23 @@ async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation()
                 .unwrap(),
             br#"{"normalized":"ok"}"#
         );
+        let old = Arc::downgrade(generation);
         generation.stop_services().await;
+        assert_eq!(invoke(Vec::new()).await, Err(Error::Unavailable));
+        assert!(generation.loaded.bus.drained());
+        assert!(generation.services.iter().all(|s| s.leases_drained()));
+        assert!(f.host.bus.waits.is_empty());
         let report = generation.loaded.get_if_loaded().unwrap().shutdown().await;
         assert_eq!(report.finish_status, Some(STATUS_OK));
         assert!(report.service_errors.is_empty());
         assert_eq!((report.leaked_handles, report.leaked_slabs), (0, 0));
+        // An indexed endpoint may stay pinned, but cannot own or revive the old peer.
+        drop(source);
+        assert!(old.upgrade().is_none());
+        assert_eq!(invoke(Vec::new()).await, Err(Error::Unavailable));
+        eprintln!(
+            "{encoding:?}: zero remaining service leases, executions, activations, wait edges, handles, slabs and retired generations"
+        );
     }
 }
 

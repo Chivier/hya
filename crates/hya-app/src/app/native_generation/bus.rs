@@ -6,6 +6,16 @@ use hya_native_v3_wire::{
 };
 use std::collections::HashSet;
 
+pub(in crate::app) fn write_spec(s: Spec) -> w::CapabilitySpec {
+    w::CapabilitySpec {
+        namespace: s.namespace,
+        operation: s.operation,
+        major: s.major,
+        revision: s.revision,
+        schema_sha256: s.schema_sha256.to_vec(),
+    }
+}
+
 pub(in crate::app) fn read_spec(s: w::CapabilitySpec) -> Result<Spec, Error> {
     let spec = Spec {
         namespace: s.namespace,

@@ -9,6 +9,7 @@ use hya_bus::wire::{
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[path = "../../../../../tests/fixtures/bus_contract.rs"]
 mod contract;
 
 struct Localized(AtomicBool);

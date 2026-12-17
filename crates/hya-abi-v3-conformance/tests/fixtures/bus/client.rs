@@ -9,6 +9,7 @@ use hya_bus::wire::{
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router, bus};
 use serde_json::{Value, json};
 
+#[path = "../../../../../tests/fixtures/bus_contract.rs"]
 mod contract;
 use contract::spec;
 

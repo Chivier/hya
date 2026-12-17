@@ -2,7 +2,7 @@
 use std::ffi::{CString, c_void};
 use std::mem::{size_of, zeroed};
 
-use hya_abi_v3_conformance::payload::{EMPTY, bytes, slice};
+use hya_native_v3_transport::payload::{EMPTY, bytes, slice};
 use hya_native_v3_wire::{ffi::*, wire::host::InvokeCapabilityRequest};
 use prost::Message;
 

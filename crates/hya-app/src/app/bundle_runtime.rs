@@ -126,6 +126,17 @@ pub(crate) struct BundleRuntimeParts<'a> {
 }
 
 #[cfg(all(unix, feature = "native-v3"))]
+impl crate::app::native_v3::bus::Generation for NativeGeneration {
+    fn peer(&self) -> &Arc<crate::app::native_rpc::LazyLoaded> {
+        &self.loaded
+    }
+
+    fn has_services(&self) -> bool {
+        !self.services.is_empty()
+    }
+}
+
+#[cfg(all(unix, feature = "native-v3"))]
 impl NativeGeneration {
     pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
         if self.retired.load(Ordering::Acquire) {

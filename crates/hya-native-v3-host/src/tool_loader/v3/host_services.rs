@@ -29,7 +29,7 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
 use super::scope::{Reservation, ToolScope};
-use super::{Attachment, CallOptions, HostRpc, Incoming, Reply, Slab};
+use super::{Attachment, CallOptions, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply, Slab};
 
 use hya_native_v3_wire::codec as shared;
 pub use shared::cause as wire_finish_cause;
@@ -56,8 +56,6 @@ pub fn encode_v3_message_with_budget<M>(
 }
 pub(super) use shared::{attachment, body};
 
-/// Maximum encoded control message or counted frame, excluding attachments.
-pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
 const BATCH_MESSAGE_BYTES: usize = 1024 * 1024;
 const PAGE_ITEMS: usize = 32;
 const MAX_BATCH_WRITES: usize = 2048;

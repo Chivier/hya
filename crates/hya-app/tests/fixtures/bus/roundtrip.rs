@@ -2,7 +2,7 @@
 //! test_bus_client, test_bus_a and test_bus_b as cdylibs before running.
 use super::*;
 
-#[path = "contract.rs"]
+#[path = "../../../../../tests/fixtures/bus_contract.rs"]
 mod contract;
 
 fn prepare(name: &str, capabilities: &str) -> PreparedCatalog {
@@ -249,7 +249,7 @@ async fn check_slow_provider(
         client.run_binary(request, CancellationToken::new()),
     )
     .await
-    .expect("caller stuck after deadline");
+    .unwrap_or_else(|_| panic!("caller stuck after deadline"));
     let elapsed = start.elapsed();
     eprintln!("bus deadline 50 ms, provider 350 ms, caller {elapsed:?}: {result:?}");
     assert!(matches!(result, Err(HostError::Unavailable(_))));
@@ -261,5 +261,5 @@ async fn check_slow_provider(
         }
     })
     .await
-    .expect("provider did not drain");
+    .unwrap_or_else(|_| panic!("provider did not drain"));
 }

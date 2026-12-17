@@ -1,22 +1,20 @@
 //! An immutable index for one final binding, including composed session views.
 //! Source arrays are shared, so indexing an API or hook does not clone its owner.
 //! Only use this index on paths where catalog membership is required.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::agent_catalog::AgentCatalog;
+use crate::bundle_apis::SourceApis;
+use crate::hooks::HookEntry;
+use crate::hya_bus::{Discovery, Error, MAX_ACCEPT, MAX_MATCHES, Match, Offer, Spec};
+use std::collections::{HashMap, hash_map::Entry};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use super::{
-    AgentCatalog, HookChain, HookEntry, RefRes, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
-    SourceApis, TurnBinding, inv,
-};
-use crate::hya_bus::{Discovery, Error, MAX_ACCEPT, MAX_MATCHES, MAX_OFFERS, Match, Offer, Spec};
-
-struct SourceSlot {
-    id: Arc<str>,
-    agentless: bool,
-    instance: u64,
-    hooks: Arc<[HookEntry]>,
-    apis: Option<Arc<SourceApis>>,
-    offers: Arc<[Offer]>,
+pub(super) struct SourceSlot {
+    pub(super) id: Arc<str>,
+    pub(super) instance: u64,
+    pub(super) hooks: Arc<[HookEntry]>,
+    pub(super) apis: Option<Arc<SourceApis>>,
+    pub(super) offers: Arc<[Offer]>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,58 +23,41 @@ struct Slot {
     row: usize,
 }
 
+// A unique operation needs neither a copied string key nor a heap-allocated
+// list. A shared bucket retains publication order, including equal digests.
+struct Bucket {
+    first: Slot,
+    additional: Vec<Slot>,
+}
+
+impl Bucket {
+    fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        std::iter::once(self.first).chain(self.additional.iter().copied())
+    }
+}
+
+struct Active {
+    index: usize,
+    agentless: bool,
+}
+
 #[derive(Default)]
 pub(super) struct SnapshotDirectory {
-    active: HashMap<Arc<str>, usize>,
+    active: HashMap<Arc<str>, Active>,
     sources: Vec<SourceSlot>,
     // Keep all majors in the same bucket so a visible, incompatible major
     // remains distinguishable from an entirely hidden operation.
-    operations: HashMap<String, HashMap<String, Vec<Slot>>>,
-}
-
-impl RuntimeSource {
-    pub fn with_bus(mut self, offers: Vec<Offer>) -> Self {
-        self.offers = offers.into();
-        self
-    }
-
-    pub(super) fn validate_bus(&self) -> RefRes<()> {
-        if self.offers.is_empty() {
-            return Ok(());
-        }
-        if self.id.kind != RuntimeSourceKind::Bundle || self.offers.len() > MAX_OFFERS {
-            return Err(inv(format!("invalid capability source {}", self.id)));
-        }
-        let mut seen = HashSet::new();
-        for Offer { spec, .. } in self.offers.iter() {
-            if spec.validate().is_err()
-                || !seen.insert((&spec.namespace, &spec.operation, spec.major, spec.revision))
-            {
-                return Err(inv(format!(
-                    "invalid or duplicate capability in {}",
-                    self.id
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn same_bus(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.offers, &other.offers)
-            || (self.offers.len() == other.offers.len()
-                && self
-                    .offers
-                    .iter()
-                    .zip(other.offers.iter())
-                    .all(|(a, b)| a.spec == b.spec && Arc::ptr_eq(&a.endpoint, &b.endpoint)))
-    }
+    operations: HashMap<u64, Bucket>,
 }
 
 impl SnapshotDirectory {
-    pub(super) fn build(
-        catalog: &AgentCatalog,
-        sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    ) -> Self {
+    fn operation_key(&self, spec: &Spec) -> u64 {
+        self.operations
+            .hasher()
+            .hash_one((&spec.namespace, &spec.operation))
+    }
+
+    pub(super) fn build(catalog: &AgentCatalog, sources: impl Iterator<Item = SourceSlot>) -> Self {
         let ids: HashMap<_, _> = catalog
             .bundles()
             .bundles()
@@ -84,37 +65,32 @@ impl SnapshotDirectory {
             .map(|b| (b.identity().id.as_str(), b.agents().is_empty()))
             .collect();
         let mut dir = Self::default();
-        // Preserve source and declaration order. Hash iteration never elects a provider.
-        for (id, source) in sources {
-            if id.kind != RuntimeSourceKind::Bundle {
-                continue;
-            }
-            let Some(&agentless) = ids.get(id.configured_id()) else {
+        let mut rows = 0;
+        for source in sources {
+            let Some(&agentless) = ids.get(source.id.as_ref()) else {
                 continue;
             };
             let index = dir.sources.len();
-            let provider: Arc<str> = Arc::from(id.configured_id());
-            dir.active.insert(Arc::clone(&provider), index);
-            for (row, offer) in source.offers.iter().enumerate() {
-                dir.operations
-                    .entry(offer.spec.namespace.clone())
-                    .or_default()
-                    .entry(offer.spec.operation.clone())
-                    .or_default()
-                    .push(Slot { source: index, row });
+            dir.active
+                .insert(Arc::clone(&source.id), Active { index, agentless });
+            rows += source.offers.len();
+            dir.sources.push(source);
+        }
+        // Preserve source and declaration order. Hash iteration never elects a provider.
+        dir.operations.reserve(rows);
+        for (source, slot) in dir.sources.iter().enumerate() {
+            for (row, offer) in slot.offers.iter().enumerate() {
+                let target = Slot { source, row };
+                match dir.operations.entry(dir.operation_key(&offer.spec)) {
+                    Entry::Occupied(mut bucket) => bucket.get_mut().additional.push(target),
+                    Entry::Vacant(entry) => {
+                        entry.insert(Bucket {
+                            first: target,
+                            additional: Vec::new(),
+                        });
+                    }
+                }
             }
-            dir.sources.push(SourceSlot {
-                id: provider,
-                agentless,
-                instance: source.bus_instance,
-                hooks: Arc::clone(if source.native_hooks.is_empty() {
-                    &source.hooks
-                } else {
-                    &source.native_hooks
-                }),
-                apis: source.apis.clone(),
-                offers: Arc::clone(&source.offers),
-            });
         }
         dir
     }
@@ -124,21 +100,29 @@ impl SnapshotDirectory {
     }
 
     pub(super) fn agentless(&self, id: &str) -> bool {
-        self.active
-            .get(id)
-            .is_some_and(|&i| self.sources[i].agentless)
+        self.active.get(id).is_some_and(|slot| slot.agentless)
     }
 
     pub(super) fn apis(&self, id: &str) -> Option<SourceApis> {
-        let slot = *self.active.get(id)?;
+        let slot = self.active.get(id)?.index;
         self.sources[slot].apis.as_deref().cloned()
     }
 
     pub(super) fn hooks(&self, id: &str) -> &[HookEntry] {
-        self.active.get(id).map_or(&[], |&s| &self.sources[s].hooks)
+        self.active
+            .get(id)
+            .map_or(&[], |s| &self.sources[s.index].hooks)
     }
 
-    fn resolve(
+    pub(super) fn is_caller(&self, id: &str, instance: u64) -> bool {
+        instance != 0
+            && self
+                .active
+                .get(id)
+                .is_some_and(|slot| self.sources[slot.index].instance == instance)
+    }
+
+    pub(super) fn resolve(
         &self,
         accept: &[Spec],
         preferred: Option<&str>,
@@ -164,17 +148,22 @@ impl SnapshotDirectory {
         }
         let bucket = self
             .operations
-            .get(&first.namespace)
-            .and_then(|ops| ops.get(&first.operation))
+            .get(&self.operation_key(first))
             .ok_or(Error::Missing)?;
         let mut seen = false;
         let mut matches = Resolution::default();
         let mut highest = 0;
-        for &Slot { source, row } in bucket {
+        for Slot { source, row } in bucket.slots() {
             let slot = &self.sources[source];
             let offer = &slot.offers[row];
             let s = &offer.spec;
-            if preferred.is_some_and(|p| p != &*slot.id) || !visible(&slot.id, s) {
+            // The keyed hash only narrows candidates. Resolve collisions before
+            // applying visibility so an unrelated operation can never be disclosed.
+            if s.namespace != first.namespace
+                || s.operation != first.operation
+                || preferred.is_some_and(|p| p != &*slot.id)
+                || !visible(&slot.id, s)
+            {
                 continue;
             }
             seen = true;
@@ -259,61 +248,70 @@ impl<'a> Resolution<'a> {
     }
 }
 
-impl TurnBinding {
-    /// Source selection for the legacy declared chain. Only the named bundle
-    /// entries use the active set. Keep native and global sources unfiltered.
-    pub fn declared_hook_chain(&self, process: &HookChain, agent: &str, point: &str) -> HookChain {
-        let owner = point.split_once(':').map(|(o, _)| o);
-        let is_owner = self
-            .resolve_agent(agent)
-            .is_some_and(|a| a.origin.bundle_id() == owner);
-        let selected = self.bundle_hooks_for_agent(if is_owner {
-            crate::MAIN_AGENT_ID
-        } else {
-            agent
-        });
-        let agentless = self
-            .bundle_catalog()
-            .bundles()
-            .iter()
-            .filter(|b| b.agents().is_empty() && Some(b.identity().id.as_str()) != owner)
-            .flat_map(|b| self.bundle_hook_entries(&b.identity().id).iter().cloned());
-        let last = owner
-            .into_iter()
-            .flat_map(|o| self.bundle_hook_entries(o).iter().cloned());
-        process.with_distinct_hooks(
-            self.native_hooks()
-                .cloned()
-                .chain(self.global_plugin_hooks())
-                .chain(agentless)
-                .chain(selected)
-                .chain(last),
-        )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hya_bus::{CallContext, Endpoint};
+    use futures::future::BoxFuture;
+
+    struct Probe;
+    impl Endpoint for Probe {
+        fn execute<'a>(
+            &'a self,
+            _: CallContext,
+            _: &'a Spec,
+            _: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+            unreachable!("resolving contracts does not dispatch")
+        }
     }
 
-    pub fn resolve_bus(
-        &self,
-        caller: &str,
-        caller_instance: u64,
-        accept: &[Spec],
-        preferred: Option<&str>,
-        allow: impl Fn(&str, &Spec) -> bool,
-    ) -> Result<Resolution<'_>, Error> {
-        let dir = &self.snapshot.directory;
-        let trusted = |id: &str| {
-            self.project_bundle_dirs()
-                .get(id)
-                .is_none_or(|p| self.allows_bundle_dir(p))
+    #[test]
+    fn hash_collisions_are_hidden_before_policy_and_selection() -> Result<(), Error> {
+        let mut directory = SnapshotDirectory::default();
+        let offer = |namespace: &str, operation: &str| Offer {
+            spec: Spec {
+                namespace: namespace.into(),
+                operation: operation.into(),
+                major: 1,
+                revision: 1,
+                schema_sha256: [1; 32],
+            },
+            endpoint: Arc::new(Probe),
         };
-        // An active old caller may outlive a global switch. Only its own
-        // pinned view can authorize it, never a replacement with the same ID.
-        let slot = *dir.active.get(caller).ok_or(Error::Denied)?;
-        if caller_instance == 0 || dir.sources[slot].instance != caller_instance || !trusted(caller)
-        {
-            return Err(Error::Denied);
-        }
-        dir.resolve(accept, preferred, |id, s| {
-            id != caller && trusted(id) && allow(id, s)
-        })
+        let requested = offer("test/text", "normalize").spec;
+        let key = directory.operation_key(&requested);
+        directory.sources.push(SourceSlot {
+            id: "test/provider".into(),
+            instance: 1,
+            hooks: Arc::default(),
+            apis: None,
+            offers: Arc::from([
+                offer("other/text", "normalize"),
+                offer("test/text", "trim"),
+                offer("test/text", "normalize"),
+            ]),
+        });
+        let bucket = Bucket {
+            first: Slot { source: 0, row: 0 },
+            additional: vec![Slot { source: 0, row: 1 }],
+        };
+        directory.operations.insert(key, bucket);
+        let resolve = |d: &SnapshotDirectory| {
+            d.resolve(std::slice::from_ref(&requested), None, |_, spec| {
+                assert_eq!(spec, &requested);
+                true
+            })
+            .and_then(|r| r.single().map(|(m, _)| m.spec))
+        };
+        assert_eq!(resolve(&directory), Err(Error::Missing));
+        directory
+            .operations
+            .get_mut(&key)
+            .ok_or(Error::Missing)?
+            .additional
+            .push(Slot { source: 0, row: 2 });
+        assert_eq!(resolve(&directory)?, requested);
+        Ok(())
     }
 }

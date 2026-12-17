@@ -212,6 +212,21 @@ impl LazyLoaded {
         Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
     }
 
+    pub(super) async fn load_for_bus(
+        self: &Arc<Self>,
+    ) -> Result<Arc<LoadedV3>, crate::engine::hya_bus::Error> {
+        if self.bus.closed() {
+            return Err(crate::engine::hya_bus::Error::Unavailable);
+        }
+        if let Some(loaded) = self.get_if_loaded() {
+            return Ok(loaded.clone());
+        }
+        let this = self.clone();
+        self.bus
+            .load(async move { this.get_or_load_async().await })
+            .await
+    }
+
     pub(crate) async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
         if let Some(l) = self.loaded.get() {
             return Ok(Arc::clone(l));

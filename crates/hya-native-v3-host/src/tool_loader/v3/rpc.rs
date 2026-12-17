@@ -1,4 +1,5 @@
 mod binary;
+pub(super) mod directory;
 mod driver_wait;
 
 use std::collections::HashMap;
@@ -26,6 +27,9 @@ use super::conduit::Conduits;
 use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
 use super::scope::{self, Scope, Scopes, ToolScope};
+
+/// Maximum encoded control message or counted frame, excluding attachments.
+pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
 
 pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 

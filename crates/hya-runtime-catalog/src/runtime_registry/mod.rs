@@ -43,6 +43,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
 
+mod bus_binding;
 mod directory;
 use RuntimeRefreshError as RRE;
 use directory::SnapshotDirectory;
@@ -190,7 +191,8 @@ pub struct RuntimeSource {
     schemas: Vec<SourceSchema>,
     hooks: Arc<[HookEntry]>,
     native_hooks: Arc<[HookEntry]>,
-    offers: Arc<[crate::hya_bus::Offer]>,
+    // A source and all its clones share one immutable validation result.
+    offers: Result<Arc<[crate::hya_bus::Offer]>, &'static str>,
     bus_instance: u64,
     rewriters: Vec<Arc<dyn Rewriter>>,
     normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
@@ -629,7 +631,7 @@ impl RuntimeSource {
             schemas: Vec::new(),
             hooks: Arc::default(),
             native_hooks: Arc::default(),
-            offers: Arc::default(),
+            offers: Ok(Arc::default()),
             bus_instance: 0,
             rewriters: Vec::new(),
             normalizers: Vec::new(),
@@ -848,7 +850,10 @@ impl RuntimeCandidate {
             basic.snapshot()
         };
         Ok(RuntimeSnapshot {
-            directory: Arc::new(SnapshotDirectory::build(&catalog, &sources)),
+            directory: Arc::new(SnapshotDirectory::build(
+                &catalog,
+                sources.values().filter_map(RuntimeSource::directory_slot),
+            )),
             generation,
             catalog,
             base_tools,
@@ -1511,7 +1516,12 @@ impl RuntimeRegistry {
         let next = g.checked_next().ok_or(RRE::GenerationExhausted)?;
         let mut snap = (*cur).clone();
         (snap.generation, snap.catalog) = (next, catalog);
-        snap.directory = Arc::new(SnapshotDirectory::build(&snap.catalog, &snap.sources));
+        snap.directory = Arc::new(SnapshotDirectory::build(
+            &snap.catalog,
+            snap.sources
+                .values()
+                .filter_map(RuntimeSource::directory_slot),
+        ));
         self.publisher.validate(&snap)?;
         let snap = Arc::new(snap);
         *g = next;

@@ -2,8 +2,9 @@
 //! Only the host polls it. A plugin callback just posts work and returns.
 //! Concurrent requests, calls without a waiter and other runtimes use spawn.
 
-use super::{Arc, HashMap, Mutex, lock};
 use futures::future::BoxFuture;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use tokio::runtime::Handle;
 
@@ -17,8 +18,12 @@ enum Slot {
 pub(super) struct Waiters(Mutex<HashMap<u64, Slot>>);
 
 impl Waiters {
+    fn slots(&self) -> MutexGuard<'_, HashMap<u64, Slot>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn schedule(&self, parent: u64, job: Job, runtime: &Handle) {
-        let mut slots = lock(&self.0);
+        let mut slots = self.slots();
         if let Some(slot @ Slot::Listening(_)) = slots.get_mut(&parent) {
             let Slot::Listening(waker) = std::mem::replace(slot, Slot::Queued(job)) else {
                 unreachable!()
@@ -44,7 +49,7 @@ impl DriverWait {
     /// while one is pending: a sibling may be needed to make progress.
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) {
         if self.running.is_none() {
-            let mut slots = lock(&self.waiters.0);
+            let mut slots = self.waiters.slots();
             match slots.remove(&self.parent) {
                 Some(Slot::Queued(job)) => self.running = Some(job),
                 _ => {
@@ -57,7 +62,9 @@ impl DriverWait {
             && job.as_mut().poll(cx) == Poll::Ready(())
         {
             self.running = None;
-            lock(&self.waiters.0).insert(self.parent, Slot::Listening(cx.waker().clone()));
+            self.waiters
+                .slots()
+                .insert(self.parent, Slot::Listening(cx.waker().clone()));
         }
     }
 }
@@ -66,7 +73,7 @@ impl Drop for DriverWait {
     fn drop(&mut self) {
         // A cancelled waiter (or an early terminal) must not drop an admitted
         // call. The same pinned future owns the original callback and lease.
-        let slot = lock(&self.waiters.0).remove(&self.parent);
+        let slot = self.waiters.slots().remove(&self.parent);
         if let Some(Slot::Queued(job)) = slot {
             self.runtime.spawn(job);
         }

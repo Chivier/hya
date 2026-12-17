@@ -79,6 +79,24 @@ pub(super) fn load_read_only(
 #[cfg(test)]
 pub(super) mod fixture;
 
+/// A service-bound observer cannot replay events sent before its conduit exists.
+/// Load it during preparation so the normal eager START precedes publication.
+fn needs_eager_start(desc: &w::handshake::DescribeResponse, services: &[Arc<Service>]) -> bool {
+    use w::handshake::registration::Descriptor;
+
+    desc.registrations.iter().any(|registration| {
+        let Some(Descriptor::Hook(hook)) = &registration.descriptor else {
+            return false;
+        };
+        hook.health_service_handle
+            .is_some_and(|id| services.iter().any(|s| s.handle == id))
+            && hook
+                .interests
+                .iter()
+                .any(|row| row.mode == b::HookMode::Observe as i32)
+    })
+}
+
 pub(crate) async fn load_generation_async(
     source: &RuntimeBundle,
     host: &Arc<AppHostRuntime>,
@@ -107,7 +125,7 @@ pub(crate) async fn load_generation_async(
         attach_generation(source.bundle(), host, official, gen_, skip_services)?;
     let deferred = defer_cached_services
         && gen_.loaded.get_if_loaded().is_none()
-        && !hooks::needs_eager_start(&gen_.loaded.description, &svcs);
+        && !needs_eager_start(&gen_.loaded.description, &svcs);
     if !deferred && (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID)) {
         gen_.loaded
             .get_or_load_async()
@@ -411,6 +429,14 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    #[cfg(test)]
+    pub(super) fn leases_drained(&self) -> bool {
+        self.leases.upgrade().is_none_or(|leases| {
+            let state = lock(&leases.0);
+            state.live.is_empty() && state.held.is_empty()
+        })
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }

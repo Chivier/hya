@@ -1,7 +1,8 @@
 //! Caller-driven rechecks. No listener is retained in the host.
 use std::time::Duration;
 
-use super::{Discovery, Spec, discover};
+use super::client::{Discovery, discover};
+use crate::wire::CapabilitySpec as Spec;
 use crate::{CANCELLED, CLOSED, CallContext, NOT_FOUND, PRECOND, Res};
 
 /// Current result of a watched operation within this call's session.

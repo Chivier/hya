@@ -27,10 +27,8 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use super::completions::{MAX_CALLS, Metrics, WaiterGuard};
 use super::conduit::ConduitItem;
 use super::generation::executor;
-use super::host_services::{
-    HOST_MESSAGE_BYTES, attachment, body, bounded_envelope, wire_actor_claim,
-};
-use super::rpc::{call_opts, lock, next_call_id};
+use super::host_services::{attachment, body, bounded_envelope, wire_actor_claim};
+use super::rpc::{HOST_MESSAGE_BYTES, call_opts, lock, next_call_id};
 use super::scope::{self, Scope, Scopes, ToolScope};
 use super::{Attachment, CallOptions, EventStager, LazyV3Loader, LoadedV3, Slab, V3Client};
 

@@ -51,7 +51,9 @@ CONSUMERS = {
     "crates/hya-app/src/app/host_runtime/bus*": ("hya-engine",),
     "crates/hya-app/src/app/native_generation/bus.rs": ("hya-native-v3-host",),
     "crates/hya-app/src/app/native_rpc/instance.rs": ("hya-native-v3-host",),
-    "crates/hya-app/tests/fixtures/bus/*": ("hya-bus", "hya-bundle-sdk"),
+    "crates/hya-app/tests/fixtures/bus/*": ("hya-abi-v3-conformance", "hya-bus", "hya-bundle-sdk"),
+    "crates/hya-abi-v3-conformance/tests/fixtures/bus/*": ("hya-app", "hya-bus", "hya-bundle-sdk"),
+    "tests/fixtures/bus_contract.rs": ("hya-app", "hya-abi-v3-conformance", "hya-bus"),
     "proto/hya/native/v3/*": ("hya-abi-v3-conformance", "hya-native-v3-host", "hya-bundle-sdk", "hya-bus", "hya-app"),
     "crates/hya-domain/src/*": ("hya-native-v3-wire", "xtask"),
     "crates/hya-native-v3-transport/src/*": ("hya-native-v3-host", "hya-abi-v3-conformance"),
@@ -159,7 +161,7 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-native-v3-wire":
             out.append((".", "cargo test -p hya-native-v3-wire --features bundle-runtime --test it"))
         if crate == "hya-app":
-            out.append((".", "cargo build -p hya-app --example test_v3_host_peer --example test_v3_provider_peer "
+            out.append((".", "cargo build -p hya-app -p hya-abi-v3-conformance --example test_v3_host_peer --example test_v3_provider_peer "
                         "--example test_bus_client --example test_bus_a --example test_bus_b"))
         features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build", "hya-bundle-catalog"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))

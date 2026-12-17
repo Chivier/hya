@@ -189,6 +189,7 @@ ABI_V3_FILES = {
     "Cargo.toml",
     "rust-toolchain.toml",
     "versions.toml",
+    "tests/fixtures/bus_contract.rs",
     "crates/hya-app/Cargo.toml",
     "crates/hya-app/src/app/native_test_support.rs",
     "crates/hya-app/src/app/bundle_runtime.rs",

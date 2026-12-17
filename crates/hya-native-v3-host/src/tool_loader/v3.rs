@@ -42,7 +42,7 @@ use hya_native_v3_transport::conduit;
 use hya_native_v3_transport::payload;
 
 #[cfg(unix)]
-pub use bus::{BUS_INTERFACE, BusContext, BusHost, with_bus};
+pub use bus::{BUS_INTERFACE, BusContext, BusHost};
 #[cfg(unix)]
 pub use completions::ToolBatchMetrics;
 #[cfg(unix)]
@@ -59,9 +59,9 @@ pub use generation::TEARDOWN_DEADLINE;
 #[cfg(unix)]
 pub use generation::{ShutdownReport, V3Client};
 pub use host_services::{
-    HOST_MESSAGE_BYTES, PACKET_INLINE_TEXT_BUDGET, PreparedApi, PreparedApiReply,
-    RUNTIME_HOST_INTERFACES, decode_v3_event, encode_v3_message, encode_v3_message_with_budget,
-    runtime_host_rpc, runtime_host_rpc_with_events, runtime_host_rpc_with_ports, wire_model_ref,
+    PACKET_INLINE_TEXT_BUDGET, PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES,
+    decode_v3_event, encode_v3_message, encode_v3_message_with_budget, runtime_host_rpc,
+    runtime_host_rpc_with_events, runtime_host_rpc_with_ports, wire_model_ref,
 };
 #[cfg(unix)]
 pub use host_services::{decode_v3_message, wire_actor_claim};
@@ -71,7 +71,12 @@ pub use payload::Payload;
 #[cfg(unix)]
 pub use payload::{Attachment, Slab};
 #[cfg(unix)]
-pub use rpc::{Call, CallOptions, EventStager, HostRpc, Incoming, Reply, reserve_v3_scope_token};
+pub use rpc::directory::with_bus;
+#[cfg(unix)]
+pub use rpc::{
+    Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply,
+    reserve_v3_scope_token,
+};
 
 /// The native ABI major used by the C loader.
 pub const ABI_VERSION_V3: u32 = ffi::ABI_MAJOR;

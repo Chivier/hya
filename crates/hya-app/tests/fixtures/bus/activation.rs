@@ -158,10 +158,8 @@ async fn hya_bus_activation_rejects_stale_cached_contract_and_permissions() {
             1 => desc.optional.push(Default::default()),
             _ => desc.exports[0].handle += 1,
         }
-        let results = futures::future::join_all(
-            (0..32).map(|_| generation.loaded.bus.load(&generation.loaded)),
-        )
-        .await;
+        let results =
+            futures::future::join_all((0..32).map(|_| generation.loaded.load_for_bus())).await;
         assert!(results.iter().all(|r| matches!(r, Err(Error::Unavailable))));
         assert!(generation.loaded.bus.stale());
         assert!(generation.loaded.get_if_loaded().is_none());

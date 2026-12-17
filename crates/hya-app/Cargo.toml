@@ -21,24 +21,6 @@ path = "tests/fixtures/test_v3_provider_peer.rs"
 crate-type = ["cdylib"]
 required-features = ["native-v3"]
 
-[[example]]
-name = "test_bus_client"
-path = "tests/fixtures/bus/client.rs"
-crate-type = ["cdylib"]
-required-features = ["native-v3"]
-
-[[example]]
-name = "test_bus_a"
-path = "tests/fixtures/bus/a.rs"
-crate-type = ["cdylib"]
-required-features = ["native-v3"]
-
-[[example]]
-name = "test_bus_b"
-path = "tests/fixtures/bus/b.rs"
-crate-type = ["cdylib"]
-required-features = ["native-v3"]
-
 [lints]
 workspace = true
 
@@ -89,7 +71,6 @@ hya-native-v3-wire = { workspace = true, optional = true, features = ["bundle-ru
 tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
-hya-bus = { path = "../hya-bus" }
 hya-bundle-registry.workspace = true
 hya-store = { workspace = true }
 axum = { workspace = true }

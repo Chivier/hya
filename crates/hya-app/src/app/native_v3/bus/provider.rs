@@ -1,9 +1,9 @@
 //! A published slot belongs to one native generation. Do not look it up by
 //! bundle name after activation, even if another generation has taken over.
-use super::super::Peer;
-use super::{read_spec, write_spec};
-use crate::app::bundle_runtime::NativeGeneration;
+use crate::app::host_runtime::AppHostRuntime;
 use crate::app::host_runtime::bus::Access;
+use crate::app::native_generation::bus::{read_spec, write_spec};
+use crate::app::native_rpc::{LazyLoaded, Peer};
 use crate::engine::hya_bus::{self as bus, CallContext, Endpoint, Error, Offer, Spec};
 use crate::tool_loader::{BusContext, CallOptions, HOST_MESSAGE_BYTES};
 use futures::future::BoxFuture;
@@ -13,19 +13,25 @@ use hya_native_v3_wire::{
 };
 use std::sync::{Arc, Weak};
 
-struct Provider {
-    generation: Weak<NativeGeneration>,
+/// Hold the complete generation during dispatch, without importing the bundle owner.
+pub(crate) trait Generation: Send + Sync + 'static {
+    fn peer(&self) -> &Arc<LazyLoaded>;
+    fn has_services(&self) -> bool;
+}
+
+struct Provider<G> {
+    generation: Weak<G>,
     access: Arc<Access>,
     handle: u64,
 }
 
-pub(crate) fn offers(
-    generation: &Arc<NativeGeneration>,
-    host: &super::AppHostRuntime,
+pub(crate) fn offers<G: Generation>(
+    generation: &Arc<G>,
+    host: &AppHostRuntime,
 ) -> Result<Vec<Offer>, Error> {
-    let desc = &generation.loaded.description;
+    let desc = &generation.peer().description;
     // A project-only copy or a server-only service in a CLI host cannot START.
-    if generation.services.is_empty()
+    if !generation.has_services()
         && desc
             .exports
             .iter()
@@ -48,7 +54,7 @@ pub(crate) fn offers(
         .collect()
 }
 
-impl Endpoint for Provider {
+impl<G: Generation> Endpoint for Provider<G> {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
@@ -57,7 +63,7 @@ impl Endpoint for Provider {
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
         Box::pin(async move {
             let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
-            let lazy = &generation.loaded;
+            let lazy = generation.peer();
             let instance = &lazy.bus;
             let _edge = self
                 .access
@@ -66,7 +72,7 @@ impl Endpoint for Provider {
             // Hot providers without a service have no START barrier. Avoid
             // registering two waiters for a load that has already completed.
             // Admission below still checks retirement, revocation and cancellation.
-            let loaded = if generation.services.is_empty()
+            let loaded = if !generation.has_services()
                 && let Some(raw) = lazy.get_if_loaded()
             {
                 Arc::clone(raw)
@@ -77,10 +83,10 @@ impl Endpoint for Provider {
                     () = instance.retiring() => return Err(Error::Unavailable),
                     result = async {
                         lazy.wait_services_ready().await;
-                        if !generation.services.is_empty() && !instance.ready() {
+                        if generation.has_services() && !instance.ready() {
                             return Err(Error::Unavailable)
                         }
-                        instance.load(lazy).await
+                        lazy.load_for_bus().await
                     } => result?,
                 }
             };

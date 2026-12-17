@@ -23,27 +23,6 @@ use serde_json::{Value, json};
 use super::{AppHostRuntime, PeerSource, lock};
 use crate::app::native_rpc::{Peer, attach_json_val, box_async, decode_json_as};
 
-/// A service-bound observer cannot replay events sent before its conduit exists.
-/// Load it during preparation so the normal eager START precedes publication.
-pub(super) fn needs_eager_start(
-    desc: &w::handshake::DescribeResponse,
-    services: &[Arc<super::Service>],
-) -> bool {
-    use w::handshake::registration::Descriptor;
-
-    desc.registrations.iter().any(|registration| {
-        let Some(Descriptor::Hook(hook)) = &registration.descriptor else {
-            return false;
-        };
-        hook.health_service_handle
-            .is_some_and(|id| services.iter().any(|s| s.handle == id))
-            && hook
-                .interests
-                .iter()
-                .any(|row| row.mode == b::HookMode::Observe as i32)
-    })
-}
-
 type Input = b::intercept_request::Input;
 type Outcome = b::intercept_response::Outcome;
 type Result<T> = std::result::Result<T, HostError>;

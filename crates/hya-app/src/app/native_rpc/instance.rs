@@ -1,6 +1,7 @@
 //! Activation, admission, and retirement are scoped to one native generation.
-use super::{LazyLoaded, LoadedV3, lock};
+use crate::app::lock_unpoison as lock;
 use crate::engine::hya_bus::Error;
+use crate::tool_loader::LoadedV3;
 use futures::{
     FutureExt,
     future::{BoxFuture, WeakShared},
@@ -55,6 +56,15 @@ impl Instance {
         Ok(token)
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn drained(&self) -> bool {
+        self.active.is_empty()
+            && lock(&self.attempt)
+                .as_ref()
+                .and_then(WeakShared::upgrade)
+                .is_none()
+    }
+
     pub(crate) fn retire(&self) {
         self.retired.cancel();
         self.active.close();
@@ -91,27 +101,19 @@ impl Instance {
     // The weak reference cannot retain a retired generation or cache a failure.
     pub(in crate::app) async fn load(
         &self,
-        lazy: &Arc<LazyLoaded>,
+        activate: impl Future<Output = Result<Arc<LoadedV3>, String>> + Send + 'static,
     ) -> Result<Arc<LoadedV3>, Error> {
         if self.closed() {
             return Err(Error::Unavailable);
-        }
-        if let Some(loaded) = lazy.get_if_loaded() {
-            return Ok(loaded.clone());
         }
         let work = {
             let mut slot = lock(&self.attempt);
             if let Some(existing) = slot.as_ref().and_then(WeakShared::upgrade) {
                 existing
             } else {
-                let lazy = lazy.clone();
-                let work = async move {
-                    lazy.get_or_load_async()
-                        .await
-                        .map_err(|_| Error::Unavailable)
-                }
-                .boxed()
-                .shared();
+                let work = async move { activate.await.map_err(|_| Error::Unavailable) }
+                    .boxed()
+                    .shared();
                 *slot = work.downgrade();
                 work
             }

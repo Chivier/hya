@@ -21,6 +21,7 @@ pub use hya_native_v3_wire::{conversion, dispatch, wire};
 /// JSON values for tool arguments, API bodies, and bundle state.
 pub use serde_json;
 
+mod binary_route;
 pub mod bus;
 pub mod conduit;
 pub mod reducer;
@@ -449,7 +450,7 @@ type Route<B> = dyn for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> F
 /// Map generated interfaces to their bundle handlers.
 pub struct Router<B>(
     HashMap<u32, Box<Route<B>>>,
-    HashMap<u64, bus::binary::Route>,
+    HashMap<u64, binary_route::Route>,
 );
 
 impl<B> Router<B> {

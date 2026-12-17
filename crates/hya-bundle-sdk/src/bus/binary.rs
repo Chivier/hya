@@ -1,25 +1,13 @@
 //! Binary transforms are stateless function pointers. No CallContext or
 //! mutable generation state crosses the synchronous host task boundary.
-use std::borrow::Cow;
 
-use super::{InvokeCapabilityRequest, Spec, directory};
+use crate::binary_route::{BinaryBegin, BinaryFinish, Route};
+use crate::dispatch::host::capability_directory as directory;
+use crate::wire::{CapabilitySpec as Spec, host::InvokeCapabilityRequest};
 use crate::{
     BundleAuthor, DENIED, Generation, INVALID, NOT_FOUND, PRECOND, Res, Router, UNIMPL,
     dispatch::bundle::driver, ffi, lock, ok, rt,
 };
-
-/// Pure transformation before invoking an exact capability.
-pub type BinaryBegin = for<'a> fn(&'a [u8]) -> Res<Cow<'a, [u8]>>;
-/// Pure transformation of one provider's successful reply.
-pub type BinaryFinish = for<'a> fn(&str, &'a [u8]) -> Res<Cow<'a, [u8]>>;
-
-pub(crate) struct Route {
-    schema: [u8; 32],
-    preferred: Option<String>,
-    header: Vec<u8>,
-    begin: BinaryBegin,
-    finish: BinaryFinish,
-}
 
 impl<B> Router<B> {
     /// Opt one exported Driver into a binary operation in addition to Run.

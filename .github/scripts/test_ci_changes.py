@@ -139,7 +139,9 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-native-v3-host/tests/fixtures/v3_rpc.c",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-bus/src/lib.rs",
-            "crates/hya-app/tests/fixtures/bus/client.rs",
+            "crates/hya-app/tests/fixtures/bus/roundtrip.rs",
+            "crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs",
+            "tests/fixtures/bus_contract.rs",
             "crates/hya-app/src/app/native_v3/bus/provider.rs",
             "crates/hya-app/src/app/native_rpc/instance.rs",
             "crates/hya-app/src/app/native_generation/bus.rs",
@@ -697,7 +699,9 @@ class WorkflowTests(unittest.TestCase):
             "crates/hya-runtime-catalog/src/hya_bus.rs",
             "crates/hya-runtime-catalog/src/runtime_registry/directory.rs",
             "crates/hya-engine/src/engine/engine/hya_bus.rs",
-            "crates/hya-app/tests/fixtures/bus/client.rs",
+            "crates/hya-app/tests/fixtures/bus/roundtrip.rs",
+            "crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs",
+            "tests/fixtures/bus_contract.rs",
             "crates/hya-native-v3-host/src/tool_loader/v3/bus.rs",
             "proto/hya/native/v3/handshake.proto",
         ):
@@ -705,6 +709,7 @@ class WorkflowTests(unittest.TestCase):
                 cmds = [cmd for _, cmd in commands([path])]
                 build = next(cmd for cmd in cmds if cmd.startswith("cargo build -p hya-app "))
                 tests = next(cmd for cmd in cmds if "cargo test -p hya-app " in cmd)
+                self.assertIn("-p hya-abi-v3-conformance", build)
                 self.assertLess(cmds.index(build), cmds.index(tests))
                 for peer in ("test_v3_host_peer", "test_v3_provider_peer", "test_bus_client", "test_bus_a", "test_bus_b"):
                     self.assertIn(f"--example {peer}", build)

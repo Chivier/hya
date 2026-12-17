@@ -1,5 +1,6 @@
 //! Translate the source workspace into a build tree and a public bundle.
-use super::{BundleSource, checked};
+use super::command::checked;
+use crate::bundle::BundleSource;
 use anyhow::{Context as _, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,19 +9,30 @@ use std::process::Command;
 /// Use the same SDK for workspace path dependencies and Cargo patches. The
 /// checkout is private. Never merge into an existing directory or follow a
 /// checkout-supplied link, and never modify a cached or user-provided SDK.
-pub(super) fn workspace_sdk(root: &Path, sdk: &Path, lock: &[u8]) -> Result<PathBuf> {
+pub(super) fn workspace_sdk(root: &Path) -> Result<PathBuf> {
     let dest = root.join(".abi-sdk-v3");
     fs::create_dir(&dest).context("checkout must leave .abi-sdk-v3 for the selected SDK")?;
+    Ok(dest)
+}
+
+/// Archives extract directly into the fresh workspace. Only a local SDK
+/// directory needs a copy.
+pub(super) fn copy_local_sdk(sdk: &Path, dest: &Path) -> Result<()> {
     checked(
-        Command::new("cp").arg("-R").arg(sdk.join(".")).arg(&dest),
+        Command::new("cp").arg("-R").arg(sdk.join(".")).arg(dest),
         "stage SDK",
     )?;
+    Ok(())
+}
+
+/// Replace the file itself, including a link supplied by the checkout.
+pub(super) fn seed_lock(dest: &Path, lock: &[u8]) -> Result<()> {
     let path = dest.join("Cargo.lock");
     if path.symlink_metadata().is_ok() {
         fs::remove_file(&path)?;
     }
     fs::write(path, lock)?;
-    Ok(dest.canonicalize()?)
+    Ok(())
 }
 
 /// Source recipes can omit the platform-dependent library name. Old recipes
@@ -85,15 +97,29 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn workspace_lock_replacement_never_writes_through_links() -> Result<()> {
+        let checkout = tempfile::tempdir()?;
+        let other = tempfile::NamedTempFile::new()?;
+        std::os::unix::fs::symlink(other.path(), checkout.path().join("Cargo.lock"))?;
+        seed_lock(checkout.path(), b"locked")?;
+        assert_eq!(fs::read(checkout.path().join("Cargo.lock"))?, b"locked");
+        assert!(fs::read(other.path())?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn staging_refuses_a_checkout_supplied_sdk() -> Result<()> {
         let checkout = tempfile::tempdir()?;
         let original = tempfile::tempdir()?;
         fs::write(original.path().join("Cargo.lock"), b"original")?;
-        let path = workspace_sdk(checkout.path(), original.path(), b"abi")?;
+        let path = workspace_sdk(checkout.path())?;
+        copy_local_sdk(original.path(), &path)?;
+        seed_lock(&path, b"abi")?;
         assert_eq!(fs::read(path.join("Cargo.lock"))?, b"abi");
         assert_eq!(fs::read(original.path().join("Cargo.lock"))?, b"original");
-        assert!(workspace_sdk(checkout.path(), original.path(), b"new").is_err());
+        assert!(workspace_sdk(checkout.path()).is_err());
         Ok(())
     }
 }

@@ -1,6 +1,14 @@
 //! A driver reads its arguments during Run. The outbound call keeps borrowed
 //! bytes alive until completion, so no transferable slab is needed.
-use super::{Attachment, HostError, MEDIA_JSON, Packet, Value, b, rpc_error, w};
+use crate::app::native_rpc::rpc_error;
+use crate::tool::host_runtime::HostError;
+use crate::tool_loader::Attachment;
+use hya_native_v3_wire::{
+    ffi::MEDIA_JSON,
+    rpc::Packet,
+    wire::{self as w, bundle as b},
+};
+use serde_json::Value;
 
 pub(super) fn attach(
     pkt: &mut Packet<b::RunRequest, Attachment>,

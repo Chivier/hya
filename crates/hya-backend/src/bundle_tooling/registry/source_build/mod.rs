@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead as _, Cursor, IsTerminal as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 use crate::app::bundle_registry::cached_bundle_verifier;
 use crate::bundle::{BundleSource, NativeV3Metadata};
@@ -13,6 +13,8 @@ use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
+mod command;
+use command::checked;
 mod paths;
 mod staging;
 use super::{
@@ -94,16 +96,6 @@ pub(crate) fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
         compatible_abi_sdk: None,
         native_v3: Default::default(),
     })
-}
-fn checked(cmd: &mut Command, what: &str) -> anyhow::Result<Output> {
-    let out = cmd.output().with_context(|| format!("run {what}"))?;
-    ensure!(
-        out.status.success(),
-        "{what} failed ({}): {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out)
 }
 fn tool_cmd(auto_tc: bool, tc: &str, name: &str) -> Command {
     if auto_tc {
@@ -312,8 +304,6 @@ pub(crate) async fn build(
         "expected {}",
         opts.rustc
     );
-    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
-    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let cdir = if rec.crate_dir.is_empty() {
         rt.crate_dir.as_deref().unwrap_or(".")
     } else {
@@ -323,7 +313,9 @@ pub(crate) async fn build(
         inside(&bundle, &format!("{cdir}/Cargo.toml"))?,
         BundleSource::read_directory(&bundle)?,
     );
-    let sdk = staging::workspace_sdk(&root, &sdk, &sdk_lock)?;
+    // Snapshot the bundle before adding any workspace-only files to the checkout.
+    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, &root).await?;
+    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let bcache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cache.join("native-build-target/v3"));
@@ -391,7 +383,7 @@ pub(crate) async fn build(
     )
     .canonicalize()?;
     ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
-    fs::write(ws.with_file_name("Cargo.lock"), &sdk_lock)?;
+    staging::seed_lock(ws.parent().context("missing workspace root")?, &sdk_lock)?;
     checked(
         cargo()
             .args([
@@ -488,18 +480,18 @@ async fn acquire_sdk(
     checkout: &Path,
 ) -> anyhow::Result<(PathBuf, SdkLayout)> {
     let (sdk, de, ex, en) = (
-        checkout.join("sdk"),
+        staging::workspace_sdk(checkout)?,
         512 * 1024 * 1024,
         256 * 1024 * 1024,
         10_000,
     );
     let layout = match src {
         SdkSrc::Dir(p) => {
-            let layout = SdkLayout::read(&p, &opts.target.target)?;
-            return Ok((p, layout));
+            SdkLayout::read(&p, &opts.target.target)?;
+            staging::copy_local_sdk(&p, &sdk)?;
+            SdkLayout::read(&sdk, &opts.target.target)?
         }
         SdkSrc::Archive(p) => {
-            fs::create_dir(&sdk)?;
             extract_sdk(&fs::read(p)?, &sdk, de, ex, en)?;
             SdkLayout::read(&sdk, &opts.target.target)?
         }
@@ -521,7 +513,6 @@ async fn acquire_sdk(
                 reg.bytes(&pu, 8 * 1024 * 1024).await
             })
             .await?;
-            fs::create_dir(&sdk)?;
             extract_sdk(&bytes, &sdk, de, ex, en)?;
             let layout = SdkLayout::read(&sdk, &opts.target.target)?;
             if dl {
@@ -532,7 +523,7 @@ async fn acquire_sdk(
             layout
         }
     };
-    fs::copy(sdk.join("Cargo.lock.abi"), sdk.join("Cargo.lock"))?;
+    staging::seed_lock(&sdk, &fs::read(sdk.join("Cargo.lock.abi"))?)?;
     Ok((sdk.canonicalize()?, layout))
 }
 async fn verify_registry_sdk<F, Fut>(

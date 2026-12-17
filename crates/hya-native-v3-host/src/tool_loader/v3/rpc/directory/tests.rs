@@ -1,12 +1,17 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::tool_loader::v3::scope::monotonic_ns;
 use crate::tool_loader::{
     CallOptions,
     v3::{rpc::call_opts, scope::Scope},
 };
+use futures::future::BoxFuture;
+use hya_domain::domain::SessionId;
 use hya_native_v3_wire::{rpc::WireMessage, wire::host::CapabilityMatch};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Peer {

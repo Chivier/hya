@@ -1,5 +1,5 @@
 //! Test contract shared by the three separately linked bundles.
-use hya_bus::bus::Spec;
+use hya_native_v3_wire::wire::CapabilitySpec as Spec;
 use sha2::{Digest, Sha256};
 
 pub fn spec(revision: u32) -> Spec {
