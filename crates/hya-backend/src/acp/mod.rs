@@ -943,7 +943,7 @@ impl Agent {
             let mut a = lock(&s.active);
             let _ = rp.respond_with_result(r);
             a.take();
-            s.idle.notify_one();
+            s.idle.notify_waiters();
         });
         Ok(())
     }
@@ -1505,10 +1505,12 @@ async fn when_idle<T>(s: &Weak<Session>, f: impl FnOnce(&Session) -> T) -> Optio
     loop {
         let idle = {
             let t = s.upgrade()?;
+            // Register before checking active so prompt completion cannot be missed.
+            let notified = t.idle.clone().notified_owned();
             if lock(&t.active).is_none() {
                 return Some(f(&t));
             }
-            t.idle.clone().notified_owned()
+            notified
         };
         idle.await;
     }
@@ -2842,12 +2844,14 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             a.ready()?;
             let sdk = a.backend.sdk("").await?;
             root_session(&sdk, &r.session_id.0).await?;
-            let out = sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
-                .map(|()| DeleteSessionResponse::new());
-            if let Some(s) = lock(&a.sessions).remove(&r.session_id) {
+            let session = lock(&a.sessions).remove(&r.session_id);
+            if let Some(s) = session {
                 s.cancel();
+                // The prompt still needs the daemon session to observe the cancelled turn.
+                when_idle(&Arc::downgrade(&s), |_| ()).await;
             }
-            out
+            sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
+                .map(|()| DeleteSessionResponse::new())
         }
         .await;
         rp.respond_with_result(res)

@@ -1073,6 +1073,10 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         tool_step("mcp__peer__alpha", json!({})),
         text_step("SURVIVED"),
         hya_e2e::ScriptStep::Refusal(vec!["I can’t ".into(), "answer that.".into()]),
+        hya_e2e::ScriptStep::ToolCalls(vec![
+            ("bash".into(), json!({"command": "echo a x"})),
+            ("bash".into(), json!({"command": "echo b x"})),
+        ]),
         http_error_step(401),
         tool_step("read", json!({"path": file})),
         text_step("OUTSIDE_ROOTS"),
