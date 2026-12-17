@@ -1,6 +1,7 @@
 //! Fast source check for explicit paths crossing a module boundary.
 //!
-//! Combine all production configurations. Check descendants together with
+//! Combine production configurations, then repeat with unit tests included.
+//! Check descendants together with
 //! their parent, so moving a back edge into a helper cannot bypass the rule.
 //! Follow named reexports as well as their visible paths. Compiler resolution
 //! is still needed for method calls, globs, generated code and type aliases.
@@ -38,8 +39,8 @@ type Names = Vec<String>;
 
 #[derive(Default)]
 struct Modules {
-    // Integration targets contain no shipping code. Include their test functions.
-    integration: bool,
+    // Test targets always include their test bodies. Other targets are checked both ways.
+    include_tests: bool,
     names: BTreeSet<Names>,
     // A function or constant can be the final value, never a path qualifier.
     items: BTreeMap<Names, bool>,
@@ -227,7 +228,7 @@ impl<'ast> Visit<'ast> for Scope<'_> {
             Item::Union(it) => (&it.attrs, Some(&it.ident)),
             _ => return visit::visit_item(self, item),
         };
-        if self.all.integration || !test_only(attrs) {
+        if self.all.include_tests || !test_only(attrs) {
             if let Some(name) = name {
                 let mut declared = self.here.clone();
                 declared.push(name.to_string());
@@ -297,6 +298,15 @@ impl<'ast> Visit<'ast> for Scope<'_> {
 
 #[test]
 fn explicit_sibling_dependencies_are_acyclic() {
+    check_workspace_modules(false);
+}
+
+#[test]
+fn unit_tests_and_fixtures_keep_sibling_dependencies_acyclic() {
+    check_workspace_modules(true);
+}
+
+fn check_workspace_modules(include_unit_tests: bool) {
     let mut modules = Modules::default();
     for package in &crate::metadata::workspace().packages {
         for target in &package.targets {
@@ -311,7 +321,8 @@ fn explicit_sibling_dependencies_are_acyclic() {
                     target.name
                 )
             };
-            modules.integration = target.kind.iter().any(|k| k == "test");
+            modules.include_tests =
+                include_unit_tests || target.kind.iter().any(|k| k == "test" || k == "bench");
             modules.file(&target.src_path, vec![id]);
         }
     }
@@ -439,9 +450,42 @@ fn integration_helpers_are_checked_together_with_their_tests() {
     )
     .unwrap();
     let mut modules = Modules {
-        integration: true,
+        include_tests: true,
         ..Modules::default()
     };
     modules.file(&entry, vec!["suite".into()]);
     assert_eq!(modules.cycles(), ["suite: app -> common -> app"]);
+}
+
+#[test]
+fn includes_unit_back_edges_only_in_the_test_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib = temp.path().join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"
+        mod storage {
+            pub fn append() {}
+            #[cfg(all(test, unix))]
+            mod fixture { fn open() { crate::application::run(); } }
+        }
+        mod application {
+            pub fn run() { super::storage::append(); }
+        }
+    "#,
+    )
+    .unwrap();
+    let scan = |include_tests| {
+        let mut modules = Modules {
+            include_tests,
+            ..Modules::default()
+        };
+        modules.file(&lib, vec!["fixture".into()]);
+        modules.cycles()
+    };
+    assert!(scan(false).is_empty());
+    assert_eq!(
+        scan(true),
+        ["fixture: application -> storage -> application"]
+    );
 }
