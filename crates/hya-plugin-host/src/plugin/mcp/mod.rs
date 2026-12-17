@@ -1,10 +1,9 @@
 pub mod bridge;
 pub mod client;
+mod config;
 pub mod manager;
 pub mod protocol;
 
 pub use client::{McpClient, McpError};
-pub use manager::{
-    McpExposure, McpServerConfig, McpStatus, McpToolExport, PreparedMcpServer, prepare,
-    prepare_bundle,
-};
+pub use config::{McpExposure, McpServerConfig, McpStatus};
+pub use manager::{McpToolExport, PreparedMcpServer, prepare, prepare_bundle};
