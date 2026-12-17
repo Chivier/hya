@@ -1,4 +1,4 @@
-use super::tracking::{MAX_ENTRIES, Reader, allowed, opt};
+use super::tracking::{MAX_ENTRIES, Reader, ScanDeadline, allowed, opt};
 use hashlink::LinkedHashMap;
 use hya_domain::domain::SessionId;
 use std::{
@@ -99,8 +99,10 @@ impl Hub {
         ex: &[PathBuf],
     ) -> io::Result<()> {
         let (mut todo, mut seen, mut added) = (vec![start.to_owned()], 0usize, Vec::new());
+        let deadline = ScanDeadline::start();
         let res: io::Result<()> = (|| {
             while let Some(d) = todo.pop() {
+                deadline.check()?;
                 if !allowed(root, &d, ex) || self.dirs.contains_key(&d) {
                     continue;
                 }
