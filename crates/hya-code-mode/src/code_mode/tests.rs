@@ -380,6 +380,36 @@ async fn uncaught_errors_overloads_and_truncation_keep_traces() {
 }
 
 #[tokio::test]
+async fn nested_tools_inherit_the_run_clock_and_job_shutdown() {
+    use crate::tool::deadline::{self, RunContext};
+
+    let (tx, mut observed) = mpsc::unbounded_channel();
+    let f = Fixture::with_host(
+        false,
+        Host {
+            call: Box::new(move |_, _| {
+                let (stop, _guard) = deadline::register_job(None).unwrap();
+                tx.send((deadline::current(), stop)).unwrap();
+                async { Ok(Value::Null) }.boxed()
+            }),
+            ..Host::default()
+        },
+    );
+    for budget in [Some(Duration::from_secs(60)), None] {
+        let run = RunContext::new(budget);
+        run.clone()
+            .scope(f.script("return await tools.echo({value: 'x'});"))
+            .await
+            .unwrap();
+        let (clock, stop) = observed.try_recv().unwrap();
+        assert_eq!(clock.as_ref().map(|d| d.budget()), budget);
+        assert!(!stop.is_cancelled());
+        run.shutdown_background_jobs().await;
+        assert!(stop.is_cancelled());
+    }
+}
+
+#[tokio::test]
 async fn deadlines_cancellation_and_quickjs_limits() {
     let f = Fixture::new(false);
     let dropped = Arc::new(AtomicBool::new(false));

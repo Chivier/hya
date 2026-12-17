@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tool::{
     NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, Tool, ToolCtx, ToolError,
-    declaration::identifier as tool_id,
+    deadline::RunContext, declaration::identifier as tool_id,
 };
 
 mod contract;
@@ -277,6 +277,7 @@ impl CodeModeTool {
         ctx: ToolCtx,
         input: Input,
         cancel: CancellationToken,
+        run: RunContext,
     ) -> Result<Value, ToolError> {
         let (dir, started) = (
             std::path::absolute(&self.config.config_dir)?,
@@ -319,15 +320,7 @@ impl CodeModeTool {
                 Ok(c) => {
                     let log = Rc::new(RefCell::new(RunLog::default()));
                     let dl = Deadline::new(cancel.clone(), opt.timeout_ms);
-                    let r = run_vm(
-                        &c.javascript,
-                        &args,
-                        &c.schemas,
-                        self,
-                        &ctx.nested,
-                        &dl,
-                        &log,
-                    );
+                    let r = run_vm(&c, &args, self, &ctx.nested, run, &dl, &log);
                     (opt, r.err(), std::mem::take(&mut *log.borrow_mut()))
                 }
                 Err(ds) => (opt, Some(render_diags(&script, &ds)), RunLog::default()),
@@ -399,7 +392,9 @@ impl Tool for CodeModeTool {
                 ctx.cancel.child_token(),
             );
             let _g = cancel.clone().drop_guard();
-            tokio::task::spawn_blocking(move || tool.call(ctx, input, cancel))
+            // Neither the blocking worker nor the host driver inherits Tokio task locals.
+            let run = crate::tool::deadline::context();
+            tokio::task::spawn_blocking(move || tool.call(ctx, input, cancel, run))
                 .await
                 .map_err(|e| ToolError::Other(format!("Code Mode worker: {e}")))?
         })
@@ -574,11 +569,11 @@ fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, 
 }
 
 fn run_vm(
-    script: &str,
+    checked: &Checked,
     args: &Value,
-    schemas: &[ToolSchema],
     tool: &CodeModeTool,
     nested: &NestedToolPlane,
+    run: RunContext,
     dl: &Deadline,
     log: &Rc<RefCell<RunLog>>,
 ) -> Result<(), String> {
@@ -601,14 +596,18 @@ fn run_vm(
         mpsc::unbounded_channel(),
         HashSet::new(),
     );
-    let driver = tokio::spawn(drive_host(
+    let driver = tokio::spawn(run.scope(drive_host(
         tool.clone(),
         nested.clone(),
         dl.clone(),
         Arc::clone(&fin),
         req_rx,
         upd_tx,
-    ));
+    )));
+    let Checked {
+        javascript: script,
+        schemas,
+    } = checked;
     let names: Vec<_> = schemas
         .iter()
         .map(|s| {
