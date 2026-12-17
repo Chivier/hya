@@ -1534,6 +1534,13 @@ async fn pinned_reader_does_not_ram_ack_oversized_or_many_blob_writes() {
         assert!(!inner.state().acknowledge_in_ram);
         assert_eq!(store.health(), StoreHealth::Healthy);
         store.put_file_blob(session, "after", b"ok").await.unwrap();
+        // A later small write may be acknowledged in memory on a slow disk.
+        // Check the independent reader only after the queue has drained.
+        assert!(matches!(
+            store.drain_for_exit(READ_TIMEOUT).await,
+            ExitDrainReport::Recovered { .. }
+        ));
+        assert_eq!(store.write_queue_metrics().unwrap().depth, 0);
         assert_eq!(
             reader.file_blob(session, "after").await.unwrap().as_deref(),
             Some(b"ok".as_slice())

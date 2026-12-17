@@ -1024,6 +1024,13 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     let app = router(state.clone());
     let mut grpc = pb::events_client::EventsClient::new(grpc_channel(state).await);
     let workdir = std::env::temp_dir();
+    // Keep the unclaimed grace period from elapsing during initial subscription.
+    // A blocking task prevents paused Tokio time from jumping while SQLite runs.
+    tokio::time::pause();
+    let (hold_clock, release) = tokio::sync::oneshot::channel::<()>();
+    let clock = tokio::task::spawn_blocking(move || {
+        let _ = release.blocking_recv();
+    });
     let id = create_session_id(
         &app,
         json!({"workdir": workdir, "tempChat": true, "ephemeral": true}),
@@ -1032,6 +1039,9 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     assert_eq!(*hook.initial.lock().unwrap(), Some((true, true)));
 
     let watcher = watch_session(&app, &id).await;
+    tokio::time::resume();
+    drop(hold_clock);
+    clock.await.unwrap();
     let control = create_session_id(&app, json!({"workdir": workdir, "ephemeral": true})).await;
     assert!(gone_within(&app, &control, Duration::from_secs(2)).await);
     assert!(

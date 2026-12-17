@@ -1932,11 +1932,6 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
     for step in 0..80_u32 {
         if step == 10 {
             fault_case.policy.hold_wal_writes(true);
-            let pol = Arc::clone(&fault_case.policy);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                pol.hold_wal_writes(false);
-            });
         }
         if step == 25 {
             wait_until_healthy(&store_b, Duration::from_secs(2)).await;
@@ -1988,6 +1983,15 @@ async fn vfs_write_stall_and_enospc_full_cycle_parity() {
                     Some(expected_bytes.as_slice())
                 );
             }
+        }
+        if step == 15 {
+            // Keep the stall in force through the degraded reads, regardless of disk speed.
+            assert!(
+                fault_case
+                    .policy
+                    .wait_for_held_wal_write(1, Duration::from_secs(2))
+            );
+            fault_case.policy.hold_wal_writes(false);
         }
     }
 
