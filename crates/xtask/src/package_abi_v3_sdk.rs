@@ -23,7 +23,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         bail!("usage: package-abi-v3-sdk --out <dir>");
     };
     ensure!(flag == "--out", "expected --out <dir>");
-    package(&crate::root(), Path::new(out)).map(drop)
+    package(&crate::workspace::root(), Path::new(out)).map(drop)
 }
 
 pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
@@ -34,7 +34,7 @@ pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
         a == "--out" && b == "--runner" && c == "--rust-fixture",
         "expected --out <dir> --runner <path> --rust-fixture <path>"
     );
-    let (root, scratch) = (crate::root(), tempfile::tempdir()?);
+    let (root, scratch) = (crate::workspace::root(), tempfile::tempdir()?);
     let source = root.join("crates/hya-abi-v3-conformance/tests/fixtures/conformance.c");
     let suf = std::env::consts::DLL_SUFFIX;
     let (c_name, r_name) = (
@@ -46,7 +46,7 @@ pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
         "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread", "-I",
     ];
     let inc = root.join("crates/hya-native-v3-wire/include");
-    crate::run_cmd(
+    crate::workspace::run_cmd(
         Command::new("cc")
             .args(flags)
             .arg(&inc)
@@ -56,7 +56,7 @@ pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
         "compile kit C fixture",
     )?;
     let name = format!("hya-abi-v3-kit-{ABI_VERSION}-{TARGET}.tar.gz");
-    let path = crate::write_tgz(Path::new(out), &name, |tar| {
+    let path = crate::workspace::write_tgz(Path::new(out), &name, |tar| {
         for (src, entry, mode) in [
             (inc.join("hya_bundle.h"), "hya_bundle.h", 0o644),
             (source, "conformance.c", 0o644),
@@ -64,9 +64,9 @@ pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
             (PathBuf::from(rust), r_name.as_str(), 0o644),
             (PathBuf::from(runner), "hya-abi-v3-conformance", 0o755),
         ] {
-            crate::tar_file(tar, &src, entry, mode)?;
+            crate::workspace::tar_file(tar, &src, entry, mode)?;
         }
-        crate::tar_tree(tar, &root, Path::new("proto/hya/native/v3"))
+        crate::workspace::tar_tree(tar, &root, Path::new("proto/hya/native/v3"))
     })?;
     println!("{}", path.display());
     Ok(())
@@ -109,14 +109,14 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
                 }
             }
         }
-        crate::write_file(&dst.join("Cargo.toml"), toml::to_string(&t)?)?;
+        crate::workspace::write_file(&dst.join("Cargo.toml"), toml::to_string(&t)?)?;
         for d in ["src", "examples", "include"] {
             if src.join(d).is_dir() {
-                crate::copy_tree(&src.join(d), &dst.join(d), false)?;
+                crate::workspace::copy_tree(&src.join(d), &dst.join(d), false)?;
             }
         }
         if src.join("build.rs").is_file() {
-            crate::copy_file(&src.join("build.rs"), &dst.join("build.rs"))?;
+            crate::workspace::copy_file(&src.join("build.rs"), &dst.join("build.rs"))?;
         }
     }
     let mut m: Table = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
@@ -141,9 +141,9 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
             .with_context(|| format!("missing workspace.{key}"))?
             .retain(|name, _| keep.contains(name));
     }
-    crate::write_file(&sdk.join("Cargo.toml"), toml::to_string(&m)?)?;
+    crate::workspace::write_file(&sdk.join("Cargo.toml"), toml::to_string(&m)?)?;
     for f in ["rust-toolchain.toml", "Cargo.lock"] {
-        crate::copy_file(&root.join(f), &sdk.join(f))?;
+        crate::workspace::copy_file(&root.join(f), &sdk.join(f))?;
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let tree_args = [
@@ -156,7 +156,7 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
         "-p",
         primary,
     ];
-    crate::run_cmd(
+    crate::workspace::run_cmd(
         Command::new(cargo)
             .env("CARGO_TERM_COLOR", "never")
             .args(tree_args)
@@ -167,13 +167,15 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
     let info = serde_json::json!({"abi_major": 3, "sdk_layout": 2, "sdk_version": sdk_ver, "target": TARGET});
     let mut json = serde_json::to_vec_pretty(&info)?;
     json.push(b'\n');
-    crate::write_file(&sdk.join("abi-manifest.json"), &json)?;
+    crate::workspace::write_file(&sdk.join("abi-manifest.json"), &json)?;
     let name = format!("hya-abi-v3-sdk-{sdk_ver}-{TARGET}.tar.gz");
-    crate::write_tgz(out, &name, |tar| crate::tar_tree(tar, sdk, Path::new("")))
+    crate::workspace::write_tgz(out, &name, |tar| {
+        crate::workspace::tar_tree(tar, sdk, Path::new(""))
+    })
 }
 
 #[cfg(test)]
-use crate::sorted_entries;
+use crate::workspace::sorted_entries;
 #[cfg(test)]
 use std::fs::File;
 
@@ -184,7 +186,7 @@ mod tests {
     #[test]
     fn v3_sdk_contains_only_the_declared_layout() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let archive = package(&crate::root(), scratch.path())?;
+        let archive = package(&crate::workspace::root(), scratch.path())?;
         let sdk = tempfile::tempdir()?;
         tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?)).unpack(sdk.path())?;
         let info: serde_json::Value =

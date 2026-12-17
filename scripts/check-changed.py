@@ -118,12 +118,17 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         crates.update(("xtask", "hya-relay-net"))
     if "crates/hya-proto-build/src/protojson.rs" in files or "hya-protojson" in crates:
         crates.update(("hya-api", "hya-native-v3-wire"))
-    if shared or any(f.startswith("proto/hya/native/v3/") for f in files) or {
+    if shared or any(f.startswith(("proto/hya/native/v3/", "crates/xtask/src/abi_v3/")) for f in files) or {
         NATIVE_HEADER,
         "crates/hya-proto-build/src/dispatch.rs",
+        "crates/xtask/src/gen_native.rs",
+        "crates/xtask/src/native_policy.rs",
+        "crates/hya-native-v3-wire/src/lifecycle.json",
+        "crates/hya-native-v3-wire/src/lifecycle.rs",
         "crates/hya-native-v3-wire/src/gen/descriptor.bin",
     }.intersection(files):
         out.append((".", "cargo run -p xtask -- check-native"))
+        out.append((".", "cargo run -p xtask -- check-abi-v3"))
         crates.update(("xtask", "hya-native-v3-wire"))
     for crate in sorted(crates):
         if crate == "hya-e2e":

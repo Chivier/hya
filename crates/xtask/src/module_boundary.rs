@@ -38,6 +38,8 @@ type Names = Vec<String>;
 
 #[derive(Default)]
 struct Modules {
+    // Integration targets contain no shipping code. Include their test functions.
+    integration: bool,
     names: BTreeSet<Names>,
     // A function or constant can be the final value, never a path qualifier.
     items: BTreeMap<Names, bool>,
@@ -115,7 +117,8 @@ impl Modules {
         let file = syn::parse_file(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let parent = path.parent().unwrap();
         let dir = match path.file_stem().unwrap().to_str().unwrap() {
-            "lib" | "mod" => parent.to_owned(),
+            "mod" => parent.to_owned(),
+            _ if here.len() == 1 => parent.to_owned(),
             stem => parent.join(stem),
         };
         Scope {
@@ -224,7 +227,7 @@ impl<'ast> Visit<'ast> for Scope<'_> {
             Item::Union(it) => (&it.attrs, Some(&it.ident)),
             _ => return visit::visit_item(self, item),
         };
-        if !test_only(attrs) {
+        if self.all.integration || !test_only(attrs) {
             if let Some(name) = name {
                 let mut declared = self.here.clone();
                 declared.push(name.to_string());
@@ -295,13 +298,21 @@ impl<'ast> Visit<'ast> for Scope<'_> {
 #[test]
 fn explicit_sibling_dependencies_are_acyclic() {
     let mut modules = Modules::default();
-    for dir in crate::sorted_entries(&crate::root().join("crates")).unwrap() {
-        let lib = dir.join("src/lib.rs");
-        if lib.is_file() {
-            modules.file(
-                &lib,
-                vec![dir.file_name().unwrap().to_str().unwrap().into()],
-            );
+    for package in &crate::metadata::workspace().packages {
+        for target in &package.targets {
+            // Distinguish library, binary and test roots even if their names coincide.
+            let id = if target.kind.iter().any(|k| k == "lib") {
+                package.name.clone()
+            } else {
+                format!(
+                    "{}[{}:{}]",
+                    package.name,
+                    target.kind.join("+"),
+                    target.name
+                )
+            };
+            modules.integration = target.kind.iter().any(|k| k == "test");
+            modules.file(&target.src_path, vec![id]);
         }
     }
     let cycles = modules.cycles();
@@ -398,4 +409,39 @@ fn includes_parent_items_but_distinguishes_qualified_paths_from_functions() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn binaries_resolve_modules_from_the_entry_file_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("tool.rs");
+    std::fs::write(&bin, "mod task; fn helper() {} fn main() { task::run(); }").unwrap();
+    std::fs::write(
+        tmp.path().join("task.rs"),
+        "pub fn run() { crate::helper(); }",
+    )
+    .unwrap();
+    let mut modules = Modules::default();
+    modules.file(&bin, vec!["tool".into()]);
+    assert_eq!(modules.cycles(), ["tool: @root -> task -> @root"]);
+}
+
+#[test]
+fn integration_helpers_are_checked_together_with_their_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = tmp.path().join("main.rs");
+    std::fs::write(
+        &entry,
+        r#"
+        mod common { pub fn setup() {} #[test] fn baseline() { super::app::read(); } }
+        mod app { pub fn read() {} fn start() { super::common::setup(); } }
+    "#,
+    )
+    .unwrap();
+    let mut modules = Modules {
+        integration: true,
+        ..Modules::default()
+    };
+    modules.file(&entry, vec!["suite".into()]);
+    assert_eq!(modules.cycles(), ["suite: app -> common -> app"]);
 }

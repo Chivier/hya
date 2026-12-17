@@ -86,8 +86,10 @@ facade for external callers.
 
 Run `cargo test -p xtask --bin xtask -- repo_rules boundary` when changing
 these seams. The workspace cycle check combines renamed, optional, target,
-build and development dependencies. The module check combines library sources across configurations. It follows
-explicit child, `crate::` and `super::` paths, including grouped imports and
+build and development dependencies. The module check reads all Cargo targets,
+including binaries, build scripts, examples and integration tests. It combines
+production configurations, excludes unit tests embedded in libraries and
+follows explicit child, `crate::` and `super::` paths, including grouped imports and
 named reexports. In a reported path, `@root` means an item declared in the
 enclosing module. Import shared records and errors from the module that owns
 them to avoid back edges through a facade. This syntax check cannot resolve

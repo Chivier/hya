@@ -157,6 +157,10 @@ class ClassifyPathsTests(unittest.TestCase):
             ".github/workflows/release.yml",
             ".github/actions/setup-rust/action.yml",
             "crates/xtask/src/package_abi_v3_sdk.rs",
+            "crates/xtask/src/gen_native.rs",
+            "crates/xtask/src/native_policy.rs",
+            "crates/xtask/src/abi_v3/mod.rs",
+            "crates/xtask/src/workspace.rs",
             "Cargo.lock",
             "rust-toolchain.toml",
         ]:
@@ -747,7 +751,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd
                             for _, cmd in commands([codec])))
         header = "crates/hya-native-v3-wire/include/hya_bundle.h"
-        self.assertTrue(any("check-native" in cmd for _, cmd in commands([header])))
+        for path in (header, "crates/xtask/src/native_policy.rs", "crates/xtask/src/gen_native.rs",
+                     "crates/xtask/src/abi_v3/mod.rs", "crates/hya-native-v3-wire/src/lifecycle.json"):
+            with self.subTest(path=path):
+                cmds = commands([path])
+                for task in ("check-native", "check-abi-v3"):
+                    self.assertIn((".", f"cargo run -p xtask -- {task}"), cmds)
         page = "docs/reference/config.md"
         self.assertTrue(any("documented_samples_parse_and_validate" in cmd for _, cmd in commands([page])))
         self.assertFalse(any("documented_samples_parse_and_validate" in cmd

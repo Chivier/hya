@@ -16,7 +16,7 @@ const EMPTY_OBJ: &str = "Readonly<Record<string, never>>";
 
 pub fn run(args: Vec<String>) -> Result<()> {
     ensure!(args.is_empty(), "usage: cargo run -p xtask -- gen-plugin");
-    let root = crate::root();
+    let root = crate::workspace::root();
     for (p, s) in outputs(&root)? {
         std::fs::write(root.join(p), s)?;
     }
@@ -242,7 +242,7 @@ impl Gen {
             root.join("crates/hya-plugin-wire/src/messages.rs"),
             root.join("crates/hya-tool-runtime/src/tool/permission/types.rs"),
         ];
-        paths.extend(crate::files_with_ext(
+        paths.extend(crate::workspace::files_with_ext(
             &root.join("crates/hya-domain/src/domain"),
             "rs",
         )?);
@@ -594,7 +594,7 @@ mod tests {
     use super::*;
     #[test]
     fn generated_plugin_contract_and_runtime_are_current() -> Result<()> {
-        let root = crate::root();
+        let root = crate::workspace::root();
         for (p, exp) in outputs(&root)? {
             ensure!(
                 std::fs::read_to_string(root.join(&p))? == exp,

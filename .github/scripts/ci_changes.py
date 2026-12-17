@@ -157,6 +157,7 @@ ABI_V3_PREFIXES = (
     "crates/hya-domain/",
     "crates/hya-native-v3-loader/",
     "crates/hya-abi-v3-conformance/",
+    "crates/xtask/src/abi_v3/",
     "crates/hya-bundle-sdk/",
     "crates/hya-app/src/app/native_rpc",
     "crates/hya-app/src/app/native_generation",
@@ -182,6 +183,9 @@ ABI_V3_FILES = {
     "rust-toolchain.toml",
     "versions.toml",
     "crates/xtask/src/package_abi_v3_sdk.rs",
+    "crates/xtask/src/gen_native.rs",
+    "crates/xtask/src/native_policy.rs",
+    "crates/xtask/src/workspace.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep

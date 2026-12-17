@@ -29,7 +29,7 @@ struct Retired {
 }
 
 pub fn run(_args: Vec<String>) -> Result<()> {
-    let root = crate::root();
+    let root = crate::workspace::root();
     let m: Matrix = toml::from_str(&std::fs::read_to_string(root.join(MATRIX_REL))?)?;
     let (mut problems, mut seen) = (Vec::new(), BTreeSet::new());
     let (mut used, mut reg) = (
@@ -87,7 +87,7 @@ pub fn run(_args: Vec<String>) -> Result<()> {
             problems.push(format!("`{path}` ({ids:?}) contains no test function"));
         }
     }
-    for p in crate::files_with_ext(&root.join("crates/hya-e2e/tests/it"), "rs")? {
+    for p in crate::workspace::files_with_ext(&root.join("crates/hya-e2e/tests/it"), "rs")? {
         let rel = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
         if !reg.contains_key(&rel) {
             let n = count_tests(&p)?;

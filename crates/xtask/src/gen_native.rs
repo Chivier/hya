@@ -13,10 +13,10 @@ use prost_types::{
     DescriptorProto, EnumDescriptorProto, FileDescriptorSet, field_descriptor_proto::Label,
 };
 
-use crate::abi_v3::Policy;
+use crate::native_policy::Policy;
 
-use dispatch_gen::{PACKAGE, assign};
-pub(crate) use dispatch_gen::{Service, dispatch_sources, interfaces};
+use dispatch_gen::{PACKAGE, Service, assign};
+pub(crate) use dispatch_gen::{dispatch_sources, interfaces};
 use hya_proto_build::dispatch as dispatch_gen;
 
 const SOURCE: &str = "proto/hya/native/v3";
@@ -29,10 +29,10 @@ pub(crate) const END: &str = "/* END GENERATED DISPATCH IDS */";
 
 pub fn run(args: Vec<String>) -> Result<()> {
     ensure!(args.is_empty(), "usage: cargo run -p xtask -- gen-native");
-    generate(&crate::root(), false, None)
+    generate(&crate::workspace::root(), false, None)
 }
 pub fn run_check(args: Vec<String>) -> Result<()> {
-    check(&crate::root(), &args)
+    check(&crate::workspace::root(), &args)
 }
 
 fn check(root: &Path, args: &[String]) -> Result<()> {
@@ -49,7 +49,9 @@ fn check(root: &Path, args: &[String]) -> Result<()> {
 }
 
 fn git_baseline(root: &Path, r: &str) -> Result<Option<Vec<u8>>> {
-    let git = |a: &[&str]| crate::run_cmd(Command::new("git").current_dir(root).args(a), "git");
+    let git = |a: &[&str]| {
+        crate::workspace::run_cmd(Command::new("git").current_dir(root).args(a), "git")
+    };
     let rev = format!("{r}^{{commit}}");
     let c = git(&["rev-parse", "--verify", "--end-of-options", &rev])?;
     let c = std::str::from_utf8(&c)?.trim();
@@ -105,13 +107,13 @@ fn generate(root: &Path, check: bool, baseline: Option<&[u8]>) -> Result<()> {
 
 pub(crate) fn compile_descriptor(root: &Path, staging: &Path) -> Result<Vec<u8>> {
     let descriptor = staging.join(EMBEDDED);
-    crate::codegen::compile(root, SOURCE, &descriptor, true)?;
+    hya_proto_build::codegen::compile(root, SOURCE, &descriptor, true)?;
     Ok(fs::read(descriptor)?)
 }
 
 #[cfg(test)]
 fn paths_with_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
-    crate::files_with_ext(dir, ext)
+    crate::workspace::files_with_ext(dir, ext)
 }
 
 fn output_file(path: &Path, content: &[u8], check: bool) -> Result<()> {
@@ -296,7 +298,7 @@ mod tests {
     use super::*;
 
     fn fixture() -> tempfile::TempDir {
-        let root = crate::gen_api::workspace_root().unwrap();
+        let root = crate::workspace::root();
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         for p in paths_with_ext(&root.join(SOURCE), "proto")
@@ -306,7 +308,7 @@ mod tests {
                 root.join(HEADER),
                 root.join(LOCK),
                 root.join("versions.toml"),
-                root.join(crate::abi_v3::LEDGER_PATH),
+                root.join(crate::native_policy::LEDGER_PATH),
             ])
         {
             let dst = dir.join(p.strip_prefix(&root).unwrap());
@@ -319,8 +321,10 @@ mod tests {
     #[test]
     fn version_metadata_matches_abi() {
         let manifest: toml::Value = toml::from_str(
-            &fs::read_to_string(crate::root().join("crates/hya-native-v3-wire/Cargo.toml"))
-                .unwrap(),
+            &fs::read_to_string(
+                crate::workspace::root().join("crates/hya-native-v3-wire/Cargo.toml"),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(manifest["package"]["version"].as_str(), Some("0.0.0"));

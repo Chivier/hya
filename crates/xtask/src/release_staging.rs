@@ -115,13 +115,13 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     };
     let _ = opentui_native_pkg(&opts.target)?;
     let bun = bun_on_path()?.canonicalize()?;
-    let ver = crate::run_cmd(Command::new(&bun).arg("--version"), "bun --version")?;
+    let ver = crate::workspace::run_cmd(Command::new(&bun).arg("--version"), "bun --version")?;
     ensure!(
         String::from_utf8_lossy(&ver).trim() == BUN_VERSION,
         "Bun from PATH must report version {BUN_VERSION}"
     );
 
-    let (root, pkg) = (crate::root(), opts.package_root.as_path());
+    let (root, pkg) = (crate::workspace::root(), opts.package_root.as_path());
     stage_release_contents(&root, &opts.bin_dir, pkg, &bun, &opts.target)
 }
 
@@ -153,14 +153,14 @@ fn stage_release_contents(
 fn stage_top_level(root: &Path, bin_dir: &Path, pkg: &Path) -> Result<()> {
     stage_binaries(bin_dir, pkg)?;
     for f in ["README.md", "THIRD_PARTY_NOTICES"] {
-        crate::copy_file(&root.join(f), &pkg.join(f))?;
+        crate::workspace::copy_file(&root.join(f), &pkg.join(f))?;
     }
 
     // Pinned Bun 1.4.2 and `@opentui/core-<target>@0.5.12` (`libopentui`) are
     // provisioned by scripts/hya-install.sh (and reused by `hya update`)
     // rather than embedded in every release archive. The archive carries the
     // pins, since `hya update` runs the installer of the release it replaces.
-    crate::write_file(
+    crate::workspace::write_file(
         &pkg.join("lib/hya/runtime-pins.sh"),
         runtime_pins(&fs::read_to_string(root.join("scripts/hya-install.sh"))?)?,
     )
@@ -170,22 +170,22 @@ fn stage_and_prune_runtime(root: &Path, pkg: &Path, bun: &Path, runtime: &Runtim
     let dst = stage_runtime(root, pkg, bun, runtime)?;
     match runtime.post_stage {
         PostStage::Tui => {
-            crate::copy_file(
+            crate::workspace::copy_file(
                 &root.join("packages/hya-tui/build.ts"),
                 &dst.join("build.ts"),
             )?;
-            crate::run_status(
+            crate::workspace::run_status(
                 Command::new(bun).args(["run", "build"]).current_dir(&dst),
                 "bun build (hya-tui)",
             )?;
             prune_tui(&dst)
         }
         PostStage::TuiWeb => {
-            crate::copy_file(
+            crate::workspace::copy_file(
                 &root.join("packages/hya-tui-web/build.ts"),
                 &dst.join("build.ts"),
             )?;
-            crate::run_status(
+            crate::workspace::run_status(
                 Command::new(bun).args(["run", "build"]).current_dir(&dst),
                 "bun build (hya-tui-web)",
             )?;
@@ -204,7 +204,7 @@ pub(crate) fn run_bun_programs(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         [f, pkg] if f == "--package-root" => stage_bun_programs(
-            &crate::root(),
+            &crate::workspace::root(),
             Path::new(pkg),
             &bun_on_path()?.canonicalize()?,
         ),
@@ -246,7 +246,7 @@ fn runtime_pins(installer: &str) -> Result<&str> {
 
 fn stage_binaries(binaries: &Path, package: &Path) -> Result<()> {
     let backend = package.join("bin/hya");
-    crate::copy_file(&binaries.join("hya"), &backend)?;
+    crate::workspace::copy_file(&binaries.join("hya"), &backend)?;
     set_executable(&backend)
 }
 
@@ -264,27 +264,27 @@ fn stage_bun_programs(root: &Path, package: &Path, bun: &Path) -> Result<()> {
 fn stage_runtime(root: &Path, package: &Path, bun: &Path, runtime: &Runtime) -> Result<PathBuf> {
     let (src, dst) = (root.join(runtime.src_rel), package.join(runtime.dst_rel));
     for f in runtime.files {
-        crate::copy_file(&src.join(f), &dst.join(f))?;
+        crate::workspace::copy_file(&src.join(f), &dst.join(f))?;
     }
     for d in runtime.dirs {
-        crate::copy_tree(&src.join(d), &dst.join(d), true)?;
+        crate::workspace::copy_tree(&src.join(d), &dst.join(d), true)?;
     }
     // Replace checkout re-exports before either bundling or installing sources.
     if matches!(runtime.post_stage, PostStage::Adapter) {
         for module in SHARED {
             let file = format!("src/{module}.ts");
-            crate::copy_file(&root.join(PROTOCOL).join(&file), &dst.join(file))?;
+            crate::workspace::copy_file(&root.join(PROTOCOL).join(&file), &dst.join(file))?;
         }
     }
     if matches!(runtime.post_stage, PostStage::Tui) {
-        crate::copy_tree(&root.join("proto/hya/v2"), &dst.join("proto/hya/v2"), true)?;
+        crate::workspace::copy_tree(&root.join("proto/hya/v2"), &dst.join("proto/hya/v2"), true)?;
     }
     if runtime.files.contains(&"bun.lock") {
         if has_runtime_dependencies(&dst.join("package.json"))? {
             let mut cmd = Command::new(bun);
             cmd.args(["install", "--frozen-lockfile", "--production"])
                 .current_dir(&dst);
-            crate::run_status(&mut cmd, &format!("bun install ({})", runtime.dst_rel))?;
+            crate::workspace::run_status(&mut cmd, &format!("bun install ({})", runtime.dst_rel))?;
         } else {
             // Preserve the empty node_modules directory expected by install.sh
             // without spawning `bun install` for zero-dependency packages.
@@ -372,7 +372,7 @@ fn prune_tui(tui: &Path) -> Result<()> {
     let kept_src = tui.join(".src.keep");
     remove_if_exists(&kept_src)?;
     for rel in ["src/main.ts", "src/reload.ts", "src/extensions/confine.ts"] {
-        crate::copy_file(&tui.join(rel), &kept_src.join(rel))?;
+        crate::workspace::copy_file(&tui.join(rel), &kept_src.join(rel))?;
     }
     remove_if_exists(&tui.join("src"))?;
     fs::rename(kept_src.join("src"), tui.join("src"))?;
@@ -428,7 +428,7 @@ fn prune_tui_sdk(tui_sdk: &Path) -> Result<()> {
 }
 
 fn prune_tui_sdk_node_modules(dir: &Path) -> Result<()> {
-    for path in crate::sorted_entries(dir)? {
+    for path in crate::workspace::sorted_entries(dir)? {
         let meta = fs::symlink_metadata(&path)?;
         if meta.is_dir() {
             prune_tui_sdk_node_modules(&path)?;
@@ -460,7 +460,7 @@ fn prune_tui_sdk_node_modules(dir: &Path) -> Result<()> {
 fn prune_adapter(adapter: &Path, bun: &Path) -> Result<()> {
     let bundled = adapter.join(".main.bundled.js");
     remove_if_exists(&bundled)?;
-    crate::run_status(
+    crate::workspace::run_status(
         Command::new(bun)
             .args([
                 "build",
@@ -708,7 +708,7 @@ fn hash_path_into(base: &Path, path: &Path, hasher: &mut Sha256) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
     };
     if meta.is_dir() {
-        for entry in crate::sorted_entries(path)? {
+        for entry in crate::workspace::sorted_entries(path)? {
             hash_path_into(base, &entry, hasher)?;
         }
     } else if meta.is_file() {
@@ -879,7 +879,7 @@ fn emit_release_manifest(root: &Path, pkg: &Path, target: &str) -> Result<()> {
 
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).context("serialize release-manifest.json")?;
-    crate::write_file(&pkg.join("release-manifest.json"), &manifest_bytes)?;
+    crate::workspace::write_file(&pkg.join("release-manifest.json"), &manifest_bytes)?;
 
     let build_id_json = serde_json::to_vec_pretty(&serde_json::json!({
         "version": version,
@@ -887,7 +887,7 @@ fn emit_release_manifest(root: &Path, pkg: &Path, target: &str) -> Result<()> {
         "tui_web_build_id": tui_web_build_id
     }))
     .context("serialize build-id.json")?;
-    crate::write_file(&pkg.join("lib/hya/tui/build-id.json"), &build_id_json)?;
+    crate::workspace::write_file(&pkg.join("lib/hya/tui/build-id.json"), &build_id_json)?;
     Ok(())
 }
 
@@ -969,7 +969,7 @@ mod tests {
             "node_modules/typescript/lib/typescript.js",
             "node_modules/.cache/dup",
         ] {
-            crate::write_file(&tui.join(f), "x").unwrap();
+            crate::workspace::write_file(&tui.join(f), "x").unwrap();
         }
         prune_tui(tui).unwrap();
 
@@ -1015,7 +1015,7 @@ mod tests {
             "dist/web/chunk-abc.js",
             "node_modules/@xterm/xterm/lib/xterm.js",
         ] {
-            crate::write_file(&web.join(f), "x").unwrap();
+            crate::workspace::write_file(&web.join(f), "x").unwrap();
         }
         prune_tui_web(&web).unwrap();
         assert!(web.join("dist/web/index.html").is_file());
@@ -1041,7 +1041,7 @@ mod tests {
             "node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.cjs",
             "node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.browser.mjs",
         ] {
-            crate::write_file(&sdk.join(f), "x").unwrap();
+            crate::workspace::write_file(&sdk.join(f), "x").unwrap();
         }
         prune_tui_sdk(&sdk).unwrap();
         assert!(
@@ -1117,7 +1117,7 @@ mod tests {
         );
         assert!(has_runtime_dependencies(&write_pkg("bad.json", "{not json")).is_err());
 
-        let repo = crate::root();
+        let repo = crate::workspace::root();
         assert!(
             !has_runtime_dependencies(&repo.join("crates/hya-plugin-bun/adapter/package.json"))
                 .unwrap()
@@ -1170,15 +1170,15 @@ mod tests {
         fs::create_dir_all(&log_dir).unwrap();
 
         // Populate minimal source repository tree matching RUNTIMES and top-level files.
-        crate::write_file(&bins.join("hya"), "dummy-bin").unwrap();
-        crate::write_file(&fake_root.join("README.md"), "readme").unwrap();
-        crate::write_file(&fake_root.join("THIRD_PARTY_NOTICES"), "notices").unwrap();
-        crate::write_file(
+        crate::workspace::write_file(&bins.join("hya"), "dummy-bin").unwrap();
+        crate::workspace::write_file(&fake_root.join("README.md"), "readme").unwrap();
+        crate::workspace::write_file(&fake_root.join("THIRD_PARTY_NOTICES"), "notices").unwrap();
+        crate::workspace::write_file(
             &fake_root.join("scripts/hya-install.sh"),
             "# BEGIN runtime pins\nbun_version=1.4.2\n# END runtime pins\n",
         )
         .unwrap();
-        crate::write_file(
+        crate::workspace::write_file(
             &fake_root.join("proto/hya/v2/events.proto"),
             "syntax = \"proto3\";",
         )
@@ -1188,44 +1188,49 @@ mod tests {
         let with_dep_pkg = r#"{"name":"pkg","dependencies":{"dep":"1.0.0"}}"#;
 
         for rel in [BUN, CLAUDE] {
-            crate::write_file(&fake_root.join(rel).join("package.json"), no_dep_pkg).unwrap();
-            crate::write_file(&fake_root.join(rel).join("bun.lock"), "{}").unwrap();
-            crate::write_file(&fake_root.join(rel).join("src/main.ts"), "export {}").unwrap();
-            crate::write_file(&fake_root.join(rel).join("src/helper.ts"), "export {}").unwrap();
+            crate::workspace::write_file(&fake_root.join(rel).join("package.json"), no_dep_pkg)
+                .unwrap();
+            crate::workspace::write_file(&fake_root.join(rel).join("bun.lock"), "{}").unwrap();
+            crate::workspace::write_file(&fake_root.join(rel).join("src/main.ts"), "export {}")
+                .unwrap();
+            crate::workspace::write_file(&fake_root.join(rel).join("src/helper.ts"), "export {}")
+                .unwrap();
         }
 
         for module in SHARED {
             let file = format!("src/{module}.ts");
-            crate::write_file(&fake_root.join(PROTOCOL).join(&file), module).unwrap();
+            crate::workspace::write_file(&fake_root.join(PROTOCOL).join(&file), module).unwrap();
             for adapter in [BUN, CLAUDE] {
-                crate::write_file(&fake_root.join(adapter).join(&file), "re-export").unwrap();
+                crate::workspace::write_file(&fake_root.join(adapter).join(&file), "re-export")
+                    .unwrap();
             }
         }
         let sdk = fake_root.join("packages/hya-tui-sdk");
-        crate::write_file(&sdk.join("package.json"), with_dep_pkg).unwrap();
-        crate::write_file(&sdk.join("bun.lock"), "{}").unwrap();
-        crate::write_file(&sdk.join("tsconfig.json"), "{}").unwrap();
-        crate::write_file(&sdk.join("src/index.ts"), "export {}").unwrap();
+        crate::workspace::write_file(&sdk.join("package.json"), with_dep_pkg).unwrap();
+        crate::workspace::write_file(&sdk.join("bun.lock"), "{}").unwrap();
+        crate::workspace::write_file(&sdk.join("tsconfig.json"), "{}").unwrap();
+        crate::workspace::write_file(&sdk.join("src/index.ts"), "export {}").unwrap();
 
         let tui = fake_root.join("packages/hya-tui");
-        crate::write_file(&tui.join("package.json"), with_dep_pkg).unwrap();
-        crate::write_file(&tui.join("bun.lock"), "{}").unwrap();
-        crate::write_file(&tui.join("bunfig.toml"), "").unwrap();
-        crate::write_file(&tui.join("tsconfig.json"), "{}").unwrap();
-        crate::write_file(&tui.join("frontend-version.ts"), "export const v = 1;").unwrap();
-        crate::write_file(&tui.join("build.ts"), "// build").unwrap();
-        crate::write_file(&tui.join("src/main.ts"), "// main").unwrap();
-        crate::write_file(&tui.join("src/reload.ts"), "// reload").unwrap();
-        crate::write_file(&tui.join("src/extensions/confine.ts"), "// confine").unwrap();
-        crate::write_file(&tui.join("src/app/run.tsx"), "// bundled away").unwrap();
+        crate::workspace::write_file(&tui.join("package.json"), with_dep_pkg).unwrap();
+        crate::workspace::write_file(&tui.join("bun.lock"), "{}").unwrap();
+        crate::workspace::write_file(&tui.join("bunfig.toml"), "").unwrap();
+        crate::workspace::write_file(&tui.join("tsconfig.json"), "{}").unwrap();
+        crate::workspace::write_file(&tui.join("frontend-version.ts"), "export const v = 1;")
+            .unwrap();
+        crate::workspace::write_file(&tui.join("build.ts"), "// build").unwrap();
+        crate::workspace::write_file(&tui.join("src/main.ts"), "// main").unwrap();
+        crate::workspace::write_file(&tui.join("src/reload.ts"), "// reload").unwrap();
+        crate::workspace::write_file(&tui.join("src/extensions/confine.ts"), "// confine").unwrap();
+        crate::workspace::write_file(&tui.join("src/app/run.tsx"), "// bundled away").unwrap();
 
         let web = fake_root.join("packages/hya-tui-web");
-        crate::write_file(&web.join("package.json"), with_dep_pkg).unwrap();
-        crate::write_file(&web.join("bun.lock"), "{}").unwrap();
-        crate::write_file(&web.join("tsconfig.json"), "{}").unwrap();
-        crate::write_file(&web.join("build.ts"), "// build").unwrap();
-        crate::write_file(&web.join("src/main.ts"), "// main").unwrap();
-        crate::write_file(&web.join("web/index.html"), "<html/>").unwrap();
+        crate::workspace::write_file(&web.join("package.json"), with_dep_pkg).unwrap();
+        crate::workspace::write_file(&web.join("bun.lock"), "{}").unwrap();
+        crate::workspace::write_file(&web.join("tsconfig.json"), "{}").unwrap();
+        crate::workspace::write_file(&web.join("build.ts"), "// build").unwrap();
+        crate::workspace::write_file(&web.join("src/main.ts"), "// main").unwrap();
+        crate::workspace::write_file(&web.join("web/index.html"), "<html/>").unwrap();
 
         // Fake bun executable recording each invocation to its own file under log_dir.
         let fake_bun = dir.path().join("fake-bun");
@@ -1270,7 +1275,7 @@ esac
         set_executable(&fake_bun).unwrap();
 
         // 1. Verify full stage-release tree and exact bun invocations.
-        crate::write_file(
+        crate::workspace::write_file(
             &fake_root.join("versions.toml"),
             "version = \"0.65.0\"\nminimum_backend_version = \"0.56.0\"\nabi_version = \"3.0.0\"\n",
         )
@@ -1285,7 +1290,7 @@ esac
         )
         .unwrap();
 
-        let invocations: BTreeSet<String> = crate::sorted_entries(&log_dir)
+        let invocations: BTreeSet<String> = crate::workspace::sorted_entries(&log_dir)
             .unwrap()
             .into_iter()
             .map(|p| fs::read_to_string(p).unwrap().trim().to_owned())
@@ -1305,7 +1310,7 @@ esac
         assert_eq!(invocations, expected_invocations);
 
         fn collect_files(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-            for p in crate::sorted_entries(dir).unwrap() {
+            for p in crate::workspace::sorted_entries(dir).unwrap() {
                 if p.is_dir() {
                     collect_files(base, &p, out);
                 } else {
@@ -1367,7 +1372,7 @@ esac
         assert!(!pkg.join("lib/hya/claude-adapter/node_modules").exists());
 
         // 2. Verify stage-bun-programs skips zero-dep installs while preserving node_modules dirs.
-        for p in crate::sorted_entries(&log_dir).unwrap() {
+        for p in crate::workspace::sorted_entries(&log_dir).unwrap() {
             fs::remove_file(p).unwrap();
         }
         let programs = dir.path().join("programs-pkg");
@@ -1378,7 +1383,7 @@ esac
                 assert_eq!(fs::read_to_string(file).unwrap(), module);
             }
         }
-        let prog_invocations: BTreeSet<String> = crate::sorted_entries(&log_dir)
+        let prog_invocations: BTreeSet<String> = crate::workspace::sorted_entries(&log_dir)
             .unwrap()
             .into_iter()
             .map(|p| fs::read_to_string(p).unwrap().trim().to_owned())
@@ -1427,10 +1432,11 @@ esac
 
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path();
-        crate::write_file(&pkg.join("lib/hya/tui/dist/app.js"), "v1").unwrap();
-        crate::write_file(&pkg.join("lib/hya/tui/src/main.ts"), "main").unwrap();
-        crate::write_file(&pkg.join("lib/hya/tui-web/dist/web/index.html"), "<html>").unwrap();
-        crate::write_file(&pkg.join("lib/hya/tui-web/src/main.ts"), "web").unwrap();
+        crate::workspace::write_file(&pkg.join("lib/hya/tui/dist/app.js"), "v1").unwrap();
+        crate::workspace::write_file(&pkg.join("lib/hya/tui/src/main.ts"), "main").unwrap();
+        crate::workspace::write_file(&pkg.join("lib/hya/tui-web/dist/web/index.html"), "<html>")
+            .unwrap();
+        crate::workspace::write_file(&pkg.join("lib/hya/tui-web/src/main.ts"), "web").unwrap();
 
         let tui_1 = compute_tui_build_id(pkg, "0.65.0").unwrap();
         let tui_2 = compute_tui_build_id(pkg, "0.65.0").unwrap();
@@ -1440,14 +1446,15 @@ esac
         assert_eq!(web_1.len(), "0.65.0-".len() + 12);
 
         // Changing a TUI file changes tui_build_id without changing tui_web_build_id.
-        crate::write_file(&pkg.join("lib/hya/tui/dist/app.js"), "v2").unwrap();
+        crate::workspace::write_file(&pkg.join("lib/hya/tui/dist/app.js"), "v2").unwrap();
         let tui_3 = compute_tui_build_id(pkg, "0.65.0").unwrap();
         let web_2 = compute_tui_web_build_id(pkg, "0.65.0").unwrap();
         assert_ne!(tui_1, tui_3);
         assert_eq!(web_1, web_2);
 
         // Changing a WebUI file changes tui_web_build_id without changing tui_build_id.
-        crate::write_file(&pkg.join("lib/hya/tui-web/dist/web/index.html"), "<html>v2").unwrap();
+        crate::workspace::write_file(&pkg.join("lib/hya/tui-web/dist/web/index.html"), "<html>v2")
+            .unwrap();
         let tui_4 = compute_tui_build_id(pkg, "0.65.0").unwrap();
         let web_3 = compute_tui_web_build_id(pkg, "0.65.0").unwrap();
         assert_eq!(tui_3, tui_4);
@@ -1521,12 +1528,12 @@ esac
         // Also verify emitted manifest JSON carries the exact lockstep values.
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path();
-        crate::write_file(
+        crate::workspace::write_file(
             &pkg.join("lib/hya/tui-sdk/package.json"),
             r#"{"version":"2.1.0"}"#,
         )
         .unwrap();
-        crate::write_file(
+        crate::workspace::write_file(
             &pkg.join("lib/hya/runtime-pins.sh"),
             "bun_version=1.4.2\nopentui_version=0.5.12\n",
         )

@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 fn read(path: &str) -> String {
-    std::fs::read_to_string(crate::root().join(path)).unwrap()
+    std::fs::read_to_string(crate::workspace::root().join(path)).unwrap()
 }
 fn toml_file(path: &str) -> toml::Table {
     toml::from_str(&read(path)).unwrap()
@@ -16,7 +16,7 @@ fn toml_file(path: &str) -> toml::Table {
 fn tracked_files() -> &'static [String] {
     static FILES: OnceLock<Vec<String>> = OnceLock::new();
     FILES.get_or_init(|| {
-        let root = crate::root();
+        let root = crate::workspace::root();
         let out = Command::new("git")
             .args(["ls-files", "--cached", "--others", "--exclude-standard"])
             .current_dir(&root)
@@ -94,7 +94,7 @@ fn dependency_tree(package: &str, options: &[&str]) -> String {
             "tree", "--locked", "-p", package, "--prefix", "none", "--format", "{p} {f}",
         ])
         .args(options)
-        .current_dir(crate::root())
+        .current_dir(crate::workspace::root())
         .output()
         .unwrap();
     assert!(
@@ -120,34 +120,8 @@ fn normal_dependencies(package: &str) -> BTreeSet<String> {
 #[test]
 fn declared_workspace_dependencies_are_acyclic() {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
-    #[derive(serde::Deserialize)]
-    struct Workspace {
-        packages: Vec<Package>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Package {
-        manifest_path: PathBuf,
-        name: String,
-        dependencies: Vec<Dependency>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Dependency {
-        path: Option<PathBuf>,
-    }
-
-    let output = Command::new(env!("CARGO"))
-        .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
-        .current_dir(crate::root())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let workspace: Workspace = serde_json::from_slice(&output.stdout).unwrap();
+    let workspace = crate::metadata::workspace();
     let members: BTreeMap<_, _> = workspace
         .packages
         .iter()
