@@ -11,5 +11,5 @@
     "incremental": true,
     "tsBuildInfoFile": "./node_modules/.cache/tsconfig.tsbuildinfo"
   },
-  "include": ["src/**/*.ts", "web/**/*.ts", "test/**/*.ts", "e2e/**/*.ts", "tui-exp/**/*.ts", "playwright.config.ts"]
+  "include": ["src/**/*.ts", "web/**/*.ts", "test/**/*.ts", "testing/**/*.ts", "e2e/**/*.ts", "tui-exp/**/*.ts", "playwright.config.ts"]
 }

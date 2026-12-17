@@ -7,55 +7,20 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test"
+import { conversationIdle, type Cell, type InspectionState, type LaunchOptions, type Pointer, type TerminalArtifacts, type TerminalClient } from "../testing/terminal"
+
+export type { Cell, InspectionState, LaunchOptions, Pointer }
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url))
-
-export type Cell = {
-  char: string
-  /** `#rrggbb` for truecolor, `palette:N` for indexed, `default` otherwise. */
-  fg: string
-  bg: string
-  bold: boolean
-  italic: boolean
-  underline: boolean
-  inverse: boolean
-  width: number
-}
-
-export type LaunchOptions = {
-  /** Keep the previous client alive for explicit multi-client scenarios. */
-  independent?: boolean
-  cwd?: string
-  env?: Record<string, string>
-  /** Browser host flags, before the fixed command separator. */
-  hostArgs?: string[]
-  /** Browser viewport in CSS pixels (default: the project viewport). */
-  viewport?: { width: number; height: number }
-}
 
 export const terminalDriver = process.env.HYA_TUI_DRIVER === "pty" ? "pty" : "browser"
 export const pollIntervals = [20, 50, 100]
 
-export type Pointer = {
-  move(x: number, y: number, options?: { steps?: number }): Promise<void>
-  down(options?: { button?: "left" | "middle" | "right" }): Promise<void>
-  up(): Promise<void>
-  click(x: number, y: number, options?: { button?: "left" | "middle" | "right" }): Promise<void>
-  wheel(dx: number, dy: number): Promise<void>
-}
+// Only browser scenarios use the page. The PTY driver throws on access.
+type ScenarioClient = TerminalClient & { readonly page: Page }
 
-export type InspectionState = { osc52?: string[]; observedCursor?: { style: number | null }; osc9?: string[] }
-
-export class Tui {
-  constructor(
-    private readonly browserPage: Page | undefined,
-    readonly url: string,
-  ) {}
-
-  get page(): Page {
-    if (!this.browserPage) throw new Error("This scenario requested a browser page in PTY mode; use the terminal driver API or mark browser-only coverage explicitly")
-    return this.browserPage
-  }
+export class Tui implements ScenarioClient {
+  constructor(readonly page: Page, readonly url: string) {}
 
   /** Inspect only the emulator and per-client observation state; no DOM access. */
   async inspect<R, A = undefined>(fn: (terminal: Terminal, state: InspectionState, arg: A) => R, arg?: A): Promise<R> {
@@ -108,12 +73,12 @@ export class Tui {
   /** Wait until the conversation has no running-turn indicator. */
   async waitForIdle(timeout = 10_000): Promise<void> {
     await expect
-      .poll(async () => (await this.text()).includes("Esc to interrupt"), {
+      .poll(async () => conversationIdle(await this.text()), {
         timeout,
         intervals: pollIntervals,
         message: "conversation never became idle",
       })
-      .toBe(false)
+      .toBe(true)
   }
 
   /** Row/column of the first occurrence of `needle` on screen, or null. */
@@ -176,7 +141,7 @@ export class Tui {
   }
 
   /** Write `<name>.png` and `<name>.txt` into the test's output dir and attach both. */
-  async attach(testInfo: TestInfo, name: string): Promise<void> {
+  async attach(testInfo: TerminalArtifacts, name: string): Promise<void> {
     const png = testInfo.outputPath(`${name}.png`)
     const txt = testInfo.outputPath(`${name}.txt`)
     await this.page.screenshot({ path: png })
@@ -202,7 +167,7 @@ function startHost(command: string[], options: LaunchOptions): Promise<{ child: 
   })
 }
 
-const browserTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) => Promise<Tui> }>({
+const browserTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) => Promise<ScenarioClient> }>({
   tui: async ({ page }, use, testInfo) => {
     const children: ChildProcess[] = []
     let last: Tui | undefined
@@ -236,7 +201,7 @@ export function shouldAttachPtyArtifacts(testInfo: TestInfo): boolean {
 
 // The PTY fixture never requests page/browser, so Playwright runs assertions and
 // fixture lifetimes without starting Chromium. Bun supplies the real PTY API.
-const ptyTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) => Promise<Tui> }>({
+const ptyTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) => Promise<ScenarioClient> }>({
   page: async ({}, _use) => {
     throw new Error("PTY scenarios cannot request Playwright's page fixture. Use tui() or explicitly mark a browser-only scenario.")
   },

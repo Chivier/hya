@@ -516,7 +516,9 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     }
     const serveSpy = spyOn(Bun, "serve").mockImplementationOnce(withBackpressure)
     const server = (() => {
-      try { return startHost({ command: ["head", "-c", String(maxPendingOutputBytes), "/dev/zero"], port: 0 }) }
+      // Feed a single full-size binary block. Keep dd's transfer statistics out of the PTY.
+      const command = ["sh", "-c", 'exec dd if=/dev/zero bs="$1" count=1 2>/dev/null', "emit", String(maxPendingOutputBytes)]
+      try { return startHost({ command, port: 0 }) }
       finally { serveSpy.mockRestore() }
     })()
     const ws = ptySocket(server, "")
