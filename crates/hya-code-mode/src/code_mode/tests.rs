@@ -10,7 +10,7 @@ use crate::tool::{
 };
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
-use hya_domain::domain::SessionId;
+use hya_domain::domain::{SessionId, ToolName};
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
 

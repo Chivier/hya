@@ -107,11 +107,8 @@ macro_rules! enc {
     };
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct AgentModelConfiguration {
-    pub builtin: BTreeMap<String, ModelRef>,
-    pub bundles: BTreeMap<String, BTreeMap<String, ModelRef>>,
-}
+pub use crate::agent_catalog::AgentModelConfiguration;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeEffectiveManifest {
     pub generation: ConfigGeneration,

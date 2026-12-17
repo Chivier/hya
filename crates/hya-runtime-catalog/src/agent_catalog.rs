@@ -1,10 +1,17 @@
 use crate::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
 use crate::bundle::{AgentRole, BundleCatalog, BundleError as E, ModelPolicy, SPAWN_ANY_AGENT};
-use hya_domain::domain::AgentName;
-use std::{borrow::Cow, sync::Arc};
+use hya_domain::domain::{AgentName, ModelRef};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 const ID_DOMAIN: &[u8] = b"hya.core.agent-catalog.semantic-identity/v1";
 type R<T> = Result<T, E>;
+
+/// Model assignments declared for the core and each bundle, before runtime binding.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentModelConfiguration {
+    pub builtin: BTreeMap<String, ModelRef>,
+    pub bundles: BTreeMap<String, BTreeMap<String, ModelRef>>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentOrigin<'a> {
