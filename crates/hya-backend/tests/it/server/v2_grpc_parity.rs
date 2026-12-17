@@ -253,6 +253,7 @@ async fn http_and_grpc_answers_and_errors_match_across_representative_calls() {
         .create_turn(pb::CreateTurnRequest {
             session: sid.clone(),
             kind: Some(prompt),
+            await_background_work: false,
         })
         .await
         .unwrap()

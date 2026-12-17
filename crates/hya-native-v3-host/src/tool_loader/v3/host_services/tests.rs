@@ -640,3 +640,105 @@ async fn account_switch_failure_has_one_attempt_per_entry_point() {
     assert_eq!(err, HostError::NotFound("account".into()));
     assert_eq!(accounts.0.load(Ordering::SeqCst), 2);
 }
+
+// A session catalog follows its pinned bundle generation while `get_bundle`
+// alone reads the current one. After the shared registry is rewritten (for
+// example by `hya update`), the bundle SDK must still find the descriptor's
+// digest when it fetches each bundle on the same call context.
+#[tokio::test]
+async fn get_bundle_answers_from_the_catalog_served_to_its_call_context() {
+    fn bundle(digest: &str) -> p::bundle::Bundle {
+        serde_json::from_value(serde_json::json!({
+            "format_version": 1,
+            "identity": {"id": "hya/agent-channels", "version": "1", "publisher": "hya"},
+            "digest": digest, "agents": [], "tools": [], "skills": [], "mcp": [], "hooks": [],
+            "extensions": [], "schemas": [], "process": null, "apis": [], "permission_modes": [],
+        }))
+        .unwrap()
+    }
+    struct Rewritten;
+    impl abi::HostRuntime for Rewritten {
+        fn resolve_scope_catalog<'a>(
+            &'a self,
+            _: Option<SessionId>,
+            _: Option<&'a Path>,
+        ) -> BoxFuture<'a, std::result::Result<abi::ScopeCatalogSnapshot, abi::HostError>> {
+            Box::pin(async {
+                Ok(abi::ScopeCatalogSnapshot {
+                    workdir: PathBuf::new(),
+                    project_roots: Vec::new(),
+                    bundles: vec![bundle("sha256:pinned")],
+                    runtime_fingerprint: "fp".into(),
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+        fn get_bundle<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<p::bundle::Bundle>, abi::HostError>> {
+            Box::pin(async { Ok(Some(bundle("sha256:current"))) })
+        }
+    }
+    let rpc = runtime_host_rpc("hya/agent-channels", Arc::new(Rewritten), None);
+    let dispatch = rpc.dispatch.unwrap();
+    let opts = |method, context_token| CallOptions {
+        interface_id: catalog_reader::ID,
+        method_id: method,
+        encoding: ENCODING_PROTOBUF,
+        context_token,
+        budget_ns: 0,
+        deadline_mono_ns: 0,
+    };
+    let get = |token| {
+        let pkt = Packet::<_, Attachment>::new(h::GetBundleRequest {
+            id: "hya/agent-channels".into(),
+            field_mask: None,
+        })
+        .encode(ENCODING_PROTOBUF)
+        .unwrap();
+        let reply = dispatch(
+            Incoming::for_test(opts(catalog_reader::GET_BUNDLE.id.method, token)),
+            pkt,
+        );
+        async move {
+            let reply = reply.await;
+            assert_eq!(reply.code, STATUS_OK, "{}", reply.message);
+            reply
+                .payload
+                .decode::<h::GetBundleResponse>(ENCODING_PROTOBUF)
+                .unwrap()
+                .message
+                .bundle
+                .unwrap()
+                .digest
+        }
+    };
+    for token in [0, 41] {
+        let pkt = Packet::<_, Attachment>::new(h::ResolveScopeCatalogRequest {
+            session: Some(SessionId::new().to_string()),
+            ..Default::default()
+        })
+        .encode(ENCODING_PROTOBUF)
+        .unwrap();
+        let reply = dispatch(
+            Incoming::for_test(opts(catalog_reader::RESOLVE_SCOPE_CATALOG.id.method, token)),
+            pkt,
+        )
+        .await;
+        assert_eq!(reply.code, STATUS_OK, "{}", reply.message);
+        let listed = reply
+            .payload
+            .decode::<h::ResolveScopeCatalogResponse>(ENCODING_PROTOBUF)
+            .unwrap()
+            .message
+            .bundles;
+        assert_eq!(listed[0].digest, "sha256:pinned");
+    }
+    // The call scope that read the catalog sees the same prepared bundle.
+    assert_eq!(get(41).await, "sha256:pinned");
+    // Other calls, including unscoped ones that share token 0, read the
+    // current binding.
+    assert_eq!(get(42).await, "sha256:current");
+    assert_eq!(get(0).await, "sha256:current");
+}

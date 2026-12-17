@@ -706,11 +706,14 @@ fn decision_key(pkt: &Packet<b::InterceptRequest, Attachment>) -> Result<Option<
 fn bad(m: impl Into<String>) -> HostError {
     HostError::InvalidInput(m.into())
 }
+// A missing resource is not transient load. Keep NOT_FOUND distinct so it
+// never surfaces as an `overloaded` turn failure.
 fn hook_err(e: CallError) -> HostError {
     match e.code {
         ffi::STATUS_CANCELLED => HostError::Cancelled,
         ffi::STATUS_PERMISSION_DENIED => HostError::PermissionDenied(e.to_string()),
         ffi::STATUS_INVALID_ARGUMENT => bad(e.to_string()),
+        ffi::STATUS_NOT_FOUND => HostError::NotFound(e.to_string()),
         _ => HostError::Unavailable(e.to_string()),
     }
 }
@@ -1316,5 +1319,32 @@ impl HostHook for ToolHook {
             }
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn hook_not_found_is_not_reported_as_unavailable() {
+        let e = hook_err(CallError {
+            code: ffi::STATUS_NOT_FOUND,
+            message: "prepared bundle hya/agent-channels is unavailable in this scope".into(),
+            detail: Vec::new(),
+        });
+        assert!(
+            matches!(&e, HostError::NotFound(m) if m.contains("agent-channels")),
+            "{e:?}"
+        );
+        let tool = crate::tool::ToolError::from(e);
+        assert!(
+            !matches!(tool, crate::tool::ToolError::Overloaded(_)),
+            "{tool:?}"
+        );
+        assert!(matches!(
+            hook_err(ffi::STATUS_UNAVAILABLE.into()),
+            HostError::Unavailable(_)
+        ));
     }
 }

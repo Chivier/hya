@@ -104,6 +104,10 @@ impl AppHostRuntime {
         c: BundleApiInvocation,
     ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
         self.on_host(async move {
+            let engine = self.engine()?;
+            // A bundle's call on a session (such as mail through
+            // `hya/agent-channels`) can wake that session or its parent.
+            let _active = c.session.map(|s| engine.note_bundle_activity(s));
             let call = BundleApiCall {
                 bundle: c.bundle,
                 method: c.method,
@@ -112,20 +116,16 @@ impl AppHostRuntime {
                 query: c.query,
                 body: c.body,
             };
-            let out = self
-                .engine()?
-                .invoke_bundle_api(call)
-                .await
-                .map_err(|e| match e {
-                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
-                        HostError::NotFound(e.to_string())
-                    }
-                    BundleApiError::BadRequest(m) => bad(m),
-                    BundleApiError::MethodNotAllowed { .. } => bad(e.to_string()),
-                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
-                        HostError::Internal(e.to_string())
-                    }
-                })?;
+            let out = engine.invoke_bundle_api(call).await.map_err(|e| match e {
+                BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
+                    HostError::NotFound(e.to_string())
+                }
+                BundleApiError::BadRequest(m) => bad(m),
+                BundleApiError::MethodNotAllowed { .. } => bad(e.to_string()),
+                BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
+                    HostError::Internal(e.to_string())
+                }
+            })?;
             Ok((
                 BundleApiResult {
                     status: out.status,

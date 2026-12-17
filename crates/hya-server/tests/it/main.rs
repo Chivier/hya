@@ -201,6 +201,9 @@ async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
         async fn unpin_pty(&self, _: String) {
             unreachable!()
         }
+        fn is_pinned(&self, id: SessionId) -> bool {
+            self.0.get().is_none_or(|ids| !ids.contains(&id))
+        }
         fn pinned_count(&self) -> usize {
             usize::from(self.0.get().is_none())
         }

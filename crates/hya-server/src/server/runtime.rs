@@ -273,6 +273,15 @@ impl ServerState {
     pub(crate) fn replacement_url(&self) -> Option<String> {
         lock(&self.replacement_url).clone()
     }
+    /// The successor's URL when this server is draining and no longer owns
+    /// `session`: its turns run there, and only its owner has the run.
+    #[must_use]
+    pub(crate) fn successor_for(&self, session: SessionId) -> Option<String> {
+        if !self.is_draining() || self.drain_client()?.is_pinned(session) {
+            return None;
+        }
+        self.replacement_url()
+    }
     #[must_use]
     pub fn tui_build_id(&self) -> String {
         lock(&self.tui_build_id).clone()

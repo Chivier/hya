@@ -864,6 +864,17 @@ impl DrainClient {
         }
     }
 
+    /// Whether this predecessor still owns `session`. Any other session belongs
+    /// to the successor, including one handed off after the upgrade.
+    #[must_use]
+    pub fn is_pinned(&self, session: SessionId) -> bool {
+        self.pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sessions
+            .contains(&session)
+    }
+
     /// Current count of pinned sessions + PTYs keeping this predecessor alive.
     #[must_use]
     pub fn pinned_count(&self) -> usize {

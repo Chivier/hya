@@ -110,6 +110,7 @@ pub fn preview_text(selected: &str, artifact: &str, len: usize) -> String {
 
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
 pub const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
+pub const MAX_METADATA_ITEMS: usize = 128;
 const OUT: usize = MAX_CODING_OUTPUT_BYTES;
 const M_LG: &str = "display groups rows preview output text entries loaded noopLocations matches files jobs running";
 const M_SM: &str = "artifact originalBytes returnedBytes compressionStrategy truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
@@ -387,7 +388,7 @@ fn cap_coding(output: Value, diff: bool) -> Value {
             let lim = match s {
                 "groups" => 100,
                 "rows" | "display" => 2000,
-                _ => 128,
+                _ => MAX_METADATA_ITEMS,
             };
             cf(v, (OUT, lim, false, "displayTruncated"), &mut fl)
         }

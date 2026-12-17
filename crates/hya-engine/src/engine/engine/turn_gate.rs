@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use hya_domain::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
+use std::time::Duration;
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::locks::lock;
@@ -33,7 +35,16 @@ pub(super) struct GateState {
     pub(super) active: HashMap<SessionId, ActiveTurn>,
     outcomes: HashMap<SessionId, (u64, watch::Sender<Option<TurnOutcome>>)>,
     pub(super) draining: Option<FinishCause>,
+    /// When each session's latest turn or bundle activity ended, for recent
+    /// ones (`SessionEngine::turn_released_at`).
+    pub(super) released_at: HashMap<SessionId, Instant>,
+    /// Bundle calls on each session in flight (`SessionEngine::note_bundle_activity`).
+    pub(super) bundle_calls: HashMap<SessionId, usize>,
 }
+
+/// How long [`GateState::released_at`] keeps an entry once it holds many.
+const RELEASED_KEEP: Duration = Duration::from_secs(600);
+const RELEASED_PRUNE_AT: usize = 1024;
 
 #[derive(Clone)]
 pub struct TurnOutcome {
@@ -123,7 +134,7 @@ pub(crate) struct TurnGate {
     grants: Arc<ScopedGrants>,
     bus: EventBus,
     next_id: AtomicU64,
-    released: Notify,
+    pub(super) released: Notify,
 }
 
 impl TurnGate {
@@ -302,9 +313,38 @@ impl TurnGate {
                 return;
             }
             st.active.remove(&s);
+            if st.released_at.len() >= RELEASED_PRUNE_AT {
+                st.released_at.retain(|_, t| t.elapsed() < RELEASED_KEEP);
+            }
+            st.released_at.insert(s, Instant::now());
             self.bus.publish_activity(SessionActivity::Turn(s, false));
         }
         self.released.notify_waiters();
+    }
+}
+
+/// A bundle call on a session that has not returned yet
+/// ([`super::SessionEngine::note_bundle_activity`]).
+#[must_use = "the call counts only while the guard is held"]
+pub struct BundleActivityGuard {
+    pub(super) gate: Arc<TurnGate>,
+    pub(super) session: SessionId,
+}
+impl Drop for BundleActivityGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = lock(&self.gate.state);
+            if let Some(n) = st.bundle_calls.get_mut(&self.session) {
+                *n -= 1;
+                if *n == 0 {
+                    st.bundle_calls.remove(&self.session);
+                }
+            }
+            // A bundle acts on its calls' outcome: mail it sent wakes the
+            // recipient, a turn request that found the session busy is retried.
+            st.released_at.insert(self.session, Instant::now());
+        }
+        self.gate.released.notify_waiters();
     }
 }
 

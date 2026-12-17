@@ -468,7 +468,7 @@ pub(super) async fn dispatch(
             let mut restricted = (**st).clone();
             restricted.engine = std::sync::Arc::new(st.engine.for_visitor(tools, p.cancellation()));
             Ok(
-                core::create_turn(State(std::sync::Arc::new(restricted)), path, Json(turn))
+                core::admit_turn(&std::sync::Arc::new(restricted), sid, turn)
                     .await?
                     .into_response(),
             )

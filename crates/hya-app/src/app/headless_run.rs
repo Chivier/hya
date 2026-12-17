@@ -53,14 +53,9 @@ pub async fn run_headless_lead(
             .await
             .context("announce the time budget")?;
     }
-    engine
-        .headless_run_lines(session, HeadlessRunPhase::Start)
-        .await;
-    let finish = run_lead(engine, session, agent, cancel, prompt, &gate).await;
-    engine
-        .headless_run_lines(session, HeadlessRunPhase::End)
-        .await;
-    finish.context("run turn")
+    run_lead(engine, session, agent, cancel, prompt, &gate)
+        .await
+        .context("run turn")
 }
 
 /// Deliver pending notices and wait for the lead's finite jobs until they
@@ -501,6 +496,78 @@ fn called_any_tool(proj: &Projection, since: MessageId) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lead_emits_only_turn_ended_for_each_completed_turn() -> anyhow::Result<()> {
+        use crate::engine::{BARE_AGENT_ID, EventBus, RuntimeRegistry};
+        use crate::tool::host_runtime::{HookPoint, HostError, NativeHeadlessRunInput, NativeHook};
+        use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+        use hya_store::store::SessionStore;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Observer(Mutex<Vec<HeadlessRunPhase>>);
+        impl NativeHook for Observer {
+            fn id(&self) -> &str {
+                "headless-observer"
+            }
+
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::HeadlessRun]
+            }
+
+            fn headless_run<'a>(
+                &'a self,
+                input: NativeHeadlessRunInput,
+            ) -> futures::future::BoxFuture<'a, Result<Option<String>, HostError>> {
+                Box::pin(async move {
+                    let mut phases = self.0.lock().unwrap();
+                    let first_turn = matches!(input.phase, HeadlessRunPhase::TurnEnded { .. })
+                        && !phases.contains(&input.phase);
+                    phases.push(input.phase);
+                    Ok(first_turn.then(|| "Continue once".into()))
+                })
+            }
+        }
+
+        let observer = Arc::new(Observer::default());
+        let (router, model) = crate::app::offline_router(None);
+        let engine = SessionEngine::new(
+            SessionStore::connect_memory().await?,
+            Arc::new(router),
+            Arc::new(RuntimeRegistry::new(
+                ToolRegistry::default(),
+                crate::app::builtin_agent_catalog()?,
+            )),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        )
+        .with_hooks(observer.clone());
+        let dir = tempfile::tempdir()?;
+        let agent = crate::fixtures::agent(BARE_AGENT_ID, model, dir.path().into());
+        let session = engine
+            .create(crate::fixtures::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                dir.path().to_string_lossy(),
+            ))
+            .await?;
+        let finish = run_headless_lead(
+            &engine,
+            session,
+            &agent,
+            CancellationToken::new(),
+            "hello".into(),
+        )
+        .await?;
+        assert_eq!(finish, FinishReason::Stop);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [HeadlessRunPhase::TurnEnded { finish }; 2]
+        );
+        Ok(())
+    }
 
     #[test]
     fn announces_and_malformed_markup_detection() {

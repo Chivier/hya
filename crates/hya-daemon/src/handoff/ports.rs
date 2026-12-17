@@ -50,6 +50,9 @@ impl DrainPins for DrainClient {
     async fn unpin_pty(&self, pty_id: String) {
         DrainClient::unpin_pty(self, pty_id).await;
     }
+    fn is_pinned(&self, session: SessionId) -> bool {
+        DrainClient::is_pinned(self, session)
+    }
     fn pinned_count(&self) -> usize {
         DrainClient::pinned_count(self)
     }

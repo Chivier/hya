@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use hya_api::v2 as pb;
 use hya_domain::domain::{ModelRef, ProjectId, SessionId};
 use serde_json::Value;
@@ -979,27 +979,51 @@ impl AppState {
 pub(super) async fn create_turn(
     State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
+    version: axum::http::Version,
+    headers: HeaderMap,
     Json(mut req): Json<pb::CreateTurnRequest>,
-) -> V2Res<pb::CreateTurnResponse> {
+) -> Result<Response, V2Error> {
     let session = parse_session(&id)?;
-    if let Some(peer) = st.draining_peers.peer_for_session(session) {
+    // A forwarded turn comes from a draining server that already released it.
+    let forwarded = drain::forwarded(&headers);
+    if !forwarded && let Some(peer) = drain::reclaim_idle(&st, session).await {
         // Keep the path authoritative if the body omits the session or names a different one.
         req.session = id;
         return drain::client(peer.drain_url())?
             .create_turn_request(&req)
             .await
-            .map(Json)
+            .map(|r| Json(r).into_response())
             .map_err(drain::error);
     }
-    Ok(Json(st.turns().create(session, req.kind).await?))
+    if st.is_draining() {
+        req.session = id;
+        return drain::hand_off_turn(&st, session, &req, version).await;
+    }
+    admit_turn(&st, session, req)
+        .await
+        .map(IntoResponse::into_response)
+}
+
+// Admit a turn on this server; callers have already routed pinned sessions.
+pub(super) async fn admit_turn(
+    st: &SharedState,
+    session: SessionId,
+    req: pb::CreateTurnRequest,
+) -> V2Res<pb::CreateTurnResponse> {
+    Ok(Json(
+        st.turns()
+            .create(session, req.kind, req.await_background_work)
+            .await?,
+    ))
 }
 
 pub(super) async fn get_turn(
     State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> V2Res<pb::TurnInfo> {
     let s = parse_session(&id)?;
-    if let Some(info) = drain::read_turn(&st, s, &turn, None).await? {
+    if let Some(info) = drain::read_turn(&st, s, &turn, None, drain::forwarded(&headers)).await? {
         return Ok(Json(info));
     }
     Ok(Json(st.turns().get(s, &turn).await?))
@@ -1007,18 +1031,22 @@ pub(super) async fn get_turn(
 pub(super) async fn wait_turn(
     State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     Query(q): Query<QMap>,
 ) -> V2Res<pb::TurnInfo> {
     let req: pb::WaitTurnRequest =
         query_request(&[("session", id.as_str()), ("turn", turn.as_str())], &q)?;
-    Ok(Json(wait_turn_info(&st, req).await?))
+    Ok(Json(
+        wait_turn_info(&st, req, drain::forwarded(&headers)).await?,
+    ))
 }
 pub(super) async fn wait_turn_info(
     st: &ServerState,
     req: pb::WaitTurnRequest,
+    forwarded: bool,
 ) -> Result<pb::TurnInfo, V2Error> {
     let s = parse_session(&req.session)?;
-    if let Some(info) = drain::read_turn(st, s, &req.turn, Some(req.timeout_ms)).await? {
+    if let Some(info) = drain::read_turn(st, s, &req.turn, Some(req.timeout_ms), forwarded).await? {
         return Ok(info);
     }
     Ok(st.turns().wait(s, &req.turn, req.timeout_ms).await?)
@@ -1026,6 +1054,7 @@ pub(super) async fn wait_turn_info(
 pub(super) async fn cancel_turn(
     State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> V2Res<pb::TurnInfo> {
     let s = parse_session(&id)?;
@@ -1033,9 +1062,22 @@ pub(super) async fn cancel_turn(
         && serde_json::from_slice::<pb::CancelTurnRequest>(&body)
             .map_err(|e| V2Error::invalid_argument(e.to_string()))?
             .only_if_current;
+    let forwarded = drain::forwarded(&headers);
+    // A draining server that handed this session off cannot reach its run.
+    if !forwarded && let Some(url) = st.successor_for(s) {
+        return drain::client(&url)?
+            .cancel_turn_request(&pb::CancelTurnRequest {
+                session: id,
+                turn,
+                only_if_current: only_cur,
+            })
+            .await
+            .map(Json)
+            .map_err(drain::error);
+    }
     st.interactive(async {
         // Zero-overhead fast path: single AtomicBool load when no predecessor is draining.
-        if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        if !forwarded && let Some(peer) = st.draining_peers.peer_for_session(s) {
             // CancelSession targets the whole session. Only its owner can
             // atomically check an ACP cancellation against the current turn.
             if only_cur {

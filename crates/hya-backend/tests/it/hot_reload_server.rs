@@ -143,7 +143,7 @@ fn parse_u64_field(v: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn serve_mock_llm(
+pub(super) fn serve_mock_llm(
     lis: TcpListener,
     reply: impl Fn(String) -> &'static str + Clone + Send + 'static,
 ) {
@@ -192,7 +192,7 @@ fn serve_mock_llm(
 
 const MOCK_CONFIG: &str = "schema_version = 3\ndefault_model = \"mock/test-model\"\n";
 
-fn configure_mock(scratch: &Scratch, mock_url: &str) -> std::io::Result<PathBuf> {
+pub(super) fn configure_mock(scratch: &Scratch, mock_url: &str) -> std::io::Result<PathBuf> {
     let cfg_dir = scratch.0.join("config/hya");
     std::fs::create_dir_all(cfg_dir.join("auth"))?;
     std::fs::write(cfg_dir.join("config.toml"), MOCK_CONFIG)?;

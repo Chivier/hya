@@ -660,6 +660,22 @@ impl JobHub {
             .is_some_and(|s| s.jobs.values().any(|j| !j.service && j.end.is_none()))
     }
 
+    /// Whether a finite job of `session` still runs or a wake-up turn is
+    /// delivering its notices: work whose result has yet to reach the model.
+    #[must_use]
+    pub fn awaits_delivery(&self, session: SessionId) -> bool {
+        self.lock()
+            .get(&session)
+            .is_some_and(|s| s.waking || s.jobs.values().any(|j| !j.service && j.end.is_none()))
+    }
+
+    /// Stop the running finite jobs of `session` without a completion
+    /// notice, and wait briefly for their process groups to end.
+    pub async fn stop_finite(&self, session: SessionId) -> Vec<JobInfo> {
+        self.stop_matching(session, JobEndReason::Stopped, |_, j| !j.service)
+            .await
+    }
+
     /// Whether `session` has running jobs or undelivered completion notices.
     #[must_use]
     pub fn outstanding(&self, session: SessionId) -> bool {

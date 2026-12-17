@@ -300,12 +300,15 @@ async fn drain_ipc_delegates_writes_routes_control_and_recovers_on_crash() {
 
     // Subagent pin propagation works.
     let child = SessionId::new();
+    assert!(!drain_client.is_pinned(child));
     drain_client.pin_sessions(vec![child]).await;
+    assert!(drain_client.is_pinned(child));
     assert!(peers.peer_for_session(child).is_some());
     assert_eq!(peers.pinned_session_count(), 3);
 
     // Unpin pinned & child, then drop drain_client WITHOUT DrainComplete to simulate crash of old!
     drain_client.unpin_sessions(vec![pinned, child]).await;
+    assert!(!drain_client.is_pinned(pinned) && drain_client.is_pinned(orphan));
     assert!(peers.peer_for_session(pinned).is_none());
     assert!(peers.peer_for_session(orphan).is_some());
 

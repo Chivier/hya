@@ -76,5 +76,6 @@ pub trait DrainPins: Send + Sync {
     async fn pin_sessions(&self, sessions: Vec<SessionId>);
     async fn unpin_sessions(&self, sessions: Vec<SessionId>);
     async fn unpin_pty(&self, pty_id: String);
+    fn is_pinned(&self, session: SessionId) -> bool;
     fn pinned_count(&self) -> usize;
 }

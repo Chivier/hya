@@ -600,6 +600,7 @@ ep!(list_events(st, path id as "session", query req: pb::ListEventsRequest) -> p
 pub(super) async fn stream_session(
     State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<QMap>,
 ) -> Result<Response, V2Error> {
     let req: pb::StreamSessionEventsRequest = query_request(&[("session", &id)], &q)?;
@@ -609,8 +610,16 @@ pub(super) async fn stream_session(
         .try_watch(session)
         .ok_or_else(|| V2Error::session_not_found(&req.session))?;
     st.require_session(session).await?;
-    if let Some(peer) = st.draining_peers.peer_for_session(session) {
-        return super::drain::session_sse(&st, peer.drain_url(), session, &req, w).await;
+    let owner = if super::drain::forwarded(&headers) {
+        None
+    } else if let Some(peer) = st.draining_peers.peer_for_session(session) {
+        Some(peer.drain_url().to_owned())
+    } else {
+        // Events committed by a successor reach only its own stream.
+        st.successor_for(session)
+    };
+    if let Some(url) = owner {
+        return super::drain::session_sse(&st, &url, session, &req, w).await;
     }
     Ok(sse(
         st,

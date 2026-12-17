@@ -388,6 +388,30 @@ fn sdk_client(url: &str) -> Result<(Sdk, String)> {
         wd,
     ))
 }
+/// Admit `kind` in `session` as a turn that stays open until the background
+/// work it leaves behind (finite jobs, subagents) has finished and its
+/// wake-up turns ran (`CreateTurnRequest.await_background_work`). `None`:
+/// the daemon predates that field and admitted nothing.
+pub(crate) async fn create_turn_awaiting_work(
+    sdk: &Sdk,
+    session: &str,
+    kind: pb::create_turn_request::Kind,
+) -> std::result::Result<Option<pb::TurnInfo>, SdkError> {
+    let req = pb::CreateTurnRequest {
+        session: session.into(),
+        kind: Some(kind),
+        await_background_work: true,
+    };
+    match sdk.create_turn_request(&req).await {
+        Err(SdkError::Api { code, message })
+            if code == "invalid_argument" && message.contains("awaitBackgroundWork") =>
+        {
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
 async fn create_remote_session(sdk: &Sdk, wd: &str, model: Option<String>) -> Result<String> {
     let req = pb::CreateSessionRequest {
         model: model.unwrap_or_default(),
@@ -531,7 +555,16 @@ async fn routed_exec(
         text: prompt,
         ..Default::default()
     });
-    let turn = sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id;
+    // The server keeps the turn open until the jobs and subagents it starts
+    // have reported, as `exec` waits for them in process; an older daemon
+    // ends it with the model's reply.
+    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone())
+        .await
+        .map_err(sdk_err)?
+    {
+        Some(t) => (t.id, true),
+        None => (sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id, false),
+    };
     let mut sigs = Signals::install()?;
     let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
     let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
@@ -549,6 +582,9 @@ async fn routed_exec(
             info = sdk.wait_turn(&id, &turn, POLL) => {
                 let info = info.map_err(sdk_err)?;
                 if matches!(pb::TurnState::try_from(info.state), Ok(pb::TurnState::Finished | pb::TurnState::Failed | pb::TurnState::Cancelled)) { break info; }
+                // A turn awaiting background work stays running until that work
+                // has reported; the session is not busy while it waits for it.
+                if follow && info.state == pb::TurnState::Running as i32 { idle = 0; continue; }
                 idle = if sdk.get_session(&id).await.map_or(true, |r| r.busy) { 0 } else { idle.saturating_add(1) };
                 if idle >= 4 { break info; }
             }

@@ -86,12 +86,12 @@ pub use services::ServiceLease;
 pub use {
     crate::engine::catalog_scope::RuntimeCatalogRefresh,
     admission::AdmittedTurn,
-    host_runtime::StoreHostAdapter,
+    host_runtime::{BACKGROUND_WORK_KEY, StoreHostAdapter},
     permission_state::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
     scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
     stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
-    turn_gate::{TurnLease, TurnOutcome, TurnOutcomeWatch},
+    turn_gate::{BundleActivityGuard, TurnLease, TurnOutcome, TurnOutcomeWatch},
 };
 
 async fn authorize_tool_call(

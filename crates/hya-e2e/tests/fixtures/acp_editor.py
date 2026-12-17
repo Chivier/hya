@@ -849,6 +849,87 @@ async def stale_decision(binary, db, session):
             assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
 
 
+async def delete_during_approval(editor, cwd):
+    session = (await editor.new(cwd, []))["result"]["sessionId"]
+    prompt = editor.prompt(session, "delete while waiting for approval")
+    pending = set()
+    while len(pending) < 2:
+        frame = await editor.read()
+        if frame.get("method") == "session/update":
+            continue
+        assert frame.get("method") == "session/request_permission", frame
+        assert frame["params"]["sessionId"] == session, frame
+        pending.add(frame["id"])
+
+    delete = editor.request("session/delete", sessionId=session)
+    replies = {}
+    while len(replies) < 2:
+        frame = await editor.read()
+        if frame.get("method") == "$/cancel_request":
+            pending.remove(frame["params"]["requestId"])
+        elif frame.get("method") != "session/update":
+            assert frame.get("id") in (prompt, delete), frame
+            replies[frame["id"]] = frame
+    assert replies[delete].get("result") == {}, replies
+    assert replies[prompt].get("result", {}).get("stopReason") == "cancelled", replies
+    assert not pending, pending
+    with urlopen(os.environ["HYA_ACP_FIXTURE_BACKEND"] + "/v2/interactions", timeout=5) as response:
+        assert not json.load(response).get("interactions")
+
+
+async def shared_turn(binary, db):
+    """One editor observes from the start, another joins during approval."""
+    a, b, c = await asyncio.gather(*(launch(binary, db) for _ in range(3)))
+    try:
+        session = (await a.new(Path.cwd(), []))["result"]["sessionId"]
+        params = dict(sessionId=session, cwd=str(Path.cwd()), mcpServers=[])
+        await b.result("session/load", **params)
+        await b.commands(session)
+        prompt = a.prompt(session, "from A")
+        while True:
+            frame = await a.read()
+            if frame.get("method") != "session/update":
+                break
+        assert frame["method"] == "session/request_permission", frame
+        call = frame["params"]["toolCall"]["toolCallId"]
+        replay = []
+        loaded = await c.response(c.request("session/load", **params), replay)
+        assert "result" in loaded, loaded
+        await c.commands(session)
+        assert any(u["sessionUpdate"] == "tool_call" and u["toolCallId"] == call
+                   and u["status"] == "in_progress" for u in replay), replay
+        # A loaded editor must not wait forever or take over A's approval.
+        busy = await c.response(c.prompt(session, "competing prompt"), replay)
+        assert busy["error"]["code"] == -32010 and "retry" in busy["error"]["message"], busy
+        choice = next(o["optionId"] for o in frame["params"]["options"] if o["kind"] == "allow_once")
+        a.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": choice}})
+        assert (await a.response(prompt))["result"]["stopReason"] == "end_turn"
+
+        # C must see the completion even if it never submits another prompt.
+        while True:
+            frame = await c.read()
+            assert frame.get("method") == "session/update", frame
+            update = frame["params"]["update"]
+            replay.append(update)
+            if update.get("toolCallId") == call and update.get("status") == "completed":
+                break
+
+        for editor, updates, expected in ((b, [], "A_TURN1_TEXTB_TEXT"), (c, replay, "A_TURN1_TEXTB_TEXTC_TEXT")):
+            result = await editor.response(editor.prompt(session, "continue"), updates)
+            assert result["result"]["stopReason"] == "end_turn", result
+            tools = [u for u in updates if u.get("toolCallId") == call]
+            assert [u["sessionUpdate"] for u in tools].count("tool_call") == 1, tools
+            assert tools[-1]["sessionUpdate"] == "tool_call_update" and tools[-1]["status"] == "completed", tools
+            replies = "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk")
+            assert replies == expected, replies
+            prompts = [u["content"]["text"] for u in updates if u["sessionUpdate"] == "user_message_chunk"]
+            assert sum("from A" in text for text in prompts) == 1, prompts
+    finally:
+        for editor in (a, b, c):
+            editor.proc.stdin.close()
+            await asyncio.wait_for(editor.proc.wait(), 6)
+
+
 async def editor_main(binary, db, base_url):
     await auth_status(binary, base_url)
     a = await launch(binary, db)
@@ -871,9 +952,16 @@ async def editor_main(binary, db, base_url):
                      str(extra / "root.txt"), str(cwd.parent / "acp-blocked")):
             bad = await a.new(cwd, [], additionalDirectories=[str(extra), root])
             assert bad["error"]["code"] == -32602, bad
-        opened = (await a.new(cwd, [peer("alpha")], additionalDirectories=[str(extra)]))["result"]
+        opened = await a.result("session/new", cwd=str(cwd), mcpServers=[peer("alpha")],
+                                additionalDirectories=[str(extra)])
         assert preview["configOptions"] == opened["configOptions"], (preview, opened)
         first = opened["sessionId"]
+        names = {cmd["name"] for cmd in await a.commands(first)}
+        assert "compact" in names and names.isdisjoint({"help", "model", "clear", "sessions"}), names
+        for text in ("/help", "/model fake/alternate", "/clear", "/sessions"):
+            req = a.request("session/prompt", sessionId=first, prompt=[{"type": "text", "text": text}])
+            rejected = await a.response(req)
+            assert rejected["error"]["code"] == -32602, rejected
         second = (await a.new(other_dir, [peer("beta")]))["result"]["sessionId"]
         survivor = (await b.new(cwd, []))["result"]["sessionId"]
         assert "error" in await b.response(b.prompt(first, "foreign session"))
@@ -890,6 +978,7 @@ async def editor_main(binary, db, base_url):
         assert await asyncio.wait_for(a.proc.wait(), 6) == 0
         await b.turn(survivor, "survive", "SURVIVED")
         await b.turn(survivor, "refuse", "I can’t answer that.")
+        await delete_during_approval(b, cwd)
         req = b.prompt(survivor, "credential error")
         while True:
             frame = await b.read()
@@ -1031,6 +1120,8 @@ async def system_prompts(binary, db, daemon):
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--shared-turn":
+        asyncio.run(shared_turn(*sys.argv[2:]))
     elif sys.argv[1] == "--usage":
         asyncio.run(usage_cost(*sys.argv[2:]))
     elif sys.argv[1] == "--compaction":

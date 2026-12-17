@@ -1028,6 +1028,38 @@ async fn acp_session_system_prompts() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_shared_turn_updates() {
+    let env = E2eEnvBuilder::new()
+        .yolo(false)
+        .permission_model("default")
+        .code_mode("with_tools")
+        .scripts(vec![
+            tool_step("bash", json!({"command": "echo from_a_cmd arg"})),
+            text_step("A_TURN1_TEXT"),
+            text_step("B_TEXT"),
+            text_step("C_TEXT"),
+        ])
+        .build()
+        .await
+        .unwrap();
+    let output = tokio::process::Command::from(test_command("python3"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/acp_editor.py"
+        ))
+        .arg("--shared-turn")
+        .arg(&env.backend.spec.binary)
+        .arg(env.backend.db())
+        .current_dir(env.backend.project())
+        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+        .output()
+        .await
+        .unwrap();
+    crate::common::assert_success(&output);
+}
+
 /// T2.55 — ACP stdio, session MCP and workspace roots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
@@ -1073,6 +1105,10 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         tool_step("mcp__peer__alpha", json!({})),
         text_step("SURVIVED"),
         hya_e2e::ScriptStep::Refusal(vec!["I can’t ".into(), "answer that.".into()]),
+        hya_e2e::ScriptStep::ToolCalls(vec![
+            ("bash".into(), json!({"command": "echo a x"})),
+            ("bash".into(), json!({"command": "echo b x"})),
+        ]),
         http_error_step(401),
         tool_step("read", json!({"path": file})),
         text_step("OUTSIDE_ROOTS"),

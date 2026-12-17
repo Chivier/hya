@@ -66,6 +66,13 @@ stops any remaining finite jobs at exit. Use `background: true, service: true` t
 service that survives headless exit. It runs in its own process session, and `hya exec`
 exits without waiting for it.
 
+When a running server owns `--db`, `hya exec` routes the turn to it, and the server keeps
+the turn open the same way: until the finite background jobs and subagents the turn
+started have finished and the wake-up turns that report them have run. `hya exec` prints
+those turns' output too, so the last reply it prints is the final one. A server started by
+an older hya does not support this; `hya exec` then ends with the model's first reply.
+Run `hya server restart` to upgrade it.
+
 ### Streaming JSONL events (`--json`)
 
 Pass `--json` to `hya exec` to stream committed event envelopes as newline-delimited JSON (JSONL) on `stdout` instead of plain transcript text. In-process runs can add `--include-subagents` to include events from child and grandchild sessions in the same stream:

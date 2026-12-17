@@ -46,6 +46,42 @@ use crate::server::harness::{
 use crate::server::support;
 
 #[tokio::test]
+async fn list_sessions_keeps_reverse_creation_order_across_a_rename() {
+    let app = router(state_with_provider(TextProvider).await.build());
+    let dir = std::env::temp_dir();
+    let a = create_session(&app, &dir).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let b = create_session(&app, &dir).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let c = create_session(&app, &dir).await;
+
+    // The most recently updated session must not displace the newest one.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    ok_patch(
+        &app,
+        &format!("/v2/sessions/{a}"),
+        json!({"title": "older"}),
+    )
+    .await;
+    let first = ok_get(&app, "/v2/sessions?page.limit=1").await;
+    assert_eq!(first["sessions"][0]["id"], c);
+    let cursor = id_str(&first["page"]["nextCursor"]);
+    ok_patch(
+        &app,
+        &format!("/v2/sessions/{c}"),
+        json!({"title": "renamed"}),
+    )
+    .await;
+    let rest = ok_get(
+        &app,
+        &format!("/v2/sessions?page.limit=2&page.cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(rest["sessions"][0]["id"], b);
+    assert_eq!(rest["sessions"][1]["id"], a);
+}
+
+#[tokio::test]
 async fn duplicate_session_created_keeps_child_in_parent_listing() {
     let store = SessionStore::connect_memory().await.unwrap();
     let dir = std::env::temp_dir();

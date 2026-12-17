@@ -7334,6 +7334,9 @@
           },
           "shell": {
             "$ref": "#/components/schemas/ShellTurn"
+          },
+          "awaitBackgroundWork": {
+            "type": "boolean"
           }
         }
       },

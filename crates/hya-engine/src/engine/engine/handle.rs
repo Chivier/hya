@@ -165,6 +165,12 @@ impl SessionEngine {
     }
     pub fn set_transient_state(&self, b: &str, s: SessionId, k: &str, v: Option<Value>) {
         host_runtime::set_transient(&self.transient_state, b, s, k, v);
+        if k == host_runtime::BACKGROUND_WORK_KEY {
+            self.turn_gate.released.notify_waiters();
+        }
+    }
+    pub fn bundle_background_work(&self, s: SessionId) -> Option<bool> {
+        host_runtime::background_work(&self.transient_state, s)
     }
     pub fn subscribe_transient_state(
         &self,

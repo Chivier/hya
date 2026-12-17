@@ -608,3 +608,90 @@ async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bear
         )]
     );
 }
+
+// Root cause behind "prepared bundle … is unavailable in this scope" on a
+// server whose bundles changed under it: a session's catalog follows the
+// bundle selection pinned for its tree, while `get_bundle` reads the current
+// root binding. The native loader reconciles the two by answering `get_bundle`
+// from the catalog snapshot served on the same call context.
+#[tokio::test]
+async fn session_catalog_keeps_pinned_bundle_digest_after_publication() {
+    let dir = std::env::temp_dir().join(format!("hya-app-host-pinned-{}", SessionId::new()));
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let prepare = |version: &str| {
+        crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
+            "native",
+            vec![
+                crate::bundle::SourceFile::new(
+                    "bundle.yaml",
+                    format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: test/native, version: {version}, publisher: test }}\nruntime: {{ kind: native, abi_version: 3, library: native/library.so }}\n"),
+                ),
+                crate::bundle::SourceFile::new("native/library.so", vec![0x7f, b'E', b'L', b'F']),
+            ],
+        ))
+        .unwrap()
+    };
+    let catalog = |p: &crate::bundle::PreparedCatalog| {
+        let cat = crate::bundle::BundleCatalog::from_verified_catalogs(&[p]).unwrap();
+        Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap())
+    };
+    let (old, new) = (prepare("1.0.0"), prepare("1.0.1"));
+    assert_ne!(old.bundles()[0].digest(), new.bundles()[0].digest());
+    let store = SessionStore::connect_memory().await.unwrap();
+    let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake/model", dir.clone());
+    let host = Arc::new(AppHostRuntime::new(
+        store.clone(),
+        OwnerRunId::new(),
+        dir.join("config.toml"),
+        #[cfg(all(unix, feature = "native-v3"))]
+        Default::default(),
+        agent,
+        Arc::new(CategoryRegistry::default()),
+    ));
+    let engine = Arc::new(SessionEngine::new(
+        store,
+        FakeProvider::scripted_turns(Vec::new()).router(),
+        Arc::new(RuntimeRegistry::from_snapshot(
+            ToolRegistry::default().snapshot(),
+            catalog(&old),
+        )),
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        EventBus::default(),
+    ));
+    host.attach_engine(&engine);
+    let session = engine
+        .create(crate::fixtures::project(
+            None,
+            crate::engine::BARE_AGENT_ID,
+            "fake/model",
+            dir.to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    // Admitted work pins the tree's bundle selection, as a running turn does.
+    let work = engine.admit_session_scope_work(session).await.unwrap();
+    engine
+        .runtime_registry()
+        .publish_catalog(catalog(&new))
+        .unwrap();
+    let digest = |b: &crate::bundle::Bundle| b.digest().to_owned();
+    let pinned = host
+        .resolve_scope_catalog(Some(session), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned.bundles.iter().map(digest).collect::<Vec<_>>(),
+        [old.bundles()[0].digest()]
+    );
+    assert_eq!(
+        host.get_bundle("test/native")
+            .await
+            .unwrap()
+            .as_ref()
+            .map(digest)
+            .as_deref(),
+        Some(new.bundles()[0].digest())
+    );
+    drop(work);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

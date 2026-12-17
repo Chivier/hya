@@ -31,6 +31,8 @@ mod fault_injection;
 #[path = "../../../../tests/fixtures/engine.rs"]
 mod fixtures;
 #[cfg(unix)]
+mod hot_reload_reclaim;
+#[cfg(unix)]
 mod hot_reload_server;
 mod http_retry_body;
 mod installed_cli;

@@ -7,7 +7,9 @@ use super::arguments::{
 use crate::tool::handle::{
     ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection,
 };
-use crate::tool::output_cap::{json_char_len, serialized_string_len, serialized_string_len_within};
+use crate::tool::output_cap::{
+    MAX_METADATA_ITEMS, json_char_len, serialized_string_len, serialized_string_len_within,
+};
 use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -417,7 +419,10 @@ fn read_dir(
     limit: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
-    let (start, page) = (offset.unwrap_or(1), limit.unwrap_or(200));
+    let (start, page) = (
+        offset.unwrap_or(1),
+        limit.unwrap_or(200).min(MAX_METADATA_ITEMS),
+    );
     // Preserve the exact lexical page, including the slash appended to
     // directory names, without retaining the rest of a large directory.
     let needed = (start - 1).saturating_add(page);
@@ -455,10 +460,24 @@ fn read_dir(
         .details(json!({"offset": start, "total_entries": total}))
         .into());
     }
+    // Budget for the larger JSON array (quotes and commas instead of escaped
+    // newlines) plus the longest continuation notice before advancing the cursor.
+    let notice = format!(
+        "\n\n[Showing entries {start}-{total} of {total}. Use offset={total} to continue.]"
+    );
+    let mut remaining = MAX_OUT.saturating_sub(serialized_string_len(&notice));
     let selected: Vec<String> = first
         .into_sorted_vec()
         .into_iter()
         .skip(start - 1)
+        .take_while(|name| {
+            let bytes = serialized_string_len(name) + 1;
+            if bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
+            true
+        })
         .collect();
     let end = if selected.is_empty() {
         0
@@ -617,6 +636,46 @@ mod tests {
         result.unwrap();
         assert!(peak < 2 << 20, "PNG validation allocated {peak} bytes");
         assert!(decode_image("image/png", &png[..png.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn directory_pages_resume_after_the_last_visible_entry() {
+        check_directory_pages(&"a".repeat(200));
+        #[cfg(unix)]
+        check_directory_pages(&"\x01".repeat(200));
+    }
+
+    fn check_directory_pages(suffix: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<_> = (1..=301).map(|i| format!("{i:03}{suffix}")).collect();
+        for name in &names {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut start = 1;
+        loop {
+            let page = read_dir(
+                dir.path(),
+                ".",
+                Some(start),
+                Some(300),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            let meta = &page["metadata"];
+            let entries = meta["entries"].as_array().unwrap();
+            assert!(!entries.is_empty());
+            let end = start - 1 + entries.len();
+            let expected = &names[start - 1..end];
+            assert_eq!(meta["entries"], json!(expected));
+            let output = page["output"].as_str().unwrap();
+            assert_eq!(output.split("\n\n").next().unwrap(), expected.join("\n"));
+            if end == names.len() {
+                assert!(meta["nextOffset"].is_null());
+                break;
+            }
+            assert_eq!(meta["nextOffset"], end + 1);
+            start = end + 1;
+        }
     }
 
     #[test]

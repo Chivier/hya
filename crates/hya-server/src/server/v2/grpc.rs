@@ -197,7 +197,7 @@ impl Binding {
                 .await
                 .map_err(|e| e.grpc_status())?;
         }
-        super::core::wait_turn_info(&self.state, req.into_inner())
+        super::core::wait_turn_info(&self.state, req.into_inner(), false)
             .await
             .map(GrpcResponse::new)
             .map_err(|e| e.grpc_status())

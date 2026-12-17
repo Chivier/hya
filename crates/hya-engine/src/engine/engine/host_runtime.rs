@@ -121,6 +121,31 @@ pub(super) fn subscribe_transient(
         .subscribe()
 }
 
+/// Transient state key a bundle sets on a session to `true` while it owes
+/// that session work a turn awaiting background work must wait for (such as
+/// the multi-agent supervisor's wake-up turn for a team lead), and to `false`
+/// once it owes none (`SessionEngine::bundle_background_work`).
+pub const BACKGROUND_WORK_KEY: &str = "background_work";
+
+/// [`BACKGROUND_WORK_KEY`] of `s` across bundles: `true` when any bundle
+/// reports pending work, `false` when the bundles that report any have none,
+/// `None` when no bundle reports it.
+pub(super) fn background_work(st: &TransientState, s: SessionId) -> Option<bool> {
+    let map = st.read().unwrap_or_else(PoisonError::into_inner);
+    let mut out = None;
+    for ((session, _, key), value) in map.iter() {
+        if *session != s || key != BACKGROUND_WORK_KEY {
+            continue;
+        }
+        match *value.borrow() {
+            Some(Value::Bool(true)) => return Some(true),
+            Some(Value::Bool(false)) => out = Some(false),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub(super) fn sweep_transient(st: &TransientState, ss: &[SessionId]) {
     let mut map = st.write().unwrap_or_else(PoisonError::into_inner);
     map.retain(|(s, _, _), tx| {
@@ -417,5 +442,31 @@ fn map_core_err(e: CoreError) -> HostError {
             HostError::Unavailable(t.to_string())
         }
         other => HostError::Internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod background_work_tests {
+    use super::{BACKGROUND_WORK_KEY, TransientState, background_work, set_transient};
+    use hya_domain::domain::SessionId;
+    use serde_json::json;
+
+    #[test]
+    fn any_bundle_reporting_pending_work_wins_and_none_reporting_is_unknown() {
+        let st = TransientState::default();
+        let (s, other) = (SessionId::new(), SessionId::new());
+        assert_eq!(background_work(&st, s), None);
+        set_transient(&st, "a/one", s, "unrelated", Some(json!(true)));
+        set_transient(&st, "a/one", other, BACKGROUND_WORK_KEY, Some(json!(true)));
+        assert_eq!(background_work(&st, s), None);
+        set_transient(&st, "a/one", s, BACKGROUND_WORK_KEY, Some(json!(false)));
+        assert_eq!(background_work(&st, s), Some(false));
+        set_transient(&st, "a/two", s, BACKGROUND_WORK_KEY, Some(json!(true)));
+        assert_eq!(background_work(&st, s), Some(true));
+        set_transient(&st, "a/two", s, BACKGROUND_WORK_KEY, None);
+        assert_eq!(background_work(&st, s), Some(false));
+        // A value other than a boolean reports nothing.
+        set_transient(&st, "a/one", s, BACKGROUND_WORK_KEY, Some(json!("yes")));
+        assert_eq!(background_work(&st, s), None);
     }
 }

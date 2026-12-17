@@ -264,6 +264,19 @@ enum AfterEntry<'a> {
     Host(&'a HostToolHook),
     Native(&'a Arc<dyn NativeHook>),
 }
+/// Admission hooks resolve the bundle catalog. A missing entry usually means
+/// the installed bundles changed under this server, e.g. after `hya update`.
+fn admission_hook_error(hook_id: &str, error: HostError) -> HostError {
+    match error {
+        HostError::NotFound(m) => HostError::NotFound(format!(
+            "turn admission hook `{hook_id}`: {m}; the installed bundles may have changed \
+             since this server loaded them (for example after `hya update`): run `/reload` \
+             on the session or `hya server restart`, then retry"
+        )),
+        other => other,
+    }
+}
+
 macro_rules! chain_dispatch {
     (first_some $(pub async fn $n:ident ($($a:ident: $t:ty),*) -> Option<$r:ty> [$pt:ident, $l:literal] |$h:ident| $c:expr;)*) => {
         $(pub async fn $n(&self, $($a: $t),*) -> Option<$r> { for $h in self.matching(HookPoint::$pt) { match $c.await { Ok(Some(v)) => return Some(v), Ok(None) => {} Err(e) => warn_id($h.id(), $l, &e) } } None })*
@@ -478,7 +491,11 @@ impl HookChain {
     pub async fn turn_admit(&self, input: NativeTurnAdmitInput) -> Result<Vec<String>, HostError> {
         let mut steering = Vec::new();
         for h in self.matching(HookPoint::TurnAdmit) {
-            match h.turn_admit(input.clone()).await? {
+            let outcome = h
+                .turn_admit(input.clone())
+                .await
+                .map_err(|e| admission_hook_error(h.id(), e))?;
+            match outcome {
                 NativeTurnAdmitOutcome::Admit => {}
                 NativeTurnAdmitOutcome::Defer { until } => until.await.map_err(|_| {
                     HostError::Unavailable(format!("admission hook `{}` dropped readiness", h.id()))
@@ -1162,6 +1179,53 @@ mod tests {
             );
             assert_eq!(counter.0.load(Ordering::Relaxed), count);
         }
+    }
+
+    #[tokio::test]
+    async fn missing_bundle_in_admission_hook_is_actionable_not_overloaded() {
+        struct Stale;
+        impl NativeHook for Stale {
+            fn id(&self) -> &str {
+                "hya/agent-channels"
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::TurnAdmit]
+            }
+            fn turn_admit<'a>(
+                &'a self,
+                _: NativeTurnAdmitInput,
+            ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome, HostError>> {
+                Box::pin(async {
+                    Err(HostError::NotFound(
+                        "native status 5: prepared bundle hya/agent-channels is unavailable in this scope".into(),
+                    ))
+                })
+            }
+        }
+        let session = SessionId::new();
+        let err = HookChain::of_hooks([Arc::new(Stale) as Arc<dyn NativeHook>])
+            .turn_admit(NativeTurnAdmitInput {
+                session,
+                root: session,
+                agent: None,
+                actor_claim: None,
+            })
+            .await
+            .unwrap_err();
+        let HostError::NotFound(m) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            m.starts_with("turn admission hook `hya/agent-channels`: native status 5"),
+            "{m}"
+        );
+        assert!(m.contains("hya update") && m.contains("/reload"), "{m}");
+        let tool = crate::tool::ToolError::from(err);
+        assert!(
+            !matches!(tool, crate::tool::ToolError::Overloaded(_)),
+            "{tool:?}"
+        );
+        assert!(!tool.to_string().starts_with("overloaded"), "{tool}");
     }
 
     #[tokio::test]

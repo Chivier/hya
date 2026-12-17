@@ -214,6 +214,9 @@ impl AppHostRuntime {
             return Err(HostError::Cancelled);
         }
         let (engine, session) = (self.engine()?, req.session);
+        // A turn requested here is about to start: a server turn awaiting
+        // background work treats it as pending (`ServerState::background_work`).
+        let _active = engine.note_bundle_activity(session);
         let meta = ports::SessionRead::session_metadata(self, session).await?;
         let wd = meta
             .as_ref()

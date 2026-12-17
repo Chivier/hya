@@ -373,6 +373,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
                 text: "run long bash".into(),
                 ..Default::default()
             })),
+            await_background_work: false,
         })
         .await
         .unwrap();
@@ -395,6 +396,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
                 text: "ask bash permission".into(),
                 ..Default::default()
             })),
+            await_background_work: false,
         })
         .await
         .unwrap();

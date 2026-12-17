@@ -62,6 +62,8 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 - **Mode, model & effort menus:** Switch permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), active models, and reasoning effort levels right from the editor's dropdowns.
 - **Files, screenshots, `/commands` & MCP:** Mention files, paste or drop images, run Hya `/commands` and [Skills](skills-commands-and-mcp.md) from the editor's slash menu, and bring along any stdio or HTTP/SSE MCP servers configured in your editor.
 
+The built-in `/help`, `/model`, `/clear`, and `/sessions` commands work only in the TUI. ACP hides them from the slash menu and rejects them before sending a prompt to the model. Use the editor's model and session menus instead. Project and user commands with the same names still work.
+
 ### Context compaction
 
 Hya compacts context automatically as it fills up. Run `/compact` to request it
@@ -187,6 +189,11 @@ return `-32602` for a child session ID and leave the session unchanged:
 `session/set_config_option`, `session/set_title`, `session/archive`, and
 `session/unarchive`.
 
+When two editors share a session, each receives the other editor's prompts,
+replies, and tool calls through `session/update`. If `session/load` replays a
+tool call as `in_progress`, the editor receives a `tool_call_update` with the
+same `toolCallId` when the call finishes.
+
 A pending `session/request_permission` or `elicitation/create` request can be
 resolved outside the editor, for example when the question is answered in the
 TUI or the turn stops. Hya then sends `$/cancel_request` with the `requestId`
@@ -231,6 +238,49 @@ reports counts for that turn, not the whole conversation: `inputTokens`,
 `outputTokens` counts all generated tokens and already includes `thoughtTokens`.
 `totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
 Unstable ACP interfaces may change upstream.
+
+### Background work and the end of a prompt
+
+If a turn is already running when you submit a prompt, ACP retries while it
+runs. If that turn is waiting for a permission or question, ACP returns
+`-32010` (session busy) without submitting your prompt. This can happen after
+reconnecting or when a service wakes the session. Answer the request in the
+original client or open the same session in the Hya TUI, then retry your prompt.
+
+A turn can leave work running after the model's last reply: a finite
+[background job](../reference/tools-and-bundles.md#background-jobs) (`bash` with
+`background: true`), or subagents. When that work finishes, hya runs a wake-up
+turn in the same session to report it. `session/prompt` stays open until this is
+all done:
+
+- The editor receives the wake-up turns' replies, tool calls, and permission
+  requests as ordinary `session/update` notifications of the same prompt.
+- `session/prompt` returns `end_turn` only after the last of those turns. Its
+  `stopReason` comes from that turn, and `usage` includes it.
+- Jobs started with `service: true` are not waited for.
+- While the prompt is open, the session is busy, so another client cannot start
+  a turn in it.
+- Jobs end the prompt as soon as their notice has been delivered. Subagents
+  end it as soon as the multi-agent supervisor reports that it owes the lead
+  no wake-up turn: no member runs or owes a turn, no mail or report is on its
+  way, and the team's synthesis turn has run. A slow step between a child's
+  end and the lead's wake-up, such as writing the child's handoff, still
+  belongs to the prompt. Older jobs and idle subagents from earlier prompts
+  add no wait.
+- With `hya/multi-agent` older than 0.2.6, which does not report this, the
+  prompt stays open for about half a second after the last turn or message in
+  the session's subagent tree when it created or ran subagents. A wake-up
+  turn that starts later than that is not part of the prompt.
+- `session/cancel` ends the prompt with `cancelled`, even if the model has
+  already replied and only background work remains. It stops the session's
+  finite jobs, which then send no completion notice, stops subagent turns, and
+  cancels session service work such as title generation.
+- As in the TUI, the next prompt resumes the subagent work a cancel stopped.
+  That prompt then stays open until this work has finished and been reported.
+
+A daemon started by an older hya does not support this. With such a daemon, the
+prompt ends with the model's reply, as before, and the later report is only
+visible in the TUI. Run `hya server restart` to upgrade the daemon.
 
 ## Quick troubleshooting
 

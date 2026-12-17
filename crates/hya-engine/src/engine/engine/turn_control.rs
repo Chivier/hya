@@ -4,11 +4,13 @@ use super::locks::lock;
 use super::stream_governor::{
     DEPTH_COUNT, DepthAdmissionMetrics, Permit, Resource, StepReservation, StreamGovernorPolicy,
 };
-use super::turn_gate::{TurnLease, TurnOutcomeWatch};
+use super::turn_gate::{BundleActivityGuard, TurnLease, TurnOutcomeWatch};
 use crate::core_kernel::CoreError;
 use crate::engine::TurnBinding;
 use crate::tool::ToolError;
 use hya_domain::domain::{SessionId, TurnId};
+use std::sync::Arc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 impl SessionEngine {
@@ -24,6 +26,37 @@ impl SessionEngine {
     }
     pub fn turn_active(&self, s: SessionId) -> bool {
         lock(&self.turn_gate.state).active.contains_key(&s)
+    }
+    /// When the latest turn or bundle call on `s` ended, if recently.
+    pub fn turn_released_at(&self, s: SessionId) -> Option<Instant> {
+        lock(&self.turn_gate.state).released_at.get(&s).copied()
+    }
+    /// Count a call a bundle makes on `s` that can start a turn there (a
+    /// turn request, or mail through a bundle API) until the guard drops, so
+    /// observers can tell that a turn may be about to start (`bundle_active`).
+    pub fn note_bundle_activity(&self, s: SessionId) -> BundleActivityGuard {
+        *lock(&self.turn_gate.state)
+            .bundle_calls
+            .entry(s)
+            .or_default() += 1;
+        BundleActivityGuard {
+            gate: Arc::clone(&self.turn_gate),
+            session: s,
+        }
+    }
+    /// Whether a bundle call on `s` is in flight (`note_bundle_activity`).
+    pub fn bundle_active(&self, s: SessionId) -> bool {
+        lock(&self.turn_gate.state).bundle_calls.contains_key(&s)
+    }
+    /// Resolves at the next end of a turn or bundle call on any session, a
+    /// change of a bundle's background work signal
+    /// ([`Self::bundle_background_work`]), or a drain.
+    /// Create it before checking the state it reports on, so a change
+    /// between the check and the wait is not missed.
+    pub fn turn_released(&self) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut released = Box::pin(self.turn_gate.released.notified());
+        released.as_mut().enable();
+        released
     }
     pub fn active_turn_identity(&self, s: SessionId) -> Option<u64> {
         lock(&self.turn_gate.state).active.get(&s).map(|t| t.id)

@@ -197,7 +197,9 @@ impl<'a> SessionReader<'a> {
             if let Some(ids) = allowed {
                 store_rows.retain(|row| ids.contains(&row.session.to_string()));
             }
-            store_rows.reverse();
+            // ListSessions paginates by creation time, even when a rename changes store order.
+            store_rows
+                .sort_unstable_by_key(|row| std::cmp::Reverse((row.started_millis, row.session)));
             if let Some(pf) = parent_filter {
                 store_rows.retain(|r| {
                     match self.index.parents.fast_parent(self.queries, r.session) {

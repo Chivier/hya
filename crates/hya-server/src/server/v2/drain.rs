@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::header;
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use futures::StreamExt as _;
 use hya_api::error::Code;
 use hya_api::sdk::{Client, ClientError};
@@ -17,11 +17,23 @@ use super::V2Error;
 use crate::server::ServerState;
 use crate::server::watchers::WatchGuard;
 
+// Marks a request one process forwarded to another. Ownership can change
+// while a pin release is in flight, so the receiver serves it locally rather
+// than forwarding it back.
+const HOP: &str = "x-hya-drain-hop";
+
+pub(super) fn forwarded(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(HOP)
+}
+
 // Use the existing v2 binding so a newer server can serve an older ACP
 // process without requiring a new handoff protocol on the predecessor.
 fn http() -> Result<&'static reqwest::Client, V2Error> {
     static HTTP: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
+        let mut hop = reqwest::header::HeaderMap::new();
+        hop.insert(HOP, reqwest::header::HeaderValue::from_static("1"));
         reqwest::Client::builder()
+            .default_headers(hop)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
@@ -48,20 +60,114 @@ pub(super) fn error(error: ClientError) -> V2Error {
     }
 }
 
+// A predecessor only finishes the turns it already admitted. It shares the
+// bundle registry, which the upgrade may have rewritten for this binary, so a
+// new turn there can fail to resolve its catalog. Take an idle session back
+// before admitting a new turn. Returns the owner that must still serve it,
+// which is only the case while its tree is busy (the owner then answers 409).
+pub(super) async fn reclaim_idle(
+    st: &ServerState,
+    session: SessionId,
+) -> Option<std::sync::Arc<dyn hya_session::handoff::DrainingPeer>> {
+    let peer = st.draining_peers.peer_for_session(session)?;
+    match peer.unpin_and_reload_session(session, false).await {
+        Ok(r) if r.busy => return Some(peer),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(%session, %e, "could not reclaim session from draining server"),
+    }
+    // The owner unpins through the ordered handoff stream before it replies.
+    if let Some(owner) = st.draining_peers.peer_for_session(session) {
+        return Some(owner);
+    }
+    let latest = st.server_generation();
+    st.bump_metadata_epoch();
+    st.notify_session_generation_changed(
+        session,
+        pb::SessionGenerationChanged {
+            runtime_generation: latest,
+            latest_generation: latest,
+            reload_pending: false,
+        },
+    );
+    None
+}
+
+// The same rule on the predecessor, for clients that reuse a connection
+// opened before the handoff: release the idle tree and let the successor
+// admit the turn. Close an HTTP/1 connection so later polls reach the owner.
+pub(super) async fn hand_off_turn(
+    st: &ServerState,
+    session: SessionId,
+    req: &pb::CreateTurnRequest,
+    version: axum::http::Version,
+) -> Result<Response, V2Error> {
+    let url = st
+        .replacement_url()
+        .ok_or_else(|| V2Error::unavailable("this hya server is handing off to its successor"))?;
+    let tree = st
+        .session_runs()
+        .prepare_reload_tree(session, false)
+        .await
+        .ok_or_else(crate::app::control::ApiError::session_busy)?;
+    st.notify_session_handoff(&tree);
+    tokio::task::yield_now().await;
+    if let Some(dc) = st.drain_client() {
+        dc.unpin_sessions(tree).await;
+    }
+    let turn = client(&url)?
+        .create_turn_request(req)
+        .await
+        .map_err(error)?;
+    let mut res = axum::Json(turn).into_response();
+    if version < axum::http::Version::HTTP_2 {
+        res.headers_mut().insert(
+            header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
+    Ok(res)
+}
+
 // Only the owning process has the run registry and completion receiver.
 // A projected user message may already be finished before the first assistant
 // event is committed. Never use that as the outcome of a still-pinned turn.
+// A draining server that handed a session off (or never owned it) has neither
+// the run nor a current projection: read the turn from its successor.
 pub(super) async fn read_turn(
     st: &ServerState,
     session: SessionId,
     turn: &str,
     timeout_ms: Option<u64>,
+    forwarded: bool,
 ) -> Result<Option<pb::TurnInfo>, V2Error> {
-    let Some(peer) = st.draining_peers.peer_for_session(session) else {
+    if forwarded {
         return Ok(None);
+    }
+    let Some(peer) = st.draining_peers.peer_for_session(session) else {
+        let Some(url) = st.successor_for(session) else {
+            return Ok(None);
+        };
+        return turn_on(&client(&url)?, session, turn, timeout_ms)
+            .await
+            .map(Some)
+            .map_err(error);
     };
-    let client = client(peer.drain_url())?;
-    let result = match timeout_ms {
+    // A concurrent reload or cancel can release the last pin and close the
+    // connection. Only reads may fall back to the now-local session.
+    match turn_on(&client(peer.drain_url())?, session, turn, timeout_ms).await {
+        Ok(info) => Ok(Some(info)),
+        Err(_) if st.draining_peers.peer_for_session(session).is_none() => Ok(None),
+        Err(e) => Err(error(e)),
+    }
+}
+
+async fn turn_on(
+    client: &Client,
+    session: SessionId,
+    turn: &str,
+    timeout_ms: Option<u64>,
+) -> Result<pb::TurnInfo, ClientError> {
+    match timeout_ms {
         Some(timeout_ms) => {
             client
                 .wait_turn_request(&pb::WaitTurnRequest {
@@ -72,13 +178,6 @@ pub(super) async fn read_turn(
                 .await
         }
         None => client.get_turn(&session.to_string(), turn).await,
-    };
-    // A concurrent reload or cancel can release the last pin and close the
-    // connection. Only reads may fall back to the now-local session.
-    match result {
-        Ok(info) => Ok(Some(info)),
-        Err(_) if st.draining_peers.peer_for_session(session).is_none() => Ok(None),
-        Err(e) => Err(error(e)),
     }
 }
 

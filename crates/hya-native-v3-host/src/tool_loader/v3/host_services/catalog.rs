@@ -57,9 +57,10 @@ rpc_impl! { catalog_reader for CatalogReader {
         let res = self.agents.get_agent(&r.message.name.into(), r.message.session.as_deref().map(parse).transpose()?).await.he()?;
         ok(h::GetAgentResponse { agent: res.as_ref().map(|v| agent_desc(v, &sel)) })
     },
-    get_bundle(self, _c, r: h::GetBundleRequest) -> h::GetBundleResponse => {
+    get_bundle(self, c, r: h::GetBundleRequest) -> h::GetBundleResponse => {
         let fields = mask(r.message.field_mask.as_ref(), BUNDLE_FIELDS, BUNDLE_DEFAULT)?;
-        let res = self.catalog.get_bundle(&r.message.id).await.he()?;
+        let served = self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner).find(c.options.context_token, &r.message.id);
+        let res = match served { Some(b) => Some(b), None => self.catalog.get_bundle(&r.message.id).await.he()? };
         ok_with(|out| { out.message.bundle = res.as_ref().map(|v| bundle_desc(out, v, &fields)).transpose()?; Ok(()) })
     },
     bundle_config(self, _c, r: h::BundleConfigRequest) -> h::BundleConfigResponse => {
@@ -89,11 +90,14 @@ rpc_impl! { catalog_reader for CatalogReader {
             process_kind: process_kind as i32,
         })
     },
-    resolve_scope_catalog(self, _c, r: h::ResolveScopeCatalogRequest) -> h::ResolveScopeCatalogResponse => {
+    resolve_scope_catalog(self, c, r: h::ResolveScopeCatalogRequest) -> h::ResolveScopeCatalogResponse => {
         let h::ResolveScopeCatalogRequest { session, directory, page, field_mask } = r.message;
         let fields = ["workdir", "project_roots", "bundles", "runtime_fingerprint", "diagnostics"];
         let sel = mask(field_mask.as_ref(), &fields, &fields)?;
         let snap = self.catalog.resolve_scope_catalog(session.as_deref().map(parse).transpose()?, directory.clone().map(path).as_deref()).await.he()?;
+        if sel.contains("bundles") {
+            self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(c.options.context_token, snap.bundles.clone().into());
+        }
         let (off, max, key) = cursor(page.as_ref(), &(&self.bundle, session, directory, &field_mask, &snap.runtime_fingerprint))?;
         ok_with(|out| {
             out.message = h::ResolveScopeCatalogResponse {

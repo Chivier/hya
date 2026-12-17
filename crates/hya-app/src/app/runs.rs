@@ -38,6 +38,9 @@ struct PendingCompletion {
     turn: MessageId,
     result: watch::Sender<Option<CompletionResult>>,
     deleted: CancellationToken,
+    /// Cancelled when a client cancels the turn after its run ended, while
+    /// it still waits for session work (`RunRegistry::cancel_completion`).
+    cancel: CancellationToken,
     deferred: Option<TurnInfo>,
 }
 struct ActiveRun {
@@ -62,7 +65,12 @@ pub enum CompletionResult {
     Finished(TurnInfo),
     Deleted,
 }
-pub struct TurnCompletion(RunRegistry, Option<SessionId>, CancellationToken);
+pub struct TurnCompletion(
+    RunRegistry,
+    Option<SessionId>,
+    CancellationToken,
+    CancellationToken,
+);
 struct DeleteGuard(RunRegistry, Vec<SessionId>);
 
 impl RunRegistry {
@@ -170,6 +178,21 @@ impl RunRegistry {
         r.token.cancel();
         true
     }
+    /// Cancel the pending completion of `s`: the turn's run has ended but its
+    /// completion still waits for session work. With `turn`, only when it is
+    /// that turn's completion.
+    pub(crate) fn cancel_completion(&self, s: SessionId, turn: Option<&str>) -> bool {
+        let st = lock(&self.0.state);
+        let Some(p) = st
+            .completions
+            .get(&s)
+            .filter(|p| turn.is_none_or(|t| p.turn.to_string() == t))
+        else {
+            return false;
+        };
+        p.cancel.cancel();
+        true
+    }
     async fn wait_until(
         &self,
         dl: Option<tokio::time::Instant>,
@@ -212,15 +235,16 @@ impl RunGuard {
         if let Some(r) = st.runs.get_mut(&self.session) {
             r.turn = Some(turn);
         }
-        let deleted = CancellationToken::new();
+        let (deleted, cancel) = (CancellationToken::new(), CancellationToken::new());
         let entry = PendingCompletion {
             turn,
             result: watch::channel(None).0,
             deleted: deleted.clone(),
+            cancel: cancel.clone(),
             deferred: None,
         };
         st.completions.insert(self.session, entry);
-        TurnCompletion(self.reg.clone(), Some(self.session), deleted)
+        TurnCompletion(self.reg.clone(), Some(self.session), deleted, cancel)
     }
     pub fn admission_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -256,6 +280,10 @@ impl TurnCompletion {
             p.result
                 .send_replace(Some(CompletionResult::Finished(info)));
         }
+    }
+    /// Resolves once a client cancelled the turn (`RunRegistry::cancel_completion`).
+    pub(crate) async fn cancelled(&self) {
+        self.3.cancelled().await;
     }
     pub async fn deleted(&self) {
         self.2.cancelled().await;
