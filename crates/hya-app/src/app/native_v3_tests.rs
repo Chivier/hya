@@ -152,6 +152,8 @@ impl Fixture {
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
         let catalog = BundleCatalog::from_verified_catalogs(&[host_catalog()]).unwrap();
         let registry = crate::app::bare_tool_registry();
+        #[cfg(not(feature = "builtins"))]
+        register_hook_probes(&registry);
         for (tool, permission) in tools {
             registry.register_with_permission(tool, permission).unwrap();
         }
@@ -2329,3 +2331,47 @@ async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() 
 }
 
 // The deadline passes while the bundle formats; its successful reply still counts.
+
+// A native-only host has no filesystem executors. Exercise the same tool
+// dispatch and permission paths without adding builtins as a dev-dependency.
+// Default builds still run these cases against the actual read/write tools.
+#[cfg(not(feature = "builtins"))]
+fn register_hook_probes(registry: &crate::tool::ToolRegistry) {
+    use crate::tool::{Tool, ToolCtx, ToolError, ToolPermission, tool::obj_schema};
+    use hya_domain::domain::ToolSchema;
+
+    struct FileProbe(&'static str);
+
+    impl Tool for FileProbe {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn schema(&self) -> ToolSchema {
+            let mut properties = json!({"path": {"type": "string"}});
+            let mut required = vec!["path"];
+            if self.0 == "write" {
+                properties["content"] = json!({"type": "string"});
+                required.push("content");
+            }
+            obj_schema(self.0, "native hook probe", properties, &required)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(input) })
+        }
+    }
+
+    for (name, permission) in [
+        ("read", ToolPermission::ReadOnly),
+        ("write", ToolPermission::Tool),
+    ] {
+        registry
+            .register_with_permission(Arc::new(FileProbe(name)), permission)
+            .unwrap();
+    }
+}
