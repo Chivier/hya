@@ -462,7 +462,8 @@ mod tests {
         sqlx::query("DELETE FROM project_root WHERE project_id = ?")
             .bind(p.id.to_string())
             .execute(&store.writer_pool)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         assert_eq!(
             store.get_project(p.id).await?.map(|p| p.roots),
             Some(Vec::new())
