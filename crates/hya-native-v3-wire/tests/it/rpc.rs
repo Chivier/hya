@@ -1,8 +1,6 @@
 //! Owned RPC records must preserve borrowed decoding and the public wire format.
 #![allow(clippy::unwrap_used)]
 
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use hya_native_v3_wire::{
     ffi::{ENCODING_PROTOBUF, ENCODING_PROTOJSON, STATUS_INVALID_ARGUMENT},
     rpc::{Packet, decode_message},
@@ -67,12 +65,16 @@ fn protojson_bytes_stream_canonically_and_accept_both_alphabets() {
         let encoded = Packet::<_, ()>::new(request.clone())
             .encode(ENCODING_PROTOJSON)
             .unwrap();
+        // Each complete triple is +/8+. Fixed vectors keep this test
+        // independent of the Base64 implementation used by ProtoJSON.
+        let standard = "+/8+".repeat(size / 3) + ["", "+w==", "+/8="][size % 3];
+        let url = standard.replace('+', "-").replace('/', "_");
         assert_eq!(
             encoded.message,
-            format!(r#"{{"payload":"{}"}}"#, STANDARD.encode(&payload)).as_bytes()
+            format!(r#"{{"payload":"{standard}"}}"#).as_bytes()
         );
-        for engine in [STANDARD, URL_SAFE, URL_SAFE_NO_PAD] {
-            let json = format!(r#"{{"payload":"{}"}}"#, engine.encode(&payload));
+        for value in [standard.as_str(), url.as_str(), url.trim_end_matches('=')] {
+            let json = format!(r#"{{"payload":"{value}"}}"#);
             let decoded = Packet::<_, ()>::new(json.into_bytes())
                 .decode::<InvokeCapabilityRequest>(ENCODING_PROTOJSON)
                 .unwrap();
