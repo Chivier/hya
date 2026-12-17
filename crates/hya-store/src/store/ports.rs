@@ -108,6 +108,12 @@ impl SessionLineage for SessionStore {
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, StoreError> {
         SessionStore::list_child_sessions(self, parent).await
     }
+    async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        SessionStore::list_descendant_sessions(self, root).await
+    }
 }
 
 #[async_trait]

@@ -84,6 +84,28 @@ pub trait SessionLineage: Send + Sync {
         None
     }
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, StoreError>;
+    /// Every descendant of `root` with its parent; a parent precedes its children.
+    async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        let mut tree = Vec::new();
+        let mut seen = std::collections::HashSet::from([root]);
+        let mut next = 0;
+        let mut parent = root;
+        loop {
+            for child in self.list_child_sessions(parent).await? {
+                if seen.insert(child) {
+                    tree.push((child, parent));
+                }
+            }
+            let Some(&(s, _)) = tree.get(next) else {
+                return Ok(tree);
+            };
+            parent = s;
+            next += 1;
+        }
+    }
 }
 
 /// Coordinate terminal events, subtree removal and resumption under the active owner.
