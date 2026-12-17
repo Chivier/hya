@@ -9,6 +9,7 @@ mod profiles;
 mod toml_input;
 pub(super) use toml_input::parse_toml_err;
 pub(crate) use toml_input::{format_toml_error, resolve_secret};
+mod permission_edits;
 mod permission_policy;
 pub mod permissions_file;
 #[cfg(test)]
@@ -24,24 +25,24 @@ pub use redaction::redact_config_json;
 pub use document::*;
 pub use effective::load_effective_config;
 pub use launch::*;
+pub use layers::locations::active_models_path;
+pub(crate) use layers::locations::models_path;
 pub use layers::settings::*;
 pub use layers::*;
 pub use model_file::*;
 pub use permissions_file::*;
 pub use profiles::*;
+pub use provider::startup::{ResolvedConfig, resolve};
 pub use provider::{
-    DiscoverMode, DiscoveryResult, ProviderRebuild, SavedProviderKey, active_models_path,
+    DiscoverMode, DiscoveryResult, ProviderRebuild, SavedProviderKey,
     is_local as is_local_provider, preset as provider_preset, probe_provider, rebuild_providers,
     refresh_pending_catalogs, store_discovery, unknown_kind,
 };
-pub use provider::{
-    ParsedConfig, PendingCatalogDiscovery, ResolvedConfig, models_path_from_report, parse, resolve,
-    validate_models_file,
-};
+pub use provider::{ParsedConfig, PendingCatalogDiscovery, parse, validate_models_file};
 pub(crate) use provider::{
-    discover_raw, merged_provider_accounts, models_path, parse_at, rebuild_providers_at,
-    require_endpoint, resolve_probe_target, unavailable_bundles as unavailable_provider_bundles,
-    update_pending, validated_proxy,
+    discover_raw, merged_provider_accounts, parse_at, rebuild_providers_at, require_endpoint,
+    resolve_probe_target, unavailable_bundles as unavailable_provider_bundles, update_pending,
+    validated_proxy,
 };
 pub use schema::validate_tui_file;
 pub use toml_input::read_opt;
@@ -134,6 +135,63 @@ base_url = "https://example.invalid"
             "org-demo-4"
         );
         assert_eq!(available_provider_id(&kinds, name, None)?, "org-demo-5");
+        Ok(())
+    }
+
+    #[test]
+    fn companion_files_keep_their_declaring_layer() -> anyhow::Result<()> {
+        let Some(dir) = crate::app::test_env::private_home::run(
+            companion_files_keep_their_declaring_layer,
+            |_, _| Ok(()),
+        )?
+        else {
+            return Ok(());
+        };
+        let cfg = dir.join("config.toml");
+        let profiles = dir.join("profiles");
+        std::fs::create_dir_all(&profiles)?;
+        assert_eq!(models_path(&cfg)?, dir.join("models.toml"));
+        assert_eq!(path_for_config(&cfg)?, dir.join("permissions.toml"));
+
+        std::fs::write(
+            &cfg,
+            "schema_version = 3\nprofile = 'work'\npermissions_file = 'base.policy'\n",
+        )?;
+        let profile = profiles.join("work.toml");
+        std::fs::write(&profile, "models_file = 'local.models'\n")?;
+        let report = load_existing_layers(&cfg, &[])?;
+        assert_eq!(models_path(&cfg)?, profiles.join("local.models"));
+        assert_eq!(models_path(&cfg)?, models_path_from_report(&cfg, &report));
+        assert_eq!(path_for_config(&cfg)?, dir.join("base.policy"));
+        assert_eq!(
+            path_for_config(&cfg)?,
+            permissions_path_from_report(&cfg, &report)
+        );
+
+        std::fs::write(profile, "permissions_file = 'local.policy'\n")?;
+        assert_eq!(path_for_config(&cfg)?, profiles.join("local.policy"));
+        assert_eq!(models_path(&cfg)?, dir.join("models.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn companion_file_overrides_preserve_preflight_behavior() -> anyhow::Result<()> {
+        let Some(dir) = crate::app::test_env::private_home::run(
+            companion_file_overrides_preserve_preflight_behavior,
+            |cmd, home| {
+                cmd.env("HYA_PERMISSIONS_CONFIG", home.join("alt.policy"))
+                    .env("HYA_MODELS_CONFIG", home.join("alt.models"));
+                Ok(())
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        let cfg = dir.join("config.toml");
+        assert_eq!(models_path(&cfg)?, dir.join("alt.models"));
+        std::fs::write(&cfg, "invalid config")?;
+        assert_eq!(path_for_config(&cfg)?, dir.join("alt.policy"));
+        assert!(models_path(&cfg).is_err());
         Ok(())
     }
 

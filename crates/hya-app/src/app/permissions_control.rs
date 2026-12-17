@@ -7,7 +7,10 @@ use futures::future::BoxFuture;
 
 use super::control::{PermissionsControl, ProjectTrustView, StoredRuleView};
 use crate::app::ProjectScopeRefresh;
-use crate::app::config::{self, PermissionRuleScope, RuleBucket};
+use crate::app::config::{
+    PermissionRuleScope, RuleBucket, add_permission_rule, add_remembered_rule, canonical_path,
+    inspect_trust_snapshot, list_permission_rules, set_project_trust,
+};
 use crate::engine::{ScopeKey, SessionEngine};
 use crate::tool::{Action, ProjectTrust, format_rule_for_grant};
 use hya_api::v2::RulePermission;
@@ -43,7 +46,7 @@ fn diag(e: anyhow::Error) -> String {
 impl PermissionsControl for PermissionsManager {
     fn get_project_trust(&self, path: &Path) -> Result<ProjectTrustView, String> {
         let snap = self.refresh.permissions_snapshot().map_err(diag)?;
-        let v = config::permissions_file::inspect_trust_snapshot(&snap, path).map_err(diag)?;
+        let v = inspect_trust_snapshot(&snap, path).map_err(diag)?;
         Ok(ProjectTrustView {
             canonical_path: v.canonical_path,
             trust: v.trust,
@@ -63,22 +66,21 @@ impl PermissionsControl for PermissionsManager {
                 .list_projects()
                 .await
                 .map_err(|e| e.to_string())?;
-            let canonical = config::permissions_file::canonical_path(path)
-                .map_err(|e| format!("resolve {}: {e}", path.display()))?;
-            config::set_project_trust(self.config(), &canonical, trust).map_err(diag)?;
+            let canonical =
+                canonical_path(path).map_err(|e| format!("resolve {}: {e}", path.display()))?;
+            set_project_trust(self.config(), &canonical, trust).map_err(diag)?;
             self.refresh_after_mutation().await?;
             let runtime = self.engine.runtime_registry();
             for key in runtime.scope_keys() {
                 if let ScopeKey::Directory(dir) = &key
-                    && config::permissions_file::canonical_path(dir)
-                        .is_ok_and(|d| d.starts_with(&canonical))
+                    && canonical_path(dir).is_ok_and(|d| d.starts_with(&canonical))
                 {
                     runtime.drop_scope(&key);
                 }
             }
             for row in projects {
                 if row.project.roots.iter().any(|r| {
-                    config::permissions_file::canonical_path(Path::new(r))
+                    canonical_path(Path::new(r))
                         .is_ok_and(|r| r.starts_with(&canonical) || canonical.starts_with(&r))
                 }) {
                     self.engine.invalidate_catalog_scope(row.project.id);
@@ -89,7 +91,7 @@ impl PermissionsControl for PermissionsManager {
     }
 
     fn list_rules(&self) -> Result<Vec<StoredRuleView>, String> {
-        Ok(config::list_permission_rules(self.config())
+        Ok(list_permission_rules(self.config())
             .map_err(diag)?
             .into_iter()
             .map(|r| StoredRuleView {
@@ -132,7 +134,7 @@ impl PermissionsControl for PermissionsManager {
                 );
             }
             let rule = format_rule_for_grant(action, pattern);
-            config::add_permission_rule(self.config(), project_root, RuleBucket::Allow, &rule)
+            add_permission_rule(self.config(), project_root, RuleBucket::Allow, &rule)
                 .map_err(diag)?;
             self.refresh_after_mutation().await
         })
@@ -146,7 +148,7 @@ impl PermissionsControl for PermissionsManager {
         pattern: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            config::add_remembered_rule(self.config(), project_root, action, rule, pattern)
+            add_remembered_rule(self.config(), project_root, action, rule, pattern)
                 .map_err(diag)?;
             self.refresh_after_mutation().await
         })
@@ -154,7 +156,7 @@ impl PermissionsControl for PermissionsManager {
 
     fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            let Some(row) = config::list_permission_rules(self.config())
+            let Some(row) = list_permission_rules(self.config())
                 .map_err(diag)?
                 .into_iter()
                 .find(|r| r.id == id)

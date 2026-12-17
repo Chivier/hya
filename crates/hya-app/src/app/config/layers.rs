@@ -1,5 +1,6 @@
 //! Parse and validate configuration files and merge project and profile layers.
 //! An on-disk read does not need the host's tool registry, provider state or store.
+pub(super) mod locations;
 pub(super) mod settings;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -318,7 +319,7 @@ pub(super) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
 pub(super) fn resolve_mcp(f: &FileConfig) -> anyhow::Result<BTreeMap<String, McpServerConfig>> {
     for id in f.mcp.keys() {
         ensure!(
-            crate::plugin::mcp::bridge::valid_server_name(id),
+            crate::plugin::mcp::valid_server_name(id),
             "mcp server name `{id}` must contain only ASCII letters, digits, `-`, and `_`"
         );
     }
@@ -457,11 +458,17 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct FileLayers {
-    file: FileConfig,
+pub(super) struct FileLayers {
+    pub(super) file: FileConfig,
     table: toml::Table,
-    provenance: LayerProvenance,
+    pub(super) provenance: LayerProvenance,
 }
+
+/// Read user declarations without constructing any engine bindings.
+pub(super) fn user_layers(cfg: &Path) -> anyhow::Result<FileLayers> {
+    load_layers_for_profile(cfg, &[], None)
+}
+
 fn load_layers_for_profile(
     cfg: &Path,
     roots: &[PathBuf],

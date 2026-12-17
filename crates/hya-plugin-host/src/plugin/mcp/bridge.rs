@@ -59,15 +59,9 @@ impl McpTool {
     }
 }
 
-fn valid_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-#[must_use]
-pub fn valid_server_name(name: &str) -> bool {
-    valid_token(name) && !name.contains("__")
-}
+pub use super::config::valid_server_name;
+use super::config::valid_token;
+
 /// Longest tool name every supported model provider accepts.
 const MAX_TOOL_NAME_LEN: usize = 64;
 const ALIAS_HASH_LEN: usize = 10;

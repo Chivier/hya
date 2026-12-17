@@ -16,7 +16,7 @@ use super::{
     CodeMode, FileConfig, FileLayers, builtin_selection_for, load_layers_for_profile,
     merge_from_base, resolve_categories, split_bundle_id, user_bundle_config_root,
 };
-use crate::app::{files::env_path, provider_sources::StartupProviders};
+use crate::app::provider_sources::StartupProviders;
 use crate::bundle::BuiltinBundleSelection;
 use crate::engine::{
     AgentModelConfiguration, CatalogScopeCacheConfig, CategoryRegistry, StreamGovernorPolicy,
@@ -216,6 +216,10 @@ pub(in crate::app::config) fn set_builtin(
     Ok(())
 }
 
+pub fn models_path_from_report(cfg: &Path, r: &EffectiveConfigReport) -> PathBuf {
+    r.settings.file.models_path(cfg, &r.provenance)
+}
+
 pub fn load_existing_layers(
     cfg: &Path,
     roots: &[PathBuf],
@@ -372,34 +376,6 @@ impl EffectiveConfigReport {
         }
         Ok(())
     }
-}
-
-pub(in crate::app) fn user_file_path(
-    cfg: &Path,
-    r: &EffectiveConfigReport,
-    env: &str,
-    key: &str,
-    configured: Option<&str>,
-    default_name: &str,
-) -> PathBuf {
-    if let Some(p) = env_path(env) {
-        return p;
-    }
-    let Some(c) = configured else {
-        return cfg.with_file_name(default_name);
-    };
-    let anchor = r
-        .provenance
-        .get(&vec![key.into()])
-        .and_then(|s| s.last())
-        .and_then(|s| match s {
-            CS::Profile { path, .. } | CS::BaseConfig(path) => Some(path.as_path()),
-            _ => None,
-        })
-        .unwrap_or(cfg);
-    anchor
-        .parent()
-        .map_or_else(|| PathBuf::from(c), |d| d.join(c))
 }
 
 #[cfg(test)]

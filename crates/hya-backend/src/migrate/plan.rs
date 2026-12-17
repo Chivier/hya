@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::plugin::mcp::bridge::valid_server_name;
+use crate::plugin::mcp::valid_server_name;
 use crate::provider::SecretString;
 use hya_app::app::{auth, config};
 

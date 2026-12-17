@@ -9,7 +9,9 @@ use crate::{
         RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind,
         runtime_registry::SessionSourceLease,
     },
-    plugin::mcp::{McpClient, McpServerConfig, McpStatus, PreparedMcpServer, bridge, manager},
+    plugin::mcp::{
+        McpClient, McpServerConfig, McpStatus, PreparedMcpServer, manager, valid_server_name,
+    },
     tool::ToolPermission,
 };
 use hya_api::v2 as pb;
@@ -216,7 +218,7 @@ pub async fn open_session(
     }
     let (mut names, mut peers, mut sources) = (HashSet::new(), Vec::new(), Vec::new());
     for peer in req.peers {
-        if !bridge::valid_server_name(&peer.name) || !names.insert(peer.name.clone()) {
+        if !valid_server_name(&peer.name) || !names.insert(peer.name.clone()) {
             return Err(ApiError::invalid_argument(
                 "MCP names must be distinct namespace segments",
             ));

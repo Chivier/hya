@@ -8,7 +8,10 @@ use crate::app::auth::{
     AccountLogout, AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
     merge_account_headers,
 };
-use crate::app::config::{self};
+use crate::app::config::{
+    active_config_path, configured_proxy, discover_raw, unavailable_provider_bundles,
+    validate_base_url, validated_proxy, with_oauth_provider,
+};
 use crate::app::provider_registry::ProviderKinds;
 use crate::provider::{ExposeSecret, OAuthError, OAuthHttpClient, OAuthLoginRequest, SecretString};
 
@@ -98,26 +101,22 @@ pub(super) async fn login_if_active(
             .map_err(|e| OAuthError::Config(e.to_string()))?;
     }
     if let Some(ref url) = opts.base_url {
-        config::validate_base_url(url).map_err(OAuthError::Config)?;
+        validate_base_url(url).map_err(OAuthError::Config)?;
     }
     let config_error = |e: anyhow::Error| OAuthError::Config(format!("{e:#}"));
-    let config_path = opts
-        .config_path
-        .clone()
-        .unwrap_or_else(config::active_config_path);
+    let config_path = opts.config_path.clone().unwrap_or_else(active_config_path);
     // The sign-in's own HTTP goes through the proxy being saved, or else
     // through the one the provider's entry already has.
-    let new_proxy =
-        config::validated_proxy(p, opts.proxy.as_ref().map(|s| s.expose_secret().as_str()))
-            .map_err(config_error)?;
+    let new_proxy = validated_proxy(p, opts.proxy.as_ref().map(|s| s.expose_secret().as_str()))
+        .map_err(config_error)?;
     let proxy = match &new_proxy {
         Some(px) => Some(px.clone()),
-        None => config::configured_proxy(&config_path, p).map_err(config_error)?,
+        None => configured_proxy(&config_path, p).map_err(config_error)?,
     };
     let Some(crate::provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&opts.oauth_type)
     else {
         let sup = kinds.oauth_types().collect::<Vec<_>>().join(", ");
-        let unavail = config::unavailable_provider_bundles(kinds);
+        let unavail = unavailable_provider_bundles(kinds);
         let tail = if sup.is_empty() {
             "no OAuth types are registered in the active bundle selection".into()
         } else {
@@ -206,7 +205,7 @@ pub(super) async fn login_if_active(
     if !begin_save() {
         return Err(OAuthError::Protocol("the sign-in was cancelled".into()));
     }
-    let (provider_config, saved) = config::with_oauth_provider(
+    let (provider_config, saved) = with_oauth_provider(
         &config_path,
         kinds,
         p,
@@ -253,7 +252,7 @@ pub(super) async fn login_if_active(
         crate::provider::RouteCredential::new(cred.access_token, cred.account_id)
             .with_oauth_type(Some(cred.oauth_type)),
     );
-    let (models, models_from_catalog) = match config::discover_raw(
+    let (models, models_from_catalog) = match discover_raw(
         kinds,
         "oauth-preview",
         None,
@@ -299,7 +298,7 @@ pub async fn logout(
     provider: &str,
 ) -> std::io::Result<Option<&'static str>> {
     logout_with_http(account, forget, kinds, || {
-        let proxy = config::configured_proxy(config_path, provider)
+        let proxy = configured_proxy(config_path, provider)
             .map_err(|e| OAuthError::Config(e.to_string()))?;
         oauth_http(proxy.as_deref())
     })

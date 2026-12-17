@@ -493,7 +493,7 @@ impl crate::app::control::McpControl for RuntimeMcpControl {
         config: McpServerConfig,
     ) -> ControlFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if !crate::plugin::mcp::bridge::valid_server_name(&name) {
+            if !crate::plugin::mcp::valid_server_name(&name) {
                 return Err(format!(
                     "MCP server name `{name}` must be a valid namespace segment"
                 ));

@@ -1,6 +1,6 @@
 //! Provider setup forms and interactive sign-in views for embedded hosts.
 use super::{
-    config,
+    config::{is_local_provider, provider_preset},
     provider_login::{CODE_FIELD, LoginPhase, LoginSnapshot, LoginStep, LoginWait},
     provider_registry::{ProviderKinds, suggested_oauth_id, suggested_provider_id},
 };
@@ -107,14 +107,14 @@ pub fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
     use pb::FormFieldKind as K;
     let mut out = Vec::new();
     for (id, label, description) in PRESETS {
-        let Some((kind, base_url, env)) = config::provider_preset(id) else {
+        let Some((kind, base_url, env)) = provider_preset(id) else {
             continue;
         };
         // A preset whose protocol no enabled bundle provides cannot work.
         if kinds.protocol(kind).is_none() {
             continue;
         }
-        let local = config::is_local_provider(id);
+        let local = is_local_provider(id);
         let mut fields = vec![
             id_field(id),
             field("base_url", "Base URL", "API root.", K::Url, true, base_url),

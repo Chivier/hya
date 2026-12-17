@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 #[path = "../../tests/support/private_home.rs"]
-mod private_home;
+pub(super) mod private_home;
 
 pub(crate) fn isolated_home<F>(test: F) -> anyhow::Result<Option<PathBuf>> {
     run(test, false)

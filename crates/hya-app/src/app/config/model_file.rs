@@ -62,7 +62,7 @@ struct LockedModels {
 
 impl LockedModels {
     fn open(cfg: &Path) -> anyhow::Result<Self> {
-        let path = provider::models_path(cfg)?;
+        let path = super::models_path(cfg)?;
         Ok(Self {
             _lock: lock_for(&path)?,
             path,
@@ -155,7 +155,7 @@ pub(in crate::app) struct OAuthProviderConfig {
 /// * `cfg` - the active `config.toml`, which locates `models.toml`.
 /// * `id` - provider id.
 pub fn configured_proxy(cfg: &Path, id: &str) -> anyhow::Result<Option<String>> {
-    let path = provider::models_path(cfg)?;
+    let path = super::models_path(cfg)?;
     let file = provider::load_models_at(&path)?;
     validated_proxy(id, file.providers.get(id).and_then(|p| p.proxy.as_deref()))
 }
@@ -400,7 +400,7 @@ pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
 }
 
 pub(crate) fn provider_declarations_at(cfg: &Path) -> anyhow::Result<Vec<ProviderDeclaration>> {
-    provider::load_models_at(&provider::models_path(cfg)?)?
+    provider::load_models_at(&super::models_path(cfg)?)?
         .providers
         .into_iter()
         .filter(|(_, p)| p.enabled)

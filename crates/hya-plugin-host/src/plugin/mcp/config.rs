@@ -2,6 +2,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(super) fn valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+#[must_use]
+pub fn valid_server_name(name: &str) -> bool {
+    valid_token(name) && !name.contains("__")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {

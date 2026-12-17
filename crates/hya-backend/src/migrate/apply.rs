@@ -31,7 +31,7 @@ use super::plan::{
     is_allowed_literal_header_name, is_hya_secret_ref, is_safe_relative_path,
 };
 use crate::plugin::mcp::McpServerConfig;
-use crate::plugin::mcp::bridge::valid_server_name;
+use crate::plugin::mcp::valid_server_name;
 use crate::provider::ExposeSecret as _;
 use hya_app::app::auth::{AuthCredential, JsonFileCredentialStore};
 use hya_app::app::config::{self, set_value, table_at};
