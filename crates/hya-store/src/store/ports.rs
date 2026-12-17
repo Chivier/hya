@@ -337,8 +337,13 @@ impl EffortPreferences for SessionStore {
 
 #[async_trait]
 impl HostIndex for SessionStore {
-    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        SessionStore::list_sessions(self).await
+    async fn unarchived_workdirs(&self) -> Result<Vec<String>, StoreError> {
+        Ok(SessionStore::session_placements(self)
+            .await?
+            .into_values()
+            .filter(|p| !p.archived)
+            .map(|p| p.workdir)
+            .collect())
     }
     async fn find_sessions_with_extension_event(
         &self,

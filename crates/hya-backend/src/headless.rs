@@ -794,18 +794,19 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
                 let mut list = store.list_sessions().await?;
                 list.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-                let mut matched = None;
-                for row in list {
-                    let p = store.read_projection_shared(row.session).await?;
-                    if p.session.parent.is_some() || p.session.archived_at_millis().is_some() {
-                        continue;
-                    }
-                    if p.session.workdir.as_deref() == Some(cwd.as_str()) {
-                        matched = Some(row.session);
-                        break;
-                    }
-                }
-                Some(matched.context("no active session found to --continue")?)
+                // The newest unarchived root of this directory, read from placements
+                // without folding any session's log.
+                let places = store.session_placements().await?;
+                let matched = list.into_iter().find(|row| {
+                    places
+                        .get(&row.session)
+                        .is_some_and(|p| p.parent.is_none() && !p.archived && p.workdir == cwd)
+                });
+                Some(
+                    matched
+                        .context("no active session found to --continue")?
+                        .session,
+                )
             } else {
                 None
             };
