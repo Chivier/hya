@@ -51,6 +51,7 @@ use pb::{
 type Editor = ConnectionTo<Client>;
 type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, SdkError>>;
 type SdkRes<T> = std::result::Result<T, SdkError>;
+const TUI_COMMANDS: [&str; 4] = ["help", "model", "clear", "sessions"];
 const TURN_POLL: Duration = Duration::from_millis(350);
 const BUSY_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
 const GROUP_ALLOW: [(&str, &str, ASc); 4] = [
@@ -1126,6 +1127,9 @@ impl Agent {
             .await?;
             let (mut cmds, mut names) = (Vec::new(), Vec::new());
             for c in raw {
+                if c.scope == "builtin" && TUI_COMMANDS.contains(&c.name.as_str()) {
+                    continue;
+                }
                 let i = ne(&c.argument_hint)
                     .map(|h| AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(h)));
                 names.push(c.name.clone());
@@ -1618,6 +1622,10 @@ fn prompt_turn(
             let mut cmd = pb::CommandTurn::default();
             (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
             return Ok(pb::create_turn_request::Kind::Command(cmd));
+        }
+        // A project or user command with the same name takes precedence above.
+        if TUI_COMMANDS.contains(&name) {
+            return Err(inv(format!("/{name} is only available in the TUI")));
         }
     }
     Ok(pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
