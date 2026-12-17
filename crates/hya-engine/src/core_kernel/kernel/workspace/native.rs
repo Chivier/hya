@@ -2,16 +2,11 @@
 #[cfg(target_os = "macos")]
 use super::macos;
 use hya_domain::domain::event::FileStamp;
-#[cfg(target_os = "linux")]
-use {
-    super::linux::HUB,
-    std::time::{Duration, Instant},
-};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::{
         Registry,
-        tracking::{MAX_ENTRIES, allowed, lock, opt, remap},
+        tracking::{MAX_ENTRIES, ScanDeadline, allowed, lock, opt, remap},
     },
     crate::core_kernel::kernel::file_stamp,
     hya_domain::domain::SessionId,
@@ -21,6 +16,11 @@ use {
         path::{Path, PathBuf},
         sync::{Arc, Mutex},
     },
+};
+#[cfg(target_os = "linux")]
+use {
+    super::{linux::HUB, tracking::RETRY_AFTER},
+    std::time::Instant,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -114,7 +114,7 @@ pub(super) fn changes(
         if !watched {
             if h.watch_tree(root, root, &ex).is_err() {
                 h.failed
-                    .insert(root.to_owned(), Instant::now() + Duration::from_secs(30));
+                    .insert(root.to_owned(), Instant::now() + RETRY_AFTER);
                 return Ok(None);
             }
             h.roots.insert(root.to_owned(), ex.clone());
@@ -142,6 +142,7 @@ pub(super) fn changes(
         }
     }
     let (full, mut cands, mut walked) = (delta.is_none(), BTreeMap::<String, u64>::new(), 0);
+    let deadline = ScanDeadline::start();
     let mut add = |k: String, r: u64| {
         cands.entry(k).and_modify(|x| *x = (*x).max(r)).or_insert(r);
     };
@@ -168,7 +169,7 @@ pub(super) fn changes(
         let mut todo = vec![seed];
         while let Some(p) = todo.pop() {
             walked += 1;
-            if walked > MAX_ENTRIES {
+            if walked > MAX_ENTRIES || deadline.expired() {
                 return Ok(None);
             }
             let bad_par = p != dir

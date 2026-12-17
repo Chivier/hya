@@ -14,7 +14,7 @@ import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keyBindings"
 import type { ExitMetadata, ReloadReason } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController } from "../views/controller"
@@ -638,6 +638,9 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (ev.sessionGenerationChanged) { applyGenerationChange(ev); return }
     if (ev.catalogUpdated) { if (ev.catalogUpdated.generation) store.set("serverGeneration", ev.catalogUpdated.generation); catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
     const eff = store.applyEvent(ev, { deferCursor: true })
+    const retry = roundRetryOf(ev, Date.now()), held = store.state.roundRetry
+    if (retry) store.set("roundRetry", retry)
+    else if (held && endsRoundRetry(ev, held)) store.set("roundRetry", undefined)
     if (ev.compactionProgress) return
     if (ev.extensionEvent) { if (eff.durable || !ev.seq) sessionRefreshLater.schedule(); if (eff.changed) scheduleFlush(true); turns.observe(eff); return }
     if (eff.changed) scheduleFlush(true)

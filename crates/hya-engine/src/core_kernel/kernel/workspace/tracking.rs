@@ -8,7 +8,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(super) fn remap<'a>(p: &'a Path, from: &Path, to: &Path) -> Cow<'a, Path> {
@@ -20,6 +20,40 @@ pub(super) fn remap<'a>(p: &'a Path, from: &Path, to: &Path) -> Cow<'a, Path> {
     Cow::Borrowed(p)
 }
 pub(super) const MAX_ENTRIES: usize = 65_536;
+// Each model round reconciles the workspace before it sends a request. A slow
+// or very large tree must fall back to polling known files instead of holding
+// the round until the entry budget is exhausted.
+const SCAN_BUDGET: Duration = Duration::from_secs(3);
+// After a watch fails, poll known files for this long before rebuilding it.
+pub(super) const RETRY_AFTER: Duration = Duration::from_secs(30);
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCAN_BUDGET_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+/// Wall-clock bound on one walk of a workspace tree.
+pub(super) struct ScanDeadline(Instant);
+impl ScanDeadline {
+    pub(super) fn start() -> Self {
+        #[cfg(test)]
+        if let Some(budget) = SCAN_BUDGET_OVERRIDE.get() {
+            return Self(Instant::now() + budget);
+        }
+        Self(Instant::now() + SCAN_BUDGET)
+    }
+    pub(super) fn expired(&self) -> bool {
+        Instant::now() >= self.0
+    }
+    pub(super) fn check(&self) -> io::Result<()> {
+        if self.expired() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "workspace scan deadline exceeded",
+            ));
+        }
+        Ok(())
+    }
+}
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

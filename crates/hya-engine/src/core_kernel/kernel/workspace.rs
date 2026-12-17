@@ -19,6 +19,9 @@ impl Registry {
         #[cfg(target_os = "macos")]
         self.roots
             .retain(|root, _| self.sessions.keys().any(|(p, _)| root == p));
+        #[cfg(target_os = "macos")]
+        self.failed
+            .retain(|root, _| self.sessions.keys().any(|(p, _)| root == p));
     }
 }
 #[cfg(target_os = "macos")]
@@ -463,6 +466,32 @@ mod tests {
         fs::write(&file, "external")?;
         let batch = changes(&known)?.unwrap();
         assert_eq!(batch.files, [file_stamp::stamp_sync(&file).unwrap()]);
+        Ok(())
+    }
+
+    // A slow tree must not hold a model round for the whole scan, and a failed
+    // watch must not be rebuilt before every round.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn slow_workspace_scans_time_out_and_back_off() -> io::Result<()> {
+        use super::tracking::SCAN_BUDGET_OVERRIDE;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::write(root.join("file"), "x")?;
+        let readers = Readers::default();
+        let (session, known) = (SessionId::new(), BTreeMap::new());
+        let changes = || native::changes(&readers, &root, Vec::new(), session, &known, true);
+        SCAN_BUDGET_OVERRIDE.set(Some(Duration::ZERO));
+        let timed_out = changes().err().map(|e| e.kind());
+        SCAN_BUDGET_OVERRIDE.set(None);
+        assert_eq!(timed_out, Some(io::ErrorKind::TimedOut));
+        let backing_off = changes().err().map(|e| e.kind());
+        assert_eq!(backing_off, Some(io::ErrorKind::WouldBlock));
+        assert!(!lock(&readers).roots.contains_key(&root));
+        lock(&readers).failed.insert(root.clone(), Instant::now());
+        let batch = changes()?.unwrap();
+        assert_eq!(batch.files.len(), 1);
+        assert!(!lock(&readers).failed.contains_key(&root));
         Ok(())
     }
 }

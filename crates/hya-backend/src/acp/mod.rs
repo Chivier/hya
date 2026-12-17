@@ -1872,6 +1872,19 @@ fn completed_compaction(id: CompactionId, message: Option<&pb::MessageInfo>) -> 
     SessionUpdate::CompactionUpdate(update)
 }
 
+/// A provider error is being retried: tell the editor why the turn waits.
+fn retry_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
+    use hya_engine::core_kernel::kernel::round_retry::RoundRetry;
+    let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
+    let r = RoundRetry::parse(&x.bundle, &x.kind, &payload)?;
+    let n = Notice::new(NoticeSeverity::Warning, r.summary());
+    Some(if r.error.is_empty() {
+        n
+    } else {
+        n.description(r.error)
+    })
+}
+
 fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensRecorded) {
     if event.message != turn {
         return;
@@ -2163,6 +2176,11 @@ impl<'a> Output<'a> {
                 // ID even if the request hasn't reached the editor yet.
                 self.7.insert(r.request.clone());
                 self.8.remove(&r.request);
+            }
+            Some(P::ExtensionEvent(x)) if own && self.3 && self.6 & 4 != 0 => {
+                if let Some(n) = retry_notice(x) {
+                    self.0.send(&self.1, SessionUpdate::Notice(n))?;
+                }
             }
             _ => {}
         }

@@ -731,6 +731,20 @@ export const reasoningPreview = (text: string) => {
   return line.replace(/^\s*(?:#+|[-*+]|\d+[.)]|>)\s+/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim()
 }
 export const formatElapsed = (ms: number) => { const t = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), p = (n: number) => String(n).padStart(2, "0"); return h > 0 ? `${h}:${p(m)}:${p(t % 60)}` : `${m}:${p(t % 60)}` }
+/** A model round the engine will send again after a provider error (`hya/engine` `round_retry`). */
+export type RoundRetry = { session: string; attempt: number; maxAttempts: number; retryAt: number; error: string }
+export function roundRetryOf(e: StreamEvent, now: number): RoundRetry | undefined {
+  const x = e.extensionEvent
+  if (x?.bundle !== "hya/engine" || x.kind !== "round_retry" || !x.payload || typeof x.payload !== "object") return undefined
+  const p = x.payload as Record<string, unknown>, num = (k: string) => { const v = Number(p[k]); return Number.isFinite(v) && v >= 0 ? v : 0 }
+  return { session: x.sessionId || e.session || "", attempt: num("attempt"), maxAttempts: num("max_attempts"), retryAt: now + num("wait_ms"), error: typeof p.error === "string" ? p.error : "" }
+}
+/** The retry ends once the round produces output or the turn ends. */
+export const endsRoundRetry = (e: StreamEvent, r: RoundRetry) => (!e.session || e.session === r.session) && !!(e.partStarted || e.messageFinished || e.errorReported)
+export function retryText(r: RoundRetry, now: number): string {
+  const s = Math.ceil((r.retryAt - now) / 1000), first = r.error.split("\n", 1)[0]!.trim(), err = first.length > 80 ? `${first.slice(0, 79)}…` : first
+  return `${s > 0 ? `Retrying in ${formatElapsed(s * 1000)}` : "Retrying"} (attempt ${r.attempt}/${r.maxAttempts})${err ? ` · ${err}` : ""}`
+}
 export function activityText(state: AppState): string | undefined {
   const prompt = currentPrompt(state); if (prompt) return prompt.view.kind === "question" ? "Waiting for an answer" : "Waiting for approval"
   if (!state.selected) return undefined
@@ -780,7 +794,7 @@ export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "
   }
   return undefined
 }
-export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const r = s.roundRetry, act = r && r.session === s.selected?.id && !currentPrompt(s) ? retryText(r, now) : activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
@@ -808,7 +822,7 @@ const initialState = () => ({
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
-  modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
+  modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined, roundRetry: undefined as RoundRetry | undefined,
   backend: undefined as BackendInfo | undefined, web: undefined as WebInfo | undefined, projects: [] as ProjectInfo[], projectsError: undefined as string | undefined,
   activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, remoteVisitor: false, remoteProgress: undefined as string | undefined, projectsFocus: false,
   extensionOverlay: undefined as string | undefined, sessionsPickerAllProjects: false, webTab: false,
