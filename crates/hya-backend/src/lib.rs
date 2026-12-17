@@ -29,13 +29,19 @@ pub use hya_bundle_package::bundle;
 pub use hya_bundle_trust::bundle_trust;
 pub use hya_code_mode::code_mode;
 pub use hya_engine::{core_kernel, engine};
-pub use hya_native_v3_loader::tool_loader;
 pub use hya_plugin_host::plugin;
 pub use hya_providers::provider;
 pub use hya_relay_net::relay_net;
 pub use hya_store::store;
 pub use hya_tool_runtime::tool;
 pub use hya_version as version;
+
+/// Loading API and the optional verification step exposed by the original host.
+pub mod tool_loader {
+    #[cfg(unix)]
+    pub use hya_abi_v3_conformance::conformance;
+    pub use hya_native_v3_host::tool_loader::*;
+}
 
 mod acp;
 mod admin;

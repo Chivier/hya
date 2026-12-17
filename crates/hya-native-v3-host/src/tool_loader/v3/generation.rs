@@ -38,7 +38,7 @@ use super::{
 pub const TEARDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
-    hya_abi_v3_conformance::executor().map_err(V3Failure::Library)
+    hya_native_v3_transport::executor().map_err(V3Failure::Library)
 }
 
 pub(super) struct Anchor {

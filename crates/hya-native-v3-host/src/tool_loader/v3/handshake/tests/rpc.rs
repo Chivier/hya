@@ -894,7 +894,7 @@ async fn revision_one_deadline_dispatch_rejects_revision_two_methods() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_call_runs_outside_the_outbound_state_lock() {
     use crate::tool_loader::v3::rpc::{Inbound, Outbound};
-    use hya_abi_v3_conformance::{conduit::Conduits, payload::Slabs};
+    use hya_native_v3_transport::{conduit::Conduits, payload::Slabs};
     use hya_native_v3_wire::handles::HandleTable;
     use std::sync::mpsc;
 

@@ -28,7 +28,7 @@ workspace = true
 default = ["builtins", "native-v3", "code-mode"]
 builtins = ["dep:hya-builtins"]
 code-mode = ["dep:hya-code-mode"]
-native-v3 = ["dep:hya-native-v3-loader", "dep:hya-native-v3-wire"]
+native-v3 = ["dep:hya-native-v3-host", "dep:hya-native-v3-wire"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -44,7 +44,7 @@ hya-bundle-package.workspace = true
 hya-domain.workspace = true
 hya-builtins = { workspace = true, optional = true }
 hya-engine = { workspace = true }
-hya-native-v3-loader = { workspace = true, optional = true }
+hya-native-v3-host = { workspace = true, optional = true }
 hya-session.workspace = true
 hya-code-mode = { workspace = true, optional = true }
 hya-plugin-host.workspace = true

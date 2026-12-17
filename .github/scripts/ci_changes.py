@@ -156,6 +156,8 @@ ABI_V3_PREFIXES = (
     "crates/hya-proto-build/",
     "crates/hya-domain/",
     "crates/hya-native-v3-loader/",
+    "crates/hya-native-v3-host/",
+    "crates/hya-native-v3-transport/",
     "crates/hya-abi-v3-conformance/",
     "crates/xtask/src/abi_v3/",
     "crates/hya-bundle-sdk/",

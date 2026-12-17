@@ -133,6 +133,17 @@ impl Slab {
             range,
         }
     }
+    /// Restrict the visible bytes of this allocation without copying them.
+    /// Offsets are relative to the current view, including after another restriction.
+    pub fn into_range(mut self, range: std::ops::Range<usize>) -> Option<Self> {
+        if range.start > range.end || range.end > self.range.len() {
+            return None;
+        }
+        let start = self.range.start;
+        self.range = (start + range.start)..(start + range.end);
+        Some(self)
+    }
+
     /// ABI media tag.
     pub fn media(&self) -> u32 {
         self.media
@@ -309,5 +320,28 @@ impl EncodedPayload {
             ptr: self.descriptors.as_ptr(),
             len: self.descriptors.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slab;
+
+    #[test]
+    fn slab_subranges_are_relative_checked_and_share_the_allocation() {
+        let new = || Slab::new(7, Box::new([0, 1, 2, 3]));
+        let slab = new();
+        let address = slab.bytes()[2..].as_ptr();
+        let Some(view) = slab.into_range(1..4).and_then(|s| s.into_range(1..2)) else {
+            panic!("valid nested range");
+        };
+        assert_eq!(view.bytes(), &[2]);
+        assert_eq!(view.media(), 7);
+        assert_eq!(view.bytes().as_ptr(), address);
+        assert!(view.into_range(0..2).is_none());
+        assert!(new().into_range(4..4).is_some_and(|s| s.bytes().is_empty()));
+        assert!(new().into_range(0..usize::MAX).is_none());
+        let bounds = std::ops::Range { start: 2, end: 1 };
+        assert!(new().into_range(bounds).is_none());
     }
 }

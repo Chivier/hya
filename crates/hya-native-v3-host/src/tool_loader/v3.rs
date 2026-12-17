@@ -36,10 +36,8 @@ mod rpc;
 mod scope;
 
 #[cfg(unix)]
-use hya_abi_v3_conformance::conduit;
-#[cfg(unix)]
-pub use hya_abi_v3_conformance::conformance;
-use hya_abi_v3_conformance::payload;
+use hya_native_v3_transport::conduit;
+use hya_native_v3_transport::payload;
 
 #[cfg(unix)]
 pub use completions::ToolBatchMetrics;

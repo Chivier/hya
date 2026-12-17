@@ -27,7 +27,7 @@ use super::{LoadedV3, V3Failure, ffi};
 use crate::tool_loader::library;
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
-use hya_abi_v3_conformance::negotiate::ENCODINGS;
+use hya_native_v3_transport::negotiate::ENCODINGS;
 
 pub(super) fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32], V3Failure> {
     if hex_str.len() != 64 {
@@ -581,12 +581,12 @@ pub(super) fn negotiate(
     desc: &DescribeResponse,
     host_ifaces: &[(&str, u32, u32)],
 ) -> Result<NegotiateRequest, V3Failure> {
-    hya_abi_v3_conformance::negotiate::negotiate(desc, host_ifaces, crate::version::VERSION)
+    hya_native_v3_transport::negotiate::negotiate(desc, host_ifaces, crate::version::VERSION)
         .map_err(|err| match err {
-            hya_abi_v3_conformance::negotiate::NegotiateError::Manifest { method, detail } => {
+            hya_native_v3_transport::negotiate::NegotiateError::Manifest { method, detail } => {
                 V3Failure::Manifest { method, detail }
             }
-            hya_abi_v3_conformance::negotiate::NegotiateError::RequiredInterface {
+            hya_native_v3_transport::negotiate::NegotiateError::RequiredInterface {
                 interface,
                 required,
                 available,

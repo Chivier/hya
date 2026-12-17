@@ -37,7 +37,8 @@ hya-bundle-trust.workspace = true
 hya-daemon = { workspace = true }
 hya-builtins.workspace = true
 hya-engine = { workspace = true }
-hya-native-v3-loader.workspace = true
+hya-native-v3-host.workspace = true
+hya-abi-v3-conformance.workspace = true
 hya-domain.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 hya-relay-net = { workspace = true }

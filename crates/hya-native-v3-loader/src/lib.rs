@@ -1,15 +1,22 @@
-//! Host-side native ABI v3 loading, negotiation, dispatch and teardown.
-#![recursion_limit = "256"]
+//! Compatibility paths for existing users of the combined native v3 API.
+//! New applications can use hya-native-v3-host without the conformance runner.
 
-pub mod tool_loader;
+/// Loading API and the optional verification step exposed by the original host.
+pub mod tool_loader {
+    #[cfg(unix)]
+    pub use hya_abi_v3_conformance::conformance;
+    pub use hya_native_v3_host::tool_loader::*;
+}
 
-pub(crate) use hya_bundle_catalog::bundle;
-#[cfg(test)]
-pub(crate) use hya_engine::engine;
-pub(crate) use hya_session::store;
-pub(crate) use hya_tool_runtime::tool;
-pub(crate) use hya_version as version;
+#[cfg(all(test, unix))]
+mod tests {
+    use super::tool_loader::{Slab, conformance};
+    use hya_abi_v3_conformance::Slab as RunnerSlab;
 
-#[cfg(test)]
-#[path = "../../../tests/fixtures/engine.rs"]
-mod fixtures;
+    #[test]
+    fn loading_and_verification_share_the_same_payload_type() {
+        let payload: Slab = RunnerSlab::new(7, Box::new([1, 2, 3]));
+        assert_eq!(payload.bytes(), &[1, 2, 3]);
+        let _: hya_abi_v3_conformance::conformance::HostProfile = conformance::HostProfile::Full;
+    }
+}

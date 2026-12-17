@@ -927,8 +927,10 @@ fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
         let writer = host.conduits.take(in_ref.id).unwrap();
         let mut backing = vec![0];
         backing.extend(CONDUIT_BYTES);
-        let mut s = Slab::new(MEDIA_OPAQUE, backing.into_boxed_slice());
-        s.range.start = 1;
+        let end = backing.len();
+        let s = Slab::new(MEDIA_OPAQUE, backing.into_boxed_slice())
+            .into_range(1..end)
+            .ok_or("conformance slab has no leading byte")?;
         host.drain_ptr
             .store(s.bytes().as_ptr() as u64, Ordering::Relaxed);
         let mut pend = VecDeque::from([

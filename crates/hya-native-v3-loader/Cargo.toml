@@ -13,30 +13,5 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
-futures.workspace = true
-hex = "0.4"
 hya-abi-v3-conformance.workspace = true
-hya-domain.workspace = true
-hya-native-v3-wire.workspace = true
-hya-bundle-catalog = { workspace = true, features = ["tool-descriptors"] }
-hya-session.workspace = true
-hya-tool-runtime.workspace = true
-hya-version.workspace = true
-libc.workspace = true
-prost.workspace = true
-ring.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-tempfile = "3"
-thiserror.workspace = true
-tokio = { workspace = true, features = ["process"] }
-tokio-util.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
-hya-store.workspace = true
-hya-model.workspace = true
-hya-engine.workspace = true
-hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+hya-native-v3-host.workspace = true

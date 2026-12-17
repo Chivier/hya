@@ -68,6 +68,7 @@ enum Place {
     Domain,
     Protocol,
     NativeWire,
+    Conformance,
     RepoTooling,
 }
 
@@ -83,6 +84,7 @@ impl Place {
                 Place::Host(_)
                 | Place::Ring(_)
                 | Place::NativeWire
+                | Place::Conformance
                 | Place::Domain
                 | Place::Protocol,
             ) => true,
@@ -91,6 +93,9 @@ impl Place {
             (Place::Host(_), Place::Domain) => true,
             (Place::Host(Host::Support), Place::Protocol) => true,
             (Place::Host(Host::Adapters), Place::NativeWire | Place::Ring(1)) => true,
+            (Place::Host(Host::Compatibility), Place::Conformance) => true,
+            (Place::Conformance, Place::NativeWire | Place::Ring(1)) => true,
+            (Place::Conformance, _) | (_, Place::Conformance) => false,
             (Place::Host(Host::Transport), Place::Ring(2)) => true,
             (Place::Host(Host::Application), Place::NativeWire | Place::Ring(2)) => true,
             (Place::Host(_), _) => false,
@@ -138,6 +143,8 @@ impl Rings {
                             Place::Protocol
                         } else if d == "crates/hya-native-v3-wire" {
                             Place::NativeWire
+                        } else if d == "crates/hya-abi-v3-conformance" {
+                            Place::Conformance
                         } else {
                             place
                         },

@@ -1581,16 +1581,14 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 name = "hya-abi-v3-conformance"
 version = "0.0.0"
 dependencies = [
- "hashlink",
+ "hya-native-v3-transport",
  "hya-native-v3-wire",
  "libc",
  "prost",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -1639,7 +1637,7 @@ dependencies = [
  "hya-domain",
  "hya-engine",
  "hya-model",
- "hya-native-v3-loader",
+ "hya-native-v3-host",
  "hya-native-v3-wire",
  "hya-plugin-host",
  "hya-providers",
@@ -1684,6 +1682,7 @@ dependencies = [
  "futures",
  "hex",
  "http-body-util",
+ "hya-abi-v3-conformance",
  "hya-api",
  "hya-app",
  "hya-builtins",
@@ -1696,7 +1695,7 @@ dependencies = [
  "hya-domain",
  "hya-engine",
  "hya-model",
- "hya-native-v3-loader",
+ "hya-native-v3-host",
  "hya-native-v3-wire",
  "hya-plugin-host",
  "hya-providers",
@@ -2045,16 +2044,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-native-v3-loader"
+name = "hya-native-v3-host"
 version = "0.0.0"
 dependencies = [
  "futures",
  "hex",
- "hya-abi-v3-conformance",
  "hya-bundle-catalog",
  "hya-domain",
  "hya-engine",
  "hya-model",
+ "hya-native-v3-transport",
  "hya-native-v3-wire",
  "hya-session",
  "hya-store",
@@ -2072,6 +2071,25 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hya-native-v3-loader"
+version = "0.0.0"
+dependencies = [
+ "hya-abi-v3-conformance",
+ "hya-native-v3-host",
+]
+
+[[package]]
+name = "hya-native-v3-transport"
+version = "0.0.0"
+dependencies = [
+ "hashlink",
+ "hya-native-v3-wire",
+ "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

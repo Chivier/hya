@@ -31,7 +31,8 @@ hya-daemon = { path = "crates/hya-daemon" }
 hya-database-paths = { path = "crates/hya-database-paths" }
 hya-domain = { path = "crates/hya-domain" }
 hya-engine = { path = "crates/hya-engine" }
-hya-native-v3-loader = { path = "crates/hya-native-v3-loader" }
+hya-native-v3-host = { path = "crates/hya-native-v3-host" }
+hya-native-v3-transport = { path = "crates/hya-native-v3-transport" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 hya-proto-build = { path = "crates/hya-proto-build" }
 hya-protojson = { path = "crates/hya-protojson" }

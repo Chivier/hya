@@ -273,10 +273,10 @@ pub(crate) fn verify_conformance(library: &Path, worker: bool) -> anyhow::Result
     #[cfg(unix)]
     {
         if worker {
-            return crate::tool_loader::conformance::run_worker(library)
+            return hya_abi_v3_conformance::conformance::run_worker(library)
                 .map_err(anyhow::Error::msg);
         }
-        crate::tool_loader::conformance::verify(
+        hya_abi_v3_conformance::conformance::verify(
             &["bundle", "verify", "--conformance", "--conformance-worker"],
             library,
         )

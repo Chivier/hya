@@ -35,6 +35,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-proto-build` | Foundation (`r0`) | Shared Protobuf code generation selected by each build script. |
 | `crates/hya-protojson` | Foundation (`r0`) | Protobuf JSON support shared by the API and native wire types. |
 | `packages/hya-plugin-protocol` | Foundation (`r0`) | Shared protocol used by both sidecars. |
+| `crates/hya-native-v3-transport` | Transport (`r1`) | Shared negotiation, executor, conduits and ownership of native payloads. |
 | `crates/hya-abi-v3-conformance` | Conformance (`r1`) | Supervised ABI v3 reference runner checking handshake, reverse RPCs, slab ownership, conduits, and forward-degradation profiles. |
 | `crates/hya-plugin-bun` | Sidecar (`r1`) | Bun JS extension stdio JSON-RPC adapter (`crates/hya-plugin-bun/adapter`). |
 | `crates/hya-plugin-claude` | Sidecar (`r1`) | Claude Code plugin importer and hook adapter (`crates/hya-plugin-claude/adapter`). |
@@ -50,7 +51,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-engine` | Host (`engine`) | Kernel, session orchestration, guarded writes, runtime binding and turn lifecycle. |
 | `crates/hya-builtins` | Host (`adapters`) | Default tool implementations and their registry. |
 | `crates/hya-code-mode` | Host (`adapters`) | QuickJS-NG Code Mode adapter. |
-| `crates/hya-native-v3-loader` | Host (`adapters`) | Native libraries, peer protocol and capability-scoped RPC dispatch. |
+| `crates/hya-native-v3-host` | Host (`adapters`) | Native libraries, peer protocol and capability-scoped RPC dispatch. |
 | `crates/hya-plugin-host` | Host (`adapters`) | MCP, plugin processes and JSON-RPC. |
 | `crates/hya-providers` | Host (`adapters`) | HTTP and process provider implementations, codecs and transport retries. |
 | `crates/hya-bundle-trust` | Host (`support`) | Package signatures, Sigstore verification and official package policy. |
@@ -64,6 +65,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-daemon` | Host (`handoff`) | Discovery and cross-version handoff protocol. |
 | `crates/hya-store` | Host (`services`) | Single-writer SQLite session log and its storage capability implementations. |
 | `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and native generations. |
+| `crates/hya-native-v3-loader` | Host (`compatibility`) | Combined native loading and conformance exports for existing callers. |
 | `crates/hya-tools` | Host (`compatibility`) | Compatibility re-exports for callers using the former tool and provider paths. |
 | `crates/hya-server` | Host (`transport`) | HTTP, gRPC, PTY and Relay over a prepared application, with optional host controls. |
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
@@ -147,15 +149,17 @@ and gRPC request policies. Exercise this build in isolation with
 ### Where should my change go?
 
 Import shared values from `hya_domain::domain`. The native loader and the engine
-compile independently. Use `hya_native_v3_loader::tool_loader` for native
-integration. The backend retains the `hya_backend::tool_loader` re-export.
-The application binds bundle identity, host services and lifetime to each
-loaded generation.
+compile independently. Use `hya_native_v3_host::tool_loader` for native
+integration. The application binds bundle identity, host services and lifetime
+to each loaded generation. Use `hya_abi_v3_conformance::conformance` for
+supervised library checks. Both depend on `hya-native-v3-transport` and
+can be built separately. Existing callers can still use the combined
+`hya_native_v3_loader::tool_loader` and `hya_backend::tool_loader` paths.
 
 For host operations, define the narrow capability in
 `crates/hya-tool-runtime/src/tool/host_runtime/ports.rs`. Implement it under
 `crates/hya-app/src/app/host_runtime/` and pass only the required ports to
-the matching RPC handler under `crates/hya-native-v3-loader/src/tool_loader/v3/host_services/`.
+the matching RPC handler under `crates/hya-native-v3-host/src/tool_loader/v3/host_services/`.
 The full host retains a weak engine reference. Choose the existing execution
 context for each method so that polling and cancellation still run on the
 correct Tokio runtime, including inside an event observer.
@@ -184,7 +188,7 @@ a fresh grant for a retry.
 | Pending permissions or user questions | `crates/hya-app/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` and `crates/hya-builtins/src` |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-runtime-catalog/src` and `crates/hya-app/src/app` |
-| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-loader/src/tool_loader` |
+| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |
