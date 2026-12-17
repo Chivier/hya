@@ -9,14 +9,19 @@ use toml::Value;
 use super::paths::inside;
 use crate::tool_loader::ABI_VERSION_V3 as V3;
 
-pub(super) const PATCH_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
+const SDK: &str = "hya-bundle-sdk";
+const WIRE: &str = "hya-native-v3-wire";
 const DOMAIN: &str = "hya-domain";
-const WITH_DOMAIN: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire", DOMAIN];
+const PROTOJSON: &str = "hya-protojson";
+const PROTO_BUILD: &str = "hya-proto-build";
+pub(super) const PATCH_CRATES: &[&str] = &[SDK, WIRE];
+const CURRENT: &[&str] = &[SDK, WIRE, DOMAIN, PROTOJSON, PROTO_BUILD];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SdkLayout {
     Legacy,
     WithDomain,
+    WithProtocolSupport,
 }
 
 fn read_toml(root: &Path, path: &str) -> Result<Value> {
@@ -27,7 +32,22 @@ impl SdkLayout {
     fn crates(self) -> &'static [&'static str] {
         match self {
             Self::Legacy => PATCH_CRATES,
-            Self::WithDomain => WITH_DOMAIN,
+            Self::WithDomain => &[SDK, WIRE, DOMAIN],
+            Self::WithProtocolSupport => CURRENT,
+        }
+    }
+
+    // Layout 3 branches at the wire crate. Code generation is a build dependency.
+    fn dependencies(self, name: &str) -> &'static [(&'static str, &'static str)] {
+        match (name, self) {
+            (SDK, _) => &[("dependencies", WIRE)],
+            (WIRE, Self::WithDomain) => &[("dependencies", DOMAIN)],
+            (WIRE, Self::WithProtocolSupport) => &[
+                ("dependencies", DOMAIN),
+                ("dependencies", PROTOJSON),
+                ("build-dependencies", PROTO_BUILD),
+            ],
+            _ => &[],
         }
     }
 
@@ -43,6 +63,7 @@ impl SdkLayout {
             None => Self::Legacy,
             Some(v) if v == 1 => Self::Legacy,
             Some(v) if v == 2 => Self::WithDomain,
+            Some(v) if v == 3 => Self::WithProtocolSupport,
             Some(v) => bail!("unsupported SDK layout {v}"),
         };
         let workspace = read_toml(&root, "Cargo.toml")?;
@@ -56,7 +77,6 @@ impl SdkLayout {
             .get("package")
             .and_then(Value::as_array)
             .context("missing SDK lock packages")?;
-        // In dependency order, each crate refers to the next by relative path.
         let names = layout.crates();
         let dirs = fs::read_dir(inside(&root, "crates")?)?;
         for entry in dirs {
@@ -104,9 +124,9 @@ impl SdkLayout {
                     && entry.get("version").and_then(Value::as_str) == Some(version),
                 "SDK lock mismatch for {name}"
             );
-            if let Some(&next) = names.get(index + 1) {
+            for &(section, next) in layout.dependencies(name) {
                 let path = manifest
-                    .get("dependencies")
+                    .get(section)
                     .and_then(|d| d.get(next))
                     .and_then(|d| d.get("path"))
                     .and_then(Value::as_str);
@@ -121,7 +141,8 @@ impl SdkLayout {
                         .is_some_and(|deps| deps.iter().any(|d| d.as_str() == Some(next))),
                     "missing SDK lock edge {name} -> {next}"
                 );
-            } else if layout == Self::Legacy {
+            }
+            if name == WIRE && layout == Self::Legacy {
                 ensure!(
                     manifest
                         .get("dependencies")
@@ -140,7 +161,7 @@ impl SdkLayout {
 
     // A matching first line cannot rule out a second copy from another source.
     pub(super) fn check_tree(self, root: &Path, tree: &str) -> Result<()> {
-        for &name in WITH_DOMAIN {
+        for &name in CURRENT {
             let prefix = format!("{name} v");
             let path = format!(" ({})|", root.join("crates").join(name).display());
             let mut found = false;
@@ -169,8 +190,10 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let mut info = json!({"target": "native", "abi_major": 3, "sdk_version": "0.1.0"});
-        if layout == SdkLayout::WithDomain {
-            info["sdk_layout"] = json!(2);
+        match layout {
+            SdkLayout::Legacy => {}
+            SdkLayout::WithDomain => info["sdk_layout"] = json!(2),
+            SdkLayout::WithProtocolSupport => info["sdk_layout"] = json!(3),
         }
         fs::write(root.join("abi-manifest.json"), info.to_string())?;
         let names = layout.crates();
@@ -186,9 +209,13 @@ mod tests {
             let package = format!("name='{name}'\nversion='0.1.0'\n");
             let mut manifest = format!("[package]\n{package}");
             lock.push_str(&format!("[[package]]\n{package}"));
-            if let Some(next) = names.get(i + 1) {
-                manifest.push_str(&format!("[dependencies.{next}]\npath='../{next}'\n"));
-                lock.push_str(&format!("dependencies=['{next}']\n"));
+            let mut edges = Vec::new();
+            for &(section, next) in layout.dependencies(name) {
+                manifest.push_str(&format!("[{section}.{next}]\npath='../{next}'\n"));
+                edges.push(format!("'{next}'"));
+            }
+            if !edges.is_empty() {
+                lock.push_str(&format!("dependencies=[{}]\n", edges.join(",")));
             }
             fs::write(path.join("Cargo.toml"), manifest)?;
         }
@@ -197,8 +224,12 @@ mod tests {
     }
 
     #[test]
-    fn sdk_layout_accepts_both_and_checks_every_resolved_source() -> Result<()> {
-        for layout in [SdkLayout::Legacy, SdkLayout::WithDomain] {
+    fn sdk_layout_checks_every_resolved_source() -> Result<()> {
+        for layout in [
+            SdkLayout::Legacy,
+            SdkLayout::WithDomain,
+            SdkLayout::WithProtocolSupport,
+        ] {
             let sdk = fixture(layout)?;
             let root = sdk.path();
             assert_eq!(SdkLayout::read(root, "native")?, layout);
@@ -213,10 +244,36 @@ mod tests {
             }
             layout.check_tree(root, &tree)?;
             layout.check_tree(root, &tree.repeat(2))?;
-            for name in WITH_DOMAIN {
+            for name in CURRENT {
                 let other = format!("{tree}{name} v0.1.1 (/elsewhere/crates/{name})|default\n");
                 assert!(layout.check_tree(root, &other).is_err());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdk_layout_requires_the_protocol_helpers_in_their_declared_roles() -> Result<()> {
+        let wire = "crates/hya-native-v3-wire/Cargo.toml";
+        for (file, original, wrong) in [
+            (wire, "../hya-protojson", "../other"),
+            (
+                wire,
+                "build-dependencies.hya-proto-build",
+                "dependencies.hya-proto-build",
+            ),
+            ("Cargo.lock.abi", ",'hya-proto-build'", ""),
+            ("Cargo.lock.abi", ",'hya-protojson'", ""),
+        ] {
+            let sdk = fixture(SdkLayout::WithProtocolSupport)?;
+            let path = sdk.path().join(file);
+            let text = fs::read_to_string(&path)?;
+            assert!(text.contains(original));
+            fs::write(path, text.replace(original, wrong))?;
+            assert!(
+                SdkLayout::read(sdk.path(), "native").is_err(),
+                "{file}: {original}"
+            );
         }
         Ok(())
     }
@@ -226,7 +283,14 @@ mod tests {
         let tmp = fixture(SdkLayout::Legacy)?;
         let manifest = tmp.path().join("abi-manifest.json");
         let mut info: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-        for value in [json!(1), json!(2), json!(3), json!(null), json!("1")] {
+        for value in [
+            json!(1),
+            json!(2),
+            json!(3),
+            json!(4),
+            json!(null),
+            json!("1"),
+        ] {
             info["sdk_layout"] = value.clone();
             fs::write(&manifest, info.to_string())?;
             assert_eq!(SdkLayout::read(tmp.path(), "native").is_ok(), value == 1);

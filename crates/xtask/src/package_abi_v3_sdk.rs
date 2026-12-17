@@ -163,7 +163,7 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
         "resolve ABI SDK lockfile",
     )?;
     fs::rename(sdk.join("Cargo.lock"), sdk.join("Cargo.lock.abi"))?;
-    let info = serde_json::json!({"abi_major": 3, "sdk_layout": 2, "sdk_version": sdk_ver, "target": TARGET});
+    let info = serde_json::json!({"abi_major": 3, "sdk_layout": 3, "sdk_version": sdk_ver, "target": TARGET});
     let mut json = serde_json::to_vec_pretty(&info)?;
     json.push(b'\n');
     crate::workspace::write_file(&sdk.join("abi-manifest.json"), &json)?;
@@ -191,7 +191,7 @@ mod tests {
         let info: serde_json::Value =
             serde_json::from_slice(&fs::read(sdk.path().join("abi-manifest.json"))?)?;
         assert_eq!(info["abi_major"], 3);
-        assert_eq!(info["sdk_layout"], 2);
+        assert_eq!(info["sdk_layout"], 3);
         assert_eq!(info["target"], TARGET);
         assert_eq!(
             sorted_entries(&sdk.path().join("crates"))?.len(),

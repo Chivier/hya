@@ -358,7 +358,7 @@ pub(crate) async fn build(
     )
     .join("bin/rustc");
     let mut patches = Vec::new();
-    // The domain crate is reached via wire's relative path. Only the
+    // The wire crate resolves its SDK siblings by relative path. Only the
     // public entry points replace dependencies from crates.io.
     for n in sdk::PATCH_CRATES {
         let v = toml::Value::String(
@@ -423,7 +423,7 @@ pub(crate) async fn build(
                 "never",
                 "--locked",
                 "--edges",
-                "normal",
+                "normal,build",
                 "--prefix",
                 "none",
                 "--format",
