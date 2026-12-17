@@ -898,6 +898,9 @@ async def shared_turn(binary, db):
         await c.commands(session)
         assert any(u["sessionUpdate"] == "tool_call" and u["toolCallId"] == call
                    and u["status"] == "in_progress" for u in replay), replay
+        # A loaded editor must not wait forever or take over A's approval.
+        busy = await c.response(c.prompt(session, "competing prompt"), replay)
+        assert busy["error"]["code"] == -32010 and "retry" in busy["error"]["message"], busy
         choice = next(o["optionId"] for o in frame["params"]["options"] if o["kind"] == "allow_once")
         a.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": choice}})
         assert (await a.response(prompt))["result"]["stopReason"] == "end_turn"

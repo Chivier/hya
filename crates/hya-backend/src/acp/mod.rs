@@ -1704,7 +1704,21 @@ async fn run_turn(
             }
             match create_turn(session, &sdk, kind.clone()).await {
                 Ok(t) => break 'admit t,
-                Err(SdkError::Api { code, .. }) if code == "session_busy" => {}
+                Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+                    // Only the admitted prompt drives interactions. Check on each
+                    // retry since the running turn can ask after we start waiting.
+                    let pending = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return cancelled(),
+                        r = read_during_turn(|| sdk.has_pending_interactions(sid)) => ok(r)?,
+                    };
+                    if pending {
+                        return Err(Error::new(
+                            -32010,
+                            "Session is busy. Resolve the pending permission or question in Hya, then retry this prompt.",
+                        ));
+                    }
+                }
                 Err(e) => return Err(api(e)),
             }
             let Some(&ms) = delay else { break };

@@ -442,6 +442,15 @@ impl Sdk {
     bundle_api! { session 1, SdkError; invoke_session_bundle_api => false; invoke_session_bundle_api_unbounded => true; }
     bundle_api! { global 1, SdkError, true; invoke_global_bundle_api => false; invoke_global_bundle_api_unbounded => true; }
 
+    /// Check for a pending permission or question in this session, even when
+    /// other sessions fill the first page of the daemon's interaction list.
+    pub async fn has_pending_interactions(&self, session: &str) -> SRes<bool> {
+        let query = format!("session={}&page.limit=1", enc(session));
+        let page: pb::ListInteractionsResponse =
+            self.1.get("/v2/interactions", Some(&query)).await?;
+        Ok(!page.interactions.is_empty())
+    }
+
     pub async fn respond_interaction(&self, id: &str, r: Ir) -> SRes<bool> {
         let bad = matches!(r, Ir::PermissionGroup(_));
         let req = pb::RespondInteractionRequest {
