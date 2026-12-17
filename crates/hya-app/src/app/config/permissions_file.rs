@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, Item, TableLike};
 
 pub use super::permission_policy::*;
-use super::str_enum;
 use crate::app::files::{atomic_replace, lock_for};
 use crate::tool::{Action, ParsedRule};
 use ProjectTrust as PT;
@@ -20,8 +19,6 @@ pub struct StoredPermissionRule {
     pub rule: String,
     remembered_action: Option<Action>,
 }
-
-str_enum!(pub enum RuleBucket { Deny => "deny", Ask => "ask", Allow => "allow" });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionRuleScope {

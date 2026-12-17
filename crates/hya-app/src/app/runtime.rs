@@ -1,116 +1,60 @@
-//! Resolve host settings and compose the session engine.
-
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+//! Assemble a local session engine or prepare a server from resolved settings.
+mod agents;
+mod host;
+mod lifecycle;
+mod selection;
 
 use anyhow::Context as _;
-use hya_domain::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
+use hya_domain::domain::{AgentName, OwnerRunId, SessionId};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
-use super::control::McpControl;
 use super::defaults::catalog_from_prepared;
 pub use super::defaults::{bare_tool_registry, builtin_agent_catalog};
-use super::tasks::TaskGroup;
+pub use super::options::RuntimeFlags;
+use super::tasks::spawn_service;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::app::agent_model_control::PersistentAgentModelControl;
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 use crate::app::config;
 use crate::app::host_runtime::AppHostRuntime;
-use crate::app::installed_bundle_refresh::{
-    ActiveBundles, PreloadedRegistry, resolve_active_bundles, resolve_profile_bundles,
-};
+use crate::app::installed_bundle_refresh::{PreloadedRegistry, resolve_profile_bundles};
 use crate::app::project_plugins::ProjectPluginSettings;
 use crate::app::project_scope::RuntimePermissions;
 use crate::app::provider_registry::ProviderKinds;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeMcpControl, RuntimeReconciler};
 use crate::app::runtime_source::SourceId;
-use crate::app::{
-    InstalledBundleRefresh, InstalledSource, ProjectScopeRefresh, ProviderManager, plugins,
-    startup_trace,
-};
+use crate::app::{InstalledBundleRefresh, ProjectScopeRefresh, ProviderManager, startup_trace};
 use crate::bundle::{BuiltinBundleSelection, BundleError};
 use crate::core_kernel::CoreError;
-use crate::engine::agent_catalog::AgentCatalog;
 use crate::engine::{
-    AgentSpec, CategoryRegistry, DRAIN_DEADLINE, EventBus, RuntimeRegistry, SessionEngine,
-    StoreSessionReads, TokenAccounting, TurnDrainReport, skill_catalog,
+    AgentSpec, EventBus, RuntimeRegistry, SessionEngine, StoreSessionReads, TokenAccounting,
+    skill_catalog,
 };
 use crate::plugin::{config::PluginSpec, mcp::McpServerConfig};
-use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::ProviderRouter;
+pub use agents::{agent_base_with_model, agent_with_model, category_model_fallbacks};
+pub use host::EngineBuild;
+use host::defer_sideplanes;
+pub(super) use host::resolve_host_runtime_context;
+pub use lifecycle::BuiltSessionEngine;
+use lifecycle::{RuntimeOwnerGuard, RuntimeTaskOwner};
+pub use selection::{
+    OfflineNotice, RuntimeConfig, agent_for_runtime, installed_agent_catalog, offline_router,
+    offline_runtime, resolve_runtime, resolve_runtime_at,
+};
 // Preserve the app::runtime path for callers of the server adapter.
 pub use super::host_info;
-use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
-use crate::tool::{
-    AskRequest, InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy,
-    QuestionRequest,
-};
+use crate::tool::host_runtime::{HostProcessKind, HostRuntime};
+use crate::tool::{InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy};
 use hya_engine::storage::{EngineStorage, HostStorage};
 use hya_session::store::application::{AgentModelPreferences, RuntimeLifecycle};
 use hya_session::store::ports::EffortPreferences;
 
-pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
-pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
 const CATALOG_SCOPE_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
-
-pub async fn installed_agent_catalog(
-    selection: &BuiltinBundleSelection,
-    pure: bool,
-    source: &InstalledSource,
-) -> anyhow::Result<Arc<AgentCatalog>> {
-    let active = resolve_active_bundles(selection, pure, source).await?;
-    catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())
-}
-
-pub fn offline_router(model_override: Option<String>) -> (ProviderRouter, String) {
-    (
-        ProviderRouter::new().with(Arc::new(DevProvider::new())),
-        model_override.unwrap_or_else(|| "hya/offline".into()),
-    )
-}
-
-pub fn agent_base_with_model(model: &str, reasoning: Option<ReasoningEffort>) -> AgentSpec {
-    AgentSpec {
-        name: AgentName::new(BUILTIN_DEFAULT_AGENT_ID),
-        model: ModelRef::new(model),
-        system_prompt: HARNESS_AGENT_BASE.into(),
-        workdir: PathBuf::new(),
-        reasoning,
-    }
-}
-
-fn caller_workdir() -> PathBuf {
-    std::env::current_dir()
-        .ok()
-        .and_then(|c| std::path::absolute(c).ok())
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub(crate) fn agent_base_for_runtime(
-    runtime: &RuntimeConfig,
-    reasoning: Option<ReasoningEffort>,
-) -> anyhow::Result<AgentSpec> {
-    Ok(AgentSpec {
-        name: AgentName::new(builtin_agent_catalog()?.default_agent_id()),
-        ..agent_base_with_model(&runtime.model, reasoning)
-    })
-}
-
-pub fn agent_for_runtime(
-    runtime: &RuntimeConfig,
-    reasoning: Option<ReasoningEffort>,
-) -> anyhow::Result<AgentSpec> {
-    Ok(AgentSpec {
-        workdir: caller_workdir(),
-        ..agent_base_for_runtime(runtime, reasoning)?
-    })
-}
-
-pub fn agent_with_model(model: &str, reasoning: Option<ReasoningEffort>) -> AgentSpec {
-    AgentSpec {
-        workdir: caller_workdir(),
-        ..agent_base_with_model(model, reasoning)
-    }
-}
 
 pub async fn resolve_headless_agent_name(
     engine: &SessionEngine,
@@ -130,59 +74,6 @@ pub async fn resolve_headless_agent_name(
                 agent_id: candidate.into(),
             })
         })
-}
-
-pub struct OfflineNotice {
-    pub config_path: PathBuf,
-}
-pub struct RuntimeConfig {
-    pub router: ProviderRouter,
-    pub catalog: Arc<ProviderCatalogSnapshot>,
-    pub kinds: Arc<ProviderKinds>,
-    pub model: String,
-    pub mcp: BTreeMap<String, McpServerConfig>,
-    pub plugins: Vec<PluginSpec>,
-    pub default_agent: Option<String>,
-    pub offline_notice: Option<OfflineNotice>,
-    /// Process permission mode when no `permissions.toml` store is attached.
-    pub permission: PermissionModel,
-    pub pending_discovery: Vec<config::PendingCatalogDiscovery>,
-    pub pure: bool,
-    pub settings: config::EngineSettings,
-    pub(crate) active_bundles: Option<ActiveBundles>,
-}
-
-pub use super::options::RuntimeFlags;
-
-impl RuntimeFlags {
-    pub async fn load_provider_kinds(
-        &self,
-        source: &InstalledSource,
-    ) -> anyhow::Result<Arc<ProviderKinds>> {
-        crate::app::provider_loader::load_for_selection(
-            self.bare,
-            self.bundles.as_deref(),
-            self.pure,
-            source,
-        )
-        .await
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct EngineBuild {
-    pub process_kind: HostProcessKind,
-    pub pure: bool,
-    pub project_plugins: bool,
-    pub defer_mcp: bool,
-    pub defer_cached_services: bool,
-}
-// I/O work drains separately from tasks cancelled during a runtime shutdown.
-#[must_use]
-#[derive(Default)]
-struct RuntimeTaskOwner {
-    work: TaskGroup,
-    io_tasks: tokio_util::task::TaskTracker,
 }
 
 /// Requirements for assembling a complete local application. Clones must
@@ -208,27 +99,6 @@ impl<T> ApplicationStorage for T where
 {
 }
 
-struct RuntimeOwnerGuard<S: RuntimeLifecycle> {
-    store: S,
-    owner: Option<OwnerRunId>,
-}
-#[must_use]
-pub struct BuiltSessionEngine<S> {
-    storage: S,
-    engine: Arc<SessionEngine>,
-    agent_model_control: PersistentAgentModelControl,
-    catalog_refresh: Arc<ProjectScopeRefresh>,
-    provider_manager: Arc<ProviderManager>,
-    asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
-    questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
-    mcp_control: Arc<dyn McpControl>,
-    host_runtime: Arc<dyn HostRuntime>,
-    app_host_runtime: Arc<AppHostRuntime>,
-    lifecycle: RuntimeTaskOwner,
-    #[cfg(all(unix, feature = "native-v3"))]
-    deferred_services_ready: Option<tokio::sync::watch::Receiver<bool>>,
-    runtime_owner: Option<OwnerRunId>,
-}
 #[must_use]
 pub struct PreparedServer<S> {
     pub built: BuiltSessionEngine<S>,
@@ -236,414 +106,6 @@ pub struct PreparedServer<S> {
     pub default_agent: Option<String>,
     pub pure: bool,
     pub pending_discovery: Vec<config::PendingCatalogDiscovery>,
-}
-impl OfflineNotice {
-    pub fn render(&self) -> String {
-        let p = self.config_path.display();
-        format!(
-            "hya: no usable provider config found at {p}\n\
-             hya: running in OFFLINE mode — the built-in provider only echoes input, so models cannot reason or use tools.\n\
-             hya: to connect a real model, edit {p} (see docs/configuration.md)\n\
-             hya:   and/or save a provider token with `hya auth login <provider>`."
-        )
-    }
-}
-
-impl RuntimeConfig {
-    pub fn with_yolo(mut self, yolo: bool) -> Self {
-        if yolo {
-            self.permission = PermissionModel::Bypass;
-            self.settings.permission_mode =
-                config::RuntimePermissionMode::Override(PermissionModel::Bypass);
-        }
-        self
-    }
-
-    pub fn with_active_permissions(mut self) -> anyhow::Result<Self> {
-        let path = self.settings.resolved_config_file();
-        let report = config::load_existing_layers(&path, &[])?;
-        let preset = report.settings.file.permission_preset.clone();
-        let perm_path = config::permissions_path_from_report(&path, &report);
-        self.settings.permissions_store = Some(Arc::new(config::PermissionsStore::with_preset(
-            perm_path,
-            preset.clone(),
-        )?));
-        self.settings.file.permission_preset = preset;
-        Ok(self)
-    }
-
-    fn apply_selection(&mut self, sel: BuiltinBundleSelection) {
-        if !sel.is_enabled("hya/core-agents")
-            && self.default_agent.as_deref() == Some(BUILTIN_DEFAULT_AGENT_ID)
-        {
-            self.default_agent = None;
-        }
-        self.settings.set_builtin_bundles(sel);
-    }
-
-    pub fn with_flags(mut self, flags: RuntimeFlags) -> Self {
-        self.settings.launch_trust = flags.trust;
-        if flags.bare {
-            self.settings
-                .set_builtin_bundles(BuiltinBundleSelection::bare());
-            self.default_agent = None;
-            self.active_bundles = None;
-        } else if let Some(spec) = flags.bundles.as_deref()
-            && let Ok(sel) = BuiltinBundleSelection::parse_spec(spec)
-        {
-            self.apply_selection(sel);
-            self.active_bundles = None;
-        }
-        if flags.pure {
-            self.mcp.clear();
-            self.plugins.clear();
-            self.pure = true;
-            self.active_bundles = None;
-        }
-        self
-    }
-}
-
-pub fn offline_runtime(
-    model_override: Option<String>,
-    kinds: Arc<ProviderKinds>,
-    source: InstalledSource,
-) -> RuntimeConfig {
-    offline_runtime_at(model_override, kinds, source, config::active_config_path())
-}
-
-fn offline_runtime_at(
-    model_override: Option<String>,
-    kinds: Arc<ProviderKinds>,
-    source: InstalledSource,
-    config_path: PathBuf,
-) -> RuntimeConfig {
-    let (router, model) = offline_router(model_override);
-    let catalog = Arc::new(ProviderCatalogSnapshot::build(
-        Vec::new(),
-        Vec::new(),
-        Some(ModelRef::new("hya/offline")),
-    ));
-    RuntimeConfig {
-        router: router.with_catalog_snapshot(Arc::clone(&catalog)),
-        catalog,
-        kinds,
-        model,
-        mcp: BTreeMap::new(),
-        plugins: Vec::new(),
-        default_agent: None,
-        offline_notice: Some(OfflineNotice { config_path }),
-        permission: PermissionModel::Default,
-        pending_discovery: Vec::new(),
-        settings: config::EngineSettings::default().with_installed_source(source),
-        pure: false,
-        active_bundles: None,
-    }
-}
-
-pub async fn resolve_runtime(
-    model_override: Option<String>,
-    flags: RuntimeFlags,
-    source: InstalledSource,
-) -> anyhow::Result<RuntimeConfig> {
-    resolve_runtime_at(&config::active_config_path(), model_override, flags, source).await
-}
-
-/// Resolve an application using a specific config.toml. The selected file is
-/// also used by provider edits, bundle reloads and permission refreshes. Process
-/// defaults such as HYA_PROFILE and credential storage remain in effect.
-pub async fn resolve_runtime_at(
-    config_file: &Path,
-    model_override: Option<String>,
-    flags: RuntimeFlags,
-    source: InstalledSource,
-) -> anyhow::Result<RuntimeConfig> {
-    let config_file = std::path::absolute(config_file)?;
-    let (overridden, parsed) = (
-        config::selection_override(flags.bare, flags.bundles.as_deref())?,
-        config::parse_at(&config_file)?,
-    );
-    let profile = parsed
-        .as_ref()
-        .map_or("default", config::ParsedConfig::profile)
-        .to_owned();
-    let selection = overridden.clone().unwrap_or_else(|| {
-        parsed
-            .as_ref()
-            .map_or_else(Default::default, |p| p.builtin_bundles().clone())
-    });
-    let active_bundles = resolve_profile_bundles(&selection, flags.pure, &source, &profile).await?;
-    let kinds = crate::app::provider_loader::load_from_file(&active_bundles, &config_file).await?;
-    let perm_settings = parsed
-        .as_ref()
-        .map(config::ParsedConfig::permission_settings);
-    let mut runtime = match parsed {
-        None => offline_runtime_at(model_override, kinds, source.clone(), config_file.clone()),
-        Some(p) => match configured_runtime(model_override.clone(), p, Arc::clone(&kinds)).await {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("hya: config error ({e:#}); using the offline provider");
-                offline_runtime_at(model_override, kinds, source.clone(), config_file.clone())
-            }
-        },
-    };
-    if runtime.settings.permissions_store.is_none() {
-        let (store, preset) = match perm_settings {
-            Some(sp) => sp,
-            None => (
-                Arc::new(config::PermissionsStore::open(config::path_for_config(
-                    &config_file,
-                )?)?),
-                None,
-            ),
-        };
-        runtime.settings.permissions_store = Some(store);
-        runtime.settings.file.permission_preset = preset;
-    }
-    if overridden.is_some() {
-        runtime.apply_selection(selection);
-    }
-    runtime.settings.bind_config(config_file, profile);
-    runtime.settings.startup_provider_kinds = Some(Arc::clone(&runtime.kinds));
-    let mut runtime = runtime.with_flags(flags);
-    runtime.settings.installed_source = source;
-    runtime.active_bundles = Some(active_bundles);
-    Ok(runtime)
-}
-
-async fn configured_runtime(
-    model_override: Option<String>,
-    parsed: config::ParsedConfig,
-    kinds: Arc<ProviderKinds>,
-) -> anyhow::Result<RuntimeConfig> {
-    let cfg = config::resolve(parsed, &kinds).await?;
-    let model = model_override
-        .or_else(|| std::env::var("HYA_MODEL").ok())
-        .unwrap_or_else(|| cfg.default_model.clone());
-    let offline_notice = cfg.catalog.notice().map(|_| OfflineNotice {
-        config_path: cfg.settings.resolved_config_file(),
-    });
-    Ok(RuntimeConfig {
-        router: cfg.router,
-        catalog: cfg.catalog,
-        kinds,
-        model,
-        mcp: cfg.mcp,
-        plugins: plugins::resolve(cfg.plugins),
-        default_agent: cfg.default_agent,
-        offline_notice,
-        permission: cfg.permission.default_mode(),
-        pending_discovery: cfg.pending_discovery,
-        settings: cfg.settings,
-        pure: false,
-        active_bundles: None,
-    })
-}
-
-impl<S: RuntimeLifecycle> BuiltSessionEngine<S> {
-    #[must_use]
-    pub fn catalog_refresh(&self) -> Arc<ProjectScopeRefresh> {
-        Arc::clone(&self.catalog_refresh)
-    }
-    #[must_use]
-    pub fn provider_manager(&self) -> Arc<ProviderManager> {
-        Arc::clone(&self.provider_manager)
-    }
-    #[must_use]
-    pub fn owner_run_id(&self) -> Option<OwnerRunId> {
-        self.runtime_owner
-    }
-    #[must_use]
-    pub fn engine(&self) -> Arc<SessionEngine> {
-        Arc::clone(&self.engine)
-    }
-    #[must_use]
-    pub fn host_runtime(&self) -> Arc<dyn HostRuntime> {
-        Arc::clone(&self.host_runtime)
-    }
-    #[must_use]
-    pub fn agent_model_control(&self) -> PersistentAgentModelControl {
-        self.agent_model_control.clone()
-    }
-    #[must_use]
-    pub fn mcp_control(&self) -> Arc<dyn McpControl> {
-        Arc::clone(&self.mcp_control)
-    }
-
-    pub fn attach_interactions(
-        &self,
-        controls: &Arc<super::HostControls>,
-        handlers: &super::tasks::TaskGroup,
-    ) {
-        self.app_host_runtime
-            .attach_interactions(controls, handlers);
-    }
-
-    /// Administrative access belongs to the runtime that opened this store.
-    pub fn store(&self) -> &S {
-        &self.storage
-    }
-
-    pub(crate) fn driver(&self, name: &str) -> Option<Arc<dyn NativeDriver>> {
-        self.app_host_runtime.driver(name)
-    }
-
-    pub fn take_asks(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>> {
-        self.asks.take()
-    }
-
-    pub fn take_questions(
-        &mut self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>> {
-        self.questions.take()
-    }
-
-    pub async fn effective_root_model(
-        &self,
-        agent: &AgentSpec,
-        workdir: &Path,
-    ) -> anyhow::Result<ModelRef> {
-        let binding = self
-            .engine
-            .bind_root_runtime(workdir)
-            .await
-            .context("bind root runtime for Agent model resolution")?;
-        self.agent_model_control
-            .effective_model(&binding, agent.name.as_str(), &agent.model)
-            .context("resolve effective root Agent model")
-    }
-
-    pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
-        #[cfg(all(unix, feature = "native-v3"))]
-        if let Some(mut ready_rx) = self.deferred_services_ready.clone() {
-            let (engine, stop) = (Arc::clone(&self.engine), self.lifecycle.work.stop.clone());
-            spawn_service(
-                "runtime_restored",
-                self.lifecycle.work.tasks.track_future(async move {
-                    while !*ready_rx.borrow_and_update() {
-                        if stop.is_cancelled() || ready_rx.changed().await.is_err() {
-                            return;
-                        }
-                    }
-                    if !stop.is_cancelled()
-                        && let Err(e) = engine.notify_runtime_restored().await
-                    {
-                        tracing::warn!(%e, "deferred runtime.restored hook failed");
-                    }
-                }),
-            );
-            return Ok(());
-        }
-        self.engine.notify_runtime_restored().await
-    }
-
-    /// Finish in-flight turns while bundle sources stay loaded, so projection
-    /// reads that need their reducers still work until `shutdown`.
-    pub fn drain_turns(
-        &self,
-        cause: FinishCause,
-    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<S> {
-        let (engine, shutdown) = (self.engine.clone(), self.lifecycle.work.shutdown());
-        async move {
-            engine.begin_drain(cause);
-            shutdown.await;
-            engine.drain_turns(cause, DRAIN_DEADLINE).await
-        }
-    }
-
-    pub fn drain(
-        &self,
-        cause: FinishCause,
-    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<S> {
-        let (turns, engine, io_tasks) = (
-            self.drain_turns(cause),
-            self.engine.clone(),
-            self.lifecycle.io_tasks.clone(),
-        );
-        async move {
-            let r = turns.await;
-            engine.runtime_registry().shutdown_sources().await;
-            io_tasks.close();
-            io_tasks.wait().await;
-            r
-        }
-    }
-
-    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
-        self.drain(FinishCause::Shutdown).await;
-        self.finish_shutdown().await
-    }
-
-    pub async fn finish_shutdown(&mut self) -> Result<(), CoreError> {
-        self.storage.drain_before_exit().await;
-        if let Some(owner) = self.runtime_owner.take() {
-            self.storage.release_runtime_owner(owner)?;
-        }
-        Ok(())
-    }
-}
-
-fn defer_sideplanes() -> bool {
-    std::env::var("HYA_DEFER_SIDEPLANES").map_or(true, |v| {
-        !["0", "false", "off", "no"].contains(&v.trim().to_ascii_lowercase().as_str())
-    })
-}
-
-impl Default for EngineBuild {
-    fn default() -> Self {
-        Self {
-            process_kind: HostProcessKind::Cli,
-            pure: false,
-            project_plugins: true,
-            defer_mcp: defer_sideplanes(),
-            defer_cached_services: false,
-        }
-    }
-}
-
-pub(super) fn resolve_host_runtime_context(
-    config_file: &Path,
-    profile: String,
-    process_kind: HostProcessKind,
-) -> anyhow::Result<HostRuntimeContext> {
-    let config_file = std::path::absolute(config_file).context("resolve the hya config file")?;
-    let config_dir = config_file
-        .parent()
-        .context("the hya config file must have a parent directory")?
-        .to_path_buf();
-    let state_dir = std::path::absolute(config::state::state_dir_path())
-        .context("resolve the hya state directory")?;
-    let profile_state_dir = config::state::profile_state_dir(&state_dir, &profile);
-    Ok(HostRuntimeContext {
-        profile,
-        config_file,
-        config_dir,
-        state_dir,
-        profile_state_dir,
-        process_kind,
-    })
-}
-
-pub fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, Vec<ModelRef>> {
-    let mut out = HashMap::new();
-    for (_, cs) in categories.resolution_candidates() {
-        for (i, c) in cs.iter().enumerate() {
-            if cs.len() - i > 1 {
-                out.entry(c.clone()).or_insert_with(|| cs[i..].to_vec());
-            }
-        }
-    }
-    out
-}
-
-impl<S: RuntimeLifecycle> Drop for RuntimeOwnerGuard<S> {
-    fn drop(&mut self) {
-        if let Some(o) = self.owner.take()
-            && let Err(e) = self.store.release_runtime_owner(o)
-        {
-            tracing::warn!(owner = ?o, error = %e, "failed to release runtime owner");
-        }
-    }
 }
 
 pub async fn build_session_engine<S: ApplicationStorage>(
@@ -714,21 +176,9 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         .projection_cache_budget_bytes
         .map_or(store.clone(), |b| store.with_projection_cache_budget(b));
     let (lifecycle, owner_run_id) = (RuntimeTaskOwner::default(), OwnerRunId::new());
-    store
-        .claim_runtime_owner(owner_run_id)
-        .context("claim runtime owner before startup recovery")?;
-    let mut owner_guard = RuntimeOwnerGuard {
-        store: store.clone(),
-        owner: Some(owner_run_id),
-    };
-    store
-        .recover_interrupted_turns_excluding(owner_run_id, exclude_recovery)
-        .await
-        .context(if exclude_recovery.is_empty() {
-            "close turns a stopped process left open"
-        } else {
-            "close non-pinned turns a stopped process left open"
-        })?;
+
+    let owner_guard =
+        RuntimeOwnerGuard::claim_and_recover(&store, owner_run_id, exclude_recovery).await?;
     startup_trace::mark("interrupted_turns_recovered", None);
     startup_trace::mark("store_recovery", None);
     let (builtins, categories, router) = (
@@ -1041,16 +491,8 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         provider_manager,
         #[cfg(all(unix, feature = "native-v3"))]
         deferred_services_ready,
-        runtime_owner: owner_guard.owner.take(),
+        runtime_owner: owner_guard.into_owner(),
     })
-}
-
-pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static>(
-    name: &'static str,
-    task: F,
-) -> tokio::task::JoinHandle<()> {
-    startup_trace::mark("service", Some(name));
-    tokio::spawn(crate::tool::deadline::inherit(task))
 }
 
 impl<S: ApplicationStorage> PreparedServer<S> {
@@ -1199,22 +641,5 @@ mod tests {
             configured.built.shutdown()
         )?;
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn failed_startup_releases_runtime_owner() {
-        let store = SessionStore::connect_memory().await.unwrap();
-        let first = OwnerRunId::new();
-        store.claim_runtime_owner(first).unwrap();
-        {
-            let _g = RuntimeOwnerGuard {
-                store: store.clone(),
-                owner: Some(first),
-            };
-            assert!(store.claim_runtime_owner(OwnerRunId::new()).is_err());
-        }
-        let second = OwnerRunId::new();
-        store.claim_runtime_owner(second).unwrap();
-        store.release_runtime_owner(second).unwrap();
     }
 }

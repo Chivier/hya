@@ -6,6 +6,7 @@
 //! and the HTTP server both call into this crate so they share one composition
 //! path without duplicating bootstrap glue in each binary.
 
+mod agent_model;
 /// Configuration-file model defaults for built-in and installed-bundle Agents.
 pub mod agent_model_config;
 /// Durable per-Agent model preference control owned by the application layer.
@@ -106,9 +107,8 @@ mod test_env;
 pub mod turns;
 pub mod vcs;
 
-pub use agent_model_control::{
-    AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
-};
+pub use agent_model::{AgentModelControlError, AgentModelIdentity};
+pub use agent_model_control::PersistentAgentModelControl;
 pub use bundle_cli::{invoke_read_only_bundle_api_for, invoke_stateless_bundle_api_for};
 pub use config::builtin_selection_for;
 pub use defaults::{bare_tool_registry, builtin_agent_catalog};

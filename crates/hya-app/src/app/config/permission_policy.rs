@@ -18,6 +18,8 @@ pub(crate) use crate::engine::catalog_scope::canonical_project_path as canonical
 pub use crate::tool::{ProjectTrust, ProjectTrustStatus};
 use ProjectTrust as PT;
 
+super::str_enum!(pub enum RuleBucket { Deny => "deny", Ask => "ask", Allow => "allow" });
+
 pub(crate) const DEFAULT_PERMISSIONS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/permissions.json\nschema_version = 1\n";
 

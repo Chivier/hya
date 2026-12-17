@@ -2,6 +2,14 @@
 
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+pub(crate) fn spawn_service<F: std::future::Future<Output = ()> + Send + 'static>(
+    name: &'static str,
+    task: F,
+) -> tokio::task::JoinHandle<()> {
+    super::startup_trace::mark("service", Some(name));
+    tokio::spawn(crate::tool::deadline::inherit(task))
+}
+
 /// Dropping the owner shuts down its workers. Handles may still track work
 /// while an explicit shutdown waits for in-flight tasks to finish.
 #[derive(Default)]
