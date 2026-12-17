@@ -2575,6 +2575,40 @@ mod projection_contention {
     }
 
     #[tokio::test]
+    async fn session_index_seed_adds_its_tail_and_reseeds_after_a_removal() {
+        use crate::store::session_index::SessionSummaryIndex;
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let created =
+            |session| crate::events::project_session(session, None, "build", "fake", "/tmp");
+        let [kept, grown, added, removed] = std::array::from_fn(|_| SessionId::new());
+        for session in [kept, grown, removed] {
+            store.append_ok(session, &created(session)).await;
+        }
+        let index = SessionSummaryIndex::new();
+        let seed = index.read_seed(&store.read_pool).await.unwrap();
+        store
+            .append_batch_ok(grown, title(grown, "later".into()))
+            .await;
+        store.append_ok(added, &created(added)).await;
+        index.finish_seed(&store.writer_pool, seed).await.unwrap();
+        let full = SessionSummaryIndex::new();
+        let seed = full.read_seed(&store.read_pool).await.unwrap();
+        full.finish_seed(&store.writer_pool, seed).await.unwrap();
+        let listed = index.list_sessions(None).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(index.session_info(grown).unwrap().unwrap().events, 2);
+        assert_eq!(Some(listed), full.list_sessions(None));
+
+        let index = SessionSummaryIndex::new();
+        let seed = index.read_seed(&store.read_pool).await.unwrap();
+        store.delete_session(removed).await.unwrap();
+        index.remove_all([removed]);
+        index.finish_seed(&store.writer_pool, seed).await.unwrap();
+        assert_eq!(index.session_info(removed), Some(None));
+        assert_eq!(index.list_sessions(None).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn delete_session_rollback_keeps_session_index_consistent() {
         let (dir, store, _external) = Db::open(Duration::from_secs(5)).await;
         let session = SessionId::new();

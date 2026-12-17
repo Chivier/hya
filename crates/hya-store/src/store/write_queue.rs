@@ -1267,18 +1267,30 @@ impl WriteQueue {
         Ok(guard)
     }
 
-    /// Lazily seed the in-memory session summary index under the writer barrier
-    /// so non-empty databases skip the full-log `GROUP BY` scan at `connect()`.
-    pub(crate) async fn ensure_session_index_seeded(&self) -> Result<(), StoreError> {
+    /// Lazily seed the in-memory session summary index so non-empty databases
+    /// skip the full-log `GROUP BY` scan at `connect()`. The scan reads a
+    /// snapshot from `reads`; the writer barrier covers only the later tail.
+    pub(crate) async fn ensure_session_index_seeded(
+        &self,
+        reads: &sqlx::SqlitePool,
+    ) -> Result<(), StoreError> {
         let inner = &self.0.0;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
+        let _seeding = inner.session_index.seeding.lock().await;
+        if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
+            return Ok(());
+        }
+        let seed = inner.session_index.read_seed(reads).await?;
         let _guard = self.acquire_raw_barrier().await?;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
-        inner.session_index.seed_from_pool(&inner.writer_pool).await
+        inner
+            .session_index
+            .finish_seed(&inner.writer_pool, seed)
+            .await
     }
 
     /// Wait for queued appends ahead to complete, then acquire an exclusive writer tx and guard.
