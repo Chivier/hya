@@ -331,6 +331,74 @@ impl SessionStore {
     /// Replay a root and all its descendants in durable global sequence order,
     /// including acknowledged writes still waiting for SQLite.
     pub async fn replay_tree(&self, root: SessionId) -> Result<Vec<Envelope>, StoreError> {
+        self.read_tree(
+            root,
+            "replay_tree",
+            "seq, session_id, ts, payload",
+            |row, session, seq| {
+                Ok(Envelope {
+                    seq: EventSeq(seq.max(0) as u64),
+                    ts_millis: row.try_get("ts").map_err(sqlite)?,
+                    event: decode_event(row.try_get("payload").map_err(sqlite)?, session, seq)?,
+                })
+            },
+            Envelope::clone,
+            |env| env.seq,
+        )
+        .await
+    }
+
+    /// The sequence numbers [`SessionStore::replay_tree`] would return, without
+    /// reading or decoding payloads.
+    pub async fn tree_event_seqs(&self, root: SessionId) -> Result<Vec<EventSeq>, StoreError> {
+        self.read_tree(
+            root,
+            "tree_event_seqs",
+            "seq, session_id",
+            |_, _, seq| Ok(EventSeq(seq.max(0) as u64)),
+            |env| env.seq,
+            |seq| *seq,
+        )
+        .await
+    }
+
+    /// The sequence numbers [`SessionStore::replay`] would return, without
+    /// reading or decoding payloads.
+    pub async fn event_seqs(&self, session: SessionId) -> Result<Vec<EventSeq>, StoreError> {
+        let queued_tail = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.queued_envelopes_for(session, 0));
+        let mut seqs: Vec<EventSeq> = self
+            .run_read_bounded("event_seqs", async |conn| {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT seq FROM event_log WHERE session_id = ? ORDER BY seq",
+                )
+                .bind(session.storage_key())
+                .fetch_all(conn)
+                .await
+                .map_err(sqlite)
+            })
+            .await?
+            .into_iter()
+            .map(|seq| EventSeq(seq.max(0) as u64))
+            .collect();
+        if let Some(tail) = queued_tail {
+            let disk_max = seqs.last().copied().unwrap_or(EventSeq(0));
+            seqs.extend(tail.iter().map(|env| env.seq).filter(|seq| *seq > disk_max));
+        }
+        Ok(seqs)
+    }
+
+    async fn read_tree<T>(
+        &self,
+        root: SessionId,
+        operation: &'static str,
+        columns: &str,
+        from_row: impl Fn(&sqlx::sqlite::SqliteRow, SessionId, i64) -> Result<T, StoreError>,
+        from_queue: impl Fn(&Envelope) -> T,
+        seq_of: impl Fn(&T) -> EventSeq,
+    ) -> Result<Vec<T>, StoreError> {
         // Capture the queue first: a concurrent flush can overlap the SELECT,
         // but cannot remove an envelope from both snapshots.
         let queued = self
@@ -338,19 +406,20 @@ impl SessionStore {
             .as_ref()
             .map(|q| q.acknowledged_batches())
             .unwrap_or_default();
-        let (rows, mut known_sessions) = self
-            .run_read_bounded("replay_tree", async |conn| {
-                let mut read = conn.begin().await.map_err(sqlite)?;
-                let rows = sqlx::query(
-                    "WITH RECURSIVE tree(id) AS (
+        let sql = format!(
+            "WITH RECURSIVE tree(id) AS (
                 SELECT ? UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id
-            ) SELECT seq, session_id, ts, payload FROM event_log
-              WHERE session_id IN (SELECT id FROM tree) ORDER BY seq",
-                )
-                .bind(root.storage_key())
-                .fetch_all(&mut *read)
-                .await
-                .map_err(sqlite)?;
+            ) SELECT {columns} FROM event_log
+              WHERE session_id IN (SELECT id FROM tree) ORDER BY seq"
+        );
+        let (rows, mut known_sessions) = self
+            .run_read_bounded(operation, async |conn| {
+                let mut read = conn.begin().await.map_err(sqlite)?;
+                let rows = sqlx::query(&sql)
+                    .bind(root.storage_key())
+                    .fetch_all(&mut *read)
+                    .await
+                    .map_err(sqlite)?;
                 // Read both tables at one snapshot even if the queue flushes meanwhile.
                 let known = known_queued_sessions(&mut read, &queued).await?;
                 read.commit().await.map_err(sqlite)?;
@@ -364,11 +433,7 @@ impl SessionStore {
                 decode_session_key(row.try_get::<&[u8], _>("session_id").map_err(sqlite)?)?;
             let seq: i64 = row.try_get("seq").map_err(sqlite)?;
             sessions.insert(session);
-            envelopes.push(Envelope {
-                seq: EventSeq(seq.max(0) as u64),
-                ts_millis: row.try_get("ts").map_err(sqlite)?,
-                event: decode_event(row.try_get("payload").map_err(sqlite)?, session, seq)?,
-            });
+            envelopes.push(from_row(&row, session, seq)?);
         }
         if !queued.is_empty() {
             // Queued creates are in submission order, with parents before
@@ -391,11 +456,11 @@ impl SessionStore {
                         .events
                         .iter()
                         .filter(|(session, _, _)| sessions.contains(session))
-                        .map(|(_, envelope, _)| envelope.clone()),
+                        .map(|(_, envelope, _)| from_queue(envelope)),
                 );
             }
-            envelopes.sort_unstable_by_key(|env| env.seq);
-            envelopes.dedup_by_key(|env| env.seq);
+            envelopes.sort_unstable_by_key(&seq_of);
+            envelopes.dedup_by_key(|env| seq_of(env));
         }
         Ok(envelopes)
     }
