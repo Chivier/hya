@@ -189,6 +189,11 @@ return `-32602` for a child session ID and leave the session unchanged:
 `session/set_config_option`, `session/set_title`, `session/archive`, and
 `session/unarchive`.
 
+When two editors share a session, each receives the other editor's prompts,
+replies, and tool calls through `session/update`. If `session/load` replays a
+tool call as `in_progress`, the editor receives a `tool_call_update` with the
+same `toolCallId` when the call finishes.
+
 A pending `session/request_permission` or `elicitation/create` request can be
 resolved outside the editor, for example when the question is answered in the
 TUI or the turn stops. Hya then sends `$/cancel_request` with the `requestId`
