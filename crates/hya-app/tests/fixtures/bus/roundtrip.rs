@@ -254,9 +254,11 @@ async fn check_slow_provider(
     eprintln!("bus deadline 50 ms, provider 350 ms, caller {elapsed:?}: {result:?}");
     assert!(matches!(result, Err(HostError::Unavailable(_))));
     assert!(elapsed < Duration::from_millis(250));
-    assert_eq!(std::fs::read(&marker).unwrap(), b"running");
+    let drained = marker.join("drained");
+    assert!(marker.is_dir(), "provider had not started at the deadline");
+    assert!(!drained.exists(), "caller waited for the provider to drain");
     tokio::time::timeout(Duration::from_secs(3), async {
-        while std::fs::read(&marker).unwrap() != b"drained" {
+        while !drained.is_dir() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
