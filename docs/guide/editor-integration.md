@@ -62,6 +62,8 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 - **Mode, model & effort menus:** Switch permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), active models, and reasoning effort levels right from the editor's dropdowns.
 - **Files, screenshots, `/commands` & MCP:** Mention files, paste or drop images, run Hya `/commands` and [Skills](skills-commands-and-mcp.md) from the editor's slash menu, and bring along any stdio or HTTP/SSE MCP servers configured in your editor.
 
+The built-in `/help`, `/model`, `/clear`, and `/sessions` commands work only in the TUI. ACP hides them from the slash menu and rejects them before sending a prompt to the model. Use the editor's model and session menus instead. Project and user commands with the same names still work.
+
 ### Context compaction
 
 Hya compacts context automatically as it fills up. Run `/compact` to request it

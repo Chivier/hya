@@ -871,9 +871,16 @@ async def editor_main(binary, db, base_url):
                      str(extra / "root.txt"), str(cwd.parent / "acp-blocked")):
             bad = await a.new(cwd, [], additionalDirectories=[str(extra), root])
             assert bad["error"]["code"] == -32602, bad
-        opened = (await a.new(cwd, [peer("alpha")], additionalDirectories=[str(extra)]))["result"]
+        opened = await a.result("session/new", cwd=str(cwd), mcpServers=[peer("alpha")],
+                                additionalDirectories=[str(extra)])
         assert preview["configOptions"] == opened["configOptions"], (preview, opened)
         first = opened["sessionId"]
+        names = {cmd["name"] for cmd in await a.commands(first)}
+        assert "compact" in names and names.isdisjoint({"help", "model", "clear", "sessions"}), names
+        for text in ("/help", "/model fake/alternate", "/clear", "/sessions"):
+            req = a.request("session/prompt", sessionId=first, prompt=[{"type": "text", "text": text}])
+            rejected = await a.response(req)
+            assert rejected["error"]["code"] == -32602, rejected
         second = (await a.new(other_dir, [peer("beta")]))["result"]["sessionId"]
         survivor = (await b.new(cwd, []))["result"]["sessionId"]
         assert "error" in await b.response(b.prompt(first, "foreign session"))
