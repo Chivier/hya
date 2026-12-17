@@ -48,19 +48,19 @@ pub(crate) use conduit::ConduitItem;
 #[cfg(unix)]
 pub use exports::{
     NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducer_lazy,
-    stateful_reducer_lazy_with_digest, wire_actor_claim,
+    stateful_reducer_lazy_with_digest,
 };
 #[cfg(unix)]
 pub use generation::TEARDOWN_DEADLINE;
 #[cfg(unix)]
 pub use generation::{ShutdownReport, V3Client};
-#[cfg(unix)]
-pub use host_services::decode_v3_message;
 pub use host_services::{
     HOST_MESSAGE_BYTES, PACKET_INLINE_TEXT_BUDGET, PreparedApi, PreparedApiReply,
     RUNTIME_HOST_INTERFACES, decode_v3_event, encode_v3_message, encode_v3_message_with_budget,
     runtime_host_rpc, runtime_host_rpc_with_events, runtime_host_rpc_with_ports, wire_model_ref,
 };
+#[cfg(unix)]
+pub use host_services::{decode_v3_message, wire_actor_claim};
 #[cfg(unix)]
 pub use host_services::{event_kind as v3_event_kind, wire_finish_cause};
 pub use payload::Payload;

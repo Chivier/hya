@@ -8,8 +8,8 @@ use std::task::{Context, Waker};
 use std::time::Duration;
 
 use super::*;
-use crate::executor;
 use crate::payload::{Slabs, alloc_slab};
+use crate::runtime::executor;
 
 const HEADER_BYTES: u64 = size_of::<ConduitRecordHeader>() as u64;
 

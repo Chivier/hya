@@ -10,7 +10,7 @@ use crate::bundle::{Bundle, PreparedNativeCapability};
 use crate::store::{ReducerBatch, ReducerState, StateHandle, StatefulReducer, StoreError};
 use crate::tool::{Notices, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
-use hya_domain::domain::{ActorClaim, Envelope, SessionId, ToolSchema};
+use hya_domain::domain::{Envelope, SessionId, ToolSchema};
 use hya_native_v3_wire::{
     dispatch::bundle::{reducer, tool},
     ffi::*,
@@ -27,7 +27,9 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use super::completions::{MAX_CALLS, Metrics, WaiterGuard};
 use super::conduit::ConduitItem;
 use super::generation::executor;
-use super::host_services::{HOST_MESSAGE_BYTES, attachment, body, bounded_envelope};
+use super::host_services::{
+    HOST_MESSAGE_BYTES, attachment, body, bounded_envelope, wire_actor_claim,
+};
 use super::rpc::{call_opts, lock, next_call_id};
 use super::scope::{self, Scope, Scopes, ToolScope};
 use super::{Attachment, CallOptions, EventStager, LazyV3Loader, LoadedV3, Slab, V3Client};
@@ -445,19 +447,6 @@ impl NativeTool {
             .cell
             .get_or_init(|| (loaded.client(), loaded.encoding as u32))
             .clone())
-    }
-}
-
-/// Encode the existing actor claim for a call scoped to this bundle.
-pub fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
-    let actor = claim.actor_id.to_string();
-    w::SessionFence {
-        session: actor.clone(),
-        holder_bundle: bundle.into(),
-        actor,
-        epoch: claim.epoch.get(),
-        owner_run_id: claim.owner_run_id.as_uuid().to_string(),
-        expires_at_millis: None,
     }
 }
 

@@ -11,6 +11,8 @@ pub mod openai;
 pub mod process;
 mod protocol;
 pub mod proxy;
+#[cfg(test)]
+mod proxy_tests;
 pub mod registry;
 mod route;
 pub mod stream_error;

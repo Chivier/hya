@@ -72,9 +72,9 @@ pub fn valid_server_name(name: &str) -> bool {
 const MAX_TOOL_NAME_LEN: usize = 64;
 const ALIAS_HASH_LEN: usize = 10;
 
-/// Model-facing name of MCP tool `tool` on `server`: `mcp__{server}__{tool}`.
+/// The model sees MCP tool `tool` on `server` as `mcp__{server}__{tool}`.
 ///
-/// When that exceeds [`MAX_TOOL_NAME_LEN`], the tool part is shortened to
+/// If the name exceeds 64 bytes, the tool part is shortened to
 /// `{head}_{hash}` (using `-` after a trailing `_`). The hash is a SHA-256
 /// prefix of the full server/tool identity. The alias keeps the
 /// `mcp__{server}__` prefix, is stable across restarts, and differs for

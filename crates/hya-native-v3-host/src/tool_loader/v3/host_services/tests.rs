@@ -131,7 +131,7 @@ async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
         epoch: ActorEpoch::from_storage(3),
         owner_run_id: p::OwnerRunId::new(),
     };
-    let fence = super::super::exports::wire_actor_claim(claim, id);
+    let fence = wire_actor_claim(claim, id);
     let mut ctx = ToolCtx::new(
         std::env::temp_dir(),
         PermissionPlane::new(PermissionPolicy::default()).0,

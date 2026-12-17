@@ -695,6 +695,19 @@ mod state;
 mod tools;
 mod turns;
 
+/// Encode the existing actor claim for a call scoped to this bundle.
+pub fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
+    let actor = claim.actor_id.to_string();
+    w::SessionFence {
+        session: actor.clone(),
+        holder_bundle: bundle.into(),
+        actor,
+        epoch: claim.epoch.get(),
+        owner_run_id: claim.owner_run_id.as_uuid().to_string(),
+        expires_at_millis: None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
