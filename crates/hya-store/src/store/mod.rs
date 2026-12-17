@@ -60,6 +60,8 @@ mod write_queue;
 mod write_queue_tests;
 mod write_routing;
 mod writer_handoff;
+#[cfg(test)]
+mod writer_handoff_tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
