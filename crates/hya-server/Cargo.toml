@@ -23,7 +23,6 @@ async-trait.workspace = true
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
 axum = { workspace = true }
-base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 futures = { workspace = true }
 hashlink = "0.10"
