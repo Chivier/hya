@@ -47,7 +47,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
 | `crates/hya-tool-runtime` | Host (`contracts`) | Tool registry, permissions, project scopes, jobs, deadlines and host capabilities. |
 | `crates/hya-bundle-package` | Host (`package`) | Prepare, inspect and package `.hyabundle` archives. |
-| `crates/hya-runtime-catalog` | Host (`catalog`) | Live catalog snapshots, generation leases, hooks and bundle API dispatch. |
+| `crates/hya-runtime-catalog` | Host (`catalog`) | Live catalog snapshots, generation leases, hooks, bundle API dispatch and the session capability directory. |
 | `crates/hya-engine` | Host (`engine`) | Kernel, session orchestration, guarded writes, runtime binding and turn lifecycle. |
 | `crates/hya-builtins` | Host (`adapters`) | Default tool implementations and their registry. |
 | `crates/hya-code-mode` | Host (`adapters`) | QuickJS-NG Code Mode adapter. |
@@ -65,6 +65,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and native generations. |
 | `crates/hya-server` | Host (`transport`) | HTTP, gRPC, PTY and Relay over a prepared application, with optional host controls. |
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
+| `crates/hya-bus` | Bundle SDK | [Public plugin interface](hya-bus.md) for registration, discovery and typed calls. Re-exports the standalone SDK without depending on host crates. |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
 | `crates/hya-e2e` | Tooling | Process-level E2E suite driving the real `hya` binary against a scripted `FakeLlm` (`crates/hya-e2e/matrix.toml`). |
 | `crates/xtask` | Tooling | Workspace automation: `gen-api`, `gen-native`, `gen-relay`, `gen-plugin`, `check-abi-v3`, `check-native`, `matrix-check`, `package-abi-v3-sdk`, and `prune-target`. |
