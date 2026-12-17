@@ -23,6 +23,7 @@ mod db_writers;
 mod deadline_stream;
 mod doubles;
 mod engine;
+mod environment;
 #[path = "../../../../tests/fixtures/events.rs"]
 mod events;
 #[cfg(unix)]

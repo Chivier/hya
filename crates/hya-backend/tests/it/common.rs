@@ -39,7 +39,7 @@ mod offline_catalogs;
 
 #[tokio::test]
 async fn test_process_disables_remote_catalogs_by_default() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     assert_eq!(
         std::env::var("HYA_DISABLE_MODELS_FETCH").as_deref(),
         Ok("1")

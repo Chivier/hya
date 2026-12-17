@@ -17,7 +17,8 @@ use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
 
-use crate::app::support::{self, EnvVarGuard, env_lock};
+use crate::app::support;
+use crate::environment::{EnvVarGuard, env_lock};
 use crate::server::support::http;
 
 #[derive(Default)]

@@ -12,7 +12,7 @@ use hya_backend::tool::{PermissionPlane, PermissionPolicy, SkillPlane, ToolCtx, 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::support::{EnvVarGuard, env_lock};
+use crate::environment::{EnvVarGuard, env_lock};
 
 fn tempdir() -> PathBuf {
     let dir = crate::common::fixture_path!("hya-skill-it-{nanos}-{pid}-{id}");
