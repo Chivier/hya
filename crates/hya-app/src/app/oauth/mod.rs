@@ -10,8 +10,7 @@ use crate::app::auth::{
 };
 use crate::app::config::{self};
 use crate::app::provider_registry::ProviderKinds;
-pub(crate) use crate::provider::OAuthError;
-use crate::provider::{ExposeSecret, OAuthHttpClient, OAuthLoginRequest, SecretString};
+use crate::provider::{ExposeSecret, OAuthError, OAuthHttpClient, OAuthLoginRequest, SecretString};
 
 pub use super::auth::id_token_email;
 use super::auth::{parse_expires_at, refresh::oauth_http};

@@ -164,20 +164,8 @@ fn declared_workspace_dependencies_are_acyclic() {
             (p.name.as_str(), edges)
         })
         .collect();
-    for &root in graph.keys() {
-        let mut pending = vec![(root, vec![root])];
-        let mut seen = BTreeSet::new();
-        while let Some((node, path)) = pending.pop() {
-            if !seen.insert(node) {
-                continue;
-            }
-            for &dependency in &graph[node] {
-                let mut next = path.clone();
-                next.push(dependency);
-                assert_ne!(dependency, root, "workspace cycle: {}", next.join(" -> "));
-                pending.push((dependency, next));
-            }
-        }
+    if let Some(path) = crate::module_boundary::cycle(&graph) {
+        panic!("workspace cycle: {path}");
     }
 }
 

@@ -673,7 +673,7 @@ pub(super) async fn visitor_pty(
     st: SharedState,
     session: String,
     cwd: std::path::PathBuf,
-    p: &super::remote::Principal,
+    p: &crate::server::relay_host::remote::Principal,
 ) -> V2Res<pb::PtySession> {
     let sandbox = Sandbox::prepare(cwd.clone())
         .await

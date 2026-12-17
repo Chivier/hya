@@ -16,7 +16,6 @@ use hya_domain::domain::{PermissionRequestId, ToolCallId};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
-pub use crate::tool::effects::EffectClass;
 use crate::tool::{
     ToolPermission,
     permission::{
@@ -30,6 +29,7 @@ use crate::tool::{
     },
     project_scope::{ProjectScope, Unresolved, resolve_path},
 };
+pub use hya_domain::domain::effects::EffectClass;
 
 type BatchView = Arc<dyn Fn() -> (Arc<dyn BatchSnapshot>, PermissionPlane) + Send + Sync>;
 type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;

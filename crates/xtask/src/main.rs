@@ -21,6 +21,8 @@ mod adapters {
     pub const SHARED: [&str; 3] = ["wire.gen", "protocol", "stdio"];
 }
 mod matrix_check;
+#[cfg(test)]
+mod module_boundary;
 mod package_abi_v3_sdk;
 mod package_bundle;
 mod profiles;

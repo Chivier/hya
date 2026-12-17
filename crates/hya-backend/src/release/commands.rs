@@ -8,9 +8,9 @@ use std::time::Duration;
 use hya_api::v2 as pb;
 use tokio::process::Command;
 
-use crate::app::control::{ApiError, UpdateControl};
 use crate::install_layout::{self, ReleaseManifest};
 use crate::release::{UpdateProgressLine, previous_release, versions_differ};
+use hya_app::app::control::{ApiError, UpdateControl};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -86,7 +86,7 @@ fn detached_command() -> Result<(PathBuf, Command), ApiError> {
         .stderr(Stdio::piped())
         .env_remove(hya_builtins::tools::tool_owner::OWNER_ENV)
         .env_remove(hya_builtins::tools::tool_owner::CAPTURE_SCOPE_ENV);
-    if let Some(dir) = crate::app::files::env_path("HOME").filter(|h| h.is_dir()) {
+    if let Some(dir) = hya_app::app::files::env_path("HOME").filter(|h| h.is_dir()) {
         cmd.current_dir(dir);
     }
     #[cfg(unix)]
@@ -265,7 +265,7 @@ fn is_db_in_profile_list(db_path: &Path, profile_dbs: &[(String, String)]) -> bo
 /// `None` so all active profile daemons upgrade together.
 fn custom_db_arg_for_update(database: Option<&Path>) -> Option<String> {
     let db_path = database?;
-    let profiles = crate::app::config::state::profile_dbs().unwrap_or_default();
+    let profiles = hya_app::app::config::state::profile_dbs().unwrap_or_default();
     if is_db_in_profile_list(db_path, &profiles) {
         None
     } else {

@@ -83,6 +83,14 @@ application with both databases, the handoff client and the server. Keep new
 callers on the specific implementation crates. `hya-tools` remains a compatibility
 facade for external callers.
 
+Run `cargo test -p xtask --bin xtask -- repo_rules boundary` when changing
+these seams. The workspace cycle check combines renamed, optional, target,
+build and development dependencies. The sibling check follows explicit
+`crate::` and `super::` paths in library sources across configurations,
+including nested modules and grouped imports. Import from the defining
+module when an internal reexport creates a back edge. This source check
+does not resolve macro expansions, method calls or type aliases.
+
 - For a standalone engine, pass storage capabilities, a `ModelRouting` implementation and a runtime input to `SessionEngine::new`. The input can be a shared `RuntimeRegistry` or a `CatalogPublisher`. The caller chooses the tool registry. The engine keeps ownership of admission, catalog authorization and generation lifetimes.
 - For a complete application, `PreparedServer::build` accepts an `ApplicationStorage` adapter and a `RuntimeConfig`. Clones of one adapter must share the log and owner claim. A failed startup releases that claim. On success call `built.shutdown().await` to drain work and release it. Use `build_with_handoff` to exclude sessions still pinned by a predecessor.
 - Use `provider_catalog::ProviderCatalog::capture(&engine)` to list providers and models against one discovery snapshot. `with_settings` overlays redacted settings for this view only. `provider_catalog::test_model` checks that the model is registered before making its request.

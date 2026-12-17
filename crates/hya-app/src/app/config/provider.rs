@@ -1133,8 +1133,8 @@ fn merge_models(
     Ok((out, skipped))
 }
 
-fn map_oauth_err(err: crate::app::oauth::OAuthError) -> PE {
-    use crate::app::oauth::OAuthError as OE;
+fn map_oauth_err(err: crate::provider::OAuthError) -> PE {
+    use crate::provider::OAuthError as OE;
     match err {
         OE::NeedsLogin {
             provider,
