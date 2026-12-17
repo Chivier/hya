@@ -1252,7 +1252,7 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             queue.check_disk_readable()?;
             if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
-                let _ = queue.ensure_session_index_seeded().await;
+                let _ = queue.ensure_session_index_seeded(&self.read_pool).await;
             }
         }
         Ok(Some(&self.session_index))
