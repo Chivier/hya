@@ -5,6 +5,7 @@ mod effective;
 mod launch;
 mod layers;
 mod model_file;
+mod profiles;
 mod toml_input;
 pub(crate) use toml_input::format_toml_error;
 pub(super) use toml_input::parse_toml_err;
@@ -23,9 +24,11 @@ pub use redaction::redact_config_json;
 pub use document::*;
 pub use effective::load_effective_config;
 pub use launch::*;
+pub use layers::settings::*;
 pub use layers::*;
 pub use model_file::*;
 pub use permissions_file::*;
+pub use profiles::*;
 pub use provider::{
     DiscoverMode, DiscoveryResult, ProviderRebuild, SavedProviderKey, active_models_path,
     is_local as is_local_provider, preset as provider_preset, probe_provider, rebuild_providers,

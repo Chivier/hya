@@ -1082,10 +1082,6 @@ pub(crate) mod sidecar {
     use crate::tool::{ResolvedTool, ToolPermission};
     use futures::future::BoxFuture;
 
-    pub(crate) mod environment {
-        pub(crate) use super::BundleSidecarEnvironment;
-    }
-
     pub(crate) struct BundleSidecarEnvironment {
         io_tasks: Option<tokio_util::task::TaskTracker>,
         command: Option<Vec<String>>,

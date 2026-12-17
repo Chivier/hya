@@ -1,6 +1,6 @@
 //! Projection fields shared by session queries and stream events.
 //! Add volatile fields such as busy state and descendant costs after cache lookup.
-use super::sessions::{is_temp_chat, message_text};
+use super::session_content::{is_temp_chat, message_text};
 use hya_api::{json::to_struct, protobuf::Timestamp, v2 as pb};
 use hya_domain::domain::{CostTotal, FileRestore, FileState, Projection, SessionKind};
 use serde_json::Value as J;

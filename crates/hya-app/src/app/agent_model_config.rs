@@ -30,8 +30,7 @@ impl AgentModelConfigFiles {
         &self,
         servable: impl Fn(&ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        let s = crate::app::config::EngineSettings::load_at(&self.global_file)?;
-        s.agents(&s.categories()?, servable)
+        crate::app::config::FileConfig::load_at(&self.global_file)?.configured_agents(servable)
     }
 
     pub fn set_model(

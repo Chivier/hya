@@ -13,12 +13,12 @@ use std::{
 };
 
 use super::defaults::catalog_from_prepared;
-pub use super::defaults::{bare_tool_registry, builtin_agent_catalog};
+pub use super::defaults::{builtin_agent_catalog, tools::bare_tool_registry};
 pub use super::options::RuntimeFlags;
 use super::tasks::spawn_service;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::app::agent_model_control::PersistentAgentModelControl;
-use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
+use crate::app::bundle_runtime::sidecar::BundleSidecarEnvironment;
 use crate::app::config;
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::installed_bundle_refresh::{PreloadedRegistry, resolve_profile_bundles};

@@ -1,9 +1,11 @@
 //! Resolve and merge external and inline configuration for a bundle.
 
+mod settings;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::config::{EngineSettings, split_bundle_id, user_bundle_config_root};
+use super::config::{FileConfig, split_bundle_id, user_bundle_config_root};
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
 
@@ -65,8 +67,7 @@ impl BundleConfigLocation {
         let inl = if self.snapshot {
             self.inline.clone()
         } else {
-            EngineSettings::load_at(&self.base)?
-                .file
+            FileConfig::load_at(&self.base)?
                 .bundles
                 .inline
                 .remove(&self.id)
@@ -107,22 +108,6 @@ impl BundleConfigLocation {
             return None;
         }
         Some(Sha256::digest(serde_json::to_vec(&(e, i)).ok()?).into())
-    }
-}
-
-impl EngineSettings {
-    #[must_use]
-    pub fn bundle_config_json(&self, id: &str) -> serde_json::Value {
-        BundleConfigResolver::new(self.resolved_config_file(), BTreeMap::new())
-            .with_inline(&self.file.bundles.inline)
-            .read(id)
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    target: concat!(env!("CARGO_CRATE_NAME"), "::app::config"),
-                    error = %e, bundle_id = id, "read bundle configuration"
-                );
-                serde_json::Value::Null
-            })
     }
 }
 

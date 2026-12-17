@@ -1,33 +1,30 @@
-//! File settings, validation and ordered profile and project layers.
+//! Parse and validate configuration files and merge project and profile layers.
+//! An on-disk read does not need the host's tool registry, provider state or store.
+pub(super) mod settings;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 use toml::Value as TV;
 
-use crate::app::files::env_path;
-use crate::app::provider_registry::ProviderKinds;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
 use crate::engine::{
-    AgentModelConfiguration, CatalogScopeCacheConfig, CategoryEntry, CategoryRegistry,
-    StreamGovernorPolicy, TokenAccountingMode,
+    AgentModelConfiguration, CategoryEntry, CategoryRegistry, TokenAccountingMode,
 };
 use crate::plugin::{
     config::{PluginEntry, PluginSpec},
     mcp::McpServerConfig,
 };
 use crate::provider::ReasoningEffort;
-use crate::tool::PermissionModel as PM;
 
 use super::{
-    getters,
-    launch::{active_config_path, builtin_bundle_spec, cli_profile},
-    permission_policy::{
-        PermissionsFile, PermissionsStore, ProjectTrustStatus, RuntimePermissionMode,
+    launch::{active_config_path, builtin_bundle_spec},
+    profiles::{
+        ConfigSource as CS, LayerProvenance, merge_layer, profile_chain, profile_override,
+        profile_path,
     },
     toml_input::{parse_toml_err, read_opt, read_table},
     toml_structs,
@@ -51,44 +48,6 @@ pub(crate) struct AgentFileSettings {
     pub reasoning: Option<String>,
 }
 
-struct HostTools(crate::tool::ToolRegistry);
-
-impl std::fmt::Debug for HostTools {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostTools").finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct EngineSettings {
-    base_tools: Option<HostTools>,
-    pub(crate) installed_source: crate::app::InstalledSource,
-    pub(crate) startup_provider_kinds: Option<Arc<ProviderKinds>>,
-    pub(crate) file: FileConfig,
-    config_file: Option<PathBuf>,
-    pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
-    pub(crate) launch_trust: ProjectTrustStatus,
-    pub(crate) permission_mode: RuntimePermissionMode,
-}
-#[derive(Debug)]
-pub struct EffectiveConfigReport {
-    pub settings: EngineSettings,
-    pub table: toml::Table,
-    pub provenance: LayerProvenance,
-}
-#[derive(Debug)]
-pub struct ProfileSummary {
-    pub name: String,
-    pub path: PathBuf,
-    pub description: Option<String>,
-    pub extends: Option<String>,
-}
-#[derive(Debug)]
-pub struct ProfileDetail {
-    pub summary: ProfileSummary,
-    pub chain: Vec<String>,
-    pub effective: toml::Table,
-}
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ModelEntryOverride {
     pub display_name: Option<String>,
@@ -149,15 +108,6 @@ toml_structs! {
     struct ToolsConfig { code: CodeToolConfig }
     struct CodeToolConfig { mode: CodeMode, judge: Option<CodeJudgeConfig> }
     struct ContextFile { token_accounting: Option<TokenAccountingMode>, compact_max_context: Option<u32> }
-    pub struct ProfileConfig {
-        pub description: Option<String>, pub extends: Option<String>, pub models_file: Option<String>,
-        pub default_model: Option<String>, pub default_agent: Option<String>, pub reasoning: Option<String>,
-        pub roles: Option<toml::Table>, pub agents: Option<toml::Table>, pub bundles: Option<toml::Table>,
-        pub plugins: Option<toml::Table>, pub mcp: Option<toml::Table>, pub permissions_file: Option<String>,
-        pub permission_preset: Option<String>, pub tools: Option<toml::Table>, pub context: Option<toml::Table>,
-        pub provider_retry: Option<toml::Table>, pub projection_cache_budget_bytes: Option<NonZeroUsize>,
-        pub catalog_scopes: Option<toml::Table>,
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -221,25 +171,6 @@ enum Role {
     Candidates(Vec<String>),
 }
 
-getters!(EngineSettings {
-    pub active_profile -> &str : |s| s.file.profile.as_deref().unwrap_or("default");
-    pub models_file -> Option<&str> : |s| s.file.models_file.as_deref();
-    pub permission_preset -> Option<&str> : |s| s.file.permission_preset.as_deref();
-    pub(crate) resolved_config_file -> PathBuf : |s| s.config_file.clone().unwrap_or_else(active_config_path);
-    pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
-    pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
-    pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
-    pub code_mode -> CodeMode : |s| s.file.tools.as_ref().map_or_else(CodeMode::default, |t| t.code.mode);
-    pub(crate) plugin_ids -> Vec<String> : |s| s.file.plugins.keys().cloned().collect();
-    pub(crate) token_accounting -> TokenAccountingMode : |s| std::env::var("HYA_TOKEN_ACCOUNTING").ok().and_then(|v| TokenAccountingMode::parse(&v)).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.token_accounting).unwrap_or_default());
-    pub compact_max_context -> u32 : |s| std::env::var("HYA_COMPACT_MAX_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.compact_max_context).unwrap_or(crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT));
-});
-
-#[cfg(feature = "code-mode")]
-getters!(EngineSettings {
-    pub(crate) code_judge -> Option<&CodeJudgeConfig> : |s| s.file.tools.as_ref()?.code.judge.as_ref();
-});
-
 fn agent_configuration(
     agents: &BTreeMap<String, AgentFileSettings>,
 ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
@@ -258,104 +189,22 @@ fn agent_configuration(
     Ok((cfg, efforts))
 }
 
-impl EngineSettings {
-    pub(super) fn from_file(
-        path: PathBuf,
-        file: FileConfig,
-        permissions_store: Option<Arc<PermissionsStore>>,
-    ) -> Self {
-        Self {
-            file,
-            config_file: Some(path),
-            permissions_store,
-            ..Default::default()
-        }
+impl FileConfig {
+    pub(in crate::app) fn load_at(path: &Path) -> anyhow::Result<Self> {
+        Ok(load_layers_for_profile(path, &[], None)?.file)
     }
-
-    /// Replace the host's base registry, even when the supplied registry is empty.
-    /// Additional runtime sources, such as process plugins, are configured separately.
-    #[must_use]
-    pub fn with_base_tools(mut self, tools: crate::tool::ToolRegistry) -> Self {
-        self.base_tools = Some(HostTools(tools));
-        self
+    pub(in crate::app) fn configured_agents(
+        &self,
+        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
+    ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
+        self.agents(&resolve_categories(self)?, servable)
     }
-
-    pub(crate) fn take_base_tools(&mut self) -> Option<crate::tool::ToolRegistry> {
-        self.base_tools.take().map(|t| t.0)
-    }
-
-    #[must_use]
-    pub fn with_installed_source(mut self, source: crate::app::InstalledSource) -> Self {
-        self.installed_source = source;
-        self.startup_provider_kinds = None;
-        self
-    }
-
-    pub(in crate::app) fn bind_config(&mut self, file: PathBuf, profile: String) {
-        self.config_file = Some(file);
-        self.file.profile = Some(profile);
-    }
-
-    pub(in crate::app) fn runtime_profile(&self) -> anyhow::Result<String> {
-        if self.config_file.is_some() {
-            Ok(self.active_profile().to_owned())
-        } else {
-            state_profile()
-        }
-    }
-
-    pub fn permissions_store(&self) -> Option<&Arc<PermissionsStore>> {
-        self.permissions_store.as_ref()
-    }
-    #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) fn has_stream_override(&self) -> bool {
-        self.file.admission.streams.is_some()
-    }
-    pub(crate) fn load_at(p: &Path) -> anyhow::Result<Self> {
-        Ok(load_existing_layers(p, &[])?.settings)
-    }
-    pub fn set_headless(&mut self) {
-        self.permission_mode = RuntimePermissionMode::Headless;
-    }
-    pub fn set_builtin_bundles(&mut self, s: BuiltinBundleSelection) {
-        self.file.bundles.builtin = s;
-    }
-    pub fn mcp_servers(&self) -> BTreeMap<String, McpServerConfig> {
-        self.file.mcp.clone()
-    }
-    pub fn categories(&self) -> anyhow::Result<CategoryRegistry> {
-        resolve_categories(&self.file)
-    }
-    pub(crate) fn admission(&self) -> StreamGovernorPolicy {
-        let (a, mut p) = (&self.file.admission, StreamGovernorPolicy::default());
-        for (i, d) in p.depths.iter_mut().enumerate() {
-            if let Some(l) = a.streams {
-                d.streams = l[i].get();
-            }
-            if let Some(l) = a.steps {
-                d.steps = l[i].get();
-            }
-            if let Some(l) = a.tools {
-                d.tools = l[i].get();
-            }
-        }
-        if let Some(l) = a.session_tools {
-            p.session_tools = l.get();
-        }
-        if let Some(l) = a.queue_capacity {
-            p.queue_capacity = l;
-        }
-        if let Some(ms) = a.wait_timeout_ms {
-            p.wait_timeout = Duration::from_millis(u64::from(ms.get()));
-        }
-        p
-    }
-    pub(crate) fn agents(
+    fn agents(
         &self,
         cats: &CategoryRegistry,
         servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        let (mut ms, eff) = agent_configuration(&self.file.agents)?;
+        let (mut ms, eff) = agent_configuration(&self.agents)?;
         for m in ms.builtin.values_mut() {
             if let Some(r) = m.as_str().strip_prefix('@') {
                 *m = cats
@@ -365,23 +214,6 @@ impl EngineSettings {
             }
         }
         Ok((ms, eff))
-    }
-    pub(crate) fn scopes(&self) -> CatalogScopeCacheConfig {
-        let (d, f) = (
-            CatalogScopeCacheConfig::default(),
-            self.file.catalog_scopes.as_ref(),
-        );
-        CatalogScopeCacheConfig {
-            max_directory_scopes: f
-                .and_then(|f| f.directory_max)
-                .unwrap_or(d.max_directory_scopes),
-            max_project_scopes: f
-                .and_then(|f| f.project_max)
-                .unwrap_or(d.max_project_scopes),
-            idle_ttl: f
-                .and_then(|f| f.idle_ttl_secs)
-                .map_or(d.idle_ttl, Duration::from_secs),
-        }
     }
 }
 
@@ -416,10 +248,7 @@ pub fn builtin_selection_for(
 }
 
 pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
-    Ok(EngineSettings::load_at(&active_config_path())?
-        .file
-        .bundles
-        .builtin)
+    Ok(FileConfig::load_at(&active_config_path())?.bundles.builtin)
 }
 
 pub fn configured_builtin_bundles_for_profile(
@@ -427,7 +256,6 @@ pub fn configured_builtin_bundles_for_profile(
     profile: &str,
 ) -> anyhow::Result<BuiltinBundleSelection> {
     Ok(load_layers_for_profile(cfg, &[], Some(profile))?
-        .settings
         .file
         .bundles
         .builtin)
@@ -551,268 +379,6 @@ pub(crate) fn parse_plugin_config(raw: &str) -> anyhow::Result<Vec<PluginSpec>> 
     Ok(specs)
 }
 
-// --- Layers, profiles, and project-isolation validation ---
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ConfigSource {
-    Default,
-    ExternalBundle(PathBuf),
-    BaseConfig(PathBuf),
-    Profile { name: String, path: PathBuf },
-    ProjectShared(PathBuf),
-    ProjectLocal(PathBuf),
-    Env(String),
-    Cli(String),
-    Policy(PathBuf),
-}
-use ConfigSource as CS;
-pub(crate) type LayerProvenance = BTreeMap<Vec<String>, Vec<CS>>;
-
-pub fn profile_path(cfg: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    ensure!(
-        crate::bundle::valid_profile_name(name),
-        "invalid profile name {name:?}; use ASCII letters, digits, dots, underscores or hyphens"
-    );
-    Ok(cfg.with_file_name("profiles").join(format!("{name}.toml")))
-}
-
-pub fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
-    let dir = cfg.with_file_name("profiles");
-    let es = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
-    };
-    let mut out = Vec::new();
-    for e in es {
-        let p = e?.path();
-        if let Some(n) = p.file_stem().and_then(|s| s.to_str())
-            && p.extension().is_some_and(|x| x == "toml")
-            && profile_path(cfg, n).is_ok()
-            && p.is_file()
-        {
-            out.push(n.into());
-        }
-    }
-    out.sort_unstable();
-    Ok(out)
-}
-
-fn read_profile(
-    path: &Path,
-    name: &str,
-    mut t: toml::Table,
-) -> anyhow::Result<(ProfileSummary, toml::Table)> {
-    let p: ProfileConfig = TV::Table(t.clone())
-        .try_into()
-        .with_context(|| format!("parse profile {}", path.display()))?;
-    t.remove("description");
-    t.remove("extends");
-    Ok((
-        ProfileSummary {
-            name: name.into(),
-            path: path.into(),
-            description: p.description,
-            extends: p.extends,
-        },
-        t,
-    ))
-}
-
-pub fn list_profiles(cfg: &Path) -> anyhow::Result<Vec<ProfileSummary>> {
-    profile_names(cfg)?
-        .into_iter()
-        .map(|n| {
-            let p = profile_path(cfg, &n)?;
-            let t = read_table(&p)?.with_context(|| format!("missing profile {}", p.display()))?;
-            read_profile(&p, &n, t).map(|(s, _)| s)
-        })
-        .collect()
-}
-
-fn missing_profile(cfg: &Path, name: &str, path: &Path) -> anyhow::Error {
-    let avail = match profile_names(cfg) {
-        Ok(ns) if !ns.is_empty() => ns.join(", "),
-        Ok(_) => "(none)".into(),
-        Err(e) => return e,
-    };
-    anyhow::anyhow!(
-        "profile {name:?} was not found at {}; available profiles: {avail}; create it with `hya profile create {name}`",
-        path.display()
-    )
-}
-
-/// The profile whose state directory holds the default database and server: `--profile`,
-/// then `HYA_PROFILE`, then the base config's `profile`. Project layers choose only a config
-/// overlay; the state directory cannot depend on them because they are found through the db.
-/// The profile a launch without `--profile` or `HYA_PROFILE` uses: `profile` in config.toml,
-/// else `default`.
-pub fn base_profile() -> anyhow::Result<String> {
-    let cfg = active_config_path();
-    match read_table(&cfg)
-        .context("parse hya config.toml")?
-        .as_ref()
-        .and_then(|t| t.get("profile"))
-    {
-        Some(v) => Ok(v
-            .as_str()
-            .with_context(|| format!("profile must be a string in {}", cfg.display()))?
-            .to_owned()),
-        None => Ok("default".to_owned()),
-    }
-}
-
-pub fn env_profile() -> Option<String> {
-    std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty())
-}
-
-pub fn state_profile() -> anyhow::Result<String> {
-    let cfg = active_config_path();
-    let name = match cli_profile().or_else(env_profile) {
-        Some(n) => n,
-        None => base_profile()?,
-    };
-    let path = profile_path(&cfg, &name)?;
-    if name != "default" && !path.is_file() {
-        return Err(missing_profile(&cfg, &name, &path));
-    }
-    Ok(name)
-}
-
-pub(super) fn profile_chain(
-    cfg: &Path,
-    name: &str,
-    opt_default: bool,
-) -> anyhow::Result<Vec<(ProfileSummary, toml::Table)>> {
-    let (mut chain, mut cur): (Vec<(ProfileSummary, toml::Table)>, String) =
-        (Vec::new(), name.into());
-    loop {
-        let path = profile_path(cfg, &cur)?;
-        if let Some(i) = chain.iter().position(|(s, _)| s.name == cur) {
-            let cyc: Vec<_> = chain[i..]
-                .iter()
-                .map(|(s, _)| s.name.as_str())
-                .chain([cur.as_str()])
-                .collect();
-            anyhow::bail!("profile inheritance cycle: {}", cyc.join(" -> "));
-        }
-        ensure!(
-            chain.len() < 8,
-            "profile inheritance exceeds depth 8 at {cur:?}"
-        );
-        let Some(t) = read_table(&path)? else {
-            if opt_default && chain.is_empty() && cur == "default" {
-                break;
-            }
-            return Err(missing_profile(cfg, &cur, &path));
-        };
-        let (sum, t) = read_profile(&path, &cur, t)?;
-        let next = sum.extends.clone();
-        chain.push((sum, t));
-        let Some(next) = next else { break };
-        cur = next;
-    }
-    chain.reverse();
-    Ok(chain)
-}
-
-pub fn show_profile(cfg: &Path, name: &str) -> anyhow::Result<ProfileDetail> {
-    let (mut eff, mut prov, mut chain, mut sum) =
-        (toml::Table::new(), LayerProvenance::new(), Vec::new(), None);
-    for (p, t) in profile_chain(cfg, name, false)? {
-        merge_layer(
-            &mut eff,
-            t,
-            &mut prov,
-            &CS::Profile {
-                name: p.name.clone(),
-                path: p.path.clone(),
-            },
-        );
-        chain.push(p.name.clone());
-        sum = Some(p);
-    }
-    Ok(ProfileDetail {
-        summary: sum.context("missing profile")?,
-        chain,
-        effective: eff,
-    })
-}
-
-fn merge_layer(table: &mut toml::Table, higher: toml::Table, prov: &mut LayerProvenance, src: &CS) {
-    fn walk(
-        t: &mut toml::Table,
-        h: toml::Table,
-        prov: &mut LayerProvenance,
-        src: &CS,
-        path: &mut Vec<String>,
-    ) {
-        for (k, v) in h {
-            path.push(k.clone());
-            match (t.get_mut(&k), v) {
-                (ex, TV::Table(ht)) if !ht.is_empty() => {
-                    if !matches!(ex, Some(TV::Table(_))) {
-                        prov.retain(|p, _| !p.starts_with(path));
-                    }
-                    let slot = t.entry(k).or_insert_with(|| TV::Table(toml::Table::new()));
-                    if !slot.is_table() {
-                        *slot = TV::Table(toml::Table::new());
-                    }
-                    if let Some(b) = slot.as_table_mut() {
-                        prov.remove(path);
-                        walk(b, ht, prov, src, path);
-                    }
-                }
-                (Some(TV::Table(_)), TV::Table(_)) => {}
-                (_, v) => {
-                    prov.retain(|p, _| !p.starts_with(path));
-                    prov.insert(path.clone(), vec![src.clone()]);
-                    t.insert(k, v);
-                }
-            }
-            path.pop();
-        }
-    }
-    walk(table, higher, prov, src, &mut Vec::new());
-}
-
-pub(super) fn set_path(
-    t: &mut toml::Table,
-    prov: &mut LayerProvenance,
-    keys: &[&str],
-    val: TV,
-    src: CS,
-) {
-    let nested = keys.iter().rev().fold(val, |acc, &k| {
-        TV::Table(toml::Table::from_iter([(k.into(), acc)]))
-    });
-    if let TV::Table(tbl) = nested {
-        merge_layer(t, tbl, prov, &src);
-    }
-}
-
-pub(super) fn set_builtin(
-    r: &mut EffectiveConfigReport,
-    sel: BuiltinBundleSelection,
-    src: CS,
-) -> anyhow::Result<()> {
-    r.provenance
-        .retain(|k, _| !k.starts_with(&["bundles".into(), "builtin".into()]));
-    r.table
-        .entry("bundles")
-        .or_insert_with(|| TV::Table(toml::Table::new()))
-        .as_table_mut()
-        .context("bundles must be a table")?
-        .insert("builtin".into(), TV::try_from(sel)?);
-    for k in ["profile", "enable", "disable"] {
-        r.provenance.insert(
-            vec!["bundles".into(), "builtin".into(), k.into()],
-            vec![src.clone()],
-        );
-    }
-    Ok(())
-}
-
 pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
     const PERM: &[&str] = &[
         "permission",
@@ -891,20 +457,18 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn load_existing_layers(
-    cfg: &Path,
-    roots: &[PathBuf],
-) -> anyhow::Result<EffectiveConfigReport> {
-    load_layers_for_profile(cfg, roots, None)
+struct FileLayers {
+    file: FileConfig,
+    table: toml::Table,
+    provenance: LayerProvenance,
 }
-
 fn load_layers_for_profile(
     cfg: &Path,
     roots: &[PathBuf],
     profile: Option<&str>,
-) -> anyhow::Result<EffectiveConfigReport> {
+) -> anyhow::Result<FileLayers> {
     let base = read_table(cfg).context("parse hya config.toml")?;
-    load_layers_from_base(cfg, roots, profile, base)
+    merge_from_base(cfg, roots, profile, base)
 }
 
 pub(super) fn project_layers(
@@ -938,21 +502,12 @@ pub(super) fn project_layers(
     Ok(proj_layers)
 }
 
-pub(super) fn profile_override(profile: Option<&str>) -> Option<(String, CS)> {
-    profile
-        .map(str::to_owned)
-        .or_else(cli_profile)
-        .map(|n| (n, CS::Cli("--profile".into())))
-        .or_else(|| env_profile().map(|n| (n, CS::Env("HYA_PROFILE".into()))))
-}
-
-// A pending edit must resolve relative paths and profiles against the real config path.
-pub(super) fn load_layers_from_base(
+fn merge_from_base(
     cfg: &Path,
     roots: &[PathBuf],
     profile: Option<&str>,
     base: Option<toml::Table>,
-) -> anyhow::Result<EffectiveConfigReport> {
+) -> anyhow::Result<FileLayers> {
     if let Some(b) = &base {
         ensure!(
             b.get("schema_version").and_then(TV::as_integer)
@@ -1039,8 +594,9 @@ pub(super) fn load_layers_from_base(
     }
     let file = parse_config(&toml::to_string(&table)?)
         .with_context(|| format!("load effective config for {}", cfg.display()))?;
-    Ok(EffectiveConfigReport {
-        settings: EngineSettings::from_file(cfg.into(), file, None),
+
+    Ok(FileLayers {
+        file,
         table,
         provenance: prov,
     })
@@ -1061,185 +617,4 @@ pub(in crate::app) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> 
         return Ok((ns, n));
     }
     anyhow::bail!("invalid bundle identity `{id}`; expected ASCII <namespace>/<name>")
-}
-
-pub(super) fn add_external_bundles(
-    cfg: &Path,
-    r: &mut EffectiveConfigReport,
-) -> anyhow::Result<()> {
-    let root = user_bundle_config_root(cfg);
-    let nss = match std::fs::read_dir(&root) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("list {}", root.display())),
-    };
-    for ns in nss {
-        let ns = ns?;
-        if !ns.file_type()?.is_dir() {
-            continue;
-        }
-        for e in std::fs::read_dir(ns.path())? {
-            let p = e?.path();
-            if p.extension().is_none_or(|x| x != "toml") || !p.is_file() {
-                continue;
-            }
-            let id = format!(
-                "{}/{}",
-                ns.file_name().to_string_lossy(),
-                p.file_stem().unwrap_or_default().to_string_lossy()
-            );
-            if split_bundle_id(&id).is_err() {
-                continue;
-            }
-            let Some(ext) = read_table(&p)? else { continue };
-            let (mut esrc, mut merged) = (LayerProvenance::new(), toml::Table::new());
-            merge_layer(&mut merged, ext, &mut esrc, &CS::ExternalBundle(p));
-            if let Some(inline) = r.settings.file.bundles.inline.get(&id) {
-                merge_layer(&mut merged, inline.clone(), &mut esrc, &CS::Default);
-            }
-            for (k, s) in esrc {
-                r.provenance
-                    .entry(
-                        ["bundles".into(), id.clone()]
-                            .into_iter()
-                            .chain(k)
-                            .collect(),
-                    )
-                    .or_insert(s);
-            }
-            r.table
-                .entry("bundles")
-                .or_insert_with(|| TV::Table(toml::Table::new()))
-                .as_table_mut()
-                .context("bundles must be a table")?
-                .insert(id, TV::Table(merged));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn validate_project_preset(
-    f: &PermissionsFile,
-    name: &str,
-    profile: &str,
-) -> anyhow::Result<()> {
-    let p = f
-        .presets
-        .get(name)
-        .with_context(|| format!("unknown permission preset {name:?}"))?;
-    ensure!(
-        p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
-        "project configuration cannot select profile {:?} with a bypass permission preset",
-        profile
-    );
-    Ok(())
-}
-
-impl EffectiveConfigReport {
-    /// The permission preset, when it comes from a profile that a Project file selected.
-    pub(super) fn project_selected_preset(&self) -> Option<&str> {
-        let src = |k: &str| self.provenance.get(&vec![k.into()]).and_then(|s| s.last());
-        self.settings.file.permission_preset.as_deref().filter(|_| {
-            matches!(
-                src("profile"),
-                Some(CS::ProjectShared(_) | CS::ProjectLocal(_))
-            ) && matches!(src("permission_preset"), Some(CS::Profile { .. }))
-        })
-    }
-    pub(crate) fn validate_project_permission_preset(
-        &self,
-        f: &PermissionsFile,
-    ) -> anyhow::Result<()> {
-        if let Some(name) = self.project_selected_preset() {
-            validate_project_preset(f, name, self.settings.active_profile())?;
-        }
-        Ok(())
-    }
-    pub fn apply_cli(
-        &mut self,
-        model: Option<String>,
-        bare: bool,
-        bundles: Option<&str>,
-        yolo: bool,
-    ) -> anyhow::Result<()> {
-        let mut cli = |p: &[&str], v: TV, f: &str| {
-            set_path(
-                &mut self.table,
-                &mut self.provenance,
-                p,
-                v,
-                CS::Cli(f.into()),
-            );
-        };
-        if let Some(m) = model {
-            cli(&["default_model"], m.into(), "--model");
-        }
-        if yolo {
-            cli(&["permission_mode"], "bypass".into(), "--yolo");
-        }
-        if bare || bundles.is_some() {
-            let flag = if bare { "--bare" } else { "--bundles" };
-            set_builtin(
-                self,
-                builtin_selection_for(bare, bundles)?,
-                CS::Cli(flag.into()),
-            )?;
-        }
-        Ok(())
-    }
-}
-
-pub(in crate::app) fn user_file_path(
-    cfg: &Path,
-    r: &EffectiveConfigReport,
-    env: &str,
-    key: &str,
-    configured: Option<&str>,
-    default_name: &str,
-) -> PathBuf {
-    if let Some(p) = env_path(env) {
-        return p;
-    }
-    let Some(c) = configured else {
-        return cfg.with_file_name(default_name);
-    };
-    let anchor = r
-        .provenance
-        .get(&vec![key.into()])
-        .and_then(|s| s.last())
-        .and_then(|s| match s {
-            CS::Profile { path, .. } | CS::BaseConfig(path) => Some(path.as_path()),
-            _ => None,
-        })
-        .unwrap_or(cfg);
-    anchor
-        .parent()
-        .map_or_else(|| PathBuf::from(c), |d| d.join(c))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn admission_validation_and_defaults() -> anyhow::Result<()> {
-        let f = parse_config(
-            "schema_version = 3\n[admission]\nstreams = [1000, 200, 100]\nqueue_capacity = 0",
-        )?;
-        let p = EngineSettings {
-            file: f,
-            ..Default::default()
-        }
-        .admission();
-        assert_eq!(p.depths.map(|t| t.streams), [1000, 200, 100]);
-        assert_eq!(p.queue_capacity, 0);
-        for bad in [
-            "streams = [0, 1, 1]",
-            "streams = [1, 1]",
-            "session_tools = 0",
-            "unknown = 3",
-        ] {
-            assert!(parse_config(&format!("schema_version = 3\n[admission]\n{bad}")).is_err());
-        }
-        Ok(())
-    }
 }

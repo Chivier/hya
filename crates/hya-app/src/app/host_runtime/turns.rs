@@ -151,7 +151,7 @@ impl AppHostRuntime {
             .interactions
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .and_then(|q| q.child_session_pin.clone())
+            .and_then(|q| q.child_session_pin())
         {
             pin(child).await;
         }

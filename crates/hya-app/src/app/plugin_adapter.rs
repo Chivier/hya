@@ -16,7 +16,10 @@ use std::sync::Arc;
 use crate::app::runtime_source::{PreparedResult, ReconcileError, SourceId, update_bytes};
 use crate::engine::hooks::{self as eh, ChatParamsHook, GUARD_FAILED_SAFE, HostHook, HostToolHook};
 use crate::engine::runtime_registry::RuntimeSourceSkill;
-use crate::engine::{self as eng, HookPoint, NativeHook, RuntimeSource, RuntimeSourceExport};
+use crate::engine::{
+    BundleApiProvider, BundleApiReply, BundleApiRequest, HookPoint, HostSessionReads, NativeHook,
+    RuntimeSource, RuntimeSourceExport, RuntimeSourceOwner, UsageScope,
+};
 use crate::plugin::config::PluginSpec;
 use crate::plugin::messages::{self as pm, HookId, HookName, SkillContribution};
 use crate::plugin::{PluginHost, PreparedPlugin, SessionUsageReader, SessionUsageScope};
@@ -135,11 +138,8 @@ impl PluginHostAdapter {
     }
 }
 
-impl eng::BundleApiProvider for PluginHostAdapter {
-    fn request<'a>(
-        &'a self,
-        r: eng::BundleApiRequest,
-    ) -> BoxFuture<'a, Result<eng::BundleApiReply, String>> {
+impl BundleApiProvider for PluginHostAdapter {
+    fn request<'a>(&'a self, r: BundleApiRequest) -> BoxFuture<'a, Result<BundleApiReply, String>> {
         Box::pin(async move {
             let res = self
                 .host
@@ -155,7 +155,7 @@ impl eng::BundleApiProvider for PluginHostAdapter {
                     host_capability: String::new(),
                 })
                 .await?;
-            Ok(eng::BundleApiReply {
+            Ok(BundleApiReply {
                 status: res.status,
                 body: res.body,
             })
@@ -163,7 +163,7 @@ impl eng::BundleApiProvider for PluginHostAdapter {
     }
 }
 
-impl eng::RuntimeSourceOwner for PluginHostAdapter {
+impl RuntimeSourceOwner for PluginHostAdapter {
     fn tool_hooks(&self) -> Option<Arc<[HostToolHook]>> {
         Some(self.tool_hooks.clone())
     }
@@ -203,14 +203,14 @@ impl Tool for PluginSourceTool {
 }
 
 #[must_use]
-pub fn session_usage_reader(reads: Arc<dyn eng::HostSessionReads>) -> SessionUsageReader {
+pub fn session_usage_reader(reads: Arc<dyn HostSessionReads>) -> SessionUsageReader {
     Arc::new(move |session, scope| {
         let reads = reads.clone();
         Box::pin(async move {
             let s = match scope {
-                SessionUsageScope::Session => eng::UsageScope::Session,
-                SessionUsageScope::Tree => eng::UsageScope::Tree,
-                SessionUsageScope::Root => eng::UsageScope::Root,
+                SessionUsageScope::Session => UsageScope::Session,
+                SessionUsageScope::Tree => UsageScope::Tree,
+                SessionUsageScope::Root => UsageScope::Root,
             };
             serde_json::to_value(
                 reads

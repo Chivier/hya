@@ -2,6 +2,8 @@
 //! Admission, placement and validation happen before the corresponding writes.
 pub mod retention;
 
+use super::session_content::TEMP_CHAT;
+pub use super::session_content::{is_temp_chat, message_text};
 use super::{
     HostControls, PersistentAgentModelControl,
     control::{ApiError, parse_msg, parse_project, parse_session},
@@ -21,29 +23,13 @@ use crate::{
 use hya_api::{error::Code, v2 as pb};
 use hya_domain::domain::{
     AgentName, Event, FileRestore, ModelRef, Projection, Role, SessionArchiveError, SessionId,
-    SessionKind, projection::PartProjection, title::is_default_or_fallback_title,
+    SessionKind, title::is_default_or_fallback_title,
 };
 use hya_session::store::Project;
-use serde_json::Value;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-
-const TEMP_CHAT: &str = "tempChat";
-pub fn is_temp_chat(meta: Option<&Value>) -> bool {
-    meta.and_then(|m| m.get(TEMP_CHAT)) == Some(&Value::Bool(true))
-}
-
-pub fn message_text(parts: &[PartProjection]) -> String {
-    parts
-        .iter()
-        .filter_map(|p| match p {
-            PartProjection::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
 
 /// The host may change this between creation of two sessions.
 #[derive(Default, Clone)]
