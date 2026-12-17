@@ -41,6 +41,7 @@ hya-native-v3-loader.workspace = true
 hya-domain.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 hya-relay-net = { workspace = true }
+hya-relay-profiles.workspace = true
 hya-server.workspace = true
 hya-store = { workspace = true }
 hya-code-mode.workspace = true

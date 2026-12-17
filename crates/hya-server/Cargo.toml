@@ -36,6 +36,7 @@ hya-engine = { workspace = true }
 hya-handoff.workspace = true
 hya-install-layout.workspace = true
 hya-relay-net = { workspace = true }
+hya-relay-profiles.workspace = true
 hya-session.workspace = true
 hya-tool-runtime.workspace = true
 hya-version = { workspace = true }

@@ -1,5 +1,5 @@
 # hya — Rust multi-agent coding agent. Workspace root.
-# See docs/architecture/overview.md for the architecture.
+# See docs/developers/contributing.md for the architecture and dependency rules.
 [workspace]
 resolver = "3"
 default-members = ["crates/hya-backend"]
@@ -36,6 +36,7 @@ hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 hya-proto-build = { path = "crates/hya-proto-build" }
 hya-protojson = { path = "crates/hya-protojson" }
 hya-relay-net = { path = "crates/hya-relay-net" }
+hya-relay-profiles = { path = "crates/hya-relay-profiles" }
 hya-runtime-catalog = { path = "crates/hya-runtime-catalog" }
 hya-session = { path = "crates/hya-session" }
 hya-sqlite-migrations = { path = "crates/hya-sqlite-migrations" }

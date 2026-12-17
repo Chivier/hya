@@ -5,12 +5,11 @@ use crate::{
         Cli,
         remote::{Action, Args},
     },
-    daemon, frontend,
-    private_store::Vault,
-    relay,
+    daemon, frontend, relay,
     relay_net::device::Device,
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use hya_relay_profiles::Vault;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

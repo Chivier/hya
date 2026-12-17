@@ -1701,6 +1701,7 @@ dependencies = [
  "hya-plugin-host",
  "hya-providers",
  "hya-relay-net",
+ "hya-relay-profiles",
  "hya-server",
  "hya-session",
  "hya-store",
@@ -2194,7 +2195,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "chacha20poly1305",
  "data-encoding",
  "ed25519-dalek",
  "futures",
@@ -2206,7 +2206,6 @@ dependencies = [
  "hya-proto-build",
  "hyper",
  "hyper-util",
- "libc",
  "log",
  "mio",
  "prost",
@@ -2216,11 +2215,9 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "serde",
- "serde_json",
  "sha2",
  "snow",
  "subtle",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -2231,6 +2228,19 @@ dependencies = [
  "tonic-build",
  "tower",
  "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "hya-relay-profiles"
+version = "0.0.0"
+dependencies = [
+ "chacha20poly1305",
+ "libc",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
  "zeroize",
 ]
 
@@ -2278,6 +2288,7 @@ dependencies = [
  "hya-handoff",
  "hya-install-layout",
  "hya-relay-net",
+ "hya-relay-profiles",
  "hya-session",
  "hya-tool-runtime",
  "hya-version",

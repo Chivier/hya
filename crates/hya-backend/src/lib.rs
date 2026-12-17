@@ -47,7 +47,6 @@ use hya_daemon::handoff as daemon_handoff;
 mod discovery;
 mod frontend;
 mod headless;
-use hya_relay_net::private_store;
 mod relay;
 mod release;
 mod remote;

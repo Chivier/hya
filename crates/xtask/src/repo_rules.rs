@@ -55,6 +55,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-install-layout",
         "hya-native-v3-loader",
         "hya-relay-net",
+        "hya-relay-profiles",
         "hya-session",
         "hya-sqlite-migrations",
         "hya-store",
@@ -571,6 +572,7 @@ fn application_bootstrap_is_independent_of_transport_daemon_and_databases() {
                 name,
                 "hya-backend"
                     | "hya-relay-net"
+                    | "hya-relay-profiles"
                     | "axum"
                     | "hya-store"
                     | "hya-daemon"
