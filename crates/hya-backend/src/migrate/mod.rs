@@ -10,6 +10,8 @@ mod codex;
 mod inspect;
 mod pi;
 pub mod plan;
+#[cfg(test)]
+mod preview_tests;
 
 use std::path::{Path, PathBuf};
 

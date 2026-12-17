@@ -20,6 +20,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 
 pub(crate) mod dispatch;
 pub(crate) mod install;
+#[cfg(test)]
+mod install_command_tests;
 pub(crate) mod retirement;
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -478,7 +478,7 @@ async fn remote_registry_cli_lifecycle() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "bundle_tooling::cli::install::tests::remote::remote_registry_cli_lifecycle",
+                "bundle_tooling::cli::install_command_tests::remote::remote_registry_cli_lifecycle",
                 "--nocapture",
             ])
             .current_dir(temp.path())
