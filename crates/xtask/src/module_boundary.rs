@@ -152,9 +152,14 @@ impl Scope<'_> {
                 _ => target.push(segment.clone()),
             }
         }
-        if let Some(alias) = alias {
+        // `use a::types::{self, Bar}` binds `types`; `self as api` binds `api`.
+        let binding = match alias {
+            Some(name) if name == "self" => target.last().cloned(),
+            other => other.map(ToString::to_string),
+        };
+        if let Some(name) = binding {
             let mut exposed = self.here.clone();
-            exposed.push(alias.to_string());
+            exposed.push(name);
             self.all
                 .reexports
                 .entry(exposed)
@@ -384,6 +389,39 @@ fn tracks_the_original_binding_and_its_reexport_path() {
     let mut modules = Modules::default();
     modules.file(&lib, vec!["fixture".into()]);
     assert_eq!(modules.cycles(), ["fixture: left -> right -> left"]);
+}
+
+#[test]
+fn tracks_grouped_self_reexports_under_their_bound_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib.rs");
+    for (import, name) in [
+        ("left::{types, types::Bar}", "types"),
+        ("left::types::{self, Bar}", "types"),
+        ("left::types::{self as api, Bar}", "api"),
+    ] {
+        std::fs::write(
+            &lib,
+            format!(
+                r#"
+                mod left {{
+                    pub mod types {{ pub struct Foo; pub struct Bar; }}
+                    pub fn run() {{ super::right::call(None); }}
+                }}
+                pub use {import};
+                mod right {{ pub fn call(_: Option<super::{name}::Foo>) {{}} }}
+                "#
+            ),
+        )
+        .unwrap();
+        let mut modules = Modules::default();
+        modules.file(&lib, vec!["fixture".into()]);
+        assert_eq!(
+            modules.cycles(),
+            ["fixture: left -> right -> left"],
+            "{import}"
+        );
+    }
 }
 
 #[test]
