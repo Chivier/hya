@@ -432,7 +432,7 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
         ),
         (
             "hya-server",
-            &["default", "builtins", "code-mode", "native-v3"][..],
+            &["default", "builtins", "code-mode", "native-v3", "relay"][..],
         ),
     ] {
         let manifest = toml_file(&format!("crates/{package}/Cargo.toml"));
@@ -467,7 +467,15 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
             default.lines().any(|r| r.starts_with("hya-builtins ")),
             "{package} lost built-in tools by default"
         );
-        for feature in ["builtins", "code-mode", "native-v3"] {
+        assert_eq!(
+            default.lines().any(|r| r.starts_with("hya-relay-host ")),
+            package == "hya-server",
+            "only the server attaches the relay by default",
+        );
+        let selections = ["builtins", "code-mode", "native-v3"]
+            .into_iter()
+            .chain((package == "hya-server").then_some("relay"));
+        for feature in selections {
             let selected = dependency_tree(
                 package,
                 &[
@@ -484,6 +492,9 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
                 ("native-v3", "hya-native-v3-host"),
                 ("native-v3", "hya-native-v3-transport"),
                 ("native-v3", "hya-native-v3-wire"),
+                ("relay", "hya-relay-host"),
+                ("relay", "hya-relay-profiles"),
+                ("relay", "hya-relay-net"),
             ] {
                 let included = selected
                     .lines()
@@ -512,6 +523,9 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
                         | "hya-abi-v3-conformance"
                         | "hya-code-mode"
                         | "hya-builtins"
+                        | "hya-relay-host"
+                        | "hya-relay-profiles"
+                        | "hya-relay-net"
                         | "rquickjs"
                         | "rquickjs-sys"
                 ) && !name.starts_with("oxc_"),

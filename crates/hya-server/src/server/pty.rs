@@ -13,11 +13,25 @@ use tokio::{
     sync::{RwLock, broadcast, oneshot},
 };
 
-pub(super) struct Owner {
-    pub(super) grant: String,
-    pub(super) revision: u64,
-    pub(super) session: String,
-    pub(super) revoked: tokio_util::sync::CancellationToken,
+pub(super) enum Owner {
+    Local,
+    #[cfg(feature = "relay")]
+    Visitor {
+        grant: String,
+        revision: u64,
+        session: String,
+        revoked: tokio_util::sync::CancellationToken,
+    },
+}
+
+impl Owner {
+    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
+        match self {
+            Self::Local => None,
+            #[cfg(feature = "relay")]
+            Self::Visitor { revoked, .. } => Some(revoked.clone()),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,7 +67,7 @@ struct PtyRuntime {
     tickets: BTreeMap<String, (String, Instant)>,
 }
 struct PtySession {
-    owner: Option<Owner>,
+    owner: Owner,
     id: String,
     command: String,
     cwd: String,
@@ -96,6 +110,7 @@ impl PtySession {
     }
 }
 impl PtyState {
+    #[cfg(feature = "relay")]
     pub(super) async fn visitor_session(
         &self,
         id: &str,
@@ -104,11 +119,15 @@ impl PtyState {
         ticket: Option<&str>,
     ) -> Option<String> {
         let mut rt = self.0.write().await;
-        let owner = rt.sessions.get(id)?.owner.as_ref()?;
-        if owner.grant != grant || owner.revision != revision {
-            return None;
-        }
-        let session = owner.session.clone();
+        let session = match &rt.sessions.get(id)?.owner {
+            Owner::Visitor {
+                grant: g,
+                revision: r,
+                session,
+                ..
+            } if g == grant && *r == revision => session.clone(),
+            _ => return None,
+        };
         if let Some(ticket) = ticket
             && !rt.take_ticket(id, ticket)
         {
@@ -207,7 +226,7 @@ impl PtyState {
         child: Child,
         command: String,
         cwd: String,
-        owner: Option<Owner>,
+        owner: Owner,
         closed: impl Future<Output = ()> + Send + 'static,
         on_exit: impl FnOnce(String) -> F + Send + 'static,
     ) -> Result<pb::PtySession, &'static str> {
@@ -223,7 +242,6 @@ impl PtyState {
         let mut rt = self.0.write().await;
         rt.next += 1;
         let id = format!("pty_{:x}", rt.next);
-        let revocation = owner.as_ref().map(|o| o.revoked.clone());
         let sess = PtySession {
             owner,
             id: id.clone(),
@@ -237,6 +255,7 @@ impl PtyState {
             cursor: 0,
             output: broadcast::channel(256).0,
         };
+        let revocation = sess.owner.revocation();
         let pb_sess = sess.pb();
         rt.sessions.insert(id.clone(), sess);
         drop(rt);

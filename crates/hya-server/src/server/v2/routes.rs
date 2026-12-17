@@ -5,7 +5,9 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, patch, post, put};
 
-use super::{catalog, convert, core, extra, logins, mcp, remote, settings, updates};
+#[cfg(feature = "relay")]
+use super::remote;
+use super::{catalog, convert, core, extra, logins, mcp, settings, updates};
 use crate::server::{AppState, SharedState, runtime};
 
 // Erase the function type before Axum builds its service stack. Each endpoint
@@ -22,7 +24,25 @@ impl axum::handler::Handler<(), SharedState> for Endpoint {
     }
 }
 
+// Preserve the exact management routes in local-only builds. Local clients
+// get a capability error and requests from other origins remain forbidden.
+#[cfg(not(feature = "relay"))]
+async fn unavailable(req: Request) -> super::V2Error {
+    match super::access::require_local_owner(req.extensions(), req.headers()) {
+        Ok(()) => super::V2Error::failed_precondition("relay transport is disabled"),
+        Err(e) => e,
+    }
+}
+
 macro_rules! routes {
+    (@arg remote_access, $verb:ident, $handler:expr) => {{
+        #[cfg(feature = "relay")]
+        let endpoint = routes!(@arg $verb, $handler);
+        #[cfg(not(feature = "relay"))]
+        let endpoint = routes!(@arg $verb, unavailable);
+        endpoint
+    }};
+    (@arg $group:ident, $verb:ident, $handler:expr) => { routes!(@arg $verb, $handler) };
     (@arg layer, $layer:expr) => { $layer };
     (@arg merge, $router:expr) => { $router };
     (@arg $verb:ident, $handler:expr) => {
@@ -31,7 +51,7 @@ macro_rules! routes {
     ($($group:ident { $($p:expr => $m:ident($h:path)$(.$v:ident($a:expr))*;)+ })+) => {{
         $(
             fn $group(mut r: Router<SharedState>) -> Router<SharedState> {
-                $(r = r.route($p, $m(routes!(@arg $m, $h))$(.$v(routes!(@arg $v, $a)))*);)+
+                $(r = r.route($p, $m(routes!(@arg $group, $m, $h))$(.$v(routes!(@arg $group, $v, $a)))*);)+
                 r
             }
         )+
@@ -48,7 +68,10 @@ async fn admit_http(State(app): State<AppState>, mut req: Request, next: Next) -
         return err.into_response();
     }
     req.extensions_mut().insert(app.handlers.clone());
-    remote::guard(&app.state, req, next).await
+    #[cfg(feature = "relay")]
+    return remote::guard(&app.state, req, next).await;
+    #[cfg(not(feature = "relay"))]
+    next.run(req).await
 }
 
 /// Build the full HTTP app: `/v2` routes behind the Host/browser admission guard.
@@ -191,11 +214,11 @@ fn routes() -> Router<SharedState> {
             "/v2/remote/grants/{id}" => patch(remote::update).delete(remote::revoke);
             "/v2/remote/devices/{id}" => delete(remote::revoke_device);
             "/v2/remote/revoke-all" => post(remote::revoke_all);
-            "/v2/relay/connect" => post(ex::relay_connect);
-            "/v2/relay/disconnect" => post(ex::relay_disconnect);
-            "/v2/relay/status" => get(ex::relay_status);
-            "/v2/relay/link" => get(ex::relay_link);
-            "/v2/relay/rotate" => post(ex::relay_rotate);
+            "/v2/relay/connect" => post(remote::relay_connect);
+            "/v2/relay/disconnect" => post(remote::relay_disconnect);
+            "/v2/relay/status" => get(remote::relay_status);
+            "/v2/relay/link" => get(remote::relay_link);
+            "/v2/relay/rotate" => post(remote::relay_rotate);
         }
         acp_routes {
             core::ACP_SESSION_DEFAULTS_PATH => post(core::acp_session_defaults);

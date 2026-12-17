@@ -10,10 +10,12 @@ pub(super) mod grpc;
 pub(super) mod http_unary;
 mod logins;
 mod mcp;
+#[cfg(feature = "relay")]
 pub(crate) mod remote;
 pub(super) mod routes;
 mod settings;
 mod updates;
+#[cfg(feature = "relay")]
 mod visitor_sandbox;
 
 use std::collections::BTreeMap;

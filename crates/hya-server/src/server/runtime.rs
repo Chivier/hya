@@ -34,6 +34,7 @@ use crate::engine::{
     AgentSpec, DRAIN_DEADLINE, SessionActivity, SessionActivityObserver, SessionEngine,
     TurnDrainReport,
 };
+#[cfg(feature = "relay")]
 use crate::server::relay_host::RelayHost;
 use crate::server::{
     ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock, str_enum, with_lock,
@@ -415,6 +416,9 @@ fn check_host(
     grpc: bool,
 ) -> Result<Option<String>, String> {
     let relay = Origin::of(ext) == Origin::Relay;
+    if relay && !cfg!(feature = "relay") {
+        return Err("relay transport is disabled".into());
+    }
     // No browser may drive the daemon (no CORS, no token): any web page can reach loopback.
     if !grpc && is_browser(h, relay) {
         return Err("request refused: browser requests are not accepted".into());
@@ -981,6 +985,7 @@ pub struct ServerState {
     pub(crate) session_list: broadcast::Sender<SessionListNotice>,
     pub(crate) busy_updates: mpsc::UnboundedSender<BusyUpdate>,
     pub(crate) busy_projects: Arc<ArcSwap<HashSet<ProjectId>>>,
+    #[cfg(feature = "relay")]
     pub(crate) relay: RelayHost,
     pub(crate) hosts: Arc<HostPolicy>,
     pub(crate) ephemeral_grace: EphemeralGrace,
@@ -1084,6 +1089,7 @@ impl AppState {
                 session_list: broadcast::channel(4096).0,
                 busy_updates,
                 busy_projects: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+                #[cfg(feature = "relay")]
                 relay: RelayHost::default(),
                 hosts: Arc::new(HostPolicy::loopback()),
                 ephemeral_grace: EphemeralGrace::default(),
@@ -1151,10 +1157,13 @@ impl AppStateBuilder {
         self.state.user_command_root = root;
         self
     }
+    #[cfg(feature = "relay")]
+    builder_with! {
+        pub fn with_relay_host(r: RelayHost) => relay = r;
+    }
     builder_with! {
         pub fn with_update_control(c: Arc<dyn UpdateControl>) => update_control = Some(c);
         pub fn with_allowed_hosts(h: HostPolicy) => hosts = Arc::new(h);
-        pub fn with_relay_host(r: RelayHost) => relay = r;
         pub fn with_scratch_root(r: impl Into<PathBuf>) => scratch_root = Some(r.into());
         pub fn with_ephemeral_grace(g: EphemeralGrace) => ephemeral_grace = g;
         pub fn with_user_settings(ctx: SettingsContext) => user_settings = Arc::new(OnceLock::from(ctx));
@@ -1485,12 +1494,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_text_host_policy_watchers_and_runs() {
+    #[cfg(feature = "relay")]
+    fn display_text_filters_terminal_escapes() {
         use super::super::display_text;
         assert_eq!(display_text("ok\tretry\nnext"), "ok\tretry\nnext");
         assert_eq!(display_text("\u{1b}[31mred\u{1b}[0m"), "red");
         assert_eq!(display_text("a\u{1b}]0;x\u{7}b\u{1b}]8;;u\u{1b}\\c"), "abc");
         assert_eq!(display_text("a\u{0}\u{7}\r\u{8}\u{7f}\u{9b}b"), "ab");
+    }
+
+    #[test]
+    fn display_text_host_policy_watchers_and_runs() {
         let p = HostPolicy::with_hosts(["Hya.Example.Lan.", "fe80::1"]).unwrap();
         assert!(
             p.allows("localhost:3250") && p.allows("HYA.EXAMPLE.LAN") && p.allows("[fe80::1]:80")

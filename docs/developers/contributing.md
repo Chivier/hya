@@ -119,8 +119,9 @@ also use the SQLite adapters.
 ### Selecting optional execution adapters
 
 Both `hya-app` and `hya-server` enable `builtins`, `native-v3` and
-`code-mode` by default. The CLI selects all three. To start with an
-empty base registry and no native or script adapter, disable the defaults
+`code-mode` by default. The server also enables `relay` for remote connections.
+The CLI selects all four. To start with an empty base registry and no native,
+script or relay adapter, disable the defaults
 on **both** dependencies. The host can still configure process plugins and
 MCP sources. Cargo unifies features, so verify each host as a separate root.
 
@@ -145,8 +146,16 @@ claims session ownership. Pure mode always excludes the code tool.
 A host without `native-v3` reports an unavailable native provider and rejects native
 bundle activation before loading a library. Process tools still read their
 declared effects through the bundle catalog's `tool-descriptors` feature.
-The server uses the application's feature selection and keeps the same HTTP
-and gRPC request policies. Exercise this build in isolation with
+The server forwards those three switches to the application. Set `relay` on
+`hya-server` independently to include the relay host, network and profiles.
+Without it, the server accepts local connections and handoffs and rejects
+streams marked as relay traffic. The existing `/v2/relay/` and `/v2/remote/`
+management endpoints still check for a local owner. Authorized requests return
+HTTP 409 (`failed_precondition`) or gRPC `FAILED_PRECONDITION`. Ordinary TCP
+listeners retain their configured host policy. Disabling the relay does not
+restrict a listener to the loopback interface.
+
+Exercise the smallest builds in isolation with
 `cargo test -p hya-app --no-default-features` and
 `cargo test -p hya-server --no-default-features` in separate invocations.
 

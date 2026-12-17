@@ -98,6 +98,9 @@ async fn independent_transports_share_only_the_supplied_application() -> anyhow:
         assert_eq!(health.instance_id, "standalone-host");
         assert_eq!(serde_json::to_value(&health)?, json);
 
+        #[cfg(not(feature = "relay"))]
+        check_local_only_transport(state).await?;
+
         let (status, json) = get(state, "/v2/bundle-registries").await?;
         assert_eq!(status, StatusCode::OK);
         let mut catalog = pb::catalog_client::CatalogClient::new(V2Grpc::new(state.clone()));
@@ -353,5 +356,60 @@ async fn read_only_version_control_is_shared_by_http_and_grpc() -> anyhow::Resul
     }
     service.drain(ShutdownReason::Stop, || {}).await;
     service.finish_shutdown().await?;
+    Ok(())
+}
+
+/// A local build still serves the management paths. A client can distinguish
+/// a missing adapter from a route typo. Local-owner checks still run first.
+#[cfg(not(feature = "relay"))]
+async fn check_local_only_transport(state: &AppState) -> anyhow::Result<()> {
+    use axum::extract::ConnectInfo;
+    use hya_server::server::Origin;
+    use std::net::SocketAddr;
+
+    let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+    for path in ["/v2/relay/status", "/v2/remote/status"] {
+        let (status, _) = get(state, path).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let request = Request::get(path)
+            .extension(peer)
+            .header("host", "localhost")
+            .body(Body::empty())?;
+        let response = router(state.clone()).oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let error: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(error["error"]["code"], "failed_precondition");
+        assert_eq!(error["error"]["message"], "relay transport is disabled");
+    }
+    let mut relay = pb::relay_control_client::RelayControlClient::new(V2Grpc::new(state.clone()));
+    let mut request = tonic::Request::new(pb::GetRelayStatusRequest::default());
+    request.extensions_mut().insert(peer);
+    request.metadata_mut().insert("host", "localhost".parse()?);
+    let error = relay
+        .get_relay_status(request)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("local-only server accepted a relay request"))?;
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+
+    // Even a valid host and loopback address cannot turn an explicitly
+    // remote stream into a local session when the adapter is missing.
+    let request = Request::get("/v2/health")
+        .extension(peer)
+        .extension(Origin::Relay)
+        .header("host", "localhost")
+        .body(Body::empty())?;
+    let response = router(state.clone()).oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut client = pb::process_client::ProcessClient::new(V2Grpc::new(state.clone()));
+    let mut request = tonic::Request::new(pb::GetHealthRequest::default());
+    request.extensions_mut().insert(Origin::Relay);
+    let error = client
+        .get_health(request)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("local-only server accepted a relay request"))?;
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
     Ok(())
 }

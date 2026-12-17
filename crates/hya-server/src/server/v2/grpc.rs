@@ -98,7 +98,11 @@ impl Binding {
         B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Into<axum::BoxError> + Send,
     {
+        if !cfg!(feature = "relay") && Origin::of(req.extensions()) == Origin::Relay {
+            return Status::permission_denied("relay transport is disabled").into_http();
+        }
         let path = req.uri().path();
+        #[cfg(feature = "relay")]
         if let Some(p) = req.extensions().get::<super::remote::Principal>()
             && !p.valid()
         {
@@ -110,12 +114,10 @@ impl Binding {
         fn mk<C: Codec>(codec: C, lim: Option<usize>) -> Grpc<C> {
             Grpc::new(codec).apply_max_message_size_config(lim, None)
         }
+        #[cfg(feature = "relay")]
         // The visitor unary path intentionally skips the local fast paths:
         // re-use the typed HTTP scope checks and response projection.
-        if req
-            .extensions()
-            .get::<super::remote::Principal>()
-            .is_some_and(|p| !p.owner())
+        if super::remote::visiting_peer(req.extensions()).is_some()
             && !matches!(
                 path,
                 "/hya.v2.Events/StreamSessionEvents"
@@ -188,11 +190,8 @@ impl Binding {
         req: GrpcRequest<pb::WaitTurnRequest>,
     ) -> Result<GrpcResponse<pb::TurnInfo>, Status> {
         self.admit_call(&Call::of(&req))?;
-        if let Some(p) = req
-            .extensions()
-            .get::<super::remote::Principal>()
-            .filter(|p| !p.owner())
-        {
+        #[cfg(feature = "relay")]
+        if let Some(p) = super::remote::visiting_peer(req.extensions()) {
             super::remote::visitor::authorize_session(&self.state, p, &req.get_ref().session)
                 .await
                 .map_err(|e| e.grpc_status())?;
@@ -339,13 +338,9 @@ impl Binding {
         self: Arc<Self>,
         req: GrpcRequest<pb::StreamSessionEventsRequest>,
     ) -> Result<GrpcResponse<BoxStream<pb::StreamFrame>>, Status> {
-        let visitor = req
-            .extensions()
-            .get::<super::remote::Principal>()
-            .filter(|p| !p.owner())
-            .cloned();
-        let r = req.into_inner();
-        if let Some(p) = visitor {
+        #[cfg(feature = "relay")]
+        if let Some(p) = super::remote::visiting_peer(req.extensions()).cloned() {
+            let r = req.into_inner();
             if r.include_descendants {
                 return Err(Status::permission_denied("remote access denied"));
             }
@@ -360,6 +355,7 @@ impl Binding {
             .map_err(|e| e.grpc_status())?;
             return Ok(GrpcResponse::new(Box::pin(stream.map(Ok))));
         }
+        let r = req.into_inner();
         let session = r
             .session
             .parse::<SessionId>()
@@ -398,13 +394,9 @@ impl Binding {
         self: Arc<Self>,
         req: GrpcRequest<pb::StreamGlobalEventsRequest>,
     ) -> Result<GrpcResponse<BoxStream<pb::StreamFrame>>, Status> {
-        let visitor = req
-            .extensions()
-            .get::<super::remote::Principal>()
-            .filter(|p| !p.owner())
-            .cloned();
-        let r = req.into_inner();
-        if let Some(p) = visitor {
+        #[cfg(feature = "relay")]
+        if let Some(p) = super::remote::visiting_peer(req.extensions()).cloned() {
+            let r = req.into_inner();
             let stream = super::remote::visitor::frames(
                 self.state.clone(),
                 p,
@@ -416,6 +408,7 @@ impl Binding {
             .map_err(|e| e.grpc_status())?;
             return Ok(GrpcResponse::new(Box::pin(stream.map(Ok))));
         }
+        let r = req.into_inner();
         Ok(self.boxed_frames(
             StreamScope::Global {
                 interactions_only: r.interactions_only,
@@ -429,11 +422,8 @@ impl Binding {
         req: GrpcRequest<tonic::Streaming<pb::PtyClientFrame>>,
     ) -> Result<GrpcResponse<BoxStream<pb::PtyServerFrame>>, Status> {
         use {pb::pty_client_frame::Frame as F, pb::pty_server_frame::Frame as Out};
-        let visitor = req
-            .extensions()
-            .get::<super::remote::Principal>()
-            .filter(|p| !p.owner())
-            .cloned();
+        #[cfg(feature = "relay")]
+        let visitor = super::remote::visiting_peer(req.extensions()).cloned();
         let mut client = req.into_inner();
         let first = tokio::select! {
             biased;
@@ -446,6 +436,7 @@ impl Binding {
             Some(Ok(pb::PtyClientFrame {
                 frame: Some(F::Attach(a)),
             })) => {
+                #[cfg(feature = "relay")]
                 if let Some(p) = &visitor {
                     super::remote::visitor::authorize_pty(&self.state, p, &a.id, Some(&a.token))
                         .await
@@ -544,6 +535,7 @@ impl Decoder for RawCodec {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Call {
+    #[cfg(feature = "relay")]
     principal: Option<super::remote::Principal>,
     relay: bool,
     peer: Option<SocketAddr>,
@@ -576,6 +568,7 @@ impl Call {
             }
         }
         Self {
+            #[cfg(feature = "relay")]
             principal: ext.get::<super::remote::Principal>().cloned(),
             relay: Origin::of(ext) == Origin::Relay,
             peer: ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0),
@@ -586,6 +579,7 @@ impl Call {
         for (k, v) in &self.headers {
             req.headers_mut().insert(k, v.clone());
         }
+        #[cfg(feature = "relay")]
         if let Some(p) = &self.principal {
             req.extensions_mut().insert(p.clone());
         }

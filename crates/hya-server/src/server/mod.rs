@@ -5,9 +5,11 @@ pub use assembly::ServerRuntime;
 mod error;
 pub use error::ApiError;
 mod pty;
+#[cfg(feature = "relay")]
 pub use hya_relay_host::relay_host;
 mod runtime;
 mod transport;
+#[cfg(feature = "relay")]
 pub use hya_relay_host::display_text;
 pub use transport::{ActiveServerConns, ServeOutcome};
 pub use transport::{Server, build};
@@ -18,6 +20,7 @@ pub use crate::app::bundle_control::{BundleControlError, BundleListing};
 pub use crate::app::bundle_runtime::commands_from_bundles;
 pub(crate) use crate::app::control::EmptyMcpControl;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
+#[cfg(feature = "relay")]
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
 pub use runtime::{

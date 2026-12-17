@@ -1,8 +1,9 @@
 //! Route ownership and connection handling for TCP, handoff and relay streams.
+use super::{AppState, V2Grpc, runtime::GrpcHostGuard};
+#[cfg(feature = "relay")]
 use super::{
-    AppState, Origin, V2Grpc,
+    Origin,
     relay_host::{StreamService, TunnelIo, remote::Principal},
-    runtime::GrpcHostGuard,
 };
 use crate::app::tasks::cancel_and_join;
 use axum::{
@@ -12,6 +13,7 @@ use axum::{
     http::{Extensions, HeaderValue, header},
     response::Response,
 };
+#[cfg(feature = "relay")]
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -220,6 +222,7 @@ impl Server {
     }
 }
 
+#[cfg(feature = "relay")]
 impl From<&Server> for std::sync::Weak<dyn StreamService> {
     fn from(server: &Server) -> Self {
         let service: Arc<dyn StreamService> = server.0.clone();
@@ -227,6 +230,7 @@ impl From<&Server> for std::sync::Weak<dyn StreamService> {
     }
 }
 
+#[cfg(feature = "relay")]
 impl StreamService for Routes {
     fn serve(
         self: Arc<Self>,

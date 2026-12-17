@@ -63,6 +63,7 @@ through_application!(
     hya_api::cursor::InvalidCursor,
 );
 
+#[cfg(feature = "relay")]
 impl From<super::relay_host::RelayHostError> for ApiError {
     fn from(err: super::relay_host::RelayHostError) -> Self {
         use super::relay_host::RelayHostError as E;

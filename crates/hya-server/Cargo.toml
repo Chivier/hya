@@ -13,7 +13,8 @@ version-reference = "hya"
 workspace = true
 
 [features]
-default = ["builtins", "native-v3", "code-mode"]
+default = ["builtins", "native-v3", "code-mode", "relay"]
+relay = ["dep:hya-relay-host", "dep:rustix", "dep:tempfile"]
 builtins = ["hya-app/builtins"]
 code-mode = ["hya-app/code-mode"]
 native-v3 = ["hya-app/native-v3"]
@@ -33,7 +34,7 @@ hya-domain.workspace = true
 hya-engine = { workspace = true }
 hya-handoff.workspace = true
 hya-install-layout.workspace = true
-hya-relay-host.workspace = true
+hya-relay-host = { workspace = true, optional = true }
 hya-session.workspace = true
 hya-tool-runtime.workspace = true
 hya-version = { workspace = true }
@@ -42,11 +43,11 @@ hyper-util = { workspace = true }
 libc = { workspace = true }
 prost = { workspace = true }
 reqwest = { workspace = true }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 tokio = { workspace = true, features = ["process"] }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
@@ -54,3 +55,6 @@ tonic = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

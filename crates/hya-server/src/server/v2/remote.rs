@@ -1,6 +1,8 @@
 //! Paired access is an extension of authenticated I/O. A header alone must
 //! never manufacture a principal or turn a legacy relay into a local owner.
-use super::access::{denied, failure, manager, require_local_owner};
+mod access;
+use self::access::{denied, failure, manager};
+use super::access::require_local_owner;
 use super::{Json, V2Error, V2Res, core, ep, parse_project};
 pub(super) use crate::server::relay_host::remote::Principal;
 use crate::server::{ServerState, SharedState};
@@ -11,6 +13,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hya_api::{error::Code, v2 as pb};
+
+pub(super) fn visiting_peer(ext: &Extensions) -> Option<&Principal> {
+    ext.get::<Principal>().filter(|p| !p.owner())
+}
 
 fn empty() -> V2Res<pb::RemoteEmpty> {
     Ok(Json(pb::RemoteEmpty {}))
@@ -194,5 +200,31 @@ pub(super) async fn update(
     r.id = id;
     Ok(Json(manager(&st)?.update(r).await.map_err(failure)?))
 }
+
+// Local owners also control legacy relay links on the same management routes.
+macro_rules! relay_ep {
+    ($fn:ident($st:ident $(, $req:ident: $Req:ty)?) -> $Resp:ty $body:block) => {
+        pub(super) async fn $fn(
+            State($st): State<SharedState>,
+            ext: Extensions,
+            h: HeaderMap,
+            $(Json($req): Json<$Req>,)?
+        ) -> V2Res<$Resp> {
+            require_local_owner(&ext, &h)?;
+            Ok(Json($body))
+        }
+    };
+}
+relay_ep!(relay_status(st) -> pb::RelayStatus { st.relay.status().into() });
+relay_ep!(relay_disconnect(st, _r: pb::DisconnectRelayRequest) -> pb::RelayStatus {
+    st.relay.control().disconnect().await
+});
+relay_ep!(relay_link(st) -> pb::RelayLinkResponse { st.relay.control().link()? });
+relay_ep!(relay_rotate(st, _r: pb::RotateRelayKeyRequest) -> pb::RelayLinkResponse {
+    st.relay.control().rotate().await?
+});
+relay_ep!(relay_connect(st, req: pb::ConnectRelayRequest) -> pb::ConnectRelayResponse {
+    st.relay.control().connect(req).await?
+});
 
 pub(super) mod visitor;

@@ -1,7 +1,7 @@
 //! Every visitor operation starts here, including the gRPC binding's unary
 //! requests. Scope is resolved on the host; unrecognised operations are denied.
-use super::super::access::{Scope, denied, failure, manager, missing};
 use super::Principal;
+use super::access::{Scope, denied, failure, manager, missing};
 use crate::server::{
     ServerState, SharedState,
     v2::{self, Json, QMap, V2Error, catalog, convert, core, extra, parse_session, query_request},
@@ -195,6 +195,39 @@ pub(in crate::server::v2) async fn authorize_session(
 ) -> Result<(), V2Error> {
     Scope::load(st, p).await?.check(st, id).await
 }
+async fn visitor_pty(
+    st: SharedState,
+    session: String,
+    cwd: std::path::PathBuf,
+    p: &Principal,
+) -> v2::V2Res<pb::PtySession> {
+    let mut sandbox = v2::visitor_sandbox::Sandbox::prepare(cwd.clone())
+        .await
+        .map_err(|_| V2Error::failed_precondition("visitor sandbox unavailable"))?;
+    if !p.valid() || !p.grant().allow_shell {
+        return Err(denied());
+    }
+    let owner = crate::server::pty::Owner::Visitor {
+        grant: p.grant().id.clone(),
+        revision: p.grant().revision,
+        session,
+        revoked: p.cancellation(),
+    };
+    let child = sandbox
+        .command
+        .spawn()
+        .map_err(|e| V2Error::internal(e.to_string()))?;
+    extra::register_pty(
+        st,
+        "/bin/bash".into(),
+        cwd.to_string_lossy().into_owned(),
+        child,
+        owner,
+        sandbox,
+    )
+    .await
+}
+
 pub(in crate::server::v2) async fn authorize_pty(
     st: &ServerState,
     p: &Principal,
@@ -254,9 +287,7 @@ pub(super) async fn dispatch(
             {
                 return Err(denied());
             }
-            return Ok(extra::visitor_pty(st.clone(), id, wd, &p)
-                .await?
-                .into_response());
+            return Ok(visitor_pty(st.clone(), id, wd, &p).await?.into_response());
         }
         ("GET" | "PUT" | "DELETE", ["pty", id])
         | ("POST", ["pty", id, "connect-token"])

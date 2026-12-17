@@ -1,4 +1,4 @@
-//! `/v2` interactions, messages, bundle APIs, PTY runtime+WS, and relay control.
+//! `/v2` interactions, messages, bundle APIs, and PTY runtime+WS.
 
 use hya_session::store::application::with_interactive_reads;
 use std::collections::BTreeSet;
@@ -12,7 +12,7 @@ use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use hya_api::error::Code;
@@ -29,9 +29,7 @@ use crate::server::message_cache::MessagesQueryKey;
 use crate::server::{ServerState, SharedState};
 use crate::tool::permission_batch::GrantId;
 
-use super::access::require_local_owner;
 use super::convert::{message as msg_info, session_grant, to_pb_value, todo_list};
-use super::visitor_sandbox::Sandbox;
 use super::{Json, QMap, V2Error, V2Res, drain, ep, paginate, parse_session, scope_directory};
 
 // --- Interactions & Grants ---
@@ -663,66 +661,18 @@ pub(super) async fn create_pty(
         req.shell
     };
     std::fs::create_dir_all(&cwd).map_err(|e| V2Error::internal(e.to_string()))?;
-    start_pty(st, command, cwd, None).await
+    let child = crate::server::pty::spawn_local(&command, &cwd)
+        .map_err(|e| V2Error::internal(e.to_string()))?;
+    register_pty(st, command, cwd, child, Owner::Local, ()).await
 }
-pub(super) async fn visitor_pty(
-    st: SharedState,
-    session: String,
-    cwd: std::path::PathBuf,
-    p: &crate::server::relay_host::remote::Principal,
-) -> V2Res<pb::PtySession> {
-    let sandbox = Sandbox::prepare(cwd.clone())
-        .await
-        .map_err(|_| V2Error::failed_precondition("visitor sandbox unavailable"))?;
-    if !p.valid() || !p.grant().allow_shell {
-        return Err(V2Error::new(Code::PermissionDenied, "remote access denied"));
-    }
-    let owner = VisitorPty {
-        grant: p.grant().id.clone(),
-        revision: p.grant().revision,
-        session,
-        revoked: p.cancellation(),
-        sandbox,
-    };
-    start_pty(
-        st,
-        "/bin/bash".into(),
-        cwd.to_string_lossy().into_owned(),
-        Some(owner),
-    )
-    .await
-}
-struct VisitorPty {
-    grant: String,
-    revision: u64,
-    session: String,
-    revoked: tokio_util::sync::CancellationToken,
-    sandbox: Sandbox,
-}
-async fn start_pty(
+pub(super) async fn register_pty(
     st: SharedState,
     command: String,
     cwd: String,
-    mut visitor: Option<VisitorPty>,
+    child: tokio::process::Child,
+    owner: Owner,
+    workspace: impl Send + 'static,
 ) -> V2Res<pb::PtySession> {
-    let result = if let Some(v) = visitor.as_mut() {
-        v.sandbox.command.spawn()
-    } else {
-        crate::server::pty::spawn_local(&command, &cwd)
-    };
-    let child = result.map_err(|e| V2Error::internal(e.to_string()))?;
-    let (owner, workspace) = match visitor {
-        Some(v) => (
-            Some(Owner {
-                grant: v.grant,
-                revision: v.revision,
-                session: v.session,
-                revoked: v.revoked,
-            }),
-            Some(v.sandbox),
-        ),
-        None => (None, None),
-    };
     // Keep the private working copy alive through process exit. The drain
     // client can change during handoff, so look it up only at exit.
     let drain = st.drain.clone();
@@ -842,30 +792,3 @@ async fn pty_ws_loop(st: SharedState, id: String, cursor: Option<i64>, sock: Web
     }
     let _ = tx.send(Message::Close(None)).await;
 }
-
-// --- Relay Control ---
-
-macro_rules! relay_ep {
-    ($fn:ident($st:ident $(, $req:ident: $Req:ty)?) -> $Resp:ty $body:block) => {
-        pub(super) async fn $fn(
-            State($st): State<SharedState>,
-            ext: Extensions,
-            h: HeaderMap,
-            $(Json($req): Json<$Req>,)?
-        ) -> V2Res<$Resp> {
-            require_local_owner(&ext, &h)?;
-            Ok(Json($body))
-        }
-    };
-}
-relay_ep!(relay_status(st) -> pb::RelayStatus { st.relay.status().into() });
-relay_ep!(relay_disconnect(st, _r: pb::DisconnectRelayRequest) -> pb::RelayStatus {
-    st.relay.control().disconnect().await
-});
-relay_ep!(relay_link(st) -> pb::RelayLinkResponse { st.relay.control().link()? });
-relay_ep!(relay_rotate(st, _r: pb::RotateRelayKeyRequest) -> pb::RelayLinkResponse {
-    st.relay.control().rotate().await?
-});
-relay_ep!(relay_connect(st, req: pb::ConnectRelayRequest) -> pb::ConnectRelayResponse {
-    st.relay.control().connect(req).await?
-});
