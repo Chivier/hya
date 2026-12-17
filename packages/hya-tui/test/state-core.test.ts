@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from "bun:test"
 import { createRevertController, createTurnRunner } from "../src/app/controller"
 import { HttpError, type HyaClient, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
-import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, endsRoundRetry, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, roundRetryOf, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
 
 describe("TranscriptOverlay and streaming projection merge", () => {
   test("merges live deltas over persisted messages and prunes once projection finishes", () => {
@@ -206,6 +206,17 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(formatElapsed(5000)).toBe("0:05")
     expect(activityText(store.state)).toBeTruthy()
     expect(workingLineText(store.state, Date.now())).toContain("0:05")
+
+    const now = Date.now(), ev = { seq: "9", session: "s1", extensionEvent: { sessionId: "s1", bundle: "hya/engine", kind: "round_retry", payload: { message: "m1", attempt: 2, max_attempts: 8, wait_ms: 10000, error: "transport: connection refused\nbody" } } }
+    const retry = roundRetryOf(ev, now)!
+    expect(retry).toEqual({ session: "s1", attempt: 2, maxAttempts: 8, retryAt: now + 10000, error: "transport: connection refused\nbody" })
+    expect(roundRetryOf({ ...ev, extensionEvent: { ...ev.extensionEvent, bundle: "hya/compaction" } }, now)).toBeUndefined()
+    store.set("roundRetry", retry)
+    expect(workingLineText(store.state, now)).toContain("Retrying in 0:10 (attempt 2/8) · transport: connection refused · Esc")
+    expect(workingLineText(store.state, now + 11000)).toContain("· Retrying (attempt 2/8)")
+    expect(endsRoundRetry({ session: "s1", partStarted: { message: "m1", part: "p", kind: "text" } }, retry)).toBe(true)
+    expect(endsRoundRetry({ session: "s2", messageFinished: { message: "m2" } }, retry)).toBe(false)
+    expect(endsRoundRetry(ev, retry)).toBe(false)
 
     const lines = startupLines(
       {

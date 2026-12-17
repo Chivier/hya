@@ -333,4 +333,14 @@ Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](nati
 
 Durable domain events emitted by bundles stream inside `StreamEvent.extensionEvent` (`{ sessionId, bundle, kind, payload }`), while each bundle's folded `ProjectionReducer` snapshot is returned on `SessionInfo.extensions["<bundle-id>"]` (accessible via `mirror.extension("hya/workflow")` in Rust).
 
+The engine itself emits one extension event, under bundle `hya/engine`. Kind
+`round_retry` records that a model round failed with a transient provider error
+and will be sent again. Its payload is
+`{ message, attempt, max_attempts, wait_ms, error }`: the assistant message
+whose round is retried, the 1-based retry number, the retries allowed for the
+turn, the wait before the round is sent again, and the provider error (at most
+500 characters). The retry has ended once the session starts a new part or
+finishes the message. In Rust, read it with
+`hya_engine::core_kernel::kernel::round_retry::RoundRetry::parse`.
+
 Explore every message, query parameter, and enum in the **[Full `hya.v2` API Reference](../protocol/api-reference.md)** and **[OpenAPI 3.1 Schema](../protocol/openapi.json)**.

@@ -492,6 +492,47 @@ impl Asks {
     }
 }
 
+/// The stderr line for a model round the engine will retry, so a text-mode
+/// run that waits on provider retries does not look stuck.
+fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
+    use hya_engine::core_kernel::kernel::round_retry::RoundRetry;
+    let Event::Extension {
+        session: s,
+        bundle,
+        kind,
+        payload,
+    } = &env.event
+    else {
+        return None;
+    };
+    let r = RoundRetry::parse(bundle, kind, payload).filter(|_| *s == session)?;
+    Some(if r.error.is_empty() {
+        format!("hya: {}", r.summary())
+    } else {
+        format!("hya: {}: {}", r.summary(), r.error)
+    })
+}
+
+/// Prints retry lines for `session` from the live bus until aborted.
+fn print_retries(
+    mut rx: broadcast::Receiver<Envelope>,
+    session: SessionId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(e) => {
+                    if let Some(l) = retry_line(&e, session) {
+                        eprintln!("{l}");
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
 async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>, u64)> {
     let r = sdk.list_raw_events(id, since).await.map_err(sdk_err)?;
     let envs = r
@@ -568,6 +609,12 @@ async fn routed_exec(
     let mut sigs = Signals::install()?;
     let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
     let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
+    // Text mode reports only this run's retries, not a resumed session's history.
+    let mut retries_since = if json {
+        None
+    } else {
+        replay_remote(&sdk, &id, 0).await.ok().map(|(_, next)| next)
+    };
     let info = loop {
         if let Some(p) = printer.as_mut() {
             let (envs, next) = replay_remote(&sdk, &id, since).await?;
@@ -576,6 +623,13 @@ async fn routed_exec(
             }
             p.out.flush()?;
             since = next;
+        } else if let Some(from) = retries_since
+            && let Ok((envs, next)) = replay_remote(&sdk, &id, from).await
+        {
+            for l in envs.iter().filter_map(|e| retry_line(e, sid)) {
+                eprintln!("{l}");
+            }
+            retries_since = Some(next);
         }
         asks.reject_pending(&sdk).await;
         tokio::select! {
@@ -815,12 +869,17 @@ async fn cmd_exec(
                 tx,
             )
         });
+        let retries = (output == ExecOutput::Transcript)
+            .then(|| print_retries(eng.bus().subscribe(), session));
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
             .run_work(&mut sigs, &cancel, || {
                 run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt)
             })
             .await;
+        if let Some(t) = retries {
+            t.abort();
+        }
         let stopped = stop.is_some();
         sigs.guard_drain(&es, stopped, shutdown_background_jobs)
             .await;

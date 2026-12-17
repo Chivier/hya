@@ -42,6 +42,13 @@ hya --db ./ci-review.db exec -c "Fix the first failure and re-run the test"
 hya exec --ephemeral - < prompt.md
 ```
 
+If a model request fails with a transient error, such as a refused connection,
+`hya exec` prints `hya: Model request failed; retrying in 10s (attempt 2 of 8): <error>`
+to stderr before each retry. With `--json`, the same retry appears as a
+`hya/engine` `round_retry` extension event in the stream. A provider error that
+cannot succeed on retry ends the run with a nonzero status and the provider's
+message.
+
 You can also bound total wall-clock execution time with `--time-budget <SECS>`, which injects wrap-up notices before the deadline and caps individual `bash` calls so a hung command cannot stall a CI runner:
 
 ```sh
