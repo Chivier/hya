@@ -241,6 +241,12 @@ Unstable ACP interfaces may change upstream.
 
 ### Background work and the end of a prompt
 
+If a turn is already running when you submit a prompt, ACP retries while it
+runs. If that turn is waiting for a permission or question, ACP returns
+`-32010` (session busy) without submitting your prompt. This can happen after
+reconnecting or when a service wakes the session. Answer the request in the
+original client or open the same session in the Hya TUI, then retry your prompt.
+
 A turn can leave work running after the model's last reply: a finite
 [background job](../reference/tools-and-bundles.md#background-jobs) (`bash` with
 `background: true`), or subagents. When that work finishes, hya runs a wake-up
