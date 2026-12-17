@@ -12,7 +12,7 @@ use super::control::ApiError;
 use crate::app::auth;
 use crate::app::config::{
     ConfigEditError as CE, DiscoverMode as DM, DiscoveryResult, ModelEntryOverride,
-    PendingCatalogDiscovery, ProviderRebuild, SavedProviderKey, active_config_path, models_path,
+    PendingCatalogDiscovery, ProviderRebuild, SavedProviderKey, models_path,
     provider_declarations_at, provider_model_references_at, rebuild_providers_at,
     refresh_pending_catalogs, remove_model_entry, remove_provider_entry, require_endpoint,
     set_model_entry, store_discovery, str_enum, unknown_kind, update_pending,
@@ -20,14 +20,14 @@ use crate::app::config::{
 };
 use crate::app::provider_login::{AfterLogin, LoginError, LoginSnapshot, LoginStart};
 use crate::app::provider_registry::ProviderKinds;
-use crate::engine::SessionEngine;
 
 type ApiRes<T> = Result<T, ApiError>;
 
+mod engine;
 mod publication;
 mod state;
-pub use state::ProviderManager;
 use state::{ModelsRev, ProviderState};
+pub use state::{ProviderCatalogHost, ProviderManager, PublishedProviders};
 
 impl ModelsRev {
     fn read(config_file: &Path) -> anyhow::Result<Self> {
@@ -107,19 +107,16 @@ pub async fn persist_provider_upsert(
 }
 
 impl ProviderManager {
+    /// Manage one configuration file using a host's own provider catalog.
     #[must_use]
-    pub fn new(engine: Arc<SessionEngine>, kinds: Arc<ProviderKinds>) -> Self {
-        Self::for_config(engine, kinds, active_config_path())
-    }
-
-    pub(super) fn for_config(
-        engine: Arc<SessionEngine>,
+    pub fn with_host(
+        host: Arc<dyn ProviderCatalogHost>,
         kinds: Arc<ProviderKinds>,
         config_file: PathBuf,
     ) -> Self {
         Self {
             state: Arc::new(ProviderState {
-                engine,
+                host,
                 kinds: Arc::new(ArcSwap::from(kinds)),
                 lock: tokio::sync::Mutex::new(ModelsRev::read(&config_file).ok()),
                 config_file,
@@ -176,13 +173,13 @@ impl ProviderManager {
         mode: DM,
         kinds: &ProviderKinds,
     ) -> anyhow::Result<ProviderRebuild> {
-        let s = self.state.engine.provider_snapshot();
+        let s = self.state.host.snapshot();
         rebuild_providers_at(
             &self.state.config_file,
             ids,
             mode,
-            s.catalog(),
-            s.router(),
+            s.catalog.as_ref(),
+            s.router.as_ref(),
             kinds,
         )
         .await
@@ -204,11 +201,13 @@ impl ProviderManager {
         for e in &mut pending {
             e.kinds = Arc::clone(&kinds);
         }
-        let s = self.state.engine.provider_snapshot();
-        let (router, catalog) = refresh_pending_catalogs(pending, s.catalog(), s.router()).await?;
-        self.state
-            .engine
-            .publish_provider_catalog(Arc::new(router), catalog);
+        let s = self.state.host.snapshot();
+        let (router, catalog) =
+            refresh_pending_catalogs(pending, s.catalog.as_ref(), s.router.as_ref()).await?;
+        self.state.host.publish(PublishedProviders {
+            router: Arc::new(router),
+            catalog,
+        });
         Ok(true)
     }
 
@@ -221,9 +220,10 @@ impl ProviderManager {
             )
             .await
             .map_err(fail)?;
-        self.state
-            .engine
-            .publish_provider_catalog(Arc::new(r.router), r.catalog);
+        self.state.host.publish(PublishedProviders {
+            router: Arc::new(r.router),
+            catalog: r.catalog,
+        });
         Ok(ProviderChange {
             configured: r.configured.contains(id),
             discovery: r.discovery.get(id).map(|d| pb::DiscoveryOutcome {
@@ -243,7 +243,7 @@ impl ProviderManager {
     ) -> ApiRes<ProviderChange> {
         let _g = self.state.lock.lock().await;
         if f()? {
-            self.state.engine.invalidate_catalog_inputs();
+            self.state.host.invalidate_catalog_inputs();
         }
         self.rebuild(id, mode).await
     }
@@ -258,10 +258,11 @@ impl ProviderManager {
             .build(None, DM::Never, &self.state.kinds.load_full())
             .await
             .map_err(fail)?;
-        let changed = self.state.engine.provider_snapshot().catalog() != r.catalog.as_ref();
-        self.state
-            .engine
-            .publish_provider_catalog(Arc::new(r.router), r.catalog);
+        let changed = self.state.host.snapshot().catalog.as_ref() != r.catalog.as_ref();
+        self.state.host.publish(PublishedProviders {
+            router: Arc::new(r.router),
+            catalog: r.catalog,
+        });
         *prev = Some(rev);
         Ok(changed)
     }
@@ -341,7 +342,7 @@ impl ProviderManager {
             &self.state.kinds.load_full(),
         )
         .await;
-        self.state.engine.invalidate_catalog_inputs();
+        self.state.host.invalidate_catalog_inputs();
         res.map_err(edit_err)?;
         self.rebuild(id, DM::ProviderUpsert).await
     }
@@ -355,7 +356,7 @@ impl ProviderManager {
     pub async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
         let _g = self.state.lock.lock().await;
         let removed = remove_provider_entry(&self.state.config_file, id).map_err(edit_err)?;
-        self.state.engine.invalidate_catalog_inputs();
+        self.state.host.invalidate_catalog_inputs();
         self.rebuild(id, DM::Never).await?;
         let references = provider_model_references_at(&self.state.config_file, id).map_err(fail)?;
         Ok((removed, references))

@@ -322,8 +322,8 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             )
             .with_interaction(interaction),
     );
-    let provider_manager = Arc::new(ProviderManager::for_config(
-        Arc::clone(&engine),
+    let provider_manager = Arc::new(ProviderManager::with_host(
+        engine.clone(),
         startup_providers
             .map(|startup| Arc::clone(&startup.kinds))
             .unwrap_or_else(|| Arc::new(ProviderKinds::core())),

@@ -625,6 +625,93 @@ async fn session_reads_combine_replay_and_only_the_current_owner() -> anyhow::Re
     Ok(())
 }
 
+#[tokio::test]
+async fn provider_edits_publish_to_an_independent_host() -> anyhow::Result<()> {
+    use arc_swap::ArcSwap;
+    use hya_app::app::{
+        config::ModelEntryOverride,
+        provider_control::{ProviderCatalogHost, ProviderManager, PublishedProviders},
+    };
+    use hya_providers::provider::{ProviderCatalogSnapshot, ProviderRouter};
+    use std::{fs, sync::atomic::AtomicUsize};
+
+    struct Host {
+        current: ArcSwap<PublishedProviders>,
+        invalidations: AtomicUsize,
+    }
+    impl ProviderCatalogHost for Host {
+        fn snapshot(&self) -> PublishedProviders {
+            self.current.load().as_ref().clone()
+        }
+        fn publish(&self, pair: PublishedProviders) {
+            self.current.store(Arc::new(pair));
+        }
+        fn invalidate_catalog_inputs(&self) {
+            self.invalidations.fetch_add(1, SeqCst);
+        }
+    }
+    let Some(root) = private_home::run(provider_edits_publish_to_an_independent_host, |cmd, _| {
+        cmd.env("HYA_DISABLE_MODELS_FETCH", "1")
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1");
+        Ok(())
+    })?
+    else {
+        return Ok(());
+    };
+    let config = root.join("config.toml");
+    fs::write(&config, "schema_version = 3\n")?;
+    let path = root.join("models.toml");
+    fs::write(
+        &path,
+        "schema_version = 1\n[catalog]\nmodels_dev = false\nlitellm = false\ndiscover_local = false\n\
+            [providers.lab]\nkind = 'openai'\nbase_url = 'https://lab.invalid/v1'\nmodels = ['one']\n",
+    )?;
+    let host = Arc::new(Host {
+        current: ArcSwap::from_pointee(PublishedProviders {
+            router: Arc::new(ProviderRouter::new()),
+            catalog: Arc::new(ProviderCatalogSnapshot::build(Vec::new(), Vec::new(), None)),
+        }),
+        invalidations: AtomicUsize::new(0),
+    });
+    let manager = ProviderManager::with_host(host.clone(), Arc::new(ProviderKinds::core()), config);
+    let initial = host.current.load_full();
+    assert!(!manager.reload_catalog().await.unwrap());
+    assert!(Arc::ptr_eq(&host.current.load_full(), &initial));
+    manager
+        .set_model("lab", "two", &ModelEntryOverride::default())
+        .await
+        .unwrap();
+    let published = host.current.load_full();
+    assert_eq!(host.invalidations.load(SeqCst), 1);
+    assert!(!Arc::ptr_eq(&published, &initial));
+    assert_eq!(initial.catalog.models().len(), 1);
+    assert_eq!(initial.catalog.models()[0].provider_id, "hya");
+    assert_eq!(initial.catalog.models()[0].model_id, "offline");
+    assert!(
+        initial
+            .catalog
+            .providers()
+            .iter()
+            .all(|p| p.provider_id != "lab")
+    );
+    assert!(
+        published
+            .catalog
+            .providers()
+            .iter()
+            .any(|p| p.provider_id == "lab")
+    );
+    assert!(Arc::ptr_eq(
+        &published.router.catalog_snapshot_arc().unwrap(),
+        &published.catalog
+    ));
+    assert!(fs::read_to_string(&path)?.contains("two"));
+    fs::write(&path, "invalid = [")?;
+    assert!(manager.reload_catalog().await.is_err());
+    assert!(Arc::ptr_eq(&published, &host.current.load_full()));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_queries_and_probes_need_no_server_or_credential_store() -> anyhow::Result<()> {
     use hya_api::{error::Code, v2::AuthStatus};

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{ModelsRev, ProviderManager};
+use super::{ModelsRev, ProviderManager, PublishedProviders};
 use crate::app::{
     config::DiscoverMode, provider_registry::ProviderKinds, provider_sources::BundleKinds,
 };
@@ -13,16 +13,12 @@ pub(crate) struct PreparedProviderPublication<'a> {
     manager: &'a ProviderManager,
     _guard: tokio::sync::MutexGuard<'a, Option<ModelsRev>>,
     kinds: Arc<ProviderKinds>,
-    router: Arc<dyn crate::provider::ModelRouting>,
-    catalog: Arc<crate::provider::ProviderCatalogSnapshot>,
+    providers: PublishedProviders,
 }
 
 impl PreparedProviderPublication<'_> {
     pub(crate) fn publish(&self) {
-        self.manager
-            .state
-            .engine
-            .publish_provider_catalog(Arc::clone(&self.router), Arc::clone(&self.catalog));
+        self.manager.state.host.publish(self.providers.clone());
         self.manager.state.kinds.store(Arc::clone(&self.kinds));
     }
 }
@@ -50,8 +46,10 @@ impl ProviderManager {
             manager: self,
             _guard: guard,
             kinds: Arc::new(kinds),
-            router: Arc::new(r.router),
-            catalog: r.catalog,
+            providers: PublishedProviders {
+                router: Arc::new(r.router),
+                catalog: r.catalog,
+            },
         }))
     }
 }
