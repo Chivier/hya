@@ -13,7 +13,7 @@ use std::{
 };
 
 use super::defaults::catalog_from_prepared;
-pub use super::defaults::{builtin_agent_catalog, tools::bare_tool_registry};
+use super::defaults::tools::bare_tool_registry;
 pub use super::options::RuntimeFlags;
 use super::tasks::spawn_service;
 use crate::app::agent_model_config::AgentModelConfigFiles;
@@ -47,7 +47,7 @@ pub use selection::{
     offline_runtime, resolve_runtime, resolve_runtime_at,
 };
 // Preserve the app::runtime path for callers of the server adapter.
-pub use super::host_info;
+use super::host_info;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime};
 use crate::tool::{InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy};
 use hya_engine::storage::{EngineStorage, HostStorage};

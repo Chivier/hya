@@ -4,7 +4,6 @@ mod library;
 mod tool_descriptors;
 mod v3;
 
-pub use crate::bundle::tool_effect_selector;
 pub use v3::{
     ABI_V3_REVISIONS, ABI_VERSION_V3, Call, CallOptions, Conduit, EventStager, HOST_MESSAGE_BYTES,
     HostRpc, Incoming, LazyV3Loader, LoadedV3, NativeTools, PACKET_INLINE_TEXT_BUDGET, Payload,

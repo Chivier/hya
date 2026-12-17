@@ -36,12 +36,7 @@ pub use hya_store::store;
 pub use hya_tool_runtime::tool;
 pub use hya_version as version;
 
-/// Loading API and the optional verification step exposed by the original host.
-pub mod tool_loader {
-    #[cfg(unix)]
-    pub use hya_abi_v3_conformance::conformance;
-    pub use hya_native_v3_host::tool_loader::*;
-}
+pub use hya_native_v3_host::tool_loader;
 
 mod acp;
 mod admin;

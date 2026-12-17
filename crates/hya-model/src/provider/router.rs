@@ -180,11 +180,6 @@ impl ProviderRouter {
         self.routes = Arc::default();
         self
     }
-    /// Compatibility alias. Registration and batch dispatch are transport independent.
-    #[must_use]
-    pub fn with_http<P: Provider + 'static>(self, p: Arc<P>) -> Self {
-        self.with(p)
-    }
     #[must_use]
     pub fn with_catalog_snapshot(mut self, s: Arc<ProviderCatalogSnapshot>) -> Self {
         self.catalog_snapshot = Some(s);

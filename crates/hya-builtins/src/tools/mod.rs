@@ -22,8 +22,8 @@ mod read;
 pub mod tool_owner;
 
 pub use crate::tool::execution::with_grep_policy;
+use crate::tool::is_reserved_kernel_tool as is_reserved;
 use crate::tool::standard::{BASH, JOB, SKILL, StandardTool};
-pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 pub use bash::with_bash_max_capture;
 
 use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};

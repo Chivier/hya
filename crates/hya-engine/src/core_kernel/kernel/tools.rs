@@ -1,10 +1,10 @@
 //! Standard tool contracts and the state transition owned by the kernel.
 use crate::tool::ToolError;
+pub use crate::tool::is_reserved_kernel_tool as is_reserved;
 pub use crate::tool::standard::{
     BASH, JOB, REWRITE, SKILL, SKILL_PROMPT, TODO, action_schemas, check_action,
     check_rewrite_input, rewrite_schema, todo_schema,
 };
-pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 use hya_domain::domain::{
     TodoItem, TodoStatus,
     tool_error::{FailureKind, ToolFailure},

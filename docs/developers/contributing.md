@@ -173,7 +173,7 @@ compile independently. Use `hya_native_v3_host::tool_loader` for native
 integration. The application binds bundle identity, host services and lifetime
 to each loaded generation. Use `hya_abi_v3_conformance::conformance` for
 supervised library checks. Both depend on `hya-native-v3-transport` and
-can be built separately. The CLI combines the two in `hya_backend::tool_loader`.
+can be built separately. The CLI calls the verification runner directly.
 
 For host operations, define the narrow capability in
 `crates/hya-tool-runtime/src/tool/host_runtime/ports.rs`. Implement it under
